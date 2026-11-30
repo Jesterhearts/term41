@@ -99,7 +99,7 @@ pub(crate) struct ConfigFile {
     #[serde(default)]
     dpi_scale: Option<f32>,
     /// Path to an image file to draw behind the terminal cells. PNG is
-    /// always supported; GIF (including animated) requires the `ffmpeg`
+    /// always supported; GIF (including animated) requires the `oxideav`
     /// cargo feature. Cells with the default background colour become
     /// transparent over the image so it shows through; cells with an
     /// explicit SGR background still paint over the image.

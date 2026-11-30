@@ -1,0 +1,394 @@
+//! In-memory GIF and video decoding for inline images and streaming
+//! backgrounds.
+
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use oxideav_core::Decoder;
+use oxideav_core::Demuxer;
+use oxideav_core::Error;
+use oxideav_core::MediaType;
+use oxideav_core::OutputParamsWatch;
+use oxideav_core::RuntimeContext;
+use oxideav_core::StreamInfo;
+use oxideav_core::TimeBase;
+use oxideav_core::VideoFrame;
+use oxideav_image::Image;
+
+use crate::DecodedImage;
+use crate::Frame;
+
+static CONTEXT: LazyLock<RuntimeContext> = LazyLock::new(|| {
+    let mut ctx = RuntimeContext::new();
+    oxideav_meta::register_all(&mut ctx);
+    ctx
+});
+
+/// Pull packed RGBA frames from a single video stream.
+pub struct FrameReader {
+    pub width: u32,
+    pub height: u32,
+    source: Arc<[u8]>,
+    demuxer: Box<dyn Demuxer>,
+    decoder: Box<dyn Decoder>,
+    stream: StreamInfo,
+    params_watch: OutputParamsWatch,
+    timing: VecDeque<FrameTiming>,
+    lookahead: Option<Picture>,
+    last_delay: Duration,
+    flushed: bool,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct FrameTiming {
+    pts: Option<i64>,
+    delay: Option<Duration>,
+}
+
+struct Picture {
+    pixels: Vec<u8>,
+    timing: FrameTiming,
+}
+
+impl FrameReader {
+    pub fn open(data: Vec<u8>) -> Option<Self> {
+        Self::open_shared(data.into())
+    }
+
+    fn open_shared(data: Arc<[u8]>) -> Option<Self> {
+        Self::from_source(data)
+            .inspect_err(|e| log::warn!("media open: {e}"))
+            .ok()
+    }
+
+    fn from_source(source: Arc<[u8]>) -> oxideav_core::Result<Self> {
+        let mut cursor = Cursor::new(source.clone());
+        let format = CONTEXT.containers.probe_input(&mut cursor, None)?;
+        let demuxer =
+            CONTEXT
+                .containers
+                .open_demuxer(&format, Box::new(cursor), &CONTEXT.codecs)?;
+        let (mut stream, decoder) = demuxer
+            .streams()
+            .iter()
+            .filter(|s| s.params.media_type == MediaType::Video)
+            .find_map(|s| {
+                CONTEXT
+                    .codecs
+                    .first_decoder(&s.params)
+                    .ok()
+                    .map(|d| (s.clone(), d))
+            })
+            .ok_or_else(|| Error::unsupported("no decodable video stream"))?;
+        let params_watch = OutputParamsWatch::new();
+        params_watch.prime(&*decoder, &mut stream.params);
+        let mut reader = Self {
+            width: 0,
+            height: 0,
+            source,
+            demuxer,
+            decoder,
+            stream,
+            params_watch,
+            timing: VecDeque::new(),
+            lookahead: None,
+            last_delay: DEFAULT_DELAY,
+            flushed: false,
+            failed: false,
+        };
+        // In-band codec headers may establish the displayed dimensions only
+        // when the first picture is decoded. Keep that picture for the caller.
+        reader.lookahead = Some(
+            reader
+                .pull()?
+                .ok_or_else(|| Error::invalid("no video frames"))?,
+        );
+        Ok(reader)
+    }
+
+    fn pack_picture(
+        &mut self,
+        frame: VideoFrame,
+    ) -> oxideav_core::Result<Picture> {
+        self.params_watch
+            .observe(&*self.decoder, &mut self.stream.params);
+        let index = frame
+            .pts
+            .and_then(|pts| self.timing.iter().position(|t| t.pts == Some(pts)))
+            .unwrap_or(0);
+        let mut timing = self.timing.remove(index).unwrap_or_default();
+        timing.pts = frame.pts.or(timing.pts);
+        let image = Image::from_video_frame(frame, &self.stream.params)
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        if self.width == 0 {
+            self.width = image.width();
+            self.height = image.height();
+        } else if (image.width(), image.height()) != (self.width, self.height) {
+            return Err(Error::unsupported(
+                "video dimensions changed during playback",
+            ));
+        }
+        let pixels = image
+            .to_rgba8()
+            .map_err(|e| Error::invalid(e.to_string()))?;
+        Ok(Picture { pixels, timing })
+    }
+
+    fn pull(&mut self) -> oxideav_core::Result<Option<Picture>> {
+        loop {
+            match self.decoder.receive_frame() {
+                Ok(oxideav_core::Frame::Video(frame)) => {
+                    return self.pack_picture(frame).map(Some);
+                }
+                Ok(event) => {
+                    self.params_watch
+                        .observe_frame(&event, &mut self.stream.params);
+                    continue;
+                }
+                Err(Error::NeedMore | Error::Eof) if self.flushed => return Ok(None),
+                Err(Error::NeedMore | Error::Eof) => {}
+                Err(e) => return Err(e),
+            }
+            match self.demuxer.next_packet() {
+                Ok(pkt) if pkt.stream_index == self.stream.index => {
+                    match self.decoder.send_packet(&pkt) {
+                        Err(Error::InvalidData(reason)) => {
+                            log::debug!("skipping damaged media packet: {reason}");
+                            continue;
+                        }
+                        result => result?,
+                    }
+                    // Some packets never produce a picture. Keep only recent
+                    // timestamps for matching frames reordered by the codec.
+                    if self.timing.len() == 256 {
+                        self.timing.pop_front();
+                    }
+                    self.timing.push_back(FrameTiming {
+                        pts: pkt.pts,
+                        delay: pkt
+                            .duration
+                            .map(|d| duration_from_timebase(d, pkt.time_base)),
+                    });
+                }
+                Ok(_) => {}
+                Err(Error::Eof | Error::InvalidData(_) | Error::Io(_)) => {
+                    self.decoder.flush()?;
+                    self.flushed = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn timed_frame(&mut self) -> oxideav_core::Result<Option<(Vec<u8>, Duration)>> {
+        let picture = match self.lookahead.take() {
+            Some(frame) => frame,
+            None => match self.pull()? {
+                Some(frame) => frame,
+                None => return Ok(None),
+            },
+        };
+        // WebM and AVI often carry presentation timestamps without a
+        // duration. Use the next presentation time, or the last interval at
+        // EOF.
+        let delay = if let Some(delay) = picture.timing.delay {
+            delay
+        } else {
+            self.lookahead = self.pull()?;
+            let interval = self
+                .lookahead
+                .as_ref()
+                .and_then(|next| next.timing.pts?.checked_sub(picture.timing.pts?));
+            interval.filter(|d| *d > 0).map_or(self.last_delay, |d| {
+                duration_from_timebase(d, self.stream.time_base)
+            })
+        };
+        self.last_delay = delay;
+        Ok(Some((picture.pixels, delay)))
+    }
+
+    pub fn next_frame(&mut self) -> Option<(Vec<u8>, Duration)> {
+        if self.failed {
+            return None;
+        }
+        self.timed_frame().unwrap_or_else(|e| {
+            log::warn!("media decode: {e}");
+            self.failed = true;
+            None
+        })
+    }
+
+    pub fn next_frame_looping(&mut self) -> Option<(Vec<u8>, Duration)> {
+        if let Some(frame) = self.next_frame() {
+            return Some(frame);
+        }
+        if self.failed || !self.seek_to_start() {
+            return None;
+        }
+        self.next_frame()
+    }
+
+    /// Reopen the shared bytes: not every container supports seeking, and
+    /// GIF disposal state must start fresh on each pass.
+    pub fn seek_to_start(&mut self) -> bool {
+        let Ok(reader) = Self::from_source(self.source.clone()) else {
+            return false;
+        };
+        *self = reader;
+        true
+    }
+}
+
+const DEFAULT_DELAY: Duration = Duration::from_millis(100);
+
+fn duration_from_timebase(
+    units: i64,
+    tb: TimeBase,
+) -> Duration {
+    if units <= 0 || tb.num() <= 0 || tb.den() <= 0 {
+        return DEFAULT_DELAY;
+    }
+    Duration::from_nanos(tb.rescale(units, TimeBase::NANOS) as u64)
+}
+
+/// Collect all frames for an inline image.
+pub fn decode(data: &[u8]) -> Option<DecodedImage> {
+    let mut reader = FrameReader::open_shared(data.into())?;
+    let width = reader.width;
+    let height = reader.height;
+    let mut frames: Vec<Frame> = Vec::new();
+    while let Some((pixels, delay)) = reader.next_frame() {
+        frames.push(Frame { pixels, delay });
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    Some(DecodedImage {
+        width,
+        height,
+        frames: frames.into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_duration_falls_back_to_default() {
+        let tb = TimeBase::new(1, 100);
+        assert_eq!(duration_from_timebase(0, tb), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn rational_conversion_matches_expected() {
+        // GIF standard: 10 units at 1/100 = 100ms.
+        let tb = TimeBase::new(1, 100);
+        assert_eq!(duration_from_timebase(10, tb), Duration::from_millis(100));
+        // 1/1000 timebase, 250 units = 250ms.
+        let tb = TimeBase::new(1, 1000);
+        assert_eq!(duration_from_timebase(250, tb), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn broken_timebase_falls_back() {
+        let tb = TimeBase::new(0, 0);
+        assert_eq!(duration_from_timebase(5, tb), Duration::from_millis(100));
+    }
+
+    /// Two 2x1 frames with different colors and delays.
+    const TWO_FRAME_GIF_B64: &str =
+        "R0lGODlhAgABAIEAAP8AAAAAAAAAAAAAACH/\
+         C05FVFNDQVBFMi4wAwEAAAAh+QQAAwAAACwAAAAAAgABAAAIBQABAAgIACH5BAEHAAEALAAAAAACAAEAgQAA/\
+         wAAAAAAAAAAAAgFAAEACAgAOw==";
+
+    #[test]
+    fn decodes_two_frame_gif_with_delays() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(TWO_FRAME_GIF_B64)
+            .unwrap();
+        let img = crate::decode_image(&bytes).expect("gif decodes");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.frames.len(), 2);
+        assert_eq!(img.frames[0].delay, Duration::from_millis(30));
+        assert_eq!(img.frames[1].delay, Duration::from_millis(70));
+        assert_eq!(img.frames[0].pixels, [255, 0, 0, 255].repeat(2));
+        assert_eq!(img.frames[1].pixels, [0, 0, 255, 255].repeat(2));
+    }
+
+    #[test]
+    fn corrupt_gif_packet_does_not_hide_surrounding_frames() {
+        use base64::Engine;
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(TWO_FRAME_GIF_B64)
+            .unwrap();
+        // Insert a copy of the first graphic block with invalid LZW codes.
+        let mut damaged = bytes[44..70].to_vec();
+        damaged[20..25].fill(0xff);
+        bytes.splice(70..70, damaged);
+        let image = crate::decode_image(&bytes).expect("remaining frames decode");
+        assert_eq!(image.frames.len(), 2);
+        assert_eq!(image.frames[0].pixels, [255, 0, 0, 255].repeat(2));
+        assert_eq!(image.frames[1].pixels, [0, 0, 255, 255].repeat(2));
+    }
+
+    #[test]
+    fn webm_frames_without_packet_durations_keep_their_cadence() {
+        let bytes = include_bytes!("../tests/fixtures/vp8-25fps.webm");
+        let image = crate::decode_image(bytes).expect("VP8 video decodes");
+        assert_eq!((image.width, image.height), (32, 32));
+        assert_eq!(image.frames.len(), 5);
+        for frame in image.frames.iter() {
+            assert_eq!(frame.delay, Duration::from_millis(40));
+            assert_eq!(frame.pixels.len(), 32 * 32 * 4);
+        }
+    }
+
+    #[test]
+    fn rejects_garbage_bytes() {
+        assert!(decode(b"this is not a valid image file").is_none());
+    }
+
+    #[test]
+    fn rejects_empty_bytes() {
+        assert!(decode(&[]).is_none());
+    }
+
+    #[test]
+    fn frame_reader_next_frame_returns_none_at_eof() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(TWO_FRAME_GIF_B64)
+            .unwrap();
+        let mut reader = FrameReader::open(bytes).expect("open");
+        assert!(reader.next_frame().is_some(), "frame 1");
+        assert!(reader.next_frame().is_some(), "frame 2");
+        assert!(reader.next_frame().is_none(), "EOF after 2 frames");
+        // Repeated calls stay at EOF until a seek.
+        assert!(reader.next_frame().is_none(), "still EOF");
+    }
+
+    #[test]
+    fn frame_reader_next_frame_looping_wraps_around() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(TWO_FRAME_GIF_B64)
+            .unwrap();
+        let mut reader = FrameReader::open(bytes).expect("open");
+        // Pull a full cycle plus a third frame — the third should be
+        // frame 1 of the next loop, not None.
+        let f1 = reader.next_frame_looping().expect("frame 1");
+        let f2 = reader.next_frame_looping().expect("frame 2");
+        let f3 = reader.next_frame_looping().expect("frame 1 of loop 2");
+        assert_eq!(f1.0.len(), 8, "2×1 RGBA");
+        assert_eq!(f2.0.len(), 8);
+        assert_eq!(f3.0.len(), 8);
+        // Loop restart should land on frame 1 again — same pixel data as f1.
+        assert_eq!(f1.0, f3.0, "first-frame content matches across loops");
+    }
+}

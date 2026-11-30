@@ -5,8 +5,8 @@ pub mod kitty;
 /// Sixel decoder.
 pub mod sixel;
 
-#[cfg(feature = "ffmpeg")]
-pub mod ffmpeg_decoder;
+#[cfg(feature = "oxideav")]
+pub mod oxideav_decoder;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,22 +98,22 @@ impl DecodedImage {
 /// formats, malformed data, or formats whose decoder isn't compiled in.
 ///
 /// PNG and JPEG are always available. GIF and video formats require the
-/// `ffmpeg` cargo feature.
+/// `oxideav` cargo feature.
 pub fn decode_image(data: &[u8]) -> Option<DecodedImage> {
     let kind = infer::get(data)?;
     match kind.mime_type() {
         "image/png" => decode_png(data),
         "image/jpeg" => decode_jpeg(data),
-        #[cfg(feature = "ffmpeg")]
+        #[cfg(feature = "oxideav")]
         "image/gif" | "video/mp4" | "video/webm" | "video/x-matroska" | "video/quicktime"
-        | "video/x-msvideo" => ffmpeg_decoder::decode(data),
+        | "video/x-msvideo" => oxideav_decoder::decode(data),
         _ => None,
     }
 }
 
 /// Decode a static encoded image payload in formats that are always available.
 ///
-/// This intentionally excludes GIF/video even when the `ffmpeg` feature is
+/// This intentionally excludes GIF/video even when the `oxideav` feature is
 /// enabled. Protocols that accept arbitrary image/video payloads should use
 /// [`decode_image`] instead; protocols with a PNG-shaped escape hatch can use
 /// this for the PNG baseline plus term41's JPEG compatibility extension.

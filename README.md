@@ -161,7 +161,7 @@ Releases are source-only. To build and install from the GitHub tag into your car
 cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.1 --locked term41
 ```
 
-The default install enables FFmpeg-backed GIF/video decoding, Vulkan rendering, and Wayland
+The default install enables OxideAV-backed GIF/video decoding, Vulkan rendering, and Wayland
 data-control clipboard support. If you want the smallest dependency surface, or the fastest build
 times:
 
@@ -194,12 +194,12 @@ scripts/install_desktop_assets.sh --exec "$HOME/.cargo/bin/term41"
 
 ### Cargo Features
 
-| Feature                | Default | Description                                                                                                       |
-| ---------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- |
-| `ffmpeg`               | on      | Enables GIF/video decode for inline images and animated backgrounds. Requires host `libav*` development packages. |
-| `hardware-accelerated` | on      | Uses the GPU renderer. When disabled, rendering stays in software.                                                |
-| `vulkan`               | on      | Enables the Vulkan backend for hardware-accelerated rendering.                                                    |
-| `wayland-data-control` | on      | Enables `zwlr_data_control_manager_v1` clipboard access on Wayland compositors that support it.                   |
+| Feature                | Default | Description                                                                                     |
+| ---------------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `oxideav`              | on      | Enables GIF/video decode for inline images and animated backgrounds. Uses pure Rust codecs.     |
+| `hardware-accelerated` | on      | Uses the GPU renderer. When disabled, rendering stays in software.                              |
+| `vulkan`               | on      | Enables the Vulkan backend for hardware-accelerated rendering.                                  |
+| `wayland-data-control` | on      | Enables `zwlr_data_control_manager_v1` clipboard access on Wayland compositors that support it. |
 
 To use software rendering and disable the other default features:
 
@@ -275,9 +275,11 @@ modal applies only to the single clipboard request that triggered the prompt.
 - Kitty graphics protocol, including Unicode placeholder placements and animation frames
 - OSC 1337 inline images
 - PNG and JPEG always available
-- GIF/video formats available with the `ffmpeg` feature
+- GIF and video in MP4, MOV, WebM, MKV, and AVI containers with the `oxideav` feature. Playback
+  depends on the codec inside the container; tested combinations include H.264 in MP4 and MOV, VP8
+  in WebM, VP9 in MKV, and Motion JPEG in AVI.
 
-Kitty animation commands (`a=f`, `a=a`, `a=c`, and `a=d,d=f/F`) work without FFmpeg. Frames share
+Kitty animation commands (`a=f`, `a=a`, `a=c`, and `a=d,d=f/F`) work without OxideAV. Frames share
 one clock across physical and Unicode placeholder placements. Each frame is stored as a full RGBA
 canvas and counts toward `kitty_graphics_storage_bytes` (128 MiB by default); each image can have at
 most 4096 frames. New frames that exceed either limit return `ENOSPC` without changing the image.

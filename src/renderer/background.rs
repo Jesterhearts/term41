@@ -27,8 +27,8 @@ use std::time::Instant;
 use bytemuck::Pod;
 use bytemuck::Zeroable;
 use image41::decode_image;
-#[cfg(feature = "ffmpeg")]
-use image41::ffmpeg_decoder::FrameReader;
+#[cfg(feature = "oxideav")]
+use image41::oxideav_decoder::FrameReader;
 use utils41::lerp;
 use wgpu::util::DeviceExt;
 
@@ -38,7 +38,7 @@ use wgpu::util::DeviceExt;
 /// buffer just pins more RAM for no visual gain. Four frames at 1080p
 /// RGBA is ~32 MB always-resident — cheap compared to loading a whole
 /// GIF/video into RAM, the failure mode this module exists to avoid.
-#[cfg(feature = "ffmpeg")]
+#[cfg(feature = "oxideav")]
 const FRAME_BUFFER_CAPACITY: usize = 4;
 const STARTUP_SNAPSHOT_PREFIX: &str = "startup_background_";
 
@@ -94,7 +94,7 @@ enum BackgroundSource {
     /// Multi-frame, decoded off-thread. `frame_advance` drains the
     /// receiver each render cycle, discarding all but the newest frame
     /// so a lagging render doesn't pile up a backlog.
-    #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
+    #[cfg_attr(not(feature = "oxideav"), allow(dead_code))]
     Streaming {
         rx: mpsc::Receiver<Frame>,
         last_frame_at: Instant,
@@ -105,11 +105,7 @@ enum BackgroundSource {
 
 impl Drop for Background {
     fn drop(&mut self) {
-        // Closing the channel makes the decoder thread's `send` fail on
-        // its next attempt, so it exits the loop cleanly. Joining here
-        // ensures ffmpeg teardown happens before we return — leaking
-        // decoder threads across config reloads would burn memory for
-        // nothing.
+        // Wake a blocked sender so the worker can observe shutdown.
         if let BackgroundSource::Streaming { shutdown, rx, .. } = &mut self.source {
             shutdown.store(true, std::sync::atomic::Ordering::Release);
             while rx.try_recv().is_ok() {}
@@ -121,7 +117,7 @@ impl Background {
     /// Decode or open the image at `path` and build all GPU resources
     /// for it. Returns `None` if the file can't be read or the bytes
     /// don't decode into a supported format (PNG always; GIF behind
-    /// the `ffmpeg` feature). Animated content (GIF, future video)
+    /// the `oxideav` feature). Animated content (GIF and video)
     /// spawns a decoder thread so only a bounded number of frames sit
     /// in RAM regardless of the stream's duration.
     pub(crate) fn load(
@@ -163,7 +159,7 @@ impl Background {
             None => {
                 error!(
                     "background image: failed to decode {} (supported: PNG, GIF, MP4, WebM, MKV, \
-                     MOV, AVI — GIF/video require the ffmpeg feature)",
+                     MOV, AVI — GIF/video require the oxideav feature)",
                     path.display()
                 );
                 return None;
@@ -188,7 +184,7 @@ impl Background {
         ))
     }
 
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(feature = "oxideav")]
     fn load_streaming(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -199,23 +195,8 @@ impl Background {
         window_size: (u32, u32),
         startup_snapshot_size: (u32, u32),
     ) -> Option<Self> {
-        // Decoder thread model: the `FrameReader` is opened, used, and
-        // dropped entirely on the decoder thread — it never crosses a
-        // thread boundary. Only `Send`-safe bytes (`Vec<u8>`, `u32`)
-        // flow back to the render thread, so we don't need an
-        // `unsafe impl Send` on ffmpeg state that might rely on
-        // thread-local quirks we can't see from the outside.
-        //
-        // Startup flow:
-        //   1. Spawn thread with raw bytes + a `meta` oneshot channel.
-        //   2. Thread opens FrameReader, pulls frame 1, ships `(width, height,
-        //      frame_1_pixels)` through `meta`.
-        //   3. Main thread blocks on `meta.recv` (fast — ffmpeg init
-        //      + 1-frame decode is ~5-20 ms), then builds GPU state
-        //      with the first frame uploaded synchronously.
-        //   4. Thread continues in its steady-state loop, shipping subsequent
-        //      frames through `frame_tx`.
-
+        // Keep the reader on the worker and send packed RGBA frames to the
+        // renderer.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(FRAME_BUFFER_CAPACITY);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_ = shutdown.clone();
@@ -246,7 +227,7 @@ impl Background {
         ))
     }
 
-    #[cfg(not(feature = "ffmpeg"))]
+    #[cfg(not(feature = "oxideav"))]
     fn load_streaming(
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
@@ -258,7 +239,7 @@ impl Background {
         _startup_snapshot_size: (u32, u32),
     ) -> Option<Self> {
         error!(
-            "background image: {} looks animated but ffmpeg support isn't compiled in",
+            "background image: {} looks animated but oxideav support isn't compiled in",
             path.display()
         );
         None
@@ -574,23 +555,10 @@ fn write_png_rgba(
     Ok(())
 }
 
-/// Decoder thread body. Owns the `FrameReader` for its entire lifetime —
-/// never hands it out, never moves it. Ships only `Vec<u8>` pixels and
-/// `u32` dimensions back to the render thread. Structure:
-///
-///   1. `FrameReader::open(bytes)` — ffmpeg setup on this thread.
-///   2. Pull frame 1 for the initial-state handshake.
-///   3. Send `StreamMeta` → unblocks main thread's `load_streaming`.
-///   4. Sleep frame 1's presentation delay, then loop: pull next frame, send
-///      via `frame_tx`, sleep its delay. `next_frame_looping` seeks to start on
-///      EOF so the stream plays forever.
-///
-/// Any failure (open fails, no decodable frames, decoder unrecoverable)
-/// sends `None` on `meta_tx` if we haven't already ACKed meta, and
-/// exits. The thread's exit on unrecoverable errors is the user-visible
-/// behaviour of "the background froze on its last frame"; better than
-/// panicking on the background thread.
-#[cfg(feature = "ffmpeg")]
+/// Send frames and their presentation delays through the bounded channel.
+/// The renderer controls the playback clock. On decode failure it can
+/// continue displaying the last frame it received.
+#[cfg(feature = "oxideav")]
 fn decoder_thread(
     bytes: Vec<u8>,
     frame_tx: mpsc::SyncSender<Frame>,
@@ -639,7 +607,7 @@ fn decoder_thread(
 
 /// Sniff whether the bytes represent a format we treat as animated (and
 /// therefore route through the streaming decoder). Covers GIF and the
-/// common video containers ffmpeg supports. Unknown or non-matching
+/// common video containers oxideav supports. Unknown or non-matching
 /// formats fall back to the static path — `decode_image` will either
 /// handle them or report a clean "unsupported format" error there.
 fn is_animated_format(bytes: &[u8]) -> bool {
