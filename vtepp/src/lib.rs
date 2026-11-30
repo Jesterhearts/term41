@@ -1108,7 +1108,8 @@ impl Parser {
         byte: u8,
     ) -> Option<RawAction> {
         match byte {
-            // BEL terminates the OSC string (xterm extension, widely supported).
+            // BEL terminates the OSC string (xterm extension, widely
+            // supported).
             0x07 => {
                 self.state = State::Ground;
                 Some(RawAction::OscDispatch(std::mem::take(&mut self.osc_buf)))

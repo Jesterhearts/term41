@@ -632,9 +632,7 @@ fn write_ascii_chunk(
             } else {
                 let width = stored_cell_width(&row.cells[idx]);
                 if width > 1 {
-                    for i in idx..idx + width {
-                        row.cells[i] = blank_cell();
-                    }
+                    row.cells[idx..idx + width].fill_with(blank_cell);
                 }
             }
             idx += 1;

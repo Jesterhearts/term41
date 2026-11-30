@@ -106,8 +106,8 @@ fn find_next_prompt_after(
 ) -> Option<u64> {
     let popped = screen.grid.total_popped as u64;
     let start = after_abs.checked_sub(popped)? as usize + 1;
-    for i in start..screen.grid.rows.len() {
-        if screen.grid.rows[i].prompt_start {
+    for (i, row) in screen.grid.rows.iter().enumerate().skip(start) {
+        if row.prompt_start {
             return Some(popped + i as u64);
         }
     }

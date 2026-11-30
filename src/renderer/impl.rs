@@ -384,12 +384,11 @@ impl Renderer {
 
         let mut pipelines = HashMap::new();
         for format in [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm] {
-            let pipeline_cache: Option<wgpu::PipelineCache> =
-                cfg_select! {
-                    feature = "vulkan" => tracing::debug_span!("load_pipeline_cache")
-                        .in_scope(|| Some(load_pipeline_cache(&device, format))),
-                    _ => None,
-                };
+            let pipeline_cache: Option<wgpu::PipelineCache> = cfg_select! {
+                feature = "vulkan" => tracing::debug_span!("load_pipeline_cache")
+                    .in_scope(|| Some(load_pipeline_cache(&device, format))),
+                _ => None,
+            };
 
             pipelines.insert(
                 format,
@@ -523,12 +522,11 @@ impl Renderer {
                 "surface format {:?} wasn't in the prepared pipelines; this should be rare.",
                 surface_format
             );
-            let pipeline_cache: Option<wgpu::PipelineCache> =
-                cfg_select! {
-                    feature = "vulkan" => tracing::debug_span!("load_pipeline_cache")
-                        .in_scope(|| Some(load_pipeline_cache(&device, surface_format))),
-                    _ => None,
-                };
+            let pipeline_cache: Option<wgpu::PipelineCache> = cfg_select! {
+                feature = "vulkan" => tracing::debug_span!("load_pipeline_cache")
+                    .in_scope(|| Some(load_pipeline_cache(&device, surface_format))),
+                _ => None,
+            };
 
             build_pipeline_for_format(
                 surface_format,

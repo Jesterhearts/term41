@@ -54,7 +54,8 @@ mod tests {
         assert!(features.contains("Cw"));
         assert!(features.contains("T3"));
         assert!(features.contains("Sc7"));
-        assert!(features.contains("Uw17"));
+        let width_major = unicode_width::UNICODE_VERSION.0;
+        assert!(features.contains(&format!("Uw{width_major}")));
         assert!(features.contains("Ts3"));
     }
 

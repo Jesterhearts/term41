@@ -106,7 +106,7 @@ pub fn rebase_theme_entries(
     old_palette: &ColorPalette,
     new_palette: &ColorPalette,
 ) {
-    for idx in 0..DEC_COLOR_TABLE_SIZE {
+    for (idx, slot) in state.table.iter_mut().enumerate() {
         let index = idx as u8;
         let old_color = match index {
             DEFAULT_TEXT_BG_INDEX => old_palette.bg,
@@ -118,8 +118,8 @@ pub fn rebase_theme_entries(
             DEFAULT_TEXT_FG_INDEX => new_palette.fg,
             index => color::palette_color(new_palette, index),
         };
-        if state.table[idx] == old_color {
-            state.table[idx] = new_color;
+        if *slot == old_color {
+            *slot = new_color;
         }
     }
 }
