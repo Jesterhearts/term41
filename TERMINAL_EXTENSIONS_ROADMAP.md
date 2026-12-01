@@ -21,6 +21,7 @@ that improve real terminal applications while preserving `term41`'s trust bounda
 ## Status Legend
 
 - `Watch`: promising, but either new, unstable, or not yet clearly adopted.
+- `Not implemented`: a known gap with no roadmap decision recorded.
 - `Explicitly not planned`: the compatibility value does not justify the security or complexity
   cost.
 
@@ -34,8 +35,9 @@ Status:
 
 Why:
 
-- Glyph Protocol is a new APC protocol for registering session-local glyphs at Unicode Private Use
-  Area codepoints, querying glyph coverage, and avoiding patched-font distribution problems.
+- [Glyph Protocol](https://rioterm.com/docs/features/glyph-protocol) uses `APC 25a1` to register
+  session-local glyphs at Unicode Private Use Area codepoints and query glyph coverage. It lets
+  applications supply glyphs without requiring a patched font.
 - It is a good conceptual fit for `term41`: the renderer already has font shaping, glyph
   rasterization, fallback, and session-local DRCS-style custom glyph experience.
 
@@ -58,9 +60,11 @@ Security:
 
 Decision:
 
-- Do not implement immediately while the protocol is still settling.
-- Revisit after Rio ships it in a stable release and at least one more major terminal or TUI library
-  adopts it.
+- Rio has a reference implementation.
+  [Ghostty 1.4](https://ghostty.org/docs/install/release-notes/1-4-0) parses and answers requests
+  experimentally, but does not render registered glyphs. Contour has a
+  [draft implementation](https://github.com/contour-terminal/contour/pull/2409).
+- Keep watching for stable rendering support beyond Rio and use by applications.
 
 ### Light/Dark Mode Notifications
 
@@ -70,8 +74,9 @@ Status:
 
 Why:
 
-- The Contour palette-preference protocol, also implemented by Kitty and Ghostty, exposes a coarse
-  light/dark preference so TUIs can adapt colors.
+- Contour's [palette-preference protocol][color-scheme] exposes a coarse light/dark preference so
+  TUIs can adapt colors. Kitty and Ghostty also implement it. `term41` does not implement the
+  `CSI ? 996 n` query or `?2031` change notifications.
 - This is useful, but it is also environment fingerprinting.
 
 Potential scope:
@@ -176,6 +181,48 @@ Security:
 - `HIGH`
 - Drag and drop can disclose local files or broker remote content, so it needs explicit local
   policy, strict quotas, and clear directionality.
+
+## Known Gaps Without A Roadmap Decision
+
+The following protocols are not implemented. Listing them here does not commit the project to
+supporting them.
+
+### Private Modes
+
+- [`?2048` in-band resize][resize] reports text-area size in cells and pixels on enable and after a
+  resize. Existing size queries are separate.
+- [`?2033` visibility][visibility] lets apps query visibility (`CSI ? 998 n`) and subscribe to
+  changes, for example to pause rendering in a hidden tab.
+- [`?2027` grapheme mode][grapheme] negotiates grapheme-cluster behavior. `term41` stores grapheme
+  clusters but does not expose this mode.
+- [`?2028` reflow][reflow] lets apps control which lines can rewrap on resize.
+- [`?2029` passive mouse tracking][passive-mouse] reports mouse activity while retaining local
+  selection. [`?2030` text selection tracking][selection] reports selected ranges to the app.
+
+### Status, Context, And Capture
+
+- [`OSC 9;4` progress][progress] reports progress and states such as indeterminate, paused, or
+  error. It is separate from desktop notifications.
+- [`OSC 3008` hierarchical context signalling][context] marks nested contexts such as shells,
+  commands, containers, VMs, and privilege changes. Systemd tools emit these markers.
+- [`?2034` / `SBQUERY`][semantic-blocks] lets apps request structured command blocks.
+  [`XTCAPTURE`][capture] provides text-buffer capture. [`OSC 533`][screenshot] is a separate
+  screen-region capture proposal.
+- [`OSC 7501` program status][program-status], published in October 2026, reports application states
+  such as working or blocked. iTerm2's [`OSC 21337` session status][session-status] sets session
+  status text and indicator colors.
+- [`OSC 7577` program resume][program-resume] and [`OSC 88` terminal resume][terminal-resume] are
+  separate proposals for apps to report how to relaunch them after a restart. The `OSC 7577` draft
+  was published in November 2026.
+
+### Other Compatibility Gaps
+
+- [xterm input and screen controls][xterm]: `modifyOtherKeys`, highlight mouse tracking (`?1001`),
+  alternate scroll (`?1007`), and the alternate-screen inhibit switch (`?1046`).
+- [xterm sixel extensions][xterm]: private palette mode (`?1070`), cursor placement to the right of
+  a sixel image (`?8452`), and graphics attribute queries and controls (`XTSMGRAPHICS`).
+- [iTerm2 metadata][iterm-escapes]: `OSC 1337 CurrentDir` and `SetUserVar` are silently ignored.
+  `OSC 7` is supported for working-directory metadata.
 
 ## Explicitly Not Planned
 
@@ -338,8 +385,12 @@ Status:
 
 Includes:
 
-- kitty "copying all data types to the clipboard"
+- [Kitty MIME clipboard (`OSC 5522`)](https://sw.kovidgoyal.net/kitty/clipboard/)
 - host-provided clipboard payloads beyond text
+
+The related `?5522` paste-event mode is also not implemented. It lets an application handle a
+user-initiated paste by requesting one of the available MIME types. The existing bracketed paste
+mode (`?2004`) and text clipboard protocol (`OSC 52`) use separate sequences.
 
 Why:
 
@@ -349,3 +400,22 @@ Why:
 Security:
 
 - `HIGH`
+
+[capture]: https://contour-terminal.org/vt-extensions/buffer-capture/
+[color-scheme]: https://contour-terminal.org/vt-extensions/color-palette-update-notifications/
+[context]: https://uapi-group.org/specifications/specs/osc_context/
+[grapheme]: https://github.com/contour-terminal/terminal-unicode-core
+[iterm-escapes]: https://iterm2.com/documentation-escape-codes.html
+[passive-mouse]: https://github.com/contour-terminal/vt-extensions/blob/master/passive-mouse-tracking.md
+[program-resume]: https://www.superlogical.com/rex/docs/build/program-resume
+[program-status]: https://www.superlogical.com/rex/docs/build/program-status
+[progress]: https://learn.microsoft.com/en-us/windows/terminal/tutorials/progress-bar-sequences
+[reflow]: https://control-codes.page/modes/reflow/
+[resize]: https://rockorager.dev/misc/in-band-resize-notifications/
+[screenshot]: https://github.com/contour-terminal/contour/issues/161
+[selection]: https://github.com/contour-terminal/vt-extensions/blob/master/text-selection-tracking.md
+[semantic-blocks]: https://contour-terminal.org/vt-extensions/semantic-block-query/
+[session-status]: https://iterm2.com/documentation-session-status.html
+[terminal-resume]: https://github.com/otty-sh/osc-88
+[visibility]: https://ghostty.org/docs/install/release-notes/1-4-0
+[xterm]: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html

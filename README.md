@@ -65,6 +65,10 @@ Legend:
 - ❌ Unplanned
 - 🟨 Planned, not supported yet
 - 🟦 Watching, not committed yet
+- Unsupported: not implemented, with no roadmap decision recorded
+
+See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
+[terminal extensions roadmap](TERMINAL_EXTENSIONS_ROADMAP.md) for details and known gaps.
 
 ### DEC / VT Compatibility
 
@@ -72,6 +76,7 @@ Legend:
 | ------------------------------------------ | ------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | VT100/VT220-style screen control           | ✅ Supported | Primary/alternate screen, cursor movement, erase/edit operations, scroll regions, tab stops, SGR, DA/DSR-style reports. |
 | VT420 conformance and 7-bit/8-bit controls | ✅ Supported | `DECSCL`, `S7C1T`, `S8C1T`, and VT100/VT200/VT400 switching behavior.                                                   |
+| DEC smooth scrolling (`?4`, `DECSCLM`)     | Unsupported  | The terminal ignores set/reset and reports the mode as unrecognized.                                                    |
 | DEC status lines                           | ✅ Supported | Host-writable status-line routing with visually distinct terminal rendering.                                            |
 | DEC character-set engine                   | ✅ Supported | NRC sets, DEC Technical, DEC Supplemental, 94/96 designation, GL/GR invocation, UTF-8 and raw 8-bit modes.              |
 | DRCS downloadable soft fonts               | ✅ Supported | `DECDLD` with bounded storage and render-path support.                                                                  |
@@ -112,7 +117,7 @@ Legend:
 | OSC 1337 inline images                               | ✅ Supported | Includes multipart image payloads.                                                                        |
 | OSC 1337 `ReportCellSize`                            | ✅ Supported | Used by image-aware tools to size output.                                                                 |
 | OSC 1337 `Capabilities` / `TERM_FEATURES`            | ✅ Supported | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
-| OSC 1337 current-directory / user-var style metadata | ✅ Supported | Safe metadata subset is accepted as untrusted annotation data.                                            |
+| OSC 1337 current-directory / user-var style metadata | Unsupported  | `CurrentDir` and `SetUserVar` are silently ignored. `OSC 7` sets working-directory metadata.              |
 | iTerm2 upload / download / silent file placement     | ❌ Unplanned | Host-triggered local file transfer is outside the trust model.                                            |
 | iTerm2 terminal chrome controls                      | ❌ Unplanned | Profile switching, focus stealing, cursor guides, attention effects, and similar trusted-UI manipulation. |
 | iTerm2 custom buttons                                | ❌ Unplanned | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
@@ -136,7 +141,10 @@ Legend:
 | OSC 633 shell integration                      | ✅ Supported | VS Code-compatible safe subset mapped into the prompt model.                                      |
 | Policy-filtered capability reporting           | ✅ Supported | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities. |
 | Glyph Protocol                                 | 🟦 Watching  | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
-| Light/dark mode notifications                  | 🟦 Watching  | Useful but fingerprinting-adjacent; would need coarse, configurable reporting.                    |
+| Light/dark mode reports                        | 🟦 Watching  | Neither `?2031` change notifications nor the `CSI ? 996 n` query is implemented.                  |
+| In-band resize and visibility reports          | Unsupported  | `?2048` resize notifications and `?2033` visibility reports.                                      |
+| Progress and program status                    | Unsupported  | `OSC 9;4` progress, `OSC 7501` program status, and iTerm2 `OSC 21337` session status.             |
+| Hierarchical context signalling                | Unsupported  | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Host-triggered desktop notifications           | ❌ Unplanned | Local attention and desktop integration should stay user-controlled.                              |
 | Host-driven tabs/windows/panes/session routing | ❌ Unplanned | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | ❌ Unplanned | Retroactive host styling makes spoofing and text ownership harder to reason about.                |

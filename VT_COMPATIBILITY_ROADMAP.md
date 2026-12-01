@@ -1,8 +1,8 @@
 # VT420/VT520/VT525 Coverage Roadmap
 
-This document tracks major DEC VT-family feature coverage in `term41`, based on
-the currently published VT420 and VT520/VT525 manuals. It records both
-implemented compatibility work and explicit non-goals.
+This document tracks major DEC VT-family feature coverage in `term41`, based on the currently
+published VT420 and VT520/VT525 manuals. It records implemented compatibility work, known gaps, and
+explicit non-goals.
 
 It is intentionally DEC-spec-focused. `term41` already implements a useful
 subset of VT220/VT420-style screen control plus modern xterm/kitty features.
@@ -36,11 +36,10 @@ distinct DEC terminal primitive.
 
 ### [x] 1. Full conformance-level and 7-bit / 8-bit control negotiation
 
-Missing or incomplete:
+Implemented:
 
 - [x] `DECSCL`
 - [x] `S7C1T` / `S8C1T`
-- [x] `DECSCLM` smooth/jump scroll
 - [x] complete VT-level switching behavior across VT100 / VT200 / VT400 modes
 
 Why it matters:
@@ -489,6 +488,21 @@ Decision:
 Security:
 
 - `LOW` to `MEDIUM`
+
+## Other Known DEC Gaps
+
+These gaps have no implementation commitment. See the
+[VT420 programming summary](https://vt100.net/docs/vt420-uu/chapter9.html) for DEC mode numbers and
+the [xterm control sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) for
+the graphics and locator sequences.
+
+| Feature                                                             | Current behavior                                                                  |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Smooth/jump scrolling (`DECSCLM`, `?4`)                             | Set/reset is ignored. `DECRQM` reports `0` (unrecognized).                        |
+| Cursor coupling (`DECHCCM` `?60`, `DECVCCM` `?61`, `DECPCCM` `?64`) | `?60` reports `4` (permanently reset). `?61` and `?64` report `0` (unrecognized). |
+| Sixel display mode (`DECSDM`, `?80`)                                | Sixel rendering works, but apps cannot select DEC sixel display mode.             |
+| ReGIS graphics                                                      | ReGIS control strings are ignored.                                                |
+| DEC locator reports (`DECELR`, `DECSLE`, `DECEFR`, `DECRQLP`)       | The locator protocol is not implemented. xterm mouse reporting is available.      |
 
 ## High-Risk Features And Non-Goals
 
