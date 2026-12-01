@@ -516,6 +516,20 @@ pub(crate) fn visible_row_cols(
     display_cols.min(row_paintable_cols(row) as u32)
 }
 
+/// Fill the right margin when there is not enough room for another column.
+pub(crate) fn cell_background_width(
+    left: f32,
+    cell_width: f32,
+    surface_width: f32,
+) -> f32 {
+    let remaining = surface_width - left;
+    if remaining < 2.0 * cell_width {
+        remaining.max(0.0)
+    } else {
+        cell_width
+    }
+}
+
 pub(crate) fn resolve_painted_cell(
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,

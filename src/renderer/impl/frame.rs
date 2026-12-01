@@ -183,17 +183,12 @@ pub(super) fn frame_layout(
     font_system: &FontSystem,
     tabs: &[TabInfo],
 ) -> FrameLayout {
-    let cell_w = font_system.cell_width as f32;
-    let cell_h = font_system.cell_height as f32;
-    FrameLayout {
-        cell_w,
-        cell_h,
-        baseline: font_system.baseline_offset(),
-        gutter_px: renderer.gutter_width_px(font_system.cell_width) as f32,
-        tab_bar_h: if tabs.is_empty() { 0.0 } else { cell_h },
-        terminal_y_offset: 0.0,
-        block_y_offset: 0.0,
-    }
+    FrameLayout::new(
+        font_system,
+        renderer.gutter_width_px(font_system.cell_width),
+        !tabs.is_empty(),
+        renderer.surface_config.height,
+    )
 }
 
 pub(super) fn build_image_geometry(
@@ -308,7 +303,12 @@ pub(super) fn build_render_geometry(
 ) -> RenderGeometry {
     let mut geometry = RenderGeometry::default();
     let cursor_state = cursor_state_from_snapshot(snap, command_editor);
-    let popup_clip = popup_clip(renderer, gutter_popup, layout);
+    let chrome_layout = FrameLayout {
+        cell_w: font_system.cell_width as f32,
+        cell_h: font_system.cell_height as f32,
+        ..*layout
+    };
+    let popup_clip = popup_clip(renderer, gutter_popup, &chrome_layout);
     let blink_off = (APP_START_TIME.get().unwrap().elapsed().as_millis() / 500) & 1 == 1;
     let rapid_blink_off = (APP_START_TIME.get().unwrap().elapsed().as_millis() / 250) & 1 == 1;
     let font_generation = font_system.font_generation();
@@ -455,7 +455,7 @@ pub(super) fn build_render_geometry(
         renderer,
         font_system,
         snap,
-        layout.tab_bar_h,
+        layout,
         &mut geometry.bg_vertices,
         &mut geometry.bg_indices,
         &mut geometry.fg,
@@ -466,7 +466,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             popup,
-            layout,
+            &chrome_layout,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -489,7 +489,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             toast,
-            layout,
+            &chrome_layout,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -501,7 +501,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             command_palette,
-            layout,
+            &chrome_layout,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -513,7 +513,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             history_deletion,
-            layout,
+            &chrome_layout,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -525,7 +525,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             modal,
-            layout,
+            &chrome_layout,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -537,7 +537,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             modal,
-            layout,
+            &chrome_layout,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -583,8 +583,8 @@ pub(super) fn build_render_geometry(
             font_system,
             popup,
             layout.gutter_px,
-            layout.cell_w,
-            layout.cell_h,
+            chrome_layout.cell_w,
+            chrome_layout.cell_h,
             layout.tab_bar_h,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
@@ -729,6 +729,11 @@ pub(super) fn append_row_geometry(
                     &mut geometry.bg.indices,
                 );
             }
+            let right = x + crate::renderer::paint::cell_background_width(
+                x,
+                effective_cell_w,
+                renderer.surface_config.width as f32,
+            );
             let bi = geometry.bg.vertices.len() as u32;
             geometry.bg.vertices.extend_from_slice(&[
                 BgVertex {
@@ -736,7 +741,7 @@ pub(super) fn append_row_geometry(
                     color: bg_color,
                 },
                 BgVertex {
-                    pos: [x + effective_cell_w, y],
+                    pos: [right, y],
                     color: bg_color,
                 },
                 BgVertex {
@@ -744,7 +749,7 @@ pub(super) fn append_row_geometry(
                     color: bg_color,
                 },
                 BgVertex {
-                    pos: [x + effective_cell_w, y + layout.cell_h],
+                    pos: [right, y + layout.cell_h],
                     color: bg_color,
                 },
             ]);

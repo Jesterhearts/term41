@@ -280,13 +280,17 @@ fn selection_autoscroll_direction(
     mouse_y: f64,
     cell_height: u32,
     viewport_rows: u32,
+    window_height: u32,
 ) -> Option<SelectionAutoscroll> {
     if cell_height == 0 || viewport_rows == 0 {
         return None;
     }
 
-    let cell_height = cell_height as f64;
-    let terminal_top = cell_height;
+    let terminal_top = f64::from(cell_height);
+    let cell_height = f64::from(fitted_cell_pitch(
+        window_height.saturating_sub(cell_height),
+        cell_height,
+    ));
     let terminal_bottom = terminal_top + viewport_rows as f64 * cell_height;
     let top_edge = terminal_top + cell_height;
     let bottom_edge = terminal_bottom - cell_height;
@@ -314,6 +318,28 @@ fn selection_copy_source(
     }
 }
 
+/// Keep the number of whole font cells and share leftover pixels between them.
+fn fitted_cell_pitch(
+    available: u32,
+    nominal: u32,
+) -> f32 {
+    let count = available / nominal.max(1);
+    if count == 0 {
+        nominal.max(1) as f32
+    } else {
+        available as f32 / count as f32
+    }
+}
+
+/// Mouse protocols use the integer cell dimensions reported to the terminal.
+fn font_grid_pixel(
+    pixel: u32,
+    pitch: f32,
+    nominal: u32,
+) -> u32 {
+    ((pixel as f64 + 0.5) * f64::from(nominal) / f64::from(pitch)) as u32
+}
+
 fn mouse_report_position_from_pixels(
     raw_x: u32,
     raw_y: u32,
@@ -323,16 +349,17 @@ fn mouse_report_position_from_pixels(
     cols: u32,
     rows: u32,
     terminal_row_offset: u32,
+    window_height: u32,
 ) -> MouseReportPosition {
     let cell_w = cell_w.max(1);
     let cell_h = cell_h.max(1);
     let cols = cols.max(1);
     let rows = rows.max(1);
+    let pitch_y = fitted_cell_pitch(window_height.saturating_sub(cell_h), cell_h);
     let pixel_x = raw_x
         .saturating_sub(gutter_w)
         .min(cols.saturating_mul(cell_w).saturating_sub(1));
-    let pixel_y = raw_y
-        .saturating_sub(cell_h)
+    let pixel_y = font_grid_pixel(raw_y.saturating_sub(cell_h), pitch_y, cell_h)
         .saturating_add(terminal_row_offset.saturating_mul(cell_h))
         .min(rows.saturating_mul(cell_h).saturating_sub(1));
 

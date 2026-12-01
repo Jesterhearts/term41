@@ -9,7 +9,7 @@ pub(in crate::renderer::r#impl) fn render_search_bar(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
-    y_offset: f32,
+    layout: &FrameLayout,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -18,8 +18,8 @@ pub(in crate::renderer::r#impl) fn render_search_bar(
         return;
     };
 
-    let cell_w = font_system.cell_width as f32;
-    let cell_h = font_system.cell_height as f32;
+    let cell_w = layout.cell_w;
+    let cell_h = layout.cell_h;
     let baseline = font_system.baseline_offset();
     let cols = snap.viewport_cols;
     let rows = snap.viewport_rows;
@@ -54,8 +54,8 @@ pub(in crate::renderer::r#impl) fn render_search_bar(
     let caret_col = (prompt_len + search.query.chars().count() as u32).min(cols - 1);
 
     // Bar background: a dark opaque strip across the last row.
-    let bar_y = (rows - 1) as f32 * cell_h + y_offset;
-    let bar_w = cols as f32 * cell_w;
+    let bar_y = (rows - 1) as f32 * cell_h + layout.tab_bar_h;
+    let bar_w = renderer.surface_config.width as f32;
     let bar_bg = pack_color(&palette::Srgb::new(24, 24, 32), 255);
     let bi = bg_vertices.len() as u32;
     bg_vertices.extend_from_slice(&[

@@ -20,6 +20,33 @@ pub(in crate::renderer) struct ClipRect {
     pub(in crate::renderer) bottom: f32,
 }
 
+impl FrameLayout {
+    pub(in crate::renderer) fn new(
+        fonts: &font41::FontSystem,
+        gutter: u32,
+        tab_bar_visible: bool,
+        window_height: u32,
+    ) -> Self {
+        let tab_bar = if tab_bar_visible {
+            fonts.cell_height
+        } else {
+            0
+        };
+        Self {
+            cell_w: fonts.cell_width as f32,
+            cell_h: crate::fitted_cell_pitch(
+                window_height.saturating_sub(tab_bar),
+                fonts.cell_height,
+            ),
+            baseline: fonts.baseline_offset(),
+            gutter_px: gutter as f32,
+            tab_bar_h: tab_bar as f32,
+            terminal_y_offset: 0.0,
+            block_y_offset: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct CommandCompletionLayout {
     pub(in crate::renderer) x: f32,

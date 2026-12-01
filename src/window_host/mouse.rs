@@ -1330,7 +1330,17 @@ pub(crate) fn mouse_report_position_at(
     let terminal = target.terminal.lock();
     let cols = terminal.viewport().cols.max(1);
     let rows = terminal.viewport().rows.max(1);
-    mouse_report_position_from_pixels(raw_x, raw_y, cell_w, cell_h, gutter_w, cols, rows, 0)
+    mouse_report_position_from_pixels(
+        raw_x,
+        raw_y,
+        cell_w,
+        cell_h,
+        gutter_w,
+        cols,
+        rows,
+        0,
+        host.metrics.window_size.1,
+    )
 }
 
 pub(crate) fn app_mouse_report_position_at(

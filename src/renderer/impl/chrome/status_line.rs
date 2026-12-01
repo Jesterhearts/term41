@@ -15,7 +15,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let y = snapshot_row_y(row, snap, layout);
     let border = pack_color(&snap.palette.status_line_fg, 255);
     let left = 0.0;
-    let width = layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w;
+    let width = renderer.surface_config.width as f32;
     let thickness = 1.0_f32.max((layout.cell_h * 0.04).round());
     push_rect(left, y, width, thickness, border, bg_vertices, bg_indices);
     push_rect(

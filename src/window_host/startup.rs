@@ -970,7 +970,12 @@ pub(crate) fn current_selection_autoscroll_direction(
     let terminal = target.terminal.lock();
     terminal.selection()?;
     let viewport_rows = terminal.viewport().rows;
-    selection_autoscroll_direction(mouse_y, cell_height, viewport_rows)
+    selection_autoscroll_direction(
+        mouse_y,
+        cell_height,
+        viewport_rows,
+        host.metrics.window_size.1,
+    )
 }
 
 pub(crate) fn refresh_selection_autoscroll_direction(

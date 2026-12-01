@@ -222,7 +222,12 @@ impl StartupPresenter {
             0
         };
         let command_editor = visible_command_editor(command_editor, &snap);
-        let mut layout = startup_frame_layout(&self.font_system, gutter_w, !tabs.is_empty());
+        let mut layout = FrameLayout::new(
+            &self.font_system,
+            gutter_w as u32,
+            !tabs.is_empty(),
+            size.height,
+        );
         apply_terminal_layout_offsets(&mut layout, &snap);
 
         if self.last_tab.replace(tab_id) != Some(tab_id) {
@@ -276,13 +281,18 @@ impl StartupPresenter {
             if row_hidden_by_sticky_prompt(row, &frame.snap, &layout) {
                 continue;
             }
-            let y = snapshot_row_y(row_idx, &frame.snap, &layout).round() as i32;
+            let row_top = snapshot_row_y(row_idx, &frame.snap, &layout);
+            let (y, row_height) = pixel_span(row_top, row_top + layout.cell_h);
             if y >= height as i32 {
                 break;
             }
 
             let is_double_wide = !matches!(row.line_attr, LineAttr::Normal);
-            let effective_cell_w = if is_double_wide { cell_w * 2 } else { cell_w };
+            let effective_cell_w = if is_double_wide {
+                layout.cell_w * 2.0
+            } else {
+                layout.cell_w
+            };
             let visible_cols = visible_row_cols(&frame.snap, row);
 
             paint_row_backgrounds(
@@ -294,7 +304,7 @@ impl StartupPresenter {
                 row_idx,
                 y,
                 effective_cell_w,
-                cell_h,
+                row_height,
                 gutter_w,
                 block_cursor,
                 self.background.is_some(),
@@ -327,17 +337,17 @@ impl StartupPresenter {
                 }
 
                 let scale_x = if is_double_wide { 2.0 } else { 1.0 };
-                let gx = glyph.col as f32 * effective_cell_w as f32
+                let gx = glyph.col as f32 * effective_cell_w
                     + raster.bearing_x as f32 * scale_x
                     + glyph.x_offset * scale_x;
                 let gx = gx + gutter_w as f32;
-                let gy = y as f32 + baseline - raster.bearing_y as f32 - glyph.y_offset;
+                let gy = row_top + baseline - raster.bearing_y as f32 - glyph.y_offset;
                 blit_glyph(
                     buffer.as_mut(),
                     width,
                     height,
-                    gx.round() as i32,
-                    gy.round() as i32,
+                    gx.floor() as i32,
+                    gy.floor() as i32,
                     &raster,
                     glyph.fg,
                 );
@@ -482,24 +492,6 @@ fn startup_cached_row_count(snap: &TermSnapshot) -> usize {
         .map(|row| row.screen_row as usize + 1)
         .max()
         .unwrap_or(0)
-}
-
-fn startup_frame_layout(
-    font_system: &FontSystem,
-    gutter_w: i32,
-    tab_bar_visible: bool,
-) -> FrameLayout {
-    let cell_w = font_system.cell_width as f32;
-    let cell_h = font_system.cell_height as f32;
-    FrameLayout {
-        cell_w,
-        cell_h,
-        baseline: font_system.baseline_offset(),
-        gutter_px: gutter_w as f32,
-        tab_bar_h: if tab_bar_visible { cell_h } else { 0.0 },
-        terminal_y_offset: 0.0,
-        block_y_offset: 0.0,
-    }
 }
 
 fn blank_startup_row(
@@ -981,6 +973,17 @@ fn paint_shaped_label(
     }
 }
 
+/// Match the GPU's coverage rule: a pixel belongs to the span containing its
+/// center.
+fn pixel_span(
+    start: f32,
+    end: f32,
+) -> (i32, i32) {
+    let first = (start - 0.5).ceil() as i32;
+    let limit = (end - 0.5).ceil() as i32;
+    (first, limit - first)
+}
+
 fn paint_row_backgrounds(
     buffer: &mut [u32],
     width: usize,
@@ -989,22 +992,17 @@ fn paint_row_backgrounds(
     row: &RowSnapshot,
     row_idx: u32,
     y: i32,
-    cell_w: i32,
+    cell_w: f32,
     cell_h: i32,
     gutter_w: i32,
     block_cursor: Option<(u32, u32)>,
     has_background_image: bool,
 ) {
-    for col in 0..row.attrs.len() {
-        let x = gutter_w + col as i32 * cell_w;
-        let painted = resolve_painted_cell(
-            snap,
-            row,
-            row_idx,
-            col as u32,
-            block_cursor,
-            has_background_image,
-        );
+    for col in 0..visible_row_cols(snap, row) {
+        let x = gutter_w + (col as f32 * cell_w) as i32;
+        let width_px = super::paint::cell_background_width(x as f32, cell_w, width as f32) as i32;
+        let painted =
+            resolve_painted_cell(snap, row, row_idx, col, block_cursor, has_background_image);
         if let Some(bg) = painted.fill_bg {
             if col == 0
                 && gutter_w > 0
@@ -1022,7 +1020,7 @@ fn paint_row_backgrounds(
                     pack_rgb(gutter_bg),
                 );
             }
-            fill_rect(buffer, width, height, x, y, cell_w, cell_h, pack_rgb(bg));
+            fill_rect(buffer, width, height, x, y, width_px, cell_h, pack_rgb(bg));
         }
     }
 }
@@ -1133,11 +1131,11 @@ fn paint_status_line_chrome(
     let Some(row) = snap.status_line_row else {
         return;
     };
-    let y = snapshot_row_y(row, snap, layout).round() as i32;
+    let top = snapshot_row_y(row, snap, layout);
+    let (y, cell_h) = pixel_span(top, top + layout.cell_h);
     let color = pack_rgb(snap.palette.status_line_fg);
     let gutter_w = layout.gutter_px.round() as i32;
-    let cell_h = layout.cell_h.round() as i32;
-    let total_w = gutter_w + snap.viewport_cols as i32 * font_system.cell_width as i32;
+    let total_w = width as i32;
     fill_rect(buffer, width, height, 0, y, total_w, 1, color);
     fill_rect(buffer, width, height, 0, y + cell_h - 1, total_w, 1, color);
     fill_rect(buffer, width, height, 0, y, 1, cell_h, color);
@@ -1370,14 +1368,10 @@ fn paint_cursor_overlay(
         return;
     };
     let color = pack_rgb(snap.palette.cursor.unwrap_or(snap.palette.fg));
-    let cell_w = layout.cell_w.round() as i32;
-    let cell_h = layout.cell_h.round() as i32;
-    let x = gutter_w + col as i32 * cell_w;
-    let y = (row as f32 * layout.cell_h
-        + layout.tab_bar_h
-        + layout.terminal_y_offset
-        + layout.block_y_offset)
-        .round() as i32;
+    let (left, cell_w) = pixel_span(col as f32 * layout.cell_w, (col + 1) as f32 * layout.cell_w);
+    let x = gutter_w + left;
+    let top = snapshot_row_y(row, snap, layout);
+    let (y, cell_h) = pixel_span(top, top + layout.cell_h);
 
     match cursor_shape {
         CursorShape::Block => {}
@@ -1640,6 +1634,32 @@ fn pack_rgb(color: Srgb<u8>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_with_same_column_count_paints_the_extra_pixel() {
+        let mut snap = test_snapshot(2, 1, &[0]);
+        snap.rows[0].bg[0] = Srgb::new(255, 0, 0);
+        snap.rows[0].bg[1] = Srgb::new(0, 0, 255);
+        for width in [8, 9, 10, 11] {
+            let mut buffer = vec![0; width];
+            paint_row_backgrounds(
+                &mut buffer,
+                width,
+                1,
+                &snap,
+                &snap.rows[0],
+                0,
+                0,
+                4.0,
+                1,
+                0,
+                None,
+                false,
+            );
+            assert_eq!(&buffer[..4], &[0xff0000; 4]);
+            assert!(buffer[4..].iter().all(|pixel| *pixel == 0x0000ff));
+        }
+    }
 
     #[test]
     fn blink_phase_toggles_on_half_period_boundaries() {

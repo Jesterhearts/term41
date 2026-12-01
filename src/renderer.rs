@@ -570,19 +570,21 @@ impl RenderHost {
             return;
         };
 
-        let cell_w = self.font_system.cell_width as f32;
-        let cell_h = self.font_system.cell_height as f32;
         let gutter_px = self
             .renderer
             .as_ref()
             .map(|r| r.gutter_width_px(self.font_system.cell_width))
-            .unwrap_or(0) as f32;
-        let tab_bar_h = if self.tab_bar_visible() { cell_h } else { 0.0 };
-
-        // Place the area at the row *below* the cursor so the popup doesn't
-        // cover the cell the user is about to type into.
-        let x = cursor_col as f32 * cell_w + gutter_px;
-        let y = cursor_row as f32 * cell_h + tab_bar_h;
+            .unwrap_or(0);
+        let layout = r#impl::FrameLayout::new(
+            &self.font_system,
+            gutter_px,
+            self.tab_bar_visible(),
+            self.window_size.1,
+        );
+        let cell_w = layout.cell_w;
+        let cell_h = layout.cell_h;
+        let x = cursor_col as f32 * cell_w + layout.gutter_px;
+        let y = cursor_row as f32 * cell_h + layout.tab_bar_h;
 
         let new_area = (x, y, cell_w, cell_h);
         if self.ime_cursor_area == Some(new_area) {
