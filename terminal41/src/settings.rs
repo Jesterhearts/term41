@@ -16,6 +16,7 @@ use crate::dynamic_color::RuntimeColorOverrides;
 use crate::dynamic_color::runtime_palette;
 use crate::feature;
 use crate::lifecycle_ops;
+use crate::report::write_color_scheme_report;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 
@@ -50,7 +51,8 @@ impl<'a> From<&'a config41::Config> for RuntimeSettings<'a> {
 
 impl crate::Terminal {
     /// Apply terminal settings atomically with respect to snapshot
-    /// invalidation.
+    /// invalidation. Queue any subscribed palette update for the terminal
+    /// thread.
     pub fn apply_settings(
         &mut self,
         settings: RuntimeSettings<'_>,
@@ -78,6 +80,8 @@ impl crate::Terminal {
         );
         set_feature_permissions(&mut self.protocol, settings.permissions.clone());
         set_terminal_limits(&mut self.protocol, settings.limits);
+        let report_palette_change =
+            self.modes.color_scheme_reporting && &self.base_palette != settings.palette;
         set_palette(
             &mut self.active,
             &mut self.stash,
@@ -87,6 +91,13 @@ impl crate::Terminal {
             &self.runtime_colors,
             settings.palette.clone(),
         );
+        if report_palette_change {
+            write_color_scheme_report(
+                &mut self.pending_color_scheme_reports,
+                self.modes.c1_mode,
+                self.base_palette.bg,
+            );
+        }
         self.invalidate_snapshot_rows();
     }
 

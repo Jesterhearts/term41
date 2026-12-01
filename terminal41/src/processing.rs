@@ -11,6 +11,14 @@ use crate::dispatch;
 use crate::host;
 use crate::io;
 
+pub(crate) fn drain_host_reports(
+    terminal: &mut Terminal,
+    out: &mut Vec<u8>,
+) {
+    out.append(&mut terminal.pending_resize_report);
+    out.append(&mut terminal.pending_color_scheme_reports);
+}
+
 /// Effects produced by host-originated input routed back toward the PTY.
 #[derive(Debug, Default)]
 pub struct HostInputEffects {
@@ -204,11 +212,9 @@ impl TerminalProcessor {
         let popped_before = terminal.active.grid.total_popped;
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let mut effects = TerminalEffects::default();
-        // A committed host resize precedes the PTY output in this batch,
-        // including any command that disables future resize reports.
-        effects
-            .host_bytes
-            .append(&mut terminal.pending_resize_report);
+        // Committed host changes precede the commands in this PTY batch,
+        // including commands that disable future reports.
+        drain_host_reports(terminal, &mut effects.host_bytes);
         let mut inputs = vec![FrameInput::Borrowed {
             bytes: data,
             offset: 0,

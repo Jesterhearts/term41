@@ -1,6 +1,7 @@
 use config41::CursorShape;
 use config41::FeaturePermissions;
 use config41::PermissionPolicy;
+use palette::Srgb;
 use vte_mode41::C1Mode;
 use vte_mode41::ConformanceLevel;
 
@@ -55,6 +56,18 @@ impl TextAreaSize {
             format_args!("48;{rows};{cols};{height_px};{width_px}t"),
         );
     }
+}
+
+pub(crate) fn write_color_scheme_report(
+    out: &mut Vec<u8>,
+    c1_mode: C1Mode,
+    background: Srgb<u8>,
+) {
+    let luma = 299 * u32::from(background.red)
+        + 587 * u32::from(background.green)
+        + 114 * u32::from(background.blue);
+    let scheme = if luma < 128_000 { 1 } else { 2 };
+    conformance::write_csi(out, c1_mode, format_args!("?997;{scheme}n"));
 }
 
 pub(crate) fn handle_decrqss(

@@ -20,7 +20,7 @@ pub const fn default_bg() -> Srgb<u8> {
 /// cursor colors, and selection colors. Built from the `[colors]` config
 /// section (Rio palette format), falling back to the hardcoded defaults
 /// for any value not overridden.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColorPalette {
     /// Default foreground (SGR 39 / row clear).
     pub fg: Srgb<u8>,

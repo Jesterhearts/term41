@@ -71,6 +71,10 @@ pub struct Terminal {
     /// A burst of resizes can replace this report before the thread wakes.
     pub(crate) pending_resize_report: Vec<u8>,
 
+    /// Configured palette change reports awaiting delivery by the terminal
+    /// thread.
+    pub(crate) pending_color_scheme_reports: Vec<u8>,
+
     /// Active text selection, if any. Positions use absolute row indices so
     /// the selection stays locked to content across scrollback trimming.
     pub(crate) selection: Option<Selection>,
@@ -228,6 +232,7 @@ impl Terminal {
             clipboard: Clipboard::new(),
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
+            pending_color_scheme_reports: Vec::new(),
             selection: None,
             search: SearchState::new(),
             hyperlinks: HyperlinkRegistry::new(),

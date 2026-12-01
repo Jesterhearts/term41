@@ -1217,6 +1217,61 @@ mod integration_tests {
     }
 
     #[test]
+    fn color_scheme_query_uses_configured_background() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[996n\x1b[?996n");
+        assert_eq!(term.take_pending_output(), b"\x1b[?997;1n");
+
+        let mut config = config41::Config::default();
+        config.palette.bg = palette::Srgb::new(240, 240, 240);
+        term.apply_settings(settings::RuntimeSettings::from(&config));
+        term.process(b"\x1b G\x1b[?996n");
+        assert_eq!(term.take_pending_output(), b"\x9b?997;2n");
+    }
+
+    #[test]
+    fn color_scheme_reporting_mode_can_be_queried_saved_and_reset() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2031$p\x1b[?2031h\x1b[?2031$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2031;2$y\x1b[?2031;1$y");
+
+        term.process(b"\x1b[?2031s\x1b[?2031l\x1b[?2031$p\x1b[?2031r\x1b[?2031$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2031;2$y\x1b[?2031;1$y");
+
+        term.process(b"\x1bc\x1b[?2031$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2031;2$y");
+    }
+
+    #[test]
+    fn color_scheme_reports_configured_palette_changes_only_while_subscribed() {
+        let mut term = TestTerm::new_80x24();
+        let mut config = config41::Config::default();
+        config.palette.bg = palette::Srgb::new(240, 240, 240);
+        term.apply_settings(settings::RuntimeSettings::from(&config));
+        term.process(b"\x1b[?2031h");
+        assert!(term.take_pending_output().is_empty());
+
+        term.process(b"\x1b]11;#000000\x1b\\\x1b[?996n\x1b]111\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b[?997;2n");
+
+        config.palette.ansi[1] = palette::Srgb::new(100, 0, 0);
+        term.apply_settings(settings::RuntimeSettings::from(&config));
+        term.apply_settings(settings::RuntimeSettings::from(&config));
+        term.process(b"");
+        assert_eq!(term.take_pending_output(), b"\x1b[?997;2n");
+
+        config.palette.bg = palette::Srgb::new(0, 0, 0);
+        term.apply_settings(settings::RuntimeSettings::from(&config));
+        term.process(b"\x1b[?2031l\x1b[?2031$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?997;1n\x1b[?2031;2$y");
+
+        config.palette.bg = palette::Srgb::new(240, 240, 240);
+        term.apply_settings(settings::RuntimeSettings::from(&config));
+        term.process(b"");
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
     fn in_band_resize_reports_on_every_enable_and_resets() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2048$p\x1b[?2048;2004h\x1b[?2048$p\x1b[?2048h");

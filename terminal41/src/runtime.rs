@@ -15,6 +15,7 @@ use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::TerminalProcessor;
+use crate::processing::drain_host_reports;
 use crate::publish_terminal_snapshot;
 
 pub(crate) const TERMINAL_BATCH_TIME_BUDGET: std::time::Duration =
@@ -61,20 +62,16 @@ pub(crate) fn run_terminal_thread(
             deliver_effects(batch_effects);
         }
 
-        let (synchronize_start, resize_report) = {
+        let mut host_effects = TerminalEffects::default();
+        let synchronize_start = {
             let mut terminal = terminal.lock();
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
-            // A resize can wake the thread without any new PTY output.
-            (
-                terminal.modes.synchronized_update_since,
-                std::mem::take(&mut terminal.pending_resize_report),
-            )
+            // Host changes can wake the thread without any new PTY output.
+            drain_host_reports(&mut terminal, &mut host_effects.host_bytes);
+            terminal.modes.synchronized_update_since
         };
-        if !resize_report.is_empty() {
-            deliver_effects(TerminalEffects {
-                host_bytes: resize_report,
-                ..TerminalEffects::default()
-            });
+        if !host_effects.is_empty() {
+            deliver_effects(host_effects);
         }
 
         if let Some(request_redraw) = startup_redraw.as_ref() {

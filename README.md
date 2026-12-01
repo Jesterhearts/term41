@@ -143,7 +143,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | OSC 633 shell integration                      | ✅ Supported | VS Code-compatible safe subset mapped into the prompt model.                                      |
 | Policy-filtered capability reporting           | ✅ Supported | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities. |
 | Glyph Protocol                                 | 🟦 Watching  | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
-| Light/dark mode reports                        | 🟦 Watching  | Neither `?2031` change notifications nor the `CSI ? 996 n` query is implemented.                  |
+| Light/dark mode reports                        | Supported    | `CSI ? 996 n` queries the preference; mode `?2031` subscribes to configured palette changes.      |
 | In-band resize and visibility reports          | Unsupported  | `?2048` resize notifications and `?2033` visibility reports.                                      |
 | Progress and program status                    | Supported    | `OSC 9;4` progress and `OSC 7501` program status appear in each tab header.                       |
 | Hierarchical context signalling                | Unsupported  | `OSC 3008` context markers emitted by systemd tools.                                              |

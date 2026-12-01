@@ -68,26 +68,14 @@ Decision:
 
 ### Light/Dark Mode Notifications
 
-Status:
+Status: `Supported`
 
-- `Watch`
+`term41` implements Contour's [palette-preference protocol][color-scheme]. `CSI ? 996 n` reports
+dark (`CSI ? 997 ; 1 n`) or light (`CSI ? 997 ; 2 n`) based on the configured background color.
 
-Why:
-
-- Contour's [palette-preference protocol][color-scheme] exposes a coarse light/dark preference so
-  TUIs can adapt colors. Kitty and Ghostty also implement it. `term41` does not implement the
-  `CSI ? 996 n` query or `?2031` change notifications.
-- This is useful, but it is also environment fingerprinting.
-
-Potential scope:
-
-- Provide a coarse light/dark report only.
-- Make the value user-configurable and optionally fixed.
-- Do not expose detailed desktop theme names or platform settings.
-
-Security:
-
-- `LOW` to `MEDIUM`
+Apps can send `CSI ? 2031 h` to receive the same report when a config reload changes the palette,
+even if the preference stays the same. `CSI ? 2031 l` turns off those reports. App-issued color
+overrides leave the preference unchanged.
 
 ### Kitty Text Sizing Protocol
 

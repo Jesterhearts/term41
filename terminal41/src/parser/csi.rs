@@ -33,6 +33,7 @@ use crate::parser::sync_screen_erase_defaults;
 use crate::parser::valid_page_lines;
 use crate::parser::valid_screen_lines;
 use crate::parser::write::repeat_main_cell;
+use crate::report::write_color_scheme_report;
 use crate::screen;
 use crate::screen::ActiveDisplay;
 use crate::screen::grid;
@@ -1163,6 +1164,8 @@ pub(crate) fn csi_apply(
             } else if selector == 25 && feature_permissions.udks.allow() {
                 let status = if udks.locked() { 20 } else { 21 };
                 conformance::write_csi(pending_output, modes.c1_mode, format_args!("?{status}n"));
+            } else if selector == 996 {
+                write_color_scheme_report(pending_output, modes.c1_mode, base_palette.bg);
             }
         }
         ParsedCsiAction::QueryPrivateMode { mode: ps } => {
