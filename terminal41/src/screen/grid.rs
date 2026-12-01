@@ -95,6 +95,34 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// Back the viewport's implicit blank rows and return its starting index.
+    fn ensure_viewport_rows(
+        &mut self,
+        viewport: &Viewport,
+    ) -> usize {
+        let top = viewport.top_index(self.rows.len());
+        self.ensure_row_count(top + viewport.rows as usize, viewport.cols);
+        top
+    }
+
+    /// Back missing rows with blanks without moving existing rows or trimming
+    /// history.
+    pub(super) fn ensure_row_count(
+        &mut self,
+        rows: usize,
+        cols: u32,
+    ) {
+        while self.rows.len() < rows {
+            self.rows.push_back(Row::new_styled(
+                cols,
+                self.default_fg,
+                self.default_fg_source,
+                self.default_bg,
+                self.default_bg_source,
+            ));
+        }
+    }
+
     /// Number of rows currently above the visible viewport.
     pub fn scrollback_len(
         &self,

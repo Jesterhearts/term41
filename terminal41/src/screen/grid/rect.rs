@@ -30,7 +30,7 @@ pub(crate) fn fill_rect(
     underline_color: Option<Srgb<u8>>,
     underline_index: ColorSource,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let left = left as usize;
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
@@ -59,7 +59,7 @@ pub(crate) fn erase_rect(
     bottom: u32,
     right: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let left = left as usize;
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
@@ -90,7 +90,7 @@ pub(crate) fn erase_rect_selective(
     bottom: u32,
     right: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let left = left as usize;
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
@@ -123,8 +123,8 @@ pub(crate) fn copy_rect(
     dst_left: u32,
     dst_viewport: &Viewport,
 ) {
-    let src_first_visible = src_viewport.top_index(grid.rows.len());
-    let dst_first_visible = dst_viewport.top_index(grid.rows.len());
+    let src_first_visible = grid.ensure_viewport_rows(src_viewport);
+    let dst_first_visible = grid.ensure_viewport_rows(dst_viewport);
     let src_rows = src_viewport.rows as usize;
     let src_cols = src_viewport.cols as usize;
     let dst_rows = dst_viewport.rows as usize;
@@ -162,7 +162,7 @@ pub(crate) fn change_attrs_rect(
     sgr_params: &[u16],
     extent: AttrChangeExtent,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    let first_visible = grid.ensure_viewport_rows(viewport);
     match extent {
         AttrChangeExtent::Rectangle => {
             let left = left as usize;
@@ -203,7 +203,7 @@ pub(crate) fn reverse_attrs_rect(
     sgr_params: &[u16],
     extent: AttrChangeExtent,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    let first_visible = grid.ensure_viewport_rows(viewport);
     match extent {
         AttrChangeExtent::Rectangle => {
             let left = left as usize;

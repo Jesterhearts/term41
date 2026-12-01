@@ -1092,22 +1092,6 @@ fn reset_alt_entry_state(screen: &mut Screen) {
     screen.last_char = None;
 }
 
-pub(super) fn ensure_visible_rows(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    let required_rows = screen_viewport(screen, viewport).top + viewport.rows as usize;
-    while screen.grid.rows.len() < required_rows {
-        screen.grid.rows.push_back(Row::new_styled(
-            viewport.cols,
-            screen.grid.default_fg,
-            screen.grid.default_fg_source,
-            screen.grid.default_bg,
-            screen.grid.default_bg_source,
-        ));
-    }
-}
-
 pub(super) fn ensure_cursor_row_exists(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1154,7 +1138,10 @@ fn switch_screen(
     std::mem::swap(active, stash);
     *on_alt = target_alt;
     viewport.rows = total_rows.saturating_sub(status_line_rows(active));
-    ensure_visible_rows(active, viewport);
+    let view = screen_viewport(active, viewport);
+    active
+        .grid
+        .ensure_row_count(view.top + view.rows as usize, view.cols);
     // Incoming screen's offset is preserved; most apps don't care, and it
     // gives primary back its scroll position on 1049l if the user had
     // scrolled back before the app hijacked the terminal.
@@ -1342,6 +1329,8 @@ fn reflow_command_blocks(
 
 #[cfg(test)]
 mod integration_tests {
+    use font41::attrs::CellAttrs;
+
     use super::StatusDisplayKind;
     use crate::MouseTracking;
     use crate::Terminal;
@@ -1796,6 +1785,133 @@ mod integration_tests {
         assert_eq!(grid_row_text(&term, 0), "A    ");
         assert_eq!(grid_row_text(&term, 1), "B    ");
         assert_eq!(term.active.cursor.row, 1);
+    }
+
+    #[test]
+    fn csi_horizontal_edits_after_resize() {
+        let cases: &[(&[u8], &str, &str)] = &[
+            (b"\x1b[1 @", "BCDE ", "GHIJ "),
+            (b"\x1b[1 A", " ABCD", " FGHI"),
+            (b"\x1b[1'}", " ABCD", " FGHI"),
+            (b"\x1b[1'~", "BCDE ", "GHIJ "),
+        ];
+        for &(command, first, second) in cases {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"ABCDE\r\nFGHIJ");
+            term.resize(5, 5);
+            term.process(b"\x1b[H");
+            term.process(command);
+
+            assert_eq!(visible_row_text(&term, 0), first, "{command:?}");
+            assert_eq!(visible_row_text(&term, 1), second, "{command:?}");
+            assert_eq!(visible_row_text(&term, 4), "     ", "{command:?}");
+            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        }
+    }
+
+    #[test]
+    fn csi_line_edits_with_horizontal_margins_after_resize() {
+        let cases: &[(&[u8], [&str; 3])] = &[
+            (b"\x1b[M", ["AGHIE", "F   J", "     "]),
+            (b"\x1b[L", ["A   E", "FBCDJ", " GHI "]),
+            (b"\x1b[5M", ["A   E", "F   J", "     "]),
+        ];
+        for &(command, expected_rows) in cases {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"ABCDE\r\nFGHIJ");
+            term.resize(5, 5);
+            term.process(b"\x1b[?69h\x1b[2;4s\x1b[H");
+            term.process(command);
+
+            for (row, expected) in expected_rows.into_iter().enumerate() {
+                assert_eq!(visible_row_text(&term, row as u32), expected, "{command:?}");
+            }
+            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        }
+    }
+
+    #[test]
+    fn csi_line_edits_with_horizontal_margins_use_active_page() {
+        let mut term = TestTerm::new(5, 5, 100, 16, 8);
+        term.process(b"12345\x1b[1UABCDE\r\nFGHIJ");
+        term.process(b"\x1b[?69h\x1b[2;4s\x1b[H\x1b[M");
+
+        assert_eq!(visible_row_text(&term, 0), "AGHIE");
+        assert_eq!(visible_row_text(&term, 1), "F   J");
+
+        term.process(b"\x1b[1V");
+        assert_eq!(visible_row_text(&term, 0), "12345");
+    }
+
+    #[test]
+    fn csi_rectangular_edits_after_resize() {
+        let cases: &[(&[u8], &str, &str)] = &[
+            (b"\x1b[1;1;5;2$z", "  CDE", "     "),
+            (b"\x1b[1;1;5;2${", "  CDE", "     "),
+            (b"\x1b[1;1;5;2;88$x", "XXCDE", "XX   "),
+            (b"\x1b[1;1;1;5;1;5;1;1$v", "ABCDE", "ABCDE"),
+            (b"\x1b[5;1;5;2;1;1;1;1$v", "  CDE", "     "),
+        ];
+        for &(command, first, last) in cases {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"ABCDE\r\nFGHIJ");
+            term.resize(5, 5);
+            term.process(command);
+
+            assert_eq!(visible_row_text(&term, 0), first, "{command:?}");
+            assert_eq!(visible_row_text(&term, 4), last, "{command:?}");
+            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        }
+    }
+
+    #[test]
+    fn csi_rectangular_attribute_edits_after_resize() {
+        for extent in [1, 2] {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"ABCDE\r\nFGHIJ");
+            term.resize(5, 5);
+            term.process(format!("\x1b[{extent}*x\x1b[1;1;5;2;1$r").as_bytes());
+
+            assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+            assert_eq!(
+                term.visible_row(4).attrs[0].contains(CellAttrs::BOLD),
+                extent == 2
+            );
+            term.process(b"\x1b[1;1;5;2;1$t");
+
+            assert!(!term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+            assert!(!term.visible_row(4).attrs[0].contains(CellAttrs::BOLD));
+            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        }
+    }
+
+    #[test]
+    fn csi_scroll_up_after_resize_preserves_ejected_row() {
+        let mut term = TestTerm::new(5, 3, 100, 16, 8);
+        term.process(b"AAAAA\r\nBBBBB");
+        term.resize(5, 5);
+
+        term.process(b"\x1b[1;4r\x1b[S");
+
+        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+        assert_eq!(grid_row_text(&term, 0), "AAAAA");
+        assert_eq!(visible_row_text(&term, 0), "BBBBB");
+        assert_eq!(visible_row_text(&term, 1), "     ");
+        assert_eq!(visible_row_text(&term, 4), "     ");
+    }
+
+    #[test]
+    fn csi_delete_lines_after_resize_preserves_ejected_row() {
+        let mut term = TestTerm::new(5, 3, 100, 16, 8);
+        term.process(b"AAAAA\r\nBBBBB");
+        term.resize(5, 5);
+
+        term.process(b"\x1b[H\x1b[M");
+
+        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+        assert_eq!(grid_row_text(&term, 0), "AAAAA");
+        assert_eq!(visible_row_text(&term, 0), "BBBBB");
+        assert_eq!(visible_row_text(&term, 4), "     ");
     }
 
     #[test]

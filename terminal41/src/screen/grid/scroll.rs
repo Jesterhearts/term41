@@ -34,7 +34,10 @@ pub(crate) fn scroll_up_in_region(
     bottom: u32,
     n: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    if n == 0 {
+        return;
+    }
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let abs_top = first_visible + top as usize;
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(abs_bottom - abs_top + 1);
@@ -67,8 +70,13 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
         scroll_up_in_region(grid, viewport, images, top, bottom, n);
         return;
     }
+    if n == 0 {
+        return;
+    }
 
-    let first_visible = viewport.top_index(grid.rows.len());
+    // Materialize the full viewport so inserted rows move ejected rows into
+    // scrollback, even when a resize left blank rows unallocated.
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(bottom as usize + 1);
     let insert_at = abs_bottom + 1;
@@ -96,7 +104,10 @@ pub(crate) fn scroll_down_in_region(
     bottom: u32,
     n: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
+    if n == 0 {
+        return;
+    }
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let abs_top = first_visible + top as usize;
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(abs_bottom - abs_top + 1);
@@ -149,14 +160,17 @@ pub(crate) fn scroll_up_in_rect(
     right: u32,
     n: u32,
 ) {
-    let first_visible = grid.rows.len() - viewport.rows as usize;
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let abs_top = first_visible + top as usize;
-    let abs_bottom = first_visible + bottom as usize;
+    let end = first_visible + bottom as usize + 1;
     let l = left as usize;
     let r = (right as usize + 1).min(grid.rows[abs_top].cells.len());
-    let n = (n as usize).min(abs_bottom - abs_top + 1);
+    if l >= r {
+        return;
+    }
+    let n = (n as usize).min(end - abs_top);
 
-    for row in abs_top..=(abs_bottom - n) {
+    for row in abs_top..end - n {
         let src = row + n;
         let cells = grid.rows[src].cells[l..r].to_vec();
         let fg = grid.rows[src].fg[l..r].to_vec();
@@ -179,10 +193,10 @@ pub(crate) fn scroll_up_in_rect(
         grid.rows[row].links[l..r].clone_from_slice(&links);
     }
 
-    for row in (abs_bottom - n + 1)..=abs_bottom {
+    for row in end - n..end {
         clear_range(grid, row, l..r);
     }
-    shift_anchored_cells_up(images, abs_top, abs_bottom + 1, l, r, n);
+    shift_anchored_cells_up(images, abs_top, end, l, r, n);
 }
 
 pub(crate) fn scroll_down_in_rect(
@@ -195,11 +209,14 @@ pub(crate) fn scroll_down_in_rect(
     right: u32,
     n: u32,
 ) {
-    let first_visible = grid.rows.len() - viewport.rows as usize;
+    let first_visible = grid.ensure_viewport_rows(viewport);
     let abs_top = first_visible + top as usize;
     let abs_bottom = first_visible + bottom as usize;
     let l = left as usize;
     let r = (right as usize + 1).min(grid.rows[abs_top].cells.len());
+    if l >= r {
+        return;
+    }
     let n = (n as usize).min(abs_bottom - abs_top + 1);
 
     for row in ((abs_top + n)..=abs_bottom).rev() {
@@ -239,12 +256,12 @@ pub(crate) fn scroll_left(
     bottom: u32,
     n: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
     let cols = viewport.cols as usize;
     let n = (n as usize).min(cols);
     if n == 0 {
         return;
     }
+    let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         grid.rows[abs].copy_within(n..cols, 0);
@@ -268,12 +285,12 @@ pub(crate) fn scroll_right(
     bottom: u32,
     n: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
     let cols = viewport.cols as usize;
     let n = (n as usize).min(cols);
     if n == 0 {
         return;
     }
+    let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         grid.rows[abs].copy_within(0..cols - n, n);
@@ -298,13 +315,13 @@ pub(crate) fn insert_cols(
     bottom: u32,
     n: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
     let cols = viewport.cols as usize;
     let col = cursor_col as usize;
-    let n = (n as usize).min(cols - col);
+    let n = (n as usize).min(cols.saturating_sub(col));
     if n == 0 {
         return;
     }
+    let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         grid.rows[abs].copy_within(col..cols - n, col + n);
@@ -329,13 +346,13 @@ pub(crate) fn delete_cols(
     bottom: u32,
     n: u32,
 ) {
-    let first_visible = viewport.top_index(grid.rows.len());
     let cols = viewport.cols as usize;
     let col = cursor_col as usize;
-    let n = (n as usize).min(cols - col);
+    let n = (n as usize).min(cols.saturating_sub(col));
     if n == 0 {
         return;
     }
+    let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         grid.rows[abs].copy_within(col + n..cols, col);
