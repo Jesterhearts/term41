@@ -494,6 +494,9 @@ fn main() {
         child_exit_tx.clone(),
     )
     .expect("failed to spawn PTY");
+    // The input endpoint is installed before the event loop can deliver
+    // replies.
+    (initial_session.start_terminal)(&initial_session.tab);
 
     let input_state = Arc::new(Mutex::new(InputState {
         keybindings: startup_keybindings,

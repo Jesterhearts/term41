@@ -35,7 +35,6 @@ pub(crate) fn run_terminal_thread(
 
     loop {
         pty_reader.clear_pending();
-        let mut did_work = false;
         let mut hit_budget = false;
         let mut batch_effects = TerminalEffects::default();
         let batch_start = std::time::Instant::now();
@@ -44,7 +43,6 @@ pub(crate) fn run_terminal_thread(
             if n == 0 {
                 break;
             }
-            did_work = true;
             trace!("Read {n} bytes from PTY");
             tee_read(&buf[..n]);
 
@@ -59,15 +57,24 @@ pub(crate) fn run_terminal_thread(
             }
         }
 
-        if did_work && !batch_effects.is_empty() {
+        if !batch_effects.is_empty() {
             deliver_effects(batch_effects);
         }
 
-        let synchronize_start;
-        {
+        let (synchronize_start, resize_report) = {
             let mut terminal = terminal.lock();
-            synchronize_start = terminal.modes.synchronized_update_since;
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
+            // A resize can wake the thread without any new PTY output.
+            (
+                terminal.modes.synchronized_update_since,
+                std::mem::take(&mut terminal.pending_resize_report),
+            )
+        };
+        if !resize_report.is_empty() {
+            deliver_effects(TerminalEffects {
+                host_bytes: resize_report,
+                ..TerminalEffects::default()
+            });
         }
 
         if let Some(request_redraw) = startup_redraw.as_ref() {

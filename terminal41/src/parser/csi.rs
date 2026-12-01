@@ -971,7 +971,8 @@ pub(crate) fn csi_apply(
         viewport,
         on_alt_screen,
         default_status_display,
-        ..
+        cell_width,
+        cell_height,
     } = screens;
     let crate::control::CursorStyles {
         default: default_cursor_style,
@@ -1059,6 +1060,8 @@ pub(crate) fn csi_apply(
                         dec_color,
                         mode,
                         enable,
+                        (cell_width, cell_height),
+                        pending_output,
                     ),
                 }
             }
@@ -1096,6 +1099,8 @@ pub(crate) fn csi_apply(
                         dec_color,
                         mode,
                         saved,
+                        (cell_width, cell_height),
+                        pending_output,
                     );
                 }
             }

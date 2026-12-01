@@ -1,17 +1,20 @@
+use terminal41::Terminal;
+
 use crate::window_host::Tab;
 
 pub(super) fn resize_tab_to_grid(
-    tab: &mut Tab,
+    tab: &Tab,
     cols: u32,
     rows: u32,
+    cell_width: u32,
+    cell_height: u32,
 ) {
-    let pty_rows = {
-        let mut terminal = tab.terminal.lock();
-        terminal.resize(cols, rows);
-        crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
-        terminal.viewport().rows
-    };
-    tab.pty.resize(cols as u16, pty_rows as u16);
+    let mut terminal = tab.terminal.lock();
+    if (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height) {
+        terminal.set_cell_dimensions(cell_width, cell_height);
+    }
+    terminal.resize(cols, rows);
+    finish_tab_resize(tab, &mut terminal);
 }
 
 pub(super) fn update_terminal_cell_dimensions(
@@ -20,5 +23,96 @@ pub(super) fn update_terminal_cell_dimensions(
     cell_height: u32,
 ) {
     let mut terminal = tab.terminal.lock();
+    if (terminal.cell_width(), terminal.cell_height()) == (cell_width, cell_height) {
+        return;
+    }
     terminal.set_cell_dimensions(cell_width, cell_height);
+    finish_tab_resize(tab, &mut terminal);
+}
+
+fn finish_tab_resize(
+    tab: &Tab,
+    terminal: &mut Terminal,
+) {
+    let viewport = terminal.viewport();
+    tab.pty.resize(viewport.cols as u16, viewport.rows as u16);
+    terminal.queue_resize_report();
+    crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+    use pty_pipe41::Pty;
+    use terminal41::TerminalThread;
+    use terminal41::terminal_snapshot_buffer;
+    use terminal41::test_support::TestTerm;
+
+    use super::Tab;
+    use super::resize_tab_to_grid;
+    use crate::window_host::TabId;
+
+    #[test]
+    fn resize_reports_reach_the_host_while_the_pty_is_idle() {
+        let terminal_thread = TerminalThread::new();
+        let id = TabId(0);
+        let (child_exit_tx, _child_exit_rx) = mpsc::channel();
+        let (pty, _writer, reader) = Pty::spawn(
+            id,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(
+                ["/bin/sh", "-c", r"printf '\033[?2048h'; read -r line"]
+                    .map(String::from)
+                    .into(),
+            ),
+            false,
+            None,
+            terminal_thread.thread_handle.clone(),
+            child_exit_tx,
+        )
+        .unwrap();
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, snapshot_output) = terminal_snapshot_buffer(&mut terminal);
+        let tab = Tab {
+            id,
+            terminal: Arc::new(Mutex::new(terminal)),
+            snapshot_output: Arc::new(Mutex::new(snapshot_output)),
+            pty,
+            window_sync_epoch: 0,
+            terminal_thread,
+        };
+        let (effects_tx, effects_rx) = mpsc::channel();
+        tab.terminal_thread.spawn(
+            "resize-test".into(),
+            tab.terminal.clone(),
+            reader,
+            Arc::new(OnceLock::new()),
+            publisher,
+            None,
+            Box::new(|_| {}),
+            Box::new(move |effects| {
+                let _ = effects_tx.send(effects.host_bytes);
+            }),
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            effects_rx.recv_timeout(timeout).unwrap(),
+            b"\x1b[48;24;80;384;640t"
+        );
+
+        resize_tab_to_grid(&tab, 100, 30, 9, 18);
+        assert_eq!(
+            effects_rx.recv_timeout(timeout).unwrap(),
+            b"\x1b[48;30;100;540;900t"
+        );
+    }
 }

@@ -189,8 +189,6 @@ supporting them.
 
 ### Private Modes
 
-- [`?2048` in-band resize][resize] reports text-area size in cells and pixels on enable and after a
-  resize. Existing size queries are separate.
 - [`?2033` visibility][visibility] lets apps query visibility (`CSI ? 998 n`) and subscribe to
   changes, for example to pause rendering in a hidden tab.
 - [`?2027` grapheme mode][grapheme] negotiates grapheme-cluster behavior. `term41` stores grapheme
@@ -411,7 +409,6 @@ Security:
 [program-status]: https://www.superlogical.com/rex/docs/build/program-status
 [progress]: https://learn.microsoft.com/en-us/windows/terminal/tutorials/progress-bar-sequences
 [reflow]: https://control-codes.page/modes/reflow/
-[resize]: https://rockorager.dev/misc/in-band-resize-notifications/
 [screenshot]: https://github.com/contour-terminal/contour/issues/161
 [selection]: https://github.com/contour-terminal/vt-extensions/blob/master/text-selection-tracking.md
 [semantic-blocks]: https://contour-terminal.org/vt-extensions/semantic-block-query/

@@ -17,6 +17,46 @@ use crate::drcs::DrcsStore;
 use crate::screen;
 use crate::screen::grid::AttrChangeExtent;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextAreaSize {
+    rows: u32,
+    cols: u32,
+    height_px: u64,
+    width_px: u64,
+}
+
+impl TextAreaSize {
+    pub(crate) fn new(
+        viewport: &Viewport,
+        (cell_width, cell_height): (u32, u32),
+    ) -> Self {
+        Self {
+            rows: viewport.rows,
+            cols: viewport.cols,
+            height_px: u64::from(viewport.rows) * u64::from(cell_height),
+            width_px: u64::from(viewport.cols) * u64::from(cell_width),
+        }
+    }
+
+    pub(crate) fn write_resize_report(
+        self,
+        c1_mode: C1Mode,
+        out: &mut Vec<u8>,
+    ) {
+        let Self {
+            rows,
+            cols,
+            height_px,
+            width_px,
+        } = self;
+        conformance::write_csi(
+            out,
+            c1_mode,
+            format_args!("48;{rows};{cols};{height_px};{width_px}t"),
+        );
+    }
+}
+
 pub(crate) fn handle_decrqss(
     selector: &[u8],
     terminal: &mut Terminal,

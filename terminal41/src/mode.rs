@@ -39,6 +39,7 @@ pub enum PrivateMode {
     Dececm = 117,
     BracketedPaste = 2004,
     SynchronizedUpdate = 2026,
+    InBandResize = 2048,
 }
 
 impl TryFrom<u16> for PrivateMode {
@@ -79,6 +80,7 @@ impl TryFrom<u16> for PrivateMode {
             117 => Ok(Self::Dececm),
             2004 => Ok(Self::BracketedPaste),
             2026 => Ok(Self::SynchronizedUpdate),
+            2048 => Ok(Self::InBandResize),
             _ => Err(()),
         }
     }

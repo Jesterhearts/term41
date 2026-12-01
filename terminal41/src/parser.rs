@@ -1217,6 +1217,78 @@ mod integration_tests {
     }
 
     #[test]
+    fn in_band_resize_reports_on_every_enable_and_resets() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2048$p\x1b[?2048;2004h\x1b[?2048$p\x1b[?2048h");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[?2048;2$y\x1b[48;24;80;384;640t\x1b[?2048;1$y\x1b[48;24;80;384;640t"
+        );
+        assert!(term.modes.bracketed_paste);
+
+        term.process(b"\x1b[?2048l\x1b[?2048$p\x1b[?2048h\x1bc\x1b[?2048$p");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[?2048;2$y\x1b[48;24;80;384;640t\x1b[?2048;2$y"
+        );
+
+        term.process(b"\x1b G\x1b[?2048h\x1b[?2048s\x1b[?2048l\x1b[?2048r");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x9b48;24;80;384;640t\x9b48;24;80;384;640t"
+        );
+    }
+
+    #[test]
+    fn in_band_resize_reports_committed_grid_and_pixel_changes() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2048h");
+        assert_eq!(term.take_pending_output(), b"\x1b[48;24;80;384;640t");
+        term.process(b"\x1b[1$~");
+        assert_eq!(term.take_pending_output(), b"\x1b[48;23;80;368;640t");
+
+        term.resize(100, 31);
+        term.queue_resize_report();
+        term.process(b"\x1b[?2048$p");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[48;30;100;480;800t\x1b[?2048;1$y"
+        );
+
+        term.set_cell_dimensions(9, 18);
+        term.queue_resize_report();
+        term.process(b"");
+        assert_eq!(term.take_pending_output(), b"\x1b[48;30;100;540;900t");
+
+        term.queue_resize_report();
+        term.process(b"");
+        assert!(term.take_pending_output().is_empty());
+
+        term.process(b"\x1b[132$|");
+        assert_eq!(term.take_pending_output(), b"\x1b[48;30;132;540;1188t");
+        assert_eq!(term.take_pending_host_resize(), Some((132, 31)));
+        term.resize(132, 31);
+        term.queue_resize_report();
+        term.process(b"");
+        assert!(term.take_pending_output().is_empty());
+
+        term.resize(90, 25);
+        term.queue_resize_report();
+        term.resize(80, 24);
+        term.queue_resize_report();
+        term.process(b"\x1b[?2048l\x1b[?2048$p");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[48;23;80;414;720t\x1b[?2048;2$y"
+        );
+
+        term.resize(90, 25);
+        term.queue_resize_report();
+        term.process(b"");
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
     fn page_geometry_commands_queue_host_resize() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[36*|");

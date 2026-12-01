@@ -448,8 +448,7 @@ impl RenderHost {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        self.apply_font_cell_dimensions_to_tabs();
-        self.recalculate_grid_size();
+        self.sync_tab_font_dimensions();
         self.sync_input_state();
         self.sync_active_input_tab();
     }
@@ -475,11 +474,10 @@ impl RenderHost {
             return;
         }
 
-        self.apply_font_cell_dimensions_to_tabs();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reset_glyph_atlas();
         }
-        self.recalculate_grid_size();
+        self.sync_tab_font_dimensions();
         self.sync_input_state();
     }
 
@@ -774,8 +772,7 @@ impl RenderHost {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reset_glyph_atlas();
         }
-        self.apply_font_cell_dimensions_to_tabs();
-        self.recalculate_grid_size();
+        self.sync_tab_font_dimensions();
         self.sync_software_layout();
     }
 
@@ -789,23 +786,17 @@ impl RenderHost {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.resize(winit::dpi::PhysicalSize::new(width, height));
         }
-        if let Some((cols, rows)) = self.current_window_grid_size() {
-            self.window_resize_epoch += 1;
-            let epoch = self.window_resize_epoch;
-            if let Some(tab) = self.active_tab_mut() {
-                resize_tab_to_grid(tab, cols, rows);
-                tab.window_sync_epoch = epoch;
-            }
-        }
-        self.sync_input_state();
+        self.recalculate_grid_size();
     }
 
     fn recalculate_grid_size(&mut self) {
         if let Some((cols, rows)) = self.current_window_grid_size() {
             self.window_resize_epoch += 1;
             let epoch = self.window_resize_epoch;
+            let cell_width = self.font_system.cell_width;
+            let cell_height = self.font_system.cell_height;
             if let Some(tab) = self.active_tab_mut() {
-                resize_tab_to_grid(tab, cols, rows);
+                resize_tab_to_grid(tab, cols, rows, cell_width, cell_height);
                 tab.window_sync_epoch = epoch;
             }
         }
@@ -922,6 +913,7 @@ impl RenderHost {
             endpoint: Box::new(session.endpoint),
         });
 
+        (session.start_terminal)(&session.tab);
         self.tabs.push(session.tab);
         self.active_tab_id = id;
         self.sync_input_state();
@@ -1039,14 +1031,7 @@ impl RenderHost {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.reset_glyph_atlas();
             }
-            for tab in &self.tabs {
-                update_terminal_cell_dimensions(
-                    tab,
-                    self.font_system.cell_width,
-                    self.font_system.cell_height,
-                );
-            }
-            self.recalculate_grid_size();
+            self.sync_tab_font_dimensions();
             self.config.fonts = cfg.fonts.clone();
             self.config.font_size = cfg.font_size;
             self.config.font_supersampling = cfg.font_supersampling;
@@ -1424,14 +1409,19 @@ impl RenderHost {
         }
     }
 
-    fn apply_font_cell_dimensions_to_tabs(&self) {
+    fn sync_tab_font_dimensions(&mut self) {
+        let active_will_resize = self.current_window_grid_size().is_some();
         for tab in &self.tabs {
+            if active_will_resize && tab.id == self.active_tab_id {
+                continue;
+            }
             update_terminal_cell_dimensions(
                 tab,
                 self.font_system.cell_width,
                 self.font_system.cell_height,
             );
         }
+        self.recalculate_grid_size();
     }
 
     fn sync_active_input_tab(&self) {
@@ -1465,7 +1455,13 @@ impl RenderHost {
             return;
         };
         if tab.window_sync_epoch < epoch {
-            resize_tab_to_grid(tab, cols, rows);
+            resize_tab_to_grid(
+                tab,
+                cols,
+                rows,
+                self.font_system.cell_width,
+                self.font_system.cell_height,
+            );
             tab.window_sync_epoch = epoch;
         }
         self.active_tab_id = tab.id;

@@ -13,6 +13,7 @@ use crate::charset;
 use crate::io::mouse::apply_mouse_mode;
 use crate::mode;
 use crate::parser::sync_screen_erase_defaults;
+use crate::report::TextAreaSize;
 use crate::screen;
 
 pub(super) fn apply_private_mode(
@@ -26,6 +27,8 @@ pub(super) fn apply_private_mode(
     dec_color: &mut DecColorState,
     mode: mode::PrivateMode,
     enable: bool,
+    cell_dimensions: (u32, u32),
+    output: &mut Vec<u8>,
 ) {
     if mode == mode::PrivateMode::Decanm {
         modes.vt52_mode = !enable;
@@ -55,6 +58,11 @@ pub(super) fn apply_private_mode(
         modes.focus_reporting = enable;
     } else if mode == mode::PrivateMode::SynchronizedUpdate {
         modes.synchronized_update_since = enable.then(Instant::now);
+    } else if mode == mode::PrivateMode::InBandResize {
+        modes.in_band_resize = enable.then(|| TextAreaSize::new(viewport, cell_dimensions));
+        if let Some(size) = modes.in_band_resize {
+            size.write_resize_report(modes.c1_mode, output);
+        }
     } else if mode == mode::PrivateMode::AllowDeccolm {
         modes.allow_deccolm = enable;
     } else if mode == mode::PrivateMode::Decatcum {
@@ -334,6 +342,13 @@ pub(super) fn query_private_mode(
         }
         mode::PrivateMode::SynchronizedUpdate => {
             if modes.synchronized_update_since.is_some() {
+                1
+            } else {
+                2
+            }
+        }
+        mode::PrivateMode::InBandResize => {
+            if modes.in_band_resize.is_some() {
                 1
             } else {
                 2

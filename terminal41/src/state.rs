@@ -66,6 +66,10 @@ pub struct Terminal {
     /// mode 2004, mode 2026, etc.) and reset together by RIS.
     pub modes: TerminalModes,
 
+    /// Latest host resize report awaiting delivery by the terminal thread.
+    /// A burst of resizes can replace this report before the thread wakes.
+    pub(crate) pending_resize_report: Vec<u8>,
+
     /// Active text selection, if any. Positions use absolute row indices so
     /// the selection stays locked to content across scrollback trimming.
     pub(crate) selection: Option<Selection>,
@@ -219,6 +223,7 @@ impl Terminal {
             cell_height,
             clipboard: Clipboard::new(),
             modes: TerminalModes::new(),
+            pending_resize_report: Vec::new(),
             selection: None,
             search: SearchState::new(),
             hyperlinks: HyperlinkRegistry::new(),
@@ -406,6 +411,26 @@ impl Terminal {
         };
         shift_terminal_metadata_rows(&mut self.metadata, primary_prepend);
         self.snapshot.mark_all();
+    }
+
+    /// Queue a mode 2048 report after the host finishes resizing the terminal
+    /// and its PTY. The caller must wake the terminal thread to deliver it.
+    pub fn queue_resize_report(&mut self) {
+        if let Some(size) = self.record_text_area_resize() {
+            self.pending_resize_report.clear();
+            size.write_resize_report(self.modes.c1_mode, &mut self.pending_resize_report);
+        }
+    }
+
+    pub(crate) fn record_text_area_resize(&mut self) -> Option<crate::report::TextAreaSize> {
+        let last_size = self.modes.in_band_resize?;
+        let size =
+            crate::report::TextAreaSize::new(&self.viewport, (self.cell_width, self.cell_height));
+        if size == last_size {
+            return None;
+        }
+        self.modes.in_band_resize = Some(size);
+        Some(size)
     }
 
     /// Mark every cached terminal row dirty. UI code should call this after

@@ -202,7 +202,13 @@ impl TerminalProcessor {
         data: &[u8],
     ) -> TerminalEffects {
         let popped_before = terminal.active.grid.total_popped;
+        let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let mut effects = TerminalEffects::default();
+        // A committed host resize precedes the PTY output in this batch,
+        // including any command that disables future resize reports.
+        effects
+            .host_bytes
+            .append(&mut terminal.pending_resize_report);
         let mut inputs = vec![FrameInput::Borrowed {
             bytes: data,
             offset: 0,
@@ -252,6 +258,13 @@ impl TerminalProcessor {
         }
 
         terminal.track_scroll(popped_before);
+        // A VT command can change the text area even if the host cannot
+        // honor the accompanying window-size request.
+        if viewport_before != (terminal.viewport.cols, terminal.viewport.rows)
+            && let Some(size) = terminal.record_text_area_resize()
+        {
+            size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
+        }
         effects
     }
 }

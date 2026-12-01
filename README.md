@@ -137,6 +137,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Window and cell size reports                   | ✅ Supported | Includes common size-query responses.                                                             |
 | XTVERSION-style reports                        | ✅ Supported | Coarse terminal version reporting.                                                                |
 | Synchronized output (`DECSET 2026`)            | ✅ Supported | Buffered painting during synchronized update windows.                                             |
+| In-band resize (`DECSET 2048`)                 | Supported    | Reports the main text area in cells and pixels on enable and resize.                              |
 | OSC 133 shell integration                      | ✅ Supported | Prompt, command, output, and exit-status marks.                                                   |
 | OSC 633 shell integration                      | ✅ Supported | VS Code-compatible safe subset mapped into the prompt model.                                      |
 | Policy-filtered capability reporting           | ✅ Supported | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities. |

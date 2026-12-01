@@ -54,6 +54,9 @@ pub(crate) struct SessionRequest {
 pub(crate) struct Session {
     pub(crate) tab: Tab,
     pub(crate) endpoint: InputEndpoint,
+    /// Start processing once the input endpoint is guaranteed to be
+    /// registered before the window thread handles the child's first reply.
+    pub(crate) start_terminal: Box<dyn FnOnce(&Tab)>,
 }
 
 /// Rows available to the child process, which is the grid minus whatever the
@@ -69,8 +72,7 @@ fn main_area_rows(
     rows.saturating_sub(u32::from(status_line != StatusLineMode::Off))
 }
 
-/// Build a complete terminal session: spawn the PTY and its child, construct
-/// the terminal state, and start the thread that pumps one into the other.
+/// Spawn the PTY and its child, and prepare the terminal and its worker.
 pub(crate) fn spawn_session(
     request: SessionRequest,
     config: &Config,
@@ -136,29 +138,30 @@ pub(crate) fn spawn_session(
     let terminal = Arc::new(Mutex::new(terminal));
     let recorder = RecorderControl::new();
 
-    terminal_thread.spawn(
-        format!("terminal-{}", id.0),
-        terminal.clone(),
-        pty_reader,
-        render_thread_handle,
-        snapshot_publisher,
-        startup_redraw,
-        Box::new({
-            let recorder = recorder.clone();
-            move |bytes| {
+    let record_output = recorder.clone();
+    let start_terminal = Box::new(move |tab: &Tab| {
+        tab.terminal_thread.spawn(
+            format!("terminal-{}", id.0),
+            tab.terminal.clone(),
+            pty_reader,
+            render_thread_handle,
+            snapshot_publisher,
+            startup_redraw,
+            Box::new(move |bytes| {
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);
-                recorder.write_chunk(bytes);
-            }
-        }),
-        Box::new(move |effects| {
-            let _ = proxy.send_event(AppEvent::ApplyTerminalEffects {
-                tab_id: id,
-                effects,
-            });
-        }),
-    );
+                record_output.write_chunk(bytes);
+            }),
+            Box::new(move |effects| {
+                let _ = proxy.send_event(AppEvent::ApplyTerminalEffects {
+                    tab_id: id,
+                    effects,
+                });
+            }),
+        );
+    });
 
     Ok(Session {
+        start_terminal,
         endpoint: InputEndpoint {
             snapshot_output: snapshot_output.clone(),
             terminal: terminal.clone(),
