@@ -1,12 +1,16 @@
+use std::time::Duration;
+
 use config41::ColorPalette;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 use smol_str::SmolStrBuilder;
+use terminal41::ActivityState;
 use terminal41::ColorSource;
 use terminal41::DecColorLookupTable;
 use terminal41::LineAttr;
 use terminal41::RowSnapshot;
+use terminal41::TabActivity;
 use terminal41::TermSnapshot;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -66,6 +70,115 @@ pub(crate) struct TabVisual {
     pub separator: Option<Srgb<u8>>,
     pub label: String,
     pub label_x: f32,
+    activity: Option<ActivityVisual>,
+}
+
+struct ActivityVisual {
+    state: ActivityState,
+    progress: Option<u8>,
+    color: Srgb<u8>,
+    track: Srgb<u8>,
+}
+
+pub(crate) struct ActivityRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: Srgb<u8>,
+}
+
+pub(crate) const TAB_SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(crate) fn activity_spins(activity: Option<&TabActivity>) -> bool {
+    activity.is_some_and(|activity| activity.state == ActivityState::Working)
+}
+
+pub(crate) fn tab_activity_rects(
+    tab: &TabVisual,
+    cell_w: f32,
+    cell_h: f32,
+    elapsed: Duration,
+) -> Vec<ActivityRect> {
+    let Some(activity) = &tab.activity else {
+        return Vec::new();
+    };
+    let icon_slot = tab.width.min(cell_w);
+    if icon_slot < 6.0 || cell_h < 8.0 {
+        return Vec::new();
+    }
+    let unit = ((icon_slot - 2.0).min(cell_h * 0.6) - 1.0) / 4.0;
+    let dot = unit.round().max(1.0);
+    let icon_size = 4.0 * unit + dot;
+    let x = tab.x + (icon_slot - icon_size) / 2.0;
+    let y = (cell_h - icon_size) / 2.0;
+    let mut rects = Vec::new();
+    let mut pixel = |col, row, color| {
+        rects.push(ActivityRect {
+            x: (x + f32::from(col) * unit).round(),
+            y: (y + f32::from(row) * unit).round(),
+            width: dot,
+            height: dot,
+            color,
+        });
+    };
+    if activity.state == ActivityState::Working {
+        let ring = [
+            (2, 0),
+            (3, 1),
+            (4, 2),
+            (3, 3),
+            (2, 4),
+            (1, 3),
+            (0, 2),
+            (1, 1),
+        ];
+        let phase = (elapsed.as_millis() / TAB_SPINNER_INTERVAL.as_millis()) as usize;
+        for (i, (col, row)) in ring.into_iter().enumerate() {
+            let age = (phase.wrapping_sub(i)) % ring.len();
+            let color = match age {
+                0 => activity.color,
+                1 | 2 => blend(activity.track, activity.color, 0.6),
+                _ => activity.track,
+            };
+            pixel(col, row, color);
+        }
+    } else {
+        let pixels: &[(i16, i16)] = match activity.state {
+            ActivityState::Paused => &[(1, 1), (1, 2), (1, 3), (3, 1), (3, 2), (3, 3)],
+            ActivityState::Blocked => &[(1, 0), (2, 0), (3, 0), (3, 1), (2, 2), (2, 4)],
+            ActivityState::Done => &[(0, 2), (1, 3), (2, 2), (3, 1), (4, 0)],
+            ActivityState::Error => &[(2, 0), (2, 1), (2, 2), (2, 4)],
+            ActivityState::Working => unreachable!(),
+        };
+        for &(col, row) in pixels {
+            pixel(col, row, activity.color);
+        }
+    }
+    if let Some(progress) = activity.progress {
+        let x = (tab.x + 3.0).round();
+        let width = (tab.x + tab.width - 2.0).round() - x;
+        let height = (cell_h / 10.0).round().clamp(1.0, 3.0);
+        let y = cell_h - height;
+        rects.push(ActivityRect {
+            x,
+            y,
+            width,
+            height,
+            color: activity.track,
+        });
+        if progress > 0 {
+            let width = (width * f32::from(progress) / 100.0).round().max(1.0);
+            rects.push(ActivityRect {
+                x,
+                y,
+                width,
+                height,
+                color: activity.color,
+            });
+        }
+    }
+    rects
 }
 
 pub(crate) struct TabBarButtonVisual {
@@ -349,12 +462,19 @@ pub(crate) fn build_tab_bar_plan(
         .map(|(idx, (tab, region))| {
             let max_label_chars = ((region.width - margin * 2.0) / cell_w).max(0.0) as usize;
             let label = truncate_label(tab.label, max_label_chars);
-            if hovered_button == Some(TabBarHover::Tab(idx))
-                && region.width > 0.0
-                && tab.label.graphemes(true).count() > max_label_chars
-            {
-                tooltip = Some(build_tab_tooltip(tab.label, region.x, surface_w, cell_w));
+            if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
+                let title_truncated = tab.label.graphemes(true).count() > max_label_chars;
+                if title_truncated || tab.activity.is_some() {
+                    tooltip = Some(build_tab_tooltip(
+                        tab.label,
+                        tab.activity,
+                        region.x,
+                        surface_w,
+                        cell_w,
+                    ));
+                }
             }
+            let bg = if tab.active { active_bg } else { inactive_bg };
             TabVisual {
                 x: region.x,
                 width: region.width,
@@ -362,6 +482,20 @@ pub(crate) fn build_tab_bar_plan(
                 separator: (!tabs.is_empty()).then(|| blend(active_bg, inactive_bg, 0.5)),
                 label_x: region.x + margin,
                 label,
+                activity: tab.activity.map(|activity| {
+                    let color = match activity.state {
+                        ActivityState::Working => palette.fg,
+                        ActivityState::Paused | ActivityState::Blocked => palette.ansi[11],
+                        ActivityState::Done => palette.ansi[10],
+                        ActivityState::Error => palette.ansi[9],
+                    };
+                    ActivityVisual {
+                        state: activity.state,
+                        progress: activity.progress,
+                        color,
+                        track: blend(bg, color, 0.35),
+                    }
+                }),
             }
         })
         .collect();
@@ -413,17 +547,38 @@ pub(crate) fn build_tab_bar_plan(
 
 fn build_tab_tooltip(
     label: &str,
+    activity: Option<&TabActivity>,
     tab_x: f32,
     surface_w: f32,
     cell_w: f32,
 ) -> TabTooltip {
     let max_chars = ((surface_w - cell_w) / cell_w).max(1.0) as usize;
-    let graphemes: Vec<_> = label.graphemes(true).collect();
-    let lines: Vec<String> = graphemes
-        .chunks(max_chars)
-        .map(|line| line.concat())
-        .collect();
-    let width = ((graphemes.len().min(max_chars) + 1) as f32 * cell_w).min(surface_w);
+    let mut text = vec![label.to_owned()];
+    if let Some(activity) = activity {
+        let state = match activity.state {
+            ActivityState::Working => "Working",
+            ActivityState::Paused => "Paused",
+            ActivityState::Blocked => "Blocked",
+            ActivityState::Done => "Done",
+            ActivityState::Error => "Error",
+        };
+        text.push(
+            activity
+                .progress
+                .map_or_else(|| state.to_owned(), |p| format!("{state} ({p}%)")),
+        );
+        if let Some(detail) = &activity.detail {
+            text.push(truncate_label(detail, max_chars.saturating_mul(3)));
+        }
+    }
+    let mut width_chars = 0;
+    let mut lines = Vec::new();
+    for text in text {
+        let graphemes: Vec<_> = text.graphemes(true).collect();
+        width_chars = width_chars.max(graphemes.len().min(max_chars));
+        lines.extend(graphemes.chunks(max_chars).map(|line| line.concat()));
+    }
+    let width = ((width_chars + 1) as f32 * cell_w).min(surface_w);
     TabTooltip {
         x: tab_x.min(surface_w - width).max(0.0),
         width,
@@ -730,6 +885,7 @@ mod tests {
             command_editor_hidden: false,
             synchronized_update_active: false,
             current_title: None,
+            activity: None,
             reset_cached_rows: true,
         }
     }
@@ -912,6 +1068,59 @@ mod tests {
     }
 
     #[test]
+    fn only_the_reporting_tab_has_activity_geometry() {
+        let activity = TabActivity {
+            state: ActivityState::Working,
+            progress: Some(50),
+            detail: Some("Building".to_owned()),
+        };
+        let palette = ColorPalette::default();
+        let plan = build_tab_bar_plan(
+            &[
+                TabInfo {
+                    label: "Idle tab",
+                    active: true,
+                    activity: None,
+                },
+                TabInfo {
+                    label: "Build tab",
+                    active: false,
+                    activity: Some(&activity),
+                },
+            ],
+            &palette,
+            SmolStr::new_inline("+"),
+            Some(TabBarHover::Tab(1)),
+            false,
+            450.0,
+            10.0,
+        );
+        let [idle, busy] = plan.tabs.as_slice() else {
+            panic!("expected two tabs");
+        };
+        assert!(tab_activity_rects(idle, 10.0, 20.0, Duration::ZERO).is_empty());
+        let first = tab_activity_rects(busy, 10.0, 20.0, Duration::ZERO);
+        let next = tab_activity_rects(busy, 10.0, 20.0, TAB_SPINNER_INTERVAL);
+        assert_eq!(first[0].color, palette.fg);
+        assert_eq!(next[1].color, palette.fg);
+        assert_ne!(first[0].color, next[0].color);
+        assert!(
+            first
+                .iter()
+                .all(|rect| { rect.x >= busy.x && rect.x + rect.width <= busy.x + busy.width })
+        );
+        let [track, fill] = &first[8..] else {
+            panic!("expected a progress bar");
+        };
+        assert_eq!(track.x, fill.x);
+        assert_eq!(fill.width, (track.width / 2.0).round());
+        assert_eq!(
+            plan.tooltip.unwrap().lines,
+            ["Build tab", "Working (50%)", "Building"]
+        );
+    }
+
+    #[test]
     fn new_tab_button_hover_uses_window_button_hover_strength() {
         let palette = ColorPalette::default();
         let normal = build_tab_bar_plan(&[], &palette, '🞦'.to_smolstr(), None, false, 200.0, 10.0);
@@ -973,10 +1182,12 @@ mod tests {
             TabInfo {
                 label: "Shell",
                 active: true,
+                activity: None,
             },
             TabInfo {
                 label: &title,
                 active: false,
+                activity: None,
             },
         ];
         for hover in [
@@ -1012,6 +1223,7 @@ mod tests {
             let tabs = [TabInfo {
                 label: &title,
                 active: true,
+                activity: None,
             }];
             let plan = build_tab_bar_plan(
                 &tabs,
@@ -1036,6 +1248,7 @@ mod tests {
         let tabs = [TabInfo {
             label: &title,
             active: true,
+            activity: None,
         }];
         let plan = build_tab_bar_plan(
             &tabs,
@@ -1072,10 +1285,12 @@ mod tests {
             TabInfo {
                 label: "Shell",
                 active: true,
+                activity: None,
             },
             TabInfo {
                 label: &title,
                 active: false,
+                activity: None,
             },
         ];
         let plan = build_tab_bar_plan(
@@ -1101,6 +1316,7 @@ mod tests {
         let tabs = [TabInfo {
             label: "title",
             active: true,
+            activity: None,
         }];
         for (width, visible) in [(160.0, false), (170.0, true)] {
             let plan = build_tab_bar_plan(

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use font41::FontSystem;
 use palette::Srgb;
 use smol_str::SmolStr;
@@ -12,6 +14,7 @@ use super::paint_shaped_label;
 use crate::renderer::r#impl::TabInfo;
 use crate::renderer::paint::TabTooltip;
 use crate::renderer::paint::build_tab_bar_plan;
+use crate::renderer::paint::tab_activity_rects;
 
 pub(super) fn paint_tab_bar(
     font_system: &mut FontSystem,
@@ -27,16 +30,10 @@ pub(super) fn paint_tab_bar(
     fg: Srgb<u8>,
     hovered_button: Option<crate::renderer::TabBarHover>,
     maximized: bool,
+    elapsed: Duration,
 ) -> Option<TabTooltip> {
-    let tab_infos: Vec<TabInfo<'_>> = tabs
-        .iter()
-        .map(|tab| TabInfo {
-            label: tab.label,
-            active: tab.active,
-        })
-        .collect();
     let plan = build_tab_bar_plan(
-        &tab_infos,
+        tabs,
         &snap.palette,
         new_tab_text,
         hovered_button,
@@ -142,6 +139,22 @@ pub(super) fn paint_tab_bar(
         }
     }
 
+    for tab in &plan.tabs {
+        for rect in tab_activity_rects(tab, cell_w as f32, tab_bar_h as f32, elapsed) {
+            let x = rect.x.round();
+            fill_rect(
+                buffer,
+                width,
+                height,
+                x as i32,
+                rect.y.round() as i32,
+                ((rect.x + rect.width).round() - x) as i32,
+                rect.height.round() as i32,
+                pack_rgb(rect.color),
+            );
+        }
+    }
+
     plan.tooltip
 }
 
@@ -213,7 +226,61 @@ pub(super) fn paint_tab_tooltip(
 mod tests {
     use super::*;
     use crate::renderer::TabBarHover;
+    use crate::renderer::paint::build_tab_bar_layout;
     use crate::renderer::startup::tests::test_snapshot;
+
+    #[test]
+    fn software_tab_bar_paints_progress_on_the_inactive_tab() {
+        let mut font_system = FontSystem::new(None, 18.0, 4);
+        let cell_w = font_system.cell_width as usize;
+        let cell_h = font_system.cell_height as usize;
+        let width = 60 * cell_w;
+        let snap = test_snapshot(60, 1, &[0]);
+        let activity = terminal41::TabActivity {
+            state: terminal41::ActivityState::Working,
+            progress: Some(50),
+            detail: None,
+        };
+        let tabs = [
+            TabInfo {
+                label: "Shell",
+                active: true,
+                activity: None,
+            },
+            TabInfo {
+                label: "Build",
+                active: false,
+                activity: Some(&activity),
+            },
+        ];
+        let mut buffer = vec![0; width * cell_h];
+        paint_tab_bar(
+            &mut font_system,
+            &snap,
+            &mut buffer,
+            &tabs,
+            SmolStr::new_inline("+"),
+            cell_w as i32,
+            width,
+            cell_h,
+            cell_h as i32,
+            snap.palette.bg,
+            snap.palette.fg,
+            None,
+            false,
+            Duration::ZERO,
+        );
+        let layout = build_tab_bar_layout(tabs.len(), width as f32, cell_w as f32);
+        let busy = layout.tabs[1];
+        let last_row = &buffer[(cell_h - 1) * width..];
+        let fg = pack_rgb(snap.palette.fg);
+        assert_eq!(last_row[(busy.x + busy.width * 0.25).round() as usize], fg);
+        assert_ne!(last_row[(busy.x + busy.width * 0.75).round() as usize], fg);
+        assert_eq!(
+            last_row[(busy.width * 0.25).round() as usize],
+            pack_rgb(snap.palette.bg)
+        );
+    }
 
     #[test]
     fn tab_bar_returns_tooltip_without_painting_it() {
@@ -227,6 +294,7 @@ mod tests {
         let tabs = [TabInfo {
             label: &title,
             active: true,
+            activity: None,
         }];
 
         for hovered in [None, Some(TabBarHover::Tab(0))] {
@@ -245,6 +313,7 @@ mod tests {
                 snap.palette.fg,
                 hovered,
                 false,
+                Duration::ZERO,
             );
 
             assert_eq!(tooltip.is_some(), hovered.is_some());

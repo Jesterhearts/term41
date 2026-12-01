@@ -90,6 +90,7 @@ pub struct TermSnapshot {
     pub command_editor_hidden: bool,
     pub synchronized_update_active: bool,
     pub current_title: Option<String>,
+    pub activity: Option<crate::TabActivity>,
     /// True when the consumer should discard any cached rows before applying
     /// this snapshot.
     pub reset_cached_rows: bool,
@@ -278,6 +279,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
             terminal.modes.synchronized_update_since,
         ),
         current_title: terminal.metadata.current_title.clone(),
+        activity: terminal.activity.for_tab(),
         reset_cached_rows,
     }
 }

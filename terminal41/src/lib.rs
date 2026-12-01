@@ -9,6 +9,7 @@
 #[macro_use]
 extern crate log;
 
+mod activity;
 mod apply;
 mod charset;
 mod color;
@@ -60,6 +61,8 @@ use config41::FeaturePermissions;
 use config41::TerminalLimits;
 pub use vte_mode41::TextMode;
 
+pub use crate::activity::ActivityState;
+pub use crate::activity::TabActivity;
 pub use crate::color::ColorSource;
 pub use crate::conformance::C1Mode;
 pub use crate::conformance::ConformanceLevel;

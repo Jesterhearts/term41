@@ -499,13 +499,23 @@ impl RenderHost {
         } else {
             None
         };
+        drop(output);
+        let spinner_wait = (self.tab_bar_visible()
+            && self.tabs.iter().any(|tab| {
+                paint::activity_spins(tab.snapshot_output.lock().output_buffer().activity.as_ref())
+            }))
+        .then(|| paint::TAB_SPINNER_INTERVAL.saturating_sub(last_frame_duration));
         let image_wait = self
             .last_visible_images
             .iter()
             .filter_map(|image| image.next_frame_in)
             .min()
             .map(|delay| delay.saturating_sub(last_frame_duration));
-        cursor_wait.into_iter().chain(image_wait).min()
+        cursor_wait
+            .into_iter()
+            .chain(image_wait)
+            .chain(spinner_wait)
+            .min()
     }
 
     fn sync_software_layout(&self) {
@@ -1103,15 +1113,14 @@ impl RenderHost {
             snap.reset_cached_rows,
         );
 
-        let tab_titles: Vec<(String, bool)> = if self.tab_bar_visible() {
+        let tab_titles: Vec<_> = if self.tab_bar_visible() {
             self.tabs
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(idx, t)| {
-                    let terminal_title = t
-                        .snapshot_output
-                        .lock()
-                        .read()
+                    let mut output = t.snapshot_output.lock();
+                    let snapshot = output.read();
+                    let terminal_title = snapshot
                         .current_title
                         .clone()
                         .unwrap_or_else(|| "Shell".to_owned());
@@ -1120,7 +1129,7 @@ impl RenderHost {
                     } else {
                         terminal_title
                     };
-                    (title, t.id == self.active_tab_id)
+                    (title, t.id == self.active_tab_id, snapshot.activity.clone())
                 })
                 .collect()
         } else {
@@ -1128,9 +1137,10 @@ impl RenderHost {
         };
         let tab_infos: Vec<TabInfo> = tab_titles
             .iter()
-            .map(|(title, active)| TabInfo {
+            .map(|(title, active, activity)| TabInfo {
                 label: title,
                 active: *active,
+                activity: activity.as_ref(),
             })
             .collect();
 

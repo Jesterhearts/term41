@@ -54,6 +54,8 @@ use crate::renderer::r#impl::row_hidden_by_sticky_prompt;
 use crate::renderer::r#impl::snapshot_row_y;
 use crate::renderer::r#impl::truncate_command_label;
 use crate::renderer::r#impl::visible_command_editor;
+use crate::renderer::paint::TAB_SPINNER_INTERVAL;
+use crate::renderer::paint::activity_spins;
 use crate::renderer::paint::blink_animation_enabled;
 use crate::renderer::paint::centered_ink_origin_x;
 use crate::renderer::paint::resolve_painted_cell;
@@ -265,6 +267,7 @@ impl StartupPresenter {
             frame.snap.palette.fg,
             hovered_button,
             maximized,
+            APP_START_TIME.get().unwrap().elapsed(),
         );
         let terminal_cursor_visible = frame.cursor_visible;
         let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, command_editor);
@@ -446,7 +449,15 @@ impl StartupPresenter {
             );
         }
 
-        next_startup_redraw_delay(&frame, *APP_START_TIME.get().unwrap())
+        let started = *APP_START_TIME.get().unwrap();
+        let spinner_delay = tabs
+            .iter()
+            .any(|tab| activity_spins(tab.activity))
+            .then(|| duration_until_next_phase(started, TAB_SPINNER_INTERVAL));
+        next_startup_redraw_delay(&frame, started)
+            .into_iter()
+            .chain(spinner_delay)
+            .min()
     }
 
     fn apply_terminal_snapshot_rows(
@@ -1796,6 +1807,7 @@ mod tests {
             command_editor_hidden: false,
             synchronized_update_active: false,
             current_title: None,
+            activity: None,
             reset_cached_rows: true,
         }
     }

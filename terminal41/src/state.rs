@@ -14,6 +14,7 @@ use crate::DecColorState;
 use crate::DecModifierKey;
 use crate::LocalFunctionKeyControl;
 use crate::ModifierKeyControl;
+use crate::activity::TerminalActivity;
 use crate::dec::color::effective_palette;
 use crate::dec::color::state_from_palette as dec_color_state_from_palette;
 use crate::dynamic_color::RuntimeColorOverrides;
@@ -107,6 +108,9 @@ pub struct Terminal {
 
     /// Shell/app metadata surfaced to the host and prompt-selection tools.
     pub metadata: TerminalMetadata,
+
+    /// Application activity reported via OSC 7501 and OSC 9;4.
+    pub(crate) activity: TerminalActivity,
 
     /// Image-protocol transmission/storage state plus image-id allocation.
     pub(crate) images: TerminalImageState,
@@ -233,6 +237,7 @@ impl Terminal {
             saved_alt_cursor_style: None,
             saved_private_modes: HashMap::new(),
             metadata: TerminalMetadata::default(),
+            activity: TerminalActivity::default(),
             images: TerminalImageState::default(),
             cell_width,
             palette,

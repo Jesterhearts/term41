@@ -38,6 +38,8 @@ pub fn term_features(feature_permissions: &FeaturePermissions) -> String {
     out.push_str("Sy");
     out.push('H');
     out.push_str("Sx");
+    // Cargo and other clients look for this feature before emitting OSC 9;4.
+    out.push('P');
 
     out
 }
@@ -57,6 +59,7 @@ mod tests {
         let width_major = unicode_width::UNICODE_VERSION.0;
         assert!(features.contains(&format!("Uw{width_major}")));
         assert!(features.contains("Ts3"));
+        assert!(features.ends_with('P'));
     }
 
     #[test]

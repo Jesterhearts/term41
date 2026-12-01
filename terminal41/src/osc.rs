@@ -28,6 +28,12 @@ use crate::DecColorState;
 #[cfg(test)]
 use crate::Row;
 use crate::ShellIntegrationPhase;
+use crate::activity::ProgramReport;
+use crate::activity::ProgressReport;
+use crate::activity::TerminalActivity;
+use crate::activity::{
+    self,
+};
 use crate::dynamic_color::DynamicColorTarget;
 use crate::dynamic_color::RuntimeColorOverrides;
 use crate::io::clipboard::ClipboardRequest;
@@ -55,6 +61,7 @@ pub enum OscCommand {
     PaletteColor = 4,
     SetDirectory = 7,
     Hyperlink = 8,
+    ConEmu = 9,
     FgColor = 10,
     BgColor = 11,
     CursorColor = 12,
@@ -66,9 +73,10 @@ pub enum OscCommand {
     ShellIntegration = 133,
     VscodeShellIntegration = 633,
     Iterm2 = 1337,
+    ProgramStatus = 7501,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum ParsedOscAction<'a> {
     Unsupported,
     SetTitle(Option<&'a str>),
@@ -79,6 +87,8 @@ enum ParsedOscAction<'a> {
     ShellIntegration(ShellIntegrationAction),
     VscodeShellIntegration(VscodeShellIntegrationAction),
     Iterm(ItermAction),
+    Progress(ProgressReport),
+    Program(ProgramReport),
 }
 
 impl TryFrom<u16> for OscCommand {
@@ -92,6 +102,7 @@ impl TryFrom<u16> for OscCommand {
             4 => Ok(Self::PaletteColor),
             7 => Ok(Self::SetDirectory),
             8 => Ok(Self::Hyperlink),
+            9 => Ok(Self::ConEmu),
             10 => Ok(Self::FgColor),
             11 => Ok(Self::BgColor),
             12 => Ok(Self::CursorColor),
@@ -103,6 +114,7 @@ impl TryFrom<u16> for OscCommand {
             133 => Ok(Self::ShellIntegration),
             633 => Ok(Self::VscodeShellIntegration),
             1337 => Ok(Self::Iterm2),
+            7501 => Ok(Self::ProgramStatus),
             _ => Err(()),
         }
     }
@@ -148,6 +160,7 @@ pub(super) fn handle_osc(
     /// Per-prompt metadata: command column (from B), output row (from C),
     /// and timestamps for duration calculation.
     command_metas: &mut HashMap<u64, CommandMeta>,
+    activity: &mut TerminalActivity,
     palette: &mut ColorPalette,
     base_palette: &ColorPalette,
     dec_color: &mut DecColorState,
@@ -173,6 +186,7 @@ pub(super) fn handle_osc(
         .current_prompt_row(current_prompt_row)
         .shell_integration_phase(shell_integration_phase)
         .command_metas(command_metas)
+        .activity(activity)
         .palette(palette)
         .base_palette(base_palette)
         .dec_color(dec_color)
@@ -227,6 +241,12 @@ fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
             .map(ParsedOscAction::VscodeShellIntegration)
             .unwrap_or(ParsedOscAction::Unsupported),
         OscCommand::Iterm2 => ParsedOscAction::Iterm(iterm::parse(rest)),
+        OscCommand::ConEmu => activity::parse_progress(rest)
+            .map(ParsedOscAction::Progress)
+            .unwrap_or(ParsedOscAction::Unsupported),
+        OscCommand::ProgramStatus => activity::parse_program(payload, rest)
+            .map(ParsedOscAction::Program)
+            .unwrap_or(ParsedOscAction::Unsupported),
     }
 }
 
@@ -271,6 +291,7 @@ fn apply_parsed_osc(
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
     command_metas: &mut HashMap<u64, CommandMeta>,
+    activity: &mut TerminalActivity,
     palette: &mut ColorPalette,
     base_palette: &ColorPalette,
     dec_color: &mut DecColorState,
@@ -278,6 +299,15 @@ fn apply_parsed_osc(
     cell_width: u32,
     cell_height: u32,
 ) {
+    if matches!(
+        action,
+        ParsedOscAction::ShellIntegration(ShellIntegrationAction::PromptStart)
+            | ParsedOscAction::VscodeShellIntegration(VscodeShellIntegrationAction::Lifecycle(
+                ShellIntegrationAction::PromptStart
+            ))
+    ) {
+        activity.clear_transient_programs();
+    }
     match action {
         ParsedOscAction::Unsupported => {}
         ParsedOscAction::SetTitle(title) => title::apply(title, current_title),
@@ -331,6 +361,11 @@ fn apply_parsed_osc(
             cell_width,
             cell_height,
         ),
+        ParsedOscAction::Progress(report) => activity.apply_progress(report),
+        ParsedOscAction::Program(ProgramReport::Query) => {
+            crate::conformance::write_osc(pending_output, c1_mode, format_args!("7501;?"));
+        }
+        ParsedOscAction::Program(report) => activity.apply_program(report),
     }
 }
 
@@ -341,6 +376,135 @@ mod tests {
 
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn osc_progress_states_are_local_to_the_reporting_terminal() {
+        use crate::ActivityState::*;
+
+        let mut terminal = TestTerm::new_80x24();
+        let mut other = TestTerm::new_80x24();
+        for (sequence, expected) in [
+            (&b"\x1b]9;4;1;42\x07"[..], Some((Working, Some(42)))),
+            (b"\x1b]9;notification\x07", Some((Working, Some(42)))),
+            (b"\x1b]9;4;1;150\x07", Some((Working, Some(42)))),
+            (b"\x1b]9;4;3\x1b\\", Some((Working, None))),
+            (b"\x1b]9;4;4\x07", Some((Paused, Some(42)))),
+            (b"\x1b]9;4;2;65\x07", Some((Error, Some(65)))),
+            (b"\x1b]9;4;0\x07", None),
+        ] {
+            terminal.process(sequence);
+            let activity = crate::snapshot::snapshot_terminal(&mut terminal).activity;
+            assert_eq!(activity.map(|a| (a.state, a.progress)), expected);
+            assert_eq!(
+                crate::snapshot::snapshot_terminal(&mut other).activity,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn osc_program_records_inherit_app_replace_fields_and_clear_subtrees() {
+        use crate::ActivityState::*;
+
+        let mut terminal = TestTerm::new_80x24();
+        terminal.process(b"\x1b]7501;?\x07");
+        assert_eq!(terminal.take_pending_output(), b"\x1b]7501;?\x1b\\");
+
+        terminal.process(b"\x1b]9;4;1;15\x07");
+        terminal.process(b"\x1b]7501;state=working:id=build:app=cargo:progress=25\x07");
+        terminal.process(b"\x1b]7501;state=working:state=blocked:id=build/test:kind=question:progress=50:title=VGVzdA:msg=UmV0cnk/\x1b\\");
+        let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+            .activity
+            .unwrap();
+        assert_eq!(activity.state, Blocked);
+        assert_eq!(activity.progress, Some(50));
+        assert_eq!(
+            activity.detail.as_deref(),
+            Some("cargo: Test: Answer required: Retry?")
+        );
+
+        terminal.process(b"\x1b]7501;state=blocked:id=build/test:unknown=x:msg=AA==\x07");
+        assert_eq!(
+            crate::snapshot::snapshot_terminal(&mut terminal).activity,
+            Some(activity)
+        );
+        terminal.process(b"\x1b]9;4;0\x07");
+        terminal.process(b"\x1b]7501;state=done:id=build/test\x07");
+        terminal.process(b"\x1b]7501;state=idle:id=build:app=cargo\x07");
+        let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+            .activity
+            .unwrap();
+        assert_eq!(activity.state, Done);
+        assert_eq!(activity.progress, None);
+        assert_eq!(activity.detail.as_deref(), Some("cargo"));
+
+        terminal.process(b"\x1b]7501;state=clear:id=build\x07");
+        assert_eq!(
+            crate::snapshot::snapshot_terminal(&mut terminal).activity,
+            None
+        );
+    }
+
+    #[test]
+    fn recent_program_results_are_visible_over_older_progress() {
+        use crate::ActivityState::*;
+
+        let mut terminal = TestTerm::new_80x24();
+        for (sequence, expected) in [
+            (&b"\x1b]9;4;1;33\x1b\\"[..], (Working, Some(33))),
+            (b"\x1b]7501;state=error:id=older\x07", (Error, None)),
+            (b"\x1b]9;4;1;50\x1b\\", (Working, Some(50))),
+            (
+                b"\x1b]7501;state=working:id=build:progress=80\x07",
+                (Working, Some(80)),
+            ),
+            (b"\x1b]7501;state=done:id=build\x07", (Done, None)),
+        ] {
+            terminal.process(sequence);
+            let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+                .activity
+                .unwrap();
+            assert_eq!((activity.state, activity.progress), expected);
+        }
+    }
+
+    #[test]
+    fn osc_program_activity_survives_screen_switch_and_soft_reset() {
+        use crate::ActivityState::*;
+
+        let mut terminal = TestTerm::new_80x24();
+        terminal.process(b"\x1b]7501;state=done:id=build\x07");
+        terminal.process(b"\x1b]7501;state=working:id=test\x07");
+        for sequence in [&b"\x1b[?1049h"[..], b"\x1b[!p", b"\x1b[?1049l"] {
+            terminal.process(sequence);
+            let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+                .activity
+                .unwrap();
+            assert_eq!(activity.state, Working);
+        }
+        terminal.process(b"\x1b]133;A\x07");
+        let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+            .activity
+            .unwrap();
+        assert_eq!(activity.state, Done);
+        // Cargo uses ST, includes a trailing semicolon on clear, and may
+        // run in a tab where a previous program left a completed record.
+        terminal.process(b"\x1b]7501;state=blocked:id=auth\x07\x1b]633;A\x07\x1b]9;4;1;33\x1b\\");
+        let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+            .activity
+            .unwrap();
+        assert_eq!((activity.state, activity.progress), (Working, Some(33)));
+        terminal.process(b"\x1b]9;4;0;\x1b\\");
+        let activity = crate::snapshot::snapshot_terminal(&mut terminal)
+            .activity
+            .unwrap();
+        assert_eq!(activity.state, Done);
+        terminal.process(b"\x1b]9;4;1;10\x07\x1bc");
+        assert_eq!(
+            crate::snapshot::snapshot_terminal(&mut terminal).activity,
+            None
+        );
+    }
 
     struct Bag {
         clipboard: Clipboard,
@@ -354,6 +518,7 @@ mod tests {
         prompt_row: Option<u64>,
         shell_integration_phase: ShellIntegrationPhase,
         command_metas: HashMap<u64, CommandMeta>,
+        activity: TerminalActivity,
         palette: ColorPalette,
         base_palette: ColorPalette,
         dec_color: DecColorState,
@@ -402,6 +567,7 @@ mod tests {
                 prompt_row: None,
                 shell_integration_phase: ShellIntegrationPhase::None,
                 command_metas: HashMap::new(),
+                activity: TerminalActivity::default(),
                 palette,
                 base_palette,
                 dec_color,
@@ -450,6 +616,7 @@ mod tests {
                 .current_prompt_row(&mut self.prompt_row)
                 .shell_integration_phase(&mut self.shell_integration_phase)
                 .command_metas(&mut self.command_metas)
+                .activity(&mut self.activity)
                 .palette(&mut self.palette)
                 .base_palette(&self.base_palette)
                 .dec_color(&mut self.dec_color)
@@ -1297,7 +1464,7 @@ mod tests {
         assert!(reply.starts_with("\x1b]1337;Capabilities="));
         assert!(reply.contains("Cw"));
         assert!(reply.contains("Sx"));
-        assert!(reply.ends_with("\x1b\\"));
+        assert!(reply.ends_with("P\x1b\\"));
     }
 
     #[test]

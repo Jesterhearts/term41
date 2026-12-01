@@ -89,23 +89,26 @@ pub(crate) fn active_input_target(input: &mut InputRuntime) -> Option<&mut Input
     input.endpoints.get_mut(&tab_id)
 }
 
-pub(crate) fn startup_tab_titles(
+fn startup_tab_labels(
     input: &InputRuntime,
     render: &RenderRuntime,
-) -> Vec<(String, bool)> {
+) -> Vec<(String, bool, Option<terminal41::TabActivity>)> {
     let tab_order = render.input_state.lock().tab_order.clone();
     tab_order
         .iter()
         .filter_map(|tab_id| {
             let tab = input.endpoints.get(tab_id)?;
-            let title = tab
-                .snapshot_output
-                .lock()
-                .read()
+            let mut output = tab.snapshot_output.lock();
+            let snapshot = output.read();
+            let title = snapshot
                 .current_title
                 .clone()
                 .unwrap_or_else(|| "Shell".to_owned());
-            Some((title, Some(*tab_id) == input.active_tab))
+            Some((
+                title,
+                Some(*tab_id) == input.active_tab,
+                snapshot.activity.clone(),
+            ))
         })
         .collect()
 }
@@ -147,12 +150,13 @@ pub(crate) fn present_startup_frame(
         return false;
     };
 
-    let tab_titles = startup_tab_titles(&host.input, &host.render);
-    let tabs: Vec<renderer::TabInfo<'_>> = tab_titles
+    let tab_labels = startup_tab_labels(&host.input, &host.render);
+    let tabs: Vec<renderer::TabInfo<'_>> = tab_labels
         .iter()
-        .map(|(label, active)| renderer::TabInfo {
+        .map(|(label, active, activity)| renderer::TabInfo {
             label,
             active: *active,
+            activity: activity.as_ref(),
         })
         .collect();
     let startup_grid = host

@@ -144,6 +144,7 @@ pub const RUNNING: [u8; 3] = [140, 140, 140];
 pub struct TabInfo<'s> {
     pub label: &'s str,
     pub active: bool,
+    pub activity: Option<&'s terminal41::TabActivity>,
 }
 
 /// CSD window control state passed to the renderer each frame.

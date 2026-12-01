@@ -144,7 +144,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Glyph Protocol                                 | 🟦 Watching  | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
 | Light/dark mode reports                        | 🟦 Watching  | Neither `?2031` change notifications nor the `CSI ? 996 n` query is implemented.                  |
 | In-band resize and visibility reports          | Unsupported  | `?2048` resize notifications and `?2033` visibility reports.                                      |
-| Progress and program status                    | Unsupported  | `OSC 9;4` progress, `OSC 7501` program status, and iTerm2 `OSC 21337` session status.             |
+| Progress and program status                    | Supported    | `OSC 9;4` progress and `OSC 7501` program status appear in each tab header.                       |
 | Hierarchical context signalling                | Unsupported  | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Host-triggered desktop notifications           | ❌ Unplanned | Local attention and desktop integration should stay user-controlled.                              |
 | Host-driven tabs/windows/panes/session routing | ❌ Unplanned | Local UI and input routing are not controlled by escape sequences.                                |
@@ -152,6 +152,12 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Rich non-text clipboard data                   | ❌ Unplanned | Non-text clipboard formats expand local-integration and parser surface.                           |
 
 </details>
+
+Tab headers show a spinner while work is running and a small bar when a percentage is available.
+Paused, blocked, done, and error states have their own icons. Hover over a tab to see its reported
+status and any message. A new `OSC 9;4` progress report can replace an earlier `OSC 7501` completion
+or error in the tab. A later completion or error can still appear if the program leaves progress
+set.
 
 ## Building
 

@@ -80,6 +80,7 @@ mod tests {
             command_editor_hidden: false,
             synchronized_update_active: false,
             current_title: None,
+            activity: None,
             reset_cached_rows: false,
         }
     }

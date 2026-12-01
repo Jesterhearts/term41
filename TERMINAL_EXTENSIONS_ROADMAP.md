@@ -199,16 +199,14 @@ supporting them.
 
 ### Status, Context, And Capture
 
-- [`OSC 9;4` progress][progress] reports progress and states such as indeterminate, paused, or
-  error. It is separate from desktop notifications.
 - [`OSC 3008` hierarchical context signalling][context] marks nested contexts such as shells,
   commands, containers, VMs, and privilege changes. Systemd tools emit these markers.
 - [`?2034` / `SBQUERY`][semantic-blocks] lets apps request structured command blocks.
   [`XTCAPTURE`][capture] provides text-buffer capture. [`OSC 533`][screenshot] is a separate
   screen-region capture proposal.
-- [`OSC 7501` program status][program-status], published in October 2026, reports application states
-  such as working or blocked. iTerm2's [`OSC 21337` session status][session-status] sets session
-  status text and indicator colors.
+- iTerm2's [`OSC 21337` session status][session-status] sets session status text and indicator
+  colors. [`OSC 9;4` progress][progress] and [`OSC 7501` program status][program-status] are already
+  supported in tab headers.
 - [`OSC 7577` program resume][program-resume] and [`OSC 88` terminal resume][terminal-resume] are
   separate proposals for apps to report how to relaunch them after a restart. The `OSC 7577` draft
   was published in November 2026.

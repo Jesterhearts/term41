@@ -333,6 +333,7 @@ pub(super) fn apply_osc_action(
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
     command_metas: &mut HashMap<u64, CommandMeta>,
+    activity: &mut crate::activity::TerminalActivity,
     palette: &mut ColorPalette,
     base_palette: &ColorPalette,
     dec_color: &mut DecColorState,
@@ -361,6 +362,7 @@ pub(super) fn apply_osc_action(
                 .current_prompt_row(current_prompt_row)
                 .shell_integration_phase(shell_integration_phase)
                 .command_metas(command_metas)
+                .activity(activity)
                 .palette(palette)
                 .base_palette(base_palette)
                 .dec_color(dec_color)

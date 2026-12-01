@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::renderer::paint::TabTooltip;
+use crate::renderer::paint::tab_activity_rects;
 
 /// close) are rendered at the right edge.
 pub(in crate::renderer::r#impl) fn render_tab_bar(
@@ -250,6 +251,20 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         }
     }
 
+    let elapsed = APP_START_TIME.get().unwrap().elapsed();
+    for tab in &plan.tabs {
+        for rect in tab_activity_rects(tab, cell_w, cell_h, elapsed) {
+            push_rect(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                pack_color(&rect.color, 255),
+                bg_vertices,
+                bg_indices,
+            );
+        }
+    }
     plan.tooltip.filter(|_| controls.tab_menu.is_none())
 }
 

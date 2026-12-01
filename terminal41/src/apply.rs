@@ -149,6 +149,12 @@ pub(crate) fn apply(
             crate::control::apply_csi(crate::control::ControlState::new(terminal), action, effects)
         }
         dispatch::TerminalAction::Esc(action) => {
+            if matches!(
+                action,
+                dispatch::EscAction::Parsed(crate::parser::ParsedEscAction::HardReset)
+            ) {
+                terminal.activity = Default::default();
+            }
             dispatch::apply_esc_action(
                 action,
                 &mut terminal.active,
@@ -197,6 +203,7 @@ pub(crate) fn apply(
                 &mut terminal.metadata.current_prompt_row,
                 &mut terminal.metadata.shell_integration_phase,
                 &mut terminal.metadata.command_metas,
+                &mut terminal.activity,
                 &mut terminal.palette,
                 &terminal.base_palette,
                 &mut terminal.dec_color,
