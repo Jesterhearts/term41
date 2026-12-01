@@ -42,6 +42,7 @@ use crate::parser::execute_status;
 use crate::parser::execute_with_scrollback_policy;
 use crate::parser::put_8bit_byte_with_scrollback_policy;
 use crate::parser::put_ascii_run_with_scrollback_policy;
+use crate::parser::put_grapheme_text;
 use crate::parser::put_printable_with_scrollback_policy_and_emoji_compat;
 use crate::parser::put_status_8bit_byte;
 use crate::parser::put_status_ascii_run;
@@ -185,7 +186,28 @@ pub(super) fn apply_basic_action(
     bell_pending: &mut bool,
     preserve_top_origin_scrollback: bool,
     legacy_emoji_compatibility: bool,
+    grapheme_mode: bool,
 ) {
+    if grapheme_mode {
+        let text = match &action {
+            BasicAction::PrintAscii(run) => Some(str::from_utf8(run).unwrap()),
+            BasicAction::PrintText(run) => Some(*run),
+            BasicAction::Print(text) => Some(text.as_str()),
+            BasicAction::Print8Bit(_) | BasicAction::Execute(_) => None,
+        };
+        if let Some(text) = text {
+            let view = screen::screen_viewport(active, viewport);
+            put_grapheme_text(
+                active,
+                &view,
+                text,
+                insert_mode,
+                preserve_top_origin_scrollback,
+            );
+            return;
+        }
+    }
+    active.grapheme_continuation = false;
     match action {
         BasicAction::PrintAscii(run) => apply_ascii_run(
             active,

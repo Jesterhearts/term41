@@ -184,34 +184,24 @@ fn basic_action_dirty_scope(
         return SnapshotDirtyScope::CursorRows;
     }
 
-    match action {
-        dispatch::BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c') => SnapshotDirtyScope::All,
-        dispatch::BasicAction::PrintAscii(run) => {
-            let cols = terminal.viewport.cols.max(1);
-            if before.cursor_col.saturating_add(run.len() as u32) > cols {
-                SnapshotDirtyScope::All
-            } else {
-                SnapshotDirtyScope::CursorRows
-            }
+    // UTF-8 byte length bounds the advance, including for a scalar split
+    // across reads. Compare against the effective width of a DEC wide row.
+    let max_advance = match action {
+        dispatch::BasicAction::PrintAscii(run) => run.len(),
+        dispatch::BasicAction::PrintText(run) => run.len(),
+        dispatch::BasicAction::Print(text) => text.len(),
+        dispatch::BasicAction::Print8Bit(_) => 1,
+        dispatch::BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c') => {
+            return SnapshotDirtyScope::All;
         }
-        dispatch::BasicAction::PrintText(run) => {
-            // UTF-8 byte length is a cheap conservative upper bound for
-            // terminal column width, so it can detect possible wrapping
-            // without recounting chars on every mixed text run.
-            if before.cursor_col.saturating_add(run.len() as u32) > terminal.viewport.cols.max(1) {
-                SnapshotDirtyScope::All
-            } else {
-                SnapshotDirtyScope::CursorRows
-            }
-        }
-        dispatch::BasicAction::Print(_) | dispatch::BasicAction::Print8Bit(_) => {
-            if before.cursor_col.saturating_add(1) > terminal.viewport.cols.max(1) {
-                SnapshotDirtyScope::All
-            } else {
-                SnapshotDirtyScope::CursorRows
-            }
-        }
-        dispatch::BasicAction::Execute(_) => SnapshotDirtyScope::CursorRows,
+        dispatch::BasicAction::Execute(_) => return SnapshotDirtyScope::CursorRows,
+    };
+    let viewport = screen::screen_viewport(&terminal.active, &terminal.viewport);
+    let cols = crate::parser::current_row_display_cols(&terminal.active, &viewport);
+    if (before.cursor_col as usize).saturating_add(max_advance) > cols as usize {
+        SnapshotDirtyScope::All
+    } else {
+        SnapshotDirtyScope::CursorRows
     }
 }
 

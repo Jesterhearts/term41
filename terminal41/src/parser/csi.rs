@@ -28,11 +28,11 @@ use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::current_row_display_cols;
 use crate::parser::next_tab_stop;
 use crate::parser::prev_tab_stop;
-use crate::parser::put_char_with_scrollback_policy;
 use crate::parser::row_display_cols;
 use crate::parser::sync_screen_erase_defaults;
 use crate::parser::valid_page_lines;
 use crate::parser::valid_screen_lines;
+use crate::parser::write::repeat_main_cell;
 use crate::screen;
 use crate::screen::ActiveDisplay;
 use crate::screen::grid;
@@ -615,12 +615,13 @@ fn apply_main_csi(
                 let insert = modes.insert_mode;
                 let view = screen::screen_viewport(screen, &viewport);
                 for _ in 0..count.max(1) {
-                    put_char_with_scrollback_policy(
+                    repeat_main_cell(
                         screen,
                         &view,
                         ch.clone(),
                         insert,
                         preserve_top_origin_scrollback,
+                        modes.grapheme_mode,
                     );
                 }
             }
@@ -1007,7 +1008,14 @@ pub(crate) fn csi_apply(
     match action {
         ParsedCsiAction::Unsupported => (),
         ParsedCsiAction::StatusLine(action) => {
-            apply_status_line_csi(screen, viewport, palette, modes.insert_mode, action);
+            apply_status_line_csi(
+                screen,
+                viewport,
+                palette,
+                modes.insert_mode,
+                modes.grapheme_mode,
+                action,
+            );
         }
         ParsedCsiAction::Main(_) => {
             unreachable!("main CSI actions are applied before state is split")

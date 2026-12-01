@@ -491,6 +491,131 @@ mod emoji_compatibility_tests {
     const BASH_ZWJ_EMOJI: &str = "👩🏼\u{200D}❤\u{FE0F}\u{200D}💋\u{200D}👩🏽";
 
     #[test]
+    fn grapheme_negotiation_overrides_legacy_emoji_until_reset() {
+        let mut term = TestTerm::new_80x24();
+        term.emoji_compatibility_mode = EmojiCompatibilityMode::On;
+        term.process(b"\x1b[?2027$p\x1b[?2027h\x1b[?2027$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2027;2$y\x1b[?2027;1$y");
+
+        for byte in BASH_ZWJ_EMOJI.bytes() {
+            term.process(&[byte]);
+        }
+        term.process(b"\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;3R");
+        assert_eq!(term.visible_row(0).cells[0], BASH_ZWJ_EMOJI);
+        assert!(term.visible_row(0).cells[1].is_empty());
+
+        term.process(b"\r\x1b[?2027l\x1b[?2027$p");
+        term.process(BASH_ZWJ_EMOJI.as_bytes());
+        term.process(b"\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2027;2$y\x1b[1;12R");
+
+        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+            term.process(b"\x1b[?2027h");
+            term.process(reset);
+            term.process(b"\x1b[?2027$p");
+            assert_eq!(term.take_pending_output(), b"\x1b[?2027;2$y");
+        }
+    }
+
+    #[test]
+    fn grapheme_overwrites_use_the_existing_column_span_after_mode_changes() {
+        let mut term = TestTerm::new_80x24();
+        term.process("·X\x1b[?2027h·Y".as_bytes());
+        assert_eq!(term.cursor_col(), 5);
+        assert!(term.visible_row(0).cells[3].is_empty());
+
+        term.process(b"\rZ\x1b[?2027l\x1b[4GQ");
+        assert_eq!(term.row_text(0).trim_end(), "ZX QY");
+        assert_eq!(term.visible_row(0).cells[2], " ");
+    }
+
+    #[test]
+    fn grapheme_width_growth_wraps_the_complete_cluster() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"\x1b[?2027habc1");
+        term.process("\u{FE0F}\u{20E3}".as_bytes());
+        assert_eq!(term.cursor(), (1, 2));
+        assert_eq!(term.row_text(0), "abc ");
+        assert_eq!(term.visible_row(1).cells[0], "1\u{FE0F}\u{20E3}");
+        assert!(term.visible_row(1).cells[1].is_empty());
+    }
+
+    #[test]
+    fn grapheme_mode_applies_to_printing_and_repeat_on_the_status_line() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[2$~\x1b[1$}\x1b[?2027h·\x1b[b".as_bytes());
+
+        let status = term.active.status_line.as_ref().unwrap();
+        assert_eq!(status.cursor.col, 4);
+        assert_eq!(status.row.cells[0], "·");
+        assert!(status.row.cells[1].is_empty());
+        assert_eq!(status.row.cells[2], "·");
+        assert!(status.row.cells[3].is_empty());
+        assert_eq!(term.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn grapheme_repeat_keeps_the_width_that_fit_at_the_margin() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"\x1b[?2027h\x1b[?7labc1");
+        term.process("\u{FE0F}\u{20E3}\r\x1b[b".as_bytes());
+
+        assert_eq!(term.cursor_col(), 1);
+        assert_eq!(term.visible_row(0).cells[0], "1\u{FE0F}\u{20E3}");
+        assert_eq!(term.visible_row(0).cells[1], "b");
+    }
+
+    #[test]
+    fn grapheme_mode_keeps_kitty_placeholders_one_column_wide() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?2027h\u{10EEEE}\u{0305}\u{0305}X".as_bytes());
+
+        assert_eq!(term.cursor_col(), 2);
+        assert_eq!(term.visible_row(0).cells[0], "\u{10EEEE}\u{0305}\u{0305}");
+        assert_eq!(term.visible_row(0).cells[1], "X");
+    }
+
+    #[test]
+    fn grapheme_mode_keeps_block_art_and_box_drawing_in_adjacent_cells() {
+        let mut term = TestTerm::new_80x24();
+        let drawing = "▀▄█▌▐░▒▓─│╭┳";
+        let farmer = "🧑\u{200D}🌾";
+        term.process(format!("\x1b[?2027h{drawing}{farmer}·X\x1b[6n").as_bytes());
+
+        let cells = &term.visible_row(0).cells;
+        for (col, ch) in drawing.chars().enumerate() {
+            assert_eq!(cells[col], ch.to_string());
+        }
+        let col = drawing.chars().count();
+        assert_eq!(cells[col], farmer);
+        assert!(cells[col + 1].is_empty());
+        assert_eq!(cells[col + 2], "·");
+        assert!(cells[col + 3].is_empty());
+        assert_eq!(cells[col + 4], "X");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;18R");
+    }
+
+    #[test]
+    fn grapheme_mode_does_not_carry_a_single_shift_past_utf8_text() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2027h\x1b*0\x1bN");
+        term.process("éx".as_bytes());
+
+        assert_eq!(term.row_text(0).trim_end(), "éx");
+    }
+
+    #[test]
+    fn grapheme_segmentation_includes_spacing_marks_and_stops_at_cursor_motion() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?2027hका".as_bytes());
+        assert_eq!(term.visible_row(0).cells[0], "का");
+        term.process(b"\x1b[2G");
+        term.process("\u{0301}".as_bytes());
+        assert_eq!(term.visible_row(0).cells[0], "का");
+    }
+
+    #[test]
     fn auto_uses_legacy_width_inside_osc_133_command_phase() {
         let mut term = TestTerm::new(40, 3, 100, 16, 8);
 

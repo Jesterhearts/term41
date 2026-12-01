@@ -47,7 +47,7 @@ pub(crate) use self::text::execute;
 pub(crate) use self::text::execute_with_scrollback_policy;
 pub(crate) use self::write::put_8bit_byte_with_scrollback_policy;
 pub(crate) use self::write::put_ascii_run_with_scrollback_policy;
-pub(crate) use self::write::put_char_with_scrollback_policy;
+pub(crate) use self::write::put_grapheme_text;
 pub(crate) use self::write::put_printable_with_scrollback_policy_and_emoji_compat;
 pub(crate) use self::write::put_status_8bit_byte;
 pub(crate) use self::write::put_status_ascii_run;
@@ -108,7 +108,7 @@ fn row_display_cols(
     line_attr_display_cols(line_attr, viewport)
 }
 
-fn current_row_display_cols(
+pub(crate) fn current_row_display_cols(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {

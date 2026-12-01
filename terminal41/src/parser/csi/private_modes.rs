@@ -58,6 +58,8 @@ pub(super) fn apply_private_mode(
         modes.focus_reporting = enable;
     } else if mode == mode::PrivateMode::SynchronizedUpdate {
         modes.synchronized_update_since = enable.then(Instant::now);
+    } else if mode == mode::PrivateMode::Grapheme {
+        modes.grapheme_mode = enable;
     } else if mode == mode::PrivateMode::InBandResize {
         modes.in_band_resize = enable.then(|| TextAreaSize::new(viewport, cell_dimensions));
         if let Some(size) = modes.in_band_resize {
@@ -342,6 +344,13 @@ pub(super) fn query_private_mode(
         }
         mode::PrivateMode::SynchronizedUpdate => {
             if modes.synchronized_update_since.is_some() {
+                1
+            } else {
+                2
+            }
+        }
+        mode::PrivateMode::Grapheme => {
+            if modes.grapheme_mode {
                 1
             } else {
                 2

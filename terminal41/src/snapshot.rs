@@ -859,6 +859,25 @@ mod tests {
     }
 
     #[test]
+    fn split_wide_grapheme_updates_scrolled_rows_in_snapshot() {
+        let mut terminal = terminal();
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(
+            &mut terminal,
+            b"\x1b[?1049h\x1b[?2027h\x1b[2;3r\x1b[2;1HB\x1b[3;1H1234",
+        );
+        let first = snapshot_terminal(&mut terminal);
+        assert_eq!(snapshot_row_text(&first.rows[1]), "B    ");
+
+        for byte in "·".bytes() {
+            processor.process_bytes(&mut terminal, &[byte]);
+        }
+        let snap = snapshot_terminal(&mut terminal);
+        let scrolled = snap.rows.iter().find(|row| row.screen_row == 1).unwrap();
+        assert_eq!(snapshot_row_text(scrolled), "1234 ");
+    }
+
+    #[test]
     fn clear_to_end_of_wrapped_row_drops_stale_continuations() {
         let mut terminal = terminal();
         let mut processor = TerminalProcessor::new();

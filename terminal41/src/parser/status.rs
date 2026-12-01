@@ -1,6 +1,6 @@
 use config41::ColorPalette;
 
-use super::write::put_status_char;
+use super::write::repeat_status_cell;
 use super::write::status_delete_chars;
 use super::write::status_erase_chars;
 use super::write::status_line_mut;
@@ -60,6 +60,7 @@ pub(crate) fn apply_status_line_csi(
     viewport: &Viewport,
     palette: &mut ColorPalette,
     insert_mode: bool,
+    grapheme_mode: bool,
     action: StatusLineCsiAction<'_>,
 ) {
     let Some(status) = status_line_mut(screen) else {
@@ -144,7 +145,7 @@ pub(crate) fn apply_status_line_csi(
         StatusLineCsiAction::RepeatLastChar { count } => {
             if let Some(last) = status.last_char.clone() {
                 for _ in 0..count {
-                    put_status_char(screen, viewport, last.clone(), insert_mode);
+                    repeat_status_cell(screen, viewport, last.clone(), insert_mode, grapheme_mode);
                 }
             }
         }

@@ -83,6 +83,8 @@ pub struct TerminalModes {
     /// `CSI ? 2026 h` arrives until either `CSI ? 2026 l` clears it or the
     /// internal synchronized-update safety deadline passes; otherwise `None`.
     pub synchronized_update_since: Option<Instant>,
+    /// Mode 2027 - use negotiated Unicode grapheme handling for UTF-8 text.
+    pub(crate) grapheme_mode: bool,
     /// Mode 2048. While enabled, stores the last text area reported or queued.
     pub(crate) in_band_resize: Option<crate::report::TextAreaSize>,
     /// IRM (ANSI mode 4) - Insert/Replace mode. When `true`, printing a
@@ -138,6 +140,7 @@ impl TerminalModes {
             bracketed_paste: false,
             focus_reporting: false,
             synchronized_update_since: None,
+            grapheme_mode: false,
             in_band_resize: None,
             insert_mode: false,
             newline_mode: false,

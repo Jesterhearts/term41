@@ -191,8 +191,6 @@ supporting them.
 
 - [`?2033` visibility][visibility] lets apps query visibility (`CSI ? 998 n`) and subscribe to
   changes, for example to pause rendering in a hidden tab.
-- [`?2027` grapheme mode][grapheme] negotiates grapheme-cluster behavior. `term41` stores grapheme
-  clusters but does not expose this mode.
 - [`?2028` reflow][reflow] lets apps control which lines can rewrap on resize.
 - [`?2029` passive mouse tracking][passive-mouse] reports mouse activity while retaining local
   selection. [`?2030` text selection tracking][selection] reports selected ranges to the app.
@@ -400,7 +398,6 @@ Security:
 [capture]: https://contour-terminal.org/vt-extensions/buffer-capture/
 [color-scheme]: https://contour-terminal.org/vt-extensions/color-palette-update-notifications/
 [context]: https://uapi-group.org/specifications/specs/osc_context/
-[grapheme]: https://github.com/contour-terminal/terminal-unicode-core
 [iterm-escapes]: https://iterm2.com/documentation-escape-codes.html
 [passive-mouse]: https://github.com/contour-terminal/vt-extensions/blob/master/passive-mouse-tracking.md
 [program-resume]: https://www.superlogical.com/rex/docs/build/program-resume

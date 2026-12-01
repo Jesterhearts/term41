@@ -115,6 +115,9 @@ pub(crate) fn apply(
         terminal.snapshot.mark_all();
     }
     let was_on_alt_screen = terminal.on_alt_screen;
+    if !matches!(action, dispatch::TerminalAction::Basic(_)) {
+        terminal.active.grapheme_continuation = false;
+    }
     let pending = match action {
         dispatch::TerminalAction::Ignore => dispatch::PendingApplication::None,
         dispatch::TerminalAction::Basic(action) => {
@@ -130,6 +133,7 @@ pub(crate) fn apply(
                 &mut effects.bell,
                 preserve_top_origin_scrollback,
                 legacy_emoji_compatibility,
+                terminal.modes.grapheme_mode,
             );
             dispatch::PendingApplication::None
         }

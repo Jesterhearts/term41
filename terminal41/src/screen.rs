@@ -95,6 +95,12 @@ pub enum StatusDisplayKind {
     HostWritable,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PrintedCell {
+    pub(crate) text: SmolStr,
+    pub(crate) width: usize,
+}
+
 #[derive(Debug)]
 pub struct StatusLine {
     pub row: Row,
@@ -107,7 +113,7 @@ pub struct StatusLine {
     pub underline_color: Option<Srgb<u8>>,
     pub(crate) underline_index: ColorSource,
     pub current_hyperlink: Option<HyperlinkId>,
-    pub last_char: Option<SmolStr>,
+    pub(crate) last_char: Option<PrintedCell>,
 }
 
 impl StatusLine {
@@ -196,7 +202,9 @@ pub struct Screen {
     pub(crate) cursor_visible: bool,
     /// Last character placed by `put_char` or `put_ascii_run`, used by REP
     /// (`CSI Ps b`) to repeat the preceding graphic character.
-    pub(crate) last_char: Option<SmolStr>,
+    pub(crate) last_char: Option<PrintedCell>,
+    /// Whether the last negotiated text write can still be extended.
+    pub(crate) grapheme_continuation: bool,
     /// Per-column tab stops. `tab_stops[c]` is `true` when column `c` is a
     /// tab stop. Defaults to every 8 columns (8, 16, 24, ...).
     pub(crate) tab_stops: Vec<bool>,
@@ -288,6 +296,7 @@ impl Screen {
             current_hyperlink: None,
             cursor_visible: true,
             last_char: None,
+            grapheme_continuation: false,
             tab_stops: init_tab_stops(cols),
             origin_mode: false,
             nrc_mode: false,
@@ -1254,6 +1263,7 @@ pub(super) fn resize_screen(
     new_cols: u32,
     new_rows: u32,
 ) -> ResizeScreenOutcome {
+    screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
 
     if new_cols != old_cols {
