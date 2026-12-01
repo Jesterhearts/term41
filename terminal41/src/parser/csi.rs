@@ -34,6 +34,7 @@ use crate::parser::valid_page_lines;
 use crate::parser::valid_screen_lines;
 use crate::parser::write::repeat_main_cell;
 use crate::report::write_color_scheme_report;
+use crate::report::write_visibility_report;
 use crate::screen;
 use crate::screen::ActiveDisplay;
 use crate::screen::grid;
@@ -434,6 +435,7 @@ fn apply_main_csi(
         protocol,
         saved_modes,
         vt52_cursor_addr,
+        view_hidden: _,
     } = state;
     let crate::control::ScreenBuffers {
         active: screen,
@@ -964,6 +966,7 @@ pub(crate) fn csi_apply(
         protocol,
         saved_modes,
         vt52_cursor_addr,
+        view_hidden,
     } = state;
     let crate::control::ScreenBuffers {
         active: screen,
@@ -1067,6 +1070,7 @@ pub(crate) fn csi_apply(
                         dec_color,
                         mode,
                         enable,
+                        view_hidden,
                         (cell_width, cell_height),
                         pending_output,
                     ),
@@ -1095,6 +1099,11 @@ pub(crate) fn csi_apply(
                     continue;
                 };
                 if let Some(&saved) = saved_modes.get(&mode) {
+                    if mode == mode::PrivateMode::VisibilityReporting
+                        && saved == modes.visibility_reporting
+                    {
+                        continue;
+                    }
                     apply_private_mode(
                         modes,
                         screen,
@@ -1106,6 +1115,7 @@ pub(crate) fn csi_apply(
                         dec_color,
                         mode,
                         saved,
+                        view_hidden,
                         (cell_width, cell_height),
                         pending_output,
                     );
@@ -1166,6 +1176,8 @@ pub(crate) fn csi_apply(
                 conformance::write_csi(pending_output, modes.c1_mode, format_args!("?{status}n"));
             } else if selector == 996 {
                 write_color_scheme_report(pending_output, modes.c1_mode, base_palette.bg);
+            } else if selector == 998 {
+                write_visibility_report(pending_output, modes.c1_mode, view_hidden);
             }
         }
         ParsedCsiAction::QueryPrivateMode { mode: ps } => {

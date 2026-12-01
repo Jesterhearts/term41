@@ -916,18 +916,17 @@ impl RenderHost {
             }
         };
 
-        // The window thread owns the input half, so it arrives there as an
-        // event rather than by direct handoff.
-        let _ = self.proxy.send_event(AppEvent::RegisterInputEndpoint {
-            tab_id: id,
-            endpoint: Box::new(session.endpoint),
-        });
-
-        (session.start_terminal)(&session.tab);
         self.tabs.push(session.tab);
         self.active_tab_id = id;
         self.sync_input_state();
-        self.sync_active_input_tab();
+
+        // The window thread installs the input endpoint and sets visibility
+        // before the child can query its new terminal.
+        let _ = self.proxy.send_event(AppEvent::OpenInputTab {
+            tab_id: id,
+            endpoint: Box::new(session.endpoint),
+            start_terminal: session.start_terminal,
+        });
     }
 
     fn close_active_tab(&mut self) {

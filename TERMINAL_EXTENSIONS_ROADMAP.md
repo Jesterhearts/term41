@@ -177,8 +177,6 @@ supporting them.
 
 ### Private Modes
 
-- [`?2033` visibility][visibility] lets apps query visibility (`CSI ? 998 n`) and subscribe to
-  changes, for example to pause rendering in a hidden tab.
 - [`?2028` reflow][reflow] lets apps control which lines can rewrap on resize.
 - [`?2029` passive mouse tracking][passive-mouse] reports mouse activity while retaining local
   selection. [`?2030` text selection tracking][selection] reports selected ranges to the app.
@@ -397,5 +395,4 @@ Security:
 [semantic-blocks]: https://contour-terminal.org/vt-extensions/semantic-block-query/
 [session-status]: https://iterm2.com/documentation-session-status.html
 [terminal-resume]: https://github.com/otty-sh/osc-88
-[visibility]: https://ghostty.org/docs/install/release-notes/1-4-0
 [xterm]: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html

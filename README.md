@@ -133,6 +133,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | OSC 52 clipboard                               | Supported   | Read/write requests are policy-gated and default to asking.                                       |
 | Bracketed paste                                | Supported   | xterm-compatible paste wrapping.                                                                  |
 | Focus reporting                                | Supported   | Standard focus in/out reporting.                                                                  |
+| Visibility reports                             | Supported   | `CSI ? 998 n` queries tab visibility; mode `?2033` subscribes to changes.                         |
 | xterm mouse protocols                          | Supported   | Legacy, UTF-8, SGR, URXVT, and SGR-Pixels (`?1016`) encodings.                                    |
 | Window and cell size reports                   | Supported   | Includes common size-query responses.                                                             |
 | XTVERSION-style reports                        | Supported   | Coarse terminal version reporting.                                                                |
@@ -148,9 +149,15 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
 | Rich non-text clipboard data                   | Unplanned   | Non-text clipboard formats expand local-integration and parser surface.                           |
-| In-band resize and visibility reports          | Unsupported | `?2048` resize notifications and `?2033` visibility reports.                                      |
 | Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Glyph Protocol                                 | Watching    | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
+
+[Visibility reports](https://rockorager.dev/misc/visibility-reports/) use `CSI ? 999 ; 2 n` for a
+hidden tab and `CSI ? 999 ; 1 n` for a potentially visible tab. Background tabs are hidden. The
+selected tab is potentially visible unless the window system reports that the window is hidden,
+minimized, or fully covered. On Wayland, winit does not expose that window state, so reports track
+tab selection only. On X11, minimizing an already unfocused window may go undetected until another
+window event arrives.
 
 [Grapheme mode](https://github.com/contour-terminal/terminal-unicode-core) is off by default. Apps
 can query it with `CSI ? 2027 $ p`, enable it with `CSI ? 2027 h`, and restore the usual text

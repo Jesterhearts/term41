@@ -496,7 +496,7 @@ fn main() {
     .expect("failed to spawn PTY");
     // The input endpoint is installed before the event loop can deliver
     // replies.
-    (initial_session.start_terminal)(&initial_session.tab);
+    (initial_session.start_terminal)();
 
     let input_state = Arc::new(Mutex::new(InputState {
         keybindings: startup_keybindings,
@@ -552,6 +552,7 @@ fn main() {
 
     let mut host = WindowHost {
         window: None,
+        window_occluded: false,
         startup: StartupState {
             presenter: None,
             font_system: Some(startup_font_system),
@@ -563,6 +564,7 @@ fn main() {
         input: InputRuntime {
             endpoints: HashMap::from([(TabId(0), initial_session.endpoint)]),
             active_tab: Some(TabId(0)),
+            window_hidden: false,
         },
         command: CommandRuntime {
             catalog: CommandCatalog::from_config(&startup_command_editor),

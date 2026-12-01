@@ -14,6 +14,7 @@ use crate::io::mouse::apply_mouse_mode;
 use crate::mode;
 use crate::parser::sync_screen_erase_defaults;
 use crate::report::TextAreaSize;
+use crate::report::write_visibility_report;
 use crate::screen;
 
 pub(super) fn apply_private_mode(
@@ -27,6 +28,7 @@ pub(super) fn apply_private_mode(
     dec_color: &mut DecColorState,
     mode: mode::PrivateMode,
     enable: bool,
+    view_hidden: bool,
     cell_dimensions: (u32, u32),
     output: &mut Vec<u8>,
 ) {
@@ -62,6 +64,11 @@ pub(super) fn apply_private_mode(
         modes.grapheme_mode = enable;
     } else if mode == mode::PrivateMode::ColorSchemeReporting {
         modes.color_scheme_reporting = enable;
+    } else if mode == mode::PrivateMode::VisibilityReporting {
+        modes.visibility_reporting = enable;
+        if enable {
+            write_visibility_report(output, modes.c1_mode, view_hidden);
+        }
     } else if mode == mode::PrivateMode::InBandResize {
         modes.in_band_resize = enable.then(|| TextAreaSize::new(viewport, cell_dimensions));
         if let Some(size) = modes.in_band_resize {
@@ -360,6 +367,13 @@ pub(super) fn query_private_mode(
         }
         mode::PrivateMode::ColorSchemeReporting => {
             if modes.color_scheme_reporting {
+                1
+            } else {
+                2
+            }
+        }
+        mode::PrivateMode::VisibilityReporting => {
+            if modes.visibility_reporting {
                 1
             } else {
                 2

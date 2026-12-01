@@ -10,6 +10,7 @@ use crate::dcs;
 use crate::dispatch;
 use crate::host;
 use crate::io;
+use crate::report::write_visibility_report;
 
 pub(crate) fn drain_host_reports(
     terminal: &mut Terminal,
@@ -17,6 +18,31 @@ pub(crate) fn drain_host_reports(
 ) {
     out.append(&mut terminal.pending_resize_report);
     out.append(&mut terminal.pending_color_scheme_reports);
+    out.append(&mut terminal.pending_visibility_reports);
+}
+
+impl Terminal {
+    /// Update the session view's visibility. Use `false` when it may be visible
+    /// or when the host cannot determine visibility. Returns whether a new
+    /// report is pending so the host can wake the terminal thread.
+    pub fn set_view_hidden(
+        &mut self,
+        hidden: bool,
+    ) -> bool {
+        if self.view_hidden == hidden {
+            return false;
+        }
+        self.view_hidden = hidden;
+        if !self.modes.visibility_reporting {
+            return false;
+        }
+        write_visibility_report(
+            &mut self.pending_visibility_reports,
+            self.modes.c1_mode,
+            hidden,
+        );
+        true
+    }
 }
 
 /// Effects produced by host-originated input routed back toward the PTY.

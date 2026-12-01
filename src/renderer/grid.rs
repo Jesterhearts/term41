@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn resize_reports_reach_the_host_while_the_pty_is_idle() {
-        let terminal_thread = TerminalThread::new();
+        let terminal_thread = Arc::new(TerminalThread::new());
         let id = TabId(0);
         let (child_exit_tx, _child_exit_rx) = mpsc::channel();
         let (pty, _writer, reader) = Pty::spawn(

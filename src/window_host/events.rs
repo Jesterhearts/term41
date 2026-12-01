@@ -15,8 +15,10 @@ use winit::window::Window;
 use winit::window::WindowId;
 
 use super::AppEvent;
+use super::InputRuntime;
 use super::PhysicalModifierState;
 use super::RecordingPopupState;
+use super::TabId;
 use super::WindowHost;
 use super::apply_terminal_effects;
 use super::dismiss_recording_popup;
@@ -50,6 +52,7 @@ use crate::renderer::RenderEvent;
 use crate::renderer::background::startup_snapshot_path;
 use crate::renderer::compute_gutter_width;
 use crate::renderer::startup::StartupPresenter;
+use crate::unpark_thread_if_started;
 
 impl ApplicationHandler<AppEvent> for WindowHost {
     fn about_to_wait(
@@ -117,11 +120,14 @@ impl ApplicationHandler<AppEvent> for WindowHost {
             AppEvent::ApplyTerminalEffects { tab_id, effects } => {
                 apply_terminal_effects(self, tab_id, effects);
             }
-            AppEvent::RegisterInputEndpoint { tab_id, endpoint } => {
+            AppEvent::OpenInputTab {
+                tab_id,
+                endpoint,
+                start_terminal,
+            } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
-                if self.input.active_tab == Some(tab_id) {
-                    refresh_command_editor_view(self);
-                }
+                activate_input_tab(self, Some(tab_id));
+                start_terminal();
             }
             AppEvent::RemoveInputEndpoint(tab_id) => {
                 self.input.endpoints.remove(&tab_id);
@@ -133,11 +139,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                 self.startup.tabs.retain(|tab| tab.id != tab_id);
             }
             AppEvent::SetActiveInputTab(tab_id) => {
-                self.input.active_tab = tab_id;
-                if let Some(tab_id) = tab_id {
-                    request_window_size_for_tab(self, tab_id);
-                }
-                refresh_command_editor_view(self);
+                activate_input_tab(self, tab_id);
             }
             AppEvent::ResolveClipboardRequest {
                 tab_id,
@@ -264,6 +266,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
             }
 
             WindowEvent::Resized(size) => {
+                sync_window_visibility(self);
                 update_hovered_tab_bar_button(&self.render, None);
                 self.metrics.window_size = (size.width, size.height);
                 refresh_command_editor_view(self);
@@ -283,6 +286,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
             }
 
             WindowEvent::Focused(f) => {
+                sync_window_visibility(self);
                 if !f {
                     update_hovered_tab_bar_button(&self.render, None);
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
@@ -300,6 +304,12 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     self.window.as_ref(),
                     f,
                 );
+                return;
+            }
+
+            WindowEvent::Occluded(occluded) => {
+                self.window_occluded = occluded;
+                sync_window_visibility(self);
                 return;
             }
 
@@ -398,5 +408,50 @@ impl ApplicationHandler<AppEvent> for WindowHost {
             _ => return,
         };
         send(&mut self.render, ev);
+    }
+}
+
+fn activate_input_tab(
+    host: &mut WindowHost,
+    tab_id: Option<TabId>,
+) {
+    let previous = host.input.active_tab;
+    host.input.active_tab = tab_id;
+    if let Some(previous) = previous.filter(|previous| Some(*previous) != tab_id) {
+        sync_tab_visibility(&host.input, previous);
+    }
+    if let Some(tab_id) = tab_id {
+        sync_tab_visibility(&host.input, tab_id);
+        request_window_size_for_tab(host, tab_id);
+    }
+    refresh_command_editor_view(host);
+}
+
+fn sync_window_visibility(host: &mut WindowHost) {
+    // Windows does not emit Occluded when minimized. Also, on X11 winit
+    // updates is_visible after delivering Occluded, so rely on the event.
+    let hidden = host.window_occluded
+        || host
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_minimized() == Some(true));
+    if host.input.window_hidden != hidden {
+        host.input.window_hidden = hidden;
+        if let Some(tab_id) = host.input.active_tab {
+            sync_tab_visibility(&host.input, tab_id);
+        }
+    }
+}
+
+fn sync_tab_visibility(
+    input: &InputRuntime,
+    tab_id: TabId,
+) {
+    let Some(endpoint) = input.endpoints.get(&tab_id) else {
+        return;
+    };
+    let hidden = input.window_hidden || input.active_tab != Some(tab_id);
+    if endpoint.terminal.lock().set_view_hidden(hidden) {
+        unpark_thread_if_started(&endpoint.terminal_thread);
     }
 }

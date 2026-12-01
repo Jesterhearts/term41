@@ -70,6 +70,15 @@ pub(crate) fn write_color_scheme_report(
     conformance::write_csi(out, c1_mode, format_args!("?997;{scheme}n"));
 }
 
+pub(crate) fn write_visibility_report(
+    out: &mut Vec<u8>,
+    c1_mode: C1Mode,
+    view_hidden: bool,
+) {
+    let state = if view_hidden { 2 } else { 1 };
+    conformance::write_csi(out, c1_mode, format_args!("?999;{state}n"));
+}
+
 pub(crate) fn handle_decrqss(
     selector: &[u8],
     terminal: &mut Terminal,

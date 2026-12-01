@@ -66,9 +66,10 @@ pub(crate) enum AppEvent {
         tab_id: TabId,
         effects: TerminalEffects,
     },
-    RegisterInputEndpoint {
+    OpenInputTab {
         tab_id: TabId,
         endpoint: Box<InputEndpoint>,
+        start_terminal: Box<dyn FnOnce() + Send>,
     },
     RemoveInputEndpoint(TabId),
     SetActiveInputTab(Option<TabId>),
@@ -102,7 +103,7 @@ pub(crate) struct Tab {
     pub(crate) pty: Pty,
     pub(crate) window_sync_epoch: u64,
     /// Kept alive for its Drop impl which signals the thread to stop.
-    pub(crate) terminal_thread: TerminalThread,
+    pub(crate) terminal_thread: Arc<TerminalThread>,
 }
 
 pub(crate) struct InputEndpoint {
@@ -194,6 +195,7 @@ impl InputState {
 
 pub(crate) struct WindowHost {
     pub(crate) window: Option<Arc<Window>>,
+    pub(crate) window_occluded: bool,
     pub(crate) startup: StartupState,
     pub(crate) input: InputRuntime,
     pub(crate) command: CommandRuntime,
@@ -220,6 +222,7 @@ pub(crate) struct StartupState {
 pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) active_tab: Option<TabId>,
+    pub(crate) window_hidden: bool,
 }
 
 pub(crate) struct CommandRuntime {

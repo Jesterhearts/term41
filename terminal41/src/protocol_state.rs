@@ -87,6 +87,8 @@ pub struct TerminalModes {
     pub(crate) grapheme_mode: bool,
     /// Mode 2031 - report configured palette changes to the foreground app.
     pub(crate) color_scheme_reporting: bool,
+    /// Mode 2033 - report terminal view visibility changes.
+    pub(crate) visibility_reporting: bool,
     /// Mode 2048. While enabled, stores the last text area reported or queued.
     pub(crate) in_band_resize: Option<crate::report::TextAreaSize>,
     /// IRM (ANSI mode 4) - Insert/Replace mode. When `true`, printing a
@@ -144,6 +146,7 @@ impl TerminalModes {
             synchronized_update_since: None,
             grapheme_mode: false,
             color_scheme_reporting: false,
+            visibility_reporting: false,
             in_band_resize: None,
             insert_mode: false,
             newline_mode: false,

@@ -75,6 +75,10 @@ pub struct Terminal {
     /// thread.
     pub(crate) pending_color_scheme_reports: Vec<u8>,
 
+    /// Host visibility persists across terminal resets.
+    pub(crate) view_hidden: bool,
+    pub(crate) pending_visibility_reports: Vec<u8>,
+
     /// Active text selection, if any. Positions use absolute row indices so
     /// the selection stays locked to content across scrollback trimming.
     pub(crate) selection: Option<Selection>,
@@ -233,6 +237,8 @@ impl Terminal {
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
             pending_color_scheme_reports: Vec::new(),
+            view_hidden: false,
+            pending_visibility_reports: Vec::new(),
             selection: None,
             search: SearchState::new(),
             hyperlinks: HyperlinkRegistry::new(),

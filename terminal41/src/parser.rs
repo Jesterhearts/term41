@@ -1272,6 +1272,54 @@ mod integration_tests {
     }
 
     #[test]
+    fn visibility_reports_on_query_and_every_enable() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[998n\x1b[?998n\x1b[?2033$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?999;1n\x1b[?2033;2$y");
+
+        assert!(!term.set_view_hidden(true));
+        term.process(b"\x1b[?2033;2004h\x1b[?2033$p\x1b[?2033h");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[?999;2n\x1b[?2033;1$y\x1b[?999;2n"
+        );
+        assert!(term.modes.bracketed_paste);
+    }
+
+    #[test]
+    fn visibility_reports_only_transitions_until_disabled() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b G\x1b[?2033h\x1b[?2033s");
+        assert_eq!(term.take_pending_output(), b"\x9b?999;1n");
+
+        assert!(term.set_view_hidden(true));
+        assert!(!term.set_view_hidden(true));
+        assert!(term.set_view_hidden(false));
+        term.process(b"\x1b[?2033l\x1b[?2033$p");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x9b?999;2n\x9b?999;1n\x9b?2033;2$y"
+        );
+
+        assert!(!term.set_view_hidden(true));
+        term.process(b"\x1b[?998n\x1b[?2033r\x1b[?2033r");
+        assert_eq!(term.take_pending_output(), b"\x9b?999;2n\x9b?999;2n");
+    }
+
+    #[test]
+    fn terminal_resets_disable_visibility_reports_but_keep_host_visibility() {
+        let mut term = TestTerm::new_80x24();
+        assert!(!term.set_view_hidden(true));
+        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+            term.process(b"\x1b[?2033h");
+            assert_eq!(term.take_pending_output(), b"\x1b[?999;2n");
+            term.process(reset);
+            term.process(b"\x1b[?2033$p\x1b[?998n");
+            assert_eq!(term.take_pending_output(), b"\x1b[?2033;2$y\x1b[?999;2n");
+        }
+    }
+
+    #[test]
     fn in_band_resize_reports_on_every_enable_and_resets() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2048$p\x1b[?2048;2004h\x1b[?2048$p\x1b[?2048h");

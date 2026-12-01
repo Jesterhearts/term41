@@ -41,6 +41,7 @@ pub enum PrivateMode {
     SynchronizedUpdate = 2026,
     Grapheme = 2027,
     ColorSchemeReporting = 2031,
+    VisibilityReporting = 2033,
     InBandResize = 2048,
 }
 
@@ -84,6 +85,7 @@ impl TryFrom<u16> for PrivateMode {
             2026 => Ok(Self::SynchronizedUpdate),
             2027 => Ok(Self::Grapheme),
             2031 => Ok(Self::ColorSchemeReporting),
+            2033 => Ok(Self::VisibilityReporting),
             2048 => Ok(Self::InBandResize),
             _ => Err(()),
         }

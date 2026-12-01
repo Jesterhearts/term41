@@ -54,9 +54,9 @@ pub(crate) struct SessionRequest {
 pub(crate) struct Session {
     pub(crate) tab: Tab,
     pub(crate) endpoint: InputEndpoint,
-    /// Start processing once the input endpoint is guaranteed to be
-    /// registered before the window thread handles the child's first reply.
-    pub(crate) start_terminal: Box<dyn FnOnce(&Tab)>,
+    /// Start processing once the window thread can route replies and the
+    /// terminal has its initial view visibility.
+    pub(crate) start_terminal: Box<dyn FnOnce() + Send>,
 }
 
 /// Rows available to the child process, which is the grid minus whatever the
@@ -95,7 +95,7 @@ pub(crate) fn spawn_session(
 
     // Create the terminal thread handle before spawning the PTY so the PTY
     // reader can unpark the terminal thread once it starts.
-    let terminal_thread = TerminalThread::new();
+    let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.thread_handle.clone();
 
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
@@ -139,10 +139,15 @@ pub(crate) fn spawn_session(
     let recorder = RecorderControl::new();
 
     let record_output = recorder.clone();
-    let start_terminal = Box::new(move |tab: &Tab| {
-        tab.terminal_thread.spawn(
+    let worker = Arc::downgrade(&terminal_thread);
+    let worker_terminal = terminal.clone();
+    let start_terminal = Box::new(move || {
+        let Some(worker) = worker.upgrade() else {
+            return;
+        };
+        worker.spawn(
             format!("terminal-{}", id.0),
-            tab.terminal.clone(),
+            worker_terminal,
             pty_reader,
             render_thread_handle,
             snapshot_publisher,
