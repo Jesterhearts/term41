@@ -56,6 +56,7 @@ mod geometry_tests {
     use super::drcs_geometry_class;
     use super::fg_batch_for_page;
     use super::fitted_ink_origin_y;
+    use super::frame::row_glyph_y;
     use super::gutter_fill_bg_for_col0;
     use super::gutter_marker_color;
     use super::image_batch_for_page;
@@ -372,6 +373,48 @@ mod geometry_tests {
         assert_eq!(geometry.terminal_dirty_rects.len(), 1);
         assert_eq!(geometry.terminal_dirty_rects[0].y, 500.0);
         assert_eq!(geometry.terminal_dirty_rects[0].h, 20.0);
+    }
+
+    #[test]
+    fn overhanging_glyph_stays_inside_the_row_clear_rect() {
+        let snap = snapshot(80, 24);
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.25,
+            baseline: 14.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            terminal_y_offset: 0.0,
+            block_y_offset: 0.0,
+        };
+        let mut geometry = RenderGeometry::default();
+        let row_top = snapshot_row_y(1, &snap, &layout);
+        push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 800, 1000);
+        let clear = &geometry.terminal_dirty_rects[0];
+
+        let (draw_y, atlas_y) =
+            row_glyph_y(row_top, layout.cell_h, LineAttr::Normal, -3.0, 64.0..90.0)
+                .expect("visible glyph");
+
+        assert_eq!(draw_y, clear.y..clear.y + clear.h);
+        assert_eq!(atlas_y, 67.25..87.5);
+    }
+
+    #[test]
+    fn double_height_glyph_halves_meet_at_the_same_atlas_coordinate() {
+        let top = row_glyph_y(0.0, 20.25, LineAttr::DoubleHeightTop, 1.125, 64.0..84.0)
+            .expect("top half");
+        let bottom = row_glyph_y(
+            20.25,
+            20.25,
+            LineAttr::DoubleHeightBottom,
+            1.125,
+            64.0..84.0,
+        )
+        .expect("bottom half");
+
+        assert_eq!(top, (2.25..20.25, 64.0..73.0));
+        assert_eq!(bottom, (20.25..40.5, 73.0..83.125));
     }
 
     #[test]

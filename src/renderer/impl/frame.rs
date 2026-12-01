@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use config41::CursorShape;
@@ -921,7 +922,6 @@ pub(super) fn append_row_glyphs(
         blink_off,
         rapid_blink_off,
     );
-
     for glyph in glyphs {
         if let Some(clip) = popup_clip {
             let cx = glyph.col as f32 * effective_cell_w + layout.gutter_px;
@@ -963,32 +963,16 @@ pub(super) fn append_row_glyphs(
         let gx = gx.floor();
         let gw = (sw as f32 * scale_x).ceil();
 
-        let is_double_height = matches!(
+        let glyph_offset = layout.baseline - slot.bearing_y as f32 - glyph.y_offset;
+        let Some((glyph_y, atlas_y)) = row_glyph_y(
+            y,
+            layout.cell_h,
             line_attr,
-            LineAttr::DoubleHeightTop | LineAttr::DoubleHeightBottom
-        );
-        let (gy, gh, uv_y_top, uv_y_bot) = if is_double_height {
-            let y_origin = if matches!(line_attr, LineAttr::DoubleHeightTop) {
-                y
-            } else {
-                y - layout.cell_h
-            };
-            let gy_v = y_origin + (layout.baseline - slot.bearing_y as f32 - glyph.y_offset) * 2.0;
-            let gh_v = 2.0 * sh as f32;
-            let vis_top = gy_v.max(y);
-            let vis_bot = (gy_v + gh_v).min(y + layout.cell_h);
-            if vis_bot <= vis_top {
-                continue;
-            }
-            let uv_top = sy as f32 + sh as f32 * (vis_top - gy_v) / gh_v;
-            let uv_bot = sy as f32 + sh as f32 * (vis_bot - gy_v) / gh_v;
-            (vis_top, vis_bot - vis_top, uv_top, uv_bot)
-        } else {
-            let gy = y + layout.baseline - slot.bearing_y as f32 - glyph.y_offset;
-            (gy, sh as f32, sy as f32, (sy + sh) as f32)
+            glyph_offset,
+            sy as f32..(sy + sh) as f32,
+        ) else {
+            continue;
         };
-        let gy = gy.floor();
-        let gh = gh.ceil();
 
         let baseline_y = y + layout.baseline;
         let shear = if glyph.synth_italic { 0.2126_f32 } else { 0.0 };
@@ -1000,32 +984,56 @@ pub(super) fn append_row_glyphs(
             slot.page_index,
             [
                 FgVertex {
-                    pos: [gx + shear_at(gy), gy],
-                    uv: [sx as f32, uv_y_top],
+                    pos: [gx + shear_at(glyph_y.start), glyph_y.start],
+                    uv: [sx as f32, atlas_y.start],
                     color: fg_color,
                     flags,
                 },
                 FgVertex {
-                    pos: [gx + gw + shear_at(gy), gy],
-                    uv: [(sx + sw) as f32, uv_y_top],
+                    pos: [gx + gw + shear_at(glyph_y.start), glyph_y.start],
+                    uv: [(sx + sw) as f32, atlas_y.start],
                     color: fg_color,
                     flags,
                 },
                 FgVertex {
-                    pos: [gx + shear_at(gy + gh), gy + gh],
-                    uv: [sx as f32, uv_y_bot],
+                    pos: [gx + shear_at(glyph_y.end), glyph_y.end],
+                    uv: [sx as f32, atlas_y.end],
                     color: fg_color,
                     flags,
                 },
                 FgVertex {
-                    pos: [gx + gw + shear_at(gy + gh), gy + gh],
-                    uv: [(sx + sw) as f32, uv_y_bot],
+                    pos: [gx + gw + shear_at(glyph_y.end), glyph_y.end],
+                    uv: [(sx + sw) as f32, atlas_y.end],
                     color: fg_color,
                     flags,
                 },
             ],
         );
     }
+}
+
+pub(super) fn row_glyph_y(
+    row_top: f32,
+    cell_h: f32,
+    line_attr: LineAttr,
+    glyph_offset: f32,
+    atlas_y: Range<f32>,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let (glyph_top, scale_y) = match line_attr {
+        LineAttr::DoubleHeightTop => (row_top + glyph_offset * 2.0, 2.0),
+        LineAttr::DoubleHeightBottom => (row_top - cell_h + glyph_offset * 2.0, 2.0),
+        LineAttr::Normal | LineAttr::DoubleWidth => ((row_top + glyph_offset).floor(), 1.0),
+    };
+    let glyph_bottom = glyph_top + (atlas_y.end - atlas_y.start) * scale_y;
+
+    // A dirty row clears only its own band, so glyphs must stay inside it.
+    let top = glyph_top.max(row_top);
+    let bottom = glyph_bottom.min(row_top + cell_h);
+    if bottom <= top {
+        return None;
+    }
+    let atlas_at = |y| atlas_y.start + (y - glyph_top) / scale_y;
+    Some((top..bottom, atlas_at(top)..atlas_at(bottom)))
 }
 
 pub(super) fn append_visual_bell_overlay(
