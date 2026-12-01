@@ -828,12 +828,10 @@ fn apply_main_csi(
         }
         MainCsiAction::ScrollUp { count } => {
             let n = count.max(1) as u32;
-            if screen::page_can_scroll_down(screen, &viewport) {
+            if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
+                screen::scroll_full_viewport_up(screen, &viewport, n);
+            } else if screen::page_can_scroll_down(screen, &viewport) {
                 screen::scroll_page_down(screen, &viewport, n);
-            } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-                for _ in 0..n {
-                    screen.grid.push_visible_row(&viewport);
-                }
             } else {
                 grid::scroll_up_in_region_with_scrollback_policy(
                     &mut screen.grid,

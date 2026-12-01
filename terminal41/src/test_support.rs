@@ -86,6 +86,7 @@ impl TestTerm {
         row: u32,
     ) -> &Row {
         view::visible_row(&self.inner.active, &self.inner.viewport, row)
+            .expect("test requires a stored visible row")
     }
 
     pub fn row_text(

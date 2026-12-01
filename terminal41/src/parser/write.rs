@@ -1130,10 +1130,10 @@ fn soft_wrap(
     let r = screen::active_row_index(screen, viewport);
     screen.grid.rows[r].wrapped = true;
     if screen.cursor.row == screen.scroll_bottom {
-        if screen::page_can_scroll_down(screen, viewport) {
+        if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
+            screen::scroll_full_viewport_up(screen, viewport, 1);
+        } else if screen::page_can_scroll_down(screen, viewport) {
             screen::scroll_page_down(screen, viewport, 1);
-        } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-            screen.grid.push_visible_row(viewport);
         } else {
             grid::scroll_up_in_region_with_scrollback_policy(
                 &mut screen.grid,

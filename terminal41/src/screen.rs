@@ -990,6 +990,32 @@ pub(super) fn scroll_page_down(
     page.display_top = (page.display_top + lines).min(max_top);
 }
 
+pub(super) fn scroll_full_viewport_up(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    lines: u32,
+) {
+    if page_can_scroll_down(screen, viewport) {
+        scroll_page_down(screen, viewport, lines);
+    } else if page_memory_active(screen) {
+        let view = screen_viewport(screen, viewport);
+        // At the end of a page, eject rows within the view without shifting
+        // the backing indices of the other pages.
+        grid::scroll_up_in_region(
+            &mut screen.grid,
+            &view,
+            &mut screen.images,
+            0,
+            view.rows - 1,
+            lines,
+        );
+    } else {
+        for _ in 0..lines {
+            screen.grid.push_visible_row(viewport);
+        }
+    }
+}
+
 /// Create the default tab-stop pattern: a stop every 8 columns
 /// (i.e. columns 8, 16, 24, ...). Column 0 is never a stop.
 pub(super) fn init_tab_stops(cols: u32) -> Vec<bool> {
@@ -1218,10 +1244,9 @@ pub(super) fn set_private_mode(
 
 /// Resize a single screen to new dimensions.
 ///
-/// Reflows soft-wrapped lines when the column count changes, preserves
-/// image positions through the reflow via logical-line anchors, clamps
-/// the cursor into the new bounds, and resets the scroll region / offset
-/// to fit the new viewport.
+/// Reflows scrolling grids on width changes and keeps page-memory rows at
+/// their addressed positions, clipping cells past the new width. Clamps the
+/// cursor and resets the scroll region.
 pub(super) fn resize_screen(
     screen: &mut Screen,
     old_cols: u32,
@@ -1231,10 +1256,56 @@ pub(super) fn resize_screen(
 ) -> ResizeScreenOutcome {
     resize_status_line(screen, new_cols);
 
+    if new_cols != old_cols {
+        reflow_command_blocks(&mut screen.scrollback_blocks, new_cols);
+    }
+    if page_memory_active(screen) {
+        resize_page_grid(screen, old_cols, new_cols, new_rows);
+    } else {
+        resize_scrolling_grid(screen, old_cols, old_rows, new_cols, new_rows);
+    }
+
+    screen.scroll_top = 0;
+    screen.scroll_bottom = new_rows.saturating_sub(1);
+    screen.tab_stops = init_tab_stops(new_cols);
+    ResizeScreenOutcome::default()
+}
+
+fn resize_page_grid(
+    screen: &mut Screen,
+    old_cols: u32,
+    new_cols: u32,
+    new_rows: u32,
+) {
+    // Page starts and cursor rows address fixed slots. Reflowing or trimming
+    // the grid as scrollback would shift those slots and could discard pages.
+    if new_cols != old_cols {
+        let grid = &mut screen.grid;
+        for row in &mut grid.rows {
+            row.resize_styled(
+                new_cols,
+                grid.default_fg,
+                grid.default_fg_source,
+                grid.default_bg,
+                grid.default_bg_source,
+            );
+        }
+        screen.cursor.col = screen.cursor.col.min(new_cols.saturating_sub(1));
+    }
+    screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
+    screen.offset = 0;
+}
+
+fn resize_scrolling_grid(
+    screen: &mut Screen,
+    old_cols: u32,
+    old_rows: u32,
+    new_cols: u32,
+    new_rows: u32,
+) {
     let grid = &mut screen.grid;
     let cursor = &mut screen.cursor;
     let images = &mut screen.images;
-    let outcome = ResizeScreenOutcome::default();
 
     let effective_old_rows = (old_rows as usize).min(grid.rows.len());
     let visible_start = grid.rows.len().saturating_sub(effective_old_rows);
@@ -1256,9 +1327,7 @@ pub(super) fn resize_screen(
 
     let max_rows = new_rows as usize + grid.scrollback_limit as usize;
 
-    if new_cols as usize != old_cols as usize {
-        reflow_command_blocks(&mut screen.scrollback_blocks, new_cols);
-
+    if new_cols != old_cols {
         let anchors = anchor_images(&grid.rows, images);
 
         let cursor_abs_now =
@@ -1304,16 +1373,12 @@ pub(super) fn resize_screen(
             .min(new_rows as usize - 1) as u32;
     }
 
-    screen.scroll_top = 0;
-    screen.scroll_bottom = new_rows.saturating_sub(1);
-    screen.tab_stops = init_tab_stops(new_cols);
-    let scrollback = screen.grid.scrollback_len(&Viewport {
+    let scrollback = grid.scrollback_len(&Viewport {
         rows: new_rows,
         cols: new_cols,
         top: 0,
     });
     screen.offset = screen.offset.min(scrollback);
-    outcome
 }
 
 fn reflow_command_blocks(
@@ -1344,7 +1409,7 @@ mod integration_tests {
         let mut s = String::new();
         let rows = term.viewport.rows.min(term.active.grid.rows.len() as u32);
         for r in 0..rows {
-            let row = view::visible_row(&term.active, &term.viewport, r);
+            let row = view::visible_row(&term.active, &term.viewport, r).unwrap();
             for cell in &row.cells {
                 s.push_str(cell);
             }
@@ -1887,17 +1952,101 @@ mod integration_tests {
 
     #[test]
     fn csi_scroll_up_after_resize_preserves_ejected_row() {
+        for command in [b"\x1b[S".as_slice(), b"\x1b[1;4r\x1b[S"] {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"AAAAA\r\nBBBBB");
+            term.resize(5, 5);
+
+            term.process(command);
+
+            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
+            assert_eq!(grid_row_text(&term, 0), "AAAAA");
+            assert_eq!(visible_row_text(&term, 0), "BBBBB");
+            assert_eq!(visible_row_text(&term, 1), "     ");
+            assert_eq!(visible_row_text(&term, 4), "     ");
+        }
+    }
+
+    #[test]
+    fn alt_full_region_scroll_up_discards_ejected_row_after_resize() {
         let mut term = TestTerm::new(5, 3, 100, 16, 8);
-        term.process(b"AAAAA\r\nBBBBB");
+        term.process(b"\x1b[?1049hAAAAA\r\nBBBBB");
         term.resize(5, 5);
 
-        term.process(b"\x1b[1;4r\x1b[S");
+        term.process(b"\x1b[S");
 
-        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
-        assert_eq!(grid_row_text(&term, 0), "AAAAA");
+        assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
-        assert_eq!(visible_row_text(&term, 1), "     ");
         assert_eq!(visible_row_text(&term, 4), "     ");
+    }
+
+    #[test]
+    fn host_resize_preserves_page_rows_with_small_scrollback_limit() {
+        for new_cols in [4, 5, 6] {
+            let mut term = TestTerm::new(5, 6, 100, 16, 8);
+            term.process(b"12345\x1b[1UABCDE\r\nFGHIJ\x1b[2;3H");
+
+            term.resize(new_cols, 5);
+
+            let retained_cols = new_cols.min(5) as usize;
+            assert_eq!(
+                visible_row_text(&term, 0).trim_end(),
+                &"ABCDE"[..retained_cols]
+            );
+            assert_eq!(
+                visible_row_text(&term, 1).trim_end(),
+                &"FGHIJ"[..retained_cols]
+            );
+            assert_eq!(term.cursor(), (1, 2));
+            term.process(b"\x1b[1V");
+            assert_eq!(
+                visible_row_text(&term, 0).trim_end(),
+                &"12345"[..retained_cols]
+            );
+        }
+    }
+
+    #[test]
+    fn full_viewport_scroll_at_end_of_page_keeps_other_pages_intact() {
+        for command in [b"\x1b[S".as_slice(), b"\n", b"\x1bD", b"\x1bE"] {
+            let mut term = TestTerm::new(5, 6, 100, 16, 8);
+            term.process(b"12345\x1b[1UABCDE\r\nFGHIJ\x1b[6;1H");
+
+            term.process(command);
+
+            assert_eq!(visible_row_text(&term, 0), "FGHIJ");
+            assert_eq!(visible_row_text(&term, 5), "     ");
+            term.process(b"\x1b[1V");
+            assert_eq!(visible_row_text(&term, 0), "12345");
+        }
+    }
+
+    #[test]
+    fn line_feed_advances_the_view_within_a_long_page() {
+        let mut term = TestTerm::new(5, 6, 100, 16, 8);
+        term.process(b"\x1b[72tABCDE\r\nFGHIJ\x1b[6;1H");
+
+        term.process(b"\n");
+
+        assert_eq!(visible_row_text(&term, 0), "FGHIJ");
+        assert_eq!(grid_row_text(&term, 0), "ABCDE");
+    }
+
+    #[test]
+    fn alt_screen_hyperlink_lookup_handles_implicit_blank_rows_after_resize() {
+        let mut term = TestTerm::new(5, 3, 100, 16, 8);
+        term.process(b"\x1b[?1049h\x1b]8;;https://example.com\x1b\\A\x1b]8;;\x1b\\");
+        term.resize(5, 5);
+
+        assert_eq!(term.hyperlink_at(0, 0), Some("https://example.com"));
+        let blank_row = crate::selection::active_screen_row_at_viewport_row(
+            &term.active,
+            &term.viewport,
+            term.on_alt_screen,
+            4,
+        )
+        .unwrap();
+        assert_eq!(term.hyperlink_at(blank_row, 0), None);
     }
 
     #[test]
@@ -2123,7 +2272,7 @@ mod integration_tests {
             term.inner.viewport.rows
         );
         for row in 0..term.inner.viewport.rows {
-            let _ = view::visible_row(&term.inner.active, &term.inner.viewport, row);
+            assert!(view::visible_row(&term.inner.active, &term.inner.viewport, row).is_some());
         }
     }
 

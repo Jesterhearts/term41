@@ -3,6 +3,7 @@ use super::clamp_cursor_to_row_width;
 use super::current_row_display_cols;
 use super::next_tab_stop;
 use crate::charset::GraphicSetSlot;
+use crate::screen;
 use crate::screen::Screen;
 use crate::screen::grid;
 use crate::screen::grid::Viewport;
@@ -41,7 +42,7 @@ pub(crate) fn execute_with_scrollback_policy(
             }
             if screen.cursor.row == screen.scroll_bottom {
                 if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-                    screen.grid.push_visible_row(viewport);
+                    screen::scroll_full_viewport_up(screen, viewport, 1);
                 } else {
                     grid::scroll_up_in_region_with_scrollback_policy(
                         &mut screen.grid,

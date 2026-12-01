@@ -141,7 +141,7 @@ pub(crate) fn advance_cursor_after_inline_image(
     for _ in 0..rows {
         screen.cursor.row += 1;
         if screen.cursor.row >= viewport.rows {
-            screen.grid.push_visible_row(viewport);
+            screen::scroll_full_viewport_up(screen, viewport, 1);
             screen.cursor.row = viewport.rows - 1;
         } else {
             screen::ensure_cursor_row_exists(screen, viewport);

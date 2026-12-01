@@ -31,7 +31,6 @@ pub(crate) use self::scroll::scroll_down_in_region;
 pub(crate) use self::scroll::scroll_left;
 pub(crate) use self::scroll::scroll_right;
 pub(crate) use self::scroll::scroll_up_in_rect;
-#[cfg(test)]
 pub(crate) use self::scroll::scroll_up_in_region;
 pub(crate) use self::scroll::scroll_up_in_region_with_scrollback_policy;
 
@@ -136,6 +135,8 @@ impl Grid {
         &mut self,
         viewport: &Viewport,
     ) {
+        self.ensure_viewport_rows(viewport);
+
         // Once the scrollback buffer is full, recycle the oldest row rather
         // than dropping its four Vec allocations and reallocating a fresh
         // row: during text-heavy output (e.g. `ls -laR`) this is a steady

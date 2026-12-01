@@ -215,14 +215,18 @@ pub fn cursor_viewport_row(
     screen::cursor_viewport_row(screen, viewport, on_alt_screen)
 }
 
-/// Return the visible row at the given viewport row index (`0` = top).
+/// Return the stored row at the given viewport index (`0` = top).
+/// Implicit blank rows and indices outside the viewport return `None`.
 pub fn visible_row<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
     screen_row: u32,
-) -> &'a Row {
+) -> Option<&'a Row> {
+    if screen_row >= viewport.rows {
+        return None;
+    }
     let base = selection::active_viewport(screen, viewport).top_index(screen.grid.rows.len());
-    &screen.grid.rows[base + screen_row as usize]
+    screen.grid.rows.get(base + screen_row as usize)
 }
 
 /// Resolve the hyperlink target at the given viewport cell.
@@ -233,10 +237,10 @@ pub fn hyperlink_at<'a>(
     screen_row: u32,
     screen_col: u32,
 ) -> Option<&'a str> {
-    if screen_row >= viewport.rows || screen_col >= viewport.cols {
+    if screen_col >= viewport.cols {
         return None;
     }
-    let row = visible_row(screen, viewport, screen_row);
+    let row = visible_row(screen, viewport, screen_row)?;
     let id = row.links.get(screen_col as usize).copied().flatten()?;
     hyperlinks.get(id)
 }

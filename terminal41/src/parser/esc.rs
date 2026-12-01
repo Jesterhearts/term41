@@ -289,11 +289,7 @@ fn apply_esc_index(
 ) {
     if screen.cursor.row == screen.scroll_bottom {
         if screen.scroll_top == 0 && screen.scroll_bottom == screen_view.rows - 1 {
-            if screen::page_can_scroll_down(screen, screen_view) {
-                screen::scroll_page_down(screen, screen_view, 1);
-            } else {
-                screen.grid.push_visible_row(screen_view);
-            }
+            screen::scroll_full_viewport_up(screen, screen_view, 1);
         } else {
             grid::scroll_up_in_region_with_scrollback_policy(
                 &mut screen.grid,
@@ -319,11 +315,7 @@ fn apply_esc_next_line(
     screen.cursor.col = 0;
     if screen.cursor.row == screen.scroll_bottom {
         if screen.scroll_top == 0 && screen.scroll_bottom == screen_view.rows - 1 {
-            if screen::page_can_scroll_down(screen, screen_view) {
-                screen::scroll_page_down(screen, screen_view, 1);
-            } else {
-                screen.grid.push_visible_row(screen_view);
-            }
+            screen::scroll_full_viewport_up(screen, screen_view, 1);
         } else {
             grid::scroll_up_in_region_with_scrollback_policy(
                 &mut screen.grid,
