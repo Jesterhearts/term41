@@ -12,6 +12,7 @@ use super::label_row;
 use super::pack_rgb;
 use super::paint_shaped_label;
 use crate::renderer::r#impl::TabInfo;
+use crate::renderer::paint::TAB_SEPARATOR_WIDTH;
 use crate::renderer::paint::TabTooltip;
 use crate::renderer::paint::build_tab_bar_plan;
 use crate::renderer::paint::tab_activity_rects;
@@ -130,9 +131,9 @@ pub(super) fn paint_tab_bar(
                 buffer,
                 width,
                 height,
-                tab.x.round() as i32 + tab.width.round() as i32,
+                (tab.x + tab.width).round() as i32,
                 0,
-                3,
+                TAB_SEPARATOR_WIDTH as i32,
                 tab_bar_h,
                 pack_rgb(separator),
             );
@@ -272,6 +273,20 @@ mod tests {
         );
         let layout = build_tab_bar_layout(tabs.len(), width as f32, cell_w as f32);
         let busy = layout.tabs[1];
+        let separator_x = busy.x.round() as usize;
+        let separator_end = separator_x + TAB_SEPARATOR_WIDTH as usize;
+        let separator = pack_rgb(crate::renderer::r#impl::blend(
+            snap.palette.bg,
+            crate::renderer::r#impl::blend(snap.palette.bg, snap.palette.fg, 0.5),
+            0.5,
+        ));
+        for row in buffer.chunks_exact(width) {
+            assert!(
+                row[separator_x..separator_end]
+                    .iter()
+                    .all(|&pixel| pixel == separator)
+            );
+        }
         let last_row = &buffer[(cell_h - 1) * width..];
         let fg = pack_rgb(snap.palette.fg);
         assert_eq!(last_row[(busy.x + busy.width * 0.25).round() as usize], fg);

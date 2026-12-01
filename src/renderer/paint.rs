@@ -89,6 +89,7 @@ pub(crate) struct ActivityRect {
 }
 
 pub(crate) const TAB_SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const TAB_SEPARATOR_WIDTH: f32 = 3.0;
 
 pub(crate) fn activity_spins(activity: Option<&TabActivity>) -> bool {
     activity.is_some_and(|activity| activity.state == ActivityState::Working)
@@ -107,43 +108,25 @@ pub(crate) fn tab_activity_rects(
     if icon_slot < 6.0 || cell_h < 8.0 {
         return Vec::new();
     }
-    let unit = ((icon_slot - 2.0).min(cell_h * 0.6) - 1.0) / 4.0;
-    let dot = unit.round().max(1.0);
-    let icon_size = 4.0 * unit + dot;
-    let x = tab.x + (icon_slot - icon_size) / 2.0;
-    let y = (cell_h - icon_size) / 2.0;
-    let mut rects = Vec::new();
-    let mut pixel = |col, row, color| {
-        rects.push(ActivityRect {
-            x: (x + f32::from(col) * unit).round(),
-            y: (y + f32::from(row) * unit).round(),
-            width: dot,
-            height: dot,
-            color,
-        });
-    };
-    if activity.state == ActivityState::Working {
-        let ring = [
-            (2, 0),
-            (3, 1),
-            (4, 2),
-            (3, 3),
-            (2, 4),
-            (1, 3),
-            (0, 2),
-            (1, 1),
-        ];
-        let phase = (elapsed.as_millis() / TAB_SPINNER_INTERVAL.as_millis()) as usize;
-        for (i, (col, row)) in ring.into_iter().enumerate() {
-            let age = (phase.wrapping_sub(i)) % ring.len();
-            let color = match age {
-                0 => activity.color,
-                1 | 2 => blend(activity.track, activity.color, 0.6),
-                _ => activity.track,
-            };
-            pixel(col, row, color);
-        }
+    // The previous tab's separator extends into this tab.
+    let left = (tab.x + TAB_SEPARATOR_WIDTH).ceil() + 1.0;
+    let right = (tab.x + icon_slot).floor();
+    let icon_width = right - left;
+    if icon_width < 1.0 {
+        return Vec::new();
+    }
+    let bar_height = activity
+        .progress
+        .map_or(0.0, |_| (cell_h / 10.0).round().clamp(1.0, 3.0));
+    let icon_height = cell_h - bar_height;
+    let mut rects = if activity.state == ActivityState::Working {
+        tab_spinner_rects(left, right, icon_height, activity, elapsed)
     } else {
+        let icon_size = icon_width.min(icon_height * 0.6);
+        let dot = (icon_size / 5.0).round().max(1.0);
+        let unit = (icon_size - dot) / 4.0;
+        let x = left + (icon_width - icon_size) / 2.0;
+        let y = (icon_height - icon_size) / 2.0;
         let pixels: &[(i16, i16)] = match activity.state {
             ActivityState::Paused => &[(1, 1), (1, 2), (1, 3), (3, 1), (3, 2), (3, 3)],
             ActivityState::Blocked => &[(1, 0), (2, 0), (3, 0), (3, 1), (2, 2), (2, 4)],
@@ -151,34 +134,78 @@ pub(crate) fn tab_activity_rects(
             ActivityState::Error => &[(2, 0), (2, 1), (2, 2), (2, 4)],
             ActivityState::Working => unreachable!(),
         };
-        for &(col, row) in pixels {
-            pixel(col, row, activity.color);
-        }
-    }
+        pixels
+            .iter()
+            .map(|&(col, row)| ActivityRect {
+                x: (x + f32::from(col) * unit).round(),
+                y: (y + f32::from(row) * unit).round(),
+                width: dot,
+                height: dot,
+                color: activity.color,
+            })
+            .collect()
+    };
     if let Some(progress) = activity.progress {
-        let x = (tab.x + 3.0).round();
+        let x = (tab.x + TAB_SEPARATOR_WIDTH).round();
         let width = (tab.x + tab.width - 2.0).round() - x;
-        let height = (cell_h / 10.0).round().clamp(1.0, 3.0);
-        let y = cell_h - height;
         rects.push(ActivityRect {
             x,
-            y,
+            y: icon_height,
             width,
-            height,
+            height: bar_height,
             color: activity.track,
         });
         if progress > 0 {
             let width = (width * f32::from(progress) / 100.0).round().max(1.0);
             rects.push(ActivityRect {
                 x,
-                y,
+                y: icon_height,
                 width,
-                height,
+                height: bar_height,
                 color: activity.color,
             });
         }
     }
     rects
+}
+
+fn tab_spinner_rects(
+    left: f32,
+    right: f32,
+    height: f32,
+    activity: &ActivityVisual,
+    elapsed: Duration,
+) -> Vec<ActivityRect> {
+    const LAST_DOT: u32 = 4;
+    const DOTS: f32 = (LAST_DOT + 1) as f32;
+    const GAPS: f32 = LAST_DOT as f32;
+
+    if height < DOTS + GAPS {
+        return Vec::new();
+    }
+    let stack_space = (height - 1.0).max(DOTS + GAPS);
+    let max_dot = ((stack_space - GAPS) / DOTS).floor().min(right - left);
+    let dot = (stack_space / (DOTS + GAPS)).round().clamp(1.0, max_dot);
+    let gap = ((stack_space - DOTS * dot) / GAPS).floor().min(dot);
+    let stack_height = DOTS * dot + GAPS * gap;
+    let x = ((left + right - dot) / 2.0).round();
+    let y = ((height - stack_height) / 2.0).floor();
+    let step = elapsed.as_millis() / TAB_SPINNER_INTERVAL.as_millis();
+    let phase = (step % u128::from(2 * LAST_DOT)) as u32;
+    let highlight = phase.min(2 * LAST_DOT - phase);
+    (0..=LAST_DOT)
+        .map(|row| ActivityRect {
+            x,
+            y: y + row as f32 * (dot + gap),
+            width: dot,
+            height: dot,
+            color: match row.abs_diff(highlight) {
+                0 => activity.color,
+                1 => blend(activity.track, activity.color, 0.6),
+                _ => activity.track,
+            },
+        })
+        .collect()
 }
 
 pub(crate) struct TabBarButtonVisual {
@@ -1075,49 +1102,62 @@ mod tests {
             detail: Some("Building".to_owned()),
         };
         let palette = ColorPalette::default();
-        let plan = build_tab_bar_plan(
-            &[
-                TabInfo {
-                    label: "Idle tab",
-                    active: true,
-                    activity: None,
-                },
-                TabInfo {
-                    label: "Build tab",
-                    active: false,
-                    activity: Some(&activity),
-                },
-            ],
-            &palette,
-            SmolStr::new_inline("+"),
-            Some(TabBarHover::Tab(1)),
-            false,
-            450.0,
-            10.0,
-        );
-        let [idle, busy] = plan.tabs.as_slice() else {
-            panic!("expected two tabs");
-        };
-        assert!(tab_activity_rects(idle, 10.0, 20.0, Duration::ZERO).is_empty());
-        let first = tab_activity_rects(busy, 10.0, 20.0, Duration::ZERO);
-        let next = tab_activity_rects(busy, 10.0, 20.0, TAB_SPINNER_INTERVAL);
-        assert_eq!(first[0].color, palette.fg);
-        assert_eq!(next[1].color, palette.fg);
-        assert_ne!(first[0].color, next[0].color);
-        assert!(
-            first
-                .iter()
-                .all(|rect| { rect.x >= busy.x && rect.x + rect.width <= busy.x + busy.width })
-        );
-        let [track, fill] = &first[8..] else {
-            panic!("expected a progress bar");
-        };
-        assert_eq!(track.x, fill.x);
-        assert_eq!(fill.width, (track.width / 2.0).round());
-        assert_eq!(
-            plan.tooltip.unwrap().lines,
-            ["Build tab", "Working (50%)", "Building"]
-        );
+        let narrow_surface = (BUTTONS_REGION_CELLS + MIN_TITLEBAR_DRAG_CELLS + 4.0) * 10.0 + 12.5;
+        for surface_w in [narrow_surface, 450.0] {
+            let plan = build_tab_bar_plan(
+                &[
+                    TabInfo {
+                        label: "Idle tab",
+                        active: true,
+                        activity: None,
+                    },
+                    TabInfo {
+                        label: "Build tab",
+                        active: false,
+                        activity: Some(&activity),
+                    },
+                ],
+                &palette,
+                SmolStr::new_inline("+"),
+                Some(TabBarHover::Tab(1)),
+                false,
+                surface_w,
+                10.0,
+            );
+            let [idle, busy] = plan.tabs.as_slice() else {
+                panic!("expected two tabs");
+            };
+            assert!(tab_activity_rects(idle, 10.0, 20.0, Duration::ZERO).is_empty());
+            let first = tab_activity_rects(busy, 10.0, 20.0, Duration::ZERO);
+            let next = tab_activity_rects(busy, 10.0, 20.0, TAB_SPINNER_INTERVAL);
+            let returning = tab_activity_rects(busy, 10.0, 20.0, TAB_SPINNER_INTERVAL * 5);
+            let [top, second, middle, fourth, bottom, track, fill] = first.as_slice() else {
+                panic!("expected five spinner dots and a progress bar");
+            };
+            assert_eq!(top.color, palette.fg);
+            assert_eq!(next[1].color, palette.fg);
+            assert_eq!(returning[3].color, palette.fg);
+            assert_ne!(top.color, next[0].color);
+            assert!(top.x > busy.x + TAB_SEPARATOR_WIDTH);
+            assert!(top.x + top.width <= busy.x + busy.width);
+            assert!(top.y >= 0.0 && bottom.y + bottom.height < track.y);
+            for (upper, lower) in [
+                (top, second),
+                (second, middle),
+                (middle, fourth),
+                (fourth, bottom),
+            ] {
+                assert_eq!(upper.x, lower.x);
+                assert!(upper.y + upper.height < lower.y);
+            }
+            assert_eq!(track.x, fill.x);
+            assert_eq!(fill.width, (track.width / 2.0).round());
+            assert!(track.x + track.width <= busy.x + busy.width);
+            assert_eq!(
+                plan.tooltip.unwrap().lines,
+                ["Build tab", "Working (50%)", "Building"]
+            );
+        }
     }
 
     #[test]

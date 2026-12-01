@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::renderer::paint::TAB_SEPARATOR_WIDTH;
 use crate::renderer::paint::TabTooltip;
 use crate::renderer::paint::tab_activity_rects;
 
@@ -226,7 +227,6 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
 
     for tab in &plan.tabs {
         if let Some(separator) = tab.separator {
-            let sep_w = 3.0_f32;
             let sep_color = pack_color(&separator, renderer.bg_alpha);
             let bi = bg_vertices.len() as u32;
             bg_vertices.extend_from_slice(&[
@@ -235,7 +235,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
                     color: sep_color,
                 },
                 BgVertex {
-                    pos: [tab.x + tab.width + sep_w, 0.0],
+                    pos: [tab.x + tab.width + TAB_SEPARATOR_WIDTH, 0.0],
                     color: sep_color,
                 },
                 BgVertex {
@@ -243,7 +243,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
                     color: sep_color,
                 },
                 BgVertex {
-                    pos: [tab.x + tab.width + sep_w, cell_h],
+                    pos: [tab.x + tab.width + TAB_SEPARATOR_WIDTH, cell_h],
                     color: sep_color,
                 },
             ]);
