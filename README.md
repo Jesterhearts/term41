@@ -397,10 +397,10 @@ vsync = "auto"
 # resource_usage = false
 
 [shell_integration]
-# Off by default. When enabled, term41 installs ephemeral hooks in the spawned
-# default shell so bash, zsh, fish, or PowerShell can emit OSC 133 prompt and
-# command lifecycle markers. User shell startup files are sourced but not
-# modified.
+# Off by default. When enabled, term41 sets up prompt and command markers
+# (OSC 133) and working directory updates (OSC 7) in new default-shell sessions.
+# Supports Bash, Zsh, Fish, PowerShell, and Nushell 0.116 or later.
+# Shell startup files load as usual.
 # hooks = false
 
 [command_editor]

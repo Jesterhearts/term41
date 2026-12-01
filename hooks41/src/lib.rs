@@ -357,6 +357,9 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
 }
 "#;
 
+const NUSHELL_HOOK: &str =
+    "$env.config.shell_integration.osc133 = true; $env.config.shell_integration.osc7 = true";
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,13 +368,14 @@ pub enum Shell {
     Zsh,
     Fish,
     PowerShell,
+    Nushell,
 }
 
 impl Shell {
     pub fn escape_character(self) -> char {
         match self {
             Self::PowerShell => '`',
-            Self::Bash | Self::Zsh | Self::Fish => '\\',
+            Self::Bash | Self::Zsh | Self::Fish | Self::Nushell => '\\',
         }
     }
 }
@@ -402,7 +406,7 @@ pub struct HookedCommand {
 #[derive(Debug)]
 pub struct InstalledHooks {
     command: HookedCommand,
-    temp_dir: PathBuf,
+    temp_dir: Option<PathBuf>,
 }
 
 impl InstalledHooks {
@@ -413,7 +417,9 @@ impl InstalledHooks {
 
 impl Drop for InstalledHooks {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        if let Some(temp_dir) = &self.temp_dir {
+            let _ = fs::remove_dir_all(temp_dir);
+        }
     }
 }
 
@@ -459,6 +465,7 @@ pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
         Some("zsh") => Some(Shell::Zsh),
         Some("fish") => Some(Shell::Fish),
         Some("pwsh" | "pwsh.exe" | "powershell" | "powershell.exe") => Some(Shell::PowerShell),
+        Some("nu" | "nu.exe") => Some(Shell::Nushell),
         _ => None,
     };
     match (shell, name) {
@@ -493,14 +500,34 @@ pub fn install_shell_hooks(
         }
     };
 
-    let temp_dir = create_temp_dir()?;
-    let command = match shell {
-        Shell::Bash => install_bash_hooks(&temp_dir, path)?,
-        Shell::Zsh => install_zsh_hooks(&temp_dir, path)?,
-        Shell::Fish => install_fish_hooks(&temp_dir, path)?,
-        Shell::PowerShell => install_powershell_hooks(&temp_dir, path)?,
+    let installer = match shell {
+        Shell::Bash => install_bash_hooks,
+        Shell::Zsh => install_zsh_hooks,
+        Shell::Fish => install_fish_hooks,
+        Shell::PowerShell => install_powershell_hooks,
+        Shell::Nushell => {
+            return Ok(Some(InstalledHooks {
+                command: HookedCommand {
+                    program: path,
+                    args: vec![
+                        // The default Unix PTY launch uses a login shell.
+                        #[cfg(unix)]
+                        OsString::from("--login"),
+                        OsString::from("--execute"),
+                        OsString::from(NUSHELL_HOOK),
+                    ],
+                    env: Vec::new(),
+                },
+                temp_dir: None,
+            }));
+        }
     };
-    Ok(Some(InstalledHooks { command, temp_dir }))
+    let temp_dir = create_temp_dir()?;
+    let command = installer(&temp_dir, path)?;
+    Ok(Some(InstalledHooks {
+        command,
+        temp_dir: Some(temp_dir),
+    }))
 }
 
 fn current_shell_path() -> Option<OsString> {
@@ -676,6 +703,15 @@ mod tests {
                 path: OsString::from("pwsh.exe")
             }
         );
+        for path in ["/usr/bin/nu", "nu.exe"] {
+            assert_eq!(
+                detect_shell_path(Some(OsStr::new(path))),
+                ShellDetection::Supported {
+                    shell: Shell::Nushell,
+                    path: OsString::from(path),
+                }
+            );
+        }
     }
 
     #[test]
@@ -694,10 +730,10 @@ mod tests {
     #[test]
     fn reports_named_unsupported_shell() {
         assert_eq!(
-            detect_shell_path(Some(OsStr::new("/usr/bin/nu"))),
+            detect_shell_path(Some(OsStr::new("/bin/dash"))),
             ShellDetection::Unsupported {
-                name: "nu".to_owned(),
-                path: OsString::from("/usr/bin/nu")
+                name: "dash".to_owned(),
+                path: OsString::from("/bin/dash")
             }
         );
     }
@@ -716,6 +752,26 @@ mod tests {
         let rc = fs::read_to_string(&installed.command.args[1]).unwrap();
         assert!(rc.contains(".bashrc"));
         assert!(rc.contains("term41.bash"));
+    }
+
+    #[test]
+    fn enables_nushell_integration_after_startup_files() {
+        let installed = install_shell_hooks(detect_shell_path(Some(OsStr::new("/usr/bin/nu"))))
+            .unwrap()
+            .unwrap();
+        let command = installed.command();
+
+        assert_eq!(command.program, OsString::from("/usr/bin/nu"));
+        assert_eq!(
+            command.args,
+            [
+                #[cfg(unix)]
+                OsString::from("--login"),
+                OsString::from("--execute"),
+                OsString::from(NUSHELL_HOOK)
+            ]
+        );
+        assert!(command.env.is_empty());
     }
 
     #[test]
