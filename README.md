@@ -76,7 +76,6 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | ------------------------------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
 | VT100/VT220-style screen control           | Supported   | Primary/alternate screen, cursor movement, erase/edit operations, scroll regions, tab stops, SGR, DA/DSR-style reports. |
 | VT420 conformance and 7-bit/8-bit controls | Supported   | `DECSCL`, `S7C1T`, `S8C1T`, and VT100/VT200/VT400 switching behavior.                                                   |
-| DEC smooth scrolling (`?4`, `DECSCLM`)     | Unsupported | The terminal ignores set/reset and reports the mode as unrecognized.                                                    |
 | DEC status lines                           | Supported   | Host-writable status-line routing with visually distinct terminal rendering.                                            |
 | DEC character-set engine                   | Supported   | NRC sets, DEC Technical, DEC Supplemental, 94/96 designation, GL/GR invocation, UTF-8 and raw 8-bit modes.              |
 | DRCS downloadable soft fonts               | Supported   | `DECDLD` with bounded storage and render-path support.                                                                  |
@@ -85,14 +84,15 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | VT420 reset, test, and state reports       | Supported   | `DECTST`, `DECSR`/`DECSRC`, `DECRPM`, `DECRQSS`, `DECRQPSR`/`DECCIR`, `DECRQTSR`/`DECRSTS`, and `DECRSPS`.              |
 | DEC user-defined keys                      | Supported   | Implemented behind the `[security.features] udks` allowlist.                                                            |
 | DEC downloaded macros                      | Supported   | `DECDMAC`/`DECINVM`, bounded and disabled unless explicitly allowed.                                                    |
+| VT52 cursor/erase/identify subset          | Supported   | VT52 compatibility is focused on common cursor, erase, and identify behavior.                                           |
 | Answerback / auto-answerback               | Unplanned   | Legacy terminal-originated string surface with low modern value.                                                        |
 | DEC keyboard reshape/report families       | Unplanned   | `DECBKM`, `DECKBUM`, `DECEKBD`, and related host-controlled keyboard behavior.                                          |
 | Printer and media-copy controls            | Unplanned   | Printer controller, autoprint, print-screen/page/line, and printer-session controls.                                    |
 | Host-routed session / multi-port behavior  | Unplanned   | Covered better by local tabs/windows and multiplexers.                                                                  |
-| VT52 cursor/erase/identify subset          | Supported   | VT52 compatibility is focused on common cursor, erase, and identify behavior.                                           |
 | VT52 printer controls                      | Unplanned   | Same external-I/O risk as DEC printer controls.                                                                         |
 | VT500 bidi/Hebrew features                 | Unplanned   | Requires large text-layout and input work for little current app demand.                                                |
 | VT500 desktop/session/setup surfaces       | Unplanned   | Host-manageable local UI/setup surfaces do not fit the trust model.                                                     |
+| DEC smooth scrolling (`?4`, `DECSCLM`)     | Unsupported | The terminal ignores set/reset and reports the mode as unrecognized.                                                    |
 
 ### Kitty Protocols
 
@@ -102,13 +102,13 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Kitty graphics direct payloads         | Supported | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
 | Kitty graphics file/temp-file payloads | Supported | File and temp-file media with byte range support and safe temp-file deletion rules.                                          |
 | Kitty graphics placement model         | Supported | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
-| Kitty graphics shared memory (`t=s`)   | Unplanned | Rejected as a local cross-process attack surface.                                                                            |
 | Kitty graphics Unicode placeholders    | Supported | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
 | Kitty graphics animation actions       | Supported | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
+| Kitty graphics shared memory (`t=s`)   | Unplanned | Rejected as a local cross-process attack surface.                                                                            |
+| Kitty file transfer                    | Unplanned | Local file brokerage from untrusted PTY output is outside scope.                                                             |
 | Kitty text sizing protocol             | Watching  | Could be useful, but affects shaping, selection, hit testing, scrollback, and reflow.                                        |
 | Kitty mouse pointer shapes             | Watching  | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color protocol additions         | Watching  | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
-| Kitty file transfer                    | Unplanned | Local file brokerage from untrusted PTY output is outside scope.                                                             |
 
 ### iTerm2 / OSC 1337
 
@@ -117,10 +117,10 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | OSC 1337 inline images                               | Supported   | Includes multipart image payloads.                                                                        |
 | OSC 1337 `ReportCellSize`                            | Supported   | Used by image-aware tools to size output.                                                                 |
 | OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported   | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
-| OSC 1337 current-directory / user-var style metadata | Unsupported | `CurrentDir` and `SetUserVar` are silently ignored. `OSC 7` sets working-directory metadata.              |
 | iTerm2 upload / download / silent file placement     | Unplanned   | Host-triggered local file transfer is outside the trust model.                                            |
 | iTerm2 terminal chrome controls                      | Unplanned   | Profile switching, focus stealing, cursor guides, attention effects, and similar trusted-UI manipulation. |
 | iTerm2 custom buttons                                | Unplanned   | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
+| OSC 1337 current-directory / user-var style metadata | Unsupported | `CurrentDir` and `SetUserVar` are silently ignored. `OSC 7` sets working-directory metadata.              |
 
 ### Other Modern Extensions
 
@@ -142,15 +142,15 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | OSC 133 shell integration                      | Supported   | Prompt, command, output, and exit-status marks.                                                   |
 | OSC 633 shell integration                      | Supported   | VS Code-compatible safe subset mapped into the prompt model.                                      |
 | Policy-filtered capability reporting           | Supported   | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities. |
-| Glyph Protocol                                 | Watching    | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
 | Light/dark mode reports                        | Supported   | `CSI ? 996 n` queries the preference; mode `?2031` subscribes to configured palette changes.      |
-| In-band resize and visibility reports          | Unsupported | `?2048` resize notifications and `?2033` visibility reports.                                      |
 | Progress and program status                    | Supported   | `OSC 9;4` progress and `OSC 7501` program status appear in each tab header.                       |
-| Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Host-triggered desktop notifications           | Unplanned   | Local attention and desktop integration should stay user-controlled.                              |
 | Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
 | Rich non-text clipboard data                   | Unplanned   | Non-text clipboard formats expand local-integration and parser surface.                           |
+| In-band resize and visibility reports          | Unsupported | `?2048` resize notifications and `?2033` visibility reports.                                      |
+| Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
+| Glyph Protocol                                 | Watching    | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
 
 [Grapheme mode](https://github.com/contour-terminal/terminal-unicode-core) is off by default. Apps
 can query it with `CSI ? 2027 $ p`, enable it with `CSI ? 2027 h`, and restore the usual text
