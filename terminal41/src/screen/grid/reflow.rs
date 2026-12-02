@@ -3,6 +3,8 @@ use crate::screen::row::LineAttr;
 use crate::screen::row::Row;
 use crate::screen::row::cells_contain_wide;
 
+mod multiline;
+
 pub(crate) fn reflow(
     grid: &mut Grid,
     new_width: u32,
@@ -15,11 +17,75 @@ pub(crate) fn reflow(
         return;
     }
 
-    if new_width > grid.rows[0].len() {
+    if grid
+        .rows
+        .iter()
+        .any(|row| row.sized_text.iter().any(|slice| slice.size.rows() > 1))
+    {
+        reflow_mixed_rows(grid, new_width);
+    } else {
+        reflow_linear_rows(grid, new_width);
+    }
+}
+
+fn reflow_linear_rows(
+    grid: &mut Grid,
+    new_width: u32,
+) {
+    let Some(first) = grid.rows.front() else {
+        return;
+    };
+    let old_width = first.len();
+    super::sized::erase_unfit_for_reflow(grid, new_width as usize);
+    if new_width > old_width {
         grow(grid, new_width as usize);
     } else {
         shrink(grid, new_width);
     }
+}
+
+fn reflow_mixed_rows(
+    grid: &mut Grid,
+    new_width: u32,
+) {
+    // Do not split a soft-wrapped line or the rows occupied by a rectangle.
+    // Unrelated lines can still use the ordinary row reflow.
+    let mut segments: Vec<(usize, bool)> = Vec::new();
+    let mut through = 0;
+    let mut has_multiline = false;
+    let last = grid.rows.len() - 1;
+    for (index, row) in grid.rows.iter().enumerate() {
+        for slice in &row.sized_text {
+            if slice.row_offset == 0 && slice.size.rows() > 1 {
+                through = through.max(index + usize::from(slice.size.rows()) - 1);
+                has_multiline = true;
+            }
+        }
+        if (index >= through && !row.wrapped) || index == last {
+            let end = index + 1;
+            if !has_multiline && let Some((previous_end, false)) = segments.last_mut() {
+                *previous_end = end;
+            } else {
+                segments.push((end, has_multiline));
+            }
+            has_multiline = false;
+        }
+    }
+
+    let mut source = std::mem::take(&mut grid.rows).into_iter();
+    let mut output = std::collections::VecDeque::new();
+    let mut start = 0;
+    for (end, has_multiline) in segments {
+        grid.rows.extend(source.by_ref().take(end - start));
+        if has_multiline {
+            multiline::reflow(grid, new_width);
+        } else {
+            reflow_linear_rows(grid, new_width);
+        }
+        output.append(&mut grid.rows);
+        start = end;
+    }
+    grid.rows = output;
 }
 
 fn grow(
@@ -53,7 +119,9 @@ fn grow(
 
         let (d, s) = split_current_next(grid, dst, src);
         let s_content = s.content_len() as usize;
-        let n = d.copy_from(s, src_col..s_content, dst_col);
+        let limit = (src_col + new_width - dst_col).min(s_content);
+        let boundary = s.block_boundary(limit);
+        let n = d.copy_from(s, src_col..boundary, dst_col);
         move_markers_in_copied_range(
             d,
             s,
@@ -67,24 +135,30 @@ fn grow(
 
         if src_col >= s_content {
             d.wrapped = s.wrapped;
+            d.wrap_end = d.wrapped.then_some(dst_col);
             s.clear_styled(fg, fg_source, bg, bg_source);
             s.wrapped = true;
             src += 1;
             src_col = 0;
         }
 
-        if dst_col >= new_width {
+        if dst_col >= new_width || boundary < limit {
             if src_col > 0 {
                 grid.rows[dst].wrapped = true;
+            }
+            if grid.rows[dst].wrapped {
+                grid.rows[dst].wrap_end = Some(dst_col);
             }
             dst += 1;
             dst_col = 0;
             if dst == src {
+                let content = grid.rows[dst].content_len() as usize;
                 grid.rows[dst].copy_within(src_col.., 0);
+                shift_sized_text_left(&mut grid.rows[dst], src_col);
                 shift_markers_left(&mut grid.rows[dst], src_col);
                 let len = grid.rows[dst].len() as usize;
                 grid.rows[dst].clear_range_styled(len - src_col..len, fg, fg_source, bg, bg_source);
-                dst_col = len - src_col;
+                dst_col = content - src_col;
                 src += 1;
                 src_col = 0;
             }
@@ -102,39 +176,63 @@ fn shrink(
 ) {
     let mut row = 0;
     while row < grid.rows.len() {
+        let content = grid.rows[row].content_len();
         if grid.rows[row].len() > new_width {
-            if grid.rows[row].content_len() > new_width {
-                let cells = grid.rows[row].cells.split_off(new_width as usize);
+            if content > new_width {
+                let split = grid.rows[row].block_boundary(new_width as usize);
+                let cells = grid.rows[row].cells.split_off(split);
                 let has_wide_cells = cells_contain_wide(&cells);
+                let first_slice = grid.rows[row]
+                    .sized_text
+                    .partition_point(|slice| slice.col < split);
                 let mut overflow = Row {
                     cells,
-                    fg: grid.rows[row].fg.split_off(new_width as usize),
-                    fg_index: grid.rows[row].fg_index.split_off(new_width as usize),
-                    bg: grid.rows[row].bg.split_off(new_width as usize),
-                    bg_index: grid.rows[row].bg_index.split_off(new_width as usize),
-                    attrs: grid.rows[row].attrs.split_off(new_width as usize),
-                    underline_color: grid.rows[row].underline_color.split_off(new_width as usize),
-                    underline_index: grid.rows[row].underline_index.split_off(new_width as usize),
-                    links: grid.rows[row].links.split_off(new_width as usize),
+                    fg: grid.rows[row].fg.split_off(split),
+                    fg_index: grid.rows[row].fg_index.split_off(split),
+                    bg: grid.rows[row].bg.split_off(split),
+                    bg_index: grid.rows[row].bg_index.split_off(split),
+                    attrs: grid.rows[row].attrs.split_off(split),
+                    underline_color: grid.rows[row].underline_color.split_off(split),
+                    underline_index: grid.rows[row].underline_index.split_off(split),
+                    links: grid.rows[row].links.split_off(split),
                     wrapped: grid.rows[row].wrapped,
+                    wrap_end: grid.rows[row].wrap_end,
                     prompt_start: false,
                     command_start_col: None,
                     output_start: false,
                     output_start_col: None,
                     exit_status: None,
                     line_attr: LineAttr::Normal,
+                    sized_text: grid.rows[row].sized_text.split_off(first_slice),
                     has_wide_cells,
                 };
-                move_markers_after_split(&mut grid.rows[row], &mut overflow, new_width);
+                shift_sized_text_left(&mut overflow, split);
+                move_markers_after_split(&mut grid.rows[row], &mut overflow, split as u32);
 
                 grid.rows[row].wrapped = true;
+                grid.rows[row].wrap_end = (split < new_width as usize).then_some(split);
+                grid.rows[row].resize_styled(
+                    new_width,
+                    grid.default_fg,
+                    grid.default_fg_source,
+                    grid.default_bg,
+                    grid.default_bg_source,
+                );
                 grid.rows.insert(row + 1, overflow);
-            } else {
+                row += 1;
+                continue;
+            }
+            if grid.rows[row].wrap_end.is_none() {
                 grid.rows[row].wrapped = false;
                 grid.rows[row].truncate(new_width);
+                row += 1;
+                continue;
             }
-        } else {
-            let mut content = grid.rows[row].len() as usize;
+        }
+        {
+            let mut content = grid.rows[row]
+                .wrap_end
+                .unwrap_or(grid.rows[row].len() as usize);
             grid.rows[row].resize_styled(
                 new_width,
                 grid.default_fg,
@@ -151,25 +249,11 @@ fn shrink(
 
                 let next = row + 1;
                 let next_content = grid.rows[next].content_len() as usize;
-                let to_copy = room.min(next_content);
+                let to_copy = grid.rows[next].block_boundary(room.min(next_content));
 
                 if to_copy > 0 {
                     let (dst, src) = split_current_next(grid, row, next);
-                    for i in 0..to_copy {
-                        dst.cells[content + i] = src.cells[i].clone();
-                    }
-                    dst.fg[content..content + to_copy].copy_from_slice(&src.fg[..to_copy]);
-                    dst.fg_index[content..content + to_copy]
-                        .copy_from_slice(&src.fg_index[..to_copy]);
-                    dst.bg[content..content + to_copy].copy_from_slice(&src.bg[..to_copy]);
-                    dst.bg_index[content..content + to_copy]
-                        .copy_from_slice(&src.bg_index[..to_copy]);
-                    dst.attrs[content..content + to_copy].copy_from_slice(&src.attrs[..to_copy]);
-                    dst.underline_color[content..content + to_copy]
-                        .copy_from_slice(&src.underline_color[..to_copy]);
-                    dst.underline_index[content..content + to_copy]
-                        .copy_from_slice(&src.underline_index[..to_copy]);
-                    dst.links[content..content + to_copy].copy_from_slice(&src.links[..to_copy]);
+                    dst.copy_from(src, 0..to_copy, content);
                     move_markers_in_copied_range(
                         dst,
                         src,
@@ -180,22 +264,39 @@ fn shrink(
                     );
                 }
 
+                content += to_copy;
                 if to_copy >= next_content {
                     let next_wrapped = grid.rows[next].wrapped;
                     grid.rows.remove(next);
                     grid.rows[row].wrapped = next_wrapped;
-                    content += to_copy;
                 } else {
                     grid.rows[next].copy_within(to_copy.., 0);
+                    shift_sized_text_left(&mut grid.rows[next], to_copy);
                     shift_markers_left(&mut grid.rows[next], to_copy);
                     let remaining = grid.rows[next].len() as usize - to_copy;
                     grid.rows[next].truncate(remaining as u32);
                     break;
                 }
             }
+            grid.rows[row].wrap_end =
+                (grid.rows[row].wrapped && content < new_width as usize).then_some(content);
         }
         row += 1;
     }
+}
+
+fn shift_sized_text_left(
+    row: &mut Row,
+    columns: usize,
+) {
+    row.sized_text.retain_mut(|slice| {
+        let Some(col) = slice.col.checked_sub(columns) else {
+            return false;
+        };
+        slice.col = col;
+        true
+    });
+    row.wrap_end = row.wrap_end.map(|end| end.saturating_sub(columns));
 }
 
 fn move_markers_after_split(

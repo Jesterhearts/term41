@@ -79,26 +79,13 @@ overrides leave the preference unchanged.
 
 ### Kitty Text Sizing Protocol
 
-Status:
+OSC 66 supports explicit and natural widths, integer scaling, and fractional scaling with alignment.
+It shares text geometry with DEC double-width and double-height rows. Selection and hyperlink hits
+resolve to the block's text, and cursor movement still uses grid cells.
 
-- `Watch`
-
-Why:
-
-- kitty documents a text sizing protocol for richer TUI presentation.
-- `term41` already supports DEC double-width/double-height rows, but arbitrary text sizing would
-  touch shaping, cursor addressing, hit testing, selection, scrollback, and reflow.
-
-Decision:
-
-- Watch for adoption. Implement only if real applications depend on it and the semantics can fit the
-  grid model without making text extraction dishonest.
-
-Security:
-
-- `MEDIUM`
-- Visual-size changes can become spoofing-adjacent if copied text, hit testing, and cell ownership
-  do not remain clear.
+Text sizing is available on the main display of either screen buffer. It does not mix with DEC
+double-width or double-height rows. On resize, each text block reflows as a unit. Blocks that are
+wider or taller than the new viewport are cleared.
 
 ### Mouse Pointer Shapes
 

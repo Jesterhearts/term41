@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::sized;
 use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
@@ -41,6 +42,9 @@ pub(crate) fn scroll_up_in_region(
     let abs_top = first_visible + top as usize;
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(abs_bottom - abs_top + 1);
+    sized::erase_split_at(grid, abs_top);
+    sized::erase_split_at(grid, abs_top + n);
+    sized::erase_split_at(grid, abs_bottom + 1);
     for _ in 0..n {
         grid.rows.remove(abs_top);
         grid.rows.insert(
@@ -80,6 +84,7 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(bottom as usize + 1);
     let insert_at = abs_bottom + 1;
+    sized::erase_split_at(grid, insert_at);
     for _ in 0..n {
         grid.rows.insert(
             insert_at,
@@ -111,6 +116,9 @@ pub(crate) fn scroll_down_in_region(
     let abs_top = first_visible + top as usize;
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(abs_bottom - abs_top + 1);
+    sized::erase_split_at(grid, abs_top);
+    sized::erase_split_at(grid, abs_bottom + 1 - n);
+    sized::erase_split_at(grid, abs_bottom + 1);
     for _ in 0..n {
         grid.rows.remove(abs_bottom);
         grid.rows.insert(
@@ -145,6 +153,7 @@ fn trim_scrollback_to_limit(
 ) {
     let max_rows = viewport.rows as usize + grid.scrollback_limit as usize;
     while max_rows > 0 && grid.rows.len() > max_rows {
+        sized::erase_split_at(grid, 1);
         grid.rows.pop_front();
         grid.total_popped += 1;
     }
@@ -169,6 +178,12 @@ pub(crate) fn scroll_up_in_rect(
         return;
     }
     let n = (n as usize).min(end - abs_top);
+    if n == 0 {
+        return;
+    }
+    for row in abs_top..end {
+        sized::erase_intersecting(grid, row, l..r, false);
+    }
 
     for row in abs_top..end - n {
         let src = row + n;
@@ -218,6 +233,12 @@ pub(crate) fn scroll_down_in_rect(
         return;
     }
     let n = (n as usize).min(abs_bottom - abs_top + 1);
+    if n == 0 {
+        return;
+    }
+    for row in abs_top..=abs_bottom {
+        sized::erase_intersecting(grid, row, l..r, false);
+    }
 
     for row in ((abs_top + n)..=abs_bottom).rev() {
         let src = row - n;
@@ -264,6 +285,7 @@ pub(crate) fn scroll_left(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::prepare_column_shift(grid, abs, 0..cols, n..cols, 0);
         grid.rows[abs].copy_within(n..cols, 0);
         clear_range(grid, abs, cols - n..cols);
     }
@@ -293,6 +315,7 @@ pub(crate) fn scroll_right(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::prepare_column_shift(grid, abs, 0..cols, 0..cols - n, n);
         grid.rows[abs].copy_within(0..cols - n, n);
         clear_range(grid, abs, 0..n);
     }
@@ -324,6 +347,7 @@ pub(crate) fn insert_cols(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::prepare_column_shift(grid, abs, col..cols, col..cols - n, col + n);
         grid.rows[abs].copy_within(col..cols - n, col + n);
         clear_range(grid, abs, col..col + n);
     }
@@ -355,6 +379,7 @@ pub(crate) fn delete_cols(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::prepare_column_shift(grid, abs, col..cols, col + n..cols, col);
         grid.rows[abs].copy_within(col + n..cols, col);
         clear_range(grid, abs, cols - n..cols);
     }

@@ -270,6 +270,7 @@ impl Screen {
                 rows: grid_rows,
                 scrollback_limit,
                 total_popped: 0,
+                sized_text_changed: false,
                 default_fg: fg,
                 default_fg_source: ColorSource::Default,
                 default_bg: bg,
@@ -444,6 +445,7 @@ pub(super) fn start_command_block(
         )]),
         scrollback_limit: screen.grid.scrollback_limit,
         total_popped: 0,
+        sized_text_changed: false,
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
@@ -451,6 +453,7 @@ pub(super) fn start_command_block(
     };
     let completed_rows = active_block_rendered_rows_len_for_viewport(screen, viewport);
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
+    grid::sized::erase_split_at(&mut completed, completed_rows);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
     screen.scrollback_blocks.push(CommandBlock {
@@ -805,14 +808,16 @@ fn grid_content_rows_len(grid: &Grid) -> usize {
 }
 
 fn row_has_pty_backed_content(row: &Row) -> bool {
-    row.cells.iter().any(|cell| cell != " ")
+    !row.sized_text.is_empty()
+        || row.cells.iter().any(|cell| cell != " ")
         || row.has_wide_cells
         || row.exit_status.is_some()
         || row.links.iter().any(Option::is_some)
 }
 
 fn row_has_visible_content(row: &Row) -> bool {
-    row.cells.iter().any(|cell| cell != " ")
+    !row.sized_text.is_empty()
+        || row.cells.iter().any(|cell| cell != " ")
         || row.has_wide_cells
         || row.prompt_start
         || row.output_start
@@ -890,6 +895,7 @@ pub(super) fn deactivate_page_memory(
     let keep = page0_start + viewport.rows as usize;
     if screen.grid.rows.len() > keep {
         clear_in_range(&mut screen.images, keep, screen.grid.rows.len());
+        grid::sized::erase_split_at(&mut screen.grid, keep);
         screen.grid.rows.truncate(keep);
     }
     while screen.grid.rows.len() < viewport.rows as usize {
@@ -936,6 +942,7 @@ pub(super) fn resize_page_memory(
             ));
         }
     } else if current_tail_rows > required_tail_rows {
+        grid::sized::erase_split_at(&mut screen.grid, page0_start + required_tail_rows);
         screen.grid.rows.truncate(page0_start + required_tail_rows);
     }
     page.lines_per_page = lines_per_page;
@@ -1099,6 +1106,7 @@ pub(super) fn clear_visible(
     let fg_source = screen.grid.default_fg_source;
     let bg = screen.grid.default_bg;
     let bg_source = screen.grid.default_bg_source;
+    grid::sized::erase_split_at(&mut screen.grid, first_visible);
     for r in first_visible..screen.grid.rows.len() {
         screen.grid.rows[r].clear_styled(fg, fg_source, bg, bg_source);
         screen.grid.rows[r].wrapped = false;
@@ -1265,6 +1273,10 @@ pub(super) fn resize_screen(
 ) -> ResizeScreenOutcome {
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
+    grid::sized::erase_outside_size(&mut screen.grid, usize::MAX, new_rows);
+    for block in &mut screen.scrollback_blocks {
+        grid::sized::erase_outside_size(&mut block.grid, usize::MAX, new_rows);
+    }
 
     if new_cols != old_cols {
         reflow_command_blocks(&mut screen.scrollback_blocks, new_cols);
@@ -1291,6 +1303,7 @@ fn resize_page_grid(
     // the grid as scrollback would shift those slots and could discard pages.
     if new_cols != old_cols {
         let grid = &mut screen.grid;
+        grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
         for row in &mut grid.rows {
             row.resize_styled(
                 new_cols,
@@ -1326,7 +1339,11 @@ fn resize_scrolling_grid(
     // resize observes the new logical height.
     let cursor_abs = visible_start + clamped_cursor_row;
     while grid.rows.len() > cursor_abs + 1 {
-        if grid.rows.back().is_some_and(|r| r.content_len() == 0) {
+        if grid
+            .rows
+            .back()
+            .is_some_and(|r| r.content_len() == 0 && r.sized_text.is_empty())
+        {
             grid.rows.pop_back();
         } else {
             break;
@@ -1347,6 +1364,7 @@ fn resize_scrolling_grid(
         self::grid::reflow(grid, new_cols);
 
         while grid.rows.len() > max_rows {
+            self::grid::sized::erase_split_at(grid, 1);
             grid.rows.pop_front();
         }
 
@@ -1364,6 +1382,7 @@ fn resize_scrolling_grid(
         let old_abs = grid.rows.len().saturating_sub(effective_old_rows) + cursor.row as usize;
 
         while grid.rows.len() > max_rows {
+            self::grid::sized::erase_split_at(grid, 1);
             grid.rows.pop_front();
         }
 

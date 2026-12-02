@@ -179,6 +179,7 @@ pub(super) fn blank_cached_row(
         underline_color: vec![None; cols],
         has_link: vec![false; cols],
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         selected: vec![false; cols],
         matched: vec![false; cols],
         active_match: vec![false; cols],

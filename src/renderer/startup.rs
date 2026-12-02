@@ -272,12 +272,19 @@ impl StartupPresenter {
         let terminal_cursor_visible = frame.cursor_visible;
         let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, command_editor);
         let block_cursor = match cursor_shape {
-            CursorShape::Block if terminal_cursor_visible => frame.snap.cursor,
+            CursorShape::Block if terminal_cursor_visible => frame
+                .snap
+                .cursor
+                .map(|(row, col)| super::paint::text_cursor(&frame.snap, row, col)),
             _ => None,
         };
 
         for row in &frame.snap.rows {
             let row_idx = row.screen_row;
+            let block_cursor = block_cursor
+                .as_ref()
+                .filter(|cursor| cursor.rows.contains(&(row_idx as i32)))
+                .map(|cursor| (row_idx, cursor.col));
             if row_hidden_by_sticky_prompt(row, &frame.snap, &layout) {
                 continue;
             }
@@ -287,12 +294,8 @@ impl StartupPresenter {
                 break;
             }
 
-            let is_double_wide = !matches!(row.line_attr, LineAttr::Normal);
-            let effective_cell_w = if is_double_wide {
-                layout.cell_w * 2.0
-            } else {
-                layout.cell_w
-            };
+            let effective_cell_w =
+                layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
             let visible_cols = visible_row_cols(&frame.snap, row);
 
             paint_row_backgrounds(
@@ -336,21 +339,25 @@ impl StartupPresenter {
                     continue;
                 }
 
-                let scale_x = if is_double_wide { 2.0 } else { 1.0 };
-                let gx = glyph.col as f32 * effective_cell_w
-                    + raster.bearing_x as f32 * scale_x
-                    + glyph.x_offset * scale_x;
-                let gx = gx + gutter_w as f32;
-                let gy = row_top + baseline - raster.bearing_y as f32 - glyph.y_offset;
-                blit_glyph(
-                    buffer.as_mut(),
-                    width,
-                    height,
-                    gx.floor() as i32,
-                    gy.floor() as i32,
-                    &raster,
-                    glyph.fg,
-                );
+                let Some(x) = super::r#impl::glyph_x(
+                    glyph.col as f32 * effective_cell_w + gutter_w as f32,
+                    layout.cell_w,
+                    glyph.layout,
+                    raster.bearing_x as f32 + glyph.x_offset,
+                    0.0..raster.width as f32,
+                ) else {
+                    continue;
+                };
+                let Some(y) = super::r#impl::glyph_y(
+                    row_top,
+                    layout.cell_h,
+                    glyph.layout,
+                    baseline - raster.bearing_y as f32 - glyph.y_offset,
+                    0.0..raster.height as f32,
+                ) else {
+                    continue;
+                };
+                blit_glyph_region(buffer.as_mut(), width, height, x, y, &raster, glyph.fg);
             }
         }
 
@@ -520,6 +527,7 @@ fn blank_startup_row(
         underline_color: vec![None; cols],
         has_link: vec![false; cols],
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         selected: vec![false; cols],
         matched: vec![false; cols],
         active_match: vec![false; cols],
@@ -843,6 +851,7 @@ fn label_row(
         screen_row: 0,
         generation: 0,
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         fg: vec![fg; len],
         bg: vec![bg; len],
         fg_source: vec![terminal41::ColorSource::Direct; len],
@@ -1375,20 +1384,29 @@ fn paint_cursor_overlay(
     let Some((row, col)) = snap.cursor else {
         return;
     };
+    let cursor = super::paint::text_cursor(snap, row, col);
     let color = pack_rgb(snap.palette.cursor.unwrap_or(snap.palette.fg));
-    let (left, cell_w) = pixel_span(col as f32 * layout.cell_w, (col + 1) as f32 * layout.cell_w);
+    let (left, cell_w) = pixel_span(
+        cursor.col as f32 * layout.cell_w,
+        (cursor.col + cursor.width) as f32 * layout.cell_w,
+    );
     let x = gutter_w + left;
-    let top = snapshot_row_y(row, snap, layout);
-    let (y, cell_h) = pixel_span(top, top + layout.cell_h);
 
     match cursor_shape {
         CursorShape::Block => {}
         CursorShape::Underline => {
+            let bottom = snapshot_row_y(cursor.rows.end.saturating_sub(1) as u32, snap, layout)
+                + layout.cell_h;
+            let (y, cell_h) = pixel_span(bottom - layout.cell_h, bottom);
             let h = ((cell_h as f32 * 0.12).max(2.0)).round() as i32;
             fill_rect(buffer, width, height, x, y + cell_h - h, cell_w, h, color);
         }
         CursorShape::Beam => {
-            let w = ((cell_w as f32 * 0.12).max(2.0)).round() as i32;
+            let top = snapshot_row_y(cursor.rows.start.max(0) as u32, snap, layout);
+            let bottom = snapshot_row_y(cursor.rows.end.saturating_sub(1) as u32, snap, layout)
+                + layout.cell_h;
+            let (y, cell_h) = pixel_span(top, bottom);
+            let w = ((layout.cell_w * 0.12).max(2.0)).round() as i32;
             fill_rect(buffer, width, height, x, y, w, cell_h, color);
         }
     }
@@ -1497,20 +1515,39 @@ fn blit_glyph(
     glyph: &RasterizedGlyph,
     fg: Srgb<u8>,
 ) {
+    let glyph_w = glyph.width as f32;
+    let glyph_h = glyph.height as f32;
+    blit_glyph_region(
+        buffer,
+        width,
+        height,
+        (dst_x as f32..dst_x as f32 + glyph_w, 0.0..glyph_w),
+        (dst_y as f32..dst_y as f32 + glyph_h, 0.0..glyph_h),
+        glyph,
+        fg,
+    );
+}
+
+fn blit_glyph_region(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    (x, tex_x): (std::ops::Range<f32>, std::ops::Range<f32>),
+    (y, tex_y): (std::ops::Range<f32>, std::ops::Range<f32>),
+    glyph: &RasterizedGlyph,
+    fg: Srgb<u8>,
+) {
     let glyph_w = glyph.width as usize;
     let glyph_h = glyph.height as usize;
-    for gy in 0..glyph_h {
-        let y = dst_y + gy as i32;
-        if y < 0 || y >= height as i32 {
-            continue;
-        }
-        for gx in 0..glyph_w {
-            let x = dst_x + gx as i32;
-            if x < 0 || x >= width as i32 {
-                continue;
-            }
+    let sample_x = (tex_x.end - tex_x.start) / (x.end - x.start);
+    let sample_y = (tex_y.end - tex_y.start) / (y.end - y.start);
+    let pixel_start = |edge: f32| (edge - 0.5).ceil().max(0.0) as usize;
+    for py in pixel_start(y.start)..pixel_start(y.end).min(height) {
+        let gy = (tex_y.start + (py as f32 + 0.5 - y.start) * sample_y) as usize;
+        for px in pixel_start(x.start)..pixel_start(x.end).min(width) {
+            let gx = (tex_x.start + (px as f32 + 0.5 - x.start) * sample_x) as usize;
 
-            let src = (gy * glyph_w + gx) * 4;
+            let src = (gy.min(glyph_h - 1) * glyph_w + gx.min(glyph_w - 1)) * 4;
             let alpha = glyph.bitmap[src + 3] as u32;
             if alpha == 0 {
                 continue;
@@ -1530,7 +1567,7 @@ fn blit_glyph(
                 )
             };
 
-            let idx = y as usize * width + x as usize;
+            let idx = py * width + px;
             let dst = buffer[idx];
             let dst_r = (dst >> 16) & 0xFF;
             let dst_g = (dst >> 8) & 0xFF;

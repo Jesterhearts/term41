@@ -5,8 +5,28 @@ use super::model::SelectionMode;
 use super::model::SelectionPoint;
 use super::word::expand_to_line;
 use super::word::expand_to_word;
+use crate::Row;
 use crate::Screen;
 use crate::Viewport;
+
+fn selection_hit<'a>(
+    screen: &'a Screen,
+    viewport: &Viewport,
+    screen_row: u32,
+    col: u32,
+) -> Option<(SelectionPoint, &'a Row)> {
+    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
+    let local = absolute_row_to_local(screen, abs_row)?;
+    let (offset, col) = screen.grid.rows[local].text_hit(col);
+    let row = &screen.grid.rows[local.checked_sub(usize::from(offset))?];
+    Some((
+        SelectionPoint {
+            row: abs_row - u64::from(offset),
+            col,
+        },
+        row,
+    ))
+}
 
 #[must_use]
 /// Start a selection at a viewport cell.
@@ -17,10 +37,8 @@ pub fn start_selection(
     screen_row: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
-    let local = absolute_row_to_local(screen, abs_row)?;
-    let row = &screen.grid.rows[local];
-    let origin = SelectionPoint { row: abs_row, col };
+    let (origin, row) = selection_hit(screen, viewport, screen_row, col)?;
+    let SelectionPoint { row: abs_row, col } = origin;
 
     let (anchor, head) = match mode {
         SelectionMode::Char => (origin, origin),
@@ -70,14 +88,11 @@ pub fn extend_selection(
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
-    let local = absolute_row_to_local(screen, abs_row)?;
+    let (new_point, head_row) = selection_hit(screen, viewport, screen_row, col)?;
+    let SelectionPoint { row: abs_row, col } = new_point;
     let origin_local = absolute_row_to_local(screen, selection.origin.row)?;
-
-    let head_row = &screen.grid.rows[local];
     let origin_row = &screen.grid.rows[origin_local];
 
-    let new_point = SelectionPoint { row: abs_row, col };
     let forward = (new_point.row, new_point.col) >= (selection.origin.row, selection.origin.col);
 
     let (anchor, head) = match selection.mode {
@@ -160,9 +175,7 @@ pub fn extend_selection_from_start(
 ) -> Option<Selection> {
     let (start, _) = selection.ordered();
     absolute_row_to_local(screen, start.row)?;
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
-    absolute_row_to_local(screen, abs_row)?;
-    let head = SelectionPoint { row: abs_row, col };
+    let (head, _) = selection_hit(screen, viewport, screen_row, col)?;
 
     Some(Selection {
         anchor: start,
@@ -181,8 +194,8 @@ pub fn is_cell_selected(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
-    is_absolute_cell_selected(selection, abs_row, screen_col)
+    selection_hit(screen, viewport, screen_row, screen_col)
+        .is_some_and(|(point, _)| is_absolute_cell_selected(selection, point.row, point.col))
 }
 
 /// Test a cell using its absolute active-grid row: trimmed rows plus local

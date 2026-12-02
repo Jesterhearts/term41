@@ -57,15 +57,7 @@ pub fn selection_text(
             continue;
         }
 
-        let mut segment = String::new();
-        for cell in &row.cells[col_start as usize..=col_end as usize] {
-            segment.push_str(cell);
-        }
-        if trim {
-            out.push_str(segment.trim_end_matches(' '));
-        } else {
-            out.push_str(&segment);
-        }
+        row.append_text(&mut out, col_start as usize..col_end as usize + 1, trim);
 
         if abs_row < end.row && !row.wrapped {
             out.push('\n');
@@ -110,15 +102,7 @@ fn rendered_selection_text(
         };
         let col_end = col_end.min(row_len_cols - 1);
         if col_start <= col_end {
-            let mut segment = String::new();
-            for cell in &row.cells[col_start as usize..=col_end as usize] {
-                segment.push_str(cell);
-            }
-            if trim {
-                out.push_str(segment.trim_end_matches(' '));
-            } else {
-                out.push_str(&segment);
-            }
+            row.append_text(&mut out, col_start as usize..col_end as usize + 1, trim);
         }
         if abs_row < end.row && !row.wrapped {
             out.push('\n');

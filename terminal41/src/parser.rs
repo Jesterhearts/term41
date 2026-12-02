@@ -34,7 +34,7 @@ mod csi;
 mod esc;
 mod status;
 mod text;
-mod write;
+pub(crate) mod write;
 
 pub(crate) use self::csi::csi_apply;
 pub(crate) use self::csi::csi_parse;
@@ -68,12 +68,7 @@ fn line_attr_display_cols(
     line_attr: LineAttr,
     viewport: &Viewport,
 ) -> u32 {
-    match line_attr {
-        LineAttr::Normal => viewport.cols,
-        LineAttr::DoubleWidth | LineAttr::DoubleHeightTop | LineAttr::DoubleHeightBottom => {
-            (viewport.cols / 2).max(1)
-        }
-    }
+    (viewport.cols / u32::from(line_attr.text_layout().0.columns_per_cell())).max(1)
 }
 
 fn visible_row_index(

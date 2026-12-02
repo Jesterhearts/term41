@@ -216,6 +216,7 @@ pub(crate) fn apply(
                 terminal.cell_height,
                 &mut terminal.images.iterm_chunked,
                 &mut terminal.images.next_image_id,
+                terminal.modes.insert_mode,
             );
             dispatch::PendingApplication::None
         }

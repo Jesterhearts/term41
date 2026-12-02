@@ -270,6 +270,7 @@ pub(crate) fn status_line_label_row(
         screen_row: 0,
         generation: 0,
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         fg: vec![palette.status_line_fg; len],
         bg: vec![palette.status_line_bg; len],
         fg_source: vec![ColorSource::Direct; len],
@@ -307,6 +308,7 @@ pub(crate) fn local_status_line_row(
         screen_row,
         generation,
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         fg: vec![palette.status_line_fg; cols],
         bg: vec![palette.status_line_bg; cols],
         fg_source: vec![ColorSource::Direct; cols],
@@ -389,6 +391,7 @@ fn blank_status_line_row(
         screen_row: 0,
         generation: 0,
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         fg: vec![palette.status_line_fg; cols],
         bg: vec![palette.status_line_bg; cols],
         fg_source: vec![ColorSource::Direct; cols],
@@ -690,11 +693,8 @@ pub(crate) fn visible_row_cols(
     snap: &TermSnapshot,
     row: &RowSnapshot,
 ) -> u32 {
-    let display_cols = if matches!(row.line_attr, LineAttr::Normal) {
-        snap.viewport_cols
-    } else {
-        snap.viewport_cols / 2
-    };
+    let display_cols =
+        snap.viewport_cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
     display_cols.min(row_paintable_cols(row) as u32)
 }
 
@@ -732,7 +732,13 @@ pub(crate) fn resolve_painted_cell(
         .copied()
         .unwrap_or(false);
     let cell_attrs = snap_row.attrs[col as usize];
-    let block_cursor_here = block_cursor == Some((row, col));
+    let block_cursor_here = block_cursor.is_some_and(|(cursor_row, cursor_col)| {
+        cursor_row == row
+            && (cursor_col == col
+                || snap_row
+                    .sized_text_at(col as usize)
+                    .is_some_and(|slice| slice.col == cursor_col as usize))
+    });
     let (base_fg, base_bg, background_source) = resolve_dec_color_cell(
         snap,
         &snap_row.fg[col as usize],
@@ -773,6 +779,38 @@ pub(crate) fn resolve_painted_cell(
         fg,
         base_fg,
         fill_bg,
+    }
+}
+
+pub(crate) struct TextCursor {
+    pub rows: std::ops::Range<i32>,
+    pub col: u32,
+    pub width: u32,
+}
+
+pub(crate) fn text_cursor(
+    snap: &TermSnapshot,
+    row: u32,
+    col: u32,
+) -> TextCursor {
+    let slice = snap
+        .rows
+        .get(row as usize)
+        .filter(|snap_row| snap_row.screen_row == row && !snap_row.sticky_prompt)
+        .and_then(|snap_row| snap_row.sized_text_at(col as usize));
+    if let Some(slice) = slice {
+        let top = row as i32 - i32::from(slice.row_offset);
+        TextCursor {
+            rows: top..top + i32::from(slice.size.rows()),
+            col: slice.col as u32,
+            width: slice.width as u32,
+        }
+    } else {
+        TextCursor {
+            rows: row as i32..row as i32 + 1,
+            col,
+            width: 1,
+        }
     }
 }
 
@@ -930,6 +968,7 @@ mod tests {
             underline_color: vec![None],
             has_link: vec![false],
             line_attr: LineAttr::Normal,
+            sized_text: Vec::new(),
             selected: vec![false],
             matched: vec![false],
             active_match: vec![false],

@@ -71,6 +71,13 @@ fn rendered_selection_point_at_viewport_row<'a>(
     let rendered_row =
         rendered_document_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
     let row = rendered_row_ref(screen, rendered_row)?;
+    let (row_offset, col) = row.text_hit(col);
+    let rendered_row = rendered_row.checked_sub(u64::from(row_offset))?;
+    let row = if row_offset == 0 {
+        row
+    } else {
+        rendered_row_ref(screen, rendered_row)?
+    };
     Some((
         SelectionPoint {
             row: rendered_row,
@@ -99,6 +106,7 @@ pub fn start_rendered_selection(
         viewport_row,
         col,
     )?;
+    let col = origin.col;
     let (anchor, head) = match mode {
         SelectionMode::Char => (origin, origin),
         SelectionMode::Word => {
@@ -159,6 +167,7 @@ pub fn extend_rendered_selection(
         viewport_row,
         col,
     )?;
+    let col = new_point.col;
     let origin_row = rendered_row_ref(screen, selection.origin.row)?;
     let forward = (new_point.row, new_point.col) >= (selection.origin.row, selection.origin.col);
     let (anchor, head) = match selection.mode {

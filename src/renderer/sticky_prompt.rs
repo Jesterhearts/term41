@@ -1,5 +1,4 @@
 use font41::attrs::CellAttrs;
-use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::Terminal;
@@ -60,12 +59,8 @@ fn row_snapshot_for_sticky_prompt(
     active_absolute_row: Option<u64>,
     generation: u64,
 ) -> RowSnapshot {
-    let is_double = !matches!(row.line_attr, LineAttr::Normal);
-    let cols = if is_double {
-        terminal.viewport().cols / 2
-    } else {
-        terminal.viewport().cols
-    };
+    let cols =
+        terminal.viewport().cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
 
     let mut snapshot = RowSnapshot {
         screen_row: 0,
@@ -79,6 +74,7 @@ fn row_snapshot_for_sticky_prompt(
         underline_color: row.underline_colors().to_vec(),
         has_link: row.hyperlinks().iter().map(|link| link.is_some()).collect(),
         line_attr: row.line_attr,
+        sized_text: row.sized_text().to_vec(),
         selected: (0..cols)
             .map(|col| {
                 terminal41::selection::is_rendered_cell_selected(

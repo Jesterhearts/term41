@@ -106,7 +106,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Kitty graphics animation actions       | Supported | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
 | Kitty graphics shared memory (`t=s`)   | Unplanned | Rejected as a local cross-process attack surface.                                                                            |
 | Kitty file transfer                    | Unplanned | Local file brokerage from untrusted PTY output is outside scope.                                                             |
-| Kitty text sizing protocol             | Watching  | Could be useful, but affects shaping, selection, hit testing, scrollback, and reflow.                                        |
+| Kitty text sizing protocol             | Supported | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
 | Kitty mouse pointer shapes             | Watching  | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color protocol additions         | Watching  | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
 

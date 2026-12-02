@@ -115,6 +115,8 @@ use row_cache::row_popup_clip_key;
 pub(crate) use text::blend;
 pub(crate) use text::collect_row_glyphs;
 pub(crate) use text::drcs_geometry_class;
+pub(crate) use text::glyph_x;
+pub(crate) use text::glyph_y;
 pub(crate) use text::resolve_cell_colors;
 use uploads::GeometryUpload;
 #[cfg(test)]

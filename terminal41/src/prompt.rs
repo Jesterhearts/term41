@@ -381,11 +381,7 @@ fn extract_range_text(
             }
             continue;
         }
-        let mut seg = String::new();
-        for cell in &row.cells[cs..ce] {
-            seg.push_str(cell);
-        }
-        out.push_str(seg.trim_end_matches(' '));
+        row.append_text(&mut out, cs..ce, true);
         if abs < end_abs && !row.wrapped {
             out.push('\n');
         }
@@ -601,11 +597,7 @@ fn extract_rendered_range_text(
             }
             continue;
         }
-        let mut seg = String::new();
-        for cell in &row.cells[cs..ce] {
-            seg.push_str(cell);
-        }
-        out.push_str(seg.trim_end_matches(' '));
+        row.append_text(&mut out, cs..ce, true);
         if rendered_row < end_abs && !row.wrapped {
             out.push('\n');
         }

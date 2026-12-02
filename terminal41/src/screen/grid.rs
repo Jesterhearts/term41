@@ -9,6 +9,7 @@ mod edit;
 mod rect;
 mod reflow;
 mod scroll;
+pub(crate) mod sized;
 
 pub(crate) use self::edit::delete_chars;
 pub(crate) use self::edit::erase_chars;
@@ -85,6 +86,8 @@ pub struct Grid {
     /// Running count of rows popped from the front (for image position
     /// tracking).
     pub total_popped: usize,
+    /// A write can touch sized text outside the cursor row.
+    pub(crate) sized_text_changed: bool,
     /// Default foreground color for new / cleared cells (from palette).
     pub default_fg: Srgb<u8>,
     pub(crate) default_fg_source: ColorSource,
@@ -95,7 +98,7 @@ pub struct Grid {
 
 impl Grid {
     /// Back the viewport's implicit blank rows and return its starting index.
-    fn ensure_viewport_rows(
+    pub(crate) fn ensure_viewport_rows(
         &mut self,
         viewport: &Viewport,
     ) -> usize {
@@ -106,7 +109,7 @@ impl Grid {
 
     /// Back missing rows with blanks without moving existing rows or trimming
     /// history.
-    pub(super) fn ensure_row_count(
+    pub(crate) fn ensure_row_count(
         &mut self,
         rows: usize,
         cols: u32,
@@ -143,6 +146,7 @@ impl Grid {
         // state and the free/alloc pair shows up in profiles.
         let max_rows = viewport.rows as usize + self.scrollback_limit as usize;
         if self.rows.len() >= max_rows && max_rows > 0 {
+            sized::erase_split_at(self, 1);
             let mut recycled = self.rows.pop_front().expect("max_rows > 0");
             recycled.reset_for_reuse(
                 viewport.cols,
@@ -259,6 +263,7 @@ mod tests {
             rows: grid_rows,
             scrollback_limit: 1000,
             total_popped: 0,
+            sized_text_changed: false,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -657,6 +662,7 @@ mod tests {
             rows,
             scrollback_limit: 1000,
             total_popped: 0,
+            sized_text_changed: false,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1000,6 +1006,7 @@ mod tests {
             rows: VecDeque::new(),
             scrollback_limit: 1000,
             total_popped: 0,
+            sized_text_changed: false,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1068,6 +1075,7 @@ mod tests {
             rows: VecDeque::new(),
             scrollback_limit: 2,
             total_popped: 0,
+            sized_text_changed: false,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1094,6 +1102,7 @@ mod tests {
             rows: VecDeque::new(),
             scrollback_limit: 0,
             total_popped: 0,
+            sized_text_changed: false,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),

@@ -683,13 +683,17 @@ fn apply_main_csi(
         }
         MainCsiAction::EraseInDisplay { mode } => {
             screen::ensure_cursor_row_exists(screen, &viewport);
-            grid::erase_in_display(
-                &mut screen.grid,
-                &screen.cursor,
-                &viewport,
-                &mut screen.images,
-                mode,
-            );
+            if mode == 22 && preserve_top_origin_scrollback {
+                screen::scroll_full_viewport_up(screen, &viewport, viewport.rows);
+            } else {
+                grid::erase_in_display(
+                    &mut screen.grid,
+                    &screen.cursor,
+                    &viewport,
+                    &mut screen.images,
+                    if mode == 22 { 2 } else { mode },
+                );
+            }
         }
         MainCsiAction::EraseInLine { mode } => {
             screen::ensure_cursor_row_exists(screen, &viewport);
@@ -788,6 +792,18 @@ fn apply_main_csi(
                         n,
                     );
                 } else {
+                    if top == 0 && preserve_top_origin_scrollback {
+                        let first = screen.grid.ensure_viewport_rows(&viewport);
+                        let end = first + n.min(screen.scroll_bottom + 1) as usize;
+                        for row in first..end {
+                            grid::sized::erase_intersecting(
+                                &mut screen.grid,
+                                row,
+                                0..usize::MAX,
+                                false,
+                            );
+                        }
+                    }
                     grid::scroll_up_in_region_with_scrollback_policy(
                         &mut screen.grid,
                         &viewport,

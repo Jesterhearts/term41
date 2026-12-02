@@ -210,12 +210,14 @@ pub(crate) fn mark_snapshot_dirty_after(
     before: SnapshotDirtyBaseline,
     scope: SnapshotDirtyScope,
 ) {
+    let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
     if scope == SnapshotDirtyScope::None {
         return;
     }
 
     let after = snapshot_dirty_baseline(terminal);
-    if scope == SnapshotDirtyScope::All
+    if sized_text_changed
+        || scope == SnapshotDirtyScope::All
         || before.grid_rows_len != after.grid_rows_len
         || before.total_popped != after.total_popped
         || before.viewport_top != after.viewport_top

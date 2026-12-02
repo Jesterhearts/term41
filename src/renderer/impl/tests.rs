@@ -56,7 +56,8 @@ mod geometry_tests {
     use super::drcs_geometry_class;
     use super::fg_batch_for_page;
     use super::fitted_ink_origin_y;
-    use super::frame::row_glyph_y;
+    use super::glyph_x;
+    use super::glyph_y;
     use super::gutter_fill_bg_for_col0;
     use super::gutter_marker_color;
     use super::image_batch_for_page;
@@ -68,6 +69,7 @@ mod geometry_tests {
     use super::snapshot_row_y;
     use super::terminal_block_y_offset_rows;
     use super::terminal_row_y;
+    use super::text::GlyphLayout;
     use super::visible_command_editor;
 
     fn blank_row(cols: usize) -> RowSnapshot {
@@ -83,6 +85,7 @@ mod geometry_tests {
             underline_color: vec![None; cols],
             has_link: vec![false; cols],
             line_attr: LineAttr::Normal,
+            sized_text: Vec::new(),
             selected: vec![false; cols],
             matched: vec![false; cols],
             active_match: vec![false; cols],
@@ -392,9 +395,14 @@ mod geometry_tests {
         push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 800, 1000);
         let clear = &geometry.terminal_dirty_rects[0];
 
-        let (draw_y, atlas_y) =
-            row_glyph_y(row_top, layout.cell_h, LineAttr::Normal, -3.0, 64.0..90.0)
-                .expect("visible glyph");
+        let (draw_y, atlas_y) = glyph_y(
+            row_top,
+            layout.cell_h,
+            GlyphLayout::line(LineAttr::Normal),
+            -3.0,
+            64.0..90.0,
+        )
+        .expect("visible glyph");
 
         assert_eq!(draw_y, clear.y..clear.y + clear.h);
         assert_eq!(atlas_y, 67.25..87.5);
@@ -402,12 +410,18 @@ mod geometry_tests {
 
     #[test]
     fn double_height_glyph_halves_meet_at_the_same_atlas_coordinate() {
-        let top = row_glyph_y(0.0, 20.25, LineAttr::DoubleHeightTop, 1.125, 64.0..84.0)
-            .expect("top half");
-        let bottom = row_glyph_y(
+        let top = glyph_y(
+            0.0,
+            20.25,
+            GlyphLayout::line(LineAttr::DoubleHeightTop),
+            1.125,
+            64.0..84.0,
+        )
+        .expect("top half");
+        let bottom = glyph_y(
             20.25,
             20.25,
-            LineAttr::DoubleHeightBottom,
+            GlyphLayout::line(LineAttr::DoubleHeightBottom),
             1.125,
             64.0..84.0,
         )
@@ -415,6 +429,36 @@ mod geometry_tests {
 
         assert_eq!(top, (2.25..20.25, 64.0..73.0));
         assert_eq!(bottom, (20.25..40.5, 73.0..83.125));
+    }
+
+    #[test]
+    fn kitty_text_shares_row_clipping_and_has_a_horizontal_boundary() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b]66;s=2:n=1:d=2:v=2:h=1;A\x07");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let cursor = crate::renderer::paint::text_cursor(snap, 1, 1);
+        assert_eq!(cursor.rows, 0..2);
+        assert_eq!((cursor.col, cursor.width), (0, 2));
+        let layouts =
+            [&snap.rows[0].sized_text[0], &snap.rows[1].sized_text[0]].map(|slice| GlyphLayout {
+                size: slice.size,
+                row_offset: slice.row_offset,
+                columns: Some(slice.width),
+            });
+
+        assert_eq!(
+            glyph_x(0.0, 8.0, layouts[0], 0.0, 32.0..44.0),
+            Some((8.0..16.0, 32.0..40.0))
+        );
+        assert_eq!(
+            glyph_y(0.0, 16.0, layouts[0], 3.0, 0.0..12.0),
+            Some((11.0..16.0, 0.0..5.0))
+        );
+        assert_eq!(
+            glyph_y(16.0, 16.0, layouts[1], 3.0, 0.0..12.0),
+            Some((16.0..23.0, 5.0..12.0))
+        );
     }
 
     #[test]

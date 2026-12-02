@@ -241,7 +241,8 @@ pub fn hyperlink_at<'a>(
         return None;
     }
     let row = visible_row(screen, viewport, screen_row)?;
-    let id = row.links.get(screen_col as usize).copied().flatten()?;
+    let (_, col) = row.text_hit(screen_col);
+    let id = row.links.get(col as usize).copied().flatten()?;
     hyperlinks.get(id)
 }
 

@@ -15,6 +15,9 @@ pub fn expand_to_word(
     if col >= row.cells.len() {
         return (col as u32, col as u32);
     }
+    if let Some(slice) = row.sized_text_at(col) {
+        return (slice.col as u32, (slice.columns().end - 1) as u32);
+    }
 
     // Build the row text and a per-cell byte offset so grapheme-cluster cells
     // map bidirectionally to column indices.

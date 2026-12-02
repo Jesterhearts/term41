@@ -27,6 +27,9 @@ use crate::screen::grid;
 use crate::screen::row::blank_cell;
 use crate::screen::row::continuation_cell;
 
+mod sized;
+pub(crate) use sized::put_sized_text;
+
 #[derive(Clone, Copy)]
 enum WriteTarget {
     Main {
@@ -388,6 +391,11 @@ pub(crate) fn put_grapheme_text(
         if let Some(mapped) = mapped {
             put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
             screen.grapheme_continuation = false;
+        } else if let Some((text, width)) =
+            extend_sized_predecessor(screen, viewport, target, scalar)
+        {
+            set_target_last_char(screen, target, text, width);
+            screen.grapheme_continuation = true;
         } else if !screen.grapheme_continuation
             || !extend_grapheme(screen, viewport, target, scalar, insert_mode)
         {
@@ -443,6 +451,9 @@ fn extend_grapheme(
     };
     let col = cell_anchor(&row.cells, tail);
     let old_width = cell_width_at(&row.cells, col);
+    if row.sized_text_at(tail).is_some() {
+        return false;
+    }
     if col + old_width != end {
         return false;
     }
@@ -551,6 +562,10 @@ fn put_char_impl(
     insert_mode: bool,
     legacy_emoji_compatibility: bool,
 ) {
+    if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s) {
+        set_target_last_char(screen, target, text, width);
+        return;
+    }
     if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&s) {
         screen.charset.single_shift = None;
         return;
@@ -739,7 +754,20 @@ fn put_ascii_run_fast(
 
         let cols = target_cols(screen, viewport, target).unwrap() as usize;
         let col = target_cursor_col(screen, target).unwrap() as usize;
-        let remaining_cols = cols - col;
+        let remaining_cols = match target {
+            WriteTarget::Main { .. } => {
+                let row = screen::active_row_index(screen, viewport);
+                screen.grid.rows[row]
+                    .sized_text
+                    .iter()
+                    .filter(|slice| slice.row_offset != 0 && slice.col > col)
+                    .map(|slice| slice.col)
+                    .min()
+                    .unwrap_or(cols)
+                    - col
+            }
+            WriteTarget::Status => cols - col,
+        };
         let chunk_len = (run.len() - i).min(remaining_cols);
 
         if insert_mode {
@@ -802,6 +830,9 @@ fn write_ascii_chunk(
     style: CellStyle,
 ) {
     let end = col + chunk.len();
+    if row.wrap_end.is_some_and(|wrap_end| end > wrap_end) {
+        row.wrap_end = None;
+    }
 
     if row.has_wide_cells {
         clear_overlapping_cells(row, col, end);
@@ -895,6 +926,9 @@ fn write_styled_glyph(
     style: CellStyle,
     s: &SmolStr,
 ) {
+    if row.wrap_end.is_some_and(|wrap_end| col + width > wrap_end) {
+        row.wrap_end = None;
+    }
     if row.has_wide_cells {
         clear_overlapping_cells(row, col, col + width);
     }
@@ -1035,12 +1069,12 @@ fn prepare_ascii_cursor(
             let cols = current_row_display_cols(screen, viewport);
             if screen.cursor.col >= cols {
                 if screen.autowrap {
-                    soft_wrap(screen, viewport, preserve_top_origin_scrollback);
+                    soft_wrap(screen, viewport, preserve_top_origin_scrollback, None);
                 } else {
                     screen.cursor.col = cols - 1;
                 }
             }
-            true
+            sized::skip_lower_slices(screen, viewport, 1, preserve_top_origin_scrollback).is_some()
         }
         WriteTarget::Status => {
             let Some(status) = status_line_mut(screen) else {
@@ -1071,13 +1105,19 @@ fn fit_char_to_target(
             let width = width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
-                    soft_wrap(screen, viewport, preserve_top_origin_scrollback);
-                    return Some(width.min(current_row_display_cols(screen, viewport) as usize));
+                    soft_wrap(screen, viewport, preserve_top_origin_scrollback, None);
+                    let width = width.min(current_row_display_cols(screen, viewport) as usize);
+                    return sized::skip_lower_slices(
+                        screen,
+                        viewport,
+                        width,
+                        preserve_top_origin_scrollback,
+                    );
                 } else {
                     screen.cursor.col = cols.saturating_sub(width as u32);
                 }
             }
-            Some(width)
+            sized::skip_lower_slices(screen, viewport, width, preserve_top_origin_scrollback)
         }
         WriteTarget::Status => {
             let status = status_line_mut(screen)?;
@@ -1130,6 +1170,7 @@ fn target_clear_anchored_cells(
 
     screen::ensure_cursor_row_exists(screen, viewport);
     let row = screen::active_row_index(screen, viewport);
+    grid::sized::erase_intersecting(&mut screen.grid, row, left_col..right_col, false);
     crate::image::clear_anchored_cells(&mut screen.images, row, row + 1, left_col, right_col);
 }
 
@@ -1209,11 +1250,45 @@ fn try_extend_prev_main_cell(
     }
 
     let row = &mut screen.grid.rows[prev_row];
+    if row.sized_text_at(prev_col).is_some() {
+        return None;
+    }
     trace!(
         "Trying to extend previous cell at row {}, col {} with {:?} in {:?}",
         prev_row, prev_col, s, row.cells
     );
     try_extend_row_cell(row, prev_col, s, legacy_emoji_compatibility)
+}
+
+fn extend_sized_predecessor(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    target: WriteTarget,
+    suffix: &str,
+) -> Option<(SmolStr, usize)> {
+    if !matches!(target, WriteTarget::Main { .. }) || suffix.is_ascii() {
+        return None;
+    }
+    let mut row = screen::active_row_index(screen, viewport);
+    let col = if let Some(col) = screen.cursor.col.checked_sub(1) {
+        col as usize
+    } else {
+        row = row.checked_sub(1)?;
+        let previous = screen.grid.rows.get(row)?;
+        if !previous.wrapped {
+            return None;
+        }
+        previous.cells.len().checked_sub(1)?
+    };
+    let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
+    if crate::sized_grapheme_width(suffix) != 0 {
+        let previous = slice.text.graphemes(true).next_back()?;
+        let extended = format!("{previous}{suffix}");
+        if extended.graphemes(true).nth(1).is_some() {
+            return None;
+        }
+    }
+    grid::sized::extend_text(&mut screen.grid, row, col, suffix)
 }
 
 fn try_extend_prev_status_cell(
@@ -1316,10 +1391,12 @@ fn soft_wrap(
     screen: &mut Screen,
     viewport: &Viewport,
     preserve_top_origin_scrollback: bool,
+    wrap_end: Option<usize>,
 ) {
     screen.cursor.col = 0;
     let r = screen::active_row_index(screen, viewport);
     screen.grid.rows[r].wrapped = true;
+    screen.grid.rows[r].wrap_end = wrap_end;
     if screen.cursor.row == screen.scroll_bottom {
         if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
             screen::scroll_full_viewport_up(screen, viewport, 1);

@@ -4,6 +4,8 @@ use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 
+use crate::TextSize;
+use crate::TextSlice;
 use crate::color::ColorSource;
 use crate::screen::hyperlink::HyperlinkId;
 
@@ -32,9 +34,22 @@ pub enum LineAttr {
     DoubleHeightBottom,
 }
 
+impl LineAttr {
+    /// DEC rows have independent text, even when they show opposite halves
+    /// of the same double-height line.
+    pub fn text_layout(self) -> (TextSize, u8) {
+        match self {
+            Self::Normal => (TextSize::integral(1, 1), 0),
+            Self::DoubleWidth => (TextSize::integral(2, 1), 0),
+            Self::DoubleHeightTop => (TextSize::integral(2, 2), 0),
+            Self::DoubleHeightBottom => (TextSize::integral(2, 2), 1),
+        }
+    }
+}
+
 /// A terminal row stored as struct-of-arrays for cache-friendly access.
-/// Each cell holds one grapheme cluster as a [`SmolStr`] (inline up to
-/// 23 bytes), so combining marks are stored alongside their base character.
+/// Each cell holds a grapheme cluster or the text anchored by an explicit
+/// OSC 66 block. Combining marks are stored alongside their base character.
 #[derive(Debug, Default)]
 pub struct Row {
     /// Grapheme cluster stored in each cell.
@@ -62,6 +77,8 @@ pub struct Row {
     pub(crate) links: Vec<Option<HyperlinkId>>,
     /// True if this row continues into the next row (soft wrap).
     pub wrapped: bool,
+    /// End of the logical text when wrapping before a block that did not fit.
+    pub(crate) wrap_end: Option<usize>,
     /// OSC 133 `A` was emitted on this row — shell prompt starts here.
     /// Only set on the head of a logical line (the non-continuation row), so
     /// reflow naturally keeps the mark with its prompt.
@@ -90,9 +107,51 @@ pub struct Row {
     /// Whether this row may contain wide-cell continuation markers. ASCII-only
     /// rows keep this false so overwrites can skip per-cell grapheme cleanup.
     pub(crate) has_wide_cells: bool,
+    /// Sorted, non-overlapping block slices. Only the anchor row stores
+    /// the block's text in `cells`, so text extraction emits it once.
+    pub(crate) sized_text: Vec<TextSlice>,
 }
 
 impl Row {
+    pub fn sized_text(&self) -> &[TextSlice] {
+        &self.sized_text
+    }
+
+    pub fn sized_text_at(
+        &self,
+        col: usize,
+    ) -> Option<&TextSlice> {
+        TextSlice::at(&self.sized_text, col)
+    }
+
+    pub(crate) fn insert_text_slice(
+        &mut self,
+        slice: TextSlice,
+    ) {
+        let index = self
+            .sized_text
+            .partition_point(|other| other.col < slice.col);
+        self.sized_text.insert(index, slice);
+    }
+
+    pub(crate) fn block_boundary(
+        &self,
+        col: usize,
+    ) -> usize {
+        self.sized_text_at(col).map_or(col, |slice| slice.col)
+    }
+
+    /// Map a physical grid column to the text's logical column and the
+    /// number of rows back to its anchor.
+    pub(crate) fn text_hit(
+        &self,
+        physical_col: u32,
+    ) -> (u8, u32) {
+        let col = physical_col / u32::from(self.line_attr.text_layout().0.columns_per_cell());
+        self.sized_text_at(col as usize)
+            .map_or((0, col), |slice| (slice.row_offset, slice.col as u32))
+    }
+
     /// Cell clusters and parallel attributes always have the same length.
     pub fn cells(&self) -> &[SmolStr] {
         &self.cells
@@ -164,6 +223,8 @@ impl Row {
             output_start_col: None,
             exit_status: None,
             line_attr: LineAttr::Normal,
+            sized_text: Vec::new(),
+            wrap_end: None,
             has_wide_cells: false,
         }
     }
@@ -174,12 +235,42 @@ impl Row {
 
     pub(crate) fn content_len(&self) -> u32 {
         if self.wrapped {
-            self.len()
+            self.wrap_end.map_or(self.len(), |end| end as u32)
         } else {
-            self.cells
+            let text_end = self
+                .cells
                 .iter()
                 .rposition(|c| c != " ")
-                .map_or(0, |p| p + 1) as u32
+                .map_or(0, |p| p + 1);
+            self.sized_text
+                .iter()
+                .map(|slice| slice.columns().end)
+                .fold(text_end, usize::max) as u32
+        }
+    }
+
+    pub(crate) fn append_text(
+        &self,
+        output: &mut String,
+        columns: std::ops::Range<usize>,
+        trim: bool,
+    ) {
+        let mut end = columns.end;
+        if trim {
+            // An explicit space is an anchored character, not row padding.
+            let text_end = self.cells[columns.clone()]
+                .iter()
+                .rposition(|cell| cell != " " && !cell.is_empty())
+                .map_or(columns.start, |index| columns.start + index + 1);
+            end = self
+                .sized_text
+                .iter()
+                .filter(|slice| slice.row_offset == 0 && slice.intersects(&columns))
+                .map(|slice| slice.columns().end.min(end))
+                .fold(text_end, usize::max);
+        }
+        for cell in &self.cells[columns.start..end] {
+            output.push_str(cell);
         }
     }
 
@@ -244,6 +335,8 @@ impl Row {
         bg: Srgb<u8>,
         bg_source: ColorSource,
     ) {
+        self.sized_text.clear();
+        self.wrap_end = None;
         self.clear_expanded_range(0..self.cells.len(), fg, fg_source, bg, bg_source);
         // A full-row wipe drops the row's semantic (OSC 133) marks. Partial
         // clears via `clear_range` leave them alone, so apps that use SGR to
@@ -302,7 +395,7 @@ impl Row {
         self.clear_expanded_range(range, fg, fg_source, bg, bg_source);
     }
 
-    fn clear_expanded_range(
+    pub(crate) fn clear_expanded_range(
         &mut self,
         range: std::ops::Range<usize>,
         fg: Srgb<u8>,
@@ -458,26 +551,40 @@ impl Row {
         let copy_len = ((other.content_len() as usize).saturating_sub(src.start))
             .min((self.len() as usize).saturating_sub(dest_offset))
             .min(src.len());
-        self.cells[dest_offset..dest_offset + copy_len]
-            .clone_from_slice(&other.cells[src.start..src.start + copy_len]);
-        self.fg[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.fg[src.start..src.start + copy_len]);
-        self.fg_index[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.fg_index[src.start..src.start + copy_len]);
-        self.bg[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.bg[src.start..src.start + copy_len]);
-        self.bg_index[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.bg_index[src.start..src.start + copy_len]);
-        self.attrs[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.attrs[src.start..src.start + copy_len]);
-        self.underline_color[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.underline_color[src.start..src.start + copy_len]);
-        self.underline_index[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.underline_index[src.start..src.start + copy_len]);
-        self.links[dest_offset..dest_offset + copy_len]
-            .copy_from_slice(&other.links[src.start..src.start + copy_len]);
-
+        self.copy_cells_from(other, src.start..src.start + copy_len, dest_offset);
         copy_len
+    }
+
+    /// Copy an exact stored range, including any complete block slices.
+    /// Lower slices can extend past the end of their row's own text.
+    pub(super) fn copy_cells_from(
+        &mut self,
+        other: &Self,
+        src: std::ops::Range<usize>,
+        dest_offset: usize,
+    ) {
+        let dest = dest_offset..dest_offset + src.len();
+        self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
+        self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
+        self.fg_index[dest.clone()].copy_from_slice(&other.fg_index[src.clone()]);
+        self.bg[dest.clone()].copy_from_slice(&other.bg[src.clone()]);
+        self.bg_index[dest.clone()].copy_from_slice(&other.bg_index[src.clone()]);
+        self.attrs[dest.clone()].copy_from_slice(&other.attrs[src.clone()]);
+        self.underline_color[dest.clone()].copy_from_slice(&other.underline_color[src.clone()]);
+        self.underline_index[dest.clone()].copy_from_slice(&other.underline_index[src.clone()]);
+        self.links[dest].copy_from_slice(&other.links[src.clone()]);
+        self.has_wide_cells |= cells_contain_wide(&other.cells[src.clone()]);
+        let first = other
+            .sized_text
+            .partition_point(|slice| slice.col < src.start);
+        for slice in other.sized_text[first..]
+            .iter()
+            .take_while(|slice| slice.columns().end <= src.end)
+        {
+            let mut slice = slice.clone();
+            slice.col = dest_offset + (slice.col - src.start);
+            self.insert_text_slice(slice);
+        }
     }
 
     /// Snapshot a column slice [left, right_excl) into a new Row for DECCRA.
@@ -506,6 +613,8 @@ impl Row {
             output_start_col: None,
             exit_status: None,
             line_attr: LineAttr::Normal,
+            sized_text: Vec::new(),
+            wrap_end: None,
             has_wide_cells: cells_contain_wide(&self.cells[left..right_excl]),
         }
     }

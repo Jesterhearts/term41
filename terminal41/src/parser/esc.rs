@@ -242,6 +242,7 @@ fn apply_screen_alignment_test(
     let e_cell = SmolStr::new_inline("E");
     let fg = palette.fg;
     let bg = palette.bg;
+    grid::sized::erase_split_at(&mut screen.grid, first_visible);
     for r in first_visible..screen.grid.rows.len() {
         let row = &mut screen.grid.rows[r];
         row.clear(fg, bg);
@@ -274,6 +275,9 @@ fn apply_esc_line_attr(
         .len()
         .saturating_sub(viewport.rows as usize);
     let abs_row = visible_start + screen.cursor.row as usize;
+    if line_attr != LineAttr::Normal && abs_row < screen.grid.rows.len() {
+        grid::sized::erase_intersecting(&mut screen.grid, abs_row, 0..usize::MAX, false);
+    }
     if let Some(row) = screen.grid.rows.get_mut(abs_row) {
         row.line_attr = line_attr;
         if screen.cursor.row as usize + visible_start == abs_row {

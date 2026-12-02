@@ -39,6 +39,8 @@ pub struct RowSnapshot {
     pub underline_color: Vec<Option<Srgb<u8>>>,
     pub has_link: Vec<bool>,
     pub line_attr: LineAttr,
+    /// Sized text drawn in this row, in column order, including lower slices.
+    pub sized_text: Vec<crate::TextSlice>,
     pub selected: Vec<bool>,
     pub matched: Vec<bool>,
     pub active_match: Vec<bool>,
@@ -50,6 +52,15 @@ pub struct RowSnapshot {
     pub block_separator: bool,
     /// Renderer-only prompt row pinned over the viewport top.
     pub sticky_prompt: bool,
+}
+
+impl RowSnapshot {
+    pub fn sized_text_at(
+        &self,
+        col: usize,
+    ) -> Option<&crate::TextSlice> {
+        crate::TextSlice::at(&self.sized_text, col)
+    }
 }
 
 /// Snapshot of the search bar state for rendering.
@@ -381,13 +392,14 @@ fn snapshot_grid_row(
     active_absolute_row: Option<u64>,
     rendered_row: Option<u64>,
 ) -> RowSnapshot {
-    let is_double = !matches!(grid_row.line_attr, LineAttr::Normal);
-    let cols = if is_double {
-        terminal.viewport.cols / 2
-    } else {
-        terminal.viewport.cols
-    };
+    let cols =
+        terminal.viewport.cols / u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
 
+    let text_hit = |c| {
+        let slice = grid_row.sized_text_at(c as usize);
+        let offset = u64::from(slice.map_or(0, |slice| slice.row_offset));
+        (offset, slice.map_or(c, |slice| slice.col as u32))
+    };
     let mut snapshot = RowSnapshot {
         screen_row: row,
         generation,
@@ -400,26 +412,42 @@ fn snapshot_grid_row(
         underline_color: grid_row.underline_color.clone(),
         has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
         line_attr: grid_row.line_attr,
+        sized_text: grid_row.sized_text.clone(),
         selected: (0..cols)
             .map(|c| {
+                let (offset, c) = text_hit(c);
                 rendered_row.is_some_and(|rendered_row| {
-                    is_rendered_cell_selected(terminal.selection.as_ref(), rendered_row, c)
+                    is_rendered_cell_selected(
+                        terminal.selection.as_ref(),
+                        rendered_row.saturating_sub(offset),
+                        c,
+                    )
                 }) || active_absolute_row.is_some_and(|absolute_row| {
-                    is_absolute_cell_selected(terminal.selection.as_ref(), absolute_row, c)
+                    is_absolute_cell_selected(
+                        terminal.selection.as_ref(),
+                        absolute_row.saturating_sub(offset),
+                        c,
+                    )
                 })
             })
             .collect(),
         matched: (0..cols)
             .map(|c| {
+                let (offset, c) = text_hit(c);
                 active_absolute_row.is_some_and(|absolute_row| {
-                    is_absolute_cell_match(&terminal.search, absolute_row, c)
+                    is_absolute_cell_match(&terminal.search, absolute_row.saturating_sub(offset), c)
                 })
             })
             .collect(),
         active_match: (0..cols)
             .map(|c| {
+                let (offset, c) = text_hit(c);
                 active_absolute_row.is_some_and(|absolute_row| {
-                    is_absolute_cell_active_match(&terminal.search, absolute_row, c)
+                    is_absolute_cell_active_match(
+                        &terminal.search,
+                        absolute_row.saturating_sub(offset),
+                        c,
+                    )
                 })
             })
             .collect(),
@@ -555,6 +583,7 @@ fn snapshot_status_line_row(
         underline_color: grid_row.underline_color.clone(),
         has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
         line_attr: grid_row.line_attr,
+        sized_text: Vec::new(),
         selected: vec![false; vp_cols as usize],
         matched: vec![false; vp_cols as usize],
         active_match: vec![false; vp_cols as usize],
@@ -678,6 +707,7 @@ fn blank_status_line_row(
         screen_row,
         generation: 0,
         line_attr: LineAttr::Normal,
+        sized_text: Vec::new(),
         fg: vec![palette.status_line_fg; cols],
         bg: vec![palette.status_line_bg; cols],
         fg_source: vec![crate::ColorSource::Default; cols],

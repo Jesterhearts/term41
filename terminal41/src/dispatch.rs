@@ -115,6 +115,7 @@ pub(super) enum EscAction {
 pub(super) enum OscAction {
     Standard(Vec<u8>),
     ItermGraphics(Vec<u8>),
+    TextSizing(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -364,8 +365,20 @@ pub(super) fn apply_osc_action(
     cell_height: u32,
     iterm_chunked: &mut image41::iterm::ChunkedTransmission,
     next_image_id: &mut u64,
+    insert_mode: bool,
 ) {
     match action {
+        OscAction::TextSizing(data) => {
+            let view = screen::screen_viewport(active, viewport);
+            let preserve_scrollback = !on_alt_screen && !screen::page_memory_active(active);
+            crate::parser::write::put_sized_text(
+                active,
+                &view,
+                &data,
+                insert_mode,
+                preserve_scrollback,
+            );
+        }
         OscAction::Standard(data) => {
             handle_osc()
                 .payload(&data)
@@ -797,6 +810,9 @@ fn classify_csi_action<'a>(
 }
 
 fn classify_osc_action(data: Vec<u8>) -> OscAction {
+    if data.starts_with(b"66;") {
+        return OscAction::TextSizing(data);
+    }
     if let Some(rest) = data.strip_prefix(b"1337;")
         && graphics::is_iterm_image_cmd(rest)
     {

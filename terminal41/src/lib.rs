@@ -122,6 +122,11 @@ pub use crate::screen::grid::Viewport;
 pub use crate::screen::hyperlink::HyperlinkRegistry;
 pub(crate) use crate::screen::resize_screen;
 pub use crate::screen::row::LineAttr;
+pub use crate::text_size::TextSize;
+pub use crate::text_size::TextSlice;
+pub use crate::text_size::sized_grapheme_width;
+
+mod text_size;
 pub use crate::screen::row::Row;
 pub use crate::snapshot::RowSnapshot;
 pub use crate::snapshot::SearchSnapshot;

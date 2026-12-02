@@ -1,11 +1,9 @@
-use std::ops::Range;
 use std::sync::Arc;
 
 use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use smol_str::SmolStr;
-use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
@@ -54,6 +52,8 @@ use super::clip_image_quad;
 use super::collect_row_glyphs;
 use super::dirty_rect_clear_geometry;
 use super::drcs_geometry_class;
+use super::glyph_x;
+use super::glyph_y;
 use super::gutter_fill_bg_for_col0;
 use super::image_batch_for_page;
 use super::image_render_order;
@@ -303,7 +303,13 @@ pub(super) fn build_render_geometry(
     suspend_terminal_area: bool,
 ) -> RenderGeometry {
     let mut geometry = RenderGeometry::default();
-    let cursor_state = cursor_state_from_snapshot(snap, command_editor);
+    let cursor = cursor_state_from_snapshot(snap, command_editor);
+    let text_cursor = match cursor {
+        CursorRenderState::Visible { row, col, .. } => {
+            Some(crate::renderer::paint::text_cursor(snap, row, col))
+        }
+        CursorRenderState::Hidden => None,
+    };
     let chrome_layout = FrameLayout {
         cell_w: font_system.cell_width as f32,
         cell_h: font_system.cell_height as f32,
@@ -329,6 +335,19 @@ pub(super) fn build_render_geometry(
             continue;
         }
         let row = snap_row.screen_row;
+        let cursor_state = match (cursor, &text_cursor) {
+            (CursorRenderState::Visible { shape, .. }, Some(cursor))
+                if cursor.rows.contains(&(row as i32))
+                    && (shape != CursorShape::Underline || row as i32 == cursor.rows.end - 1) =>
+            {
+                CursorRenderState::Visible {
+                    row,
+                    col: cursor.col,
+                    shape,
+                }
+            }
+            _ => CursorRenderState::Hidden,
+        };
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
             if !force_row_repaint_by_area {
                 push_terminal_dirty_rect(
@@ -687,13 +706,8 @@ pub(super) fn append_row_geometry(
         append_block_separator_row(snap, y, layout, geometry);
         return;
     }
-    let line_attr = snap_row.line_attr;
-    let is_double_wide = !matches!(line_attr, LineAttr::Normal);
-    let effective_cell_w = if is_double_wide {
-        layout.cell_w * 2.0
-    } else {
-        layout.cell_w
-    };
+    let effective_cell_w =
+        layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
     let visible_cols = visible_row_cols(snap, snap_row);
 
     for col in 0..visible_cols {
@@ -708,6 +722,7 @@ pub(super) fn append_row_geometry(
             renderer.background.is_some(),
         );
         let cell_attrs = snap_row.attrs[col as usize];
+        let slice = snap_row.sized_text_at(col as usize);
         if let Some(fill_bg) = painted.fill_bg {
             let bg_color = pack_color(&fill_bg, renderer.bg_alpha);
             if col == 0
@@ -768,7 +783,9 @@ pub(super) fn append_row_geometry(
         } else {
             ul_style
         };
-        if effective_ul & CellAttrs::UNDERLINE_MASK != CellAttrs::empty() {
+        if effective_ul & CellAttrs::UNDERLINE_MASK != CellAttrs::empty()
+            && slice.is_none_or(|slice| slice.row_offset + 1 == slice.size.rows())
+        {
             let ul_rgb = snap_row.underline_color[col as usize].unwrap_or(painted.base_fg);
             let ul_packed = pack_color(&ul_rgb, 255);
             let thickness = (layout.cell_h * 0.06).max(1.0);
@@ -786,7 +803,9 @@ pub(super) fn append_row_geometry(
             );
         }
 
-        if cell_attrs.contains(CellAttrs::OVERLINE) {
+        if cell_attrs.contains(CellAttrs::OVERLINE)
+            && slice.is_none_or(|slice| slice.row_offset == 0)
+        {
             let ol_color = pack_color(&painted.base_fg, 255);
             let thickness = (layout.cell_h * 0.06).max(1.0);
             push_rect(
@@ -800,10 +819,16 @@ pub(super) fn append_row_geometry(
             );
         }
 
-        if cell_attrs.contains(CellAttrs::STRIKETHROUGH) {
+        if cell_attrs.contains(CellAttrs::STRIKETHROUGH)
+            && slice.is_none_or(|slice| slice.row_offset == slice.size.rows() / 2)
+        {
             let st_color = pack_color(&painted.base_fg, 255);
             let thickness = (layout.cell_h * 0.06).max(1.0);
-            let sy = y + (layout.cell_h - thickness) * 0.5;
+            let sy = if slice.is_some_and(|slice| slice.size.rows() % 2 == 0) {
+                y
+            } else {
+                y + (layout.cell_h - thickness) * 0.5
+            };
             let bi = geometry.bg.vertices.len() as u32;
             geometry.bg.vertices.extend_from_slice(&[
                 BgVertex {
@@ -836,11 +861,21 @@ pub(super) fn append_row_geometry(
         row,
         &snap_row.fg,
         snap.palette.cursor,
-        layout.cell_w,
+        effective_cell_w,
         layout.cell_h,
     ) {
         let ox = overlay.x + layout.gutter_px;
-        let oy = overlay.y + layout.tab_bar_h + layout.terminal_y_offset + layout.block_y_offset;
+        let oy = y + overlay.y - row as f32 * layout.cell_h;
+        let mut width = overlay.w;
+        if let CursorRenderState::Visible {
+            col,
+            shape: CursorShape::Underline,
+            ..
+        } = cursor_state
+            && let Some(slice) = snap_row.sized_text_at(col as usize)
+        {
+            width *= slice.width as f32;
+        }
         let bi = geometry.bg.vertices.len() as u32;
         geometry.bg.vertices.extend_from_slice(&[
             BgVertex {
@@ -848,7 +883,7 @@ pub(super) fn append_row_geometry(
                 color: overlay.color,
             },
             BgVertex {
-                pos: [ox + overlay.w, oy],
+                pos: [ox + width, oy],
                 color: overlay.color,
             },
             BgVertex {
@@ -856,7 +891,7 @@ pub(super) fn append_row_geometry(
                 color: overlay.color,
             },
             BgVertex {
-                pos: [ox + overlay.w, oy + overlay.h],
+                pos: [ox + width, oy + overlay.h],
                 color: overlay.color,
             },
         ]);
@@ -873,7 +908,6 @@ pub(super) fn append_row_geometry(
         snap_row,
         row,
         y,
-        line_attr,
         effective_cell_w,
         visible_cols,
         cursor_state,
@@ -893,7 +927,6 @@ pub(super) fn append_row_glyphs(
     snap_row: &RowSnapshot,
     row: u32,
     y: f32,
-    line_attr: LineAttr,
     effective_cell_w: f32,
     visible_cols: u32,
     cursor_state: CursorRenderState,
@@ -903,7 +936,6 @@ pub(super) fn append_row_glyphs(
     layout: &FrameLayout,
     geometry: &mut RowGeometry,
 ) {
-    let is_double_wide = !matches!(line_attr, LineAttr::Normal);
     let block_cursor = match cursor_state {
         CursorRenderState::Visible {
             row,
@@ -925,8 +957,12 @@ pub(super) fn append_row_glyphs(
     for glyph in glyphs {
         if let Some(clip) = popup_clip {
             let cx = glyph.col as f32 * effective_cell_w + layout.gutter_px;
+            let w = glyph
+                .layout
+                .columns
+                .map_or(effective_cell_w, |cols| cols as f32 * layout.cell_w);
             if cx < clip.right
-                && cx + effective_cell_w > clip.left
+                && cx + w > clip.left
                 && y < clip.bottom
                 && y + layout.cell_h > clip.top
             {
@@ -955,27 +991,34 @@ pub(super) fn append_row_glyphs(
         let sy = slot.y();
         let sw = slot.width();
         let sh = slot.height();
-        let scale_x = if is_double_wide { 2.0_f32 } else { 1.0 };
-        let gx = glyph.col as f32 * effective_cell_w
-            + slot.bearing_x as f32 * scale_x
-            + glyph.x_offset * scale_x
-            + layout.gutter_px;
-        let gx = gx.floor();
-        let gw = (sw as f32 * scale_x).ceil();
+        let Some((glyph_x, atlas_x)) = glyph_x(
+            glyph.col as f32 * effective_cell_w + layout.gutter_px,
+            layout.cell_w,
+            glyph.layout,
+            slot.bearing_x as f32 + glyph.x_offset,
+            sx as f32..(sx + sw) as f32,
+        ) else {
+            continue;
+        };
 
         let glyph_offset = layout.baseline - slot.bearing_y as f32 - glyph.y_offset;
-        let Some((glyph_y, atlas_y)) = row_glyph_y(
+        let Some((glyph_y, atlas_y)) = glyph_y(
             y,
             layout.cell_h,
-            line_attr,
+            glyph.layout,
             glyph_offset,
             sy as f32..(sy + sh) as f32,
         ) else {
             continue;
         };
 
-        let baseline_y = y + layout.baseline;
-        let shear = if glyph.synth_italic { 0.2126_f32 } else { 0.0 };
+        let (top, scale) = glyph.layout.size.vertical_layout(glyph.layout.row_offset);
+        let baseline_y = y + top * layout.cell_h + layout.baseline * scale;
+        let shear = if glyph.synth_italic && glyph.layout.columns.is_none() {
+            0.2126_f32
+        } else {
+            0.0
+        };
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
         let fg_color = pack_color(&glyph.fg, 255);
         let flags: u32 = if slot.is_color { 1 } else { 0 };
@@ -984,56 +1027,32 @@ pub(super) fn append_row_glyphs(
             slot.page_index,
             [
                 FgVertex {
-                    pos: [gx + shear_at(glyph_y.start), glyph_y.start],
-                    uv: [sx as f32, atlas_y.start],
+                    pos: [glyph_x.start + shear_at(glyph_y.start), glyph_y.start],
+                    uv: [atlas_x.start, atlas_y.start],
                     color: fg_color,
                     flags,
                 },
                 FgVertex {
-                    pos: [gx + gw + shear_at(glyph_y.start), glyph_y.start],
-                    uv: [(sx + sw) as f32, atlas_y.start],
+                    pos: [glyph_x.end + shear_at(glyph_y.start), glyph_y.start],
+                    uv: [atlas_x.end, atlas_y.start],
                     color: fg_color,
                     flags,
                 },
                 FgVertex {
-                    pos: [gx + shear_at(glyph_y.end), glyph_y.end],
-                    uv: [sx as f32, atlas_y.end],
+                    pos: [glyph_x.start + shear_at(glyph_y.end), glyph_y.end],
+                    uv: [atlas_x.start, atlas_y.end],
                     color: fg_color,
                     flags,
                 },
                 FgVertex {
-                    pos: [gx + gw + shear_at(glyph_y.end), glyph_y.end],
-                    uv: [(sx + sw) as f32, atlas_y.end],
+                    pos: [glyph_x.end + shear_at(glyph_y.end), glyph_y.end],
+                    uv: [atlas_x.end, atlas_y.end],
                     color: fg_color,
                     flags,
                 },
             ],
         );
     }
-}
-
-pub(super) fn row_glyph_y(
-    row_top: f32,
-    cell_h: f32,
-    line_attr: LineAttr,
-    glyph_offset: f32,
-    atlas_y: Range<f32>,
-) -> Option<(Range<f32>, Range<f32>)> {
-    let (glyph_top, scale_y) = match line_attr {
-        LineAttr::DoubleHeightTop => (row_top + glyph_offset * 2.0, 2.0),
-        LineAttr::DoubleHeightBottom => (row_top - cell_h + glyph_offset * 2.0, 2.0),
-        LineAttr::Normal | LineAttr::DoubleWidth => ((row_top + glyph_offset).floor(), 1.0),
-    };
-    let glyph_bottom = glyph_top + (atlas_y.end - atlas_y.start) * scale_y;
-
-    // A dirty row clears only its own band, so glyphs must stay inside it.
-    let top = glyph_top.max(row_top);
-    let bottom = glyph_bottom.min(row_top + cell_h);
-    if bottom <= top {
-        return None;
-    }
-    let atlas_at = |y| atlas_y.start + (y - glyph_top) / scale_y;
-    Some((top..bottom, atlas_at(top)..atlas_at(bottom)))
 }
 
 pub(super) fn append_visual_bell_overlay(

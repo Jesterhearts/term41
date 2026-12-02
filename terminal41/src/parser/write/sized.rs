@@ -1,0 +1,589 @@
+use std::borrow::Cow;
+
+use super::*;
+use crate::LineAttr;
+use crate::TextSize;
+use crate::TextSlice;
+use crate::text_size::Alignment;
+use crate::text_size::MAX_TEXT_BYTES;
+
+struct SizedText<'a> {
+    size: TextSize,
+    width: u8,
+    text: Cow<'a, str>,
+}
+
+fn parse(payload: &[u8]) -> Option<SizedText<'_>> {
+    let args = payload.strip_prefix(b"66;")?;
+    let separator = args.iter().position(|&byte| byte == b';')?;
+    let text = &args[separator + 1..];
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let metadata = std::str::from_utf8(&args[..separator]).ok()?;
+    let (mut scale, mut width, mut n, mut d) = (1, 0, 0, 0);
+    let (mut horizontal, mut vertical) = (Alignment::Start, Alignment::Start);
+    for field in metadata.split(':').filter(|field| !field.is_empty()) {
+        let (key, value) = field.split_once('=')?;
+        match key {
+            "s" => scale = number(value, 1, 7)?,
+            "w" => width = number(value, 0, 7)?,
+            "n" => n = number(value, 0, 15)?,
+            "d" => d = number(value, 0, 15)?,
+            "h" => horizontal = alignment(value)?,
+            "v" => vertical = alignment(value)?,
+            _ => {}
+        }
+    }
+    if d != 0 && n >= d {
+        return None;
+    }
+    let mut size = TextSize::integral(scale, scale);
+    if n != 0 && d != 0 {
+        size.numerator = n;
+        size.denominator = d;
+        size.horizontal = horizontal;
+        size.vertical = vertical;
+    }
+    let text = String::from_utf8_lossy(text);
+    let text = if text.chars().any(invalid_text_char) {
+        Cow::Owned(text.chars().filter(|&ch| !invalid_text_char(ch)).collect())
+    } else {
+        text
+    };
+    (!text.is_empty()).then_some(SizedText { size, width, text })
+}
+
+fn invalid_text_char(ch: char) -> bool {
+    let code = ch as u32;
+    ch.is_control() || (0xfdd0..=0xfdef).contains(&code) || code & 0xffff >= 0xfffe
+}
+
+fn number(
+    value: &str,
+    min: u8,
+    max: u8,
+) -> Option<u8> {
+    let number = value.parse().ok()?;
+    (min..=max).contains(&number).then_some(number)
+}
+
+fn alignment(value: &str) -> Option<Alignment> {
+    match value {
+        "0" => Some(Alignment::Start),
+        "1" => Some(Alignment::End),
+        "2" => Some(Alignment::Center),
+        _ => None,
+    }
+}
+
+pub(crate) fn put_sized_text(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    payload: &[u8],
+    insert_mode: bool,
+    preserve_scrollback: bool,
+) {
+    if screen.active_display != screen::ActiveDisplay::Main {
+        return;
+    }
+    let Some(command) = parse(payload) else {
+        return;
+    };
+    let height = u32::from(command.size.rows());
+    if height > screen.scroll_bottom.saturating_sub(screen.scroll_top) + 1 || height > viewport.rows
+    {
+        return;
+    }
+
+    let writer = SizedWriter {
+        viewport,
+        size: command.size,
+        insert_mode,
+        preserve_scrollback,
+    };
+    if command.width != 0 {
+        writer.write(screen, &command.text, usize::from(command.width));
+    } else {
+        screen::ensure_cursor_row_exists(screen, viewport);
+        for cluster in command.text.graphemes(true) {
+            let width = crate::sized_grapheme_width(cluster);
+            if width == 0 {
+                let target = WriteTarget::Main {
+                    preserve_top_origin_scrollback: preserve_scrollback,
+                };
+                if extend_sized_predecessor(screen, viewport, target, cluster).is_none() {
+                    try_extend_prev_main_cell(screen, viewport, cluster, false);
+                }
+            } else {
+                writer.write(screen, cluster, width);
+            }
+        }
+    }
+    screen.grapheme_continuation = true;
+}
+
+struct SizedWriter<'a> {
+    viewport: &'a Viewport,
+    size: TextSize,
+    insert_mode: bool,
+    preserve_scrollback: bool,
+}
+
+impl SizedWriter<'_> {
+    fn write(
+        &self,
+        screen: &mut Screen,
+        text: &str,
+        base_width: usize,
+    ) {
+        let viewport = &screen::screen_viewport(screen, self.viewport);
+        let width = base_width * usize::from(self.size.columns_per_cell());
+        if width > viewport.cols as usize {
+            return;
+        }
+
+        screen::ensure_cursor_row_exists(screen, viewport);
+        let cols = current_row_display_cols(screen, viewport) as usize;
+        if screen.cursor.col as usize + width > cols {
+            if screen.autowrap {
+                let row = screen::active_row_index(screen, viewport);
+                let col = screen.cursor.col as usize;
+                let wrap_end = (col < cols && col >= screen.grid.rows[row].content_len() as usize)
+                    .then_some(col);
+                soft_wrap(screen, viewport, self.preserve_scrollback, wrap_end);
+            } else if width <= cols {
+                screen.cursor.col = (cols - width) as u32;
+            } else {
+                return;
+            }
+        }
+        if skip_lower_slices(screen, viewport, width, self.preserve_scrollback).is_none() {
+            return;
+        }
+
+        let height = u32::from(self.size.rows());
+        let bottom = if screen.cursor.row <= screen.scroll_bottom {
+            screen.scroll_bottom
+        } else {
+            viewport.rows - 1
+        };
+        let extra = (screen.cursor.row + height).saturating_sub(bottom + 1);
+        if extra > 0 {
+            if bottom == screen.scroll_bottom {
+                if screen.scroll_top == 0 && bottom == viewport.rows - 1 {
+                    screen::scroll_full_viewport_up(screen, viewport, extra);
+                } else {
+                    grid::scroll_up_in_region_with_scrollback_policy(
+                        &mut screen.grid,
+                        viewport,
+                        &mut screen.images,
+                        screen.scroll_top,
+                        bottom,
+                        extra,
+                        self.preserve_scrollback,
+                    );
+                }
+            }
+            screen.cursor.row -= extra;
+        }
+
+        let view = screen::screen_viewport(screen, viewport);
+        let top = screen::active_row_index(screen, &view);
+        let end = top + height as usize;
+        screen.grid.ensure_row_count(end, view.cols);
+        // DEC's line-wide addressing is independent of OSC 66's grid.
+        if screen
+            .grid
+            .rows
+            .range(top..end)
+            .any(|row| row.line_attr != LineAttr::Normal)
+        {
+            return;
+        }
+        let col = screen.cursor.col as usize;
+        let columns = col..col + width;
+        if self.insert_mode {
+            for offset in 0..height {
+                let mut cursor = screen.cursor;
+                cursor.row += offset;
+                grid::shift_chars(
+                    &mut screen.grid,
+                    &mut cursor,
+                    &view,
+                    &mut screen.images,
+                    width as u16,
+                );
+            }
+        }
+        for row in top..end {
+            grid::sized::erase_intersecting(&mut screen.grid, row, columns.clone(), false);
+        }
+        let text = SmolStr::new(text);
+        let style = screen_style(screen);
+        for row_index in top..end {
+            crate::image::clear_anchored_cells(
+                &mut screen.images,
+                row_index,
+                row_index + 1,
+                columns.start,
+                columns.end,
+            );
+            let row = &mut screen.grid.rows[row_index];
+            let row_offset = (row_index - top) as u8;
+            if row_offset == 0 {
+                write_styled_glyph(row, col, width, style, &text);
+            } else {
+                if row.has_wide_cells {
+                    clear_overlapping_cells(row, columns.start, columns.end);
+                }
+                row.cells[columns.clone()].fill_with(blank_cell);
+                fill_row_style(row, col, width, style);
+            }
+            row.insert_text_slice(TextSlice {
+                col,
+                width,
+                row_offset,
+                size: self.size,
+                text: text.clone(),
+            });
+        }
+        screen.cursor.col += width as u32;
+    }
+}
+
+/// Find enough contiguous cells for a write, skipping the reserved cells
+/// in lower slices even when DECAWM is off.
+pub(super) fn skip_lower_slices(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    width: usize,
+    preserve_scrollback: bool,
+) -> Option<usize> {
+    loop {
+        screen::ensure_cursor_row_exists(screen, viewport);
+        let row = screen::active_row_index(screen, viewport);
+        let col = screen.cursor.col as usize;
+        let cols = current_row_display_cols(screen, viewport) as usize;
+        if col + width > cols {
+            return None;
+        }
+        let Some(slice) = screen.grid.rows[row]
+            .sized_text
+            .iter()
+            .find(|slice| slice.row_offset != 0 && slice.intersects(&(col..col + width)))
+        else {
+            return Some(width);
+        };
+        screen.cursor.col = slice.columns().end as u32;
+        screen.grid.sized_text_changed = true;
+        if screen.cursor.col as usize + width > cols {
+            if screen.cursor.row == viewport.rows - 1 && screen.cursor.row != screen.scroll_bottom {
+                return None;
+            }
+            soft_wrap(screen, viewport, preserve_scrollback, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::selection::SelectionMode;
+    use crate::selection::selection_text;
+    use crate::selection::start_rendered_selection;
+    use crate::snapshot::snapshot_terminal;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn reports_explicit_width_and_integer_scale() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\r\x1b[6n\x1b]66;w=2;");
+        term.process(b"; \x07\x1b[6n\x1b]66;s=2; \x1b\\\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;1R\x1b[1;3R\x1b[1;5R");
+        assert_eq!(term.visible_row(0).cells()[0], "; ");
+        assert_eq!(term.visible_row(1).sized_text_at(3).unwrap().row_offset, 1);
+    }
+
+    #[test]
+    fn fractional_text_uses_the_same_grid_rectangle() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]66;s=3:w=2:n=1:d=3:v=2:h=1;ABC\x07");
+        assert_eq!(term.cursor(), (0, 6));
+        let snap = snapshot_terminal(&mut term.inner);
+        let top = &snap.rows[0].sized_text[0];
+        let middle = &snap.rows[1].sized_text[0];
+        assert_eq!(top.columns(), 0..6);
+        let (left, scale) = top.size.horizontal_layout(6);
+        assert!((left - 4.0).abs() < 0.00001);
+        assert_eq!(scale, 1.0);
+        assert_eq!(middle.size.vertical_layout(middle.row_offset), (0.0, 1.0));
+        assert_eq!(middle.text, "ABC");
+    }
+
+    #[test]
+    fn natural_width_keeps_clusters_together_and_rejects_invalid_size() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b]66;s=2;e\u{301}🐈\x07\x1b]66;s=8;x\x07".as_bytes());
+        assert_eq!(term.cursor_col(), 6);
+        let text = term.visible_row(0).sized_text();
+        assert_eq!(text.len(), 2);
+        assert_eq!(text[0].text, "e\u{301}");
+        assert_eq!(text[1].columns(), 2..6);
+    }
+
+    #[test]
+    fn natural_width_uses_kitty_rules_for_flags_conjuncts_and_selectors() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b]66;;🇦क्क❤\u{fe0f}\x07".as_bytes());
+        let slices = term.visible_row(0).sized_text();
+        assert_eq!(
+            slices.iter().map(|slice| slice.width).collect::<Vec<_>>(),
+            [2, 1, 2]
+        );
+        assert_eq!(term.cursor_col(), 5);
+    }
+
+    #[test]
+    fn a_combining_write_updates_every_slice_of_an_explicit_block() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b]66;s=2:w=1;CA\x07\u{301}".as_bytes());
+        assert_eq!(term.cursor_col(), 2);
+        assert_eq!(term.visible_row(0).cells()[0], "CA\u{301}");
+        assert_eq!(term.visible_row(1).sized_text()[0].text, "CA\u{301}");
+    }
+
+    #[test]
+    fn writes_skip_lower_slices_and_erasure_clears_the_whole_block() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[1;3H\x1b]66;s=2:w=2;AB\x07");
+        term.process(b"\x1b[?7l\x1b[2;1H1234");
+        assert_eq!(term.cursor(), (1, 8));
+        assert_eq!(term.row_text(1), "12    34  ");
+        term.process(b"\x1b[2;4H\x1b[X");
+        assert!(term.visible_row(0).sized_text().is_empty());
+        assert!(term.visible_row(1).sized_text().is_empty());
+        assert_eq!(term.row_text(0), "          ");
+        assert_eq!(term.row_text(1), "12    34  ");
+    }
+
+    #[test]
+    fn overwriting_the_top_and_splitting_a_block_update_all_rows() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[?1049h\x1b]66;s=2;A\x07");
+        let old = snapshot_terminal(&mut term.inner).rows[1].generation;
+        term.process(b"\x1b[1;2HX");
+        let snap = snapshot_terminal(&mut term.inner);
+        assert!(snap.rows[1].generation > old);
+        assert!(snap.rows[1].sized_text.is_empty());
+        assert_eq!(term.row_text(0), " X        ");
+        term.process(b"\x1b[1;1H\x1b]66;s=3;A\x07\x1b[2;1H\x1b[L");
+        assert!((0..4).all(|row| term.visible_row(row).sized_text().is_empty()));
+    }
+
+    #[test]
+    fn lower_slices_resolve_to_the_link_and_copy_the_anchor_once() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(
+            b"\x1b[?1049h\x1b]8;;https://example.com\x07\x1b]66;s=2:w=2;AB\x07\x1b]8;;\x07",
+        );
+        assert_eq!(term.hyperlink_at(1, 3), Some("https://example.com"));
+        let selection = start_rendered_selection(
+            term.inner.active(),
+            term.inner.viewport(),
+            true,
+            3,
+            1,
+            SelectionMode::Word,
+        );
+        assert_eq!(
+            selection_text(selection.as_ref(), term.inner.active()).as_deref(),
+            Some("AB")
+        );
+    }
+
+    #[test]
+    fn one_row_blocks_reflow_without_splitting_their_columns() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"abc\x1b]66;w=3;de\x07");
+        term.inner.resize(5, 4);
+        let row = term
+            .inner
+            .active()
+            .grid
+            .rows
+            .iter()
+            .find(|row| !row.sized_text().is_empty())
+            .unwrap();
+        assert_eq!(row.sized_text()[0].columns(), 0..3);
+        term.inner.resize(10, 4);
+        let row = term
+            .inner
+            .active()
+            .grid
+            .rows
+            .iter()
+            .find(|row| !row.sized_text().is_empty())
+            .unwrap();
+        assert_eq!(row.sized_text()[0].columns(), 3..6);
+        assert_eq!(row.cells()[3], "de");
+    }
+
+    #[test]
+    fn retired_rows_keep_sized_text_until_history_cuts_the_block() {
+        let mut term = TestTerm::new(10, 3, 1, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\x1b[3;1H\n");
+        assert_eq!(term.grid_row(0).sized_text()[0].text, "A");
+        assert_eq!(term.visible_row(0).sized_text()[0].row_offset, 1);
+        term.process(b"\n");
+        assert!(term.grid_row(0).sized_text().is_empty());
+    }
+
+    #[test]
+    fn erase_display_22_moves_sized_text_into_history() {
+        let mut term = TestTerm::new(10, 3, 10, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\x1b[22J");
+        assert_eq!(term.grid_row(0).sized_text()[0].text, "A");
+        assert_eq!(term.grid_row(1).sized_text()[0].row_offset, 1);
+        assert!((0..3).all(|row| term.visible_row(row).sized_text().is_empty()));
+    }
+
+    #[test]
+    fn column_edits_move_whole_one_row_blocks_and_erase_split_blocks() {
+        let mut term = TestTerm::new(10, 3, 10, 16, 8);
+        term.process(b"ab\x1b]66;w=3;CD\x07\x1b[1;2H\x1b[2@");
+        assert_eq!(term.visible_row(0).sized_text()[0].columns(), 4..7);
+        term.process(b"\x1b[2P");
+        assert_eq!(term.visible_row(0).sized_text()[0].columns(), 2..5);
+        term.process(b"\x1b[1;4H\x1b[P");
+        assert!(term.visible_row(0).sized_text().is_empty());
+        assert_eq!(term.row_text(0), "ab        ");
+    }
+
+    #[test]
+    fn a_block_at_the_bottom_scrolls_to_fit_and_clears_if_too_wide_to_reflow() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[4;8H\x1b]66;s=3;A\x07");
+        assert_eq!(term.cursor(), (1, 10));
+        for (offset, row) in (1..4).enumerate() {
+            let slice = &term.visible_row(row).sized_text()[0];
+            assert_eq!(slice.columns(), 7..10);
+            assert_eq!(usize::from(slice.row_offset), offset);
+        }
+        term.inner.resize(8, 4);
+        assert!(term.inner.active().grid.rows.iter().any(|row| {
+            row.sized_text_at(0)
+                .is_some_and(|slice| slice.text == "A" && slice.row_offset == 0)
+        }));
+        term.inner.resize(2, 4);
+        assert!(
+            term.inner
+                .active()
+                .grid
+                .rows
+                .iter()
+                .all(|row| row.sized_text().is_empty())
+        );
+    }
+
+    #[test]
+    fn triple_sized_output_reflows_between_real_shell_prompts() {
+        let mut term = TestTerm::new(60, 24, 100, 16, 8);
+        for _ in 0..2 {
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07printf\r\n\x1b]133;C\x07");
+            term.process(b"\x1b]66;s=3;Triple sized text\x07\r\n\r\n\r\n");
+            term.process(b"\x1b]133;D;0\x07");
+        }
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+
+        for (width, anchor_rows) in [(18, 3), (21, 3), (60, 1), (17, 4), (60, 1)] {
+            term.inner.resize(width, 24);
+            let screen = term.inner.active();
+            assert_eq!(screen.scrollback_blocks.len(), 2);
+            for block in &screen.scrollback_blocks {
+                let rows = &block.grid.rows;
+                let prompts: Vec<_> = rows.iter().filter(|row| row.prompt_start).collect();
+                assert_eq!(prompts.len(), 1);
+                assert!(prompts[0].cells().concat().starts_with("$ printf"));
+                assert_eq!(prompts[0].exit_status, Some(0));
+                assert_eq!(rows.iter().filter(|row| row.output_start).count(), 1);
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| {
+                            row.sized_text().iter().any(|slice| slice.row_offset == 0)
+                        })
+                        .count(),
+                    anchor_rows
+                );
+                let text: String = rows
+                    .iter()
+                    .flat_map(|row| row.sized_text())
+                    .filter(|slice| slice.row_offset == 0)
+                    .map(|slice| slice.text.as_str())
+                    .collect();
+                assert_eq!(text, "Triple sized text");
+                assert_eq!(rows.len(), 1 + 3 * anchor_rows + 1);
+            }
+            let mut live_prompts = screen.grid.rows.iter().filter(|row| row.prompt_start);
+            assert_eq!(live_prompts.next().unwrap().cells()[0], "$");
+            assert!(live_prompts.next().is_none());
+            let document =
+                crate::prompt::command_block_document(screen, &term.inner.metadata.command_metas);
+            assert_eq!(document.blocks.len(), 3);
+            for block in &document.blocks[..2] {
+                assert_eq!(
+                    block.output.as_deref().map(str::trim_end),
+                    Some("Triple sized text")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_grid_operations_keep_sized_blocks_consistent() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        let mut random = 17823_u32;
+        for _ in 0..500 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let row = (random >> 5) % term.inner.viewport().rows + 1;
+            let col = (random >> 9) % term.inner.viewport().cols + 1;
+            term.process(format!("\x1b[{row};{col}H").as_bytes());
+            match random % 14 {
+                0 => term
+                    .inner
+                    .resize(3 + (random >> 12) % 14, 2 + (random >> 16) % 5),
+                1 => term.process(b"\x1b]66;s=2;wider\x07"),
+                2 => term.process(b"\x1b]66;w=3;hi\x1b\\"),
+                3 => term.process(b"xyz\r\n"),
+                4 => term.process(b"\x1b[4@"),
+                5 => term.process(b"\x1b[2P"),
+                6 => term.process(b"\x1b[3X"),
+                7 => term.process(b"\x1b[L"),
+                8 => term.process(b"\x1b[M"),
+                9 => term.process(b"\x1b[S"),
+                10 => term.process(b"\x1b[T"),
+                11 => term.process(b"\x1b[J"),
+                12 => term.process(b"\x1b[3J"),
+                _ => term.process(b"\x1b[22J"),
+            }
+            let rows = &term.inner.active().grid.rows;
+            for (row_index, row) in rows.iter().enumerate() {
+                for slice in row.sized_text() {
+                    let top = row_index - usize::from(slice.row_offset);
+                    assert!(slice.columns().end <= row.cells().len());
+                    assert_eq!(rows[top].cells()[slice.col], slice.text);
+                    for offset in 0..slice.size.rows() {
+                        let peer = rows[top + usize::from(offset)]
+                            .sized_text_at(slice.col)
+                            .unwrap();
+                        assert_eq!(peer.row_offset, offset);
+                        assert_eq!(peer.columns(), slice.columns());
+                        assert_eq!(peer.size, slice.size);
+                        assert_eq!(peer.text, slice.text);
+                    }
+                }
+            }
+        }
+    }
+}

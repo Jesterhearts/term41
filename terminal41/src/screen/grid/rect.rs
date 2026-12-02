@@ -6,6 +6,7 @@ use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 
+use super::sized;
 use crate::Viewport;
 use crate::color::ColorSource;
 use crate::image::PlacedImage;
@@ -35,6 +36,7 @@ pub(crate) fn fill_rect(
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::erase_intersecting(grid, abs, left..right_excl, false);
         let row = &mut grid.rows[abs];
         for c in left..right_excl {
             row.cells[c] = ch.clone();
@@ -64,6 +66,7 @@ pub(crate) fn erase_rect(
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::erase_intersecting(grid, abs, left..right_excl, false);
         grid.rows[abs].clear_range_styled(
             left..right_excl,
             grid.default_fg,
@@ -95,6 +98,7 @@ pub(crate) fn erase_rect_selective(
     let right_excl = (right as usize + 1).min(viewport.cols as usize);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
+        sized::erase_intersecting(grid, abs, left..right_excl, true);
         grid.rows[abs].clear_range_selective_styled(
             left..right_excl,
             grid.default_fg,
@@ -138,7 +142,27 @@ pub(crate) fn copy_rect(
         .filter(|&r| (r as usize) < src_rows)
         .map(|r| {
             let abs = src_first_visible + r as usize;
-            grid.rows[abs].snap_range(src_left, src_right_excl)
+            let source = &grid.rows[abs];
+            let mut snap = source.snap_range(src_left, src_right_excl);
+            // DECCRA copies a row slice, which cannot reproduce a block
+            // spanning several rows or only partly inside the rectangle.
+            for slice in &source.sized_text {
+                let columns = slice.columns();
+                let start = columns.start.max(src_left);
+                let end = columns.end.min(src_right_excl);
+                if start >= end {
+                    continue;
+                }
+                if slice.size.rows() == 1 && start == columns.start && end == columns.end {
+                    let mut slice = slice.clone();
+                    slice.col -= src_left;
+                    snap.sized_text.push(slice);
+                } else {
+                    snap.cells[start - src_left..end - src_left]
+                        .fill_with(crate::screen::row::blank_cell);
+                }
+            }
+            snap
         })
         .collect();
 
@@ -148,7 +172,29 @@ pub(crate) fn copy_rect(
             break;
         }
         let abs = dst_first_visible + dst_r;
+        let available = grid.rows[abs]
+            .cells
+            .len()
+            .min(dst_cols)
+            .saturating_sub(dst_left);
+        let count = snap.cells.len().min(available);
+        if count == 0 {
+            continue;
+        }
+        sized::erase_intersecting(grid, abs, dst_left..dst_left + count, false);
         grid.rows[abs].paste_range(snap, dst_left);
+        for slice in &snap.sized_text {
+            let columns = slice.columns();
+            if columns.end <= count && grid.rows[abs].line_attr == crate::LineAttr::Normal {
+                let mut slice = slice.clone();
+                slice.col += dst_left;
+                grid.rows[abs].insert_text_slice(slice);
+            } else {
+                grid.rows[abs].cells
+                    [dst_left + columns.start.min(count)..dst_left + columns.end.min(count)]
+                    .fill_with(crate::screen::row::blank_cell);
+            }
+        }
     }
 }
 
