@@ -9,6 +9,7 @@ fn settings(words: &[&str]) -> EditorSettings {
         current_dir: None,
         max_history: 20,
         escape_character: '\\',
+        path_completion_syntax: PathCompletionSyntax::default(),
     }
 }
 
@@ -21,6 +22,7 @@ fn command_settings(words: &[&str]) -> EditorSettings {
         current_dir: None,
         max_history: 20,
         escape_character: '\\',
+        path_completion_syntax: PathCompletionSyntax::default(),
     }
 }
 
@@ -33,6 +35,7 @@ fn path_settings(current_dir: PathBuf) -> EditorSettings {
         current_dir: Some(current_dir),
         max_history: 20,
         escape_character: '\\',
+        path_completion_syntax: PathCompletionSyntax::default(),
     }
 }
 
@@ -60,18 +63,18 @@ fn inserts_and_submits_command() {
 }
 
 #[test]
-fn submit_adds_line_continuations_to_logical_newlines() {
+fn submit_preserves_the_shell_buffer() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();
     apply_input(
         &mut editor,
-        EditorInput::Insert("cargo\n test\r\n--workspace".to_owned()),
+        EditorInput::Insert("cargo\n test\n\n--workspace  ".to_owned()),
         &settings,
     );
 
     assert_eq!(
         apply_input(&mut editor, EditorInput::Enter, &settings),
-        EditOutcome::Submitted("cargo \\\ntest \\\n--workspace".to_owned())
+        EditOutcome::Submitted("cargo\n test\n\n--workspace  ".to_owned())
     );
 }
 
@@ -92,22 +95,24 @@ fn submit_keeps_existing_line_continuations() {
 }
 
 #[test]
-fn submit_uses_configured_line_continuation_escape() {
-    let mut editor = CommandEditor::new();
-    let settings = EditorSettings {
-        escape_character: '`',
-        ..EditorSettings::default()
-    };
-    apply_input(
-        &mut editor,
-        EditorInput::Insert("cargo\ntest".to_owned()),
-        &settings,
-    );
-
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::Enter, &settings),
-        EditOutcome::Submitted("cargo `\ntest".to_owned())
-    );
+fn leading_space_submission_is_not_recalled_in_either_editor_mode() {
+    let settings = EditorSettings::default();
+    for enter in [EditorInput::Enter, EditorInput::Vim(VimKey::Enter)] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(" secret".to_owned()),
+            &settings,
+        );
+        assert_eq!(
+            apply_input(&mut editor, enter, &settings),
+            EditOutcome::Submitted(" secret".to_owned())
+        );
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Ignored
+        );
+    }
 }
 
 #[test]
@@ -1605,6 +1610,111 @@ fn completion_escapes_spaces_in_unquoted_paths() {
     apply_input(&mut editor, EditorInput::MoveRight, &settings);
     assert_eq!(editor.view(&settings).text, "cat foo\\ bar.txt");
 
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn completion_escapes_globs_only_where_the_shell_would_expand_them() {
+    let root = unique_test_dir("glob-path");
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("dir/data*?[1].txt"), "").unwrap();
+    let settings = path_settings(root.clone());
+
+    for (typed, completed) in [
+        ("cat dir/data", "cat dir/data\\*\\?\\[1\\].txt"),
+        ("cat dir/data\\*", "cat dir/data\\*\\?\\[1\\].txt"),
+        ("cat 'dir/data", "cat 'dir/data*?[1].txt"),
+        ("cat \"dir/data", "cat \"dir/data*?[1].txt"),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, completed);
+    }
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat dir/data*".into()),
+        &settings,
+    );
+    assert_eq!(editor.view(&settings).completion, None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn completion_preserves_literal_punctuation_in_typed_path_prefixes() {
+    let root = unique_test_dir("literal-prefix-path");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["#file.txt", "a#b.txt", "a~b.txt", "a{b}.txt"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    let settings = path_settings(root.clone());
+    for typed in ["cat ./#file", "cat a#b", "cat a~b", "cat a{b}"] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+        assert_eq!(editor.view(&settings).completion.as_deref(), Some(".txt"));
+        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+        assert_eq!(editor.view(&settings).text, format!("{typed}.txt"));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn completion_does_not_treat_a_closed_quote_as_protecting_a_glob() {
+    let root = unique_test_dir("closed-quote-glob-path");
+    fs::create_dir_all(root.join("dir\"*")).unwrap();
+    fs::write(root.join("dir\"*/file"), "").unwrap();
+    let settings = path_settings(root.clone());
+
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat \"dir\"*/fi".into()),
+        &settings,
+    );
+    assert_eq!(editor.view(&settings).completion, None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn powershell_completion_omits_wildcard_paths() {
+    let root = unique_test_dir("powershell-wildcard-path");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("data[1].txt"), "").unwrap();
+    let settings = powershell_path_settings(root.clone());
+
+    for typed in ["cat data", "cat 'data", "cat \"data"] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+        assert_eq!(editor.view(&settings).completion, None);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn nushell_completion_requires_quotes_for_wildcard_paths() {
+    let root = unique_test_dir("nushell-wildcard-path");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("data[1].txt"), "").unwrap();
+    let settings = EditorSettings {
+        path_completion_syntax: PathCompletionSyntax::Nushell,
+        ..path_settings(root.clone())
+    };
+
+    for (typed, expected) in [
+        ("ls data", None),
+        ("ls 'data", Some("[1].txt")),
+        ("ls \"data", Some("[1].txt")),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+        assert_eq!(editor.view(&settings).completion.as_deref(), expected);
+    }
     let _ = fs::remove_dir_all(root);
 }
 

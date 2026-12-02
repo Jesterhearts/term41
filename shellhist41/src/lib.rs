@@ -5,16 +5,19 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellHistorySource {
@@ -266,15 +269,16 @@ fn entries(
 
 fn parse_bash_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut lines = raw.lines().peekable();
-    while let Some(line) = lines.next() {
-        if is_bash_timestamp(line) {
-            if let Some(command) = lines.next() {
-                push_history_command(&mut out, command);
-            }
-        } else {
-            push_history_command(&mut out, line);
+    let mut entries = raw.lines().peekable();
+    while let Some(line) = entries.next_if(|line| !is_bash_timestamp(line)) {
+        push_history_command(&mut out, line);
+    }
+    while entries.next().is_some() {
+        let mut lines = Vec::new();
+        while let Some(line) = entries.next_if(|line| !is_bash_timestamp(line)) {
+            lines.push(line);
         }
+        push_history_command(&mut out, &lines.join("\n"));
     }
     out
 }
@@ -386,28 +390,54 @@ where
         .map_err(ShellHistoryError::Command)?;
 
     let started = Instant::now();
+    let mut stdout = child.stdout.take().expect("child stdout is piped");
+    let (send, received) = mpsc::channel();
+    let reader = thread::Builder::new()
+        .name("shell-history-stdout".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = send.send(result);
+        });
+    let result = reader
+        .map_err(ShellHistoryError::Command)
+        .and_then(|_| wait_for_command(&mut child, command_name, started, timeout, received));
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn wait_for_command(
+    child: &mut std::process::Child,
+    command_name: String,
+    started: Instant,
+    timeout: Duration,
+    stdout: mpsc::Receiver<io::Result<Vec<u8>>>,
+) -> Result<CommandOutput, ShellHistoryError> {
+    let timed_out = || ShellHistoryError::CommandTimedOut(command_name.clone());
     loop {
-        if child
-            .try_wait()
-            .map_err(ShellHistoryError::Command)?
-            .is_some()
-        {
-            let output = child
-                .wait_with_output()
-                .map_err(ShellHistoryError::Command)?;
-            if output.status.success() {
-                return Ok(CommandOutput {
-                    stdout: output.stdout,
-                });
+        if let Some(status) = child.try_wait().map_err(ShellHistoryError::Command)? {
+            if !status.success() {
+                return Err(ShellHistoryError::CommandFailed(command_name));
             }
-            return Err(ShellHistoryError::CommandFailed(command_name));
+            let bytes = stdout
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => timed_out(),
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        ShellHistoryError::Command(io::Error::other("stdout reader stopped"))
+                    }
+                })?
+                .map_err(ShellHistoryError::Command)?;
+            return Ok(CommandOutput { stdout: bytes });
         }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ShellHistoryError::CommandTimedOut(command_name));
-        }
-        thread::sleep(Duration::from_millis(10));
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(timed_out)?;
+        thread::sleep(CHILD_POLL_INTERVAL.min(remaining));
     }
 }
 
@@ -421,6 +451,44 @@ mod tests {
             parse_bash_history("cargo check\n#1710000000\ncargo test\n"),
             ["cargo check", "cargo test"]
         );
+    }
+
+    #[test]
+    fn timestamps_delimit_multiline_bash_entries() {
+        assert_eq!(
+            parse_bash_history(
+                "old\n#1710000000\nfor x in a b; do\n\n  echo \
+                 \"$x\"\ndone\n#1710000001\nnext\n#1710000002\n"
+            ),
+            ["old", "for x in a b; do\n\n  echo \"$x\"\ndone", "next"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_stdout_can_exceed_pipe_capacity() {
+        let output = run_command(
+            "head",
+            ["-c", "1048576", "/dev/zero"],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(output.stdout.len(), 1_048_576);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_does_not_wait_for_stdout() {
+        let error = run_command("sleep", ["5"], Duration::from_millis(30)).unwrap_err();
+        assert!(matches!(error, ShellHistoryError::CommandTimedOut(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_also_applies_to_stdout_inherited_by_a_descendant() {
+        let error =
+            run_command("sh", ["-c", "sleep 1 & exit 0"], Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(error, ShellHistoryError::CommandTimedOut(_)));
     }
 
     #[test]

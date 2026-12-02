@@ -392,13 +392,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     return;
                 }
                 Ime::Commit(text) => {
-                    handle_ime_commit(
-                        &mut self.input,
-                        &mut self.render,
-                        &self.startup,
-                        self.window.as_ref(),
-                        &text,
-                    );
+                    handle_ime_commit(self, &text);
                     self.keyboard.ime_preedit_active = false;
                     update_preedit(self, None);
                     return;

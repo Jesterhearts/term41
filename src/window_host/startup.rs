@@ -618,6 +618,7 @@ pub(crate) fn command_editor_settings(
     command_words: Vec<String>,
     history_entries: Vec<HistoryEntry>,
 ) -> EditorSettings {
+    let shell = hooks41::detect_current_shell();
     EditorSettings {
         completion_words: config.completions.clone(),
         command_words,
@@ -625,7 +626,14 @@ pub(crate) fn command_editor_settings(
         history_entries,
         current_dir,
         max_history: config.max_history,
-        escape_character: hooks41::current_shell_escape_character(),
+        escape_character: shell.escape_character(),
+        path_completion_syntax: match shell {
+            hooks41::ShellDetection::Supported {
+                shell: hooks41::Shell::Nushell,
+                ..
+            } => commands41::PathCompletionSyntax::Nushell,
+            _ => commands41::PathCompletionSyntax::ShellEscapes,
+        },
     }
 }
 

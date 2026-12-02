@@ -384,6 +384,8 @@ pub struct Parser {
     // sequence. Keeps control flow in the main iterator loop rather than
     // recursing through `process_byte`.
     pending_byte: Option<u8>,
+    string_utf8_continuations: u8,
+    string_utf8_lead: Option<u8>,
 
     // UTF-8 decoder.
     utf8_buf: [u8; 4],
@@ -422,6 +424,8 @@ impl Parser {
             intermediate_count: 0,
             pending_execute: None,
             pending_byte: None,
+            string_utf8_continuations: 0,
+            string_utf8_lead: None,
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
@@ -580,12 +584,46 @@ impl Parser {
     // -- exit actions -------------------------------------------------------
 
     fn exit_action(&mut self) -> Option<RawAction> {
+        self.reset_string_utf8();
         match self.state {
             State::DcsPassthrough => Some(RawAction::Unhook),
             State::OscString => Some(RawAction::OscDispatch(std::mem::take(&mut self.osc_buf))),
             State::ApcString => Some(RawAction::ApcDispatch(std::mem::take(&mut self.apc_buf))),
             _ => None,
         }
+    }
+
+    fn reset_string_utf8(&mut self) {
+        self.string_utf8_continuations = 0;
+        self.string_utf8_lead = None;
+    }
+
+    fn string_utf8_continuation(
+        &mut self,
+        byte: u8,
+    ) -> bool {
+        if self.text_mode != TextMode::Utf8 {
+            return false;
+        }
+        let valid_next = match self.string_utf8_lead.take() {
+            Some(0xE0) => 0xA0..=0xBF,
+            Some(0xED) => 0x80..=0x9F,
+            Some(0xF0) => 0x90..=0xBF,
+            Some(0xF4) => 0x80..=0x8F,
+            _ => 0x80..=0xBF,
+        };
+        if self.string_utf8_continuations > 0 && valid_next.contains(&byte) {
+            self.string_utf8_continuations -= 1;
+            return true;
+        }
+        self.string_utf8_continuations = match byte {
+            0xC2..=0xDF => 1,
+            0xE0..=0xEF => 2,
+            0xF0..=0xF4 => 3,
+            _ => 0,
+        };
+        self.string_utf8_lead = (self.string_utf8_continuations > 0).then_some(byte);
+        false
     }
 
     // -- main dispatch ------------------------------------------------------
@@ -630,14 +668,8 @@ impl Parser {
             _ => {}
         }
 
-        // 8-bit C1 anywhere transitions. These bytes (0x80..=0x9F) double
-        // as UTF-8 continuation bytes, so firing them inside a string
-        // payload truncates the payload mid-codepoint — e.g. an OSC 0 with
-        // title "✳" (U+2733, UTF-8 `\xe2\x9c\xb3`) would terminate at the
-        // `\x9c` byte because that's the 8-bit encoding of ST. String
-        // states carry opaque payload bytes; the only valid terminators
-        // there are BEL (handled by `osc_string`) and 7-bit ESC \ (handled
-        // above). Skip C1 anywhere transitions while parsing a payload.
+        // String payloads can contain UTF-8 continuation bytes in the C1
+        // range. Treat 0x9C as ST only when it is not continuing a code point.
         let in_string_state = matches!(
             self.state,
             State::OscString
@@ -646,7 +678,14 @@ impl Parser {
                 | State::DcsIgnore
                 | State::SosPmApcString,
         );
-        if !in_string_state {
+        if in_string_state {
+            let continuation = self.string_utf8_continuation(byte);
+            if byte == 0x9C && !continuation {
+                let exit = self.exit_action();
+                self.state = State::Ground;
+                return exit;
+            }
+        } else {
             match byte {
                 0x90 => {
                     let exit = self.exit_action();
@@ -1112,8 +1151,9 @@ impl Parser {
             // BEL terminates the OSC string (xterm extension, widely
             // supported).
             0x07 => {
+                let exit = self.exit_action();
                 self.state = State::Ground;
-                Some(RawAction::OscDispatch(std::mem::take(&mut self.osc_buf)))
+                exit
             }
             _ => {
                 if self.osc_buf.len() < MAX_OSC_LEN {
@@ -1131,8 +1171,9 @@ impl Parser {
         match byte {
             // BEL terminates the APC string (same xterm extension as OSC).
             0x07 => {
+                let exit = self.exit_action();
                 self.state = State::Ground;
-                Some(RawAction::ApcDispatch(std::mem::take(&mut self.apc_buf)))
+                exit
             }
             _ => {
                 if self.apc_buf.len() < MAX_OSC_LEN {
@@ -1171,6 +1212,13 @@ impl<'a> Iterator for ParseIter<'a> {
         }
 
         loop {
+            if let Some(byte) = self.parser.pending_byte.take() {
+                if let Some(raw) = self.parser.process_byte(byte) {
+                    return Some(self.convert_raw(raw));
+                }
+                continue;
+            }
+
             // Ground fast path: batch a printable-ASCII run to end of buffer
             // (or to the first non-printable byte, whichever comes first).
             if self.parser.state == State::Ground && self.pos < self.data.len() {
@@ -1233,6 +1281,7 @@ impl<'a> Iterator for ParseIter<'a> {
                     .dispatch(ScanPrintable(&self.data[start..]));
                 if n > 0 {
                     let buf = &self.data[start..start + n];
+                    self.parser.reset_string_utf8();
                     let remaining = MAX_OSC_LEN.saturating_sub(self.parser.apc_buf.len());
                     self.parser
                         .apc_buf
@@ -1252,21 +1301,14 @@ impl<'a> Iterator for ParseIter<'a> {
                     .arch
                     .dispatch(ScanPrintable(&self.data[start..]));
                 if n > 0 {
+                    self.parser.reset_string_utf8();
                     self.pos += n;
                     return Some(Action::Put(&self.data[start..start + n]));
                 }
             }
 
-            let byte = if let Some(byte) = self.parser.pending_byte.take() {
-                byte
-            } else {
-                if self.pos >= self.data.len() {
-                    return None;
-                }
-                let byte = self.data[self.pos];
-                self.pos += 1;
-                byte
-            };
+            let byte = *self.data.get(self.pos)?;
+            self.pos += 1;
             if let Some(raw) = self.parser.process_byte(byte) {
                 return Some(self.convert_raw(raw));
             }
@@ -1602,6 +1644,69 @@ mod tests {
             out,
             vec![Owned::Print8Bit(0xE1), Owned::Print("A".to_owned())]
         );
+    }
+
+    #[test]
+    fn malformed_utf8_does_not_let_later_text_overtake_pending_input() {
+        assert_eq!(
+            collect(b"\xe1\x1b[HX"),
+            [
+                Owned::Print8Bit(0xE1),
+                Owned::Csi(vec![], 'H'),
+                Owned::PrintAscii(b"X".to_vec()),
+            ]
+        );
+        assert_eq!(
+            collect(b"\xe1ABC"),
+            [
+                Owned::Print8Bit(0xE1),
+                Owned::Print("A".to_owned()),
+                Owned::PrintAscii(b"BC".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn standalone_8bit_st_ends_strings_but_utf8_continuations_do_not() {
+        for (introducer, dispatch) in [
+            (b"\x1b]".as_slice(), Owned::Osc as fn(Vec<u8>) -> Owned),
+            (b"\x1b_".as_slice(), Owned::Apc as fn(Vec<u8>) -> Owned),
+        ] {
+            let data = [introducer, b"\xe2\x9c\xb3title\x9cX"].concat();
+            assert_eq!(
+                collect(&data),
+                [
+                    dispatch(b"\xe2\x9c\xb3title".to_vec()),
+                    Owned::PrintAscii(b"X".to_vec())
+                ]
+            );
+        }
+        assert_eq!(
+            collect(b"\x1bPqpayload\x9cX"),
+            [
+                Owned::Hook('q'),
+                Owned::Put(b"payload".to_vec()),
+                Owned::Unhook,
+                Owned::PrintAscii(b"X".to_vec()),
+            ]
+        );
+        assert_eq!(
+            collect(b"\x1b^ignored\x9cX"),
+            [Owned::PrintAscii(b"X".to_vec())]
+        );
+    }
+
+    #[test]
+    fn utf8_inside_a_string_can_span_parser_chunks() {
+        let mut parser = Parser::new();
+        assert!(parser.parse(b"\x1b]0;\xe2").next().is_none());
+        assert!(parser.parse(b"\x9c").next().is_none());
+        let actions: Vec<_> = parser.parse(b"\xb3\x9cX").collect();
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::OscDispatch(payload), Action::PrintAscii(b"X")]
+                if payload == b"0;\xe2\x9c\xb3"
+        ));
     }
 
     #[test]

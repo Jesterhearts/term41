@@ -86,6 +86,7 @@ pub(crate) use crate::renderer::tab_ui::TAB_MENU_WIDTH_CELLS;
 pub(crate) use crate::renderer::tab_ui::TabBarHover;
 pub(crate) use crate::renderer::tab_ui::TabContextMenu;
 pub(crate) use crate::renderer::tab_ui::move_tab;
+use crate::renderer::tab_ui::other_tab_ids;
 pub(crate) use crate::renderer::ui_state::HistoryConfirmationModal;
 pub(crate) use crate::renderer::ui_state::PreeditState;
 pub(crate) use crate::renderer::ui_state::RecordingPopup;
@@ -132,8 +133,8 @@ pub enum RenderEvent {
         tab_id: TabId,
         to_idx: usize,
     },
-    CloseTab(usize),
-    CloseOtherTabs(usize),
+    CloseTab(TabId),
+    CloseOtherTabs(TabId),
     /// The window's DPI scale factor changed (e.g. moved to a different
     /// monitor). The render thread rescales font metrics and re-rasterizes
     /// glyphs.
@@ -554,8 +555,12 @@ impl RenderHost {
                     self.sync_input_state();
                 }
             }
-            RenderEvent::CloseOtherTabs(tab_idx) => self.close_other_tabs(*tab_idx),
-            RenderEvent::CloseTab(tab_idx) => self.close_tab(*tab_idx),
+            RenderEvent::CloseOtherTabs(tab_id) => self.close_other_tabs(*tab_id),
+            RenderEvent::CloseTab(tab_id) => {
+                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
+                    self.close_tab(idx);
+                }
+            }
             RenderEvent::ScaleFactorChanged { scale_factor } => {
                 self.handle_scale_factor_changed(*scale_factor);
             }
@@ -1470,19 +1475,14 @@ impl RenderHost {
 
     fn close_other_tabs(
         &mut self,
-        keep: usize,
+        keep: TabId,
     ) {
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            if idx != keep {
-                let _ = self.proxy.send_event(AppEvent::RemoveInputEndpoint(tab.id));
-            }
-        }
-
-        let keep = if let Some(tab) = self.tabs.get(keep) {
-            tab.id
-        } else {
+        let Some(other_ids) = other_tab_ids(self.tabs.iter().map(|tab| tab.id), keep) else {
             return;
         };
+        for id in other_ids {
+            let _ = self.proxy.send_event(AppEvent::RemoveInputEndpoint(id));
+        }
 
         self.tabs.retain(|t| t.id == keep);
         self.active_tab_id = keep;

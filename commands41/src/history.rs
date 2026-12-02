@@ -21,27 +21,15 @@ impl HistoryEntry {
 #[derive(Debug, Clone, Default)]
 pub(super) struct EditorHistory {
     local: Vec<String>,
-    pos: Option<usize>,
-    draft: String,
+    draft: Option<String>,
 }
 
 pub(super) fn clear(history: &mut EditorHistory) {
-    history.pos = None;
-    history.draft.clear();
-}
-
-pub(super) fn replace_edit_with_draft(
-    history: &mut EditorHistory,
-    current_buffer: &str,
-) {
-    if history.pos.is_some() {
-        history.pos = None;
-        history.draft = current_buffer.to_owned();
-    }
+    history.draft = None;
 }
 
 pub(super) fn is_navigating(history: &EditorHistory) -> bool {
-    history.pos.is_some()
+    history.draft.is_some()
 }
 
 pub(super) fn previous(
@@ -50,35 +38,32 @@ pub(super) fn previous(
     external: &[HistoryEntry],
 ) -> Option<String> {
     let commands = commands(history, external);
-    if commands.is_empty() {
-        return None;
+    if is_navigating(history) {
+        return match commands
+            .iter()
+            .position(|command| command == current_buffer)
+        {
+            Some(pos) => pos.checked_sub(1).map(|pos| commands[pos].clone()),
+            None => history.draft.take(),
+        };
     }
-    let pos = match history.pos {
-        Some(pos) if pos > 0 => pos - 1,
-        Some(_) => return None,
-        None => {
-            history.draft = current_buffer.to_owned();
-            commands.len() - 1
-        }
-    };
-    history.pos = Some(pos);
-    Some(commands[pos].clone())
+    let command = commands.into_iter().last()?;
+    history.draft = Some(current_buffer.to_owned());
+    Some(command)
 }
 
 pub(super) fn next(
     history: &mut EditorHistory,
+    current_buffer: &str,
     external: &[HistoryEntry],
 ) -> Option<String> {
-    let pos = history.pos?;
+    history.draft.as_ref()?;
     let commands = commands(history, external);
-    if pos + 1 < commands.len() {
-        history.pos = Some(pos + 1);
-        return Some(commands[pos + 1].clone());
-    }
-    history.pos = None;
-    let draft = history.draft.clone();
-    history.draft.clear();
-    Some(draft)
+    commands
+        .iter()
+        .position(|command| command == current_buffer)
+        .and_then(|pos| commands.get(pos + 1).cloned())
+        .or_else(|| history.draft.take())
 }
 
 pub(super) fn push(
@@ -191,10 +176,13 @@ mod tests {
             Some("cargo test".to_owned())
         );
         assert_eq!(
-            next(&mut history, &external),
+            next(&mut history, "cargo test", &external),
             Some("cargo clippy".to_owned())
         );
-        assert_eq!(next(&mut history, &external), Some("draft".to_owned()));
+        assert_eq!(
+            next(&mut history, "cargo clippy", &external),
+            Some("draft".to_owned())
+        );
     }
 
     #[test]
@@ -209,6 +197,33 @@ mod tests {
         assert_eq!(
             command_candidates(&history, &external),
             ["cargo check", "cargo test"]
+        );
+    }
+
+    #[test]
+    fn navigation_rebases_after_entries_are_deleted_and_restores_draft() {
+        let external = [
+            HistoryEntry::external("oldest"),
+            HistoryEntry::external("older"),
+            HistoryEntry::external("newest"),
+        ];
+        let mut history = EditorHistory::default();
+        assert_eq!(
+            previous(&mut history, "draft", &external).as_deref(),
+            Some("newest")
+        );
+        assert_eq!(previous(&mut history, "newest", &external[2..]), None);
+        assert_eq!(
+            next(&mut history, "newest", &external[2..]).as_deref(),
+            Some("draft")
+        );
+        assert_eq!(
+            previous(&mut history, "draft", &external).as_deref(),
+            Some("newest")
+        );
+        assert_eq!(
+            previous(&mut history, "newest", &external[..2]).as_deref(),
+            Some("draft")
         );
     }
 }

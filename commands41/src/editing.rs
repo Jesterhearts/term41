@@ -73,12 +73,7 @@ pub fn apply_input(
             EditOutcome::Updated
         }
         EditorInput::Vim(key) => crate::vim::apply_vim_key(editor, key, settings),
-        EditorInput::Enter => {
-            let command = submitted_command(&editor.buffer, settings.escape_character);
-            history::push(&mut editor.history, &command, settings.max_history);
-            editor.clear();
-            EditOutcome::Submitted(command)
-        }
+        EditorInput::Enter => submit(editor, settings),
         EditorInput::Backspace => {
             if editor
                 .selection
@@ -353,7 +348,7 @@ fn is_word_separator(grapheme: &str) -> bool {
 }
 
 pub(crate) fn replace_history_edit_with_draft(editor: &mut CommandEditor) {
-    history::replace_edit_with_draft(&mut editor.history, &editor.buffer);
+    history::clear(&mut editor.history);
 }
 
 pub(crate) fn begin_text_edit(editor: &mut CommandEditor) {
@@ -416,7 +411,11 @@ fn history_next(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    let Some(command) = history::next(&mut editor.history, &settings.history_entries) else {
+    let Some(command) = history::next(
+        &mut editor.history,
+        &editor.buffer,
+        &settings.history_entries,
+    ) else {
         return EditOutcome::Ignored;
     };
     completion::clear_completion_state(editor);
@@ -500,47 +499,14 @@ pub(crate) fn grapheme_count(text: &str) -> usize {
     text.graphemes(true).count()
 }
 
-pub(crate) fn submitted_command(
-    buffer: &str,
-    escape_character: char,
-) -> String {
-    let mut lines = buffer
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    append_line_continuations(&mut lines, escape_character);
-    lines.join("\n")
-}
-
-fn append_line_continuations(
-    lines: &mut [String],
-    escape_character: char,
-) {
-    let continuation_count = lines.len().saturating_sub(1);
-    for line in lines.iter_mut().take(continuation_count) {
-        if line_ends_with_continuation(line, escape_character) {
-            continue;
-        }
-        line.push(' ');
-        line.push(escape_character);
-    }
-}
-
-fn line_ends_with_continuation(
-    line: &str,
-    escape_character: char,
-) -> bool {
-    line.ends_with(escape_character)
-}
-
-pub(crate) fn push_history(
+fn submit(
     editor: &mut CommandEditor,
-    command: &str,
-    max_history: usize,
-) {
-    history::push(&mut editor.history, command, max_history);
+    settings: &EditorSettings,
+) -> EditOutcome {
+    let command = std::mem::take(&mut editor.buffer);
+    if !command.starts_with(char::is_whitespace) {
+        history::push(&mut editor.history, &command, settings.max_history);
+    }
+    editor.clear();
+    EditOutcome::Submitted(command)
 }

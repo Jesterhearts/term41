@@ -32,6 +32,15 @@ pub use vim::VimMode;
 
 const DEFAULT_MAX_HISTORY: usize = 200;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PathCompletionSyntax {
+    /// Use the configured shell escape character for path completions.
+    #[default]
+    ShellEscapes,
+    /// Require an open quote when a bare path would be expanded as a glob.
+    Nushell,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorSettings {
     pub completion_words: Vec<String>,
@@ -41,6 +50,7 @@ pub struct EditorSettings {
     pub current_dir: Option<PathBuf>,
     pub max_history: usize,
     pub escape_character: char,
+    pub path_completion_syntax: PathCompletionSyntax,
 }
 
 impl Default for EditorSettings {
@@ -53,6 +63,7 @@ impl Default for EditorSettings {
             current_dir: None,
             max_history: DEFAULT_MAX_HISTORY,
             escape_character: '\\',
+            path_completion_syntax: PathCompletionSyntax::default(),
         }
     }
 }
@@ -137,6 +148,7 @@ pub enum EditorInput {
 pub enum EditOutcome {
     Ignored,
     Updated,
+    /// The shell input buffer as it was submitted.
     Submitted(String),
     Canceled,
 }

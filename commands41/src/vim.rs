@@ -14,9 +14,7 @@ use crate::editing::line_index_at_cursor;
 use crate::editing::line_ranges;
 use crate::editing::next_grapheme_boundary;
 use crate::editing::previous_grapheme_boundary;
-use crate::editing::push_history;
 use crate::editing::replace_selection_or_insert;
-use crate::editing::submitted_command;
 use crate::undo::undo_text_edit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,13 +102,7 @@ fn apply_vim_normal_key(
             editor.vim_pending = None;
             EditOutcome::Updated
         }
-        VimKey::Enter => {
-            editor.vim_pending = None;
-            let command = submitted_command(&editor.buffer, settings.escape_character);
-            push_history(editor, &command, settings.max_history);
-            editor.clear();
-            EditOutcome::Submitted(command)
-        }
+        VimKey::Enter => apply_input(editor, EditorInput::Enter, settings),
         VimKey::ArrowLeft => apply_vim_motion(editor, VimMotion::Left),
         VimKey::ArrowRight => apply_vim_motion(editor, VimMotion::Right),
         VimKey::ArrowUp => apply_vim_motion(editor, VimMotion::LineUp),

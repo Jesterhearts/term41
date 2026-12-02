@@ -529,7 +529,7 @@ fn handle_tab_bar_mouse_input(
         if is_in_tab_bar(&host.mouse, &host.render) {
             close_gutter_popup(&host.render, &mut host.input);
             update_tab_context_menu(&host.render, None);
-            if let Some(idx) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
+            if let Some((idx, _)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
                 host.mouse.tab_drag = tab_drag_at_index(&host.render, idx);
                 send(&mut host.render, RenderEvent::SetActiveTab(idx));
             }
@@ -546,8 +546,8 @@ fn handle_tab_bar_mouse_input(
     if pressed && button == MouseButton::Middle && is_in_tab_bar(&host.mouse, &host.render) {
         close_gutter_popup(&host.render, &mut host.input);
         update_tab_context_menu(&host.render, None);
-        if let Some(idx) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
-            send(&mut host.render, RenderEvent::CloseTab(idx));
+        if let Some((_, tab_id)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
+            send(&mut host.render, RenderEvent::CloseTab(tab_id));
         }
         notify_interaction_changed(
             &host.input,
@@ -572,10 +572,12 @@ fn handle_tab_bar_mouse_input(
         } else {
             update_tab_context_menu(
                 &host.render,
-                tab_at_mouse(&host.mouse, &host.render, &host.metrics).map(|idx| TabContextMenu {
-                    tab_idx: idx,
-                    x: host.mouse.pos.0 as f32,
-                    hovered_item: None,
+                tab_at_mouse(&host.mouse, &host.render, &host.metrics).map(|(_, tab_id)| {
+                    TabContextMenu {
+                        tab_id,
+                        x: host.mouse.pos.0 as f32,
+                        hovered_item: None,
+                    }
                 }),
             );
         }
@@ -599,13 +601,13 @@ fn handle_popup_mouse_input(
         && button == MouseButton::Left
         && host.render.input_state.lock().tab_context_menu.is_some()
     {
-        if let Some((action, tab_idx, _)) = tab_menu_item_at(
+        if let Some((action, tab_id, _)) = tab_menu_item_at(
             &host.render,
             &host.metrics,
             host.mouse.pos.0,
             host.mouse.pos.1,
         ) {
-            execute_tab_menu_action(host, action, tab_idx);
+            execute_tab_menu_action(host, action, tab_id);
         }
         update_tab_context_menu(&host.render, None);
         notify_interaction_changed(
@@ -1087,13 +1089,13 @@ pub(crate) fn handle_mouse_wheel(
 pub(crate) fn execute_tab_menu_action(
     host: &mut WindowHost,
     action: TabMenuActionLocal,
-    tab_idx: usize,
+    tab_id: TabId,
 ) {
     match action {
         TabMenuActionLocal::NewTab => send(&mut host.render, RenderEvent::Action(Action::NewTab)),
-        TabMenuActionLocal::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_idx)),
+        TabMenuActionLocal::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
         TabMenuActionLocal::CloseOtherTabs => {
-            send(&mut host.render, RenderEvent::CloseOtherTabs(tab_idx));
+            send(&mut host.render, RenderEvent::CloseOtherTabs(tab_id));
         }
     }
 }
@@ -1424,17 +1426,19 @@ pub(crate) fn tab_at_mouse(
     mouse: &MouseRuntime,
     render: &RenderRuntime,
     metrics: &WindowMetrics,
-) -> Option<usize> {
-    let (cell_w, _, _, tab_count) = layout_snapshot(render);
-    if tab_count == 0 {
-        return None;
-    }
+) -> Option<(usize, TabId)> {
+    let state = render.input_state.lock();
     let mx = mouse.pos.0.max(0.0) as f32;
-    let layout = build_tab_bar_layout(tab_count, metrics.window_size.0 as f32, cell_w as f32);
-    layout
+    let layout = build_tab_bar_layout(
+        state.tab_order.len(),
+        metrics.window_size.0 as f32,
+        state.cell_width as f32,
+    );
+    let idx = layout
         .tabs
         .iter()
-        .position(|tab| mx >= tab.x && mx < tab.x + tab.width)
+        .position(|tab| mx >= tab.x && mx < tab.x + tab.width)?;
+    Some((idx, state.tab_order[idx]))
 }
 
 pub(crate) fn tab_drag_target_at_x(
@@ -1609,7 +1613,7 @@ pub(crate) fn tab_menu_item_at(
     metrics: &WindowMetrics,
     mx: f64,
     my: f64,
-) -> Option<(TabMenuActionLocal, usize, usize)> {
+) -> Option<(TabMenuActionLocal, TabId, usize)> {
     let state = render.input_state.lock();
     let menu = state.tab_context_menu.as_ref()?;
     let pw = state.cell_width as f32 * TAB_MENU_WIDTH_CELLS;
@@ -1628,7 +1632,7 @@ pub(crate) fn tab_menu_item_at(
         2 => TabMenuActionLocal::CloseOtherTabs,
         _ => return None,
     };
-    Some((action, menu.tab_idx, idx))
+    Some((action, menu.tab_id, idx))
 }
 
 pub(crate) fn is_in_gutter(

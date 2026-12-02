@@ -3,6 +3,7 @@
 //! This crate owns the database schema and synchronous store/query operations.
 //! Callers decide how to schedule those operations.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -14,9 +15,11 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use rusqlite::Connection;
+use rusqlite::ErrorCode;
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
+use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use tether_map::LinkedHashMap;
 
@@ -25,6 +28,7 @@ const MILLIS_PER_SEC: u64 = 1_000;
 const DEFAULT_MAX_ENTRIES_PER_CWD: usize = 200;
 const DEFAULT_MAX_GLOBAL_ENTRIES: usize = 4_000;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+const STORE_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(25)];
 
 type HistoryEntryMap = LinkedHashMap<String, HistoryEntry>;
 
@@ -191,17 +195,35 @@ pub fn store_command(
     let cwd = resolve_cwd(&request.cwd);
     let submitted_at_millis = system_time_to_millis(request.submitted_at);
     let submitted_at_sql = millis_to_sql(submitted_at_millis)?;
-    let mut conn = open_store_connection(store)?;
-    let tx = conn.transaction()?;
-    if most_recent_cwd_command(&tx, &cwd.key)? == Some(request.command.as_str().to_owned()) {
-        tx.commit()?;
-        return Ok(());
+    for delay in STORE_RETRY_DELAYS {
+        match store_command_once(store, &request, &cwd, submitted_at_sql) {
+            Err(HistoryError::Database(error))
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
+            {
+                std::thread::sleep(delay);
+            }
+            result => return result,
+        }
     }
+    store_command_once(store, &request, &cwd, submitted_at_sql)
+}
 
-    insert_cwd_record(&tx, &cwd, &request.command, submitted_at_sql)?;
-    insert_global_record(&tx, &cwd, &request.command, submitted_at_sql)?;
-    trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
-    trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
+fn store_command_once(
+    store: &HistoryStore,
+    request: &StoreCommandRequest,
+    cwd: &ResolvedCwd,
+    submitted_at_sql: i64,
+) -> Result<(), HistoryError> {
+    let mut conn = open_store_connection(store)?;
+    // A deferred read transaction can get SQLITE_BUSY when promoted to a
+    // write transaction even when a busy timeout is set.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if most_recent_cwd_command(&tx, &cwd.key)?.as_deref() != Some(request.command.as_str()) {
+        insert_cwd_record(&tx, cwd, &request.command, submitted_at_sql)?;
+        insert_global_record(&tx, cwd, &request.command, submitted_at_sql)?;
+        trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
+        trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -227,15 +249,22 @@ pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, His
     let conn = open_store_connection(store)?;
     let mut stmt = conn.prepare(
         "\
-        SELECT cwd_key, display_cwd, command, submitted_millis
+        SELECT cwd_key, display_cwd, command, submitted_millis, id, 0 AS source_order
         FROM commands_global
-        ORDER BY submitted_millis DESC, id DESC
+        UNION ALL
+        SELECT cwd_key, display_cwd, command, submitted_millis, id, 1 AS source_order
+        FROM commands_by_cwd
+        ORDER BY submitted_millis DESC, source_order, id DESC
         ",
     )?;
     let rows = stmt.query_map([], stored_history_entry_from_row)?;
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for row in rows {
-        out.push(row?);
+        let entry = row?;
+        if seen.insert(entry.key.clone()) {
+            out.push(entry);
+        }
     }
     Ok(out)
 }
@@ -764,6 +793,64 @@ mod tests {
 
         assert_eq!(stored_commands(&entries), ["second", "first"]);
         assert_eq!(entries[0].cwd, root.join("b"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_writers_save_all_commands() {
+        let root = temp_root("concurrent_writers_save_all_commands");
+        let db_path = root.join("history.sqlite3");
+        let first = open(&db_path).unwrap();
+        let second = open(&db_path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (writer_id, store) in [(0, &first), (1, &second)] {
+                let (cwd, barrier) = (&root, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..50 {
+                        store_at(
+                            store,
+                            format!("writer {writer_id}, command {i}"),
+                            cwd.clone(),
+                            i,
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(all_commands(&first).unwrap().len(), 100);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deletion_lists_directory_only_entries_once_per_key() {
+        let root = temp_root("deletion_lists_directory_only_entries_once_per_key");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        let retention = HistoryRetention {
+            max_global_entries: 1,
+            ..HistoryRetention::default()
+        };
+        store_with_retention(&store, "shared", root.clone(), 1, retention);
+        store_with_retention(&store, "different", root.clone(), 2, retention);
+        store_with_retention(&store, "shared", root.clone(), 3, retention);
+        store_with_retention(&store, "shared", other.clone(), 4, retention);
+
+        let entries = all_commands(&store).unwrap();
+        assert_eq!(stored_commands(&entries), ["shared", "shared", "different"]);
+        assert_eq!(entries[0].cwd, other);
+        assert_eq!(entries[1].cwd, root);
+        assert_eq!(entries[1].submitted_at, UNIX_EPOCH + Duration::from_secs(3));
+        assert_eq!(
+            delete_entries(&store, &[entries[1].key.clone()]).unwrap(),
+            2
+        );
+        assert_eq!(
+            stored_commands(&all_commands(&store).unwrap()),
+            ["shared", "different"]
+        );
         let _ = fs::remove_dir_all(root);
     }
 

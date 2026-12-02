@@ -55,7 +55,7 @@ impl HistoryWriter {
     fn record_drop(&mut self) {
         self.dropped_writes = self.dropped_writes.saturating_add(1);
         if self.dropped_writes == 1 || self.dropped_writes.is_multiple_of(100) {
-            debug!(
+            warn!(
                 "persistent command history dropped {} write request(s)",
                 self.dropped_writes
             );
@@ -151,7 +151,7 @@ fn drain_history_writes(
     rx.commit();
     for request in requests {
         if let Err(error) = history41::store_command(store, request) {
-            debug!("persistent command history write failed: {error}");
+            warn!("persistent command history write failed: {error}");
         }
     }
 }

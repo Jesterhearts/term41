@@ -182,26 +182,23 @@ pub(crate) fn handle_permission_modal_key(
     settle_permission_modal(host, decision);
 }
 
-pub(crate) fn handle_history_confirmation_key(
+fn handle_history_confirmation_key(
     host: &mut WindowHost,
     key: &Key,
-) -> bool {
-    if !history_confirmation_is_open(&host.render) {
-        return false;
-    }
+) {
     match key {
         Key::Named(NamedKey::Enter) => confirm_history_clear(host),
         Key::Named(NamedKey::Escape) => cancel_history_confirmation(host),
         Key::Character(text) if text.eq_ignore_ascii_case("y") => confirm_history_clear(host),
         Key::Character(text) if text.eq_ignore_ascii_case("n") => cancel_history_confirmation(host),
-        _ => return true,
+        _ => {}
     }
-    true
 }
 
-pub(crate) fn handle_history_deletion_key(
+fn handle_history_deletion_key(
     host: &mut WindowHost,
     key: &Key,
+    modifiers: ModifiersState,
 ) -> bool {
     if !history_deletion_is_open(&host.render) {
         return false;
@@ -248,9 +245,7 @@ pub(crate) fn handle_history_deletion_key(
             },
         ),
         Key::Named(NamedKey::Space)
-            if !host.keyboard.modifiers.control_key()
-                && !host.keyboard.modifiers.alt_key()
-                && !host.keyboard.modifiers.super_key() =>
+            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
         {
             update_history_deletion_query(
                 &host.input,
@@ -263,9 +258,7 @@ pub(crate) fn handle_history_deletion_key(
             );
         }
         Key::Character(text)
-            if !host.keyboard.modifiers.control_key()
-                && !host.keyboard.modifiers.alt_key()
-                && !host.keyboard.modifiers.super_key() =>
+            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
         {
             update_history_deletion_query(
                 &host.input,
@@ -282,10 +275,11 @@ pub(crate) fn handle_history_deletion_key(
     true
 }
 
-pub(crate) fn handle_command_palette_key(
+fn handle_command_palette_key(
     host: &mut WindowHost,
     tab_id: TabId,
     key: &Key,
+    modifiers: ModifiersState,
 ) -> bool {
     if !command_palette_is_open(&host.render) {
         return false;
@@ -349,9 +343,7 @@ pub(crate) fn handle_command_palette_key(
             host.window.as_ref(),
         ),
         Key::Named(NamedKey::Space)
-            if !host.keyboard.modifiers.control_key()
-                && !host.keyboard.modifiers.alt_key()
-                && !host.keyboard.modifiers.super_key() =>
+            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
         {
             update_command_palette_query(
                 &host.input,
@@ -365,9 +357,7 @@ pub(crate) fn handle_command_palette_key(
             None
         }
         Key::Character(text)
-            if !host.keyboard.modifiers.control_key()
-                && !host.keyboard.modifiers.alt_key()
-                && !host.keyboard.modifiers.super_key() =>
+            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
         {
             update_command_palette_query(
                 &host.input,
@@ -563,30 +553,32 @@ pub(crate) fn handle_focus_event(
     notify_interaction_changed(input, render, startup, window);
 }
 
-pub(crate) fn handle_search_key(
-    keyboard: &KeyboardRuntime,
-    target: &InputEndpoint,
+fn handle_search_key(
+    terminal: &mut terminal41::Terminal,
     key: &Key,
-) {
-    let shift = keyboard.modifiers.shift_key();
-    let mut guard = target.terminal.lock();
-    let terminal = &mut *guard;
+    modifiers: ModifiersState,
+) -> bool {
+    if !search_active(&terminal.search) {
+        return false;
+    }
     let action = match key {
         Key::Named(NamedKey::Escape) => SearchAction::Close,
         Key::Named(NamedKey::Backspace) => SearchAction::Backspace,
-        Key::Named(NamedKey::Enter) if shift => SearchAction::Previous,
+        Key::Named(NamedKey::Enter) if modifiers.shift_key() => SearchAction::Previous,
         Key::Named(NamedKey::Enter) => SearchAction::Next,
         Key::Named(NamedKey::Space) => SearchAction::Append(" "),
         Key::Character(s) => SearchAction::Append(s),
-        _ => return,
+        _ => return true,
     };
     terminal.update_search(action);
+    true
 }
 
-pub(crate) fn handle_command_editor_key(
+fn handle_command_editor_input(
     host: &mut WindowHost,
     tab_id: TabId,
     key: &Key,
+    source: InputSource,
 ) -> bool {
     let config = command_editor_config(&host.render);
     if !config.enabled {
@@ -601,7 +593,12 @@ pub(crate) fn handle_command_editor_key(
     }
     host.command.catalog.refresh_for_config(&config);
     let command_words = host.command.catalog.names().to_vec();
-    let Some(input) = command_editor_input(key, host.keyboard.modifiers, config.vim_mode) else {
+    let modifiers = source.modifiers(&host.keyboard);
+    let input = match (source, key) {
+        (InputSource::Ime, Key::Character(text)) => Some(EditorInput::Insert(text.to_string())),
+        _ => command_editor_input(key, modifiers, config.vim_mode),
+    };
+    let Some(input) = input else {
         return false;
     };
     let (editor_context, terminal_has_selection) = {
@@ -614,7 +611,8 @@ pub(crate) fn handle_command_editor_key(
             terminal.has_selection(),
         )
     };
-    if terminal_has_selection && plain_control_character_key(key, host.keyboard.modifiers, "c") {
+    let control_c = plain_control_character_key(key, modifiers, "c");
+    if terminal_has_selection && control_c {
         return false;
     }
     let Some(context) = editor_context else {
@@ -632,17 +630,16 @@ pub(crate) fn handle_command_editor_key(
         let outcome = apply_input(&mut target.command_editor, input.clone(), &settings);
         match outcome {
             EditOutcome::Submitted(command) => {
-                let history_command = command.clone();
                 super::suspend_shell_editing(target);
                 write_host_bytes(target, vec![b'\r'], true);
-                (true, None, Some(history_command))
+                (true, None, Some(command))
             }
             EditOutcome::Updated => {
                 let view = command_editor_view(&target.command_editor, &settings, config.vim_mode);
                 (true, view, None)
             }
             EditOutcome::Canceled => {
-                if plain_control_character_key(key, host.keyboard.modifiers, "c") {
+                if control_c {
                     super::suspend_shell_editing(target);
                     write_host_bytes(target, vec![3], true);
                     (true, None, None)
@@ -656,7 +653,7 @@ pub(crate) fn handle_command_editor_key(
                 if ignored_command_editor_input_falls_through(
                     &input,
                     key,
-                    host.keyboard.modifiers,
+                    modifiers,
                     editor_was_empty,
                 ) {
                     (false, None, None)
@@ -965,54 +962,9 @@ pub(crate) fn handle_key_event(
         );
         return;
     }
-    if host.modals.permission_modal.is_some() {
-        handle_permission_modal_key(host, &key);
-        return;
-    }
-
-    if handle_history_confirmation_key(host, &key) {
-        return;
-    }
-
-    if host.keyboard.ime_preedit_active && matches!(key, Key::Character(_)) {
-        return;
-    }
-
-    let Some(active_tab_id) = host.input.active_tab else {
+    let Some(active_tab_id) = route_local_input(host, &key, InputSource::Keyboard) else {
         return;
     };
-    if handle_command_palette_key(host, active_tab_id, &key) {
-        return;
-    }
-
-    if handle_history_deletion_key(host, &key) {
-        return;
-    }
-
-    if host.modals.recording_popup.is_some() {
-        let _ = handle_recording_popup_key(host, &key);
-        return;
-    }
-
-    let res = {
-        let terminal = host.input.endpoints[&active_tab_id].terminal.lock();
-        search_active(&terminal.search)
-    };
-    if res {
-        let target = &host.input.endpoints[&active_tab_id];
-        handle_search_key(&host.keyboard, target, &key);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
-        return;
-    }
-
-    if handle_command_editor_key(host, active_tab_id, &key) {
-        return;
-    }
 
     if let Some(action) = keybindings(&host.render).lookup(&key, host.keyboard.modifiers) {
         if run_local_action(host, action, active_tab_id) {
@@ -1461,17 +1413,88 @@ pub(crate) fn sync_modifier_key_from_keyboard_event(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    Keyboard,
+    Ime,
+}
+
+impl InputSource {
+    fn modifiers(
+        self,
+        keyboard: &KeyboardRuntime,
+    ) -> ModifiersState {
+        match self {
+            Self::Keyboard => keyboard.modifiers,
+            Self::Ime => ModifiersState::empty(),
+        }
+    }
+}
+
+/// Returns the terminal target only when no local owner consumed the input.
+fn route_local_input(
+    host: &mut WindowHost,
+    key: &Key,
+    source: InputSource,
+) -> Option<TabId> {
+    if host.modals.permission_modal.is_some() {
+        if source == InputSource::Keyboard {
+            handle_permission_modal_key(host, key);
+        }
+        return None;
+    }
+    if history_confirmation_is_open(&host.render) {
+        if source == InputSource::Keyboard {
+            handle_history_confirmation_key(host, key);
+        }
+        return None;
+    }
+    if source == InputSource::Keyboard
+        && host.keyboard.ime_preedit_active
+        && matches!(key, Key::Character(_))
+    {
+        return None;
+    }
+
+    let tab_id = host.input.active_tab?;
+    let modifiers = source.modifiers(&host.keyboard);
+    if handle_command_palette_key(host, tab_id, key, modifiers)
+        || handle_history_deletion_key(host, key, modifiers)
+    {
+        return None;
+    }
+    if host.modals.recording_popup.is_some() {
+        if source == InputSource::Keyboard {
+            handle_recording_popup_key(host, key);
+        }
+        return None;
+    }
+
+    let target = host.input.endpoints.get(&tab_id)?;
+    if handle_search_key(&mut target.terminal.lock(), key, modifiers) {
+        notify_interaction_changed(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            host.window.as_ref(),
+        );
+        return None;
+    }
+    (!handle_command_editor_input(host, tab_id, key, source)).then_some(tab_id)
+}
+
 pub(crate) fn handle_ime_commit(
-    input: &mut InputRuntime,
-    render: &mut RenderRuntime,
-    startup: &StartupState,
-    window: Option<&Arc<Window>>,
+    host: &mut WindowHost,
     text: &str,
 ) {
     if text.is_empty() {
         return;
     }
-    let Some(target) = active_input_target(input) else {
+    let key = Key::Character(text.into());
+    let Some(tab_id) = route_local_input(host, &key, InputSource::Ime) else {
+        return;
+    };
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
     let (flags, c1_mode) = {
@@ -1487,7 +1510,31 @@ pub(crate) fn handle_ime_commit(
     } else {
         text.as_bytes().to_vec()
     };
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
-    let _ = target.writer.write(&bytes);
-    notify_interaction_changed(input, render, startup, window);
+    super::handoff_shell_input(target, &bytes);
+    write_host_bytes(target, bytes, true);
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use terminal41::test_support::TestTerm;
+
+    use super::*;
+
+    #[test]
+    fn open_search_consumes_committed_text() {
+        let mut term = TestTerm::new_80x24();
+        let key = Key::Character("\u{65e5}\u{672c}".into());
+        let modifiers = ModifiersState::empty();
+        assert!(!handle_search_key(&mut term, &key, modifiers));
+        term.update_search(SearchAction::Open);
+        assert!(handle_search_key(&mut term, &key, modifiers));
+        assert_eq!(term.search.query, "\u{65e5}\u{672c}");
+        assert!(term.take_pending_output().is_empty());
+    }
 }
