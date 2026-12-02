@@ -20,7 +20,8 @@ const MAX_INTERMEDIATES: usize = 4;
 /// Protects against unterminated OSC streams exhausting memory while leaving
 /// ample room for legitimate uses such as base64-encoded clipboard payloads in
 /// OSC 52 — generous enough to hold a raw image pasted to the system clipboard.
-const MAX_OSC_LEN: usize = 32 * 1024 * 1024;
+/// Maximum payload the parser delivers for one OSC string.
+pub const MAX_OSC_LEN: usize = 32 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Params

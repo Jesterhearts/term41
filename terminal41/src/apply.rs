@@ -217,6 +217,7 @@ pub(crate) fn apply(
                 terminal.cell_width,
                 terminal.cell_height,
                 &mut terminal.images.iterm_chunked,
+                terminal.protocol.limits,
                 &mut terminal.images.next_image_id,
                 terminal.modes.insert_mode,
             );
@@ -262,13 +263,22 @@ pub fn place_sixel_image(
     terminal: &mut Terminal,
     image: image41::DecodedImage,
 ) {
+    let Some(layout) = crate::image::image_layout(
+        (image.width, image.height),
+        (None, None),
+        false,
+        (terminal.cell_width, terminal.cell_height),
+        (0, 0),
+    ) else {
+        return;
+    };
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let popped_before: usize = terminal.active.grid.total_popped;
 
     let id = terminal.images.next_image_id;
     terminal.images.next_image_id += 1;
     let row = screen::active_row_index(&terminal.active, &terminal.viewport);
-    let image_rows = image.height.div_ceil(terminal.cell_height);
+    let image_rows = layout.rows;
     crate::image::remove_overlapping(
         &mut terminal.active.images,
         row,

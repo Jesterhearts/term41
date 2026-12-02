@@ -10,24 +10,23 @@
 pub struct ShelfPacker {
     size: u32,
     shelves: Vec<Shelf>,
-    next_shelf_y: u32,
 }
 
-/// The region granted for one allocation. Carries the shelf index so
-/// [`ShelfPacker::free`] can return the region to the shelf's free list.
+/// The region granted for one allocation. Its `y` identifies the shelf
+/// even when earlier shelves are removed.
 #[derive(Clone, Copy)]
 pub struct Allocation {
     pub x: u32,
     pub y: u32,
     pub width: u32,
     pub height: u32,
-    pub shelf_idx: usize,
 }
 
 struct Shelf {
     y: u32,
     height: u32,
     cursor_x: u32,
+    live_allocations: usize,
     /// Freed sub-rectangles on this shelf: (x, width). Each entry spans the
     /// full shelf height.
     free: Vec<(u32, u32)>,
@@ -38,7 +37,6 @@ impl ShelfPacker {
         Self {
             size,
             shelves: Vec::new(),
-            next_shelf_y: 0,
         }
     }
 
@@ -49,7 +47,7 @@ impl ShelfPacker {
         width: u32,
         height: u32,
     ) -> Option<Allocation> {
-        if width > self.size || height > self.size {
+        if width == 0 || height == 0 || width > self.size || height > self.size {
             return None;
         }
 
@@ -57,13 +55,7 @@ impl ShelfPacker {
             return Some(alloc);
         }
 
-        open_new_shelf(
-            &mut self.shelves,
-            &mut self.next_shelf_y,
-            self.size,
-            width,
-            height,
-        )
+        open_new_shelf(&mut self.shelves, self.size, width, height)
     }
 
     /// Return an allocation's region to its shelf's free list. Safe to call
@@ -73,9 +65,17 @@ impl ShelfPacker {
         &mut self,
         alloc: &Allocation,
     ) {
-        self.shelves[alloc.shelf_idx]
-            .free
-            .push((alloc.x, alloc.width));
+        let index = self
+            .shelves
+            .binary_search_by_key(&alloc.y, |s| s.y)
+            .unwrap();
+        let shelf = &mut self.shelves[index];
+        shelf.live_allocations -= 1;
+        if shelf.live_allocations == 0 {
+            self.shelves.remove(index);
+        } else {
+            shelf.free.push((alloc.x, alloc.width));
+        }
     }
 }
 
@@ -85,7 +85,7 @@ fn pack_in_existing_shelf(
     width: u32,
     height: u32,
 ) -> Option<Allocation> {
-    for (idx, shelf) in shelves.iter_mut().enumerate() {
+    for shelf in shelves {
         if height > shelf.height {
             continue;
         }
@@ -94,23 +94,23 @@ fn pack_in_existing_shelf(
             if fw > width {
                 shelf.free.push((fx + width, fw - width));
             }
+            shelf.live_allocations += 1;
             return Some(Allocation {
                 x: fx,
                 y: shelf.y,
                 width,
                 height,
-                shelf_idx: idx,
             });
         }
-        if shelf.cursor_x + width <= size {
+        if width <= size - shelf.cursor_x {
             let x = shelf.cursor_x;
             shelf.cursor_x += width;
+            shelf.live_allocations += 1;
             return Some(Allocation {
                 x,
                 y: shelf.y,
                 width,
                 height,
-                shelf_idx: idx,
             });
         }
     }
@@ -119,30 +119,38 @@ fn pack_in_existing_shelf(
 
 fn open_new_shelf(
     shelves: &mut Vec<Shelf>,
-    next_shelf_y: &mut u32,
     size: u32,
     width: u32,
     height: u32,
 ) -> Option<Allocation> {
-    if *next_shelf_y + height > size {
+    let mut index = 0;
+    let mut y = 0;
+    for shelf in shelves.iter() {
+        if height <= shelf.y - y {
+            break;
+        }
+        y = shelf.y + shelf.height;
+        index += 1;
+    }
+    if height > size - y {
         return None;
     }
 
-    let idx = shelves.len();
-    let y = *next_shelf_y;
-    shelves.push(Shelf {
-        y,
-        height,
-        cursor_x: width,
-        free: Vec::new(),
-    });
-    *next_shelf_y += height;
+    shelves.insert(
+        index,
+        Shelf {
+            y,
+            height,
+            cursor_x: width,
+            live_allocations: 1,
+            free: Vec::new(),
+        },
+    );
     Some(Allocation {
         x: 0,
         y,
         width,
         height,
-        shelf_idx: idx,
     })
 }
 
@@ -162,7 +170,7 @@ mod tests {
         let mut packer = ShelfPacker::new(1024);
         let a = packer.allocate(10, 20).unwrap();
         let b = packer.allocate(15, 20).unwrap();
-        assert_eq!(a.shelf_idx, b.shelf_idx);
+        assert_eq!(a.y, b.y);
         assert_eq!((b.x, b.y), (10, 0));
     }
 
@@ -210,5 +218,21 @@ mod tests {
         assert_eq!((c.x, c.width), (a.x, 10));
         let d = packer.allocate(20, 20).unwrap();
         assert_eq!((d.x, d.width), (a.x + 10, 20));
+    }
+
+    #[test]
+    fn adjacent_empty_shelves_make_room_for_taller_tiles() {
+        let mut packer = ShelfPacker::new(16);
+        let top = packer.allocate(16, 4).unwrap();
+        let middle = packer.allocate(16, 4).unwrap();
+        let bottom = packer.allocate(16, 8).unwrap();
+        packer.free(&top);
+        assert!(packer.allocate(16, 8).is_none());
+        packer.free(&middle);
+        let replacement = packer.allocate(16, 8).unwrap();
+        assert_eq!(replacement.y, 0);
+        packer.free(&bottom);
+        packer.free(&replacement);
+        assert_eq!(packer.allocate(16, 16).unwrap().y, 0);
     }
 }

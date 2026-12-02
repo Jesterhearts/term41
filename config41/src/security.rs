@@ -52,6 +52,10 @@ pub struct TerminalLimits {
     pub kitty_graphics_payload_bytes: usize,
     /// Maximum decoded kitty image bytes retained for reusable images.
     pub kitty_graphics_storage_bytes: usize,
+    /// Maximum wire payload bytes for a Sixel or iTerm2 image transfer.
+    pub inline_graphics_payload_bytes: usize,
+    /// Maximum decoded RGBA bytes per Sixel or iTerm2 image, across all frames.
+    pub inline_graphics_decoded_bytes: usize,
 }
 
 impl Default for TerminalLimits {
@@ -66,6 +70,8 @@ impl Default for TerminalLimits {
             drcs_storage_bytes: MAX_DRCS_TOTAL_STORAGE_BYTES,
             kitty_graphics_payload_bytes: 32 * 1024 * 1024,
             kitty_graphics_storage_bytes: 128 * 1024 * 1024,
+            inline_graphics_payload_bytes: 32 * 1024 * 1024,
+            inline_graphics_decoded_bytes: 128 * 1024 * 1024,
         }
     }
 }
@@ -206,6 +212,12 @@ struct LimitSettings {
     #[serde(deserialize_with = "usize_opt")]
     #[serde(default)]
     kitty_graphics_storage_bytes: Option<usize>,
+    #[serde(deserialize_with = "usize_opt")]
+    #[serde(default)]
+    inline_graphics_payload_bytes: Option<usize>,
+    #[serde(deserialize_with = "usize_opt")]
+    #[serde(default)]
+    inline_graphics_decoded_bytes: Option<usize>,
 }
 
 pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
@@ -265,5 +277,11 @@ fn build_limits(raw: Option<LimitSettings>) -> TerminalLimits {
         kitty_graphics_storage_bytes: settings
             .kitty_graphics_storage_bytes
             .unwrap_or(defaults.kitty_graphics_storage_bytes),
+        inline_graphics_payload_bytes: settings
+            .inline_graphics_payload_bytes
+            .unwrap_or(defaults.inline_graphics_payload_bytes),
+        inline_graphics_decoded_bytes: settings
+            .inline_graphics_decoded_bytes
+            .unwrap_or(defaults.inline_graphics_decoded_bytes),
     }
 }

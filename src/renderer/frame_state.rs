@@ -5,8 +5,12 @@ pub(super) fn should_suspend_terminal_area(
     last_rendered_tab_id: Option<TabId>,
     synchronized_update_active: bool,
     reset_cached_rows: bool,
+    terminal_layer_needs_repaint: bool,
 ) -> bool {
-    synchronized_update_active && !reset_cached_rows && last_rendered_tab_id == Some(active_tab_id)
+    synchronized_update_active
+        && !reset_cached_rows
+        && !terminal_layer_needs_repaint
+        && last_rendered_tab_id == Some(active_tab_id)
 }
 
 #[cfg(test)]
@@ -19,6 +23,7 @@ mod tests {
             TabId(7),
             Some(TabId(7)),
             true,
+            false,
             false
         ));
     }
@@ -29,6 +34,7 @@ mod tests {
             TabId(7),
             Some(TabId(6)),
             true,
+            false,
             false
         ));
     }
@@ -38,6 +44,7 @@ mod tests {
         assert!(!should_suspend_terminal_area(
             TabId(7),
             Some(TabId(7)),
+            false,
             false,
             false
         ));
@@ -49,6 +56,18 @@ mod tests {
             TabId(7),
             Some(TabId(7)),
             true,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn terminal_area_is_repainted_after_texture_replacement_during_sync() {
+        assert!(!should_suspend_terminal_area(
+            TabId(7),
+            Some(TabId(7)),
+            true,
+            false,
             true
         ));
     }

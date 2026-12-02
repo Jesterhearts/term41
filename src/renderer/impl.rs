@@ -612,6 +612,10 @@ impl Renderer {
         }
     }
 
+    pub(super) fn terminal_layer_needs_repaint(&self) -> bool {
+        self.terminal_layer.needs_full_repaint
+    }
+
     /// Configure whether the shell-integration gutter is drawn. Returns
     /// `true` when the setting actually changed, so the host can decide
     /// whether to push a resize through the grid/pty (changing gutter
@@ -638,29 +642,37 @@ impl Renderer {
         startup_snapshot_size: (u32, u32),
     ) {
         let opacity = opacity.clamp(0.0, 1.0);
+        if let (Some(path), Some(bg)) = (path, self.background.as_mut())
+            && bg.path() == path
+        {
+            bg.set_dim(&self.queue, opacity);
+            return;
+        }
+        self.replace_background(path, opacity, startup_snapshot_size);
+    }
+
+    /// Reload the background after replacing the file at the same path.
+    pub fn replace_background(
+        &mut self,
+        path: Option<&std::path::Path>,
+        opacity: f32,
+        startup_snapshot_size: (u32, u32),
+    ) {
         let window = (
             self.surface_config.width.max(1),
             self.surface_config.height.max(1),
         );
-        match (path, self.background.as_mut()) {
-            (None, _) => {
-                self.background = None;
-            }
-            (Some(p), Some(bg)) if bg.path() == p => {
-                bg.set_dim(&self.queue, opacity);
-            }
-            (Some(p), _) => {
-                self.background = Background::load(
-                    &self.device,
-                    &self.queue,
-                    &self.bg_image_layout,
-                    p.to_path_buf(),
-                    opacity,
-                    window,
-                    startup_snapshot_size,
-                );
-            }
-        }
+        self.background = path.and_then(|path| {
+            Background::load(
+                &self.device,
+                &self.queue,
+                &self.bg_image_layout,
+                path.to_path_buf(),
+                opacity.clamp(0.0, 1.0),
+                window,
+                startup_snapshot_size,
+            )
+        });
     }
 
     /// Advance the background's animation clock. No-op for static images

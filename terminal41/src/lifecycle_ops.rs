@@ -339,7 +339,7 @@ pub(crate) fn referenced_kitty_image_ids(
     referenced
 }
 
-fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, u32, u32, u64) {
+fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, i32, u32, u64) {
     // Protocol z-index still chooses the image layer; page position decides
     // overlap order inside that layer so lower/rightward anchors draw last.
     (
@@ -413,9 +413,8 @@ fn append_visible_physical_images<'a>(
     now: Instant,
 ) {
     for img in images {
-        let img_rows = img.display_height.div_ceil(cell_height).max(1) as usize;
         let rendered_row = rendered_base + img.row;
-        let img_bottom = rendered_row + img_rows;
+        let img_bottom = rendered_row + img.rows_from_anchor(cell_height);
         if rendered_row >= viewport_bottom || img_bottom <= viewport_top {
             continue;
         }
@@ -465,7 +464,8 @@ fn append_visible_physical_images<'a>(
             id,
             kitty_image_id: img.kitty_image_id,
             screen_row: rendered_row as i32 - viewport_top as i32,
-            screen_col: img.col,
+            screen_col: img.col as i32,
+            clip_cell: None,
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
             display_width: img.display_width,
@@ -548,12 +548,12 @@ fn append_unicode_placeholder_images(
     now: Instant,
 ) {
     let (viewport_top, viewport_bottom) = image_viewport_bounds(screen, viewport);
-    let mut emitted = HashSet::new();
+    let mut placements = HashMap::new();
 
     if !command_blocks_rendered_for_images(screen) {
         append_unicode_placeholder_images_from_rows(
             visible,
-            &mut emitted,
+            &mut placements,
             screen.grid.rows.iter().enumerate(),
             viewport_top,
             viewport_bottom,
@@ -571,7 +571,7 @@ fn append_unicode_placeholder_images(
     for block in &screen.scrollback_blocks {
         append_unicode_placeholder_images_from_rows(
             visible,
-            &mut emitted,
+            &mut placements,
             block
                 .grid
                 .rows
@@ -591,7 +591,7 @@ fn append_unicode_placeholder_images(
     }
     append_unicode_placeholder_images_from_rows(
         visible,
-        &mut emitted,
+        &mut placements,
         screen
             .grid
             .rows
@@ -616,7 +616,7 @@ fn command_blocks_rendered_for_images(screen: &Screen) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn append_unicode_placeholder_images_from_rows<'a>(
     visible: &mut Vec<VisibleImage>,
-    emitted: &mut HashSet<(u32, u32, usize, u32)>,
+    placements: &mut HashMap<(u32, u32), Option<VirtualImage>>,
     rows: impl Iterator<Item = (usize, &'a Row)>,
     viewport_top: usize,
     viewport_bottom: usize,
@@ -649,46 +649,34 @@ fn append_unicode_placeholder_images_from_rows<'a>(
             if placement.rows != 0 && cell.row >= placement.rows {
                 continue;
             }
-            if cell.row as usize > row_index || cell.col as usize > col {
-                continue;
-            }
-
-            let anchor_row = row_index - cell.row as usize;
-            let anchor_col = col as u32 - cell.col;
-            if !emitted.insert((image_id, placement.placement_id, anchor_row, anchor_col)) {
-                continue;
-            }
-
-            let Some(presentation) = kitty_images.presentation(image_id, now) else {
+            let entry = placements
+                .entry((image_id, placement.placement_id))
+                .or_insert_with(|| {
+                    virtual_image(
+                        kitty_images,
+                        image_id,
+                        placement,
+                        (cell_width, cell_height),
+                        now,
+                    )
+                });
+            let Some(image) = entry else {
                 continue;
             };
-            let image = virtual_source_image(presentation.image, placement);
-            let (display_width, display_height) =
-                virtual_display_size(&image, placement, cell_width, cell_height);
-            if display_width == 0 || display_height == 0 {
-                continue;
-            }
-            let img_rows = display_height.div_ceil(cell_height).max(1) as usize;
-            if anchor_row >= viewport_bottom || anchor_row + img_rows <= viewport_top {
-                continue;
-            }
+            let screen_row = (row_index - viewport_top) as i32;
             visible.push(VisibleImage {
-                image,
-                id: virtual_visible_image_id(
-                    image_id,
-                    presentation.revision,
-                    placement.generation,
-                    placement.placement_id,
-                ),
+                image: image.source.clone(),
+                id: image.id,
                 kitty_image_id: Some(image_id),
-                screen_row: anchor_row as i32 - viewport_top as i32,
-                screen_col: anchor_col,
-                cell_x_offset: placement.cell_x_offset,
-                cell_y_offset: placement.cell_y_offset,
-                display_width,
-                display_height,
+                screen_row: screen_row - cell.row as i32,
+                screen_col: col as i32 - cell.col as i32,
+                clip_cell: Some((screen_row as u32, col as u32)),
+                cell_x_offset: image.layout.x,
+                cell_y_offset: image.layout.y,
+                display_width: image.layout.width,
+                display_height: image.layout.height,
                 frame_index: 0,
-                next_frame_in: presentation.next_frame_in,
+                next_frame_in: image.next_frame_in,
                 z_index: placement.z_index,
             });
         }
@@ -810,40 +798,21 @@ fn color_id_candidates(
     len
 }
 
-fn virtual_display_size(
-    image: &image41::DecodedImage,
-    placement: &image41::kitty::KittyVirtualPlacement,
-    cell_width: u32,
-    cell_height: u32,
-) -> (u32, u32) {
-    match (placement.columns > 0, placement.rows > 0) {
-        (true, true) => (placement.columns * cell_width, placement.rows * cell_height),
-        (true, false) => {
-            let width = placement.columns * cell_width;
-            let height = if image.width > 0 {
-                (image.height as u64 * width as u64 / image.width as u64) as u32
-            } else {
-                image.height
-            };
-            (width, height)
-        }
-        (false, true) => {
-            let height = placement.rows * cell_height;
-            let width = if image.height > 0 {
-                (image.width as u64 * height as u64 / image.height as u64) as u32
-            } else {
-                image.width
-            };
-            (width, height)
-        }
-        (false, false) => (image.width, image.height),
-    }
+struct VirtualImage {
+    source: image41::DecodedImage,
+    id: u64,
+    layout: crate::image::ImageLayout,
+    next_frame_in: Option<std::time::Duration>,
 }
 
-fn virtual_source_image(
-    image: &image41::DecodedImage,
+fn virtual_image(
+    kitty_images: &image41::kitty::KittyImageStore,
+    image_id: u32,
     placement: &image41::kitty::KittyVirtualPlacement,
-) -> image41::DecodedImage {
+    cell_size: (u32, u32),
+    now: Instant,
+) -> Option<VirtualImage> {
+    let presentation = kitty_images.presentation(image_id, now)?;
     let cmd = image41::kitty::KittyCommand {
         src_x: placement.src_x,
         src_y: placement.src_y,
@@ -851,7 +820,26 @@ fn virtual_source_image(
         src_h: placement.src_h,
         ..Default::default()
     };
-    image41::kitty::crop_source_rect(image.clone(), &cmd)
+    let image = presentation.image;
+    let [_, _, width, height] =
+        image41::kitty::source_rect(image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
+    let layout = crate::image::kitty_image_layout(
+        (width, height),
+        (placement.columns, placement.rows),
+        cell_size,
+        (placement.cell_x_offset, placement.cell_y_offset),
+    )?;
+    Some(VirtualImage {
+        source: image41::kitty::crop_source_rect(image.clone(), &cmd),
+        id: virtual_visible_image_id(
+            image_id,
+            presentation.revision,
+            placement.generation,
+            placement.placement_id,
+        ),
+        layout,
+        next_frame_in: presentation.next_frame_in,
+    })
 }
 
 fn virtual_visible_image_id(
@@ -1065,7 +1053,8 @@ mod tests {
             id,
             kitty_image_id: None,
             screen_row,
-            screen_col,
+            screen_col: screen_col as i32,
+            clip_cell: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
             display_width: 1,

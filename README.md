@@ -326,6 +326,11 @@ most 4096 frames. New frames that exceed either limit return `ENOSPC` without ch
 To try terminal-driven playback, run `python3 examples/kitty_animation.py`. The program exits after
 uploading the frames, and the terminal plays three loops.
 
+Sixel and iTerm2 inline transfers default to 32 MiB of payload and 128 MiB of decoded RGBA pixels
+per image. The payload limit covers all parts of an iTerm2 transfer, and the decoded limit covers
+all frames of an animation. Set these limits in `[security.limits]`. Inline animations can contain
+at most 4,096 frames, and placements are limited to 4,096 cells and 32,768 pixels per axis.
+
 ### Input, Selection, and Shell Integration
 
 - Kitty keyboard protocol
@@ -405,6 +410,8 @@ vsync = "auto"
 # drcs_storage_bytes = 262144
 # kitty_graphics_payload_bytes = 33554432
 # kitty_graphics_storage_bytes = 134217728
+# inline_graphics_payload_bytes = 33554432
+# inline_graphics_decoded_bytes = 134217728
 
 [security.scripts.status]
 # Scripts live in ~/.config/term41/scripts/<name>.lua.

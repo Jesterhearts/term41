@@ -20,6 +20,28 @@ pub(in crate::renderer) struct ClipRect {
     pub(in crate::renderer) bottom: f32,
 }
 
+impl ClipRect {
+    pub(in crate::renderer) fn for_image(
+        self,
+        image: &terminal41::VisibleImage,
+        layout: &FrameLayout,
+    ) -> Self {
+        let Some((row, col)) = image.clip_cell else {
+            return self;
+        };
+        let left = layout.gutter_px + col as f32 * layout.cell_w;
+        let right = layout.gutter_px + (col + 1) as f32 * layout.cell_w;
+        let top = terminal_row_y(row, layout);
+        let bottom = terminal_row_y(row + 1, layout);
+        Self {
+            left: self.left.max(left),
+            top: self.top.max(top),
+            right: self.right.min(right),
+            bottom: self.bottom.min(bottom),
+        }
+    }
+}
+
 impl FrameLayout {
     pub(in crate::renderer) fn new(
         fonts: &font41::FontSystem,

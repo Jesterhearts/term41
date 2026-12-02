@@ -98,15 +98,32 @@ impl DecodedImage {
 /// formats, malformed data, or formats whose decoder isn't compiled in.
 ///
 /// PNG and JPEG are always available. GIF and video formats require the
-/// `oxideav` cargo feature.
+/// `oxideav` cargo feature and have a 128 MiB budget for decoded frames.
 pub fn decode_image(data: &[u8]) -> Option<DecodedImage> {
+    decode_image_with_budget(data, None)
+}
+
+/// Decode an image within a budget for all packed RGBA frames.
+pub fn decode_image_bounded(
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<DecodedImage> {
+    decode_image_with_budget(data, Some(max_bytes))
+}
+
+fn decode_image_with_budget(
+    data: &[u8],
+    max_bytes: Option<usize>,
+) -> Option<DecodedImage> {
     let kind = infer::get(data)?;
     match kind.mime_type() {
-        "image/png" => decode_png(data),
-        "image/jpeg" => decode_jpeg(data),
+        "image/png" => decode_png_bounded(data, max_bytes.unwrap_or(usize::MAX)),
+        "image/jpeg" => decode_jpeg_bounded(data, max_bytes.unwrap_or(usize::MAX)),
         #[cfg(feature = "oxideav")]
         "image/gif" | "video/mp4" | "video/webm" | "video/x-matroska" | "video/quicktime"
-        | "video/x-msvideo" => oxideav_decoder::decode(data),
+        | "video/x-msvideo" => {
+            oxideav_decoder::decode(data, max_bytes.unwrap_or(128 * 1024 * 1024))
+        }
         _ => None,
     }
 }
@@ -144,10 +161,8 @@ fn decode_png_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(data));
-    let mut reader = decoder.read_info().ok()?;
-
-    let info = reader.info();
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    let info = decoder.read_header_info().ok()?;
     let width = info.width;
     let height = info.height;
     if kitty::rgba_bytes(width, height)? > max_bytes {
@@ -160,6 +175,7 @@ fn decode_png_bounded(
         return None;
     }
 
+    let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let frame = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..frame.buffer_size()];

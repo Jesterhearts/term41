@@ -152,6 +152,7 @@ fn hook_payload_limit(
     limits: TerminalLimits,
 ) -> Option<usize> {
     match (action, intermediates) {
+        ('q', []) => Some(limits.inline_graphics_payload_bytes),
         ('{', []) => Some(limits.drcs_payload_bytes),
         ('|', []) => Some(limits.decudk_payload_bytes),
         ('q', b"+") => Some(limits.xtgettcap_payload_bytes),
@@ -250,8 +251,13 @@ fn apply_dcs_action(
             report::handle_decrqss(&payload, terminal, &mut effects.host_bytes);
         }
         ParsedDcsAction::Sixel { params, payload } => {
-            let image = image41::sixel::parse_sixel(params, payload);
-            apply::place_sixel_image(terminal, image);
+            if let Some(image) = image41::sixel::parse_sixel(
+                params,
+                &payload,
+                terminal.protocol.limits.inline_graphics_decoded_bytes,
+            ) {
+                apply::place_sixel_image(terminal, image);
+            }
         }
         ParsedDcsAction::AssignUserPreferredSupplementalSet { ps, payload } => {
             if let Some(upss) = charset::parse_upss_assignment(ps, &payload) {

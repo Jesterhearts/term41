@@ -16,6 +16,97 @@ pub fn is_kitty_unicode_placeholder_cell(cell: &str) -> bool {
     cell.starts_with(KITTY_UNICODE_PLACEHOLDER)
 }
 
+const MAX_PLACEMENT_CELLS: u32 = 4096;
+const MAX_PLACEMENT_PIXELS: u32 = 32_768;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ImageLayout {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub rows: u32,
+}
+
+pub(crate) fn image_layout(
+    (width, height): (u32, u32),
+    bounds: (Option<u32>, Option<u32>),
+    preserve_aspect: bool,
+    (cell_width, cell_height): (u32, u32),
+    (x, y): (u32, u32),
+) -> Option<ImageLayout> {
+    if width == 0 || height == 0 || x >= cell_width || y >= cell_height {
+        return None;
+    }
+
+    let (box_width, box_height) = bounds;
+    let (mut fitted_width, mut fitted_height) =
+        (box_width.unwrap_or(width), box_height.unwrap_or(height));
+    if preserve_aspect {
+        let match_width = match bounds {
+            (Some(w), Some(h)) => {
+                Some(u64::from(w) * u64::from(height) <= u64::from(h) * u64::from(width))
+            }
+            (Some(_), None) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        };
+        match match_width {
+            Some(true) => fitted_height = scaled_dimension(height, fitted_width, width)?,
+            Some(false) => fitted_width = scaled_dimension(width, fitted_height, height)?,
+            None => {}
+        }
+    }
+    let area_width = box_width.unwrap_or(fitted_width);
+    let area_height = box_height.unwrap_or(fitted_height);
+    let cols = area_width.div_ceil(cell_width);
+    let rows = area_height.div_ceil(cell_height);
+    if area_width == 0
+        || area_height == 0
+        || area_width > MAX_PLACEMENT_PIXELS
+        || area_height > MAX_PLACEMENT_PIXELS
+        || cols > MAX_PLACEMENT_CELLS
+        || rows > MAX_PLACEMENT_CELLS
+    {
+        return None;
+    }
+    Some(ImageLayout {
+        width: fitted_width,
+        height: fitted_height,
+        x: x.checked_add((area_width - fitted_width) / 2)?,
+        y: y.checked_add((area_height - fitted_height) / 2)?,
+        rows,
+    })
+}
+
+fn scaled_dimension(
+    source: u32,
+    target: u32,
+    other_source: u32,
+) -> Option<u32> {
+    u32::try_from((u64::from(source) * u64::from(target) / u64::from(other_source)).max(1)).ok()
+}
+
+pub(crate) fn kitty_image_layout(
+    source: (u32, u32),
+    (columns, rows): (u32, u32),
+    (cell_width, cell_height): (u32, u32),
+    offsets: (u32, u32),
+) -> Option<ImageLayout> {
+    let width = columns.checked_mul(cell_width)?;
+    let height = rows.checked_mul(cell_height)?;
+    image_layout(
+        source,
+        (
+            (columns != 0).then_some(width),
+            (rows != 0).then_some(height),
+        ),
+        true,
+        (cell_width, cell_height),
+        offsets,
+    )
+}
+
 /// Inline image placed in the terminal grid.
 #[derive(Debug, Clone)]
 pub struct PlacedImage {
@@ -50,6 +141,17 @@ pub struct PlacedImage {
     pub placed_at: Instant,
 }
 
+impl PlacedImage {
+    pub(crate) fn rows_from_anchor(
+        &self,
+        cell_height: u32,
+    ) -> usize {
+        (u64::from(self.cell_y_offset) + u64::from(self.display_height))
+            .div_ceil(u64::from(cell_height))
+            .max(1) as usize
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PlacedImageData {
     Inline(DecodedImage),
@@ -78,7 +180,10 @@ pub struct VisibleImage {
     /// visible terminal portion is drawn.
     pub screen_row: i32,
     /// Column position.
-    pub screen_col: u32,
+    pub screen_col: i32,
+    /// Only draw the portion of this image inside this Unicode placeholder
+    /// cell, given as (screen row, screen column).
+    pub clip_cell: Option<(u32, u32)>,
     /// Pixel offset from the placement cell.
     pub cell_x_offset: u32,
     /// Pixel offset from the placement cell.
@@ -115,8 +220,7 @@ pub(super) fn remove_overlapping(
         if img.col != col {
             return true;
         }
-        let old_rows = img.display_height.div_ceil(cell_height).max(1) as usize;
-        let old_bottom = img.row + old_rows;
+        let old_bottom = img.row + img.rows_from_anchor(cell_height);
         // Keep only if disjoint on rows (half-open intervals).
         old_bottom <= top_row || img.row >= new_bottom
     });
@@ -138,13 +242,29 @@ pub(crate) fn advance_cursor_after_inline_image(
         return;
     }
 
-    for _ in 0..rows {
-        screen.cursor.row += 1;
-        if screen.cursor.row >= viewport.rows {
-            screen::scroll_full_viewport_up(screen, viewport, 1);
-            screen.cursor.row = viewport.rows - 1;
-        } else {
-            screen::ensure_cursor_row_exists(screen, viewport);
+    let rows = rows.min(MAX_PLACEMENT_CELLS);
+    let bottom = viewport.rows - 1;
+    let move_down = rows.min(bottom.saturating_sub(screen.cursor.row));
+    if move_down != 0 {
+        screen.cursor.row += move_down;
+        screen::ensure_cursor_row_exists(screen, viewport);
+    }
+    let scroll = rows - move_down;
+    if scroll != 0 {
+        screen.cursor.row = bottom;
+        // Moving the view and scrolling the page contents are separate
+        // operations when the image reaches the last view of a DEC page.
+        let page_move = screen.page_memory.as_ref().map_or(0, |page| {
+            scroll.min(
+                page.lines_per_page
+                    .saturating_sub(viewport.rows + page.display_top),
+            )
+        });
+        if page_move != 0 {
+            screen::scroll_page_down(screen, viewport, page_move);
+        }
+        if scroll > page_move {
+            screen::scroll_full_viewport_up(screen, viewport, scroll - page_move);
         }
     }
     screen.cursor.col = 0;

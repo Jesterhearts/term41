@@ -367,6 +367,7 @@ pub(super) fn apply_osc_action(
     cell_width: u32,
     cell_height: u32,
     iterm_chunked: &mut image41::iterm::ChunkedTransmission,
+    limits: config41::TerminalLimits,
     next_image_id: &mut u64,
     insert_mode: bool,
 ) {
@@ -411,15 +412,22 @@ pub(super) fn apply_osc_action(
                 .call();
         }
         OscAction::ItermGraphics(data) => {
-            apply_iterm_graphics(
-                iterm_chunked,
-                active,
-                viewport,
-                next_image_id,
-                cell_height,
-                cell_width,
-                &data,
-            );
+            // A full parser buffer may be a truncated OSC. Never append a
+            // partial chunk to an otherwise valid multipart transfer.
+            if data.len() == vtepp::MAX_OSC_LEN {
+                iterm_chunked.cancel();
+            } else {
+                graphics::handle_iterm_graphics(
+                    data.strip_prefix(b"1337;").expect("OSC 1337 prefix"),
+                    iterm_chunked,
+                    active,
+                    viewport,
+                    next_image_id,
+                    cell_height,
+                    cell_width,
+                    limits,
+                );
+            }
         }
     }
 }
@@ -659,26 +667,6 @@ pub(super) fn apply_special_csi(
             PendingApplication::None
         }
     }
-}
-
-pub(super) fn apply_iterm_graphics(
-    chunked: &mut image41::iterm::ChunkedTransmission,
-    active: &mut Screen,
-    viewport: &Viewport,
-    next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
-    data: &[u8],
-) {
-    graphics::handle_iterm_graphics(
-        data.strip_prefix(b"1337;").expect("OSC 1337 prefix"),
-        chunked,
-        active,
-        viewport,
-        next_image_id,
-        cell_height,
-        cell_width,
-    );
 }
 
 pub(super) fn apply_kitty_graphics(

@@ -1,12 +1,24 @@
 //! Sixel rasterizer.
 
-use atoi::FromRadix10;
+use atoi::FromRadix10Checked;
 use palette::Hsla;
 use palette::IntoColor;
 use palette::Srgba;
 use vtepp::Params;
 
 use crate::DecodedImage;
+
+// Bound sparse images as well as the final RGBA buffer.
+const MAX_AXIS: usize = 32_768;
+
+fn checked_size(
+    width: usize,
+    height: usize,
+    max_bytes: usize,
+) -> Option<usize> {
+    let bytes = width.checked_mul(height)?.checked_mul(4)?;
+    (width <= MAX_AXIS && height <= MAX_AXIS && bytes <= max_bytes).then_some(bytes)
+}
 
 struct SixelRow {
     default_color: Srgba<u8>,
@@ -27,8 +39,9 @@ impl SixelRow {
 /// Parse DCS sixel parameters and payload bytes into a static RGBA image.
 pub fn parse_sixel(
     params: Params,
-    string: Vec<u8>,
-) -> DecodedImage {
+    string: &[u8],
+    max_bytes: usize,
+) -> Option<DecodedImage> {
     let mut palette = default_palette();
     let mut palette_entry = 0;
 
@@ -49,12 +62,16 @@ pub fn parse_sixel(
             &mut max_w,
             &string[cursor..],
             transparent,
-        );
+            max_bytes,
+        )?;
     }
 
     let width = max_w as u32;
     let height = rows.len() as u32 * 6;
-    let mut pixels = vec![0u8; max_w * rows.len() * 6 * 4];
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut pixels = vec![0u8; checked_size(max_w, height as usize, max_bytes)?];
 
     for (idy, row) in rows.into_iter().enumerate() {
         let default_color = row.default_color;
@@ -74,7 +91,7 @@ pub fn parse_sixel(
         }
     }
 
-    DecodedImage::single_frame(width, height, pixels)
+    Some(DecodedImage::single_frame(width, height, pixels))
 }
 
 fn process_data(
@@ -84,130 +101,133 @@ fn process_data(
     max_w: &mut usize,
     string: &[u8],
     transparent: bool,
-) -> usize {
+    max_bytes: usize,
+) -> Option<usize> {
+    let height = rows.len().max(1) * 6;
+    let row_color = if transparent {
+        Srgba::new(0, 0, 0, 0)
+    } else {
+        palette[0]
+    };
     match string[0] {
-        byte @ 0x3F..=0x7E => {
+        0x3F..=0x7E | b'!' => {
+            let (byte, count, consumed) = if string[0] == b'!' {
+                let (count, digits) = usize::from_radix_10_checked(&string[1..]);
+                let Some(&byte @ 0x3F..=0x7E) = string.get(1 + digits) else {
+                    return Some(1 + digits);
+                };
+                (byte, count?, 2 + digits)
+            } else {
+                (string[0], 1, 1)
+            };
             if rows.is_empty() {
-                rows.push(SixelRow::new(if transparent {
-                    Srgba::new(0, 0, 0, 0)
-                } else {
-                    palette[0]
-                }));
+                rows.push(SixelRow::new(row_color));
             }
             let row = rows.last_mut().unwrap();
-            write_sixel(row, max_w, byte, 1, palette[*palette_entry]);
-            1
-        }
-        b'"' => 1 + process_raster(rows, max_w, &string[1..]),
-        b'#' => 1 + process_color(palette, palette_entry, &string[1..]),
-        b'!' => {
-            if rows.is_empty() {
-                rows.push(SixelRow::new(if transparent {
-                    Srgba::new(0, 0, 0, 0)
-                } else {
-                    palette[0]
-                }));
+            let end = row.cursor.checked_add(count)?;
+            if end > MAX_AXIS {
+                return None;
             }
-            let row = rows.last_mut().unwrap();
-
-            1 + process_repeat(row, max_w, &string[1..], palette[*palette_entry])
+            let mask = byte - 0x3F;
+            if mask != 0 {
+                let width = (*max_w).max(end);
+                checked_size(width, height, max_bytes)?;
+                *max_w = width;
+                write_sixel(row, end, mask, palette[*palette_entry]);
+            }
+            row.cursor = end;
+            Some(consumed)
         }
+        b'"' => Some(1 + process_raster(max_w, height, &string[1..], max_bytes)?),
+        b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
         b'$' => {
             if let Some(row) = rows.last_mut() {
                 row.cursor = 0;
             }
-            1
+            Some(1)
         }
         b'-' => {
-            rows.push(SixelRow::new(if transparent {
-                Srgba::new(0, 0, 0, 0)
-            } else {
-                palette[0]
-            }));
-
-            1
+            checked_size((*max_w).max(1), (rows.len() + 1) * 6, max_bytes)?;
+            rows.push(SixelRow::new(row_color));
+            Some(1)
         }
-        _ => 1,
+        _ => Some(1),
     }
 }
 
 fn write_sixel(
     row: &mut SixelRow,
-    max_w: &mut usize,
-    byte: u8,
-    count: usize,
+    end_x: usize,
+    mask: u8,
     color: Srgba<u8>,
 ) {
-    let end_x = row.cursor + count;
-    let cursor = row.cursor;
-    row.cursor += count;
-
-    let value = byte - 0x3F;
-    if value == 0 {
-        return;
-    }
-
-    *max_w = (*max_w).max(end_x);
-
     for bit in 0..6 {
-        if value & (1 << bit) == 0 {
+        if mask & (1 << bit) == 0 {
             continue;
         }
 
         if end_x > row.pixels[bit].len() {
             row.pixels[bit].resize(end_x, row.default_color);
         }
-        row.pixels[bit][cursor..end_x].fill(color);
+        row.pixels[bit][row.cursor..end_x].fill(color);
     }
 }
 
 fn process_raster(
-    rows: &mut Vec<SixelRow>,
     max_w: &mut usize,
+    height: usize,
     string: &[u8],
-) -> usize {
+    max_bytes: usize,
+) -> Option<usize> {
     let mut processed = 0;
     if string.is_empty() || string[0] == b'-' {
-        return processed;
+        return Some(processed);
     }
 
-    let (_, end) = usize::from_radix_10(string);
+    let end = string
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
     let string = &string[end..];
     processed += end;
 
     if end == 0 || string.is_empty() || string[0] != b';' {
-        return processed;
+        return Some(processed);
     }
 
     let string = &string[1..];
     processed += 1;
-    let (_, end) = usize::from_radix_10(string);
+    let end = string
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
     let string = &string[end..];
     processed += end;
 
     if end == 0 || string.is_empty() || string[0] != b';' {
-        return processed;
+        return Some(processed);
     }
 
     let string = &string[1..];
     processed += 1;
-    let (ph, end) = usize::from_radix_10(string);
+    let (ph, end) = usize::from_radix_10_checked(string);
     let string = &string[end..];
     processed += end;
 
     if end == 0 || string.is_empty() || string[0] != b';' {
-        return processed;
+        return Some(processed);
     }
 
     let string = &string[1..];
     processed += 1;
-    let (pv, end) = usize::from_radix_10(string);
+    let (pv, end) = usize::from_radix_10_checked(string);
     processed += end;
 
-    *max_w = ph;
-    rows.reserve(pv);
+    let width = (*max_w).max(ph?);
+    checked_size(width, height.max(pv?), max_bytes)?;
+    *max_w = width;
 
-    processed
+    Some(processed)
 }
 
 fn process_color(
@@ -216,7 +236,7 @@ fn process_color(
     string: &[u8],
 ) -> usize {
     let mut processed = 0;
-    let (pc, end) = usize::from_radix_10(string);
+    let (pc, end) = usize::from_radix_10_checked(string);
     let string = &string[end..];
     processed += end;
 
@@ -224,14 +244,14 @@ fn process_color(
         return processed;
     }
 
-    *palette_entry = pc.min(255);
+    *palette_entry = pc.unwrap_or(255).min(255);
     if string.is_empty() || string[0] != b';' {
         return processed;
     }
 
     let string = &string[1..];
     processed += 1;
-    let (pu, end) = usize::from_radix_10(string);
+    let (pu, end) = usize::from_radix_10_checked(string);
     let string = &string[end..];
     processed += end;
 
@@ -241,7 +261,7 @@ fn process_color(
 
     let string = &string[1..];
     processed += 1;
-    let (px, end) = usize::from_radix_10(string);
+    let (px, end) = usize::from_radix_10_checked(string);
     let string = &string[end..];
     processed += end;
 
@@ -251,7 +271,7 @@ fn process_color(
 
     let string = &string[1..];
     processed += 1;
-    let (py, end) = usize::from_radix_10(string);
+    let (py, end) = usize::from_radix_10_checked(string);
     let string = &string[end..];
     processed += end;
 
@@ -261,21 +281,24 @@ fn process_color(
 
     let string = &string[1..];
     processed += 1;
-    let (pz, end) = usize::from_radix_10(string);
+    let (pz, end) = usize::from_radix_10_checked(string);
     processed += end;
 
+    let (Some(pu), Some(px), Some(py), Some(pz)) = (pu, px, py, pz) else {
+        return processed;
+    };
     let rgb = match pu {
         2 => Srgba::new(
-            (px * 255 / 100) as u8,
-            (py * 255 / 100) as u8,
-            (pz * 255 / 100) as u8,
+            (px.min(100) * 255 / 100) as u8,
+            (py.min(100) * 255 / 100) as u8,
+            (pz.min(100) * 255 / 100) as u8,
             255,
         ),
         1 => {
             let hsl = Hsla::new(
-                (px as isize - 120).rem_euclid(360) as f32,
-                pz as f32 / 100.0,
-                py as f32 / 100.0,
+                ((px % 360 + 240) % 360) as f32,
+                pz.min(100) as f32 / 100.0,
+                py.min(100) as f32 / 100.0,
                 1.0,
             );
             let rgb: Srgba = hsl.into_color();
@@ -287,24 +310,6 @@ fn process_color(
     palette[*palette_entry] = rgb;
 
     processed
-}
-
-fn process_repeat(
-    row: &mut SixelRow,
-    max_w: &mut usize,
-    string: &[u8],
-    color: Srgba<u8>,
-) -> usize {
-    let (repeat, end) = usize::from_radix_10(string);
-    let string = &string[end..];
-
-    if string.is_empty() || !(0x3F..=0x7Eu8).contains(&string[0]) {
-        return end;
-    }
-
-    write_sixel(row, max_w, string[0], repeat, color);
-
-    end + 1
 }
 
 /// Initialize the default VT340 16-color palette.

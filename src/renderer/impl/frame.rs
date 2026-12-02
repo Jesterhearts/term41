@@ -215,6 +215,7 @@ pub(super) fn build_image_geometry(
 
     for (draw_index, vis) in ordered_images.into_iter().enumerate() {
         let z = image_vertex_z(draw_index, draw_count);
+        let clip = content_clip.for_image(vis, layout);
         let entry = match renderer.image_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
@@ -267,7 +268,7 @@ pub(super) fn build_image_geometry(
                     v1,
                     z,
                 },
-                content_clip,
+                clip,
             ) else {
                 continue;
             };

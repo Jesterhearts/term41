@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use oxideav_core::Decoder;
+use oxideav_core::DecoderLimits;
 use oxideav_core::Demuxer;
 use oxideav_core::Error;
 use oxideav_core::MediaType;
@@ -41,6 +42,12 @@ pub struct FrameReader {
     last_delay: Duration,
     flushed: bool,
     failed: bool,
+    budget: Option<FrameBudget>,
+}
+
+struct FrameBudget {
+    bytes_left: usize,
+    frames_left: usize,
 }
 
 #[derive(Default)]
@@ -56,16 +63,15 @@ struct Picture {
 
 impl FrameReader {
     pub fn open(data: Vec<u8>) -> Option<Self> {
-        Self::open_shared(data.into())
-    }
-
-    fn open_shared(data: Arc<[u8]>) -> Option<Self> {
-        Self::from_source(data)
+        Self::from_source(data.into(), None)
             .inspect_err(|e| log::warn!("media open: {e}"))
             .ok()
     }
 
-    fn from_source(source: Arc<[u8]>) -> oxideav_core::Result<Self> {
+    fn from_source(
+        source: Arc<[u8]>,
+        budget: Option<FrameBudget>,
+    ) -> oxideav_core::Result<Self> {
         let mut cursor = Cursor::new(source.clone());
         let format = CONTEXT.containers.probe_input(&mut cursor, None)?;
         let demuxer =
@@ -77,11 +83,23 @@ impl FrameReader {
             .iter()
             .filter(|s| s.params.media_type == MediaType::Video)
             .find_map(|s| {
+                let mut stream = s.clone();
+                if let Some(budget) = &budget {
+                    if let Some((w, h)) = stream.params.width.zip(stream.params.height)
+                        && crate::kitty::rgba_bytes(w, h)? > budget.bytes_left
+                    {
+                        return None;
+                    }
+                    let limits = DecoderLimits::default()
+                        .with_max_pixels_per_frame((budget.bytes_left / 4) as u64)
+                        .with_max_alloc_bytes_per_frame(budget.bytes_left as u64);
+                    stream.params = stream.params.with_limits(limits);
+                }
                 CONTEXT
                     .codecs
-                    .first_decoder(&s.params)
+                    .first_decoder(&stream.params)
                     .ok()
-                    .map(|d| (s.clone(), d))
+                    .map(|d| (stream, d))
             })
             .ok_or_else(|| Error::unsupported("no decodable video stream"))?;
         let params_watch = OutputParamsWatch::new();
@@ -99,6 +117,7 @@ impl FrameReader {
             last_delay: DEFAULT_DELAY,
             flushed: false,
             failed: false,
+            budget,
         };
         // In-band codec headers may establish the displayed dimensions only
         // when the first picture is decoded. Keep that picture for the caller.
@@ -116,6 +135,19 @@ impl FrameReader {
     ) -> oxideav_core::Result<Picture> {
         self.params_watch
             .observe(&*self.decoder, &mut self.stream.params);
+        if let Some(budget) = &mut self.budget {
+            let (width, height) = self
+                .stream
+                .params
+                .width
+                .zip(self.stream.params.height)
+                .ok_or_else(|| Error::invalid("video dimensions are unknown"))?;
+            let bytes = crate::kitty::rgba_bytes(width, height)
+                .filter(|&bytes| bytes <= budget.bytes_left && budget.frames_left > 0)
+                .ok_or_else(|| Error::resource_exhausted("inline image frame budget exceeded"))?;
+            budget.bytes_left -= bytes;
+            budget.frames_left -= 1;
+        }
         let index = frame
             .pts
             .and_then(|pts| self.timing.iter().position(|t| t.pts == Some(pts)))
@@ -235,7 +267,7 @@ impl FrameReader {
     /// Reopen the shared bytes: not every container supports seeking, and
     /// GIF disposal state must start fresh on each pass.
     pub fn seek_to_start(&mut self) -> bool {
-        let Ok(reader) = Self::from_source(self.source.clone()) else {
+        let Ok(reader) = Self::from_source(self.source.clone(), None) else {
             return false;
         };
         *self = reader;
@@ -255,14 +287,32 @@ fn duration_from_timebase(
     Duration::from_nanos(tb.rescale(units, TimeBase::NANOS) as u64)
 }
 
-/// Collect all frames for an inline image.
-pub fn decode(data: &[u8]) -> Option<DecodedImage> {
-    let mut reader = FrameReader::open_shared(data.into())?;
+/// Collect frames for an inline image. Keep playable frames after a decode
+/// error, but reject the transfer if it exceeds a resource budget.
+pub fn decode(
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<DecodedImage> {
+    let budget = FrameBudget {
+        bytes_left: max_bytes,
+        // Small frames can still exhaust memory and make playback scans
+        // expensive.
+        frames_left: 4096,
+    };
+    let mut reader = FrameReader::from_source(data.into(), Some(budget)).ok()?;
     let width = reader.width;
     let height = reader.height;
     let mut frames: Vec<Frame> = Vec::new();
-    while let Some((pixels, delay)) = reader.next_frame() {
-        frames.push(Frame { pixels, delay });
+    loop {
+        match reader.timed_frame() {
+            Ok(Some((pixels, delay))) => frames.push(Frame { pixels, delay }),
+            Ok(None) => break,
+            Err(Error::ResourceExhausted(_)) => return None,
+            Err(error) => {
+                log::warn!("media decode: {error}");
+                break;
+            }
+        }
     }
     if frames.is_empty() {
         return None;
@@ -322,6 +372,17 @@ mod tests {
     }
 
     #[test]
+    fn gif_frame_bytes_count_toward_a_single_budget() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(TWO_FRAME_GIF_B64)
+            .unwrap();
+        assert!(decode(&bytes, 7).is_none());
+        assert!(decode(&bytes, 15).is_none());
+        assert_eq!(decode(&bytes, 16).unwrap().frames.len(), 2);
+    }
+
+    #[test]
     fn corrupt_gif_packet_does_not_hide_surrounding_frames() {
         use base64::Engine;
         let mut bytes = base64::engine::general_purpose::STANDARD
@@ -351,12 +412,12 @@ mod tests {
 
     #[test]
     fn rejects_garbage_bytes() {
-        assert!(decode(b"this is not a valid image file").is_none());
+        assert!(decode(b"this is not a valid image file", 128).is_none());
     }
 
     #[test]
     fn rejects_empty_bytes() {
-        assert!(decode(&[]).is_none());
+        assert!(decode(&[], 128).is_none());
     }
 
     #[test]

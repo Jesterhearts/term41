@@ -691,7 +691,7 @@ impl RenderHost {
             );
             let startup_snapshot_size = self.startup_snapshot_size();
             if let Some(renderer) = self.renderer.as_mut() {
-                renderer.set_background(
+                renderer.replace_background(
                     Some(&path),
                     self.config.background_opacity,
                     startup_snapshot_size,
@@ -729,7 +729,7 @@ impl RenderHost {
         );
         let startup_snapshot_size = self.startup_snapshot_size();
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.set_background(
+            renderer.replace_background(
                 Some(&path),
                 self.config.background_opacity,
                 startup_snapshot_size,
@@ -1107,6 +1107,9 @@ impl RenderHost {
             self.last_rendered_tab_id,
             snap.synchronized_update_active,
             snap.reset_cached_rows,
+            self.renderer
+                .as_ref()
+                .is_some_and(Renderer::terminal_layer_needs_repaint),
         );
 
         let tab_titles: Vec<_> = if self.tab_bar_visible() {

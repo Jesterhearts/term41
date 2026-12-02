@@ -39,6 +39,7 @@ use crate::renderer::compute_gutter_width;
 use crate::renderer::grid::resize_tab_to_grid;
 use crate::renderer::gutter_popup_origin;
 use crate::renderer::r#impl::CURSOR_BLINK_HALF_PERIOD;
+use crate::renderer::r#impl::ClipRect;
 use crate::renderer::r#impl::FAILURE;
 use crate::renderer::r#impl::FrameLayout;
 use crate::renderer::r#impl::RUNNING;
@@ -1207,8 +1208,7 @@ fn paint_cached_background(
         buffer,
         width,
         height,
-        0,
-        0,
+        [0, 0, width as i32, height as i32],
         dst_x,
         dst_y,
         dst_w,
@@ -1227,6 +1227,12 @@ fn paint_visible_images(
     layout: &FrameLayout,
     gutter_w: i32,
 ) {
+    let content_clip = ClipRect {
+        left: gutter_w as f32,
+        top: layout.tab_bar_h,
+        right: width as f32,
+        bottom: height as f32,
+    };
     for image in visible_images {
         let Some(frame) = image.image.frames.get(image.frame_index) else {
             continue;
@@ -1247,12 +1253,12 @@ fn paint_visible_images(
             + layout.block_y_offset
             + image.cell_y_offset as f32)
             .round() as i32;
+        let clip = content_clip.for_image(image, layout);
         blit_scaled_rgba(
             buffer,
             width,
             height,
-            gutter_w,
-            layout.tab_bar_h.round() as i32,
+            [clip.left, clip.top, clip.right, clip.bottom].map(|edge| edge.round() as i32),
             dst_x,
             dst_y,
             image.display_width as i32,
@@ -1268,8 +1274,7 @@ fn blit_scaled_rgba(
     buffer: &mut [u32],
     width: usize,
     height: usize,
-    clip_left: i32,
-    clip_top: i32,
+    [clip_left, clip_top, clip_right, clip_bottom]: [i32; 4],
     dst_x: i32,
     dst_y: i32,
     dst_w: i32,
@@ -1288,8 +1293,16 @@ fn blit_scaled_rgba(
 
     let min_x = dst_x.max(clip_left).max(0) as usize;
     let min_y = dst_y.max(clip_top).max(0) as usize;
-    let max_x = (dst_x + dst_w).min(width as i32).max(0) as usize;
-    let max_y = (dst_y + dst_h).min(height as i32).max(0) as usize;
+    let max_x = dst_x
+        .saturating_add(dst_w)
+        .min(clip_right)
+        .min(width as i32)
+        .max(0) as usize;
+    let max_y = dst_y
+        .saturating_add(dst_h)
+        .min(clip_bottom)
+        .min(height as i32)
+        .max(0) as usize;
     if min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -1732,7 +1745,7 @@ mod tests {
     fn scaled_rgba_blit_clips_negative_destination() {
         let mut buffer = vec![0x000000; 4];
         let pixels = vec![255, 0, 0, 255];
-        blit_scaled_rgba(&mut buffer, 2, 2, 0, 0, -1, -1, 2, 2, 1, 1, &pixels);
+        blit_scaled_rgba(&mut buffer, 2, 2, [0, 0, 2, 2], -1, -1, 2, 2, 1, 1, &pixels);
 
         assert_eq!(buffer[0], 0xff0000);
         assert_eq!(buffer[1], 0x000000);
@@ -1744,7 +1757,7 @@ mod tests {
     fn scaled_rgba_blit_respects_content_clip() {
         let mut buffer = vec![0x000000; 4];
         let pixels = vec![255, 0, 0, 255];
-        blit_scaled_rgba(&mut buffer, 2, 2, 0, 1, 0, 0, 2, 2, 1, 1, &pixels);
+        blit_scaled_rgba(&mut buffer, 2, 2, [0, 1, 2, 2], 0, 0, 2, 2, 1, 1, &pixels);
 
         assert_eq!(buffer[0], 0x000000);
         assert_eq!(buffer[1], 0x000000);
@@ -1756,7 +1769,7 @@ mod tests {
     fn scaled_rgba_blit_alpha_blends_over_existing_pixel() {
         let mut buffer = vec![0x0000ff];
         let pixels = vec![255, 0, 0, 128];
-        blit_scaled_rgba(&mut buffer, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, &pixels);
+        blit_scaled_rgba(&mut buffer, 1, 1, [0, 0, 1, 1], 0, 0, 1, 1, 1, 1, &pixels);
 
         assert_eq!(buffer[0], 0x80007f);
     }
@@ -1802,6 +1815,42 @@ mod tests {
             assert_eq!(buffer[0], expected);
             assert_eq!(next_startup_redraw_delay(&frame, now).is_some(), animating);
         }
+    }
+
+    #[test]
+    fn kitty_placeholder_draws_only_its_piece_inside_its_cell() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(
+            concat!(
+                "\x1b_Ga=T,i=42,f=32,s=2,v=1,U=1,c=4,r=1;/wAA/wAA//8=\x1b\\",
+                "\x1b[38;5;42m\u{10EEEE}\u{0305}\u{030E}\x1b[39m",
+            )
+            .as_bytes(),
+        );
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            terminal_y_offset: 0.0,
+            block_y_offset: 0.0,
+        };
+        let images: Vec<_> = terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .collect();
+        let mut buffer = [0u32; 16 * 32];
+        paint_visible_images(&mut buffer, 16, 32, &images, &layout, 0);
+        assert_eq!(buffer[7], 0x0000ff);
+        assert_eq!(buffer[8], 0);
+        assert_eq!(buffer[16 * 16], 0);
     }
 
     #[test]

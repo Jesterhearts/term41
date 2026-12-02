@@ -444,19 +444,8 @@ pub fn crop_source_rect(
     image: DecodedImage,
     cmd: &KittyCommand,
 ) -> DecodedImage {
-    let src_x = cmd.src_x.min(image.width);
-    let src_y = cmd.src_y.min(image.height);
-    let src_w = if cmd.src_w == 0 {
-        image.width - src_x
-    } else {
-        cmd.src_w.min(image.width - src_x)
-    };
-    let src_h = if cmd.src_h == 0 {
-        image.height - src_y
-    } else {
-        cmd.src_h.min(image.height - src_y)
-    };
-
+    let [src_x, src_y, src_w, src_h] =
+        source_rect(&image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
     if src_x == 0 && src_y == 0 && src_w == image.width && src_h == image.height {
         return image;
     }
@@ -471,6 +460,31 @@ pub fn crop_source_rect(
     }
 
     DecodedImage::single_frame(src_w, src_h, pixels)
+}
+
+/// Intersect a Kitty source rectangle with the image dimensions.
+pub fn source_rect(
+    image: &DecodedImage,
+    [x, y, width, height]: [u32; 4],
+) -> [u32; 4] {
+    let x = x.min(image.width);
+    let y = y.min(image.height);
+    let remaining_width = image.width - x;
+    let remaining_height = image.height - y;
+    [
+        x,
+        y,
+        if width == 0 {
+            remaining_width
+        } else {
+            width.min(remaining_width)
+        },
+        if height == 0 {
+            remaining_height
+        } else {
+            height.min(remaining_height)
+        },
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -568,8 +582,13 @@ impl KittyImageStore {
         if cmd.image_number == 0 {
             return 0;
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = loop {
+            let candidate = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            if !self.images.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         self.number_to_id.insert(cmd.image_number, id);
         id
     }
@@ -1035,6 +1054,19 @@ mod tests {
 
         assert_ne!(first, second);
         assert_eq!(store.resolve_existing_id(&cmd), Some(second));
+    }
+
+    #[test]
+    fn image_number_transmission_skips_occupied_explicit_ids() {
+        let mut store = KittyImageStore::new();
+        let image = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        store.store(1, image.clone(), 12).unwrap();
+        store.store(2, image, 12).unwrap();
+        let id = store.resolve_transmission_id(&KittyCommand {
+            image_number: 19,
+            ..Default::default()
+        });
+        assert_eq!(id, 3);
     }
 
     #[test]

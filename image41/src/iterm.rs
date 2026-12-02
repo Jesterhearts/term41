@@ -22,8 +22,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use crate::DecodedImage;
-use crate::decode_image;
+const MAX_HEADER_BYTES: usize = 4096;
 
 /// A `width=` / `height=` value. iTerm2 distinguishes the unit by suffix:
 /// bare digits = cells, `px` suffix = pixels, `%` suffix = viewport fraction,
@@ -48,14 +47,15 @@ impl Dimension {
         self,
         cell: u32,
         viewport_px: u32,
-        fallback: u32,
-    ) -> u32 {
-        match self {
-            Dimension::Auto => fallback,
-            Dimension::Cells(n) => n.saturating_mul(cell),
+    ) -> Option<u32> {
+        Some(match self {
+            Dimension::Auto => return None,
+            Dimension::Cells(n) => n.checked_mul(cell)?,
             Dimension::Pixels(n) => n,
-            Dimension::Percent(n) => ((viewport_px as u64 * n as u64) / 100) as u32,
-        }
+            Dimension::Percent(n) => {
+                u32::try_from(u64::from(viewport_px) * u64::from(n) / 100).ok()?
+            }
+        })
     }
 }
 
@@ -100,13 +100,22 @@ impl Default for ItermCommand {
 
 /// Attempt to parse a `File=<args>:<base64>` OSC 1337 payload. Returns
 /// `None` when the prefix doesn't match or base64 decode fails.
-pub fn parse_file(rest: &[u8]) -> Option<ItermCommand> {
+pub fn parse_file(
+    rest: &[u8],
+    max_payload_bytes: usize,
+) -> Option<ItermCommand> {
     let body = rest.strip_prefix(b"File=")?;
     let colon = body.iter().position(|&b| b == b':')?;
     let (args, tail) = body.split_at(colon);
     let b64 = &tail[1..];
+    if args.len() > MAX_HEADER_BYTES || b64.len() > max_payload_bytes {
+        return None;
+    }
 
     let mut cmd = parse_args(args);
+    if !cmd.inline {
+        return None;
+    }
     cmd.payload = decode_base64(b64)?;
     Some(cmd)
 }
@@ -115,7 +124,7 @@ pub fn parse_file(rest: &[u8]) -> Option<ItermCommand> {
 /// empty; the caller drives the chunk accumulator.
 pub fn parse_multipart_start(rest: &[u8]) -> Option<ItermCommand> {
     let args = rest.strip_prefix(b"MultipartFile=")?;
-    Some(parse_args(args))
+    (args.len() <= MAX_HEADER_BYTES).then(|| parse_args(args))
 }
 
 /// Return the base64 body of a `FilePart=<base64>` payload, if the prefix
@@ -212,14 +221,6 @@ fn decode_base64(s: &[u8]) -> Option<Vec<u8>> {
     BASE64.decode(&filtered).ok()
 }
 
-/// Decode an iTerm2 image payload into a [`DecodedImage`]. PNG and JPEG are
-/// always supported; with the `oxideav` cargo feature animated GIF is
-/// recognized as well. Other raster formats return `None` and the caller
-/// silently drops the image.
-pub fn decode_payload(data: &[u8]) -> Option<DecodedImage> {
-    decode_image(data)
-}
-
 /// Accumulator for a `MultipartFile` → `FilePart*` → `FileEnd` sequence.
 ///
 /// Base64 text is buffered as received and decoded once at `finish`: decoding
@@ -243,8 +244,12 @@ impl ChunkedTransmission {
         &mut self,
         header: ItermCommand,
     ) {
-        self.header = Some(header);
-        self.b64_buf.clear();
+        self.cancel();
+        self.header = header.inline.then_some(header);
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::default();
     }
 
     /// Append a `FilePart=` chunk. Drops silently if no `MultipartFile` is
@@ -252,18 +257,29 @@ impl ChunkedTransmission {
     pub fn push(
         &mut self,
         b64_chunk: &[u8],
+        max_payload_bytes: usize,
     ) {
         if self.header.is_some() {
-            self.b64_buf.extend_from_slice(b64_chunk);
+            if b64_chunk.len() > max_payload_bytes.saturating_sub(self.b64_buf.len()) {
+                self.cancel();
+            } else {
+                self.b64_buf.extend_from_slice(b64_chunk);
+            }
         }
     }
 
     /// Finalize the accumulator into a command with a decoded payload.
     /// Returns `None` when no transmission was in progress or the
     /// accumulated base64 is malformed.
-    pub fn finish(&mut self) -> Option<ItermCommand> {
+    pub fn finish(
+        &mut self,
+        max_payload_bytes: usize,
+    ) -> Option<ItermCommand> {
         let mut cmd = self.header.take()?;
         let buf = std::mem::take(&mut self.b64_buf);
+        if buf.len() > max_payload_bytes {
+            return None;
+        }
         cmd.payload = decode_base64(&buf)?;
         Some(cmd)
     }
@@ -272,6 +288,9 @@ impl ChunkedTransmission {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode_image;
+
+    const PAYLOAD_LIMIT: usize = 128;
 
     /// 1×1 red PNG (8-bit RGBA), base64-encoded. Built by hand to keep the
     /// test fixture self-contained — any corruption would make `decode_png`
@@ -284,21 +303,30 @@ mod tests {
     fn parse_file_extracts_inline_flag_and_payload() {
         let mut bytes = b"File=inline=1:".to_vec();
         bytes.extend_from_slice(RED_PIXEL_PNG_B64.as_bytes());
-        let cmd = parse_file(&bytes).expect("parse ok");
+        let cmd = parse_file(&bytes, PAYLOAD_LIMIT).expect("parse ok");
         assert!(cmd.inline);
         assert!(!cmd.payload.is_empty());
     }
 
     #[test]
     fn parse_file_rejects_missing_prefix() {
-        let res = parse_file(b"Multipart=foo:AAAA");
+        let res = parse_file(b"Multipart=foo:AAAA", PAYLOAD_LIMIT);
         assert!(res.is_none());
     }
 
     #[test]
     fn parse_file_rejects_missing_colon() {
-        let res = parse_file(b"File=inline=1");
+        let res = parse_file(b"File=inline=1", PAYLOAD_LIMIT);
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn download_only_transfers_are_ignored() {
+        assert!(parse_file(b"File=inline=0:AAAA", PAYLOAD_LIMIT).is_none());
+        let mut chunks = ChunkedTransmission::new();
+        chunks.begin(parse_multipart_start(b"MultipartFile=inline=0").unwrap());
+        chunks.push(b"AAAA", PAYLOAD_LIMIT);
+        assert!(chunks.finish(PAYLOAD_LIMIT).is_none());
     }
 
     #[test]
@@ -306,7 +334,7 @@ mod tests {
         // "hello" -> "aGVsbG8="
         let mut bytes = b"File=name=aGVsbG8=;inline=1:".to_vec();
         bytes.extend_from_slice(RED_PIXEL_PNG_B64.as_bytes());
-        let cmd = parse_file(&bytes).expect("parse ok");
+        let cmd = parse_file(&bytes, PAYLOAD_LIMIT).expect("parse ok");
         assert_eq!(cmd.name.as_deref(), Some("hello"));
         assert!(cmd.inline);
     }
@@ -315,7 +343,7 @@ mod tests {
     fn parse_file_reads_dimensions() {
         let mut bytes = b"File=width=10;height=5px;inline=1:".to_vec();
         bytes.extend_from_slice(RED_PIXEL_PNG_B64.as_bytes());
-        let cmd = parse_file(&bytes).expect("parse ok");
+        let cmd = parse_file(&bytes, PAYLOAD_LIMIT).expect("parse ok");
         assert_eq!(cmd.width, Dimension::Cells(10));
         assert_eq!(cmd.height, Dimension::Pixels(5));
     }
@@ -335,7 +363,7 @@ mod tests {
     fn parse_file_ignores_unknown_keys() {
         let mut bytes = b"File=type=image/png;size=1234;inline=1:".to_vec();
         bytes.extend_from_slice(RED_PIXEL_PNG_B64.as_bytes());
-        let cmd = parse_file(&bytes).expect("parse ok");
+        let cmd = parse_file(&bytes, PAYLOAD_LIMIT).expect("parse ok");
         assert!(cmd.inline);
     }
 
@@ -349,10 +377,11 @@ mod tests {
     #[test]
     fn dimension_resolves_to_pixels() {
         // cell=10, viewport=1000
-        assert_eq!(Dimension::Auto.to_pixels(10, 1000, 80), 80);
-        assert_eq!(Dimension::Cells(5).to_pixels(10, 1000, 80), 50);
-        assert_eq!(Dimension::Pixels(200).to_pixels(10, 1000, 80), 200);
-        assert_eq!(Dimension::Percent(25).to_pixels(10, 1000, 80), 250);
+        assert_eq!(Dimension::Auto.to_pixels(10, 1000), None);
+        assert_eq!(Dimension::Cells(5).to_pixels(10, 1000), Some(50));
+        assert_eq!(Dimension::Pixels(200).to_pixels(10, 1000), Some(200));
+        assert_eq!(Dimension::Percent(25).to_pixels(10, 1000), Some(250));
+        assert_eq!(Dimension::Percent(u32::MAX).to_pixels(10, 1000), None);
     }
 
     #[test]
@@ -365,11 +394,17 @@ mod tests {
         // Split the base64 at an arbitrary non-aligned boundary to prove
         // cross-chunk concatenation works before decode.
         let (a, b) = RED_PIXEL_PNG_B64.split_at(37);
-        chunks.push(parse_file_part(&[b"FilePart=", a.as_bytes()].concat()).unwrap());
-        chunks.push(parse_file_part(&[b"FilePart=", b.as_bytes()].concat()).unwrap());
+        chunks.push(
+            parse_file_part(&[b"FilePart=", a.as_bytes()].concat()).unwrap(),
+            PAYLOAD_LIMIT,
+        );
+        chunks.push(
+            parse_file_part(&[b"FilePart=", b.as_bytes()].concat()).unwrap(),
+            PAYLOAD_LIMIT,
+        );
         assert!(is_file_end(b"FileEnd"));
 
-        let cmd = chunks.finish().expect("finish ok");
+        let cmd = chunks.finish(PAYLOAD_LIMIT).expect("finish ok");
         assert!(cmd.inline);
         assert_eq!(cmd.width, Dimension::Cells(10));
         // The payload is the decoded PNG file — not empty and begins with
@@ -383,8 +418,8 @@ mod tests {
     #[test]
     fn multipart_finish_without_begin_returns_none() {
         let mut chunks = ChunkedTransmission::new();
-        chunks.push(b"anything");
-        assert!(chunks.finish().is_none());
+        chunks.push(b"anything", PAYLOAD_LIMIT);
+        assert!(chunks.finish(PAYLOAD_LIMIT).is_none());
     }
 
     #[test]
@@ -396,12 +431,12 @@ mod tests {
     #[test]
     fn decode_payload_accepts_png() {
         let bytes = BASE64.decode(RED_PIXEL_PNG_B64).unwrap();
-        let img = decode_payload(&bytes).expect("decode ok");
+        let img = decode_image(&bytes).expect("decode ok");
         assert_eq!((img.width, img.height), (1, 1));
     }
 
     #[test]
     fn decode_payload_rejects_garbage() {
-        assert!(decode_payload(b"not an image").is_none());
+        assert!(decode_image(b"not an image").is_none());
     }
 }

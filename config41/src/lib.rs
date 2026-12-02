@@ -381,6 +381,8 @@ xtgettcap_payload_bytes = 2048
 drcs_storage_bytes = 524288
 kitty_graphics_payload_bytes = 65536
 kitty_graphics_storage_bytes = 1048576
+inline_graphics_payload_bytes = 32768
+inline_graphics_decoded_bytes = 65536
 "#,
         );
         assert_eq!(cfg.limits.macro_storage_bytes, 8192);
@@ -392,6 +394,8 @@ kitty_graphics_storage_bytes = 1048576
         assert_eq!(cfg.limits.drcs_storage_bytes, 524288);
         assert_eq!(cfg.limits.kitty_graphics_payload_bytes, 65536);
         assert_eq!(cfg.limits.kitty_graphics_storage_bytes, 1048576);
+        assert_eq!(cfg.limits.inline_graphics_payload_bytes, 32768);
+        assert_eq!(cfg.limits.inline_graphics_decoded_bytes, 65536);
     }
 
     #[test]

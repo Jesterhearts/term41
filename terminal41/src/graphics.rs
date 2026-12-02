@@ -445,7 +445,13 @@ pub(crate) fn apply_kitty_file_request(
                 return;
             }
             if cmd.virtual_placement {
-                match store_kitty_virtual_placement(store, &cmd, id) {
+                match store_kitty_virtual_placement(
+                    store,
+                    screen,
+                    &cmd,
+                    id,
+                    (cell_width, cell_height),
+                ) {
                     Ok(()) => {
                         send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output)
                     }
@@ -505,7 +511,7 @@ fn place_kitty_image(
     image: image41::DecodedImage,
     cmd: &image41::kitty::KittyCommand,
     kitty_image_id: u32,
-    store: &image41::kitty::KittyImageStore,
+    store: &mut image41::kitty::KittyImageStore,
     screen: &mut Screen,
     viewport: &Viewport,
     next_image_id: &mut u64,
@@ -534,7 +540,7 @@ fn place_kitty_image_at(
     image: image41::DecodedImage,
     cmd: &image41::kitty::KittyCommand,
     kitty_image_id: u32,
-    store: &image41::kitty::KittyImageStore,
+    store: &mut image41::kitty::KittyImageStore,
     screen: &mut Screen,
     viewport: &Viewport,
     next_image_id: &mut u64,
@@ -548,45 +554,32 @@ fn place_kitty_image_at(
         return Err("EINVAL");
     }
 
-    let image = image41::kitty::crop_source_rect(image, cmd);
-
-    let id = *next_image_id;
-    *next_image_id += 1;
-
-    let (display_width, display_height) = match (cmd.columns > 0, cmd.rows > 0) {
-        (true, true) => (cmd.columns * cell_width, cmd.rows * cell_height),
-        (true, false) => {
-            let w = cmd.columns * cell_width;
-            let h = if image.width > 0 {
-                (image.height as u64 * w as u64 / image.width as u64) as u32
-            } else {
-                image.height
-            };
-            (w, h)
-        }
-        (false, true) => {
-            let h = cmd.rows * cell_height;
-            let w = if image.height > 0 {
-                (image.width as u64 * h as u64 / image.height as u64) as u32
-            } else {
-                image.width
-            };
-            (w, h)
-        }
-        (false, false) => (image.width, image.height),
-    };
-
-    let image_rows = display_height.div_ceil(cell_height);
+    let source_rect = [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h];
+    let [_, _, width, height] = image41::kitty::source_rect(&image, source_rect);
+    let layout = crate::image::kitty_image_layout(
+        (width, height),
+        (cmd.columns, cmd.rows),
+        (cell_width, cell_height),
+        (cmd.cell_x_offset, cmd.cell_y_offset),
+    )
+    .ok_or("EINVAL")?;
 
     let image = if kitty_image_id == 0 {
-        crate::image::PlacedImageData::Inline(image)
+        crate::image::PlacedImageData::Inline(image41::kitty::crop_source_rect(image, cmd))
     } else {
         crate::image::PlacedImageData::Kitty {
             generation: store.image_generation(kitty_image_id),
-            source_rect: [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h],
+            source_rect,
         }
     };
 
+    if kitty_image_id != 0 && cmd.placement_id != 0 {
+        remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
+        store.remove_virtual_placements(kitty_image_id, Some(cmd.placement_id));
+    }
+
+    let id = *next_image_id;
+    *next_image_id += 1;
     screen.images.insert(
         id,
         PlacedImage {
@@ -597,10 +590,10 @@ fn place_kitty_image_at(
                 .then_some(cmd.placement_id),
             row,
             col,
-            display_width,
-            display_height,
-            cell_x_offset: cmd.cell_x_offset,
-            cell_y_offset: cmd.cell_y_offset,
+            display_width: layout.width,
+            display_height: layout.height,
+            cell_x_offset: layout.x,
+            cell_y_offset: layout.y,
             z_index: cmd.z_index,
             placed_at: Instant::now(),
         },
@@ -608,7 +601,7 @@ fn place_kitty_image_at(
 
     if move_cursor && screen::active_row_index(screen, viewport) == row && screen.cursor.col == col
     {
-        crate::image::advance_cursor_after_inline_image(screen, viewport, image_rows);
+        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows);
     }
 
     Ok(())
@@ -616,17 +609,43 @@ fn place_kitty_image_at(
 
 fn store_kitty_virtual_placement(
     store: &mut image41::kitty::KittyImageStore,
+    screen: &mut Screen,
     cmd: &image41::kitty::KittyCommand,
     kitty_image_id: u32,
+    cell_size: (u32, u32),
 ) -> Result<(), &'static str> {
     if kitty_image_id == 0 {
         return Err("EINVAL");
     }
-    if store.get(kitty_image_id).is_none() {
-        return Err("ENOENT");
+    let image = store.get(kitty_image_id).ok_or("ENOENT")?;
+    let [_, _, width, height] =
+        image41::kitty::source_rect(image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
+    crate::image::kitty_image_layout(
+        (width, height),
+        (cmd.columns, cmd.rows),
+        cell_size,
+        (cmd.cell_x_offset, cmd.cell_y_offset),
+    )
+    .ok_or("EINVAL")?;
+    if cmd.placement_id != 0 {
+        remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
     }
     store.store_virtual_placement(kitty_image_id, cmd, Instant::now());
     Ok(())
+}
+
+fn remove_kitty_physical_placement(
+    screen: &mut Screen,
+    image_id: u32,
+    placement_id: u32,
+) {
+    let keep = |_: &u64, img: &mut PlacedImage| {
+        img.kitty_image_id != Some(image_id) || img.kitty_placement_id != Some(placement_id)
+    };
+    screen.images.retain(keep);
+    for block in &mut screen.scrollback_blocks {
+        block.images.retain(keep);
+    }
 }
 
 fn placement_anchor(
@@ -650,8 +669,14 @@ fn placement_anchor(
 
     let row = parent
         .row
-        .saturating_add_signed(cmd.relative_row_offset as isize);
-    let col = parent.col.saturating_add_signed(cmd.relative_col_offset);
+        .checked_add_signed(cmd.relative_row_offset as isize)
+        .filter(|&row| row < screen.grid.rows.len())
+        .ok_or("EINVAL")?;
+    let col = parent
+        .col
+        .checked_add_signed(cmd.relative_col_offset)
+        .filter(|&col| col < viewport.cols)
+        .ok_or("EINVAL")?;
     Ok((row, col, false))
 }
 
@@ -920,7 +945,13 @@ fn handle_kitty_transmit_display(
                 return;
             }
             if cmd.virtual_placement {
-                match store_kitty_virtual_placement(store, cmd, id) {
+                match store_kitty_virtual_placement(
+                    store,
+                    screen,
+                    cmd,
+                    id,
+                    (cell_width, cell_height),
+                ) {
                     Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
                     Err(message) => {
                         send_kitty_response(cmd, id, false, message, c1_mode, pending_output)
@@ -986,7 +1017,13 @@ fn handle_kitty_place(
     match store.get(id) {
         Some(image) => {
             if cmd.virtual_placement {
-                match store_kitty_virtual_placement(store, cmd, id) {
+                match store_kitty_virtual_placement(
+                    store,
+                    screen,
+                    cmd,
+                    id,
+                    (cell_width, cell_height),
+                ) {
                     Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
                     Err(message) => {
                         send_kitty_response(cmd, id, false, message, c1_mode, pending_output)
@@ -1173,6 +1210,7 @@ pub(crate) fn is_iterm_image_cmd(rest: &[u8]) -> bool {
         || rest == b"FileEnd"
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_iterm_graphics(
     rest: &[u8],
     chunked: &mut image41::iterm::ChunkedTransmission,
@@ -1181,32 +1219,27 @@ pub(crate) fn handle_iterm_graphics(
     next_image_id: &mut u64,
     cell_height: u32,
     cell_width: u32,
+    limits: config41::TerminalLimits,
 ) {
-    if let Some(cmd) = image41::iterm::parse_file(rest) {
-        if let Some(image) = image41::iterm::decode_payload(&cmd.payload) {
-            place_iterm_image(
-                cmd,
-                image,
-                screen,
-                viewport,
-                next_image_id,
-                cell_height,
-                cell_width,
-            );
+    let payload_limit = limits.inline_graphics_payload_bytes;
+    let cmd = if let Some(chunk) = image41::iterm::parse_file_part(rest) {
+        chunked.push(chunk, payload_limit);
+        None
+    } else if image41::iterm::is_file_end(rest) {
+        chunked.finish(payload_limit)
+    } else if rest.starts_with(b"MultipartFile=") {
+        if let Some(header) = image41::iterm::parse_multipart_start(rest) {
+            chunked.begin(header);
+        } else {
+            chunked.cancel();
         }
-        return;
-    }
-    if let Some(header) = image41::iterm::parse_multipart_start(rest) {
-        chunked.begin(header);
-        return;
-    }
-    if let Some(chunk) = image41::iterm::parse_file_part(rest) {
-        chunked.push(chunk);
-        return;
-    }
-    if image41::iterm::is_file_end(rest)
-        && let Some(cmd) = chunked.finish()
-        && let Some(image) = image41::iterm::decode_payload(&cmd.payload)
+        None
+    } else {
+        image41::iterm::parse_file(rest, payload_limit)
+    };
+    if let Some(cmd) = cmd
+        && let Some(image) =
+            image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
     {
         place_iterm_image(
             cmd,
@@ -1229,45 +1262,19 @@ fn place_iterm_image(
     cell_height: u32,
     cell_width: u32,
 ) {
-    if !cmd.inline {
+    let Some(layout) = iterm_image_layout(&cmd, &image, viewport, cell_width, cell_height) else {
         return;
-    }
-
-    let viewport_px_w = viewport.cols * cell_width;
-    let viewport_px_h = viewport.rows * cell_height;
-
-    let w_given = !matches!(cmd.width, image41::iterm::Dimension::Auto);
-    let h_given = !matches!(cmd.height, image41::iterm::Dimension::Auto);
-
-    let mut display_width = cmd.width.to_pixels(cell_width, viewport_px_w, image.width);
-    let mut display_height = cmd
-        .height
-        .to_pixels(cell_height, viewport_px_h, image.height);
-
-    if cmd.preserve_aspect_ratio && w_given != h_given && image.width > 0 && image.height > 0 {
-        if w_given {
-            display_height =
-                (display_width as u64 * image.height as u64 / image.width as u64) as u32;
-        } else {
-            display_width =
-                (display_height as u64 * image.width as u64 / image.height as u64) as u32;
-        }
-    }
-
-    if display_width == 0 || display_height == 0 {
-        return;
-    }
+    };
 
     let id = *next_image_id;
     *next_image_id += 1;
 
     let row = screen::active_row_index(screen, viewport);
-    let image_rows = display_height.div_ceil(cell_height);
 
     crate::image::remove_overlapping(
         &mut screen.images,
         row,
-        image_rows.max(1) as usize,
+        layout.rows as usize,
         screen.cursor.col,
         cell_height,
     );
@@ -1281,8 +1288,8 @@ fn place_iterm_image(
             kitty_placement_id: None,
             row,
             col: screen.cursor.col,
-            display_width,
-            display_height,
+            display_width: layout.width,
+            display_height: layout.height,
             cell_x_offset: 0,
             cell_y_offset: 0,
             z_index: 0,
@@ -1291,8 +1298,35 @@ fn place_iterm_image(
     );
 
     if !cmd.do_not_move_cursor {
-        crate::image::advance_cursor_after_inline_image(screen, viewport, image_rows);
+        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows);
     }
+}
+
+fn iterm_image_layout(
+    cmd: &image41::iterm::ItermCommand,
+    image: &image41::DecodedImage,
+    viewport: &Viewport,
+    cell_width: u32,
+    cell_height: u32,
+) -> Option<crate::image::ImageLayout> {
+    use image41::iterm::Dimension;
+
+    let bound = |dimension: Dimension, cell: u32, cells: u32| {
+        if dimension == Dimension::Auto {
+            Some(None)
+        } else {
+            Some(Some(dimension.to_pixels(cell, cells.checked_mul(cell)?)?))
+        }
+    };
+    let width = bound(cmd.width, cell_width, viewport.cols)?;
+    let height = bound(cmd.height, cell_height, viewport.rows)?;
+    crate::image::image_layout(
+        (image.width, image.height),
+        (width, height),
+        cmd.preserve_aspect_ratio && (width.is_some() != height.is_some()),
+        (cell_width, cell_height),
+        (0, 0),
+    )
 }
 
 #[cfg(test)]
@@ -1386,6 +1420,146 @@ mod tests {
     }
 
     #[test]
+    fn sixel_checks_wire_bytes_and_decoded_size_independently() {
+        let mut term = TestTerm::new_80x24();
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                inline_graphics_payload_bytes: 4,
+                inline_graphics_decoded_bytes: 48,
+                ..TerminalLimits::default()
+            },
+        );
+
+        term.process(b"\x1bPq~~~~~\x1b\\");
+        term.process(b"\x1bPq!3~\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        assert_eq!(term.active.cursor.row, 0);
+
+        term.process(b"\x1bPq!2~\x1b\\");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].display_width, images[0].display_height), (2, 6));
+    }
+
+    #[test]
+    fn iterm_discards_over_budget_multipart_and_accepts_a_new_transfer() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        let mut term = TestTerm::new_80x24();
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                inline_graphics_payload_bytes: PNG.len(),
+                inline_graphics_decoded_bytes: 4,
+                ..TerminalLimits::default()
+            },
+        );
+        let (first, last) = PNG.split_at(37);
+        let parts = format!("\x1b]1337;FilePart={first}\x07\x1b]1337;FilePart={last}\x07");
+        let start = b"\x1b]1337;MultipartFile=inline=1\x07";
+        let finish = b"\x1b]1337;FileEnd\x07";
+
+        term.process(start);
+        term.process(parts.as_bytes());
+        term.process(b"\x1b]1337;FilePart= \x07");
+        term.process(finish);
+        assert!(visible_images(&term).is_empty());
+
+        term.process(format!("\x1b]1337;File=inline=1;height=50000px:{PNG}\x07").as_bytes());
+        assert!(visible_images(&term).is_empty());
+        assert_eq!(term.active.cursor.row, 0);
+
+        term.process(start);
+        term.process(parts.as_bytes());
+        term.process(finish);
+        assert_eq!(visible_images(&term).len(), 1);
+    }
+
+    #[test]
+    fn kitty_named_physical_placement_replaces_only_its_previous_copy() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=42,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=p,i=42,p=8,C=1,q=2\x1b\\");
+        term.process(b"\x1b[2;1H\x1b_Ga=p,i=42,p=9,c=2,r=2,C=1,q=2\x1b\\");
+        term.process(b"\x1b[4;3H\x1b_Ga=p,i=42,p=9,c=2,r=2,C=1,q=2\x1b\\");
+        term.process(b"\x1b_Ga=p,i=42,p=9,c=4294967295,r=2\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=42,p=9;EINVAL\x1b\\");
+        assert_eq!(term.active.cursor.row, 3);
+
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 2);
+        assert_eq!((images[0].screen_row, images[0].screen_col), (0, 0));
+        assert_eq!((images[1].screen_row, images[1].screen_col), (3, 2));
+        assert_eq!(
+            (images[1].display_width, images[1].display_height),
+            (16, 16)
+        );
+        assert_eq!(images[1].cell_y_offset, 8);
+    }
+
+    #[test]
+    fn kitty_letterboxed_image_stays_visible_when_its_anchor_scrolls_above_the_view() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,c=2,r=2,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b[24;1H\n");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].screen_row, -1);
+        assert_eq!(images[0].cell_y_offset, 8);
+    }
+
+    #[test]
+    fn kitty_cursor_advance_moves_the_view_then_scrolls_at_the_end_of_a_dec_page() {
+        let with_page = || {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"\x1b[72tAAA");
+            term.process("\x1bE".repeat(66).as_bytes());
+            term.process(b"BBB\r\nCCC\r\nDDD\r\nEEE\r\nFFF\x1b[3;1H");
+            assert_eq!(term.active.page_memory.as_ref().unwrap().display_top, 68);
+            term
+        };
+        let mut kitty = with_page();
+        kitty.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=4,q=2;/wAA/w==\x1b\\");
+        let mut rows = with_page();
+        rows.process(b"\x1bE\x1bE\x1bE\x1bE");
+
+        assert_eq!(kitty.active.cursor.row, 2);
+        assert_eq!(kitty.active.cursor.col, 0);
+        assert_eq!(kitty.active.page_memory.as_ref().unwrap().display_top, 69);
+        assert!(kitty.active.grid.rows.iter().any(|row| row.cells[0] == "A"));
+        let cell_rows = |term: &TestTerm| {
+            term.active
+                .grid
+                .rows
+                .iter()
+                .map(|row| row.cells.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cell_rows(&kitty), cell_rows(&rows));
+    }
+
+    #[test]
+    fn kitty_named_placement_keeps_one_copy_when_changing_between_physical_and_virtual() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=9,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b_Ga=p,i=42,p=9,U=1,c=1,r=1,q=2\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        term.process(kitty_placeholder(42).as_bytes());
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].clip_cell, Some((0, 0)));
+        term.process(b"\x1b[3;3H\x1b_Ga=p,i=42,p=9,C=1,q=2\x1b\\");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].clip_cell, None);
+        assert_eq!((images[0].screen_row, images[0].screen_col), (2, 2));
+    }
+
+    #[test]
     fn kitty_unicode_placeholder_renders_virtual_placement_from_text() {
         let mut term = TestTerm::new_80x24();
 
@@ -1405,12 +1579,19 @@ mod tests {
 
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=42;OK\x1b\\");
         let images = visible_images(&term);
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].kitty_image_id, Some(42));
-        assert_eq!(images[0].screen_row, 0);
-        assert_eq!(images[0].screen_col, 0);
-        assert_eq!(images[0].display_width, 16);
-        assert_eq!(images[0].display_height, 32);
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| image.clip_cell.unwrap())
+                .collect::<Vec<_>>(),
+            [(0, 0), (0, 1), (1, 0), (1, 1)],
+        );
+        for image in images {
+            assert_eq!(image.kitty_image_id, Some(42));
+            assert_eq!((image.screen_row, image.screen_col), (0, 0));
+            assert_eq!((image.display_width, image.display_height), (16, 16));
+            assert_eq!(image.cell_y_offset, 8);
+        }
     }
 
     #[test]
@@ -1434,11 +1615,17 @@ mod tests {
         );
 
         let images = visible_images(&term);
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].screen_row, 0);
-        assert_eq!(images[0].screen_col, 0);
-        assert_eq!(images[0].display_width, 24);
-        assert_eq!(images[0].display_height, 32);
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| image.clip_cell.unwrap())
+                .collect::<Vec<_>>(),
+            [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)],
+        );
+        for image in images {
+            assert_eq!((image.screen_row, image.screen_col), (0, 0));
+            assert_eq!((image.display_width, image.display_height), (24, 24));
+        }
     }
 
     #[test]
