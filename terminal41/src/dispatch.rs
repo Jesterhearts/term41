@@ -349,6 +349,7 @@ pub(super) fn apply_osc_action(
     feature_permissions: &FeaturePermissions,
     c1_mode: C1Mode,
     current_directory: &mut Option<PathBuf>,
+    user_vars: &mut HashMap<String, String>,
     hyperlinks: &mut HyperlinkRegistry,
     active: &mut Screen,
     stash: &mut Screen,
@@ -390,6 +391,7 @@ pub(super) fn apply_osc_action(
                 .feature_permissions(feature_permissions)
                 .c1_mode(c1_mode)
                 .current_directory(current_directory)
+                .user_vars(user_vars)
                 .hyperlinks(hyperlinks)
                 .active_screen(active)
                 .stashed_screen(stash)

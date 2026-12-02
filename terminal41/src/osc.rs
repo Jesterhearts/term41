@@ -19,7 +19,7 @@ use self::clipboard::ClipboardAction;
 use self::color_query::ColorControlAction;
 use self::directory::DirectoryAction;
 use self::hyperlink::HyperlinkAction;
-use self::iterm::ItermAction;
+use self::iterm::ItermQuery;
 use self::shell_integration::ShellIntegrationAction;
 use self::shell_integration::VscodeShellIntegrationAction;
 use crate::C1Mode;
@@ -86,7 +86,11 @@ enum ParsedOscAction<'a> {
     Clipboard(ClipboardAction),
     ShellIntegration(ShellIntegrationAction),
     VscodeShellIntegration(VscodeShellIntegrationAction),
-    Iterm(ItermAction),
+    SetUserVar {
+        name: &'a str,
+        value: Option<String>,
+    },
+    ItermQuery(ItermQuery),
     Progress(ProgressReport),
     Program(ProgramReport),
 }
@@ -143,6 +147,7 @@ pub(super) fn handle_osc(
     feature_permissions: &FeaturePermissions,
     c1_mode: C1Mode,
     current_directory: &mut Option<PathBuf>,
+    user_vars: &mut HashMap<String, String>,
     hyperlinks: &mut HyperlinkRegistry,
     active_screen: &mut Screen,
     stashed_screen: &mut Screen,
@@ -177,6 +182,7 @@ pub(super) fn handle_osc(
         .feature_permissions(feature_permissions)
         .c1_mode(c1_mode)
         .current_directory(current_directory)
+        .user_vars(user_vars)
         .hyperlinks(hyperlinks)
         .active_screen(active_screen)
         .stashed_screen(stashed_screen)
@@ -240,7 +246,7 @@ fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
         OscCommand::VscodeShellIntegration => shell_integration::parse_osc_633(rest)
             .map(ParsedOscAction::VscodeShellIntegration)
             .unwrap_or(ParsedOscAction::Unsupported),
-        OscCommand::Iterm2 => ParsedOscAction::Iterm(iterm::parse(rest)),
+        OscCommand::Iterm2 => iterm::parse(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)
             .unwrap_or(ParsedOscAction::Unsupported),
@@ -282,6 +288,7 @@ fn apply_parsed_osc(
     feature_permissions: &FeaturePermissions,
     c1_mode: C1Mode,
     current_directory: &mut Option<PathBuf>,
+    user_vars: &mut HashMap<String, String>,
     hyperlinks: &mut HyperlinkRegistry,
     active_screen: &mut Screen,
     stashed_screen: &mut Screen,
@@ -353,8 +360,11 @@ fn apply_parsed_osc(
             shell_integration_phase,
             command_metas,
         ),
-        ParsedOscAction::Iterm(action) => iterm::apply(
-            action,
+        ParsedOscAction::SetUserVar { name, value } => {
+            iterm::apply_user_var(user_vars, name, value)
+        }
+        ParsedOscAction::ItermQuery(query) => iterm::reply(
+            query,
             pending_output,
             c1_mode,
             feature_permissions,
@@ -510,6 +520,7 @@ mod tests {
         clipboard: Clipboard,
         pending: Vec<u8>,
         cwd: Option<PathBuf>,
+        user_vars: HashMap<String, String>,
         registry: HyperlinkRegistry,
         screen: Screen,
         stash: Screen,
@@ -543,6 +554,7 @@ mod tests {
                 clipboard: Clipboard::in_memory(),
                 pending: Vec::new(),
                 cwd: None,
+                user_vars: HashMap::new(),
                 registry: HyperlinkRegistry::new(),
                 screen: Screen::new(
                     cols,
@@ -607,6 +619,7 @@ mod tests {
                 .feature_permissions(&self.feature_permissions)
                 .c1_mode(C1Mode::SevenBit)
                 .current_directory(&mut self.cwd)
+                .user_vars(&mut self.user_vars)
                 .hyperlinks(&mut self.registry)
                 .active_screen(&mut self.screen)
                 .stashed_screen(&mut self.stash)
@@ -1450,13 +1463,6 @@ mod tests {
     }
 
     #[test]
-    fn osc_1337_set_user_var_accepted_silently() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"1337;SetUserVar=foo=bar");
-        assert!(bag.pending.is_empty());
-    }
-
-    #[test]
     fn osc_1337_reports_policy_filtered_capabilities() {
         let mut bag = Bag::new();
         bag.dispatch(b"1337;Capabilities");
@@ -1729,7 +1735,113 @@ mod tests {
 
 #[cfg(test)]
 mod process_tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
     use crate::test_support::TestTerm;
+
+    #[cfg(unix)]
+    #[test]
+    fn osc_1337_current_dir_shares_terminal_cwd_with_osc_7() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.process(b"\x1b]7;file:///tmp/initial\x1b\\");
+        term.process(b"\x1b]1337;CurrentDir=/tmp/work space;=100%\x07");
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(std::path::Path::new("/tmp/work space;=100%"))
+        );
+        term.process(b"\x1b]1337;CurrentDir=relative/path\x1b\\");
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(std::path::Path::new("/tmp/work space;=100%"))
+        );
+        term.process(b"\x1b]1337;CurrentDir=file://localhost/tmp/new%20path\x1b\\");
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(std::path::Path::new("/tmp/new path"))
+        );
+        term.process(b"\x1b]1337;CurrentDir=\x07");
+        assert!(term.metadata.current_directory.is_none());
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_reports_with_nul_leave_terminal_cwd_unchanged() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.process(b"\x1b]7;file:///tmp/initial\x07");
+        for report in [
+            b"\x1b]7;file:///tmp/bad%00path\x07".as_slice(),
+            b"\x1b]633;P;Cwd=/tmp/bad\0path\x07",
+            b"\x1b]1337;CurrentDir=/tmp/bad\0path\x07",
+            b"\x1b]1337;CurrentDir=file:///tmp/bad%00path\x07",
+        ] {
+            term.process(report);
+            assert_eq!(
+                term.metadata.current_directory.as_deref(),
+                Some(std::path::Path::new("/tmp/initial"))
+            );
+        }
+    }
+
+    #[test]
+    fn osc_1337_sets_replaces_and_unsets_user_vars() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.process(b"\x1b]1337;SetUserVar=project=Y2Fm");
+        term.process(b"w6k=\x1b\\");
+        assert_eq!(term.metadata.user_vars["project"], "caf\u{e9}");
+
+        term.process(b"\x1b]1337;SetUserVar=project=MQ\x07");
+        assert_eq!(term.metadata.user_vars["project"], "1");
+
+        term.process(
+            b"\x1b]1337;SetUserVar=project=!\x07\
+              \x1b]1337;SetUserVar=project=/w==\x07\
+              \x1b]1337;SetUserVar=project=M\nQ==\x07\
+              \x1b]1337;SetUserVar=a.b=MQ==\x07\
+              \x1b]1337;SetUserVar=a\0b=MQ==\x07\
+              \x1b]1337;SetUserVar=a\xffb=MQ==\x07\
+              \x1b]1337;SetUserVar==MQ==\x07",
+        );
+        assert_eq!(term.metadata.user_vars.len(), 1);
+        assert_eq!(term.metadata.user_vars["project"], "1");
+
+        term.process(b"\x1bc");
+        assert_eq!(term.metadata.user_vars["project"], "1");
+
+        term.process(b"\x1b]1337;SetUserVar=project=\x07");
+        assert_eq!(term.metadata.user_vars["project"], "");
+        term.process(b"\x1b]1337;SetUserVar=project\x1b\\");
+        assert!(term.metadata.user_vars.is_empty());
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn osc_1337_limits_user_var_storage() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        for i in 0..256 {
+            term.process(format!("\x1b]1337;SetUserVar=var{i}=\x07").as_bytes());
+        }
+        term.process(b"\x1b]1337;SetUserVar=extra=MQ==\x07");
+        assert_eq!(term.metadata.user_vars.len(), 256);
+        assert!(!term.metadata.user_vars.contains_key("extra"));
+
+        let max_value = "x".repeat(4096);
+        let encoded = STANDARD.encode(&max_value);
+        term.process(format!("\x1b]1337;SetUserVar=var0={encoded}\x07").as_bytes());
+        assert_eq!(term.metadata.user_vars["var0"], max_value);
+
+        let oversized = STANDARD.encode("x".repeat(4097));
+        term.process(format!("\x1b]1337;SetUserVar=var0={oversized}\x07").as_bytes());
+        assert_eq!(term.metadata.user_vars["var0"], max_value);
+
+        term.process(b"\x1b]1337;SetUserVar=var0\x07");
+        let oversized_name = "x".repeat(257);
+        term.process(format!("\x1b]1337;SetUserVar={oversized_name}=\x07").as_bytes());
+        assert_eq!(term.metadata.user_vars.len(), 255);
+        term.process(b"\x1b]1337;SetUserVar=extra=MQ==\x07");
+        assert_eq!(term.metadata.user_vars["extra"], "1");
+    }
 
     fn emit_prompt(
         term: &mut TestTerm,

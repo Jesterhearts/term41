@@ -72,8 +72,11 @@ impl CommandMeta {
 /// Shell/app metadata derived from OSC and window-title sequences.
 #[derive(Debug, Default)]
 pub struct TerminalMetadata {
-    /// Last directory reported by the foreground shell via OSC 7.
+    /// Last directory reported by the shell via OSC 7, OSC 633, or OSC 1337.
+    /// This is untrusted metadata.
     pub current_directory: Option<PathBuf>,
+    /// Untrusted session variables reported via OSC 1337 `SetUserVar`.
+    pub user_vars: HashMap<String, String>,
     /// Title last reported by the foreground app via OSC 0 / OSC 2.
     pub current_title: Option<String>,
     /// xterm title stack. CSI 22;0 t pushes, CSI 23;0 t pops.

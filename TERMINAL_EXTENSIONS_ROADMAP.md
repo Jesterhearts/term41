@@ -188,8 +188,6 @@ supporting them.
   alternate scroll (`?1007`), and the alternate-screen inhibit switch (`?1046`).
 - [xterm sixel extensions][xterm]: private palette mode (`?1070`), cursor placement to the right of
   a sixel image (`?8452`), and graphics attribute queries and controls (`XTSMGRAPHICS`).
-- [iTerm2 metadata][iterm-escapes]: `OSC 1337 CurrentDir` and `SetUserVar` are silently ignored.
-  `OSC 7` is supported for working-directory metadata.
 
 ## Explicitly Not Planned
 
@@ -371,7 +369,6 @@ Security:
 [capture]: https://contour-terminal.org/vt-extensions/buffer-capture/
 [color-scheme]: https://contour-terminal.org/vt-extensions/color-palette-update-notifications/
 [context]: https://uapi-group.org/specifications/specs/osc_context/
-[iterm-escapes]: https://iterm2.com/documentation-escape-codes.html
 [passive-mouse]: https://github.com/contour-terminal/vt-extensions/blob/master/passive-mouse-tracking.md
 [program-resume]: https://www.superlogical.com/rex/docs/build/program-resume
 [program-status]: https://www.superlogical.com/rex/docs/build/program-status

@@ -199,6 +199,7 @@ pub(crate) fn apply(
                 &terminal.protocol.feature_permissions,
                 terminal.modes.c1_mode,
                 &mut terminal.metadata.current_directory,
+                &mut terminal.metadata.user_vars,
                 &mut terminal.hyperlinks,
                 &mut terminal.active,
                 &mut terminal.stash,

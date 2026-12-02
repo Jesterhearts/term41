@@ -112,15 +112,25 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 
 ### iTerm2 / OSC 1337
 
-| Area                                                 | Status      | Notes                                                                                                     |
-| ---------------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------- |
-| OSC 1337 inline images                               | Supported   | Includes multipart image payloads.                                                                        |
-| OSC 1337 `ReportCellSize`                            | Supported   | Used by image-aware tools to size output.                                                                 |
-| OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported   | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
-| iTerm2 upload / download / silent file placement     | Unplanned   | Host-triggered local file transfer is outside the trust model.                                            |
-| iTerm2 terminal chrome controls                      | Unplanned   | Profile switching, focus stealing, cursor guides, attention effects, and similar trusted-UI manipulation. |
-| iTerm2 custom buttons                                | Unplanned   | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
-| OSC 1337 current-directory / user-var style metadata | Unsupported | `CurrentDir` and `SetUserVar` are silently ignored. `OSC 7` sets working-directory metadata.              |
+| Area                                                 | Status    | Notes                                                                                                     |
+| ---------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------- |
+| OSC 1337 inline images                               | Supported | Includes multipart image payloads.                                                                        |
+| OSC 1337 `ReportCellSize`                            | Supported | Used by image-aware tools to size output.                                                                 |
+| OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
+| iTerm2 upload / download / silent file placement     | Unplanned | Host-triggered local file transfer is outside the trust model.                                            |
+| iTerm2 terminal chrome controls                      | Unplanned | Profile switching, focus stealing, cursor guides, attention effects, and similar trusted-UI manipulation. |
+| iTerm2 custom buttons                                | Unplanned | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
+| OSC 1337 current-directory / user-var style metadata | Supported | `CurrentDir` and `SetUserVar` record untrusted session metadata.                                          |
+
+`OSC 1337;CurrentDir=<path>` updates the same directory metadata as OSC 7. It accepts an absolute
+path or a `file://` URI; an empty value clears the report.
+
+`OSC 1337;SetUserVar=<name>=<base64>` sets or replaces a user variable with a UTF-8 value.
+`OSC 1337;SetUserVar=<name>` removes it. An empty encoded value sets an empty string. Invalid base64
+(including embedded whitespace) or invalid UTF-8 leaves the previous value in place. Each session
+can store up to 256 user variables, with up to 256 bytes per name and 4096 bytes per decoded value.
+The values are available through `TerminalMetadata::user_vars` and survive a terminal reset within
+the same session.
 
 ### Other Modern Extensions
 

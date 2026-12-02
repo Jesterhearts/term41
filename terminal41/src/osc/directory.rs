@@ -50,7 +50,10 @@ pub(super) fn apply(
 }
 
 fn absolute_directory_action(path: PathBuf) -> Option<DirectoryAction> {
-    path.is_absolute().then_some(DirectoryAction::Set(path))
+    // A NUL makes the path unusable when a directory consumer passes it to the
+    // OS.
+    (path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0))
+        .then_some(DirectoryAction::Set(path))
 }
 
 fn normalize_file_uri_path(
