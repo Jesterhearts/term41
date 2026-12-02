@@ -14,7 +14,6 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_prompt_seen=0
   __term41_command_running=0
   __term41_in_prompt=0
-  __term41_use_ps0=0
   __term41_last_histcmd=${HISTCMD:-0}
 
   __term41_emit_osc133() {
@@ -93,19 +92,9 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     fi
     if [ "${__term41_command_running:-0}" = 0 ]; then
       __term41_command_running=1
-      if [ "${__term41_use_ps0:-0}" = 0 ]; then
-        __term41_emit_osc133 C
-      fi
+      __term41_emit_osc133 C
     fi
   }
-
-  if __term41_bash_supports_ps0; then
-    __term41_use_ps0=1
-    case "${PS0-}" in
-      *"]133;C"*) ;;
-      *) PS0='\033]133;C\007'"${PS0-}" ;;
-    esac
-  fi
 
   __term41_prompt_decl="$(declare -p PROMPT_COMMAND 2>/dev/null)"
   case "$__term41_prompt_decl" in
@@ -122,7 +111,18 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   esac
   unset __term41_prompt_decl
 
-  trap '__term41_preexec' DEBUG
+  if __term41_bash_supports_ps0; then
+    case "${PS0-}" in
+      *"]133;C"*) ;;
+      *) PS0='\033]133;C\007'"${PS0-}" ;;
+    esac
+    # PS0 runs when Bash accepts a command. DEBUG also runs during prompt
+    # redraws, so use an empty substring to set the flag without printing it.
+    # shellcheck disable=SC2016
+    PS0='${__term41_command_running:0:$((__term41_command_running=1,0))}'"${PS0-}"
+  else
+    trap '__term41_preexec' DEBUG
+  fi
 fi
 "#;
 
@@ -778,15 +778,53 @@ mod tests {
     fn bash_hook_uses_ps0_for_command_start() {
         assert!(BASH_HOOK.contains("__term41_bash_supports_ps0"));
         assert!(BASH_HOOK.contains("PS0='\\033]133;C\\007'"));
-        assert!(BASH_HOOK.contains("__term41_use_ps0=1"));
+        assert!(BASH_HOOK.contains("$((__term41_command_running=1,0))"));
     }
 
     #[test]
-    fn bash_debug_trap_keeps_ps0_command_start_single_sourced() {
-        assert!(BASH_HOOK.contains(r#"if [ "${__term41_use_ps0:-0}" = 0 ]; then"#));
-        assert!(BASH_HOOK.contains("trap '__term41_preexec' DEBUG"));
-        assert!(BASH_HOOK.contains(r#"[ "${BASH_COMMAND:-}" = "__term41_prompt_command" ]"#));
-        assert!(BASH_HOOK.contains("__term41_prompt_command_end"));
+    fn bash_prompt_redraw_does_not_finish_a_command() {
+        let script = format!(
+            r#"
+            if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+                exit 77
+            fi
+            unset __TERM41_SHELL_INTEGRATION_INSTALLED
+            PS0=
+            {BASH_HOOK}
+            __term41_prompt_command
+            __term41_prompt_command_end
+            : redraw
+            __term41_prompt_command
+            __term41_prompt_command_end
+            printf '%s' "${{PS0@P}}"
+            true
+            __term41_prompt_command
+            __term41_prompt_command_end
+            : another redraw
+            __term41_prompt_command
+            __term41_prompt_command_end
+            "#
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env_remove("BASH_ENV")
+            .output();
+        let output = match output {
+            Ok(output) if output.status.code() == Some(77) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            other => other.unwrap(),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lifecycle: Vec<_> = output
+            .stdout
+            .split(|&byte| byte == 7)
+            .filter_map(|part| part.strip_prefix(b"\x1b]133;"))
+            .collect();
+        assert_eq!(lifecycle, [b"C".as_slice(), b"D;0"]);
     }
 
     #[test]
