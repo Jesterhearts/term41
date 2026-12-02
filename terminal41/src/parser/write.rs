@@ -1,6 +1,7 @@
 use font41::attrs::CellAttrs;
 use icu_properties::CodePointMapData;
 use icu_properties::props::BinaryProperty;
+use icu_properties::props::EastAsianWidth;
 use icu_properties::props::EmojiModifier;
 use icu_properties::props::EmojiModifierBase;
 use icu_properties::props::EmojiPresentation;
@@ -345,6 +346,7 @@ pub(crate) fn put_grapheme_text(
     mut text: &str,
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
+    mut widths: Option<&mut font41::GraphemeWidths>,
 ) {
     let target = if screen.active_display == screen::ActiveDisplay::Status
         && screen::status_line_writable(screen)
@@ -397,9 +399,17 @@ pub(crate) fn put_grapheme_text(
             set_target_last_char(screen, target, text, width);
             screen.grapheme_continuation = true;
         } else if !screen.grapheme_continuation
-            || !extend_grapheme(screen, viewport, target, scalar, insert_mode)
+            || !extend_grapheme(
+                screen,
+                viewport,
+                target,
+                scalar,
+                insert_mode,
+                widths.as_deref_mut(),
+            )
         {
-            let mut width = grapheme_width(scalar);
+            let attrs = target_style(screen, target).unwrap().attrs;
+            let mut width = grapheme_width(scalar, attrs, widths.as_deref_mut());
             if width == 0
                 && CodePointMapData::<GraphemeClusterBreak>::new().get(ch)
                     == GraphemeClusterBreak::Prepend
@@ -420,7 +430,11 @@ pub(crate) fn put_grapheme_text(
     }
 }
 
-fn grapheme_width(text: &str) -> usize {
+fn grapheme_width(
+    text: &str,
+    attrs: CellAttrs,
+    widths: Option<&mut font41::GraphemeWidths>,
+) -> usize {
     if crate::image::is_kitty_unicode_placeholder_cell(text) {
         // Kitty addresses each image tile with a single grid cell.
         return 1;
@@ -430,9 +444,19 @@ fn grapheme_width(text: &str) -> usize {
     if matches!(text.chars().next(), Some('\u{2500}'..='\u{259F}')) {
         return 1;
     }
-    // The grid represents a grapheme with one anchor and at most one
-    // continuation.
-    text.width_cjk().min(2)
+    let width = text.width().min(2);
+    // The CJK width rules still treat some ambiguous letters as narrow.
+    if let Some(widths) = widths
+        && width == 1
+        && (text.width_cjk() > 1
+            || text.chars().any(|ch| {
+                CodePointMapData::<EastAsianWidth>::new().get(ch) == EastAsianWidth::Ambiguous
+                    && ch.width() == Some(1)
+            }))
+    {
+        return widths.columns(text, attrs);
+    }
+    width
 }
 
 fn extend_grapheme(
@@ -441,6 +465,7 @@ fn extend_grapheme(
     target: WriteTarget,
     scalar: &str,
     insert_mode: bool,
+    widths: Option<&mut font41::GraphemeWidths>,
 ) -> bool {
     let end = target_cursor_col(screen, target).unwrap() as usize;
     let cols = target_cols(screen, viewport, target).unwrap() as usize;
@@ -466,7 +491,11 @@ fn extend_grapheme(
     }
 
     // Keep the occupied width if a selector or combining mark would narrow it.
-    let mut width = grapheme_width(&combined).max(old_width);
+    let mut width = if old_width == 2 {
+        old_width
+    } else {
+        grapheme_width(&combined, row.attrs[col], widths).max(old_width)
+    };
     if width == old_width || (col + width > cols && (!can_wrap || width > cols)) {
         row.cells[col] = combined.clone();
         width = old_width;

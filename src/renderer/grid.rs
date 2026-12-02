@@ -1,3 +1,4 @@
+use font41::FontSystem;
 use terminal41::Terminal;
 
 use crate::window_host::Tab;
@@ -6,10 +7,11 @@ pub(super) fn resize_tab_to_grid(
     tab: &Tab,
     cols: u32,
     rows: u32,
-    cell_width: u32,
-    cell_height: u32,
+    fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
+    terminal.set_grapheme_fonts(fonts);
+    let (cell_width, cell_height) = (fonts.cell_width, fonts.cell_height);
     if (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height) {
         terminal.set_cell_dimensions(cell_width, cell_height);
     }
@@ -19,10 +21,11 @@ pub(super) fn resize_tab_to_grid(
 
 pub(super) fn update_terminal_cell_dimensions(
     tab: &Tab,
-    cell_width: u32,
-    cell_height: u32,
+    fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
+    terminal.set_grapheme_fonts(fonts);
+    let (cell_width, cell_height) = (fonts.cell_width, fonts.cell_height);
     if (terminal.cell_width(), terminal.cell_height()) == (cell_width, cell_height) {
         return;
     }
@@ -109,7 +112,10 @@ mod tests {
             b"\x1b[48;24;80;384;640t"
         );
 
-        resize_tab_to_grid(&tab, 100, 30, 9, 18);
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 9;
+        fonts.cell_height = 18;
+        resize_tab_to_grid(&tab, 100, 30, &fonts);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;30;100;540;900t"

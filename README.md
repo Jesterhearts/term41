@@ -138,7 +138,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Window and cell size reports                   | Supported   | Includes common size-query responses.                                                             |
 | XTVERSION-style reports                        | Supported   | Coarse terminal version reporting.                                                                |
 | Synchronized output (`DECSET 2026`)            | Supported   | Buffered painting during synchronized update windows.                                             |
-| Grapheme mode (`DECSET 2027`)                  | Supported   | Apps can opt into Unicode grapheme clustering and East Asian column widths.                       |
+| Grapheme mode (`DECSET 2027`)                  | Supported   | Apps can opt into Unicode grapheme clustering and font-based widths for ambiguous characters.     |
 | In-band resize (`DECSET 2048`)                 | Supported   | Reports the main text area in cells and pixels on enable and resize.                              |
 | OSC 133 shell integration                      | Supported   | Prompt, command, output, and exit-status marks.                                                   |
 | OSC 633 shell integration                      | Supported   | VS Code-compatible safe subset mapped into the prompt model.                                      |
@@ -162,7 +162,8 @@ window event arrives.
 [Grapheme mode](https://github.com/contour-terminal/terminal-unicode-core) is off by default. Apps
 can query it with `CSI ? 2027 $ p`, enable it with `CSI ? 2027 h`, and restore the usual text
 handling with `CSI ? 2027 l`. While enabled, it takes precedence over the legacy shell emoji
-setting. Box-drawing and block characters still occupy one cell so terminal artwork stays aligned.
+setting. East Asian Ambiguous characters use one or two cells based on the selected font's advance.
+Box-drawing and block characters still occupy one cell so terminal artwork stays aligned.
 
 </details>
 

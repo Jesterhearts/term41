@@ -74,8 +74,78 @@ pub struct ShapedGlyph {
     pub cells_wide: u8,
     /// HarfBuzz horizontal positioning adjustment, in pixels.
     pub x_offset: f32,
+    /// Horizontal advance supplied by the shaping font, in pixels.
+    pub x_advance: f32,
     /// HarfBuzz vertical positioning adjustment, in pixels.
     pub y_offset: f32,
+}
+
+/// Font metrics for resolving ambiguous grapheme widths while writing to a
+/// grid.
+pub struct GraphemeWidths {
+    fonts: FontSystem,
+    widths: HashMap<(SmolStr, CellAttrs), usize>,
+}
+
+impl std::fmt::Debug for GraphemeWidths {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("GraphemeWidths")
+            .field("cell_width", &self.fonts.cell_width)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GraphemeWidths {
+    /// Whether this resolver can still be used with the given rendering
+    /// context.
+    pub fn matches(
+        &self,
+        fonts: &FontSystem,
+    ) -> bool {
+        Arc::ptr_eq(&self.fonts.fonts, &fonts.fonts)
+            && Arc::ptr_eq(&self.fonts.final_font, &fonts.final_font)
+            && self.fonts.font_size == fonts.font_size
+            && self.fonts.cell_width == fonts.cell_width
+    }
+
+    /// Resolve the shaped advance to the nearest one- or two-cell span.
+    /// Missing glyphs and unusually long clusters use one cell.
+    pub fn columns(
+        &mut self,
+        text: &str,
+        attrs: CellAttrs,
+    ) -> usize {
+        const MAX_CACHED_WIDTHS: usize = 1024;
+        const MAX_MEASURED_BYTES: usize = 64;
+        if text.len() > MAX_MEASURED_BYTES {
+            return 1;
+        }
+        let cell = SmolStr::new(text);
+        let style = attrs & (CellAttrs::BOLD | CellAttrs::ITALIC);
+        let key = (cell, style);
+        if let Some(&width) = self.widths.get(&key) {
+            return width;
+        }
+        let advance: f32 = self
+            .fonts
+            .shape_row(std::slice::from_ref(&key.0), &[style])
+            .iter()
+            .map(|glyph| glyph.x_advance)
+            .sum();
+        let width = if advance >= self.fonts.cell_width as f32 * 1.5 {
+            2
+        } else {
+            1
+        };
+        if self.widths.len() == MAX_CACHED_WIDTHS {
+            self.widths.clear();
+        }
+        self.widths.insert(key, width);
+        width
+    }
 }
 
 /// Font system: manages an ordered list of fonts with fallback and plan
@@ -153,6 +223,36 @@ impl FontSystem {
             base_font_size: self.base_font_size,
             supersample: self.supersample,
         }
+    }
+
+    /// Create a grid width resolver for the installed fonts and current DPI.
+    pub fn grapheme_widths(&self) -> GraphemeWidths {
+        GraphemeWidths {
+            fonts: self.fork(),
+            widths: HashMap::new(),
+        }
+    }
+
+    /// Horizontal bounds of the positioned outline ink, rounded out to raster
+    /// pixels.
+    pub fn outline_x_bounds(
+        &self,
+        glyph: &ShapedGlyph,
+    ) -> Option<(f32, f32)> {
+        if matches!(glyph.font_index, legacy::FONT_INDEX | drcs::FONT_INDEX) {
+            return None;
+        }
+        let candidate =
+            loader::load_font_candidate(glyph.font_index, &self.fonts.faces, &self.final_font)?;
+        let loaded = candidate.as_loaded();
+        if loaded.is_color {
+            return None;
+        }
+        let font = loader::loaded_font_ref(loaded).ok()?;
+        let scale = self.font_size / loaded.units_per_em;
+        let (left, right) =
+            rasterize::outline_raster_x_bounds(&font, glyph.glyph_id, scale, self.supersample)?;
+        Some((left + glyph.x_offset, right + glyph.x_offset))
     }
 
     /// Reload fonts, font size, and supersampling factor. Scans system fonts

@@ -144,6 +144,23 @@ pub(crate) fn outline_glyph_bounds(
     }
 }
 
+pub(crate) fn outline_raster_x_bounds(
+    font: &read_fonts::FontRef<'_>,
+    glyph_id: u16,
+    scale: f32,
+    supersample: u32,
+) -> Option<(f32, f32)> {
+    let [left, _, right, _] = outline_glyph_bounds(font, glyph_id, scale)?;
+    // The path starts inside the bitmap padding, and stem darkening can
+    // extend it further at sharp corners.
+    let inset = OUTLINE_INSET_SS_PX / supersample as f32;
+    let darkening = 2.0 * STEM_DARKEN_SS_PX / supersample as f32;
+    Some((
+        (left + inset - darkening).floor(),
+        (right + inset + darkening).ceil(),
+    ))
+}
+
 pub(crate) fn empty_glyph() -> RasterizedGlyph {
     RasterizedGlyph {
         bitmap: vec![],
@@ -431,6 +448,7 @@ fn build_path(
 /// outward along its vertex normal by this amount, uniformly thickening
 /// stems. 0.4 supersample px = 0.2 display pixels at SUPERSAMPLE=2.
 const STEM_DARKEN_SS_PX: f32 = 0.4;
+const OUTLINE_INSET_SS_PX: f32 = 1.0;
 
 /// Move each point in a closed contour outward along its vertex normal by
 /// `amount` pixels. Outer contours expand; inner contours (holes) shrink --
@@ -505,8 +523,8 @@ fn add_contour_to_path_with_offset(
     }
 
     let tx = |p: &CurvePoint| -> (f32, f32) {
-        let x = p.x as f32 * scale + dx - x_min + 1.0;
-        let y = y_max - (p.y as f32 * scale + dy) + 1.0;
+        let x = p.x as f32 * scale + dx - x_min + OUTLINE_INSET_SS_PX;
+        let y = y_max - (p.y as f32 * scale + dy) + OUTLINE_INSET_SS_PX;
         (x, y)
     };
 

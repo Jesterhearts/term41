@@ -52,6 +52,7 @@ mod geometry_tests {
     use super::TermSnapshot;
     use super::append_gutter_marker;
     use super::clip_image_quad;
+    use super::collect_row_glyphs;
     use super::command_completion_layout;
     use super::drcs_geometry_class;
     use super::fg_batch_for_page;
@@ -445,6 +446,7 @@ mod geometry_tests {
                 size: slice.size,
                 row_offset: slice.row_offset,
                 columns: Some(slice.width),
+                horizontal_fit: None,
             });
 
         assert_eq!(
@@ -459,6 +461,49 @@ mod geometry_tests {
             glyph_y(16.0, 16.0, layouts[1], 3.0, 0.0..12.0),
             Some((16.0..23.0, 5.0..12.0))
         );
+    }
+
+    #[test]
+    fn kitty_text_fits_a_wide_symbol_in_one_column_without_cropping_ink() {
+        let mut fonts = font41::FontSystem::new(None, 20.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process("\x1b]66;w=1;Ｍ\x07X".as_bytes());
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let row = &snap.rows[0];
+        assert_eq!(row.cells[1], "X");
+
+        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 0, 2, None, false, false);
+        let glyph = glyphs
+            .iter()
+            .find(|glyph| glyph.col == 0 && glyph.layout.columns.is_some())
+            .unwrap();
+        let raster =
+            fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, glyph.cells_wide.into());
+        let ink: Vec<_> = raster
+            .bitmap
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] != 0)
+            .map(|(index, _)| (index as u32 % raster.width) as f32)
+            .collect();
+        let ink_left = ink.iter().copied().reduce(f32::min).unwrap();
+        let ink_right = ink.iter().copied().reduce(f32::max).unwrap() + 1.0;
+        let width = fonts.cell_width as f32;
+        assert!(ink_right - ink_left > width);
+
+        let (draw, samples) = glyph_x(
+            0.0,
+            width,
+            glyph.layout,
+            raster.bearing_x as f32 + glyph.x_offset,
+            0.0..raster.width as f32,
+        )
+        .unwrap();
+        assert!(draw.start >= 0.0 && draw.end <= width);
+        assert!(samples.start <= ink_left + 0.001 && samples.end >= ink_right - 0.001);
     }
 
     #[test]

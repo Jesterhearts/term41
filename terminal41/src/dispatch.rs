@@ -188,6 +188,7 @@ pub(super) fn apply_basic_action(
     preserve_top_origin_scrollback: bool,
     legacy_emoji_compatibility: bool,
     grapheme_mode: bool,
+    grapheme_widths: Option<&mut font41::GraphemeWidths>,
 ) {
     if grapheme_mode {
         let text = match &action {
@@ -204,6 +205,7 @@ pub(super) fn apply_basic_action(
                 text,
                 insert_mode,
                 preserve_top_origin_scrollback,
+                grapheme_widths,
             );
             return;
         }

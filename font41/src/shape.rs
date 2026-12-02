@@ -209,6 +209,7 @@ fn add_synthetic_glyphs(
                 col: col as u16,
                 cells_wide: 1,
                 x_offset: 0.0,
+                x_advance: 0.0,
                 y_offset: 0.0,
             });
             has_glyph[col] = true;
@@ -219,6 +220,7 @@ fn add_synthetic_glyphs(
                 col: col as u16,
                 cells_wide: 1,
                 x_offset: 0.0,
+                x_advance: 0.0,
                 y_offset: 0.0,
             });
             has_glyph[col] = true;
@@ -375,6 +377,7 @@ fn apply_shaped_output(
             col,
             cells_wide: glyph_cells_wide(inputs.cells, col, max_col),
             x_offset: pos.x_offset as f32 * scale,
+            x_advance: pos.x_advance as f32 * scale,
             y_offset,
         });
     }

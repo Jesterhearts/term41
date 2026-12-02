@@ -526,7 +526,7 @@ mod emoji_compatibility_tests {
     #[test]
     fn grapheme_overwrites_use_the_existing_column_span_after_mode_changes() {
         let mut term = TestTerm::new_80x24();
-        term.process("·X\x1b[?2027h·Y".as_bytes());
+        term.process("·X\x1b[?2027hＭY".as_bytes());
         assert_eq!(term.cursor_col(), 5);
         assert!(term.visible_row(0).cells[3].is_empty());
 
@@ -549,13 +549,13 @@ mod emoji_compatibility_tests {
     #[test]
     fn grapheme_mode_applies_to_printing_and_repeat_on_the_status_line() {
         let mut term = TestTerm::new_80x24();
-        term.process("\x1b[2$~\x1b[1$}\x1b[?2027h·\x1b[b".as_bytes());
+        term.process("\x1b[2$~\x1b[1$}\x1b[?2027hＭ\x1b[b".as_bytes());
 
         let status = term.active.status_line.as_ref().unwrap();
         assert_eq!(status.cursor.col, 4);
-        assert_eq!(status.row.cells[0], "·");
+        assert_eq!(status.row.cells[0], "Ｍ");
         assert!(status.row.cells[1].is_empty());
-        assert_eq!(status.row.cells[2], "·");
+        assert_eq!(status.row.cells[2], "Ｍ");
         assert!(status.row.cells[3].is_empty());
         assert_eq!(term.cursor(), (0, 0));
     }
@@ -596,9 +596,24 @@ mod emoji_compatibility_tests {
         assert_eq!(cells[col], farmer);
         assert!(cells[col + 1].is_empty());
         assert_eq!(cells[col + 2], "·");
-        assert!(cells[col + 3].is_empty());
-        assert_eq!(cells[col + 4], "X");
-        assert_eq!(term.take_pending_output(), b"\x1b[1;18R");
+        assert_eq!(cells[col + 3], "X");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;17R");
+    }
+
+    #[test]
+    fn grapheme_mode_uses_font_advances_for_ambiguous_symbols() {
+        let mut term = TestTerm::new_80x24();
+        // Embedded Fairfax HD has a one-cell triangle and a two-cell U+E5E4.
+        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        term.set_grapheme_fonts(&fonts);
+        term.process("\x1b[?2027h▶\u{E5E4}X\x1b[6n".as_bytes());
+
+        let cells = &term.visible_row(0).cells;
+        assert_eq!(cells[0], "▶");
+        assert_eq!(cells[1], "\u{E5E4}");
+        assert!(cells[2].is_empty());
+        assert_eq!(cells[3], "X");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;5R");
     }
 
     #[test]

@@ -899,7 +899,7 @@ mod tests {
         let first = snapshot_terminal(&mut terminal);
         assert_eq!(snapshot_row_text(&first.rows[1]), "B    ");
 
-        for byte in "·".bytes() {
+        for byte in "Ｍ".bytes() {
             processor.process_bytes(&mut terminal, &[byte]);
         }
         let snap = snapshot_terminal(&mut terminal);

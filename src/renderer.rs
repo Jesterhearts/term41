@@ -803,10 +803,12 @@ impl RenderHost {
         if let Some((cols, rows)) = self.current_window_grid_size() {
             self.window_resize_epoch += 1;
             let epoch = self.window_resize_epoch;
-            let cell_width = self.font_system.cell_width;
-            let cell_height = self.font_system.cell_height;
-            if let Some(tab) = self.active_tab_mut() {
-                resize_tab_to_grid(tab, cols, rows, cell_width, cell_height);
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == self.active_tab_id)
+            {
+                resize_tab_to_grid(tab, cols, rows, &self.font_system);
                 tab.window_sync_epoch = epoch;
             }
         }
@@ -843,10 +845,6 @@ impl RenderHost {
 
     fn active_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active_tab_id)
-    }
-
-    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.id == self.active_tab_id)
     }
 
     fn tab_bar_visible(&self) -> bool {
@@ -896,8 +894,6 @@ impl RenderHost {
                 id,
                 cols,
                 rows,
-                cell_width: self.font_system.cell_width,
-                cell_height: self.font_system.cell_height,
                 scrollback_lines: self.config.scrollback_lines,
                 cwd,
                 command: None,
@@ -905,6 +901,7 @@ impl RenderHost {
                 startup_redraw: None,
             },
             &self.config,
+            &self.font_system,
             self.render_thread_handle.clone(),
             self.proxy.clone(),
             self.child_exit_tx.clone(),
@@ -1424,11 +1421,7 @@ impl RenderHost {
             if active_will_resize && tab.id == self.active_tab_id {
                 continue;
             }
-            update_terminal_cell_dimensions(
-                tab,
-                self.font_system.cell_width,
-                self.font_system.cell_height,
-            );
+            update_terminal_cell_dimensions(tab, &self.font_system);
         }
         self.recalculate_grid_size();
     }
@@ -1464,13 +1457,7 @@ impl RenderHost {
             return;
         };
         if tab.window_sync_epoch < epoch {
-            resize_tab_to_grid(
-                tab,
-                cols,
-                rows,
-                self.font_system.cell_width,
-                self.font_system.cell_height,
-            );
+            resize_tab_to_grid(tab, cols, rows, &self.font_system);
             tab.window_sync_epoch = epoch;
         }
         self.active_tab_id = tab.id;

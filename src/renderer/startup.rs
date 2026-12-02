@@ -161,14 +161,18 @@ impl StartupPresenter {
             size.height.saturating_sub(fonts.cell_height),
         );
         let needs_resize = {
-            let terminal = tab.terminal.lock();
-            terminal.viewport().cols != cols
+            let mut terminal = tab.terminal.lock();
+            let needs_resize = terminal.viewport().cols != cols
                 || terminal41::view::total_rows(terminal.active(), terminal.viewport()) != rows
                 || terminal.cell_width() != fonts.cell_width
-                || terminal.cell_height() != fonts.cell_height
+                || terminal.cell_height() != fonts.cell_height;
+            if !needs_resize {
+                terminal.set_grapheme_fonts(fonts);
+            }
+            needs_resize
         };
         if needs_resize {
-            resize_tab_to_grid(tab, cols, rows, fonts.cell_width, fonts.cell_height);
+            resize_tab_to_grid(tab, cols, rows, fonts);
         }
         (cols, rows)
     }

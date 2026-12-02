@@ -58,6 +58,7 @@ pub struct Terminal {
     /// Cell width in pixels. Stored for kitty display-sizing (`c=`/`r=` keys)
     /// once that path is wired up.
     pub(crate) cell_width: u32,
+    pub(crate) grapheme_widths: Option<font41::GraphemeWidths>,
 
     /// System clipboard gateway. Shared between OSC 52 and mouse-driven
     /// copy/paste paths.
@@ -251,6 +252,7 @@ impl Terminal {
             activity: TerminalActivity::default(),
             images: TerminalImageState::default(),
             cell_width,
+            grapheme_widths: None,
             palette,
             base_palette,
             dec_color,
@@ -361,6 +363,21 @@ impl Terminal {
     /// Current cell height in pixels.
     pub fn cell_height(&self) -> u32 {
         self.cell_height
+    }
+
+    /// Use the renderer's font metrics for new ambiguous graphemes in mode
+    /// 2027.
+    pub fn set_grapheme_fonts(
+        &mut self,
+        fonts: &font41::FontSystem,
+    ) {
+        if self
+            .grapheme_widths
+            .as_ref()
+            .is_none_or(|widths| !widths.matches(fonts))
+        {
+            self.grapheme_widths = Some(fonts.grapheme_widths());
+        }
     }
 
     pub fn kitty_images(&self) -> &image41::kitty::KittyImageStore {

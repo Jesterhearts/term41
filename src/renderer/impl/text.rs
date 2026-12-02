@@ -79,6 +79,13 @@ pub(crate) struct GlyphLayout {
     pub row_offset: u8,
     /// An explicit block width in physical cells; ordinary glyphs can overhang.
     pub columns: Option<usize>,
+    pub(super) horizontal_fit: Option<HorizontalFit>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HorizontalFit {
+    scale: f32,
+    shift_px: f32,
 }
 
 impl GlyphLayout {
@@ -88,6 +95,7 @@ impl GlyphLayout {
             size,
             row_offset,
             columns: None,
+            horizontal_fit: None,
         }
     }
 }
@@ -133,14 +141,50 @@ pub(crate) fn glyph_x(
     texture: Range<f32>,
 ) -> Option<(Range<f32>, Range<f32>)> {
     let columns = layout.columns.unwrap_or(0);
-    let (left, scale) = layout.size.horizontal_layout(columns);
-    let x = cell_left + left * cell_w + offset * scale;
+    let (left, base_scale) = layout.size.horizontal_layout(columns);
+    let (scale, shift) = layout.horizontal_fit.map_or((base_scale, 0.0), |fit| {
+        (base_scale * fit.scale, fit.shift_px)
+    });
+    let x = cell_left + left * cell_w + offset * scale + shift;
     let (x, clip) = if layout.columns.is_some() {
         (x, cell_left..cell_left + columns as f32 * cell_w)
     } else {
         (x.floor(), f32::NEG_INFINITY..f32::INFINITY)
     };
     glyph_axis(x, scale, texture, clip)
+}
+
+fn fit_kitty_grapheme(
+    fonts: &FontSystem,
+    glyphs: &[font41::ShapedGlyph],
+    size: TextSize,
+    columns: usize,
+) -> Option<HorizontalFit> {
+    let (left, scale) = size.horizontal_layout(columns);
+    let cell_width = fonts.cell_width as f32;
+    let start = left * cell_width;
+    let end = columns as f32 * cell_width;
+    let mut bounds = glyphs.iter().map(|glyph| fonts.outline_x_bounds(glyph));
+    let (mut ink_left, mut ink_right) = bounds.next()??;
+    for bound in bounds {
+        let (left, right) = bound?;
+        ink_left = ink_left.min(left);
+        ink_right = ink_right.max(right);
+    }
+    if start + ink_left * scale >= 0.0 && start + ink_right * scale <= end {
+        return None;
+    }
+
+    // Keep the whole symbol inside the block without letting its ink overlap
+    // the next character. Shift overhangs in first; only shrink oversized ink.
+    let fit_scale = ((end - start) / ((ink_right - ink_left) * scale)).min(1.0);
+    let min_shift = -start - ink_left * scale * fit_scale;
+    let max_shift = end - start - ink_right * scale * fit_scale;
+    let shift_px = 0.0_f32.max(min_shift).min(max_shift);
+    Some(HorizontalFit {
+        scale: fit_scale,
+        shift_px,
+    })
 }
 
 pub(crate) fn collect_row_glyphs(
@@ -223,15 +267,12 @@ pub(crate) fn collect_row_glyphs(
         if slice.col >= visible_cols as usize || slice.text.as_str() == " " {
             continue;
         }
-        let layout = GlyphLayout {
-            size: slice.size,
-            row_offset: slice.row_offset,
-            columns: Some(slice.width),
-        };
         let (_, scale_x) = slice.size.horizontal_layout(slice.width);
         let max_cells = (slice.width as f32 / scale_x).ceil() as usize;
         let mut cells = Vec::with_capacity(max_cells);
-        for cluster in slice.text.graphemes(true) {
+        let graphemes = slice.text.graphemes(true);
+        let single_grapheme = graphemes.clone().take(2).count() == 1;
+        for cluster in graphemes {
             let width = terminal41::sized_grapheme_width(cluster).max(1);
             if cells.len() >= max_cells {
                 break;
@@ -242,7 +283,19 @@ pub(crate) fn collect_row_glyphs(
             }
         }
         let attrs = vec![snap_row.attrs[slice.col]; cells.len()];
-        for sg in font_system.shape_row_with_drcs(&cells, &attrs, drcs) {
+        let shaped = font_system.shape_row_with_drcs(&cells, &attrs, drcs);
+        let horizontal_fit = if single_grapheme {
+            fit_kitty_grapheme(font_system, &shaped, slice.size, slice.width)
+        } else {
+            None
+        };
+        let layout = GlyphLayout {
+            size: slice.size,
+            row_offset: slice.row_offset,
+            columns: Some(slice.width),
+            horizontal_fit,
+        };
+        for sg in shaped {
             let x = f32::from(sg.col) * font_system.cell_width as f32;
             collect(font_system, sg, slice.col as u16, x, layout);
         }

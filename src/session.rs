@@ -16,6 +16,7 @@ use std::thread::Thread;
 use commands41::CommandEditor;
 use config41::Config;
 use config41::StatusLineMode;
+use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
 use terminal41::Terminal;
@@ -37,8 +38,6 @@ pub(crate) struct SessionRequest {
     /// Terminal grid height in cells, including the status row when one is
     /// configured. The PTY is sized to the main area only.
     pub(crate) rows: u32,
-    pub(crate) cell_width: u32,
-    pub(crate) cell_height: u32,
     pub(crate) scrollback_lines: u32,
     /// Working directory for the child process. `None` inherits ours.
     pub(crate) cwd: Option<PathBuf>,
@@ -76,6 +75,7 @@ fn main_area_rows(
 pub(crate) fn spawn_session(
     request: SessionRequest,
     config: &Config,
+    fonts: &FontSystem,
     render_thread_handle: Arc<OnceLock<Thread>>,
     proxy: EventLoopProxy<AppEvent>,
     child_exit_tx: mpsc::Sender<TabId>,
@@ -84,14 +84,14 @@ pub(crate) fn spawn_session(
         id,
         cols,
         rows,
-        cell_width,
-        cell_height,
         scrollback_lines,
         cwd,
         command,
         window_sync_epoch,
         startup_redraw,
     } = request;
+    let cell_width = fonts.cell_width;
+    let cell_height = fonts.cell_height;
 
     // Create the terminal thread handle before spawning the PTY so the PTY
     // reader can unpark the terminal thread once it starts.
@@ -132,6 +132,7 @@ pub(crate) fn spawn_session(
         "PTY row count and terminal viewport disagree"
     );
     terminal.apply_settings(settings::RuntimeSettings::from(config));
+    terminal.set_grapheme_fonts(fonts);
 
     let (snapshot_publisher, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
     let snapshot_output = Arc::new(Mutex::new(snapshot_output));
