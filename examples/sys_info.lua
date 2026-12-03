@@ -129,14 +129,8 @@ local function render_status()
   terminal.set_status_text(" ⟫ " .. cpu_text .. "  " .. memory_text)
 end
 
-function sleep(seconds)
-  local timer = io.popen("sleep " .. seconds)
-  timer:close()
-end
-
 render_status()
 
 function update()
   render_status()
-  sleep(5)
 end

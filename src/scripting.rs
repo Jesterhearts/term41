@@ -297,6 +297,8 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
     if !permissions.filesystem {
         globals.set("dofile", Value::Nil)?;
         globals.set("loadfile", Value::Nil)?;
+    } else if !permissions.shell {
+        globals.get::<Table>("io")?.set("popen", Value::Nil)?;
     }
     if let Ok(os) = globals.get::<Table>("os") {
         os.set("exit", Value::Nil)?;
@@ -510,6 +512,58 @@ mod tests {
             Value::Nil
         ));
         assert!(globals.get::<Table>("io").is_err());
+    }
+
+    #[test]
+    fn filesystem_scripts_need_shell_permission_to_launch_processes() {
+        for shell in [false, true] {
+            let lua = sandboxed_lua(ScriptPermissions {
+                filesystem: true,
+                shell,
+                ..ScriptPermissions::default()
+            })
+            .unwrap();
+            let globals = lua.globals();
+            let io = globals.get::<Table>("io").unwrap();
+            let os = globals.get::<Table>("os").unwrap();
+
+            assert!(matches!(
+                io.get::<Value>("open").unwrap(),
+                Value::Function(_)
+            ));
+            for (table, name) in [(&io, "popen"), (&os, "execute")] {
+                let value = table.get::<Value>(name).unwrap();
+                assert!(
+                    matches!(
+                        (shell, value),
+                        (false, Value::Nil) | (true, Value::Function(_))
+                    ),
+                    "unexpected value for {name} with shell = {shell}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sys_info_example_runs_with_filesystem_permission_only() {
+        let lua = sandboxed_lua(ScriptPermissions {
+            filesystem: true,
+            ..ScriptPermissions::default()
+        })
+        .unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext::default()));
+        install_terminal_module(&lua, context.clone()).unwrap();
+
+        lua.load(include_str!("../examples/sys_info.lua"))
+            .set_name("sys_info.lua")
+            .exec()
+            .unwrap();
+        call_update(&lua).unwrap();
+
+        let context = context.lock();
+        let status = context.output.status_text.as_deref().unwrap();
+        assert!(status.contains("CPU"));
+        assert!(status.contains("MEM"));
     }
 
     #[test]
