@@ -353,6 +353,7 @@ pub(super) fn apply_osc_action(
     hyperlinks: &mut HyperlinkRegistry,
     active: &mut Screen,
     stash: &mut Screen,
+    selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
     on_alt_screen: bool,
     current_title: &mut Option<String>,
@@ -396,6 +397,7 @@ pub(super) fn apply_osc_action(
                 .hyperlinks(hyperlinks)
                 .active_screen(active)
                 .stashed_screen(stash)
+                .selection(selection)
                 .viewport(viewport)
                 .on_alt_screen(on_alt_screen)
                 .current_title(current_title)

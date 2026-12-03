@@ -138,7 +138,10 @@ impl Row {
         &self,
         col: usize,
     ) -> usize {
-        self.sized_text_at(col).map_or(col, |slice| slice.col)
+        if let Some(slice) = self.sized_text_at(col) {
+            return slice.col;
+        }
+        self.grapheme_span_at(col).map_or(col, |span| span.start)
     }
 
     /// Map a physical grid column to the text's logical column and the

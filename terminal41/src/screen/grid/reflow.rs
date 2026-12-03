@@ -5,15 +5,40 @@ use crate::screen::row::cells_contain_wide;
 
 mod multiline;
 
+#[derive(Clone, Copy)]
+struct Position {
+    row: usize,
+    col: usize,
+}
+
 pub(crate) fn reflow(
     grid: &mut Grid,
     new_width: u32,
 ) {
-    if grid.rows.is_empty() {
-        return;
-    }
+    reflow_rows(grid, new_width, &mut None);
+}
 
-    if grid.rows[0].len() == new_width {
+pub(crate) fn reflow_cursor(
+    grid: &mut Grid,
+    new_width: u32,
+    row: usize,
+    col: u32,
+) -> (usize, u32) {
+    let mut cursor = Some(Position {
+        row,
+        col: col as usize,
+    });
+    reflow_rows(grid, new_width, &mut cursor);
+    let cursor = cursor.unwrap();
+    (cursor.row, cursor.col as u32)
+}
+
+fn reflow_rows(
+    grid: &mut Grid,
+    new_width: u32,
+    cursor: &mut Option<Position>,
+) {
+    if grid.rows.is_empty() || grid.rows[0].len() == new_width {
         return;
     }
 
@@ -22,15 +47,16 @@ pub(crate) fn reflow(
         .iter()
         .any(|row| row.sized_text.iter().any(|slice| slice.size.rows() > 1))
     {
-        reflow_mixed_rows(grid, new_width);
+        reflow_mixed_rows(grid, new_width, cursor);
     } else {
-        reflow_linear_rows(grid, new_width);
+        reflow_linear_rows(grid, new_width, cursor);
     }
 }
 
 fn reflow_linear_rows(
     grid: &mut Grid,
     new_width: u32,
+    cursor: &mut Option<Position>,
 ) {
     let Some(first) = grid.rows.front() else {
         return;
@@ -38,15 +64,16 @@ fn reflow_linear_rows(
     let old_width = first.len();
     super::sized::erase_unfit_for_reflow(grid, new_width as usize);
     if new_width > old_width {
-        grow(grid, new_width as usize);
+        grow(grid, new_width as usize, cursor);
     } else {
-        shrink(grid, new_width);
+        shrink(grid, new_width, cursor);
     }
 }
 
 fn reflow_mixed_rows(
     grid: &mut Grid,
     new_width: u32,
+    cursor: &mut Option<Position>,
 ) {
     // Do not split a soft-wrapped line or the rows occupied by a rectangle.
     // Unrelated lines can still use the ordinary row reflow.
@@ -75,12 +102,23 @@ fn reflow_mixed_rows(
     let mut source = std::mem::take(&mut grid.rows).into_iter();
     let mut output = std::collections::VecDeque::new();
     let mut start = 0;
+    let source_cursor = *cursor;
     for (end, has_multiline) in segments {
         grid.rows.extend(source.by_ref().take(end - start));
+        let mut segment_cursor = source_cursor
+            .filter(|p| (start..end).contains(&p.row))
+            .map(|p| Position {
+                row: p.row - start,
+                col: p.col,
+            });
         if has_multiline {
-            multiline::reflow(grid, new_width);
+            multiline::reflow(grid, new_width, &mut segment_cursor);
         } else {
-            reflow_linear_rows(grid, new_width);
+            reflow_linear_rows(grid, new_width, &mut segment_cursor);
+        }
+        if let Some(mut position) = segment_cursor {
+            position.row += output.len();
+            *cursor = Some(position);
         }
         output.append(&mut grid.rows);
         start = end;
@@ -91,6 +129,7 @@ fn reflow_mixed_rows(
 fn grow(
     grid: &mut Grid,
     new_width: usize,
+    cursor: &mut Option<Position>,
 ) {
     let fg = grid.default_fg;
     let fg_source = grid.default_fg_source;
@@ -122,6 +161,7 @@ fn grow(
         let limit = (src_col + new_width - dst_col).min(s_content);
         let boundary = s.block_boundary(limit);
         let n = d.copy_from(s, src_col..boundary, dst_col);
+        move_cursor_in_copied_range(cursor, src, src_col, src_col + n, dst, dst_col, s_content);
         move_markers_in_copied_range(
             d,
             s,
@@ -153,6 +193,9 @@ fn grow(
             dst_col = 0;
             if dst == src {
                 let content = grid.rows[dst].content_len() as usize;
+                if let Some(p) = cursor.as_mut().filter(|p| p.row == src) {
+                    p.col = p.col.saturating_sub(src_col);
+                }
                 grid.rows[dst].copy_within(src_col.., 0);
                 shift_sized_text_left(&mut grid.rows[dst], src_col);
                 shift_markers_left(&mut grid.rows[dst], src_col);
@@ -173,13 +216,38 @@ fn grow(
 fn shrink(
     grid: &mut Grid,
     new_width: u32,
+    cursor: &mut Option<Position>,
 ) {
     let mut row = 0;
     while row < grid.rows.len() {
         let content = grid.rows[row].content_len();
         if grid.rows[row].len() > new_width {
             if content > new_width {
-                let split = grid.rows[row].block_boundary(new_width as usize);
+                let boundary = grid.rows[row].block_boundary(new_width as usize);
+                // A wide glyph in a one-column terminal keeps its anchor,
+                // as it does when printed directly at that width.
+                let split = if boundary == 0 { 2 } else { boundary };
+                if split > new_width as usize && content as usize == split {
+                    let line = &mut grid.rows[row];
+                    line.truncate(new_width);
+                    line.wrap_end = None;
+                    line.has_wide_cells = false;
+                    if let Some(p) = cursor.as_mut().filter(|p| p.row == row) {
+                        p.col = usize::from(p.col >= split);
+                    }
+                    row += 1;
+                    continue;
+                }
+                if let Some(p) = cursor {
+                    if p.row == row && p.col >= split {
+                        p.row += 1;
+                        p.col -= split;
+                    } else if p.row > row {
+                        p.row += 1;
+                    } else if p.row == row && split > new_width as usize {
+                        p.col = 0;
+                    }
+                }
                 let cells = grid.rows[row].cells.split_off(split);
                 let has_wide_cells = cells_contain_wide(&cells);
                 let first_slice = grid.rows[row]
@@ -218,6 +286,7 @@ fn shrink(
                     grid.default_bg,
                     grid.default_bg_source,
                 );
+                grid.rows[row].has_wide_cells = cells_contain_wide(&grid.rows[row].cells);
                 grid.rows.insert(row + 1, overflow);
                 row += 1;
                 continue;
@@ -250,6 +319,7 @@ fn shrink(
                 let next = row + 1;
                 let next_content = grid.rows[next].content_len() as usize;
                 let to_copy = grid.rows[next].block_boundary(room.min(next_content));
+                move_cursor_in_copied_range(cursor, next, 0, to_copy, row, content, next_content);
 
                 if to_copy > 0 {
                     let (dst, src) = split_current_next(grid, row, next);
@@ -268,8 +338,14 @@ fn shrink(
                 if to_copy >= next_content {
                     let next_wrapped = grid.rows[next].wrapped;
                     grid.rows.remove(next);
+                    if let Some(p) = cursor.as_mut().filter(|p| p.row > next) {
+                        p.row -= 1;
+                    }
                     grid.rows[row].wrapped = next_wrapped;
                 } else {
+                    if let Some(p) = cursor.as_mut().filter(|p| p.row == next) {
+                        p.col -= to_copy;
+                    }
                     grid.rows[next].copy_within(to_copy.., 0);
                     shift_sized_text_left(&mut grid.rows[next], to_copy);
                     shift_markers_left(&mut grid.rows[next], to_copy);
@@ -282,6 +358,24 @@ fn shrink(
                 (grid.rows[row].wrapped && content < new_width as usize).then_some(content);
         }
         row += 1;
+    }
+}
+
+fn move_cursor_in_copied_range(
+    cursor: &mut Option<Position>,
+    src_row: usize,
+    src_start: usize,
+    src_end: usize,
+    dst_row: usize,
+    dst_start: usize,
+    src_content: usize,
+) {
+    if let Some(p) = cursor.as_mut().filter(|p| p.row == src_row)
+        && p.col >= src_start
+        && (p.col < src_end || src_end == src_content)
+    {
+        p.row = dst_row;
+        p.col = dst_start + p.col - src_start;
     }
 }
 
@@ -412,7 +506,7 @@ fn shift_markers_left(
         return;
     }
     if let Some(col) = row.command_start_col {
-        row.command_start_col = (col as usize >= amount).then_some(col - amount as u32);
+        row.command_start_col = col.checked_sub(amount as u32);
     }
     if row.output_start {
         let col = row.output_start_col.unwrap_or(0) as usize;

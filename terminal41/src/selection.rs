@@ -1,8 +1,7 @@
 //! Text-selection model for mouse-driven copy.
 //!
-//! Positions are stored in **absolute** row coordinates -- `total_popped +
-//! index` into the grid -- so selections stay anchored to their content even
-//! as scrollback trims the front of the grid or the user scrolls history.
+//! Selections use absolute grid rows or rendered document rows. Rendered
+//! document rows also address completed command blocks.
 
 mod active;
 mod coords;
@@ -663,41 +662,13 @@ mod integration_tests {
             "foo",
         );
         close_search(&mut term.inner.search, &mut term.inner.selection);
-        assert!(is_cell_selected(
-            term.inner.selection.as_ref(),
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            4
-        ));
-        assert!(is_cell_selected(
-            term.inner.selection.as_ref(),
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            5
-        ));
-        assert!(is_cell_selected(
-            term.inner.selection.as_ref(),
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            6
-        ));
-        assert!(!is_cell_selected(
-            term.inner.selection.as_ref(),
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            3
-        ));
-        assert!(!is_cell_selected(
-            term.inner.selection.as_ref(),
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            7
-        ));
+        let selection = term.inner.selection.as_ref();
+        for col in 0..11 {
+            assert_eq!(
+                is_rendered_cell_selected(selection, 0, col),
+                (4..=6).contains(&col)
+            );
+        }
     }
 
     #[test]

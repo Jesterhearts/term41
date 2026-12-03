@@ -151,6 +151,7 @@ pub(super) fn handle_osc(
     hyperlinks: &mut HyperlinkRegistry,
     active_screen: &mut Screen,
     stashed_screen: &mut Screen,
+    selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
     on_alt_screen: bool,
     current_title: &mut Option<String>,
@@ -186,6 +187,7 @@ pub(super) fn handle_osc(
         .hyperlinks(hyperlinks)
         .active_screen(active_screen)
         .stashed_screen(stashed_screen)
+        .selection(selection)
         .viewport(viewport)
         .on_alt_screen(on_alt_screen)
         .current_title(current_title)
@@ -292,6 +294,7 @@ fn apply_parsed_osc(
     hyperlinks: &mut HyperlinkRegistry,
     active_screen: &mut Screen,
     stashed_screen: &mut Screen,
+    selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
     on_alt_screen: bool,
     current_title: &mut Option<String>,
@@ -344,6 +347,7 @@ fn apply_parsed_osc(
         ParsedOscAction::ShellIntegration(action) => shell_integration::apply(
             action,
             active_screen,
+            selection,
             viewport,
             on_alt_screen,
             current_prompt_row,
@@ -354,6 +358,7 @@ fn apply_parsed_osc(
             action,
             current_directory,
             active_screen,
+            selection,
             viewport,
             on_alt_screen,
             current_prompt_row,
@@ -623,6 +628,7 @@ mod tests {
                 .hyperlinks(&mut self.registry)
                 .active_screen(&mut self.screen)
                 .stashed_screen(&mut self.stash)
+                .selection(&mut None)
                 .viewport(&self.viewport)
                 .on_alt_screen(false)
                 .current_title(&mut self.title)

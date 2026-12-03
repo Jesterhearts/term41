@@ -45,10 +45,12 @@ pub(super) fn parse_osc_633(rest: &[u8]) -> Option<VscodeShellIntegrationAction>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_vscode(
     action: VscodeShellIntegrationAction,
     current_directory: &mut Option<PathBuf>,
     screen: &mut Screen,
+    selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
     on_alt_screen: bool,
     current_prompt_row: &mut Option<u64>,
@@ -59,6 +61,7 @@ pub(super) fn apply_vscode(
         VscodeShellIntegrationAction::Lifecycle(action) => apply(
             action,
             screen,
+            selection,
             viewport,
             on_alt_screen,
             current_prompt_row,
@@ -74,9 +77,11 @@ pub(super) fn apply_vscode(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     action: ShellIntegrationAction,
     screen: &mut Screen,
+    selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
     on_alt_screen: bool,
     current_prompt_row: &mut Option<u64>,
@@ -86,7 +91,7 @@ pub(super) fn apply(
     match action {
         ShellIntegrationAction::PromptStart => {
             if !on_alt_screen {
-                crate::screen::start_command_block(screen, viewport);
+                crate::screen::start_command_block(screen, viewport, selection);
             }
             let abs = mark_current_row(screen, viewport, |row| {
                 row.prompt_start = true;

@@ -440,6 +440,7 @@ pub(super) fn active_row_index(
 pub(super) fn start_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
+    selection: &mut Option<crate::selection::Selection>,
 ) {
     if page_memory_active(screen) {
         return;
@@ -448,6 +449,12 @@ pub(super) fn start_command_block(
         // Readline can repaint only the prompt and skip over command cells
         // already on screen. A prompt marker must not erase those cells.
         if !cursor_is_on_prompt_row(screen, viewport) {
+            if selection.as_ref().is_some_and(|selection| {
+                selection.rendered
+                    && selection.ordered().1.row >= active_block_document_base(screen)
+            }) {
+                *selection = None;
+            }
             reset_active_command_block(screen, viewport);
         }
         return;
@@ -474,6 +481,9 @@ pub(super) fn start_command_block(
         default_bg_source: screen.grid.default_bg_source,
     };
     let completed_rows = active_block_rendered_rows_len_for_viewport(screen, viewport);
+    if let Some(selection) = selection.as_mut().filter(|s| s.rendered) {
+        rebase_archived_selection(screen, selection);
+    }
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
     grid::sized::erase_split_at(&mut completed, completed_rows);
     completed.rows.truncate(completed_rows);
@@ -487,6 +497,23 @@ pub(super) fn start_command_block(
     screen.cursor.row = 0;
     screen.cursor.col = 0;
     screen.offset = 0;
+}
+
+fn rebase_archived_selection(
+    screen: &Screen,
+    selection: &mut crate::selection::Selection,
+) {
+    let first_active_row = active_block_document_base(screen);
+    for point in [
+        &mut selection.anchor,
+        &mut selection.head,
+        &mut selection.origin,
+    ] {
+        if point.row >= first_active_row {
+            // Archived rows no longer carry the live grid's recycling offset.
+            point.row -= screen.grid.total_popped as u64;
+        }
+    }
 }
 
 fn cursor_is_on_prompt_row(
@@ -705,6 +732,20 @@ pub(super) fn active_block_document_base(screen: &Screen) -> u64 {
     screen.rendered_row_base
         + completed_block_rendered_rows_len(screen)
         + screen.grid.total_popped as u64
+}
+
+/// Retained command blocks and the document row where each starts.
+pub(super) fn completed_document_blocks(
+    screen: &Screen
+) -> impl Iterator<Item = (u64, &CommandBlock)> {
+    screen
+        .scrollback_blocks
+        .iter()
+        .scan(screen.rendered_row_base, |base, block| {
+            let start = *base;
+            *base += command_block_rendered_rows_len(block) as u64 + 1;
+            Some((start, block))
+        })
 }
 
 /// Translate a local row -- a zero-based index into the rows the screen still
@@ -1283,9 +1324,9 @@ pub(super) fn set_private_mode(
 
 /// Resize a single screen to new dimensions.
 ///
-/// Reflows scrolling grids on width changes and keeps page-memory rows at
-/// their addressed positions, clipping cells past the new width. Clamps the
-/// cursor and resets the scroll region.
+/// Reflows scrolling grids on width changes and moves the cursor with the
+/// text. Page-memory rows keep their addressed positions and clip at the new
+/// width. The cursor stays in the viewport and the scroll region is reset.
 pub(super) fn resize_screen(
     screen: &mut Screen,
     old_cols: u32,
@@ -1379,11 +1420,8 @@ fn resize_scrolling_grid(
     if new_cols != old_cols {
         let anchors = anchor_images(&grid.rows, images);
 
-        let cursor_abs_now =
-            grid.rows.len().saturating_sub(effective_old_rows) + cursor.row as usize;
-        let old_distance_from_bottom = grid.rows.len().saturating_sub(cursor_abs_now + 1);
-
-        self::grid::reflow(grid, new_cols);
+        let (new_abs, new_col) = self::grid::reflow_cursor(grid, new_cols, cursor_abs, cursor.col);
+        let popped = grid.rows.len().saturating_sub(max_rows);
 
         while grid.rows.len() > max_rows {
             self::grid::sized::erase_split_at(grid, 1);
@@ -1392,13 +1430,20 @@ fn resize_scrolling_grid(
 
         restore_images(&grid.rows, &anchors, images);
 
-        let new_abs = grid.rows.len().saturating_sub(old_distance_from_bottom + 1);
-
         let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
         cursor.row = new_abs
-            .saturating_sub(visible_start)
+            .saturating_sub(popped + visible_start)
             .min(new_rows as usize - 1) as u32;
-        cursor.col = cursor.col.min(new_cols.saturating_sub(1));
+        let row = grid.rows.get(visible_start + cursor.row as usize);
+        let cols = row.map_or(new_cols, |row| {
+            (new_cols / u32::from(row.line_attr.text_layout().0.columns_per_cell())).max(1)
+        });
+        // Keep an insertion point at the right edge in pending-wrap state.
+        cursor.col = if new_col == cols && row.is_some_and(|row| row.content_len() >= cols) {
+            new_col
+        } else {
+            new_col.min(cols.saturating_sub(1))
+        };
     } else {
         let old_len = grid.rows.len();
         let old_abs = grid.rows.len().saturating_sub(effective_old_rows) + cursor.row as usize;
@@ -1472,6 +1517,83 @@ mod integration_tests {
 
     fn visible_text_flat(term: &Terminal) -> String {
         visible_text(term).replace('\n', "")
+    }
+
+    #[test]
+    fn resize_moves_cursor_with_wrapped_text_and_preserves_pending_wrap() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"abcdef");
+        term.resize(3, 4);
+        assert_eq!(term.cursor(), (1, 3));
+        term.process(b"g");
+        assert_eq!(term.cursor(), (2, 1));
+        term.resize(8, 4);
+        assert_eq!(term.cursor(), (0, 7));
+        term.process(b"h");
+        assert!(visible_row_text(&term, 0).starts_with("abcdefgh"));
+    }
+
+    #[test]
+    fn resize_tracks_the_cursor_with_text_below_it() {
+        let mut term = TestTerm::new(8, 5, 10, 16, 8);
+        term.process(b"abcdefgh\r\n12345678\r\nzz\x1b[1;5H");
+        term.resize(4, 5);
+        assert_eq!(term.cursor(), (1, 0));
+        term.process(b"X");
+        assert_eq!(visible_row_text(&term, 1), "Xfgh");
+        assert_eq!(visible_row_text(&term, 2), "1234");
+    }
+
+    #[test]
+    fn resize_tracks_the_cursor_after_trimming_scrollback() {
+        let mut term = TestTerm::new(6, 2, 1, 16, 8);
+        term.process(b"abcdefghijklmnop");
+        term.resize(3, 2);
+        assert_eq!(term.cursor(), (1, 1));
+        term.process(b"q");
+        assert_eq!(visible_row_text(&term, 1), "pq ");
+    }
+
+    #[test]
+    fn resize_keeps_wide_glyphs_together_at_wrap_boundaries() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process("a界語z".as_bytes());
+        term.resize(2, 4);
+        assert_eq!(visible_row_text(&term, 0), "a ");
+        assert_eq!(term.visible_row(1).cells(), &["界", ""]);
+        assert_eq!(term.visible_row(2).cells(), &["語", ""]);
+        assert_eq!(term.cursor(), (3, 1));
+
+        term.resize(3, 4);
+        assert_eq!(term.visible_row(0).cells(), &["a", "界", ""]);
+        assert_eq!(term.visible_row(1).cells(), &["語", "", "z"]);
+        assert_eq!(term.cursor(), (1, 3));
+
+        term.resize(1, 5);
+        assert_eq!(visible_row_text(&term, 1), "界");
+        assert_eq!(visible_row_text(&term, 2), "語");
+        assert_eq!(visible_row_text(&term, 3), "z");
+    }
+
+    #[test]
+    fn widening_does_not_pull_half_a_glyph_onto_the_previous_row() {
+        let mut term = TestTerm::new(3, 4, 10, 16, 8);
+        term.process("abc界z".as_bytes());
+        term.resize(4, 4);
+        assert_eq!(term.visible_row(0).cells(), &["a", "b", "c", " "]);
+        assert_eq!(term.visible_row(1).cells(), &["界", "", "z", " "]);
+        assert_eq!(term.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn resize_tracks_the_cursor_after_a_multiline_text_block() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"abc\x1b]66;s=2;A\x07");
+        term.resize(4, 4);
+        assert_eq!(term.visible_row(1).sized_text()[0].columns(), 0..2);
+        assert_eq!(term.cursor(), (1, 2));
+        term.process(b"x");
+        assert_eq!(term.visible_row(1).cells()[2], "x");
     }
 
     fn status_line_text(term: &Terminal) -> Option<String> {

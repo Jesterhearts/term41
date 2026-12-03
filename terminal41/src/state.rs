@@ -440,11 +440,8 @@ impl Terminal {
             cols,
             rows,
         );
-        shift_visible_absolute_rows(
-            &mut self.selection,
-            &mut self.search,
-            outcome.active.prepended_rows,
-        );
+        shift_visible_absolute_rows(&mut self.selection, outcome.active.prepended_rows);
+        self.search.invalidate();
         let primary_prepend = if self.on_alt_screen {
             outcome.stash.prepended_rows
         } else {

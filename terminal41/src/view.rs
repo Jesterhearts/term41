@@ -102,6 +102,7 @@ impl crate::Terminal {
         &mut self,
         action: SearchAction<'_>,
     ) {
+        self.refresh_search_matches();
         let offset = match action {
             SearchAction::Open => {
                 selection::open_search(&mut self.search);
@@ -126,6 +127,15 @@ impl crate::Terminal {
         };
         self.set_viewport_offset(offset);
         self.invalidate_snapshot_rows();
+    }
+
+    pub(crate) fn refresh_search_matches(&mut self) {
+        if self
+            .search
+            .refresh_if_dirty(&self.active, &self.viewport, self.on_alt_screen)
+        {
+            self.invalidate_snapshot_rows();
+        }
     }
 
     /// Copy the current selection without exposing mutable screen state.

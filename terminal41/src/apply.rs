@@ -14,7 +14,6 @@ use crate::dynamic_color::effective_runtime_palette;
 use crate::feature;
 use crate::graphics;
 use crate::metadata::shift_terminal_metadata_rows;
-use crate::metadata::shift_visible_absolute_rows;
 use crate::screen;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
@@ -108,9 +107,9 @@ pub(crate) fn apply(
     let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
     let input_context_before = snapshot_dirty::input_context_state(terminal);
     if !terminal.on_alt_screen && action_clears_history_blocks(&action) {
+        rebase_selection_before_clearing_blocks(terminal);
         let shifted =
             screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
-        shift_visible_absolute_rows(&mut terminal.selection, &mut terminal.search, shifted);
         shift_terminal_metadata_rows(&mut terminal.metadata, shifted);
         terminal.snapshot.mark_all();
     }
@@ -203,6 +202,7 @@ pub(crate) fn apply(
                 &mut terminal.hyperlinks,
                 &mut terminal.active,
                 &mut terminal.stash,
+                &mut terminal.selection,
                 &terminal.viewport,
                 terminal.on_alt_screen,
                 &mut terminal.metadata.current_title,
@@ -254,6 +254,28 @@ pub(crate) fn apply(
     }
     snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope);
     pending
+}
+
+fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
+    let Some(selection) = terminal.selection.as_mut().filter(|s| s.rendered) else {
+        return;
+    };
+    let completed_rows = screen::completed_block_rendered_rows_len(&terminal.active);
+    let first_active_row = screen::active_block_document_base(&terminal.active);
+    let grid_len = terminal.active.grid.rows.len();
+    let first_visible =
+        screen::screen_viewport(&terminal.active, &terminal.viewport).top_index(grid_len) as u64;
+    if selection.ordered().0.row.min(selection.origin.row) < first_active_row + first_visible {
+        terminal.selection = None;
+        return;
+    }
+    for point in [
+        &mut selection.anchor,
+        &mut selection.head,
+        &mut selection.origin,
+    ] {
+        point.row -= completed_rows;
+    }
 }
 
 /// Place a fully-decoded sixel image at the current cursor position.

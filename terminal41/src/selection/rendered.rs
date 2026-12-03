@@ -44,18 +44,15 @@ pub(super) fn rendered_row_ref(
     rendered_row: u64,
 ) -> Option<&Row> {
     let idx = rendered_row;
-    let mut base = screen.rendered_row_base;
-    for block in &screen.scrollback_blocks {
+    for (base, block) in screen::completed_document_blocks(screen) {
         let block_rows = screen::command_block_rendered_rows_len(block) as u64;
         if idx < base + block_rows {
             let local = idx.checked_sub(base)? as usize;
             return block.grid.rows.get(local);
         }
-        base += block_rows;
-        if idx == base {
+        if idx == base + block_rows {
             return None;
         }
-        base += 1;
     }
     let local = idx.checked_sub(screen::active_block_document_base(screen))? as usize;
     screen.grid.rows.get(local)

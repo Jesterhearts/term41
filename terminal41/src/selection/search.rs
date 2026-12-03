@@ -1,20 +1,19 @@
 //! Search-in-scrollback state.
 //!
-//! Match positions use absolute row indices — `Grid::total_popped +
-//! index_in_rows` — so matches stay pinned to their row content even as
-//! new PTY output trims the front of scrollback. Matching is exact,
-//! case-sensitive, and single-row only in this first cut; a query longer
-//! than a row's content simply finds no hits there.
+//! Primary-screen matches use rendered document rows, including completed
+//! command blocks. Alternate-screen matches use absolute grid rows.
+//! Matching is exact, case-sensitive, and confined to a single row.
 
-use super::coords::screen_row_to_absolute;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
+use crate::Row;
 use crate::Screen;
 use crate::Viewport;
+use crate::lifecycle_ops;
+use crate::screen;
 
-/// A single match span, inclusive on both ends. Multi-byte grapheme cells
-/// still count as one column each, matching how the row stores them.
+/// A single match span, inclusive on both ends, in terminal columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchSpan {
     /// Absolute row containing the match.
@@ -44,17 +43,44 @@ pub struct SearchState {
     pub active: bool,
     /// Typed query. Empty query produces no matches.
     pub query: String,
-    /// All matches currently in the grid, in document order.
+    /// All matches in document order.
     pub matches: Vec<MatchSpan>,
     /// Index of the "focused" match — the one `next`/`prev` cycle from,
     /// and the one the viewport scrolls to. Ignored when `matches` is empty.
     pub active_idx: usize,
+    on_alt_screen: bool,
+    dirty: bool,
 }
 
 impl SearchState {
     /// Create an inactive empty search state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.dirty = self.active && !self.query.is_empty();
+    }
+
+    pub(crate) fn refresh_if_dirty(
+        &mut self,
+        screen: &Screen,
+        viewport: &Viewport,
+        on_alt_screen: bool,
+    ) -> bool {
+        let screen_changed = self.on_alt_screen != on_alt_screen;
+        self.on_alt_screen = on_alt_screen;
+        if !self.active || !(screen_changed || self.dirty) {
+            return false;
+        }
+        let old_idx = self.active_idx;
+        let old_matches = std::mem::take(&mut self.matches);
+        let focused = old_matches.get(old_idx).filter(|_| !screen_changed);
+        recompute_matches(self, screen, viewport);
+        self.active_idx = focused
+            .and_then(|focused| self.matches.iter().position(|m| m == focused))
+            .unwrap_or_else(|| first_match_at_viewport(self, screen, viewport));
+        screen_changed || old_matches != self.matches || old_idx != self.active_idx
     }
 }
 
@@ -76,7 +102,7 @@ pub fn close_search(
             anchor,
             head,
             mode: SelectionMode::Char,
-            rendered: false,
+            rendered: !search.on_alt_screen,
             origin: anchor,
         });
     }
@@ -84,6 +110,7 @@ pub fn close_search(
     search.query.clear();
     search.matches.clear();
     search.active_idx = 0;
+    search.dirty = false;
 }
 
 /// Open search and reset any prior query/matches.
@@ -92,6 +119,7 @@ pub fn open_search(search: &mut SearchState) {
     search.query.clear();
     search.matches.clear();
     search.active_idx = 0;
+    search.dirty = false;
 }
 
 /// Whether search is currently active.
@@ -171,11 +199,12 @@ pub fn is_cell_match(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
-    is_absolute_cell_match(search, abs_row, screen_col)
+    search_row(search, screen, viewport, screen_row)
+        .is_some_and(|row| is_absolute_cell_match(search, row, screen_col))
 }
 
-/// Test a cell using its absolute active-grid row, without a viewport offset.
+/// Test a cell using its document row, or its absolute grid row on the
+/// alternate screen.
 pub(crate) fn is_absolute_cell_match(
     search: &SearchState,
     absolute_row: u64,
@@ -184,7 +213,11 @@ pub(crate) fn is_absolute_cell_match(
     if !search.active || search.matches.is_empty() {
         return false;
     }
-    search.matches.iter().any(|m| m.contains(absolute_row, col))
+    let first = search.matches.partition_point(|m| m.row < absolute_row);
+    search.matches[first..]
+        .iter()
+        .take_while(|m| m.row == absolute_row)
+        .any(|m| m.contains(absolute_row, col))
 }
 
 /// Whether a viewport cell belongs to the active search match.
@@ -195,11 +228,26 @@ pub fn is_cell_active_match(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    let abs_row = screen_row_to_absolute(screen, viewport, screen_row);
-    is_absolute_cell_active_match(search, abs_row, screen_col)
+    search_row(search, screen, viewport, screen_row)
+        .is_some_and(|row| is_absolute_cell_active_match(search, row, screen_col))
 }
 
-/// Test the focused match using an absolute active-grid row.
+fn search_row(
+    search: &SearchState,
+    screen: &Screen,
+    viewport: &Viewport,
+    row: u32,
+) -> Option<u64> {
+    if search.on_alt_screen {
+        let top = viewport.top_index(screen.grid.rows.len());
+        return Some((screen.grid.total_popped + top) as u64 + u64::from(row));
+    }
+    let top = lifecycle_ops::rendered_view_top(screen, viewport, viewport.rows);
+    screen::document_row_for_local_row(screen, viewport, top as usize + row as usize)
+}
+
+/// Test the focused match in the same row coordinates as
+/// `is_absolute_cell_match`.
 pub(crate) fn is_absolute_cell_active_match(
     search: &SearchState,
     absolute_row: u64,
@@ -220,44 +268,52 @@ fn refresh_search(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
-    recompute_matches(search, screen);
-    if search.matches.is_empty() {
-        search.active_idx = 0;
-        return screen.offset;
-    }
-    let viewport_top = screen_row_to_absolute(screen, viewport, 0);
-    search.active_idx = search
+    recompute_matches(search, screen, viewport);
+    search.active_idx = first_match_at_viewport(search, screen, viewport);
+    scroll_to_active_match(search, screen, viewport)
+}
+
+fn first_match_at_viewport(
+    search: &SearchState,
+    screen: &Screen,
+    viewport: &Viewport,
+) -> usize {
+    let Some(viewport_top) = search_row(search, screen, viewport, 0) else {
+        return 0;
+    };
+    search
         .matches
         .iter()
         .position(|m| m.row >= viewport_top)
-        .unwrap_or(0);
-    scroll_to_active_match(search, screen, viewport)
+        .unwrap_or(0)
 }
 
 fn recompute_matches(
     search: &mut SearchState,
     screen: &Screen,
+    viewport: &Viewport,
 ) {
+    search.dirty = false;
     search.matches.clear();
     if search.query.is_empty() {
         return;
     }
     let q = search.query.as_str();
-    let popped = screen.grid.total_popped as u64;
     let mut text = String::new();
     let mut cell_byte_starts: Vec<usize> = Vec::new();
-    for (local, row) in screen.grid.rows.iter().enumerate() {
+    let mut scan = |base: u64, local: usize, row: &Row| {
+        let cols = viewport.cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
+        let cells = &row.cells[..row.cells.len().min(cols as usize)];
         text.clear();
         cell_byte_starts.clear();
-        cell_byte_starts.reserve(row.cells.len());
-        for cell in &row.cells {
+        cell_byte_starts.reserve(cells.len());
+        for cell in cells {
             cell_byte_starts.push(text.len());
             text.push_str(cell);
         }
         if text.len() < q.len() {
-            continue;
+            return;
         }
-        let abs_row = popped + local as u64;
         for (byte, _) in text.match_indices(q) {
             let start_col = cell_byte_starts
                 .partition_point(|&s| s <= byte)
@@ -267,10 +323,35 @@ fn recompute_matches(
                 .partition_point(|&s| s < end_byte)
                 .saturating_sub(1) as u32;
             search.matches.push(MatchSpan {
-                row: abs_row,
+                row: base + local as u64,
                 start_col,
                 end_col,
             });
+        }
+    };
+    if search.on_alt_screen {
+        let top = viewport.top_index(screen.grid.rows.len());
+        let base = (screen.grid.total_popped + top) as u64;
+        for (local, row) in screen
+            .grid
+            .rows
+            .iter()
+            .skip(top)
+            .take(viewport.rows as usize)
+            .enumerate()
+        {
+            scan(base, local, row);
+        }
+    } else {
+        for (base, block) in screen::completed_document_blocks(screen) {
+            for (local, row) in block.grid.rows.iter().enumerate() {
+                scan(base, local, row);
+            }
+        }
+        let base = screen::active_block_document_base(screen);
+        let len = screen::active_block_rendered_rows_len_for_viewport(screen, viewport);
+        for (local, row) in screen.grid.rows.iter().take(len).enumerate() {
+            scan(base, local, row);
         }
     }
 }
@@ -284,25 +365,15 @@ fn scroll_to_active_match(
     let Some(m) = search.matches.get(search.active_idx).copied() else {
         return screen.offset;
     };
-    let popped = screen.grid.total_popped as u64;
-    let Some(local) = m.row.checked_sub(popped) else {
+    if search.on_alt_screen || screen::page_memory_active(screen) {
+        return screen.offset;
+    }
+    let Some(local) = screen::local_row_for_document_row(screen, viewport, m.row) else {
         return screen.offset;
     };
-    let local = local as usize;
-    let grid_len = screen.grid.rows.len();
-    let rows = viewport.rows as usize;
-    if local >= grid_len {
-        return screen.offset;
-    }
-    if grid_len <= rows {
-        return 0;
-    }
-    let ideal_top = local.saturating_sub(rows / 2);
-    let max_top = grid_len - rows;
-    let top = ideal_top.min(max_top);
-    let next_offset = (grid_len - rows - top) as u32;
-    let max_offset = screen.grid.scrollback_len(viewport);
-    next_offset.min(max_offset)
+    let max_top = screen::rendered_scrollback_len(screen, viewport);
+    let centered_top = local.saturating_sub(viewport.rows as usize / 2);
+    max_top.saturating_sub(centered_top as u32)
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ pub(crate) use self::rect::erase_rect_selective;
 pub(crate) use self::rect::fill_rect;
 pub(crate) use self::rect::reverse_attrs_rect;
 pub(crate) use self::reflow::reflow;
+pub(crate) use self::reflow::reflow_cursor;
 pub(crate) use self::scroll::delete_cols;
 pub(crate) use self::scroll::insert_cols;
 pub(crate) use self::scroll::scroll_down_in_rect;

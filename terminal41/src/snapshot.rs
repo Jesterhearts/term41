@@ -192,6 +192,7 @@ pub fn publish_terminal_snapshot(
 
 /// Snapshot the terminal's visible state under the lock.
 pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
+    terminal.refresh_search_matches();
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
@@ -435,21 +436,29 @@ fn snapshot_grid_row(
         matched: (0..cols)
             .map(|c| {
                 let (offset, c) = text_hit(c);
-                active_absolute_row.is_some_and(|absolute_row| {
-                    is_absolute_cell_match(&terminal.search, absolute_row.saturating_sub(offset), c)
-                })
+                rendered_row
+                    .or(active_absolute_row)
+                    .is_some_and(|absolute_row| {
+                        is_absolute_cell_match(
+                            &terminal.search,
+                            absolute_row.saturating_sub(offset),
+                            c,
+                        )
+                    })
             })
             .collect(),
         active_match: (0..cols)
             .map(|c| {
                 let (offset, c) = text_hit(c);
-                active_absolute_row.is_some_and(|absolute_row| {
-                    is_absolute_cell_active_match(
-                        &terminal.search,
-                        absolute_row.saturating_sub(offset),
-                        c,
-                    )
-                })
+                rendered_row
+                    .or(active_absolute_row)
+                    .is_some_and(|absolute_row| {
+                        is_absolute_cell_active_match(
+                            &terminal.search,
+                            absolute_row.saturating_sub(offset),
+                            c,
+                        )
+                    })
             })
             .collect(),
         prompt_start: grid_row.prompt_start,
@@ -481,26 +490,25 @@ fn rendered_row<'a>(
 ) -> RenderedRow<'a> {
     let top = rendered_view_top(terminal, terminal_rows);
     let mut idx = top + screen_row;
-    let mut rendered_base = terminal.active.rendered_row_base;
-    for block in &terminal.active.scrollback_blocks {
+    let mut active_base = terminal.active.rendered_row_base;
+    for (base, block) in crate::screen::completed_document_blocks(&terminal.active) {
         let block_rows = crate::screen::command_block_rendered_rows_len(block) as u32;
         if idx < block_rows {
             return RenderedRow::History {
-                rendered_row: rendered_base + idx as u64,
+                rendered_row: base + idx as u64,
                 grid_row: &block.grid.rows[idx as usize],
             };
         }
         idx -= block_rows;
-        rendered_base += block_rows as u64;
         if idx == 0 {
             return RenderedRow::Separator;
         }
         idx -= 1;
-        rendered_base += 1;
+        active_base = base + u64::from(block_rows) + 1;
     }
     let local = idx.min(terminal.active.grid.rows.len().saturating_sub(1) as u32);
     let absolute_row = terminal.active.grid.total_popped as u64 + u64::from(local);
-    let rendered_row = rendered_base + absolute_row;
+    let rendered_row = active_base + absolute_row;
     RenderedRow::Active {
         rendered_row,
         absolute_row,

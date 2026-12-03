@@ -124,6 +124,127 @@ fn closing_search_selects_the_live_match_with_retained_or_trimmed_history() {
 }
 
 #[test]
+fn search_highlights_and_selects_completed_command_output() {
+    let mut term = TestTerm::new(20, 3, 100, 16, 8);
+    term.process(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\run\r\n\x1b]133;C\x1b\\old hit\r\nout\r\n\x1b]133;D;0\x1b\\");
+    term.process(b"\x1b]133;A\x1b\\$ live hit");
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("hit"));
+    term.update_search(SearchAction::Previous);
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    let snap = output.read();
+    assert_eq!(snap.search.as_ref().unwrap().match_count, 2);
+    assert!(snap.viewport_offset > 0);
+    assert!(snap.rows.iter().any(|row| {
+        row.cells.concat().starts_with("old hit")
+            && row.active_match[3..8] == [false, true, true, true, false]
+    }));
+
+    term.update_search(SearchAction::Close);
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    assert!(output.read().rows.iter().any(|row| {
+        row.cells.concat().starts_with("old hit")
+            && row.selected[3..8] == [false, true, true, true, false]
+    }));
+}
+
+#[test]
+fn search_selection_follows_output_into_a_completed_block() {
+    let mut term = TestTerm::new(10, 3, 2, 16, 8);
+    term.process(b"\x1b]133;A\x07$ run\x1b]133;B\x07\r\n\x1b]133;C\x07");
+    term.process(b"out0\r\nout1\r\nout2\r\nout3\r\nout4\r\nhit5\r\nout6");
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("hit5"));
+    term.update_search(SearchAction::Close);
+    term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    assert_eq!(
+        terminal41::selection::selection_text(term.selection(), term.active()).as_deref(),
+        Some("hit5"),
+    );
+}
+
+#[test]
+fn replacing_an_unfinished_command_clears_its_search_selection() {
+    let mut term = TestTerm::new(10, 3, 100, 16, 8);
+    term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07hit\r\nnext");
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("hit"));
+    term.update_search(SearchAction::Close);
+    assert!(term.has_selection());
+
+    term.process(b"\x1b]133;A\x07$ replacement");
+    assert!(term.selection().is_none());
+}
+
+#[test]
+fn clearing_scrollback_keeps_only_search_selections_in_live_rows() {
+    for (query, expected) in [("live", Some("live")), ("old", None), ("active", None)] {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ run\x1b]133;B\x07\r\n\x1b]133;C\x07old");
+        term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ active\r\nout0\r\nout1\r\nlive");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append(query));
+        term.update_search(SearchAction::Close);
+        assert!(term.has_selection());
+        term.process(b"\x1b[3J");
+        assert_eq!(
+            terminal41::selection::selection_text(term.selection(), term.active()).as_deref(),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn search_refreshes_after_overwrite_even_without_an_intervening_snapshot() {
+    for (alt_screen, publish_before_close) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        if alt_screen {
+            term.process(b"\x1b[?1049h");
+        }
+        term.process(b"hit");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("hit"));
+        let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+        term.process(b"\rbye");
+
+        if publish_before_close {
+            publish_terminal_snapshot(&mut term, &mut publisher);
+            output.update();
+            let snap = output.read();
+            assert_eq!(snap.search.as_ref().unwrap().match_count, 0);
+            assert!(snap.rows.iter().all(|row| !row.matched.iter().any(|m| *m)));
+        }
+
+        term.update_search(SearchAction::Close);
+        assert!(term.selection().is_none());
+    }
+}
+
+#[test]
+fn search_rebuilds_matches_when_reflow_changes_row_boundaries() {
+    let mut term = TestTerm::new(8, 3, 100, 16, 8);
+    term.process(b"abcxyz");
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("xyz"));
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+
+    for (cols, expected_matches) in [(4, 0), (8, 1)] {
+        term.resize(cols, 3);
+        publish_terminal_snapshot(&mut term, &mut publisher);
+        output.update();
+        assert_eq!(
+            output.read().search.as_ref().unwrap().match_count,
+            expected_matches
+        );
+    }
+}
+
+#[test]
 fn settings_recolor_both_screens_and_keep_row_arrays_aligned_after_resize() {
     let mut term = TestTerm::new(10, 3, 100, 16, 8);
     term.process(b"primary\x1b[?1049halternate");

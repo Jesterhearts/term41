@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::selection::Selection;
-use crate::selection::search::SearchState;
 
 /// Current OSC 133 shell-integration phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,7 +92,6 @@ pub struct TerminalMetadata {
 
 pub(crate) fn shift_visible_absolute_rows(
     selection: &mut Option<Selection>,
-    search: &mut SearchState,
     delta: u64,
 ) {
     if delta == 0 {
@@ -103,9 +101,6 @@ pub(crate) fn shift_visible_absolute_rows(
         selection.anchor.row = selection.anchor.row.saturating_add(delta);
         selection.head.row = selection.head.row.saturating_add(delta);
         selection.origin.row = selection.origin.row.saturating_add(delta);
-    }
-    for span in &mut search.matches {
-        span.row = span.row.saturating_add(delta);
     }
 }
 

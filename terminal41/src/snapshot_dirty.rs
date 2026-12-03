@@ -214,6 +214,7 @@ pub(crate) fn mark_snapshot_dirty_after(
     if scope == SnapshotDirtyScope::None {
         return;
     }
+    terminal.search.invalidate();
 
     let after = snapshot_dirty_baseline(terminal);
     if sized_text_changed

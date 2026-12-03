@@ -14,6 +14,14 @@ pub(super) fn apply_to_snapshot(
     if snap.on_alt_screen || snap.viewport_rows == 0 {
         return;
     }
+    // The pinned prompt must not cover visible search results.
+    if snap
+        .rows
+        .iter()
+        .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
+    {
+        return;
+    }
 
     sticky_prompt_row.screen_row = 0;
     let mut sticky_prompt_row = Some(sticky_prompt_row);
@@ -185,6 +193,23 @@ mod tests {
         assert_eq!(snapshot_row_text(&snap.rows[1]), "out5    ");
         assert_eq!(snapshot_row_text(&snap.rows[2]), "out6    ");
         assert_eq!(snapshot_row_text(&snap.rows[3]).trim_end(), "");
+    }
+
+    #[test]
+    fn sticky_prompt_does_not_cover_search_results() {
+        let mut terminal = terminal_with_completed_block();
+        terminal.update_search(view::SearchAction::Open);
+        terminal.update_search(view::SearchAction::Append("out"));
+        let max_top = (view::rendered_rows_len(terminal.active(), terminal.viewport()) as u32)
+            .saturating_sub(terminal.viewport().rows);
+        terminal.set_viewport_offset(max_top.saturating_sub(4));
+        let mut snap = terminal_snapshot(&mut terminal);
+        assert!(snap.rows[0].matched[0]);
+        let sticky_prompt = row_snapshot(&terminal, &snap);
+        assert!(sticky_prompt.is_some());
+        apply_to_snapshot(&mut snap, sticky_prompt);
+        assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
+        assert!(snap.rows[0].matched[0]);
     }
 
     #[test]
