@@ -1,4 +1,44 @@
+use std::time::Duration;
+use std::time::Instant;
+
+use font41::attrs::CellAttrs;
+
 use crate::window_host::TabId;
+
+pub(super) const TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
+pub(super) const RAPID_TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(250);
+
+pub(super) fn blink_phase_off(
+    elapsed: Duration,
+    half_period: Duration,
+) -> bool {
+    (elapsed.as_nanos() / half_period.as_nanos()) & 1 == 1
+}
+
+pub(super) fn duration_until_next_phase(
+    elapsed: Duration,
+    half_period: Duration,
+) -> Duration {
+    let period_nanos = half_period.as_nanos();
+    let remaining_nanos = period_nanos - elapsed.as_nanos() % period_nanos;
+    Duration::from_nanos(remaining_nanos as u64)
+}
+
+pub(super) fn next_text_blink_deadline(
+    frame_time: Instant,
+    elapsed: Duration,
+    blink_attrs: CellAttrs,
+) -> Option<Instant> {
+    // Every slow phase boundary is also a rapid phase boundary.
+    let half_period = if blink_attrs.contains(CellAttrs::RAPID_BLINK) {
+        RAPID_TEXT_BLINK_HALF_PERIOD
+    } else if blink_attrs.contains(CellAttrs::BLINK) {
+        TEXT_BLINK_HALF_PERIOD
+    } else {
+        return None;
+    };
+    Some(frame_time + duration_until_next_phase(elapsed, half_period))
+}
 
 pub(super) fn should_suspend_terminal_area(
     active_tab_id: TabId,

@@ -489,8 +489,12 @@ impl RenderHost {
         let Some(renderer) = self.renderer.as_ref() else {
             return Some(Duration::ZERO);
         };
+        let text_blink_wait = renderer.text_blink_wait();
         if renderer.visual_bell_active() || renderer.has_animated_background() {
-            return Some(FRAME_DURATION.saturating_sub(last_frame_duration));
+            return text_blink_wait
+                .into_iter()
+                .chain(Some(FRAME_DURATION.saturating_sub(last_frame_duration)))
+                .min();
         }
         let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
@@ -514,6 +518,7 @@ impl RenderHost {
             .map(|delay| delay.saturating_sub(last_frame_duration));
         cursor_wait
             .into_iter()
+            .chain(text_blink_wait)
             .chain(image_wait)
             .chain(spinner_wait)
             .min()

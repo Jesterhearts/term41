@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use config41::CursorShape;
 use font41::FontSystem;
@@ -67,6 +68,8 @@ use super::push_terminal_dirty_rect;
 use super::push_underline_quads;
 use super::resolve_painted_cell;
 use super::row_blink_key;
+use super::row_cache::RowBlinkKey;
+use super::row_cache::row_blink_attrs;
 use super::row_cursor_key;
 use super::row_hidden_by_sticky_prompt;
 use super::row_popup_clip_key;
@@ -80,6 +83,10 @@ use crate::APP_START_TIME;
 use crate::renderer::GUTTER_MENU_ITEMS;
 use crate::renderer::GutterPopup;
 use crate::renderer::POPUP_WIDTH_CELLS;
+use crate::renderer::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+use crate::renderer::frame_state::TEXT_BLINK_HALF_PERIOD;
+use crate::renderer::frame_state::blink_phase_off;
+use crate::renderer::frame_state::next_text_blink_deadline;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::gutter_popup_origin;
 use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
@@ -317,8 +324,11 @@ pub(super) fn build_render_geometry(
         ..*layout
     };
     let popup_clip = popup_clip(renderer, gutter_popup, &chrome_layout);
-    let blink_off = (APP_START_TIME.get().unwrap().elapsed().as_millis() / 500) & 1 == 1;
-    let rapid_blink_off = (APP_START_TIME.get().unwrap().elapsed().as_millis() / 250) & 1 == 1;
+    let frame_time = Instant::now();
+    let elapsed = frame_time.duration_since(*APP_START_TIME.get().unwrap());
+    let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
+    let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
+    let mut visible_blink_attrs = CellAttrs::empty();
     let font_generation = font_system.font_generation();
     let force_terminal_layer_repaint = layout.terminal_y_offset != 0.0;
     let force_row_repaint_by_area = force_terminal_layer_repaint && !suspend_terminal_area;
@@ -379,6 +389,9 @@ pub(super) fn build_render_geometry(
             }
             continue;
         }
+        let blink_attrs = row_blink_attrs(snap, snap_row);
+        visible_blink_attrs |= blink_attrs;
+        let blink_key = row_blink_key(blink_attrs, blink_off, rapid_blink_off);
         let cache_key = row_render_key(
             renderer,
             snap,
@@ -386,8 +399,7 @@ pub(super) fn build_render_geometry(
             row,
             cursor_state,
             popup_clip.as_ref(),
-            blink_off,
-            rapid_blink_off,
+            blink_key,
             font_generation,
             layout,
         );
@@ -432,8 +444,7 @@ pub(super) fn build_render_geometry(
             row,
             cursor_state,
             popup_clip.as_ref(),
-            blink_off,
-            rapid_blink_off,
+            blink_key,
             font_generation,
             layout,
         );
@@ -445,6 +456,8 @@ pub(super) fn build_render_geometry(
         }
         renderer.row_geometry_cache[row as usize] = Some(CachedRowKey { key: cache_key });
     }
+    renderer.text_blink_deadline =
+        next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
 
     append_visual_bell_overlay(renderer, &mut geometry, snap, layout);
 
@@ -624,8 +637,7 @@ pub(super) fn row_render_key(
     row: u32,
     cursor_state: CursorRenderState,
     popup_clip: Option<&ClipRect>,
-    blink_off: bool,
-    rapid_blink_off: bool,
+    blink: RowBlinkKey,
     font_generation: u64,
     layout: &FrameLayout,
 ) -> RowRenderKey {
@@ -640,7 +652,7 @@ pub(super) fn row_render_key(
             block_y_offset: layout.block_y_offset.to_bits(),
         },
         cursor: row_cursor_key(cursor_state, row),
-        blink: row_blink_key(snap, snap_row, blink_off, rapid_blink_off),
+        blink,
         gutter_marker: RowGutterMarkerKey {
             prompt_start: snap_row.prompt_start,
             exit_status: snap_row.exit_status,

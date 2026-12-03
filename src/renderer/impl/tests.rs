@@ -134,6 +134,41 @@ mod geometry_tests {
     }
 
     #[test]
+    fn visible_blinking_text_schedules_its_next_phase() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use crate::renderer::frame_state::next_text_blink_deadline;
+        use crate::renderer::r#impl::row_cache::row_blink_attrs;
+
+        let mut snap = snapshot(4, 1);
+        snap.rows[0].line_attr = LineAttr::DoubleWidth;
+        snap.rows[0].attrs[0] = CellAttrs::BLINK;
+        snap.rows[0].attrs[2] = CellAttrs::RAPID_BLINK;
+
+        let frame_time = Instant::now();
+        let elapsed = Duration::from_millis(240);
+        let deadline = |snap: &TermSnapshot| {
+            next_text_blink_deadline(frame_time, elapsed, row_blink_attrs(snap, &snap.rows[0]))
+        };
+
+        // Only the first two cells fit on a double-width row.
+        assert_eq!(
+            deadline(&snap),
+            Some(frame_time + Duration::from_millis(260))
+        );
+        snap.rows[0].attrs[1] = CellAttrs::RAPID_BLINK;
+        assert_eq!(
+            deadline(&snap),
+            Some(frame_time + Duration::from_millis(10))
+        );
+
+        snap.rows[0].attrs[0] = CellAttrs::empty();
+        snap.rows[0].attrs[1] = CellAttrs::empty();
+        assert_eq!(deadline(&snap), None);
+    }
+
+    #[test]
     fn terminal_blocks_bottom_align_when_shorter_than_viewport() {
         let mut snap = snapshot(4, 5);
         snap.rows.truncate(2);

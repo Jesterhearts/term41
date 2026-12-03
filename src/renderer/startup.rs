@@ -36,6 +36,10 @@ use crate::renderer::TAB_MENU_ITEMS;
 use crate::renderer::TAB_MENU_WIDTH_CELLS;
 use crate::renderer::TabContextMenu;
 use crate::renderer::compute_gutter_width;
+use crate::renderer::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+use crate::renderer::frame_state::TEXT_BLINK_HALF_PERIOD;
+use crate::renderer::frame_state::blink_phase_off;
+use crate::renderer::frame_state::duration_until_next_phase;
 use crate::renderer::grid::resize_tab_to_grid;
 use crate::renderer::gutter_popup_origin;
 use crate::renderer::r#impl::CURSOR_BLINK_HALF_PERIOD;
@@ -465,7 +469,7 @@ impl StartupPresenter {
         let spinner_delay = tabs
             .iter()
             .any(|tab| activity_spins(tab.activity))
-            .then(|| duration_until_next_phase(started, TAB_SPINNER_INTERVAL));
+            .then(|| duration_until_next_phase(started.elapsed(), TAB_SPINNER_INTERVAL));
         next_startup_redraw_delay(&frame, started)
             .into_iter()
             .chain(spinner_delay)
@@ -549,8 +553,8 @@ fn build_startup_frame(
     started: Instant,
 ) -> StartupFrame {
     let elapsed = started.elapsed();
-    let blink_off = blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD);
-    let rapid_blink_off = blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD / 2);
+    let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
+    let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let cursor_visible = cursor_visible_for_frame(&snap, elapsed);
     StartupFrame {
         snap,
@@ -559,14 +563,6 @@ fn build_startup_frame(
         blink_off,
         rapid_blink_off,
     }
-}
-
-fn blink_phase_off(
-    elapsed: Duration,
-    half_period: Duration,
-) -> bool {
-    let half_nanos = half_period.as_nanos().max(1);
-    ((elapsed.as_nanos() / half_nanos) & 1) == 1
 }
 
 fn cursor_visible_for_frame(
@@ -589,13 +585,16 @@ fn next_startup_redraw_delay(
     started: Instant,
 ) -> Option<Duration> {
     let mut delay = None;
-    if startup_frame_has_cursor_blink(frame)
-        || startup_frame_has_blinking_text(frame, CellAttrs::BLINK)
-    {
-        delay = Some(duration_until_next_phase(started, CURSOR_BLINK_HALF_PERIOD));
+    let elapsed = started.elapsed();
+    if startup_frame_has_cursor_blink(frame) {
+        delay = Some(duration_until_next_phase(elapsed, CURSOR_BLINK_HALF_PERIOD));
+    }
+    if startup_frame_has_blinking_text(frame, CellAttrs::BLINK) {
+        let text_delay = duration_until_next_phase(elapsed, TEXT_BLINK_HALF_PERIOD);
+        delay = Some(delay.map_or(text_delay, |d| d.min(text_delay)));
     }
     if startup_frame_has_blinking_text(frame, CellAttrs::RAPID_BLINK) {
-        let rapid_delay = duration_until_next_phase(started, CURSOR_BLINK_HALF_PERIOD / 2);
+        let rapid_delay = duration_until_next_phase(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
         delay = Some(delay.map_or(rapid_delay, |d| d.min(rapid_delay)));
     }
     if let Some(image_delay) = frame
@@ -623,30 +622,6 @@ fn startup_frame_has_blinking_text(
             .copied()
             .any(|attrs| attrs.contains(blink_attr) && blink_animation_enabled(&frame.snap, attrs))
     })
-}
-
-fn duration_until_next_phase(
-    started: Instant,
-    half_period: Duration,
-) -> Duration {
-    duration_until_next_phase_from_elapsed(started.elapsed(), half_period)
-}
-
-fn duration_until_next_phase_from_elapsed(
-    elapsed: Duration,
-    half_period: Duration,
-) -> Duration {
-    let elapsed_nanos = elapsed.as_nanos();
-    let period_nanos = half_period.as_nanos();
-    if period_nanos == 0 {
-        return Duration::ZERO;
-    }
-    let remainder = elapsed_nanos % period_nanos;
-    if remainder == 0 {
-        half_period
-    } else {
-        Duration::from_nanos((period_nanos - remainder) as u64)
-    }
 }
 
 fn paint_gutter_popup(
@@ -1734,10 +1709,8 @@ mod tests {
 
     #[test]
     fn duration_until_next_phase_returns_remaining_half_period() {
-        let remaining = duration_until_next_phase_from_elapsed(
-            Duration::from_millis(125),
-            Duration::from_millis(500),
-        );
+        let remaining =
+            duration_until_next_phase(Duration::from_millis(125), Duration::from_millis(500));
         assert_eq!(remaining, Duration::from_millis(375));
     }
 

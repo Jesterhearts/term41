@@ -13,6 +13,7 @@ use super::terminal_row_y;
 use crate::renderer::paint::blink_animation_enabled;
 use crate::renderer::paint::resolve_painted_cell;
 use crate::renderer::paint::row_paintable_cols;
+use crate::renderer::paint::visible_row_cols;
 
 /// Reuse tracks baked pixels in the terminal layer, not atlas-backed geometry.
 /// A cache hit holds no atlas references and does not need frame pins.
@@ -121,25 +122,32 @@ pub(in crate::renderer) fn gutter_fill_bg_for_col0(
     resolve_painted_cell(snap, snap_row, row, 0, block_cursor, has_background_image).fill_bg
 }
 
-pub(super) fn row_blink_key(
+pub(super) fn row_blink_attrs(
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,
+) -> CellAttrs {
+    let blink_mask = CellAttrs::BLINK | CellAttrs::RAPID_BLINK;
+    let mut blink_attrs = CellAttrs::empty();
+    for &attrs in &snap_row.attrs[..visible_row_cols(snap, snap_row) as usize] {
+        if blink_animation_enabled(snap, attrs) {
+            blink_attrs |= attrs & blink_mask;
+            if blink_attrs == blink_mask {
+                break;
+            }
+        }
+    }
+    blink_attrs
+}
+
+pub(super) fn row_blink_key(
+    blink_attrs: CellAttrs,
     blink_off: bool,
     rapid_blink_off: bool,
 ) -> RowBlinkKey {
-    let mut key = RowBlinkKey::default();
-    for attrs in &snap_row.attrs {
-        if blink_animation_enabled(snap, *attrs) && attrs.contains(CellAttrs::BLINK) {
-            key.blink_off = blink_off;
-        }
-        if blink_animation_enabled(snap, *attrs) && attrs.contains(CellAttrs::RAPID_BLINK) {
-            key.rapid_blink_off = rapid_blink_off;
-        }
-        if key.blink_off && key.rapid_blink_off {
-            break;
-        }
+    RowBlinkKey {
+        blink_off: blink_off && blink_attrs.contains(CellAttrs::BLINK),
+        rapid_blink_off: rapid_blink_off && blink_attrs.contains(CellAttrs::RAPID_BLINK),
     }
-    key
 }
 
 pub(super) fn row_popup_clip_key(

@@ -205,6 +205,7 @@ pub struct Renderer {
     terminal_row_generations: Vec<u64>,
     terminal_block_y_offset_rows: u32,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
+    text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
     image_depth: ImageDepthLayer,
     uploads: RendererUploads,
@@ -574,6 +575,7 @@ impl Renderer {
             terminal_row_generations: Vec::new(),
             terminal_block_y_offset_rows: 0,
             row_geometry_cache: Vec::new(),
+            text_blink_deadline: None,
             terminal_layer,
             image_depth,
             uploads: RendererUploads::default(),
@@ -698,6 +700,11 @@ impl Renderer {
             .is_some_and(|start| start.elapsed() < BELL_FLASH_DURATION)
     }
 
+    pub(super) fn text_blink_wait(&self) -> Option<Duration> {
+        self.text_blink_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
     /// Width reserved for the gutter at the given cell width, in pixels.
     /// Returns `0` when disabled so callers can add it unconditionally.
     /// Scaled to `cell_width / 3` (min 4px) so the gutter stays
@@ -730,15 +737,22 @@ impl Renderer {
     pub fn acquire_frame(&mut self) -> Option<(wgpu::SurfaceTexture, wgpu::TextureView)> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.surface_config);
-                return None;
+                None
             }
             other => {
                 error!("surface error: {other:?}");
-                return None;
+                None
             }
+        };
+        let Some(frame) = frame else {
+            // An expired blink deadline would otherwise retry without parking.
+            self.text_blink_deadline = self.text_blink_deadline.map(|deadline| {
+                deadline.max(Instant::now() + super::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD)
+            });
+            return None;
         };
         let view = frame
             .texture
