@@ -511,7 +511,7 @@ pub(crate) fn request_kitty_file_permission(
         let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
         let _ = proxy.send_event(AppEvent::ResolveKittyFileRequest {
             tab_id,
-            request,
+            request: Box::new(request),
             decision,
         });
     });

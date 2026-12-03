@@ -80,7 +80,7 @@ pub(crate) enum AppEvent {
     },
     ResolveKittyFileRequest {
         tab_id: TabId,
-        request: KittyFileRequest,
+        request: Box<KittyFileRequest>,
         decision: PermissionDecision,
     },
     /// The render thread could not initialize a GPU renderer and is staying on

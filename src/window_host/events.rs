@@ -153,7 +153,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                 request,
                 decision,
             } => {
-                resolve_kitty_file_request(&mut self.input, tab_id, request, decision);
+                resolve_kitty_file_request(&mut self.input, tab_id, *request, decision);
             }
             AppEvent::DismissRecordingPopup(token) => {
                 let dismiss = matches!(
