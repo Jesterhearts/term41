@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use config41::keybindings::Action;
+use renderer_sw41::StartupPresenter;
+use renderer41::startup_snapshot_path;
 use winit::application::ApplicationHandler;
 use winit::event::ElementState;
 use winit::event::Ime;
@@ -49,9 +51,7 @@ use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
-use crate::renderer::background::startup_snapshot_path;
 use crate::renderer::compute_gutter_width;
-use crate::renderer::startup::StartupPresenter;
 use crate::unpark_thread_if_started;
 
 impl ApplicationHandler<AppEvent> for WindowHost {
@@ -228,6 +228,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                 scale_factor,
                 self.metrics.startup_gutter,
                 startup_background,
+                *APP_START_TIME.get().unwrap(),
             )
         });
         if present_startup_frame(self, event_loop, &window) {

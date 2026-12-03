@@ -26,6 +26,28 @@ pub(crate) struct HistoryDeletionView {
     pub(crate) scroll: usize,
 }
 
+impl HistoryDeletionView {
+    pub(crate) fn render_view(&self) -> renderer41::HistoryDeletionView {
+        let rows = self
+            .displayed
+            .iter()
+            .map(|&idx| {
+                self.entries
+                    .get(idx)
+                    .map(|entry| renderer41::HistoryDeletionRow {
+                        command: entry.command.clone(),
+                        cwd: entry.cwd.clone(),
+                    })
+            })
+            .collect();
+        renderer41::HistoryDeletionView {
+            query: self.query.clone(),
+            rows,
+            scroll: self.scroll,
+        }
+    }
+}
+
 pub(crate) fn history_deletion_view(
     entries: Vec<history41::StoredHistoryEntry>
 ) -> HistoryDeletionView {

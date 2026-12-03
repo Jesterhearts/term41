@@ -26,6 +26,16 @@ pub(crate) struct CommandPaletteView {
     pub(crate) selected: usize,
 }
 
+impl CommandPaletteView {
+    pub(crate) fn render_view(&self) -> renderer41::CommandPaletteView {
+        renderer41::CommandPaletteView {
+            query: self.query.clone(),
+            labels: self.items.iter().map(|item| item.label.clone()).collect(),
+            selected: self.selected,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandPaletteArgumentKind {
     WorkingDirectory,

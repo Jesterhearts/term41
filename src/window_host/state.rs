@@ -16,6 +16,8 @@ use history41::HistoryStore;
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyWriter;
+use renderer_sw41::StartupPresenter;
+pub(crate) use renderer41::TabId;
 use smol_str::SmolStr;
 use terminal41::ClipboardRequest;
 use terminal41::KittyFileRequest;
@@ -42,19 +44,6 @@ use crate::renderer::PermissionModal;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
-use crate::renderer::startup::StartupPresenter;
-
-/// Stable identifier for a tab. Monotonically increasing; never reused, so
-/// background threads that race with a tab close can't accidentally address
-/// the wrong session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TabId(pub(crate) u64);
-
-impl From<TabId> for u64 {
-    fn from(val: TabId) -> Self {
-        val.0
-    }
-}
 
 /// Commands sent from the render thread back to the window thread.
 pub(crate) enum AppEvent {

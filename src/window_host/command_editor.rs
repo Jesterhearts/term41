@@ -66,23 +66,6 @@ pub(crate) fn command_editor_input_context(terminal: &Terminal) -> Option<Comman
     command_editor_view_context(terminal)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CommandEditorPopupSide {
-    Above,
-    Below,
-}
-
-pub(crate) fn command_editor_popup_side_for_row(
-    screen_row: u32,
-    viewport_rows: u32,
-) -> CommandEditorPopupSide {
-    if screen_row < viewport_rows.max(1) / 2 {
-        CommandEditorPopupSide::Below
-    } else {
-        CommandEditorPopupSide::Above
-    }
-}
-
 pub(crate) fn command_editor_mouse_paste_kind(
     command_editor_open: bool,
     pressed: bool,

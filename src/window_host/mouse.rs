@@ -6,6 +6,8 @@ use commands41::EditorInput;
 use commands41::EditorSettings;
 use commands41::apply_input;
 use config41::keybindings::Action;
+use renderer41::TAB_MENU_WIDTH_CELLS;
+use renderer41::build_tab_bar_layout;
 use terminal41::HostInput;
 use terminal41::HostInputEffects;
 use terminal41::HostMouse;
@@ -72,7 +74,6 @@ use super::update_tab_context_menu;
 use super::write_host_bytes;
 use crate::MULTI_CLICK_WINDOW;
 use crate::RESIZE_BORDER;
-use crate::TAB_MENU_WIDTH_CELLS;
 use crate::format_duration;
 use crate::mouse_report_position_from_pixels;
 use crate::popup_command_text;
@@ -83,7 +84,6 @@ use crate::renderer;
 use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
-use crate::renderer::paint::build_tab_bar_layout;
 use crate::reset_viewport_and_invalidate;
 
 pub(crate) fn handle_cursor_moved(

@@ -15,6 +15,9 @@ members = [
   "hooks41",
   "image41",
   "pty-pipe41",
+  "renderer-hw41",
+  "renderer-sw41",
+  "renderer41",
   "selftest41",
   "shellhist41",
   "terminal41",
@@ -40,18 +43,26 @@ image41              = { path = "image41", default-features = false }
 infer                = { version = "0.22.0", default-features = false }
 log                  = "0.4.35"
 nucleo-matcher       = "0.3.1"
-palette              = { version = "0.7.7", default-features = false, features = [
-  "named",
-  "named_from_str",
-  "std",
-] }
+palette              = {
+  version          = "0.7.7",
+  default-features = false,
+  features         = [
+    "named",
+    "named_from_str",
+    "std",
+  ]
+}
 parking_lot          = { version = "0.13.0" }
 png                  = "0.18.1"
 pty-pipe41           = { path = "pty-pipe41" }
+renderer-hw41        = { path = "renderer-hw41" }
+renderer-sw41        = { path = "renderer-sw41" }
+renderer41           = { path = "renderer41" }
 rusqlite             = { version = "0.43.0", features = ["bundled"] }
 serde                = { version = "1.0.229", features = ["derive"] }
 shellhist41          = { path = "shellhist41" }
 smol_str             = { version = "0.3.7", features = ["serde"] }
+terminal41           = { path = "terminal41" }
 tether-map           = "0.2.1"
 tracing              = "0.1.44"
 triple_buffer        = "9.0.1"
@@ -68,65 +79,44 @@ name    = "vte_parse"
 
 [dependencies]
 arc-swap                       = "1.9.5"
-atomic-write-file              = "0.3.1"
 bitflags.workspace             = true
-bytemuck                       = { version = "1.25.2", features = [
-  "derive",
-  "extern_crate_alloc"
-] }
 clip41.workspace               = true
 commands41.workspace           = true
 config41.workspace             = true
 cueue.workspace                = true
 dirs.workspace                 = true
-evictor                        = "0.7.2"
 flate2.workspace               = true
 font41.workspace               = true
 fontdb                         = "0.24.0"
 harfrust                       = "0.16.1"
 history41.workspace            = true
 hooks41.workspace              = true
-image41.workspace              = true
 infer.workspace                = true
 log.workspace                  = true
-mlua                           = { version = "0.12.3", default-features = false, features = [
-  "lua54",
-  "vendored"
-] }
+mlua                           = { version = "0.12.3", default-features = false, features = ["lua54", "vendored"] }
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
-palette.workspace              = true
 parking_lot.workspace          = true
 png.workspace                  = true
 pollster                       = "1.0.3"
 pty-pipe41.workspace           = true
+renderer-hw41.workspace        = true
+renderer-sw41.workspace        = true
+renderer41.workspace           = true
 serde.workspace                = true
 shellhist41.workspace          = true
 smol_str.workspace             = true
-softbuffer                     = "0.4.8"
-terminal41                     = { path = "terminal41" }
-time                           = { version = "0.3.55", features = [
-  "formatting",
-  "local-offset",
-  "macros"
-] }
+terminal41.workspace           = true
+time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 tracing.workspace              = true
 tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace        = true
-utils41.workspace              = true
 vtepp.workspace                = true
-wgpu                           = { version = "30.0.2", default-features = false, features = [
-  "gles",
-  "serde",
-  "wgsl"
-] }
 winit.workspace                = true
 
 [dev-dependencies]
-criterion = { version = "0.8.2", default-features = false, features = [
-  "html_reports"
-] }
+criterion = { version = "0.8.2", default-features = false, features = ["html_reports"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"
@@ -138,7 +128,7 @@ deadlock-detection   = ["parking_lot/deadlock_detection"]
 # Use the GPU renderer. Without this feature, keep the software presenter.
 hardware-accelerated = []
 # Optional in-memory GIF and video decoding.
-oxideav              = ["image41/oxideav"]
+oxideav              = ["renderer-hw41/oxideav", "renderer-sw41/oxideav"]
 # Adds a hook which tracks Ctrl+C hits in the PTY output stream, allowing us
 # to measure end-to-end latency of Ctrl+C for performance testing. Used only
 # for development.
@@ -151,7 +141,7 @@ testonly-perf-ctrl-c = []
 # W/ software startup, the delay should be hidden, but if you want the fastest
 # time to handoff from software to GPU rendering, you can disable this and use
 # wgpu's OpenGL backend.
-vulkan               = ["wgpu/vulkan"]
+vulkan               = ["renderer-hw41/vulkan"]
 # Enables arboard's zwlr_data_control_manager_v1 backend on Wayland, giving
 # access to compositors that implement the protocol (sway, wayfire, Hyprland,
 # etc.) without requiring a focused-window hack. Disable only for

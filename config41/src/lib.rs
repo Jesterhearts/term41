@@ -27,6 +27,7 @@ pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
 pub use runtime::config;
+pub use runtime::data_dir_path;
 pub(crate) use runtime::dedupe_paths;
 pub(crate) use runtime::expand_path;
 pub use runtime::init_config;

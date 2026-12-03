@@ -285,6 +285,11 @@ modal applies only to the single clipboard request that triggered the prompt.
 
 ### Rendering and UI
 
+[`renderer-hw41`](renderer-hw41/) draws terminal snapshots with wgpu.
+[`renderer-sw41`](renderer-sw41/) draws the same snapshots in software at startup and when GPU
+rendering is unavailable. Both use [`renderer41`](renderer41/) for shared layout, text shaping, and
+UI types. The `term41` app coordinates the window, input, and renderer handoff.
+
 - GPU text/background rendering via `wgpu`
 - configurable VSync and GPU power preference
 - startup software paint path for low time-to-first-paint

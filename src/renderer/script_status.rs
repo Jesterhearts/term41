@@ -1,6 +1,5 @@
+use renderer41::local_status_line_row;
 use terminal41::TermSnapshot;
-
-use crate::renderer::paint::local_status_line_row;
 
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
 

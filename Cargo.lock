@@ -3869,6 +3869,69 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "renderer-hw41"
+version = "0.2.1"
+dependencies = [
+ "atomic-write-file",
+ "bytemuck",
+ "commands41",
+ "config41",
+ "dirs 7.0.0",
+ "evictor",
+ "font41",
+ "image41",
+ "infer",
+ "log",
+ "palette",
+ "png",
+ "pollster",
+ "renderer41",
+ "smol_str 0.3.7",
+ "terminal41",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
+ "utils41",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "renderer-sw41"
+version = "0.2.1"
+dependencies = [
+ "commands41",
+ "config41",
+ "font41",
+ "image41",
+ "log",
+ "palette",
+ "renderer41",
+ "smol_str 0.3.7",
+ "softbuffer",
+ "terminal41",
+ "unicode-segmentation",
+ "unicode-width",
+ "utils41",
+ "winit",
+]
+
+[[package]]
+name = "renderer41"
+version = "0.2.1"
+dependencies = [
+ "commands41",
+ "config41",
+ "font41",
+ "palette",
+ "smol_str 0.3.7",
+ "terminal41",
+ "unicode-segmentation",
+ "unicode-width",
+ "utils41",
+]
+
+[[package]]
 name = "resvg"
 version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4487,9 +4550,7 @@ name = "term41"
 version = "0.2.1"
 dependencies = [
  "arc-swap",
- "atomic-write-file",
  "bitflags 2.13.2",
- "bytemuck",
  "clip41",
  "commands41",
  "config41",
@@ -4497,7 +4558,6 @@ dependencies = [
  "cueue",
  "dirs 7.0.0",
  "embed-resource",
- "evictor",
  "flate2",
  "font41",
  "fontdb",
@@ -4505,30 +4565,28 @@ dependencies = [
  "history41",
  "hooks41",
  "ico",
- "image41",
  "infer",
  "log",
  "mlua",
  "nucleo-matcher",
  "open",
- "palette",
  "parking_lot 0.13.0",
  "png",
  "pollster",
  "pty-pipe41",
+ "renderer-hw41",
+ "renderer-sw41",
+ "renderer41",
  "serde",
  "shellhist41",
  "smol_str 0.3.7",
- "softbuffer",
  "terminal41",
  "time",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
  "unicode-width",
- "utils41",
  "vtepp",
- "wgpu",
  "winit",
 ]
 

@@ -1,0 +1,24 @@
+[package]
+name    = "renderer-sw41"
+version = "0.2.1"
+edition = "2024"
+license = "Unlicense"
+
+[dependencies]
+commands41.workspace           = true
+config41.workspace             = true
+font41.workspace               = true
+image41.workspace              = true
+log.workspace                  = true
+palette.workspace              = true
+renderer41.workspace           = true
+smol_str.workspace             = true
+softbuffer                     = "0.4.8"
+terminal41.workspace           = true
+unicode-segmentation.workspace = true
+unicode-width.workspace        = true
+utils41.workspace              = true
+winit.workspace                = true
+
+[features]
+oxideav = ["image41/oxideav"]

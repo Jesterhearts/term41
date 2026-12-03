@@ -1,7 +1,34 @@
 use font41::FontSystem;
+use renderer_sw41::StartupPresenter;
 use terminal41::Terminal;
 
 use crate::window_host::Tab;
+
+/// Before handoff the window thread owns the PTY. Use the presenter's
+/// grid and font metrics even if fonts load while the GPU starts.
+pub(crate) fn fit_startup_tab(
+    tab: &Tab,
+    presenter: &StartupPresenter,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> (u32, u32) {
+    let fonts = presenter.font_system();
+    let (cols, rows) = presenter.grid_dimensions(size);
+    let needs_resize = {
+        let mut terminal = tab.terminal.lock();
+        let needs_resize = terminal.viewport().cols != cols
+            || terminal41::view::total_rows(terminal.active(), terminal.viewport()) != rows
+            || terminal.cell_width() != fonts.cell_width
+            || terminal.cell_height() != fonts.cell_height;
+        if !needs_resize {
+            terminal.set_grapheme_fonts(fonts);
+        }
+        needs_resize
+    };
+    if needs_resize {
+        resize_tab_to_grid(tab, cols, rows, fonts);
+    }
+    (cols, rows)
+}
 
 pub(super) fn resize_tab_to_grid(
     tab: &Tab,

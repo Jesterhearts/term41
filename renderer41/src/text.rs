@@ -1,0 +1,322 @@
+use std::ops::Range;
+
+use font41::FontSystem;
+use font41::attrs::CellAttrs;
+use palette::Srgb;
+use smol_str::SmolStr;
+use terminal41::RowSnapshot;
+use terminal41::TermSnapshot;
+use terminal41::TextSize;
+use unicode_segmentation::UnicodeSegmentation;
+use utils41::lerp_u8;
+
+use crate::paint::blink_animation_enabled;
+use crate::paint::bold_glyph_enabled;
+use crate::paint::resolve_painted_cell;
+use crate::paint::row_paintable_cols;
+
+/// `t = 0` returns `a`, `t = 1` returns `b`. Kept byte-space on purpose —
+/// the renderer already treats the existing cell fg/bg as sRGB8 throughout,
+/// so a gamma-correct blend would be inconsistent with the rest of the
+/// pipeline and is overkill for the search-bar highlight use case.
+pub fn blend(
+    a: Srgb<u8>,
+    b: Srgb<u8>,
+    t: f32,
+) -> Srgb<u8> {
+    Srgb::new(
+        lerp_u8(a.red, b.red, t),
+        lerp_u8(a.green, b.green, t),
+        lerp_u8(a.blue, b.blue, t),
+    )
+}
+
+/// Apply SGR reverse (swap fg/bg) and dim (halve fg brightness) to a cell's
+/// stored colours, returning the effective (fg, bg) pair for rendering.
+pub(crate) fn resolve_cell_colors(
+    fg: &Srgb<u8>,
+    bg: &Srgb<u8>,
+    attrs: CellAttrs,
+    screen_reverse: bool,
+) -> (Srgb<u8>, Srgb<u8>) {
+    let (mut fg, mut bg) = (*fg, *bg);
+    // DECSCNM (screen reverse) XORs with per-cell SGR 7 (REVERSE):
+    // both off or both on → normal; one on → swap.
+    if attrs.contains(CellAttrs::REVERSE) != screen_reverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if attrs.contains(CellAttrs::DIM) {
+        fg = Srgb::new(fg.red / 2, fg.green / 2, fg.blue / 2);
+    }
+    // SGR 8 — concealed text. Foreground matches background so the text
+    // is invisible but still selectable / copyable.
+    if attrs.contains(CellAttrs::HIDDEN) {
+        fg = bg;
+    }
+    (fg, bg)
+}
+
+/// Shared row-layout result consumed by both the GPU renderer and the
+/// startup software presenter. This keeps shaping, style synthesis, and
+/// effective-foreground decisions in one place even though the two
+/// backends rasterize/blit differently.
+pub struct CollectedGlyph {
+    pub font_index: usize,
+    pub glyph_id: u16,
+    pub cells_wide: u8,
+    pub col: u16,
+    pub x_offset: f32,
+    pub y_offset: f32,
+    pub fg: Srgb<u8>,
+    pub synth_bold: bool,
+    pub synth_italic: bool,
+    pub layout: GlyphLayout,
+}
+
+#[derive(Clone, Copy)]
+pub struct GlyphLayout {
+    pub size: TextSize,
+    pub row_offset: u8,
+    /// An explicit block width in physical cells; ordinary glyphs can overhang.
+    pub columns: Option<usize>,
+    horizontal_fit: Option<HorizontalFit>,
+}
+
+#[derive(Clone, Copy)]
+struct HorizontalFit {
+    scale: f32,
+    shift_px: f32,
+}
+
+impl GlyphLayout {
+    pub fn new(
+        size: TextSize,
+        row_offset: u8,
+        columns: Option<usize>,
+    ) -> Self {
+        Self {
+            size,
+            row_offset,
+            columns,
+            horizontal_fit: None,
+        }
+    }
+
+    pub fn line(line_attr: terminal41::LineAttr) -> Self {
+        let (size, row_offset) = line_attr.text_layout();
+        Self::new(size, row_offset, None)
+    }
+}
+
+fn glyph_axis(
+    origin: f32,
+    scale: f32,
+    texture: Range<f32>,
+    clip: Range<f32>,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let start = origin.max(clip.start);
+    let end = (origin + (texture.end - texture.start) * scale).min(clip.end);
+    if end <= start {
+        return None;
+    }
+    let sample = |position| texture.start + (position - origin) / scale;
+    Some((start..end, sample(start)..sample(end)))
+}
+
+pub fn glyph_y(
+    row_top: f32,
+    cell_h: f32,
+    layout: GlyphLayout,
+    offset: f32,
+    texture: Range<f32>,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let (top, scale) = layout.size.vertical_layout(layout.row_offset);
+    let y = row_top + top * cell_h + offset * scale;
+    let y = if layout.columns.is_none() && scale == 1.0 {
+        y.floor()
+    } else {
+        y
+    };
+    // The row cache paints each band independently.
+    glyph_axis(y, scale, texture, row_top..row_top + cell_h)
+}
+
+pub fn glyph_x(
+    cell_left: f32,
+    cell_w: f32,
+    layout: GlyphLayout,
+    offset: f32,
+    texture: Range<f32>,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let columns = layout.columns.unwrap_or(0);
+    let (left, base_scale) = layout.size.horizontal_layout(columns);
+    let (scale, shift) = layout.horizontal_fit.map_or((base_scale, 0.0), |fit| {
+        (base_scale * fit.scale, fit.shift_px)
+    });
+    let x = cell_left + left * cell_w + offset * scale + shift;
+    let (x, clip) = if layout.columns.is_some() {
+        (x, cell_left..cell_left + columns as f32 * cell_w)
+    } else {
+        (x.floor(), f32::NEG_INFINITY..f32::INFINITY)
+    };
+    glyph_axis(x, scale, texture, clip)
+}
+
+fn fit_kitty_grapheme(
+    fonts: &FontSystem,
+    glyphs: &[font41::ShapedGlyph],
+    size: TextSize,
+    columns: usize,
+) -> Option<HorizontalFit> {
+    let (left, scale) = size.horizontal_layout(columns);
+    let cell_width = fonts.cell_width as f32;
+    let start = left * cell_width;
+    let end = columns as f32 * cell_width;
+    let mut bounds = glyphs.iter().map(|glyph| fonts.outline_x_bounds(glyph));
+    let (mut ink_left, mut ink_right) = bounds.next()??;
+    for bound in bounds {
+        let (left, right) = bound?;
+        ink_left = ink_left.min(left);
+        ink_right = ink_right.max(right);
+    }
+    if start + ink_left * scale >= 0.0 && start + ink_right * scale <= end {
+        return None;
+    }
+
+    // Keep the whole symbol inside the block without letting its ink overlap
+    // the next character. Shift overhangs in first; only shrink oversized ink.
+    let fit_scale = ((end - start) / ((ink_right - ink_left) * scale)).min(1.0);
+    let min_shift = -start - ink_left * scale * fit_scale;
+    let max_shift = end - start - ink_right * scale * fit_scale;
+    let shift_px = 0.0_f32.max(min_shift).min(max_shift);
+    Some(HorizontalFit {
+        scale: fit_scale,
+        shift_px,
+    })
+}
+
+pub fn collect_row_glyphs(
+    font_system: &mut FontSystem,
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    row: u32,
+    visible_cols: u32,
+    block_cursor: Option<(u32, u32)>,
+    blink_off: bool,
+    rapid_blink_off: bool,
+) -> Vec<CollectedGlyph> {
+    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
+        geometry,
+        glyphs: &snap.drcs_glyphs,
+    });
+    let paintable_cols = row_paintable_cols(snap_row);
+    let cells = &snap_row.cells[..paintable_cols];
+    let mut plain_cells;
+    let cells = if snap_row.sized_text.is_empty() {
+        cells
+    } else {
+        plain_cells = cells.to_vec();
+        for slice in &snap_row.sized_text {
+            plain_cells[slice.columns()].fill(SmolStr::new_inline(" "));
+        }
+        &plain_cells
+    };
+    let shaped = font_system.shape_row_with_drcs(cells, &snap_row.attrs[..paintable_cols], drcs);
+    let mut collected = Vec::with_capacity(shaped.len());
+
+    let mut collect =
+        |font_system: &FontSystem, sg: font41::ShapedGlyph, col: u16, x: f32, layout| {
+            let cell_attrs = snap_row.attrs[col as usize];
+            if blink_animation_enabled(snap, cell_attrs)
+                && cell_attrs.contains(CellAttrs::BLINK)
+                && blink_off
+            {
+                return;
+            }
+            if blink_animation_enabled(snap, cell_attrs)
+                && cell_attrs.contains(CellAttrs::RAPID_BLINK)
+                && rapid_blink_off
+            {
+                return;
+            }
+
+            let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_glyph_enabled(snap);
+            let wants_italic = cell_attrs.contains(CellAttrs::ITALIC);
+            let synth_bold = wants_bold && !font_system.font_is_bold(sg.font_index);
+            let synth_italic = wants_italic && !font_system.font_is_italic(sg.font_index);
+
+            let painted =
+                resolve_painted_cell(snap, snap_row, row, u32::from(col), block_cursor, false);
+
+            collected.push(CollectedGlyph {
+                font_index: sg.font_index,
+                glyph_id: sg.glyph_id,
+                cells_wide: sg.cells_wide,
+                col,
+                x_offset: x + sg.x_offset,
+                y_offset: sg.y_offset,
+                fg: painted.fg,
+                synth_bold,
+                synth_italic,
+                layout,
+            });
+        };
+
+    let line_layout = GlyphLayout::line(snap_row.line_attr);
+    for sg in shaped {
+        if u32::from(sg.col) < visible_cols
+            && !terminal41::is_kitty_unicode_placeholder_cell(&cells[sg.col as usize])
+        {
+            let col = sg.col;
+            collect(font_system, sg, col, 0.0, line_layout);
+        }
+    }
+    for slice in &snap_row.sized_text {
+        if slice.col >= visible_cols as usize || slice.text.as_str() == " " {
+            continue;
+        }
+        let (_, scale_x) = slice.size.horizontal_layout(slice.width);
+        let max_cells = (slice.width as f32 / scale_x).ceil() as usize;
+        let mut cells = Vec::with_capacity(max_cells);
+        let graphemes = slice.text.graphemes(true);
+        let single_grapheme = graphemes.clone().take(2).count() == 1;
+        for cluster in graphemes {
+            let width = terminal41::sized_grapheme_width(cluster).max(1);
+            if cells.len() >= max_cells {
+                break;
+            }
+            cells.push(SmolStr::new(cluster));
+            if width == 2 && cells.len() < max_cells {
+                cells.push(SmolStr::default());
+            }
+        }
+        let attrs = vec![snap_row.attrs[slice.col]; cells.len()];
+        let shaped = font_system.shape_row_with_drcs(&cells, &attrs, drcs);
+        let horizontal_fit = if single_grapheme {
+            fit_kitty_grapheme(font_system, &shaped, slice.size, slice.width)
+        } else {
+            None
+        };
+        let layout = GlyphLayout {
+            horizontal_fit,
+            ..GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width))
+        };
+        for sg in shaped {
+            let x = f32::from(sg.col) * font_system.cell_width as f32;
+            collect(font_system, sg, slice.col as u16, x, layout);
+        }
+    }
+
+    collected
+}
+
+pub fn drcs_geometry_class(snap: &TermSnapshot) -> Option<font41::DrcsGeometryClass> {
+    match (snap.viewport_cols, snap.total_rows) {
+        (0..=80, 0..=24) => Some(font41::DrcsGeometryClass::Col80Line24),
+        (81.., 0..=24) => Some(font41::DrcsGeometryClass::Col132Line24),
+        (0..=80, 25..=36) => Some(font41::DrcsGeometryClass::Col80Line36),
+        (81.., 25..=36) => Some(font41::DrcsGeometryClass::Col132Line36),
+        (0..=80, 37..) => Some(font41::DrcsGeometryClass::Col80Line48),
+        (81.., 37..) => Some(font41::DrcsGeometryClass::Col132Line48),
+    }
+}

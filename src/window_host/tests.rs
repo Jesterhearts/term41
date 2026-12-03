@@ -516,18 +516,6 @@ mod command_editor_context_tests {
     }
 
     #[test]
-    fn command_editor_popup_side_chooses_from_editor_cursor_position() {
-        assert_eq!(
-            command_editor_popup_side_for_row(3, 24),
-            CommandEditorPopupSide::Below
-        );
-        assert_eq!(
-            command_editor_popup_side_for_row(12, 24),
-            CommandEditorPopupSide::Above
-        );
-    }
-
-    #[test]
     fn command_editor_view_state_is_scoped_to_its_tab() {
         let view = CommandLineView {
             text: "cargo test".to_owned(),

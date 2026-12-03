@@ -1,0 +1,16 @@
+[package]
+name    = "renderer41"
+version = "0.2.1"
+edition = "2024"
+license = "Unlicense"
+
+[dependencies]
+commands41.workspace           = true
+config41.workspace             = true
+font41.workspace               = true
+palette.workspace              = true
+smol_str.workspace             = true
+terminal41.workspace           = true
+unicode-segmentation.workspace = true
+unicode-width.workspace        = true
+utils41.workspace              = true

@@ -1,21 +1,10 @@
-pub mod background;
 mod command_editor_config;
-mod frame_state;
-pub mod glyph_atlas;
-mod grid;
-mod gutter_popup;
-pub mod image_atlas;
-mod r#impl;
+pub(crate) mod grid;
 mod input_encoding;
-pub(crate) mod paint;
 mod pasted_background;
-mod permissions;
 mod script_status;
-mod shelf;
-pub(crate) mod startup;
 mod sticky_prompt;
 mod tab_ui;
-mod ui_state;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +23,26 @@ use config41::config;
 use config41::keybindings::Action;
 use font41::FontSystem;
 use parking_lot::Mutex;
+use renderer_hw41::Renderer;
+use renderer_hw41::WindowControls;
+use renderer41::CURSOR_BLINK_HALF_PERIOD;
+pub(crate) use renderer41::GutterPopup;
+use renderer41::HistoryConfirmationModal;
+pub(crate) use renderer41::PermissionChoice;
+pub(crate) use renderer41::PermissionModal;
+pub(crate) use renderer41::PreeditState;
+use renderer41::RecordingPopup;
+use renderer41::TAB_SPINNER_INTERVAL;
+pub(crate) use renderer41::TabBarHover;
+pub(crate) use renderer41::TabContextMenu;
+pub(crate) use renderer41::TabInfo;
+use renderer41::Toast;
+use renderer41::activity_spins;
+pub(crate) use renderer41::compute_gutter_width;
+pub(crate) use renderer41::gutter_popup_origin;
+use renderer41::ime_cursor_rect;
+pub(crate) use renderer41::permission_modal_button_at;
+use renderer41::should_suspend_terminal_area;
 use terminal41::VisibleImage;
 use terminal41::settings;
 use tracing::debug_span;
@@ -46,17 +55,8 @@ use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
 use crate::renderer::command_editor_config::synced_command_editor_config;
-use crate::renderer::frame_state::should_suspend_terminal_area;
 use crate::renderer::grid::resize_tab_to_grid;
 use crate::renderer::grid::update_terminal_cell_dimensions;
-pub(crate) use crate::renderer::gutter_popup::GUTTER_MENU_ITEMS;
-pub(crate) use crate::renderer::gutter_popup::GutterPopup;
-pub(crate) use crate::renderer::gutter_popup::POPUP_WIDTH_CELLS;
-pub(crate) use crate::renderer::gutter_popup::gutter_popup_origin;
-use crate::renderer::r#impl::Renderer;
-pub(crate) use crate::renderer::r#impl::TabInfo;
-use crate::renderer::r#impl::WindowControls;
-pub use crate::renderer::r#impl::compute_gutter_width;
 pub(crate) use crate::renderer::input_encoding::KittyInput;
 pub(crate) use crate::renderer::input_encoding::KittyKeyEventType;
 pub(crate) use crate::renderer::input_encoding::ctrl_byte;
@@ -70,27 +70,9 @@ use crate::renderer::pasted_background::encode_png_rgba;
 use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::pasted_background_dir;
 use crate::renderer::pasted_background::pasted_background_path;
-pub(crate) use crate::renderer::pasted_background::term41_data_dir;
-pub(crate) use crate::renderer::permissions::PermissionChoice;
-pub(crate) use crate::renderer::permissions::PermissionModal;
-pub(crate) use crate::renderer::permissions::permission_button_layout;
-pub(crate) use crate::renderer::permissions::permission_feature_line;
-pub(crate) use crate::renderer::permissions::permission_modal_button_at;
-pub(crate) use crate::renderer::permissions::permission_panel_rect;
 use crate::renderer::script_status::apply_script_status_line;
-pub(crate) use crate::renderer::tab_ui::BUTTON_CELLS;
-pub(crate) use crate::renderer::tab_ui::BUTTONS_REGION_CELLS;
-pub(crate) use crate::renderer::tab_ui::MIN_TITLEBAR_DRAG_CELLS;
-pub(crate) use crate::renderer::tab_ui::TAB_MENU_ITEMS;
-pub(crate) use crate::renderer::tab_ui::TAB_MENU_WIDTH_CELLS;
-pub(crate) use crate::renderer::tab_ui::TabBarHover;
-pub(crate) use crate::renderer::tab_ui::TabContextMenu;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 use crate::renderer::tab_ui::other_tab_ids;
-pub(crate) use crate::renderer::ui_state::HistoryConfirmationModal;
-pub(crate) use crate::renderer::ui_state::PreeditState;
-pub(crate) use crate::renderer::ui_state::RecordingPopup;
-pub(crate) use crate::renderer::ui_state::Toast;
 use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
@@ -341,6 +323,7 @@ impl RenderHost {
                         self.config.opacity,
                         self.config.gutter,
                         self.config.vsync,
+                        *APP_START_TIME.get().unwrap(),
                     )
                 });
                 let Some(renderer) = renderer else {
@@ -500,16 +483,16 @@ impl RenderHost {
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_wait = if snap.cursor.is_some() && snap.cursor_style.blink {
-            Some(r#impl::CURSOR_BLINK_HALF_PERIOD.saturating_sub(last_frame_duration))
+            Some(CURSOR_BLINK_HALF_PERIOD.saturating_sub(last_frame_duration))
         } else {
             None
         };
         drop(output);
         let spinner_wait = (self.tab_bar_visible()
             && self.tabs.iter().any(|tab| {
-                paint::activity_spins(tab.snapshot_output.lock().output_buffer().activity.as_ref())
+                activity_spins(tab.snapshot_output.lock().output_buffer().activity.as_ref())
             }))
-        .then(|| paint::TAB_SPINNER_INTERVAL.saturating_sub(last_frame_duration));
+        .then(|| TAB_SPINNER_INTERVAL.saturating_sub(last_frame_duration));
         let image_wait = self
             .last_visible_images
             .iter()
@@ -584,7 +567,7 @@ impl RenderHost {
             return;
         };
         let cursor = tab.snapshot_output.lock().output_buffer().cursor;
-        let Some((cursor_row, cursor_col)) = cursor else {
+        let Some(cursor) = cursor else {
             return;
         };
 
@@ -593,23 +576,19 @@ impl RenderHost {
             .as_ref()
             .map(|r| r.gutter_width_px(self.font_system.cell_width))
             .unwrap_or(0);
-        let layout = r#impl::FrameLayout::new(
+        let new_area = ime_cursor_rect(
             &self.font_system,
             gutter_px,
             self.tab_bar_visible(),
             self.window_size.1,
+            cursor,
         );
-        let cell_w = layout.cell_w;
-        let cell_h = layout.cell_h;
-        let x = cursor_col as f32 * cell_w + layout.gutter_px;
-        let y = cursor_row as f32 * cell_h + layout.tab_bar_h;
-
-        let new_area = (x, y, cell_w, cell_h);
         if self.ime_cursor_area == Some(new_area) {
             return;
         }
         self.ime_cursor_area = Some(new_area);
 
+        let (x, y, cell_w, cell_h) = new_area;
         window.set_ime_cursor_area(
             winit::dpi::PhysicalPosition::new(x as f64, y as f64),
             winit::dpi::PhysicalSize::new(cell_w as f64, cell_h as f64),
@@ -1184,9 +1163,15 @@ impl RenderHost {
                 input_state.gutter_popup.clone(),
                 input_state.recording_popup.clone(),
                 input_state.permission_modal.clone(),
-                input_state.command_palette.clone(),
+                input_state
+                    .command_palette
+                    .as_ref()
+                    .map(|view| view.render_view()),
                 input_state.history_confirmation.clone(),
-                input_state.history_deletion.clone(),
+                input_state
+                    .history_deletion
+                    .as_ref()
+                    .map(|view| view.render_view()),
                 input_state.toast.clone(),
                 input_state.preedit.clone(),
                 command_editor_view_for_input_tab(&input_state, active_tab_id).cloned(),

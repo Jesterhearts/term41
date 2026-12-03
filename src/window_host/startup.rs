@@ -64,6 +64,7 @@ use crate::renderer::PermissionModal;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
+use crate::renderer::grid::fit_startup_tab;
 use crate::selection_autoscroll_direction;
 use crate::selection_copy_source;
 use crate::unpark_thread_if_started;
@@ -162,9 +163,9 @@ pub(crate) fn present_startup_frame(
     let startup_grid = host
         .startup
         .tabs
-        .iter_mut()
+        .iter()
         .find(|tab| tab.id == tab_id)
-        .map(|tab| presenter.fit_startup_tab(tab, size));
+        .map(|tab| fit_startup_tab(tab, presenter, size));
     let snap = tab.snapshot_output.lock().read().clone();
     if startup_grid.is_some_and(|grid| grid != (snap.viewport_cols, snap.total_rows)) {
         // The PTY thread requests a redraw when it publishes the resized grid.

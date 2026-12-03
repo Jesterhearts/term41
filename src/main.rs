@@ -27,6 +27,8 @@ use command_catalog::CommandCatalog;
 use font41::FontSystem;
 use parking_lot::Mutex;
 use renderer::RenderHost;
+use renderer41::POPUP_WIDTH_CELLS;
+use renderer41::fitted_cell_pitch;
 use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::prompt::CommandBlockCommand;
@@ -180,8 +182,6 @@ fn reset_tab_viewport_and_invalidate(
 }
 
 const RESIZE_BORDER: f32 = 5.0;
-const TAB_MENU_WIDTH_CELLS: f32 = 16.0;
-const POPUP_WIDTH_CELLS: f32 = 20.0;
 
 fn popup_item_at(
     popup: Option<&renderer::GutterPopup>,
@@ -315,19 +315,6 @@ fn selection_copy_source(
         Some(SelectionCopySource::Editor)
     } else {
         None
-    }
-}
-
-/// Keep the number of whole font cells and share leftover pixels between them.
-fn fitted_cell_pitch(
-    available: u32,
-    nominal: u32,
-) -> f32 {
-    let count = available / nominal.max(1);
-    if count == 0 {
-        nominal.max(1) as f32
-    } else {
-        available as f32 / count as f32
     }
 }
 

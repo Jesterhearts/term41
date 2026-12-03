@@ -8,11 +8,7 @@ use config41::Config;
 /// on macOS, `%APPDATA%\term41\` on Windows. Returns `None` on platforms
 /// where `dirs` can't resolve a data dir (rare — usually broken environment).
 pub(super) fn pasted_background_dir() -> Option<PathBuf> {
-    term41_data_dir()
-}
-
-pub(crate) fn term41_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("term41"))
+    config41::data_dir_path()
 }
 
 /// Build the full pasted-background path for a given file extension.

@@ -104,6 +104,11 @@ pub(crate) fn expand_path(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Directory for Term41's local application data.
+pub fn data_dir_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("term41"))
+}
+
 pub fn scripts_dir_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("term41").join("scripts"))
 }
