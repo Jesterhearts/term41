@@ -34,12 +34,17 @@ pub(crate) fn status_line_visible(screen: &Screen) -> bool {
 }
 
 pub(crate) fn status_line_row(screen: &Screen) -> Option<&Row> {
+    if !screen::status_line_visible(screen) {
+        return None;
+    }
     screen.status_line.as_ref().map(|status| &status.row)
 }
 
 pub(crate) fn status_line_cursor_col(screen: &Screen) -> Option<u32> {
-    (screen.active_display == screen::ActiveDisplay::Status && screen.cursor_visible)
-        .then_some(screen.status_line.as_ref()?.cursor.col)
+    (screen.active_display == screen::ActiveDisplay::Status
+        && screen.cursor_visible
+        && screen::status_line_visible(screen))
+    .then_some(screen.status_line.as_ref()?.cursor.col)
 }
 
 pub(crate) fn set_default_status_display(
@@ -925,8 +930,8 @@ pub(crate) fn resize(
     let old_active_rows = viewport.rows;
     let old_total_rows = old_active_rows + screen::status_line_rows(active);
     let old_stash_rows = old_total_rows.saturating_sub(screen::status_line_rows(stash));
-    let new_active_rows = rows.saturating_sub(screen::status_line_rows(active));
-    let new_stash_rows = rows.saturating_sub(screen::status_line_rows(stash));
+    let new_active_rows = screen::fit_status_line(active, rows);
+    let new_stash_rows = screen::fit_status_line(stash, rows);
 
     let active_outcome = resize_screen(active, old_cols, old_active_rows, cols, new_active_rows);
     if screen::page_memory_active(active)

@@ -11,6 +11,7 @@ use crate::StatusDisplayKind;
 use crate::Terminal;
 use crate::host;
 use crate::prompt;
+use crate::screen::ActiveDisplay;
 use crate::selection::is_absolute_cell_active_match;
 use crate::selection::is_absolute_cell_match;
 use crate::selection::is_absolute_cell_selected;
@@ -256,8 +257,8 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     });
 
     let cursor = if terminal.active.offset == 0 && terminal.active.cursor_visible {
-        if let Some(col) = view::status_line_cursor_col(&terminal.active) {
-            Some((terminal_rows, col))
+        if terminal.active.active_display == ActiveDisplay::Status {
+            view::status_line_cursor_col(&terminal.active).map(|col| (terminal_rows, col))
         } else {
             Some((
                 active_cursor_snapshot_row(terminal, terminal_rows),

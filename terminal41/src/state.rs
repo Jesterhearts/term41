@@ -29,6 +29,7 @@ use crate::protocol_state::TerminalImageState;
 use crate::protocol_state::TerminalModes;
 use crate::protocol_state::TerminalProtocolState;
 use crate::protocol_state::Vt52CursorAddr;
+use crate::screen::MIN_MAIN_ROWS;
 use crate::screen::Screen;
 use crate::screen::StatusDisplayKind;
 use crate::screen::grid::Viewport;
@@ -191,6 +192,9 @@ impl Terminal {
     }
 
     /// Create a terminal with primary and alternate screen buffers.
+    ///
+    /// `rows` is the total height, including any visible status line. A
+    /// height below one row is treated as one row.
     pub fn new(
         cols: u32,
         rows: u32,
@@ -202,6 +206,7 @@ impl Terminal {
         cell_width: u32,
         palette: ColorPalette,
     ) -> Self {
+        let rows = rows.max(MIN_MAIN_ROWS);
         let default_status_display = match default_status_display {
             StatusLineMode::Off => StatusDisplayKind::None,
             StatusLineMode::Indicator => StatusDisplayKind::Indicator,
@@ -420,6 +425,9 @@ impl Terminal {
     }
 
     /// Resize the active/stashed screen buffers and viewport.
+    ///
+    /// `rows` is the total height, including any visible status line. At one
+    /// row or less, the main display uses the only row.
     pub fn resize(
         &mut self,
         cols: u32,

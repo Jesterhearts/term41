@@ -130,14 +130,14 @@ pub(crate) fn apply_status_display_mode(
     palette: &ColorPalette,
 ) -> u32 {
     let old_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
-    screen::set_status_display(
+    let new_rows = screen::set_status_display(
         screen,
+        total_rows,
         cols,
         status_display,
         palette.status_line_fg,
         palette.status_line_bg,
     );
-    let new_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     if new_rows != old_rows {
         screen::resize_screen(screen, cols, old_rows, cols, new_rows);
         if screen::page_memory_active(screen)

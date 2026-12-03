@@ -167,9 +167,10 @@ mod tests {
 
     #[test]
     fn csi_parse_uses_status_line_context_for_plain_actions() {
-        let (mut screen, _) = setup();
+        let (mut screen, viewport) = setup();
         screen::set_status_display(
             &mut screen,
+            viewport.rows,
             TEST_COLS,
             StatusDisplayKind::HostWritable,
             default_fg(),

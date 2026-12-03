@@ -578,7 +578,7 @@ fn apply_main_csi(
                 let new_total_rows = rows + screen::status_line_rows(screen);
                 for screen in [&mut *screen, &mut *stash] {
                     let old_rows = old_total_rows.saturating_sub(screen::status_line_rows(screen));
-                    let new_rows = new_total_rows.saturating_sub(screen::status_line_rows(screen));
+                    let new_rows = screen::fit_status_line(screen, new_total_rows);
                     screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows);
                 }
                 viewport.rows = rows;
@@ -1215,38 +1215,18 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::SetStatusDisplay { mode } => {
             let total_rows = viewport.rows + screen::status_line_rows(screen);
-            let old_rows = viewport.rows;
             let status_display = match mode {
                 1 => StatusDisplayKind::Indicator,
                 2 => StatusDisplayKind::HostWritable,
                 _ => StatusDisplayKind::None,
             };
-            screen::set_status_display(
+            viewport.rows = crate::apply_status_display_mode(
                 screen,
+                total_rows,
                 viewport.cols,
                 status_display,
-                palette.status_line_fg,
-                palette.status_line_bg,
+                palette,
             );
-            let new_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
-            if new_rows != old_rows {
-                let old_cols = viewport.cols;
-                screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows);
-                if screen::page_memory_active(screen)
-                    && let Some(page_rows) = screen::page_rows(screen)
-                {
-                    screen::resize_page_memory(
-                        screen,
-                        &Viewport {
-                            rows: new_rows,
-                            cols: old_cols,
-                            top: 0,
-                        },
-                        page_rows,
-                    );
-                }
-                viewport.rows = new_rows;
-            }
         }
         ParsedCsiAction::ReportStatus { selector } => match selector {
             1 => {
@@ -1470,10 +1450,12 @@ pub(crate) fn csi_apply(
                 }
                 let old_cols = viewport.cols;
                 let old_total_rows = viewport.rows + screen::status_line_rows(screen);
-                let new_total_rows = rows + screen::status_line_rows(screen);
+                // DECSNLS requests main rows. Add space for the status line
+                // so it can reappear if it was hidden.
+                let new_total_rows = rows + screen::configured_status_line_rows(screen);
                 for screen in [&mut *screen, &mut *stash] {
                     let old_rows = old_total_rows.saturating_sub(screen::status_line_rows(screen));
-                    let new_rows = new_total_rows.saturating_sub(screen::status_line_rows(screen));
+                    let new_rows = screen::fit_status_line(screen, new_total_rows);
                     screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows);
                 }
                 viewport.rows = rows;

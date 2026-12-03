@@ -26,6 +26,8 @@ use crate::screen::hyperlink::HyperlinkId;
 use crate::screen::row::LineAttr;
 use crate::screen::row::Row;
 
+pub(super) const MIN_MAIN_ROWS: u32 = 1;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ResizeScreenOutcome {
     pub prepended_rows: u64,
@@ -249,6 +251,8 @@ pub struct Screen {
     /// Dedicated one-row status-line storage. Present whenever
     /// `status_display != None`.
     pub(crate) status_line: Option<StatusLine>,
+    /// True when the physical height shared by both screens is one row.
+    status_line_hidden: bool,
 }
 
 impl Screen {
@@ -311,12 +315,13 @@ impl Screen {
             active_display: ActiveDisplay::Main,
             status_display: StatusDisplayKind::None,
             status_line: None,
+            status_line_hidden: false,
         }
     }
 }
 
 pub(super) fn status_line_visible(screen: &Screen) -> bool {
-    screen.status_display != StatusDisplayKind::None && screen.status_line.is_some()
+    !screen.status_line_hidden && screen.status_line.is_some()
 }
 
 pub(super) fn status_line_writable(screen: &Screen) -> bool {
@@ -325,6 +330,21 @@ pub(super) fn status_line_writable(screen: &Screen) -> bool {
 
 pub(super) fn status_line_rows(screen: &Screen) -> u32 {
     u32::from(status_line_visible(screen))
+}
+
+pub(super) fn configured_status_line_rows(screen: &Screen) -> u32 {
+    u32::from(screen.status_line.is_some())
+}
+
+/// Keep the status line's mode and content when it cannot fit beside the main
+/// display.
+pub(super) fn fit_status_line(
+    screen: &mut Screen,
+    total_rows: u32,
+) -> u32 {
+    let total_rows = total_rows.max(MIN_MAIN_ROWS);
+    screen.status_line_hidden = total_rows == MIN_MAIN_ROWS;
+    total_rows - status_line_rows(screen)
 }
 
 pub(super) fn ensure_status_line(
@@ -353,11 +373,12 @@ pub(super) fn resize_status_line(
 
 pub(super) fn set_status_display(
     screen: &mut Screen,
+    total_rows: u32,
     cols: u32,
     status_display: StatusDisplayKind,
     status_fg: Srgb<u8>,
     status_bg: Srgb<u8>,
-) {
+) -> u32 {
     screen.status_display = status_display;
     match status_display {
         StatusDisplayKind::None => {
@@ -378,6 +399,7 @@ pub(super) fn set_status_display(
             }
         }
     }
+    fit_status_line(screen, total_rows)
 }
 
 pub(super) fn screen_viewport(
@@ -1423,6 +1445,7 @@ fn reflow_command_blocks(
 
 #[cfg(test)]
 mod integration_tests {
+    use config41::StatusLineMode;
     use font41::attrs::CellAttrs;
 
     use super::StatusDisplayKind;
@@ -1713,6 +1736,78 @@ mod integration_tests {
         assert!(!term.status_line_visible());
         assert_eq!(term.viewport.rows, 4);
         assert_eq!(term.total_rows(), 4);
+    }
+
+    #[test]
+    fn decssdt_keeps_the_only_row_available_for_main_output() {
+        let mut term = TestTerm::new(8, 1, 100, 16, 8);
+
+        term.process(b"\x1b[2$~\x1b[1$}status\x1b[0$}main");
+
+        assert!(!term.status_line_visible());
+        assert_eq!(term.total_rows(), 1);
+        assert_eq!(term.viewport.rows, 1);
+        assert!(visible_text(&term).contains("main"));
+
+        term.process(b"\x1b[24*|");
+
+        assert!(term.status_line_visible());
+        assert_eq!(term.viewport.rows, 24);
+        assert_eq!(term.total_rows(), 25);
+        assert_eq!(status_line_text(&term).unwrap().trim_end(), "status");
+    }
+
+    #[test]
+    fn resizing_to_one_row_hides_status_content_on_both_screens() {
+        let mut term = TestTerm::new(8, 2, 100, 16, 8);
+        term.process(b"\x1b[2$~\x1b[1$}primary");
+        term.process(b"\x1b[0$}\x1b[?47h\x1b[2$~\x1b[1$}alt");
+
+        term.resize(9, 1);
+        term.process(b"!");
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term);
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.cursor, None);
+        assert!(!snapshot.rows[0].cells.concat().contains('!'));
+
+        term.process(b"\x1b[0$}main");
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term);
+        assert!(snapshot.rows[0].cells.concat().contains("main"));
+
+        term.process(b"\x1b[?47l");
+        assert!(!term.status_line_visible());
+        assert_eq!(term.total_rows(), 1);
+        assert_eq!(term.viewport.rows, 1);
+
+        term.resize(9, 2);
+        assert_eq!(status_line_text(&term).unwrap().trim_end(), "primary");
+        term.process(b"\x1b[?47h");
+        assert_eq!(status_line_text(&term).unwrap().trim_end(), "alt!");
+        assert_eq!(term.total_rows(), 2);
+    }
+
+    #[test]
+    fn startup_indicator_preserves_the_main_row() {
+        let mut term = Terminal::new(
+            8,
+            0,
+            100,
+            StatusLineMode::Indicator,
+            Default::default(),
+            Default::default(),
+            16,
+            8,
+            Default::default(),
+        );
+
+        assert_eq!(term.viewport.rows, 1);
+        assert!(!view::status_line_visible(&term.active));
+        term.resize(8, 2);
+        assert_eq!(term.viewport.rows, 1);
+        assert!(view::status_line_visible(&term.active));
+        term.resize(8, 0);
+        assert_eq!(term.viewport.rows, 1);
+        assert!(!view::status_line_visible(&term.active));
     }
 
     #[test]

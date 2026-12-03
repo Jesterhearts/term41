@@ -15,7 +15,6 @@ use std::thread::Thread;
 
 use commands41::CommandEditor;
 use config41::Config;
-use config41::StatusLineMode;
 use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
@@ -35,8 +34,8 @@ pub(crate) struct SessionRequest {
     pub(crate) id: TabId,
     /// Terminal grid width in cells.
     pub(crate) cols: u32,
-    /// Terminal grid height in cells, including the status row when one is
-    /// configured. The PTY is sized to the main area only.
+    /// Terminal grid height in cells, including the status row when visible.
+    /// The PTY is sized to the main area only.
     pub(crate) rows: u32,
     pub(crate) scrollback_lines: u32,
     /// Working directory for the child process. `None` inherits ours.
@@ -56,19 +55,6 @@ pub(crate) struct Session {
     /// Start processing once the window thread can route replies and the
     /// terminal has its initial view visibility.
     pub(crate) start_terminal: Box<dyn FnOnce() + Send>,
-}
-
-/// Rows available to the child process, which is the grid minus whatever the
-/// status line reserves.
-///
-/// `Terminal::new` derives the same number into `viewport.rows`, but the PTY is
-/// spawned first so the shell starts running while the terminal is still being
-/// built. A debug assertion below keeps the two derivations honest.
-fn main_area_rows(
-    rows: u32,
-    status_line: StatusLineMode,
-) -> u32 {
-    rows.saturating_sub(u32::from(status_line != StatusLineMode::Off))
 }
 
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
@@ -92,29 +78,6 @@ pub(crate) fn spawn_session(
     } = request;
     let cell_width = fonts.cell_width;
     let cell_height = fonts.cell_height;
-
-    // Create the terminal thread handle before spawning the PTY so the PTY
-    // reader can unpark the terminal thread once it starts.
-    let terminal_thread = Arc::new(TerminalThread::new());
-    let terminal_thread_handle = terminal_thread.thread_handle.clone();
-
-    let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
-        let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
-        Pty::spawn(
-            id,
-            cols as u16,
-            main_area_rows(rows, config.status_line) as u16,
-            cell_width as u16,
-            cell_height as u16,
-            Some(term_features),
-            command,
-            config.shell_integration.hooks || config.command_editor.enabled,
-            cwd,
-            terminal_thread.thread_handle.clone(),
-            child_exit_tx,
-        )
-    })?;
-
     let mut terminal = Terminal::new(
         cols,
         rows,
@@ -126,11 +89,30 @@ pub(crate) fn spawn_session(
         cell_width,
         config.palette.clone(),
     );
-    debug_assert_eq!(
-        terminal.viewport().rows,
-        main_area_rows(rows, config.status_line),
-        "PTY row count and terminal viewport disagree"
-    );
+    let viewport = terminal.viewport();
+
+    // Create the terminal thread handle before spawning the PTY so the PTY
+    // reader can unpark the terminal thread once it starts.
+    let terminal_thread = Arc::new(TerminalThread::new());
+    let terminal_thread_handle = terminal_thread.thread_handle.clone();
+
+    let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
+        let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
+        Pty::spawn(
+            id,
+            viewport.cols as u16,
+            viewport.rows as u16,
+            cell_width as u16,
+            cell_height as u16,
+            Some(term_features),
+            command,
+            config.shell_integration.hooks || config.command_editor.enabled,
+            cwd,
+            terminal_thread.thread_handle.clone(),
+            child_exit_tx,
+        )
+    })?;
+
     terminal.apply_settings(settings::RuntimeSettings::from(config));
     terminal.set_grapheme_fonts(fonts);
 
