@@ -7,3 +7,6 @@ edition = "2024"
 pulp                 = "0.22.3"
 smol_str.workspace   = true
 vte-mode41.workspace = true
+
+[lints]
+workspace = true

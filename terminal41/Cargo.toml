@@ -30,3 +30,6 @@ vtepp.workspace          = true
 [dev-dependencies]
 flate2.workspace = true
 png.workspace    = true
+
+[lints]
+workspace = true

@@ -4,10 +4,11 @@ version = "0.2.1"
 edition = "2024"
 
 [dependencies]
-arboard       = { version = "3.7.0", default-features = false, features = [
-  "image-data"
-] }
+arboard       = { version = "3.7.0", default-features = false, features = ["image-data"] }
 log.workspace = true
 
 [features]
 wayland-data-control = ["arboard/wayland-data-control"]
+
+[lints]
+workspace = true

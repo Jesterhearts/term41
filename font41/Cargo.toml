@@ -15,3 +15,6 @@ raqote                   = { version = "0.8.5", default-features = false }
 read-fonts               = "0.47.0"
 resvg                    = { version = "0.50.0", default-features = false }
 smol_str.workspace       = true
+
+[lints]
+workspace = true

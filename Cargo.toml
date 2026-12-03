@@ -73,6 +73,9 @@ vte-mode41           = { path = "vte-mode41" }
 vtepp                = { path = "vtepp" }
 winit                = "0.30.13"
 
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+
 [[bench]]
 harness = false
 name    = "vte_parse"
@@ -147,6 +150,9 @@ vulkan               = ["renderer-hw41/vulkan"]
 # etc.) without requiring a focused-window hack. Disable only for
 # environments where the dependency is unavailable.
 wayland-data-control = ["clip41/wayland-data-control"]
+
+[lints]
+workspace = true
 
 [profile.release-debug]
 inherits = "release"

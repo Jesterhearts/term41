@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 palette.workspace = true
+
+[lints]
+workspace = true

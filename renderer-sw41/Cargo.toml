@@ -22,3 +22,6 @@ winit.workspace                = true
 
 [features]
 oxideav = ["image41/oxideav"]
+
+[lints]
+workspace = true

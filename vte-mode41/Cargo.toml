@@ -5,3 +5,6 @@ edition = "2024"
 
 [lib]
 name = "vte_mode41"
+
+[lints]
+workspace = true

@@ -20,3 +20,6 @@ zune-jpeg         = "0.5.15"
 [features]
 default = ["oxideav"]
 oxideav = ["dep:log", "dep:oxideav-core", "dep:oxideav-image", "dep:oxideav-meta"]
+
+[lints]
+workspace = true

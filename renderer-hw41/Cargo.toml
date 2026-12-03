@@ -33,3 +33,6 @@ pollster = "1.0.3"
 [features]
 oxideav = ["image41/oxideav"]
 vulkan  = ["wgpu/vulkan"]
+
+[lints]
+workspace = true
