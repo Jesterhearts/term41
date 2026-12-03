@@ -101,7 +101,7 @@ fn push_unique_path(
 fn is_executable_file(entry: &fs::DirEntry) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
-    let Ok(metadata) = entry.metadata() else {
+    let Ok(metadata) = fs::metadata(entry.path()) else {
         return false;
     };
     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
@@ -145,6 +145,7 @@ mod tests {
     #[test]
     fn command_names_include_executable_files_only() {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
 
         let root = unique_test_dir("path-commands");
         fs::create_dir_all(root.join("bin")).expect("create bin dir");
@@ -155,8 +156,15 @@ mod tests {
             .permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(root.join("bin/rg"), permissions).expect("set permissions");
+        symlink("rg", root.join("bin/ripgrep")).expect("link to executable");
+        symlink("readme", root.join("bin/readme-link")).expect("link to non-executable");
+        symlink("missing", root.join("bin/broken-link")).expect("link to missing target");
+        symlink(".", root.join("bin/directory-link")).expect("link to directory");
 
-        assert_eq!(command_names_in_dirs([root.join("bin")]), vec!["rg"]);
+        assert_eq!(
+            command_names_in_dirs([root.join("bin")]),
+            vec!["rg", "ripgrep"]
+        );
 
         let _ = fs::remove_dir_all(root);
     }

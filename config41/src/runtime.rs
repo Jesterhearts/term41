@@ -4,7 +4,13 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
+use notify::Event;
+use notify::EventKind;
+use notify::RecommendedWatcher;
+use notify::RecursiveMode;
+use notify::Watcher;
 use parking_lot::Mutex;
 
 use crate::Config;
@@ -106,17 +112,25 @@ pub fn init_config(
     config_reload: Arc<AtomicBool>,
     render_thread_handle: Arc<OnceLock<std::thread::Thread>>,
 ) -> Config {
-    if let Some(config) = CONFIG.lock().clone() {
+    let mut current = CONFIG.lock();
+    if let Some(config) = current.as_ref() {
         warn!("Init config called twice");
-        return config;
+        return config.clone();
     }
 
     let Some(config_path) = config_path() else {
         error!("Failed to initialize config watcher");
-        *CONFIG.lock() = Some(Config::default());
-        return Config::default();
+        let defaults = Config::default();
+        *current = Some(defaults.clone());
+        return defaults;
     };
 
+    // Queue events before reading the file so changes during startup are not
+    // missed.
+    let (sender, events) = mpsc::channel();
+    let watcher = config_path
+        .parent()
+        .and_then(|dir| watch_config_dir(dir, sender));
     let config = match load_from(&config_path) {
         Ok(config) => config,
         Err(ConfigLoadError::Read { source, .. })
@@ -129,11 +143,19 @@ pub fn init_config(
             Config::default()
         }
     };
-    *CONFIG.lock() = Some(config);
+    *current = Some(config.clone());
+    drop(current);
 
-    spawn_config_watcher(config_path, config_reload, render_thread_handle);
-
-    CONFIG.lock().clone().unwrap()
+    if let Some(watcher) = watcher {
+        spawn_config_watcher(
+            watcher,
+            events,
+            config_path,
+            config_reload,
+            render_thread_handle,
+        );
+    }
+    config
 }
 
 pub fn config() -> Config {
@@ -144,75 +166,138 @@ fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("term41").join("config.toml"))
 }
 
+fn watch_config_dir(
+    dir: &Path,
+    sender: mpsc::Sender<notify::Result<Event>>,
+) -> Option<RecommendedWatcher> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        warn!("failed to create config dir {}: {e}", dir.display());
+        return None;
+    }
+
+    let mut watcher = match notify::recommended_watcher(sender) {
+        Ok(watcher) => watcher,
+        Err(e) => {
+            warn!("failed to create config watcher: {e}");
+            return None;
+        }
+    };
+    if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
+        warn!("failed to watch config dir {}: {e}", dir.display());
+        return None;
+    }
+    Some(watcher)
+}
+
 fn spawn_config_watcher(
+    watcher: RecommendedWatcher,
+    events: mpsc::Receiver<notify::Result<Event>>,
     config_path: PathBuf,
     config_reload: Arc<AtomicBool>,
     render_thread_handle: Arc<OnceLock<std::thread::Thread>>,
 ) {
-    use notify::EventKind;
-    use notify::RecursiveMode;
-    use notify::Watcher;
-
-    let Some(dir) = config_path.parent().map(PathBuf::from) else {
-        return;
-    };
-
     std::thread::Builder::new()
         .name("config-watcher".into())
         .spawn(move || {
-            let target = config_path.clone();
-            let scripts_dir = dir.join("scripts");
-            let config_reload_for_handler = config_reload.clone();
-            let mut watcher = match notify::recommended_watcher(move |res| {
-                let event: notify::Event = match res {
-                    Ok(e) => e,
-                    Err(e) => {
-                        warn!("config watcher error: {e}");
-                        return;
-                    }
-                };
-                let touches_config_or_script = event
-                    .paths
-                    .iter()
-                    .any(|p| p == &target || p.starts_with(&scripts_dir));
-                if !touches_config_or_script {
-                    return;
-                }
-                if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
-                    return;
-                }
-
-                if event.paths.iter().any(|path| path == &target)
-                    && let Err(error) = reload_from(&CONFIG, &config_path)
-                {
-                    warn!("{error}; keeping the last valid configuration");
-                    return;
-                }
-
-                config_reload_for_handler.store(true, Ordering::Release);
-                if let Some(thread) = render_thread_handle.get() {
-                    thread.unpark();
-                }
-            }) {
-                Ok(w) => w,
-                Err(e) => {
-                    warn!("failed to create config watcher: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = watcher.watch(&dir, RecursiveMode::Recursive) {
-                warn!("failed to watch config dir {}: {e}", dir.display());
-                return;
-            }
-            std::thread::park();
+            // Keep the watch registered until the event loop exits.
+            let _watcher = watcher;
+            watch_config_events(
+                events,
+                &config_path,
+                &CONFIG,
+                &config_reload,
+                &render_thread_handle,
+            );
         })
         .expect("spawn config watcher");
+}
+
+fn watch_config_events(
+    events: mpsc::Receiver<notify::Result<Event>>,
+    config_path: &Path,
+    current: &Mutex<Option<Config>>,
+    config_reload: &AtomicBool,
+    render_thread_handle: &OnceLock<std::thread::Thread>,
+) {
+    let scripts_dir = config_path.with_file_name("scripts");
+    for result in events {
+        let event = match result {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("config watcher error: {e}");
+                continue;
+            }
+        };
+        if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+            continue;
+        }
+        let touches_config = event.paths.iter().any(|path| path == config_path);
+        let touches_script = event
+            .paths
+            .iter()
+            .any(|path| path.starts_with(&scripts_dir));
+        if !touches_config && !touches_script {
+            continue;
+        }
+
+        if touches_config && let Err(error) = reload_from(current, config_path) {
+            warn!("{error}; keeping the last valid configuration");
+            continue;
+        }
+
+        config_reload.store(true, Ordering::Release);
+        if let Some(thread) = render_thread_handle.get() {
+            thread.unpark();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloads_config_created_after_startup_without_a_config_directory() {
+        use std::thread;
+        use std::time::Duration;
+        use std::time::Instant;
+        use std::time::SystemTime;
+
+        let timestamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "term41-config-watch-{}-{timestamp}",
+            std::process::id()
+        ));
+        let dir = root.join("term41");
+        let path = dir.join("config.toml");
+        let current = Mutex::new(Some(Config::default()));
+        let config_reload = AtomicBool::new(false);
+        let render_thread = OnceLock::from(thread::current());
+
+        thread::scope(|scope| {
+            let (sender, events) = mpsc::channel();
+            let _watcher = watch_config_dir(&dir, sender).expect("watch missing config directory");
+            scope.spawn(|| {
+                watch_config_events(events, &path, &current, &config_reload, &render_thread)
+            });
+
+            assert!(!path.exists());
+            std::fs::write(&path, "font_size = 37").unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if config_reload.swap(false, Ordering::Acquire)
+                    && current.lock().as_ref().unwrap().font_size == 37.0
+                {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "config reload timed out");
+                thread::park_timeout(remaining);
+            }
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn failed_reload_preserves_config_and_a_later_valid_reload_applies() {
