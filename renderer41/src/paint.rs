@@ -25,7 +25,8 @@ use crate::text::resolve_cell_colors;
 const MAX_TAB_WIDTH: f32 = 30.0;
 
 pub struct TabBarPlan {
-    pub base_bg: Srgb<u8>,
+    base_bg: Srgb<u8>,
+    divider: Srgb<u8>,
     pub tabs: Vec<TabVisual>,
     pub new_tab_button: TabBarButtonVisual,
     pub buttons: [WindowButtonVisual; 3],
@@ -67,8 +68,8 @@ impl TabBarLayout {
 pub struct TabVisual {
     pub x: f32,
     pub width: f32,
-    pub bg: Option<Srgb<u8>>,
-    pub separator: Option<Srgb<u8>>,
+    bg: Srgb<u8>,
+    active: bool,
     pub label: String,
     pub label_x: f32,
     activity: Option<ActivityVisual>,
@@ -81,7 +82,7 @@ struct ActivityVisual {
     track: Srgb<u8>,
 }
 
-pub struct ActivityRect {
+pub struct ChromeRect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -89,45 +90,269 @@ pub struct ActivityRect {
     pub color: Srgb<u8>,
 }
 
-pub const TAB_SPINNER_INTERVAL: Duration = Duration::from_millis(100);
-pub const TAB_SEPARATOR_WIDTH: f32 = 3.0;
+pub const TAB_SPARK_INTERVAL: Duration = Duration::from_millis(25);
+const TAB_PROGRESS_INSET: f32 = 3.0;
 
-pub fn activity_spins(activity: Option<&TabActivity>) -> bool {
+/// Paint the title bar as opaque, pixel-aligned rectangles so both backends
+/// use the same edge coverage, including on translucent windows.
+pub fn tab_bar_rects(
+    plan: &TabBarPlan,
+    width: f32,
+    cell_w: f32,
+    height: f32,
+    elapsed: Duration,
+) -> Vec<ChromeRect> {
+    if width < 1.0 || height < 1.0 {
+        return Vec::new();
+    }
+    let mut rects = vec![
+        ChromeRect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            color: plan.base_bg,
+        },
+        ChromeRect {
+            x: 0.0,
+            y: height - 1.0,
+            width,
+            height: 1.0,
+            color: plan.divider,
+        },
+    ];
+    let top = (height * 0.15).round();
+    for tab in &plan.tabs {
+        let left = tab.x.round();
+        let right = (tab.x + tab.width).round();
+        let gap = (height * 0.04).min((right - left) * 0.15);
+        let flare = (right - left - 2.0 * gap).min(2.0 * cell_w) * 0.3;
+        let bottom = height - if tab.active { 0.0 } else { 1.0 };
+        let side_length = (bottom - top).hypot(flare);
+        let top_left = left + gap + flare;
+        let top_width = right - gap - flare - top_left;
+        let path_length = 2.0 * side_length + top_width;
+        let activity_rects = tab_activity_rects(tab, cell_w, height, bottom);
+        let spark = tab
+            .activity
+            .as_ref()
+            .filter(|a| a.state == ActivityState::Working)
+            .map(|activity| {
+                let radius = height.max(6.0);
+                let phase = (elapsed.as_secs_f64() / 1.8).fract() as f32;
+                TabSpark {
+                    color: activity.color,
+                    head: phase * (path_length + 2.0 * radius) - radius,
+                    radius,
+                    side_length,
+                    top_left,
+                    top_width,
+                }
+            });
+        for y in top as i32..bottom as i32 {
+            let y = y as f32;
+            // The curved ends ease the flat top and sloping sides into the
+            // foot.
+            let t = (y + 0.5 - top) / (bottom - top);
+            let inset = gap + flare * (0.5 + (1.0 - 2.0 * t).asin() / std::f32::consts::PI);
+            let under = if y == height - 1.0 {
+                plan.divider
+            } else {
+                plan.base_bg
+            };
+            let left = left + inset;
+            let right = right - inset;
+            push_chrome_span(&mut rects, left, right, y, tab.bg, under);
+            if let Some(spark) = &spark {
+                push_tab_spark(&mut rects, spark, left, right, y, y - top, t, tab.bg, under);
+            }
+            for activity in &activity_rects {
+                if y < activity.y || y >= activity.y + activity.height {
+                    continue;
+                }
+                let x = activity.x.max(left.ceil());
+                let width = (activity.x + activity.width).min(right.floor()) - x;
+                if width > 0.0 {
+                    rects.push(ChromeRect {
+                        x,
+                        y,
+                        width,
+                        height: 1.0,
+                        color: activity.color,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(bg) = plan.new_tab_button.bg {
+        push_chrome_button(
+            &mut rects,
+            plan.new_tab_button.x,
+            plan.new_tab_button.width,
+            height,
+            bg,
+            plan.base_bg,
+        );
+    }
+    for button in &plan.buttons {
+        if let Some(bg) = button.bg {
+            push_chrome_button(&mut rects, button.x, button.width, height, bg, plan.base_bg);
+        }
+    }
+    rects
+}
+
+fn push_chrome_button(
+    rects: &mut Vec<ChromeRect>,
+    x: f32,
+    width: f32,
+    height: f32,
+    fill: Srgb<u8>,
+    under: Srgb<u8>,
+) {
+    let margin = (height * 0.18).round().max(1.0);
+    let left = x.round() + margin;
+    let right = (x + width).round() - margin;
+    let bottom = height - margin;
+    let radius = ((bottom - margin).min(right - left) * 0.3).max(0.0);
+    for y in margin as i32..bottom as i32 {
+        let y = y as f32;
+        let corner = (radius - (y + 0.5 - margin).min(bottom - y - 0.5)).max(0.0);
+        let inset = radius - (radius * radius - corner * corner).sqrt();
+        push_chrome_span(rects, left + inset, right - inset, y, fill, under);
+    }
+}
+
+fn push_chrome_span(
+    rects: &mut Vec<ChromeRect>,
+    left: f32,
+    right: f32,
+    y: f32,
+    fill: Srgb<u8>,
+    under: Srgb<u8>,
+) {
+    if right <= left {
+        return;
+    }
+    let first = left.floor();
+    let last = right.ceil() - 1.0;
+    for edge in [first, last] {
+        let coverage = right.min(edge + 1.0) - left.max(edge);
+        rects.push(ChromeRect {
+            x: edge,
+            y,
+            width: 1.0,
+            height: 1.0,
+            color: blend(under, fill, coverage),
+        });
+        if first == last {
+            return;
+        }
+    }
+    let width = last - first - 1.0;
+    if width > 0.0 {
+        rects.push(ChromeRect {
+            x: first + 1.0,
+            y,
+            width,
+            height: 1.0,
+            color: fill,
+        });
+    }
+}
+
+struct TabSpark {
+    color: Srgb<u8>,
+    head: f32,
+    radius: f32,
+    side_length: f32,
+    top_left: f32,
+    top_width: f32,
+}
+
+fn push_tab_spark(
+    rects: &mut Vec<ChromeRect>,
+    spark: &TabSpark,
+    left: f32,
+    right: f32,
+    y: f32,
+    top_distance: f32,
+    side_fraction: f32,
+    fill: Srgb<u8>,
+    under: Srgb<u8>,
+) {
+    const GLOW_WIDTH: f32 = 3.0;
+    if right <= left {
+        return;
+    }
+    let first = left.floor() as i32;
+    let last = right.ceil() as i32;
+    let left_end = ((left + GLOW_WIDTH).ceil() as i32).min(last);
+    let right_start = ((right - GLOW_WIDTH).floor() as i32).max(left_end);
+    let (left_end, right_start) = if top_distance < GLOW_WIDTH {
+        (last, last)
+    } else {
+        (left_end, right_start)
+    };
+    let left_phase = spark.side_length * (1.0 - side_fraction);
+    let right_phase = spark.side_length * (1.0 + side_fraction) + spark.top_width;
+    let light = |distance: f32, phase: f32| {
+        let falloff = (1.0 - (phase - spark.head).abs() / spark.radius).max(0.0);
+        (1.0 - distance / GLOW_WIDTH).clamp(0.0, 1.0) * falloff * falloff
+    };
+    for x in (first..left_end).chain(right_start..last) {
+        let x = x as f32;
+        let center = x + 0.5;
+        let top_phase = spark.side_length + (center - spark.top_left).clamp(0.0, spark.top_width);
+        let glow = light(center - left, left_phase)
+            .max(light(right - center, right_phase))
+            .max(light(top_distance, top_phase));
+        if glow > 0.0 {
+            let coverage = right.min(x + 1.0) - left.max(x);
+            let color = blend(under, blend(fill, spark.color, glow), coverage);
+            rects.push(ChromeRect {
+                x,
+                y,
+                width: 1.0,
+                height: 1.0,
+                color,
+            });
+        }
+    }
+}
+
+pub fn activity_animates(activity: Option<&TabActivity>) -> bool {
     activity.is_some_and(|activity| activity.state == ActivityState::Working)
 }
 
-pub fn tab_activity_rects(
+fn tab_activity_rects(
     tab: &TabVisual,
     cell_w: f32,
-    cell_h: f32,
-    elapsed: Duration,
-) -> Vec<ActivityRect> {
+    bar_h: f32,
+    bottom: f32,
+) -> Vec<ChromeRect> {
     let Some(activity) = &tab.activity else {
         return Vec::new();
     };
     let icon_slot = tab.width.min(cell_w);
-    if icon_slot < 6.0 || cell_h < 8.0 {
+    if icon_slot < 6.0 || bar_h < 8.0 {
         return Vec::new();
     }
-    // The previous tab's separator extends into this tab.
-    let left = (tab.x + TAB_SEPARATOR_WIDTH).ceil() + 1.0;
-    let right = (tab.x + icon_slot).floor();
+    let left = (tab.x + 0.75 * icon_slot).ceil();
+    let right = (tab.x + (1.5 * icon_slot).min(tab.width) - 1.0).floor();
     let icon_width = right - left;
-    if icon_width < 1.0 {
-        return Vec::new();
-    }
     let bar_height = activity
         .progress
-        .map_or(0.0, |_| (cell_h / 10.0).round().clamp(1.0, 3.0));
-    let icon_height = cell_h - bar_height;
-    let mut rects = if activity.state == ActivityState::Working {
-        tab_spinner_rects(left, right, icon_height, activity, elapsed)
+        .map_or(0.0, |_| (bar_h / 10.0).round().clamp(1.0, 3.0));
+    let bar_y = bottom - bar_height;
+    let mut rects = if activity.state == ActivityState::Working || icon_width < 1.0 {
+        Vec::new()
     } else {
-        let icon_size = icon_width.min(icon_height * 0.6);
+        let icon_size = icon_width.min(bar_y * 0.6);
         let dot = (icon_size / 5.0).round().max(1.0);
         let unit = (icon_size - dot) / 4.0;
         let x = left + (icon_width - icon_size) / 2.0;
-        let y = (icon_height - icon_size) / 2.0;
+        let y = (bar_y - icon_size) / 2.0;
         let pixels: &[(i16, i16)] = match activity.state {
             ActivityState::Paused => &[(1, 1), (1, 2), (1, 3), (3, 1), (3, 2), (3, 3)],
             ActivityState::Blocked => &[(1, 0), (2, 0), (3, 0), (3, 1), (2, 2), (2, 4)],
@@ -137,7 +362,7 @@ pub fn tab_activity_rects(
         };
         pixels
             .iter()
-            .map(|&(col, row)| ActivityRect {
+            .map(|&(col, row)| ChromeRect {
                 x: (x + f32::from(col) * unit).round(),
                 y: (y + f32::from(row) * unit).round(),
                 width: dot,
@@ -147,20 +372,23 @@ pub fn tab_activity_rects(
             .collect()
     };
     if let Some(progress) = activity.progress {
-        let x = (tab.x + TAB_SEPARATOR_WIDTH).round();
-        let width = (tab.x + tab.width - 2.0).round() - x;
-        rects.push(ActivityRect {
+        let x = (tab.x + TAB_PROGRESS_INSET).round();
+        let width = (tab.x + tab.width - TAB_PROGRESS_INSET).round() - x;
+        if width <= 0.0 {
+            return rects;
+        }
+        rects.push(ChromeRect {
             x,
-            y: icon_height,
+            y: bar_y,
             width,
             height: bar_height,
             color: activity.track,
         });
         if progress > 0 {
             let width = (width * f32::from(progress) / 100.0).round().max(1.0);
-            rects.push(ActivityRect {
+            rects.push(ChromeRect {
                 x,
-                y: icon_height,
+                y: bar_y,
                 width,
                 height: bar_height,
                 color: activity.color,
@@ -168,45 +396,6 @@ pub fn tab_activity_rects(
         }
     }
     rects
-}
-
-fn tab_spinner_rects(
-    left: f32,
-    right: f32,
-    height: f32,
-    activity: &ActivityVisual,
-    elapsed: Duration,
-) -> Vec<ActivityRect> {
-    const LAST_DOT: u32 = 4;
-    const DOTS: f32 = (LAST_DOT + 1) as f32;
-    const GAPS: f32 = LAST_DOT as f32;
-
-    if height < DOTS + GAPS {
-        return Vec::new();
-    }
-    let stack_space = (height - 1.0).max(DOTS + GAPS);
-    let max_dot = ((stack_space - GAPS) / DOTS).floor().min(right - left);
-    let dot = (stack_space / (DOTS + GAPS)).round().clamp(1.0, max_dot);
-    let gap = ((stack_space - DOTS * dot) / GAPS).floor().min(dot);
-    let stack_height = DOTS * dot + GAPS * gap;
-    let x = ((left + right - dot) / 2.0).round();
-    let y = ((height - stack_height) / 2.0).floor();
-    let step = elapsed.as_millis() / TAB_SPINNER_INTERVAL.as_millis();
-    let phase = (step % u128::from(2 * LAST_DOT)) as u32;
-    let highlight = phase.min(2 * LAST_DOT - phase);
-    (0..=LAST_DOT)
-        .map(|row| ActivityRect {
-            x,
-            y: y + row as f32 * (dot + gap),
-            width: dot,
-            height: dot,
-            color: match row.abs_diff(highlight) {
-                0 => activity.color,
-                1 => blend(activity.track, activity.color, 0.6),
-                _ => activity.track,
-            },
-        })
-        .collect()
 }
 
 pub struct TabBarButtonVisual {
@@ -481,7 +670,9 @@ pub fn build_tab_bar_plan(
     cell_w: f32,
 ) -> TabBarPlan {
     let active_bg = palette.bg;
-    let inactive_bg = blend(palette.bg, palette.fg, 0.5);
+    let base_bg = blend(palette.bg, palette.fg, 0.06);
+    let inactive_bg = blend(palette.bg, palette.fg, 0.13);
+    let hover_bg = blend(palette.bg, palette.fg, 0.21);
     let layout = build_tab_bar_layout(tabs.len(), surface_w, cell_w);
     let margin = cell_w;
     let mut tooltip = None;
@@ -491,7 +682,16 @@ pub fn build_tab_bar_plan(
         .zip(layout.tabs.iter().copied())
         .enumerate()
         .map(|(idx, (tab, region))| {
-            let max_label_chars = ((region.width - margin * 2.0) / cell_w).max(0.0) as usize;
+            let has_status_icon = tab
+                .activity
+                .is_some_and(|a| a.state != ActivityState::Working);
+            let label_inset = if has_status_icon {
+                1.5 * margin
+            } else {
+                margin
+            };
+            let max_label_chars =
+                ((region.width - label_inset - margin) / cell_w).max(0.0) as usize;
             let label = truncate_label(tab.label, max_label_chars);
             if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
                 let title_truncated = tab.label.graphemes(true).count() > max_label_chars;
@@ -505,13 +705,19 @@ pub fn build_tab_bar_plan(
                     ));
                 }
             }
-            let bg = if tab.active { active_bg } else { inactive_bg };
+            let bg = if tab.active {
+                active_bg
+            } else if hovered_button == Some(TabBarHover::Tab(idx)) {
+                hover_bg
+            } else {
+                inactive_bg
+            };
             TabVisual {
                 x: region.x,
                 width: region.width,
-                bg: tab.active.then_some(active_bg),
-                separator: (!tabs.is_empty()).then(|| blend(active_bg, inactive_bg, 0.5)),
-                label_x: region.x + margin,
+                bg,
+                active: tab.active,
+                label_x: region.x + label_inset,
                 label,
                 activity: tab.activity.map(|activity| {
                     let color = match activity.state {
@@ -535,8 +741,8 @@ pub fn build_tab_bar_plan(
         x: layout.new_tab_button.x,
         width: layout.new_tab_button.width,
         bg: Some(match hovered_button {
-            Some(TabBarHover::NewTab) => blend(inactive_bg, palette.fg, 0.3),
-            _ => blend(inactive_bg, palette.fg, 0.15),
+            Some(TabBarHover::NewTab) => hover_bg,
+            _ => inactive_bg,
         }),
         label: new_tab_text,
     };
@@ -561,14 +767,15 @@ pub fn build_tab_bar_plan(
                 if i == 2 {
                     Srgb::new(200, 50, 50)
                 } else {
-                    blend(inactive_bg, palette.fg, 0.3)
+                    hover_bg
                 }
             }),
         label: button_labels[i],
     });
 
     TabBarPlan {
-        base_bg: inactive_bg,
+        base_bg,
+        divider: blend(palette.bg, palette.fg, 0.24),
         tabs,
         new_tab_button,
         buttons,
@@ -665,6 +872,11 @@ pub fn build_tab_bar_layout(
     }
 }
 
+pub fn tab_title_offset(cell_height: f32) -> f32 {
+    // Most title glyphs carry more ink above the baseline.
+    (cell_height * 0.1).round()
+}
+
 pub fn centered_ink_origin_x(
     region_x: f32,
     region_w: f32,
@@ -672,6 +884,30 @@ pub fn centered_ink_origin_x(
     ink_right: f32,
 ) -> f32 {
     region_x + (region_w - (ink_right - ink_left)) * 0.5 - ink_left
+}
+
+pub fn shape_chrome_label(
+    font_system: &mut font41::FontSystem,
+    text: &str,
+) -> Vec<font41::ShapedGlyph> {
+    let cells: Vec<_> = text.graphemes(true).map(SmolStr::new).collect();
+    font_system.shape_row(&cells, &vec![CellAttrs::default(); cells.len()])
+}
+
+pub fn fitted_ink_origin_y(
+    origin_y: f32,
+    region_h: f32,
+    ink_top: f32,
+    ink_bottom: f32,
+) -> f32 {
+    const EDGE_INSET: f32 = 1.0;
+
+    if region_h <= EDGE_INSET * 2.0 || ink_bottom <= ink_top {
+        return origin_y;
+    }
+    let minimum_offset = EDGE_INSET - ink_top;
+    let maximum_offset = (region_h - EDGE_INSET - ink_bottom).max(minimum_offset);
+    origin_y + 0.0_f32.clamp(minimum_offset, maximum_offset)
 }
 
 pub fn row_paintable_cols(row: &RowSnapshot) -> usize {
@@ -1191,29 +1427,12 @@ mod tests {
             let [idle, busy] = plan.tabs.as_slice() else {
                 panic!("expected two tabs");
             };
-            assert!(tab_activity_rects(idle, 10.0, 20.0, Duration::ZERO).is_empty());
-            let first = tab_activity_rects(busy, 10.0, 20.0, Duration::ZERO);
-            let next = tab_activity_rects(busy, 10.0, 20.0, TAB_SPINNER_INTERVAL);
-            let returning = tab_activity_rects(busy, 10.0, 20.0, TAB_SPINNER_INTERVAL * 5);
-            let [top, second, middle, fourth, bottom, track, fill] = first.as_slice() else {
-                panic!("expected five spinner dots and a progress bar");
+            assert!(tab_activity_rects(idle, 10.0, 20.0, 20.0).is_empty());
+            let rects = tab_activity_rects(busy, 10.0, 20.0, 19.0);
+            let [track, fill] = rects.as_slice() else {
+                panic!("expected a progress bar without dots");
             };
-            assert_eq!(top.color, palette.fg);
-            assert_eq!(next[1].color, palette.fg);
-            assert_eq!(returning[3].color, palette.fg);
-            assert_ne!(top.color, next[0].color);
-            assert!(top.x > busy.x + TAB_SEPARATOR_WIDTH);
-            assert!(top.x + top.width <= busy.x + busy.width);
-            assert!(top.y >= 0.0 && bottom.y + bottom.height < track.y);
-            for (upper, lower) in [
-                (top, second),
-                (second, middle),
-                (middle, fourth),
-                (fourth, bottom),
-            ] {
-                assert_eq!(upper.x, lower.x);
-                assert!(upper.y + upper.height < lower.y);
-            }
+            assert_eq!(fill.color, palette.fg);
             assert_eq!(track.x, fill.x);
             assert_eq!(fill.width, (track.width / 2.0).round());
             assert!(track.x + track.width <= busy.x + busy.width);
@@ -1239,10 +1458,16 @@ mod tests {
         );
 
         assert_ne!(normal.new_tab_button.bg, hovered.new_tab_button.bg);
-        assert_eq!(
-            hovered.new_tab_button.bg,
-            Some(blend(normal.base_bg, palette.fg, 0.3))
+        let window_hover = build_tab_bar_plan(
+            &[],
+            &palette,
+            "+".into(),
+            Some(TabBarHover::Maximize),
+            false,
+            200.0,
+            10.0,
         );
+        assert_eq!(hovered.new_tab_button.bg, window_hover.buttons[1].bg);
     }
 
     #[test]

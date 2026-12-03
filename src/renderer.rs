@@ -32,12 +32,12 @@ pub(crate) use renderer41::PermissionChoice;
 pub(crate) use renderer41::PermissionModal;
 pub(crate) use renderer41::PreeditState;
 use renderer41::RecordingPopup;
-use renderer41::TAB_SPINNER_INTERVAL;
+use renderer41::TAB_SPARK_INTERVAL;
 pub(crate) use renderer41::TabBarHover;
 pub(crate) use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabInfo;
 use renderer41::Toast;
-use renderer41::activity_spins;
+use renderer41::activity_animates;
 pub(crate) use renderer41::compute_gutter_width;
 pub(crate) use renderer41::gutter_popup_origin;
 use renderer41::ime_cursor_rect;
@@ -488,11 +488,11 @@ impl RenderHost {
             None
         };
         drop(output);
-        let spinner_wait = (self.tab_bar_visible()
+        let spark_wait = (self.tab_bar_visible()
             && self.tabs.iter().any(|tab| {
-                activity_spins(tab.snapshot_output.lock().output_buffer().activity.as_ref())
+                activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
             }))
-        .then(|| TAB_SPINNER_INTERVAL.saturating_sub(last_frame_duration));
+        .then(|| TAB_SPARK_INTERVAL.saturating_sub(last_frame_duration));
         let image_wait = self
             .last_visible_images
             .iter()
@@ -503,7 +503,7 @@ impl RenderHost {
             .into_iter()
             .chain(text_blink_wait)
             .chain(image_wait)
-            .chain(spinner_wait)
+            .chain(spark_wait)
             .min()
     }
 
@@ -819,7 +819,7 @@ impl RenderHost {
         };
         let usable_width = width.saturating_sub(gutter_px);
         let tab_bar_px = if self.tab_bar_visible() {
-            self.font_system.cell_height
+            renderer41::layout::tab_bar_height(self.font_system.cell_height)
         } else {
             0
         };
@@ -848,7 +848,8 @@ impl RenderHost {
         };
         (
             INITIAL_COLS * self.font_system.cell_width + gutter,
-            INITIAL_ROWS * self.font_system.cell_height + self.font_system.cell_height,
+            INITIAL_ROWS * self.font_system.cell_height
+                + renderer41::layout::tab_bar_height(self.font_system.cell_height),
         )
     }
 

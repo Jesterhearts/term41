@@ -347,7 +347,7 @@ pub(crate) fn permission_choice_at(
     let state = render.input_state.lock();
     let modal = state.permission_modal.as_ref()?;
     let tab_bar_h = if state.tab_count > 0 {
-        state.cell_height as f32
+        renderer41::layout::tab_bar_height(state.cell_height) as f32
     } else {
         0.0
     };
@@ -1406,7 +1406,7 @@ pub(crate) fn is_in_tab_bar(
     render: &RenderRuntime,
 ) -> bool {
     let (_, cell_h, _, _) = layout_snapshot(render);
-    (mouse.pos.1.max(0.0) as u32) < cell_h
+    (mouse.pos.1.max(0.0) as u32) < renderer41::layout::tab_bar_height(cell_h)
 }
 
 pub(crate) fn window_button_at(
@@ -1618,8 +1618,8 @@ pub(crate) fn tab_menu_item_at(
     let menu = state.tab_context_menu.as_ref()?;
     let pw = state.cell_width as f32 * TAB_MENU_WIDTH_CELLS;
     let ph = 3.0 * state.cell_height as f32;
-    let px = menu.x.min(metrics.window_size.0 as f32 - pw);
-    let py = state.cell_height as f32;
+    let px = menu.x.min(metrics.window_size.0 as f32 - pw).max(0.0);
+    let py = renderer41::layout::tab_bar_height(state.cell_height) as f32;
     let fx = mx as f32;
     let fy = my as f32;
     if fx < px || fx >= px + pw || fy < py || fy >= py + ph {

@@ -40,20 +40,20 @@ mod selection_autoscroll_tests {
     #[test]
     fn selection_autoscroll_detects_terminal_edges() {
         assert_eq!(
-            selection_autoscroll_direction(15.0, 20, 5, 120),
+            selection_autoscroll_direction(25.0, 20, 5, 130),
             Some(SelectionAutoscroll::Up)
         );
         assert_eq!(
-            selection_autoscroll_direction(39.0, 20, 5, 120),
+            selection_autoscroll_direction(49.0, 20, 5, 130),
             Some(SelectionAutoscroll::Up)
         );
-        assert_eq!(selection_autoscroll_direction(60.0, 20, 5, 120), None);
+        assert_eq!(selection_autoscroll_direction(50.0, 20, 5, 130), None);
         assert_eq!(
-            selection_autoscroll_direction(100.0, 20, 5, 120),
+            selection_autoscroll_direction(110.0, 20, 5, 130),
             Some(SelectionAutoscroll::Down)
         );
         assert_eq!(
-            selection_autoscroll_direction(125.0, 20, 5, 120),
+            selection_autoscroll_direction(135.0, 20, 5, 130),
             Some(SelectionAutoscroll::Down)
         );
     }
@@ -67,16 +67,16 @@ mod selection_autoscroll_tests {
     #[test]
     fn extra_pixels_preserve_columns_and_adjust_rows() {
         // After the gutter and tab bar, 43 x 65 pixels hold 4 x 3 cells.
-        let hit = |x, y| mouse_report_position_from_pixels(x, y, 10, 20, 8, 4, 3, 0, 85);
-        assert_eq!((hit(17, 41).col, hit(17, 41).row), (0, 0));
-        assert_eq!((hit(18, 42).col, hit(18, 42).row), (1, 1));
-        assert_eq!((hit(50, 84).col, hit(50, 84).row), (3, 2));
+        let hit = |x, y| mouse_report_position_from_pixels(x, y, 10, 20, 8, 4, 3, 0, 95);
+        assert_eq!((hit(17, 51).col, hit(17, 51).row), (0, 0));
+        assert_eq!((hit(18, 52).col, hit(18, 52).row), (1, 1));
+        assert_eq!((hit(50, 94).col, hit(50, 94).row), (3, 2));
     }
 
     #[test]
     fn mouse_position_adds_visible_terminal_row_offset() {
         assert_eq!(
-            mouse_report_position_from_pixels(28, 20, 10, 20, 8, 80, 24, 0, 500),
+            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 0, 510),
             MouseReportPosition {
                 col: 2,
                 row: 0,
@@ -85,7 +85,7 @@ mod selection_autoscroll_tests {
             }
         );
         assert_eq!(
-            mouse_report_position_from_pixels(28, 20, 10, 20, 8, 80, 24, 3, 500),
+            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 3, 510),
             MouseReportPosition {
                 col: 2,
                 row: 3,

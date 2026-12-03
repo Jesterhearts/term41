@@ -1,12 +1,11 @@
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
-use renderer41::paint::TAB_SEPARATOR_WIDTH;
 use renderer41::paint::TabTooltip;
-use renderer41::paint::tab_activity_rects;
+use renderer41::paint::tab_bar_rects;
+use renderer41::paint::tab_title_offset;
 
 use super::super::*;
 
-/// close) are rendered at the right edge.
 pub(in crate::renderer::r#impl) fn render_tab_bar(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
@@ -14,6 +13,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     palette: &ColorPalette,
     new_tab_text: SmolStr,
     controls: &WindowControls,
+    bar_h: f32,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -21,8 +21,13 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     overlay_bg_indices: &mut Vec<u32>,
     overlay_fg: &mut FgGeometry,
 ) -> Option<TabTooltip> {
+    if bar_h == 0.0 {
+        return None;
+    }
     let cell_w = font_system.cell_width as f32;
     let cell_h = font_system.cell_height as f32;
+    let label_y = ((bar_h - cell_h) * 0.5).round();
+    let title_y = label_y + tab_title_offset(cell_h);
     let baseline = font_system.baseline_offset();
     let surface_w = renderer.surface_config.width as f32;
     let plan = build_tab_bar_plan(
@@ -35,62 +40,33 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         cell_w,
     );
 
-    // Full-width bar background (inactive colour as the base).
-    let bar_bg = pack_color(&plan.base_bg, 255);
-    let bi = bg_vertices.len() as u32;
-    bg_vertices.extend_from_slice(&[
-        BgVertex {
-            pos: [0.0, 0.0],
-            color: bar_bg,
-        },
-        BgVertex {
-            pos: [surface_w, 0.0],
-            color: bar_bg,
-        },
-        BgVertex {
-            pos: [0.0, cell_h],
-            color: bar_bg,
-        },
-        BgVertex {
-            pos: [surface_w, cell_h],
-            color: bar_bg,
-        },
-    ]);
-    bg_indices.extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
+    for rect in tab_bar_rects(
+        &plan,
+        surface_w,
+        cell_w,
+        bar_h,
+        renderer.app_started.elapsed(),
+    ) {
+        push_rect(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            pack_color(&rect.color, 255),
+            bg_vertices,
+            bg_indices,
+        );
+    }
 
     let label_fg = pack_color(&palette.fg, 255);
 
     for tab in &plan.tabs {
-        if let Some(bg) = tab.bg {
-            let color = pack_color(&bg, 255);
-            let bi = bg_vertices.len() as u32;
-            bg_vertices.extend_from_slice(&[
-                BgVertex {
-                    pos: [tab.x, 0.0],
-                    color,
-                },
-                BgVertex {
-                    pos: [tab.x + tab.width, 0.0],
-                    color,
-                },
-                BgVertex {
-                    pos: [tab.x, cell_h],
-                    color,
-                },
-                BgVertex {
-                    pos: [tab.x + tab.width, cell_h],
-                    color,
-                },
-            ]);
-            bg_indices.extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
-        }
-
         super::shape_and_render_label(
             renderer,
             font_system,
             &tab.label,
             tab.label_x,
-            0.0,
+            title_y,
             baseline,
             cell_w,
             None,
@@ -100,23 +76,12 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         );
     }
 
-    if let Some(bg) = plan.new_tab_button.bg {
-        push_rect(
-            plan.new_tab_button.x,
-            0.0,
-            plan.new_tab_button.width,
-            cell_h,
-            pack_color(&bg, 255),
-            bg_vertices,
-            bg_indices,
-        );
-    }
     super::shape_and_render_label(
         renderer,
         font_system,
         &plan.new_tab_button.label.to_smolstr(),
         plan.new_tab_button.x,
-        0.0,
+        label_y,
         baseline,
         cell_w,
         Some(plan.new_tab_button.width),
@@ -126,23 +91,12 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
     );
 
     for button in &plan.buttons {
-        if let Some(bg) = button.bg {
-            push_rect(
-                button.x,
-                0.0,
-                button.width,
-                cell_h,
-                pack_color(&bg, 255),
-                bg_vertices,
-                bg_indices,
-            );
-        }
         super::shape_and_render_label(
             renderer,
             font_system,
             button.label,
             button.x,
-            0.0,
+            label_y,
             baseline,
             cell_w,
             Some(button.width),
@@ -158,7 +112,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         let menu_w = cell_w * TAB_MENU_WIDTH_CELLS;
         let menu_h = menu_items.len() as f32 * cell_h;
         let mx = menu_x.min(surface_w - menu_w).max(0.0);
-        let my = cell_h; // directly below the tab bar
+        let my = bar_h;
 
         // Panel background.
         let panel_bg = pack_color(&Srgb::new(30, 30, 38), 255);
@@ -228,46 +182,6 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         }
     }
 
-    for tab in &plan.tabs {
-        if let Some(separator) = tab.separator {
-            let sep_color = pack_color(&separator, renderer.bg_alpha);
-            let bi = bg_vertices.len() as u32;
-            bg_vertices.extend_from_slice(&[
-                BgVertex {
-                    pos: [tab.x + tab.width, 0.0],
-                    color: sep_color,
-                },
-                BgVertex {
-                    pos: [tab.x + tab.width + TAB_SEPARATOR_WIDTH, 0.0],
-                    color: sep_color,
-                },
-                BgVertex {
-                    pos: [tab.x + tab.width, cell_h],
-                    color: sep_color,
-                },
-                BgVertex {
-                    pos: [tab.x + tab.width + TAB_SEPARATOR_WIDTH, cell_h],
-                    color: sep_color,
-                },
-            ]);
-            bg_indices.extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
-        }
-    }
-
-    let elapsed = renderer.app_started.elapsed();
-    for tab in &plan.tabs {
-        for rect in tab_activity_rects(tab, cell_w, cell_h, elapsed) {
-            push_rect(
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                pack_color(&rect.color, 255),
-                bg_vertices,
-                bg_indices,
-            );
-        }
-    }
     plan.tooltip.filter(|_| controls.tab_menu.is_none())
 }
 
@@ -275,6 +189,7 @@ pub(in crate::renderer::r#impl) fn render_tab_tooltip(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     tooltip: &TabTooltip,
+    y: f32,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -282,7 +197,6 @@ pub(in crate::renderer::r#impl) fn render_tab_tooltip(
     let cell_w = font_system.cell_width as f32;
     let cell_h = font_system.cell_height as f32;
     let baseline = font_system.baseline_offset();
-    let y = cell_h;
     let height = (tooltip.lines.len() as f32 + 0.5) * cell_h;
     let panel_bg = pack_color(&Srgb::new(30, 30, 38), 255);
     let border = pack_color(&Srgb::new(80, 80, 100), 255);

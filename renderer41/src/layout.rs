@@ -19,6 +19,10 @@ pub fn compute_gutter_width(cell_width: u32) -> u32 {
     (cell_width / 3).max(12)
 }
 
+pub fn tab_bar_height(cell_height: u32) -> u32 {
+    cell_height.saturating_add(cell_height.div_ceil(2))
+}
+
 pub struct FrameLayout {
     pub cell_w: f32,
     pub cell_h: f32,
@@ -67,7 +71,7 @@ impl FrameLayout {
         window_height: u32,
     ) -> Self {
         let tab_bar = if tab_bar_visible {
-            fonts.cell_height
+            tab_bar_height(fonts.cell_height)
         } else {
             0
         };

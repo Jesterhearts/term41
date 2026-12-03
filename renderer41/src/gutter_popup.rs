@@ -37,14 +37,14 @@ pub fn gutter_popup_origin(
     popup_w: f32,
     popup_h: f32,
     cell_w: f32,
-    cell_h: f32,
+    tab_bar_h: f32,
     gutter_w: f32,
     window_w: f32,
     window_h: f32,
 ) -> (f32, f32) {
     let max_x = (window_w - popup_w).max(gutter_w);
     let x = (popup.anchor_x + cell_w * 0.5).max(gutter_w).min(max_x);
-    let max_y = (window_h - popup_h).max(cell_h);
-    let y = popup.anchor_y.min(max_y).max(cell_h);
+    let max_y = (window_h - popup_h).max(tab_bar_h);
+    let y = popup.anchor_y.clamp(tab_bar_h, max_y);
     (x, y)
 }

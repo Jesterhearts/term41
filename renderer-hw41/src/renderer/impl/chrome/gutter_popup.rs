@@ -27,12 +27,11 @@ pub(in crate::renderer::r#impl) fn render_gutter_popup(
         popup_w,
         popup_h,
         cell_w,
-        cell_h,
+        tab_bar_h,
         gutter_px,
         renderer.surface_config.width as f32,
         surface_h,
     );
-    let popup_y = popup_y.max(tab_bar_h);
 
     // Panel background.
     let panel_bg = pack_color(&palette::Srgb::new(30, 30, 38), 255);

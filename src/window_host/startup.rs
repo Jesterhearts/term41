@@ -851,7 +851,9 @@ pub(crate) fn request_window_grid_size(
     };
     let (cell_width, cell_height, gutter_width, _) = layout_snapshot(&host.render);
     let width = cols.saturating_mul(cell_width).saturating_add(gutter_width);
-    let height = rows.saturating_mul(cell_height).saturating_add(cell_height);
+    let height = rows
+        .saturating_mul(cell_height)
+        .saturating_add(renderer41::layout::tab_bar_height(cell_height));
     let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
 }
 

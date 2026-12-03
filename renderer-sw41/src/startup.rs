@@ -20,12 +20,12 @@ use renderer41::GutterPopup;
 use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
-use renderer41::TAB_SPINNER_INTERVAL;
+use renderer41::TAB_SPARK_INTERVAL;
 use renderer41::TabBarHover;
 use renderer41::TabContextMenu;
 use renderer41::TabId;
 use renderer41::TabInfo;
-use renderer41::activity_spins;
+use renderer41::activity_animates;
 use renderer41::compute_gutter_width;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
@@ -44,7 +44,6 @@ use renderer41::layout::truncate_command_label;
 use renderer41::layout::visible_command_editor;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_width;
-use renderer41::paint::centered_ink_origin_x;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::resolve_painted_cell;
@@ -171,7 +170,8 @@ impl StartupPresenter {
         };
         fonts.grid_dimensions(
             size.width.saturating_sub(gutter),
-            size.height.saturating_sub(fonts.cell_height),
+            size.height
+                .saturating_sub(renderer41::layout::tab_bar_height(fonts.cell_height)),
         )
     }
 
@@ -265,8 +265,6 @@ impl StartupPresenter {
             width,
             height,
             tab_bar_h,
-            frame.snap.palette.bg,
-            frame.snap.palette.fg,
             hovered_button,
             maximized,
             self.app_started.elapsed(),
@@ -415,6 +413,7 @@ impl StartupPresenter {
                 width,
                 height,
                 tooltip,
+                tab_bar_h,
             );
         }
         if gutter_w > 0
@@ -443,6 +442,7 @@ impl StartupPresenter {
                 menu,
                 cell_w,
                 cell_h,
+                tab_bar_h,
             );
         }
 
@@ -456,13 +456,13 @@ impl StartupPresenter {
         }
 
         let started = self.app_started;
-        let spinner_delay = tabs
+        let spark_delay = tabs
             .iter()
-            .any(|tab| activity_spins(tab.activity))
-            .then(|| duration_until_next_phase(started.elapsed(), TAB_SPINNER_INTERVAL));
+            .any(|tab| activity_animates(tab.activity))
+            .then(|| duration_until_next_phase(started.elapsed(), TAB_SPARK_INTERVAL));
         next_startup_redraw_delay(&frame, started)
             .into_iter()
-            .chain(spinner_delay)
+            .chain(spark_delay)
             .min()
     }
 
@@ -635,13 +635,13 @@ fn paint_gutter_popup(
         popup_w as f32,
         popup_h as f32,
         cell_w as f32,
-        cell_h as f32,
+        tab_bar_h as f32,
         gutter_w as f32,
         width as f32,
         height as f32,
     );
     let popup_x = popup_x.round() as i32;
-    let popup_y = popup_y.round().max(tab_bar_h as f32) as i32;
+    let popup_y = popup_y.round() as i32;
 
     let panel_bg = Srgb::new(30, 30, 38);
     let border = Srgb::new(80, 80, 100);
@@ -736,11 +736,11 @@ fn paint_tab_context_menu(
     menu: &TabContextMenu,
     cell_w: i32,
     cell_h: i32,
+    menu_y: i32,
 ) {
     let menu_w = (cell_w as f32 * TAB_MENU_WIDTH_CELLS).round() as i32;
     let menu_h = TAB_MENU_ITEMS.len() as i32 * cell_h;
     let menu_x = (menu.x.round() as i32).min(width as i32 - menu_w).max(0);
-    let menu_y = cell_h;
 
     let panel_bg = Srgb::new(30, 30, 38);
     let border = Srgb::new(80, 80, 100);
@@ -845,64 +845,6 @@ fn label_row(
         underline_color: vec![None; len],
         prompt_start,
     }
-}
-
-fn centered_label_x(
-    font_system: &mut FontSystem,
-    snap: &TermSnapshot,
-    row: &RowSnapshot,
-    region_x: f32,
-    region_w: f32,
-) -> f32 {
-    let Some((left, right)) = software_label_ink_bounds(font_system, snap, row) else {
-        return region_x;
-    };
-
-    centered_ink_origin_x(region_x, region_w, left, right)
-}
-
-fn software_label_ink_bounds(
-    font_system: &mut FontSystem,
-    snap: &TermSnapshot,
-    row: &RowSnapshot,
-) -> Option<(f32, f32)> {
-    let glyphs = collect_row_glyphs(
-        font_system,
-        snap,
-        row,
-        u32::MAX,
-        row.cells.len() as u32,
-        None,
-        false,
-        false,
-    );
-    let mut cache = HashMap::new();
-    let mut left = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-
-    for glyph in glyphs {
-        let raster = cached_glyph(
-            &mut cache,
-            font_system,
-            glyph.font_index,
-            glyph.glyph_id,
-            glyph.cells_wide,
-            false,
-            drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
-        );
-        if raster.width == 0 || raster.height == 0 {
-            continue;
-        }
-
-        let glyph_left = glyph.col as f32 * font_system.cell_width as f32
-            + raster.bearing_x as f32
-            + glyph.x_offset;
-        let glyph_right = glyph_left + raster.width as f32;
-        left = left.min(glyph_left);
-        right = right.max(glyph_right);
-    }
-
-    left.is_finite().then_some((left, right))
 }
 
 fn paint_shaped_label(

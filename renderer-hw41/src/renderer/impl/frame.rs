@@ -484,6 +484,7 @@ pub(super) fn build_render_geometry(
         &snap.palette,
         new_tab_text,
         controls,
+        layout.tab_bar_h,
         &mut geometry.bg_vertices,
         &mut geometry.bg_indices,
         &mut geometry.fg,
@@ -518,6 +519,7 @@ pub(super) fn build_render_geometry(
             renderer,
             font_system,
             tooltip,
+            layout.tab_bar_h,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -692,12 +694,11 @@ pub(super) fn popup_clip(
             width,
             height,
             layout.cell_w,
-            layout.cell_h,
+            layout.tab_bar_h,
             layout.gutter_px,
             renderer.surface_config.width as f32,
             surface_h,
         );
-        let top = top.max(layout.tab_bar_h);
         ClipRect {
             left,
             top,

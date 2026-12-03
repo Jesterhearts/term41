@@ -16,16 +16,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     color: u32,
     fg: &mut FgGeometry,
 ) {
-    let cells: Vec<smol_str::SmolStr> = text
-        .graphemes(true)
-        .map(|g| {
-            let mut builder = SmolStrBuilder::new();
-            builder.push_str(g);
-            builder.finish()
-        })
-        .collect();
-    let attrs = vec![CellAttrs::default(); cells.len()];
-    let shaped = font_system.shape_row(&cells, &attrs);
+    let shaped = shape_chrome_label(font_system, text);
     let mut glyphs = Vec::with_capacity(shaped.len());
 
     for sg in &shaped {
@@ -112,3 +103,4 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
         );
     }
 }
+use renderer41::paint::shape_chrome_label;

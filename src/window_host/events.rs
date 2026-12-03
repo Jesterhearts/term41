@@ -191,9 +191,8 @@ impl ApplicationHandler<AppEvent> for WindowHost {
 
         let pixel_width =
             INITIAL_COLS * self.metrics.cell_width + compute_gutter_width(self.metrics.cell_width);
-        // One extra cell_height for the tab bar, which is always visible
-        // (it doubles as the titlebar for CSD window management).
-        let pixel_height = INITIAL_ROWS * self.metrics.cell_height + self.metrics.cell_height;
+        let pixel_height = INITIAL_ROWS * self.metrics.cell_height
+            + renderer41::layout::tab_bar_height(self.metrics.cell_height);
         let transparent = self.metrics.opacity < 1.0;
         // LogicalSize so the window occupies the same visual area regardless
         // of the monitor's DPI scale factor. Cell metrics are computed at 1x

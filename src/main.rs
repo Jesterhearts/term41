@@ -204,7 +204,7 @@ fn popup_item_at(
         popup_w,
         popup_h,
         cell_w,
-        cell_h,
+        renderer41::layout::tab_bar_height(cell_height) as f32,
         gutter_width as f32,
         window_width as f32,
         window_height as f32,
@@ -286,9 +286,10 @@ fn selection_autoscroll_direction(
         return None;
     }
 
-    let terminal_top = f64::from(cell_height);
+    let tab_bar = renderer41::layout::tab_bar_height(cell_height);
+    let terminal_top = f64::from(tab_bar);
     let cell_height = f64::from(fitted_cell_pitch(
-        window_height.saturating_sub(cell_height),
+        window_height.saturating_sub(tab_bar),
         cell_height,
     ));
     let terminal_bottom = terminal_top + viewport_rows as f64 * cell_height;
@@ -342,11 +343,12 @@ fn mouse_report_position_from_pixels(
     let cell_h = cell_h.max(1);
     let cols = cols.max(1);
     let rows = rows.max(1);
-    let pitch_y = fitted_cell_pitch(window_height.saturating_sub(cell_h), cell_h);
+    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
+    let pitch_y = fitted_cell_pitch(window_height.saturating_sub(tab_bar), cell_h);
     let pixel_x = raw_x
         .saturating_sub(gutter_w)
         .min(cols.saturating_mul(cell_w).saturating_sub(1));
-    let pixel_y = font_grid_pixel(raw_y.saturating_sub(cell_h), pitch_y, cell_h)
+    let pixel_y = font_grid_pixel(raw_y.saturating_sub(tab_bar), pitch_y, cell_h)
         .saturating_add(terminal_row_offset.saturating_mul(cell_h))
         .min(rows.saturating_mul(cell_h).saturating_sub(1));
 

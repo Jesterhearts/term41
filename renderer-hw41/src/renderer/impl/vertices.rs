@@ -81,35 +81,6 @@ pub(super) fn label_ink_y_bounds(
     top.is_finite().then_some((top, bottom))
 }
 
-pub(super) fn fitted_ink_origin_y(
-    origin_y: f32,
-    region_h: f32,
-    ink_top: f32,
-    ink_bottom: f32,
-) -> f32 {
-    const EDGE_INSET: f32 = 1.0;
-
-    if region_h <= EDGE_INSET * 2.0 || ink_bottom <= ink_top {
-        return origin_y;
-    }
-
-    let target_top = EDGE_INSET;
-    let target_bottom = region_h - EDGE_INSET;
-    let mut offset = 0.0;
-
-    if ink_top < target_top {
-        offset = target_top - ink_top;
-    }
-    if ink_bottom + offset > target_bottom {
-        offset -= ink_bottom + offset - target_bottom;
-    }
-    if ink_top + offset < target_top {
-        offset = target_top - ink_top;
-    }
-
-    origin_y + offset
-}
-
 /// Emit background-pass quads for the given underline style. `uy` is the
 /// baseline Y position for a single underline; `cell_w` and `cell_h` set
 /// the horizontal span and vertical budget for multi-line / patterned
