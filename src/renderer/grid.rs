@@ -38,7 +38,12 @@ fn finish_tab_resize(
     terminal: &mut Terminal,
 ) {
     let viewport = terminal.viewport();
-    tab.pty.resize(viewport.cols as u16, viewport.rows as u16);
+    tab.pty.resize(
+        viewport.cols,
+        viewport.rows,
+        terminal.cell_width(),
+        terminal.cell_height(),
+    );
     terminal.queue_resize_report();
     crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
 }
@@ -80,6 +85,7 @@ mod tests {
             false,
             None,
             terminal_thread.thread_handle.clone(),
+            Arc::new(OnceLock::new()),
             child_exit_tx,
         )
         .unwrap();

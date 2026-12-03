@@ -40,6 +40,8 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 /// PTY data can be drained and parsed without touching the render thread.
 pub struct PtyReader {
     rx: cueue::Reader<u8>,
+    pump_thread: Thread,
+    stop_pump: Arc<AtomicBool>,
     /// Coalesce flag shared with the pty-reader thread. The reader
     /// only unparks the consumer thread on the false→true transition, so
     /// a burst of reads produces a single wakeup instead of one per read.
@@ -68,7 +70,19 @@ impl PtyReader {
         let read_len = data.len();
         buf[..read_len].copy_from_slice(data);
         self.rx.commit();
+        if read_len != 0 {
+            self.pump_thread.unpark();
+        }
         read_len
+    }
+}
+
+impl Drop for PtyReader {
+    fn drop(&mut self) {
+        // This wakes a full-buffer wait. A native read already in progress
+        // returns when the PTY yields data or closes during child teardown.
+        self.stop_pump.store(true, Ordering::Release);
+        self.pump_thread.unpark();
     }
 }
 
@@ -101,15 +115,16 @@ impl Pty {
     /// render loop when the child process exits.
     pub fn spawn<TabId>(
         tab_id: TabId,
-        cols: u16,
-        rows: u16,
-        cell_width: u16,
-        cell_height: u16,
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
         term_features: Option<String>,
         command: Option<Vec<String>>,
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         data_thread: Arc<OnceLock<Thread>>,
+        render_thread: Arc<OnceLock<Thread>>,
         child_exit_tx: mpsc::Sender<TabId>,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
@@ -119,12 +134,7 @@ impl Pty {
 
         let pty_system = native_pty_system();
         let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: cell_width,
-                pixel_height: cell_height,
-            })
+            .openpty(pty_size(cols, rows, cell_width, cell_height))
             .map_err(io::Error::other)?;
 
         let (mut cmd, hooks) = shell_command(command, shell_hooks)?;
@@ -156,22 +166,42 @@ impl Pty {
 
         let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        #[cfg(unix)]
         debug!(
             "Spawned child with PID {:?}, PTY master fd {:?}.",
             child.process_id(),
             pair.master.as_raw_fd(),
         );
+        #[cfg(not(unix))]
+        debug!("Spawned child with PID {:?}.", child.process_id());
 
         let (read_tx, rx) = cueue(MAX_BUFFER)?;
         let pending_read = Arc::new(AtomicBool::new(false));
-        let pending_read_ = pending_read.clone();
+        let stop_pump = Arc::new(AtomicBool::new(false));
+        let pump_pending_read = pending_read.clone();
+        let pump_stop = stop_pump.clone();
 
         // The pump thread unparks the data consumer (terminal thread) when
         // new bytes arrive.
-        thread::Builder::new()
+        let pump = thread::Builder::new()
             .name("pty-reader".into())
-            .spawn(move || pump_reader(start_time, reader, read_tx, data_thread, pending_read_))
+            .spawn(move || {
+                pump_reader(
+                    start_time,
+                    reader,
+                    read_tx,
+                    data_thread,
+                    pump_pending_read,
+                    pump_stop,
+                );
+            })
             .map_err(io::Error::other)?;
+        let pty_reader = PtyReader {
+            rx,
+            pump_thread: pump.thread().clone(),
+            stop_pump,
+            pending_read,
+        };
 
         // The child watcher unparks the render thread so it can handle the
         // tab close.
@@ -180,7 +210,11 @@ impl Pty {
             .name("child-watcher".into())
             .spawn(move || {
                 let _ = child.wait();
-                let _ = child_exit_tx.send(tab_id);
+                if child_exit_tx.send(tab_id).is_ok()
+                    && let Some(thread) = render_thread.get()
+                {
+                    thread.unpark();
+                }
             })
             .map_err(io::Error::other)?;
 
@@ -191,22 +225,38 @@ impl Pty {
                 _hooks: hooks,
             },
             PtyWriter { writer },
-            PtyReader { rx, pending_read },
+            pty_reader,
         ))
     }
 
     /// Notify the PTY of a terminal resize.
     pub fn resize(
         &self,
-        cols: u16,
-        rows: u16,
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
     ) {
-        let _ = self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        let _ = self
+            .master
+            .resize(pty_size(cols, rows, cell_width, cell_height));
+    }
+}
+
+fn pty_size(
+    cols: u32,
+    rows: u32,
+    cell_width: u32,
+    cell_height: u32,
+) -> PtySize {
+    // The native winsize fields are 16-bit. Clamp oversized dimensions
+    // so they cannot wrap around to a smaller size.
+    let max = u32::from(u16::MAX);
+    PtySize {
+        rows: rows.min(max) as u16,
+        cols: cols.min(max) as u16,
+        pixel_width: cols.saturating_mul(cell_width).min(max) as u16,
+        pixel_height: rows.saturating_mul(cell_height).min(max) as u16,
     }
 }
 
@@ -272,41 +322,45 @@ fn pump_reader(
     mut tx: cueue::Writer<u8>,
     consumer_thread: Arc<OnceLock<Thread>>,
     pending_read: Arc<AtomicBool>,
+    stop_pump: Arc<AtomicBool>,
 ) {
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = false;
 
-    loop {
-        match reader.read(&mut buf) {
+    while !stop_pump.load(Ordering::Acquire) {
+        let n = match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                let mut written = 0;
-                loop {
-                    match tx.write_chunk().write(&buf[written..n]) {
-                        Ok(m) => {
-                            written += m;
-                            tx.commit(m);
-                            if !pending_read.swap(true, Ordering::AcqRel)
-                                && let Some(t) = consumer_thread.get()
-                            {
-                                if !read {
-                                    info!("TTFR: {} ms", start_time.elapsed().as_millis());
-                                    read = true;
-                                }
-                                t.unpark();
-                            }
-                            if written >= n {
-                                break;
-                            }
-                            thread::yield_now();
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => return,
-                    }
-                }
-            }
+            Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
+        };
+        let mut remaining = &buf[..n];
+        while !remaining.is_empty() {
+            if stop_pump.load(Ordering::Acquire) {
+                return;
+            }
+
+            let chunk = tx.write_chunk();
+            let written = chunk.len().min(remaining.len());
+            if written == 0 {
+                // Reading or dropping the consumer wakes us. An unpark
+                // before park leaves a token, so neither wake can be lost.
+                thread::park();
+                continue;
+            }
+            chunk[..written].copy_from_slice(&remaining[..written]);
+            tx.commit(written);
+            remaining = &remaining[written..];
+
+            if !pending_read.swap(true, Ordering::AcqRel)
+                && let Some(t) = consumer_thread.get()
+            {
+                if !read {
+                    info!("TTFR: {} ms", start_time.elapsed().as_millis());
+                    read = true;
+                }
+                t.unpark();
+            }
         }
     }
 }
@@ -314,8 +368,12 @@ fn pump_reader(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use super::*;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
     fn default_shell_without_hooks_uses_portable_default_program() {
@@ -335,6 +393,134 @@ mod tests {
             &[OsStr::new("echo"), OsStr::new("hello")]
         );
         assert!(hooks.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_exit_wakes_renderer() {
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let renderer = thread::spawn(move || {
+            loop {
+                thread::park_timeout(TEST_TIMEOUT * 2);
+                match exit_rx.try_recv() {
+                    Ok(tab_id) => {
+                        observed_tx.send(tab_id).unwrap();
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+        });
+        let (_pty, _writer, _reader) = Pty::spawn(
+            42u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(["/bin/sh", "-c", "exit 0"].map(String::from).into()),
+            false,
+            None,
+            Arc::new(OnceLock::new()),
+            Arc::new(OnceLock::from(renderer.thread().clone())),
+            exit_tx,
+        )
+        .unwrap();
+
+        assert_eq!(observed_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 42);
+        renderer.join().unwrap();
+    }
+
+    #[test]
+    fn full_pump_resumes_on_read_and_stops_on_drop() {
+        struct ObservedReads(mpsc::Sender<()>);
+
+        impl Read for ObservedReads {
+            fn read(
+                &mut self,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
+                buf.fill(b'x');
+                self.0.send(()).unwrap();
+                Ok(buf.len())
+            }
+        }
+
+        let (read_tx, rx) = cueue(MAX_BUFFER).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let pending_read = Arc::new(AtomicBool::new(false));
+        let stop_pump = Arc::new(AtomicBool::new(false));
+        let pump_pending_read = pending_read.clone();
+        let pump_stop = stop_pump.clone();
+        let pump = thread::spawn(move || {
+            pump_reader(
+                Instant::now(),
+                Box::new(ObservedReads(started_tx)),
+                read_tx,
+                Arc::new(OnceLock::new()),
+                pump_pending_read,
+                pump_stop,
+            );
+            done_tx.send(()).unwrap();
+        });
+        let mut reader = PtyReader {
+            rx,
+            pump_thread: pump.thread().clone(),
+            stop_pump,
+            pending_read,
+        };
+
+        // The read after the queue fills has one more chunk to write.
+        for _ in 0..=MAX_BUFFER / MAX_READ_CHUNK {
+            started_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        }
+        let mut buf = [0; MAX_READ_CHUNK];
+        assert_eq!(reader.read(&mut buf), buf.len());
+        assert!(buf.iter().all(|&byte| byte == b'x'));
+
+        // The pump can read again only after writing the queued chunk.
+        // The queue is full again when we drop the consumer.
+        started_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        drop(reader);
+        done_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        pump.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_size_reports_text_area_pixels_on_spawn_and_resize() {
+        fn native_size(pty: &Pty) -> (u16, u16, u16, u16) {
+            let size = pty.master.get_size().unwrap();
+            (size.cols, size.rows, size.pixel_width, size.pixel_height)
+        }
+
+        let (exit_tx, _exit_rx) = mpsc::channel();
+        let (pty, _writer, _reader) = Pty::spawn(
+            0u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(["/bin/sh", "-c", "read -r line"].map(String::from).into()),
+            false,
+            None,
+            Arc::new(OnceLock::new()),
+            Arc::new(OnceLock::new()),
+            exit_tx,
+        )
+        .unwrap();
+
+        assert_eq!(native_size(&pty), (80, 24, 640, 384));
+        pty.resize(100, 30, 8, 16);
+        assert_eq!(native_size(&pty), (100, 30, 800, 480));
+        pty.resize(100, 30, 9, 18);
+        assert_eq!(native_size(&pty), (100, 30, 900, 540));
+        pty.resize(100, 30, u32::MAX, 18);
+        assert_eq!(native_size(&pty), (100, 30, u16::MAX, 540));
     }
 
     #[cfg(target_os = "linux")]

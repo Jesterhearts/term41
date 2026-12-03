@@ -100,15 +100,16 @@ pub(crate) fn spawn_session(
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
         Pty::spawn(
             id,
-            viewport.cols as u16,
-            viewport.rows as u16,
-            cell_width as u16,
-            cell_height as u16,
+            viewport.cols,
+            viewport.rows,
+            cell_width,
+            cell_height,
             Some(term_features),
             command,
             config.shell_integration.hooks || config.command_editor.enabled,
             cwd,
             terminal_thread.thread_handle.clone(),
+            render_thread_handle.clone(),
             child_exit_tx,
         )
     })?;
