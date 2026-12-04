@@ -5,21 +5,26 @@ use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 
+use interprocess::ConnectWaitMode;
+use interprocess::local_socket::ConnectOptions;
+use interprocess::local_socket::GenericFilePath;
+use interprocess::local_socket::Listener;
+use interprocess::local_socket::ListenerOptions;
+use interprocess::local_socket::ToFsName;
+use interprocess::local_socket::traits::Listener as _;
+use interprocess::local_socket::traits::StreamCommon as _;
 use rustix::fs::OFlags;
-use rustix::io::Errno;
-use rustix::net;
 use rustix::process::geteuid;
+
+use crate::LocalStream;
 
 const SOCKET_NAME: &str = "term41d.sock";
 const DIRECTORY_MODE: u32 = 0o700;
@@ -38,22 +43,19 @@ pub fn runtime_directory() -> io::Result<PathBuf> {
 /// Connect to the daemon and check the server's UID before returning the
 /// stream. A full listen queue returns `WouldBlock`. The returned stream is
 /// blocking.
-pub fn connect(runtime_directory: &Path) -> io::Result<UnixStream> {
+pub fn connect(runtime_directory: &Path) -> io::Result<LocalStream> {
     let directory = socket_directory(runtime_directory)?;
     verify_private_directory(&directory)?;
     let path = directory.join(SOCKET_NAME);
     verify_socket(&path, &fs::symlink_metadata(&path)?)?;
-    let socket = nonblocking_socket()?;
-    net::connect(&socket, &net::SocketAddrUnix::new(&path)?)?;
-    let stream = UnixStream::from(socket);
+    let stream = connect_without_wait(&path)?;
     verify_peer(&stream, geteuid().as_raw())?;
-    stream.set_nonblocking(false)?;
     Ok(stream)
 }
 
 /// A listener that holds the startup lock for as long as its socket exists.
 pub struct LocalListener {
-    listener: UnixListener,
+    listener: Listener,
     path: PathBuf,
     device: u64,
     inode: u64,
@@ -69,7 +71,11 @@ impl LocalListener {
         let lock = lock_listener(&directory)?;
         let path = directory.join(SOCKET_NAME);
         remove_stale_socket(&path)?;
-        let listener = UnixListener::bind(&path)?;
+        let listener = ListenerOptions::new()
+            .name(path.as_path().to_fs_name::<GenericFilePath>()?)
+            // Keep cleanup under the directory lock and check inode identity.
+            .reclaim_name(false)
+            .create_sync()?;
         let metadata = fs::symlink_metadata(&path)?;
         let bound = Self {
             listener,
@@ -89,8 +95,8 @@ impl LocalListener {
     }
 
     /// Accept a connection only if the peer has the daemon's effective UID.
-    pub fn accept(&self) -> io::Result<UnixStream> {
-        let (peer, _) = self.listener.accept()?;
+    pub fn accept(&self) -> io::Result<LocalStream> {
+        let peer = self.listener.accept()?;
         verify_peer(&peer, geteuid().as_raw())?;
         Ok(peer)
     }
@@ -209,34 +215,40 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
             format!("Expected a user-owned socket: {}", path.display()),
         ));
     }
-    // Probe without blocking in case an existing listener's queue is full.
-    let probe = nonblocking_socket()?;
-    match net::connect(&probe, &net::SocketAddrUnix::new(path)?) {
-        Err(Errno::CONNREFUSED) => fs::remove_file(path),
-        Err(Errno::NOENT) => Ok(()),
-        Ok(()) | Err(Errno::AGAIN | Errno::INPROGRESS) => Err(io::Error::new(
+    match connect_without_wait(path) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() != io::ErrorKind::WouldBlock => Err(error),
+        _ => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("A listener is already using {}", path.display()),
         )),
-        Err(error) => Err(error.into()),
     }
 }
 
-fn nonblocking_socket() -> io::Result<OwnedFd> {
-    Ok(net::socket_with(
-        net::AddressFamily::UNIX,
-        net::SocketType::STREAM,
-        net::SocketFlags::NONBLOCK | net::SocketFlags::CLOEXEC,
-        None,
-    )?)
+fn connect_without_wait(path: &Path) -> io::Result<LocalStream> {
+    let stream = ConnectOptions::new()
+        .name(path.to_fs_name::<GenericFilePath>()?)
+        .wait_mode(ConnectWaitMode::Deferred)
+        .connect_sync()?;
+    // Interprocess treats EAGAIN as a deferred connection. On Linux AF_UNIX
+    // it means the listen queue is full and no connection was started.
+    let LocalStream::UdSocket(socket) = &stream;
+    match socket.inner().peer_addr() {
+        Ok(_) => Ok(stream),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Local socket connection is not ready",
+        )),
+        Err(error) => Err(error),
+    }
 }
 
 fn verify_peer(
-    stream: &UnixStream,
+    stream: &LocalStream,
     expected_uid: u32,
 ) -> io::Result<()> {
-    let credentials = net::sockopt::socket_peercred(stream)?;
-    if credentials.uid.as_raw() != expected_uid {
+    if stream.peer_creds()?.euid() != Some(expected_uid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Unix socket peer has a different UID",
@@ -247,6 +259,10 @@ fn verify_peer(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use rustix::net;
+
     use super::*;
 
     fn runtime() -> tempfile::TempDir {
@@ -293,6 +309,19 @@ mod tests {
         let listener = LocalListener::bind(runtime.path()).unwrap();
         assert!(connect(runtime.path()).is_ok());
         assert!(listener.accept().is_ok());
+    }
+
+    #[test]
+    fn dropping_the_listener_preserves_a_replacement_socket() {
+        let runtime = runtime();
+        let listener = LocalListener::bind(runtime.path()).unwrap();
+        let path = listener.path().to_owned();
+        fs::remove_file(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+
+        drop(listener);
+
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_socket());
     }
 
     #[test]
@@ -362,7 +391,8 @@ mod tests {
         let directory = runtime.path().join("term41");
         prepare_socket_directory(&directory).unwrap();
         let path = directory.join(SOCKET_NAME);
-        let listener = nonblocking_socket().unwrap();
+        let listener =
+            net::socket(net::AddressFamily::UNIX, net::SocketType::STREAM, None).unwrap();
         net::bind(&listener, &net::SocketAddrUnix::new(&path).unwrap()).unwrap();
         net::listen(&listener, 0).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(SOCKET_MODE)).unwrap();
@@ -376,9 +406,11 @@ mod tests {
 
     #[test]
     fn rejects_a_peer_with_a_different_uid() {
-        let (first, _second) = UnixStream::pair().unwrap();
+        let runtime = runtime();
+        let _listener = LocalListener::bind(runtime.path()).unwrap();
+        let peer = connect(runtime.path()).unwrap();
         assert_eq!(
-            verify_peer(&first, geteuid().as_raw() ^ 1)
+            verify_peer(&peer, geteuid().as_raw() ^ 1)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied

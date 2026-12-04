@@ -11,6 +11,10 @@ pub use frame::MAX_FRAME_BYTES;
 pub use frame::read_frame;
 pub use frame::read_frame_with_limit;
 pub use frame::write_frame;
+#[cfg(any(unix, windows))]
+pub use interprocess::local_socket::Stream as LocalStream;
+#[cfg(any(unix, windows))]
+pub use interprocess::local_socket::traits::Stream as LocalStreamExt;
 
 include!(concat!(env!("OUT_DIR"), "/term41.rs"));
 

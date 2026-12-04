@@ -1,9 +1,10 @@
 use std::io;
 use std::io::Read;
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use std::time::Instant;
 
+use protocol41::LocalStream;
+use protocol41::LocalStreamExt as _;
 use protocol41::accept_hello;
 use protocol41::local::LocalListener;
 use protocol41::local::runtime_directory;
@@ -25,7 +26,9 @@ pub(super) fn run() -> io::Result<()> {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::ConnectionAborted
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
                 ) =>
             {
                 eprintln!("term41d rejected connection: {error}");
@@ -40,7 +43,7 @@ pub(super) fn run() -> io::Result<()> {
 }
 
 fn reply_to_hello(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     instance_id: [u8; 16],
     timeout: Duration,
 ) -> io::Result<()> {
@@ -48,14 +51,14 @@ fn reply_to_hello(
     let mut reader = HandshakeReader { stream, deadline };
     if let Some(request) = read_frame_with_limit(&mut reader, MAX_HELLO_BYTES)? {
         let reply = accept_hello(request, instance_id)?;
-        stream.set_write_timeout(Some(time_remaining(deadline)?))?;
+        stream.set_send_timeout(Some(time_remaining(deadline)?))?;
         write_frame(stream, &reply)?;
     }
     Ok(())
 }
 
 struct HandshakeReader<'a> {
-    stream: &'a UnixStream,
+    stream: &'a LocalStream,
     deadline: Instant,
 }
 
@@ -67,7 +70,7 @@ impl Read for HandshakeReader<'_> {
         // A socket timeout is per read. Recompute it to bound the total
         // handshake even when the peer keeps sending partial data.
         self.stream
-            .set_read_timeout(Some(time_remaining(self.deadline)?))?;
+            .set_recv_timeout(Some(time_remaining(self.deadline)?))?;
         match self.stream.read(buffer) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
                 io::ErrorKind::TimedOut,

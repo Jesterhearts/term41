@@ -4,7 +4,6 @@ use std::fs::Permissions;
 use std::io;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Child;
 use std::process::Command;
@@ -15,6 +14,8 @@ use std::time::Instant;
 
 use protocol41::Envelope;
 use protocol41::Hello;
+use protocol41::LocalStream;
+use protocol41::LocalStreamExt as _;
 use protocol41::envelope::Body;
 use protocol41::local::connect;
 use protocol41::read_frame;
@@ -40,14 +41,14 @@ impl Daemon {
     fn connect(
         &mut self,
         runtime_directory: &Path,
-    ) -> UnixStream {
+    ) -> LocalStream {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let result = connect(runtime_directory);
             match result {
                 Ok(stream) => {
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .set_recv_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     return stream;
                 }
@@ -71,7 +72,7 @@ impl Drop for Daemon {
 }
 
 fn hello(
-    mut stream: UnixStream,
+    mut stream: LocalStream,
     request_id: u64,
 ) -> Vec<u8> {
     write_frame(
