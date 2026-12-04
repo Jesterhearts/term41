@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
 
@@ -136,10 +135,9 @@ impl Pty {
     /// `data_thread` is the thread that consumes PTY output (the terminal
     /// thread). The PTY pump thread unparks it when new data arrives.
     ///
-    /// `render_thread` is used by the child-watcher thread to unpark the
-    /// render loop when the child process exits.
-    pub fn spawn<TabId>(
-        tab_id: TabId,
+    /// `on_child_exit` runs on the watcher thread after the child wait
+    /// result is available through [`Self::child_status`].
+    pub fn spawn(
         cols: u32,
         rows: u32,
         cell_width: u32,
@@ -149,12 +147,8 @@ impl Pty {
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         data_thread: Arc<OnceLock<Thread>>,
-        render_thread: Arc<OnceLock<Thread>>,
-        child_exit_tx: mpsc::Sender<TabId>,
-    ) -> io::Result<(Self, PtyWriter, PtyReader)>
-    where
-        TabId: Send + 'static + Into<u64>,
-    {
+        on_child_exit: impl FnOnce() + Send + 'static,
+    ) -> io::Result<(Self, PtyWriter, PtyReader)> {
         let start_time = std::time::Instant::now();
 
         let pty_system = native_pty_system();
@@ -232,8 +226,6 @@ impl Pty {
             read_end,
         };
 
-        // The child watcher unparks the render thread so it can handle the
-        // tab close.
         let child_killer = child.clone_killer();
         let child_status = Arc::new(OnceLock::new());
         let watcher_status = child_status.clone();
@@ -241,11 +233,7 @@ impl Pty {
             .name("child-watcher".into())
             .spawn(move || {
                 let _ = watcher_status.set(child.wait());
-                if child_exit_tx.send(tab_id).is_ok()
-                    && let Some(thread) = render_thread.get()
-                {
-                    thread.unpark();
-                }
+                on_child_exit();
             })
             .map_err(io::Error::other)?;
 
@@ -419,6 +407,7 @@ fn pump_reader(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -448,24 +437,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn child_exit_wakes_renderer_and_leaves_output_readable() {
+    fn child_exit_notifies_host_and_leaves_output_readable() {
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (observed_tx, observed_rx) = mpsc::channel();
-        let renderer = thread::spawn(move || {
-            loop {
-                thread::park_timeout(TEST_TIMEOUT * 2);
-                match exit_rx.try_recv() {
-                    Ok(tab_id) => {
-                        observed_tx.send(tab_id).unwrap();
-                        return;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                }
-            }
-        });
         let (pty, _writer, mut reader) = Pty::spawn(
-            42u64,
             80,
             24,
             8,
@@ -479,16 +453,16 @@ mod tests {
             false,
             None,
             Arc::new(OnceLock::from(thread::current())),
-            Arc::new(OnceLock::from(renderer.thread().clone())),
-            exit_tx,
+            move || {
+                exit_tx.send(()).unwrap();
+            },
         )
         .unwrap();
 
-        assert_eq!(observed_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 42);
+        exit_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         let status = pty.child_status().unwrap().as_ref().unwrap();
         assert_eq!(status.exit_code(), 23);
         assert!(status.signal().is_none());
-        renderer.join().unwrap();
 
         let deadline = Instant::now() + TEST_TIMEOUT;
         let mut output = Vec::new();
@@ -626,9 +600,7 @@ mod tests {
             (size.cols, size.rows, size.pixel_width, size.pixel_height)
         }
 
-        let (exit_tx, _exit_rx) = mpsc::channel();
         let (pty, _writer, _reader) = Pty::spawn(
-            0u64,
             80,
             24,
             8,
@@ -638,8 +610,7 @@ mod tests {
             false,
             None,
             Arc::new(OnceLock::new()),
-            Arc::new(OnceLock::new()),
-            exit_tx,
+            || {},
         )
         .unwrap();
 

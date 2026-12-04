@@ -465,11 +465,12 @@ fn main() {
     let initial_session = session::spawn_session(
         session::SessionRequest {
             id: TabId(0),
-            cols: INITIAL_COLS,
-            rows: INITIAL_ROWS,
-            scrollback_lines: config.scrollback_lines,
-            cwd: None,
-            command,
+            pane: terminal41::pane::PaneRequest {
+                cols: INITIAL_COLS,
+                rows: INITIAL_ROWS,
+                cwd: None,
+                command,
+            },
             window_sync_epoch: 0,
             startup_redraw: Some(Box::new(move || {
                 let _ = startup_redraw_proxy.send_event(AppEvent::RequestStartupRedraw);

@@ -112,9 +112,7 @@ mod tests {
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
         let id = TabId(0);
-        let (child_exit_tx, _child_exit_rx) = mpsc::channel();
         let (pty, _writer, reader) = Pty::spawn(
-            id,
             80,
             24,
             8,
@@ -128,8 +126,7 @@ mod tests {
             false,
             None,
             terminal_thread.thread_handle.clone(),
-            Arc::new(OnceLock::new()),
-            child_exit_tx,
+            || {},
         )
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;

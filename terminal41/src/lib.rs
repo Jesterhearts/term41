@@ -34,6 +34,8 @@ mod lifecycle_ops;
 mod metadata;
 mod mode;
 mod osc;
+/// Terminal and PTY construction shared by pane hosts.
+pub mod pane;
 mod parser;
 mod processing;
 /// Shell-integration prompt metadata helpers.

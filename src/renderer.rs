@@ -873,20 +873,15 @@ impl RenderHost {
             .current_window_grid_size()
             .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
 
-        // The budget comes from the config, never from a neighbouring tab.
-        // Reading it off the active tab's visible screen picked up the alt
-        // screen's zero whenever a full-screen app was in the foreground, and
-        // a tab born with no budget never gets one back -- reload_config is
-        // the only thing that revisits the limit, and it only runs when the
-        // config file changes.
         let session = match session::spawn_session(
             session::SessionRequest {
                 id,
-                cols,
-                rows,
-                scrollback_lines: self.config.scrollback_lines,
-                cwd,
-                command: None,
+                pane: terminal41::pane::PaneRequest {
+                    cols,
+                    rows,
+                    cwd,
+                    command: None,
+                },
                 window_sync_epoch: self.window_resize_epoch,
                 startup_redraw: None,
             },

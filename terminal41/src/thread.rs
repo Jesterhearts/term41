@@ -30,8 +30,8 @@ impl Default for TerminalThread {
 
 impl TerminalThread {
     /// Create a fresh `OnceLock` that the terminal thread will populate with
-    /// its `Thread` handle. Pass a clone to `Pty::spawn` so the PTY reader
-    /// can unpark the terminal thread.
+    /// its `Thread` handle. Pass a clone to [`crate::pane::spawn_pane`] so the
+    /// PTY reader can unpark the terminal thread.
     pub fn new() -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
@@ -39,8 +39,8 @@ impl TerminalThread {
         }
     }
 
-    /// Spawn the terminal thread. `thread_handle` must be the same `OnceLock`
-    /// that was passed to `Pty::spawn` for this tab.
+    /// Spawn the terminal thread. The PTY reader must use this worker's
+    /// `thread_handle`, as supplied during pane creation.
     pub fn spawn(
         &self,
         name: String,

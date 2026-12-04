@@ -7,7 +7,6 @@
 //! both come from here, so per-session setup only exists once.
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::mpsc;
@@ -17,10 +16,10 @@ use commands41::CommandEditor;
 use config41::Config;
 use font41::FontSystem;
 use parking_lot::Mutex;
-use pty_pipe41::Pty;
-use terminal41::Terminal;
 use terminal41::TerminalThread;
-use terminal41::settings;
+use terminal41::pane::PaneRequest;
+use terminal41::pane::SpawnedPane;
+use terminal41::pane::spawn_pane;
 use winit::event_loop::EventLoopProxy;
 
 use crate::output_recording::RecorderControl;
@@ -32,16 +31,7 @@ use crate::window_host::TabId;
 /// Everything that differs between one session and the next.
 pub(crate) struct SessionRequest {
     pub(crate) id: TabId,
-    /// Terminal grid width in cells.
-    pub(crate) cols: u32,
-    /// Terminal grid height in cells, including the status row when visible.
-    /// The PTY is sized to the main area only.
-    pub(crate) rows: u32,
-    pub(crate) scrollback_lines: u32,
-    /// Working directory for the child process. `None` inherits ours.
-    pub(crate) cwd: Option<PathBuf>,
-    /// Program to run in place of the user's shell, from the command line.
-    pub(crate) command: Option<Vec<String>>,
+    pub(crate) pane: PaneRequest,
     pub(crate) window_sync_epoch: u64,
     /// Invoked from the terminal thread when output arrives, so the startup
     /// presenter can redraw before the GPU renderer exists.
@@ -68,54 +58,28 @@ pub(crate) fn spawn_session(
 ) -> io::Result<Session> {
     let SessionRequest {
         id,
-        cols,
-        rows,
-        scrollback_lines,
-        cwd,
-        command,
+        pane,
         window_sync_epoch,
         startup_redraw,
     } = request;
-    let cell_width = fonts.cell_width;
-    let cell_height = fonts.cell_height;
-    let mut terminal = Terminal::new(
-        cols,
-        rows,
-        scrollback_lines,
-        config.status_line,
-        config.feature_permissions.clone(),
-        config.limits,
-        cell_height,
-        cell_width,
-        config.palette.clone(),
-    );
-    let viewport = terminal.viewport();
-
     // Create the terminal thread handle before spawning the PTY so the PTY
     // reader can unpark the terminal thread once it starts.
     let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.thread_handle.clone();
 
-    let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
-        let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
-        Pty::spawn(
-            id,
-            viewport.cols,
-            viewport.rows,
-            cell_width,
-            cell_height,
-            Some(term_features),
-            command,
-            config.shell_integration.hooks || config.command_editor.enabled,
-            cwd,
-            terminal_thread.thread_handle.clone(),
-            render_thread_handle.clone(),
-            child_exit_tx,
-        )
-    })?;
-
-    terminal.apply_settings(settings::RuntimeSettings::from(config));
-    terminal.set_grapheme_fonts(fonts);
+    let exit_waker = render_thread_handle.clone();
+    let SpawnedPane {
+        mut terminal,
+        pty,
+        writer,
+        reader: pty_reader,
+    } = spawn_pane(
+        pane,
+        config,
+        fonts,
+        terminal_thread_handle.clone(),
+        move || notify_child_exit(id, &child_exit_tx, &exit_waker),
+    )?;
 
     let (snapshot_publisher, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
     let snapshot_output = Arc::new(Mutex::new(snapshot_output));
@@ -169,4 +133,50 @@ pub(crate) fn spawn_session(
             terminal_thread,
         },
     })
+}
+
+fn notify_child_exit(
+    id: TabId,
+    child_exit_tx: &mpsc::Sender<TabId>,
+    render_thread_handle: &OnceLock<Thread>,
+) {
+    if child_exit_tx.send(id).is_ok() {
+        crate::unpark_thread_if_started(render_thread_handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn child_exit_wakes_renderer_with_the_tab_id() {
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let renderer = thread::spawn(move || {
+            let deadline = Instant::now() + timeout * 2;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                thread::park_timeout(remaining);
+                if let Ok(id) = exit_rx.try_recv() {
+                    observed_tx.send(id).unwrap();
+                    return;
+                }
+            }
+        });
+
+        let renderer_handle = OnceLock::from(renderer.thread().clone());
+        notify_child_exit(TabId(42), &exit_tx, &renderer_handle);
+
+        assert_eq!(observed_rx.recv_timeout(timeout).unwrap(), TabId(42));
+        renderer.join().unwrap();
+    }
 }
