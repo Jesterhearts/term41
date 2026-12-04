@@ -40,7 +40,7 @@ use super::RowGeometry;
 use super::RowGutterMarkerKey;
 use super::RowLayoutKey;
 use super::RowRenderKey;
-use super::TabInfo;
+use super::TabBarEntry;
 use super::TerminalLayer;
 use super::WindowControls;
 use super::append_cached_row_geometry;
@@ -181,7 +181,7 @@ pub(super) fn apply_terminal_snapshot_status_row(
 pub(super) fn frame_layout(
     renderer: &Renderer,
     font_system: &FontSystem,
-    tabs: &[TabInfo],
+    tabs: &[TabBarEntry],
 ) -> FrameLayout {
     FrameLayout::new(
         font_system,
@@ -287,7 +287,7 @@ pub(super) fn build_render_geometry(
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
     rows: &[RowSnapshot],
-    tabs: &[TabInfo],
+    tabs: &[TabBarEntry],
     new_tab_text: SmolStr,
     controls: &WindowControls,
     gutter_popup: Option<&GutterPopup>,

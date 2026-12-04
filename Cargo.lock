@@ -4760,8 +4760,10 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "vtepp",
+ "wayland-client",
  "windows-sys 0.61.2",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

@@ -139,15 +139,21 @@ mod tests {
             pty,
             window_sync_epoch: 0,
             terminal_thread,
+            route: Arc::new(crate::session::SessionRoute {
+                view: Mutex::new(crate::session::SessionView {
+                    renderer: Arc::new(OnceLock::new()),
+                    startup_redraw: None,
+                }),
+                exited: Default::default(),
+            }),
         };
         let (effects_tx, effects_rx) = mpsc::channel();
         tab.terminal_thread.spawn(
             "resize-test".into(),
             tab.terminal.clone(),
             reader,
-            Arc::new(OnceLock::new()),
             publisher,
-            None,
+            Box::new(|| {}),
             Box::new(|_| {}),
             Box::new(move |effects| {
                 let _ = effects_tx.send(effects.host_bytes);

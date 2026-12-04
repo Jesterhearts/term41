@@ -37,6 +37,7 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
+use crate::app::WindowAddress;
 use crate::app::WindowProxy;
 use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::HistoryWriter;
@@ -47,20 +48,22 @@ use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
 use crate::session::LaunchEnvironment;
+use crate::session::SessionRoute;
 
 /// Messages addressed to one window on the event loop thread.
 pub(crate) enum WindowMessage {
     OpenWindow(Option<PathBuf>),
+    MoveTab(TabId, TabDestination),
+    DropTab(TabId, (f64, f64)),
+    PickTabDestination(TabId),
+    TabDetached(TabId, Option<Tab>),
+    TabAttached(TabId),
     RenderStopped(Result<(), &'static str>),
     SetTitle(String),
     RequestUserAttention,
     RequestStartupRedraw,
     #[cfg(feature = "hardware-accelerated")]
     ReleaseStartupSurface,
-    ApplyTerminalEffects {
-        tab_id: TabId,
-        effects: TerminalEffects,
-    },
     OpenInputTab {
         tab_id: TabId,
         endpoint: Box<InputEndpoint>,
@@ -68,16 +71,6 @@ pub(crate) enum WindowMessage {
     },
     RemoveInputEndpoint(TabId),
     SetActiveInputTab(Option<TabId>),
-    ResolveClipboardRequest {
-        tab_id: TabId,
-        request: ClipboardRequest,
-        decision: PermissionDecision,
-    },
-    ResolveKittyFileRequest {
-        tab_id: TabId,
-        request: Box<KittyFileRequest>,
-        decision: PermissionDecision,
-    },
     UseSoftwareRenderer,
     SoftwareScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
     SoftwareBackground {
@@ -96,6 +89,32 @@ pub(crate) enum WindowMessage {
     DismissToast(u64),
 }
 
+/// Worker replies addressed to a session follow it across window moves.
+pub(crate) enum TabMessage {
+    TerminalEffects(TerminalEffects),
+    ClipboardDecision(ClipboardRequest, PermissionDecision),
+    KittyFileDecision(Box<KittyFileRequest>, PermissionDecision),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TabDestination {
+    NewWindow(Option<winit::dpi::PhysicalPosition<i32>>),
+    Existing {
+        window: WindowAddress,
+        before: Option<TabId>,
+    },
+}
+
+pub(crate) enum TabTransfer {
+    Detach(TabId),
+    Attach {
+        tab: Arc<Mutex<Option<Tab>>>,
+        before: Option<TabId>,
+    },
+    FinishDetach,
+    Close(TabId),
+}
+
 pub(crate) struct Tab {
     pub(crate) id: TabId,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
@@ -104,6 +123,7 @@ pub(crate) struct Tab {
     pub(crate) window_sync_epoch: u64,
     /// Kept alive for its Drop impl which signals the thread to stop.
     pub(crate) terminal_thread: Arc<TerminalThread>,
+    pub(crate) route: Arc<SessionRoute>,
 }
 
 pub(crate) struct InputEndpoint {
@@ -115,6 +135,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) recorder: RecorderControl,
     pub(crate) command_editor: CommandEditor,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
+    pub(crate) route: Arc<SessionRoute>,
 }
 
 #[derive(Clone)]
@@ -166,6 +187,7 @@ pub(crate) struct InputState {
     pub(crate) tab_count: usize,
     pub(crate) tab_order: Vec<TabId>,
     pub(crate) tab_drag: Option<TabDrag>,
+    pub(crate) tab_drop_slot: Option<super::TabDropSlot>,
     pub(crate) cell_width: u32,
     pub(crate) cell_height: u32,
     pub(crate) gutter_width: u32,
@@ -175,6 +197,7 @@ pub(crate) struct InputState {
     pub(crate) recording_popup: Option<RecordingPopupView>,
     pub(crate) permission_modal: Option<PermissionModal>,
     pub(crate) command_palette: Option<super::CommandPaletteView>,
+    pub(crate) window_picker: Option<super::WindowPicker>,
     pub(crate) history_confirmation: Option<HistoryConfirmationView>,
     pub(crate) history_deletion: Option<super::HistoryDeletionView>,
     pub(crate) toast: Option<ToastView>,
@@ -190,7 +213,11 @@ impl InputState {
                 }
             }),
             permission_modal: self.permission_modal.clone(),
-            command_palette: self.command_palette.as_ref().map(|view| view.render_view()),
+            command_palette: self
+                .window_picker
+                .as_ref()
+                .map(|view| view.render_view())
+                .or_else(|| self.command_palette.as_ref().map(|view| view.render_view())),
             history_confirmation: self.history_confirmation.as_ref().map(|modal| {
                 renderer41::HistoryConfirmationModal {
                     title: modal.title.clone(),
@@ -209,6 +236,9 @@ impl InputState {
     }
 
     pub(crate) fn tab_bar_hover(&self) -> Option<renderer::TabBarHover> {
+        if self.tab_drop_slot.is_some() {
+            return None;
+        }
         self.hovered_tab_bar_button.filter(|hover| {
             !matches!(hover, renderer::TabBarHover::Tab(_))
                 || (self.tab_context_menu.is_none()
@@ -216,6 +246,7 @@ impl InputState {
                     && self.recording_popup.is_none()
                     && self.permission_modal.is_none()
                     && self.command_palette.is_none()
+                    && self.window_picker.is_none()
                     && self.history_confirmation.is_none()
                     && self.history_deletion.is_none())
         })
@@ -264,6 +295,8 @@ pub(crate) struct CommandRuntime {
 pub(crate) struct RenderRuntime {
     pub(crate) input_state: Arc<Mutex<InputState>>,
     pub(crate) event_tx: cueue::Writer<RenderEvent>,
+    // The bounded input queue can drop events under load. A move cannot.
+    pub(crate) transfer_tx: mpsc::Sender<TabTransfer>,
     pub(crate) thread_handle: Arc<OnceLock<std::thread::Thread>>,
     pub(crate) event_proxy: WindowProxy,
     pub(crate) config_reload: Arc<AtomicBool>,
@@ -324,6 +357,7 @@ pub(crate) struct TabDrag {
     pub(crate) current_idx: usize,
     pub(crate) grab_offset: f32,
     pub(crate) left: f32,
+    pub(crate) in_bar: bool,
 }
 
 impl TabDrag {
@@ -331,7 +365,7 @@ impl TabDrag {
         self,
         tab_id: TabId,
     ) -> Option<f32> {
-        (self.tab_id == tab_id).then_some(self.left)
+        (self.tab_id == tab_id && self.in_bar).then_some(self.left)
     }
 }
 
@@ -365,13 +399,6 @@ pub(crate) enum WindowButton {
     Minimize = 0,
     Maximize = 1,
     Close = 2,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum TabMenuActionLocal {
-    NewTab,
-    CloseTab,
-    CloseOtherTabs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +500,7 @@ mod tests {
             tab_count: 1,
             tab_order: vec![TabId(0)],
             tab_drag: None,
+            tab_drop_slot: None,
             cell_width: 10,
             cell_height: 20,
             gutter_width: 0,
@@ -482,6 +510,7 @@ mod tests {
             recording_popup: None,
             permission_modal: None,
             command_palette: None,
+            window_picker: None,
             history_confirmation: None,
             history_deletion: None,
             toast: None,

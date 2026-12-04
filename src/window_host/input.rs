@@ -497,11 +497,10 @@ pub(crate) fn request_clipboard_permission(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
-        proxy.send_event(WindowMessage::ResolveClipboardRequest {
+        proxy.send_tab_event(
             tab_id,
-            request,
-            decision,
-        });
+            super::TabMessage::ClipboardDecision(request, decision),
+        );
     });
 }
 
@@ -533,11 +532,10 @@ pub(crate) fn request_kitty_file_permission(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
-        proxy.send_event(WindowMessage::ResolveKittyFileRequest {
+        proxy.send_tab_event(
             tab_id,
-            request: Box::new(request),
-            decision,
-        });
+            super::TabMessage::KittyFileDecision(Box::new(request), decision),
+        );
     });
 }
 
@@ -784,6 +782,16 @@ pub(crate) fn run_local_action(
     }
     if action == Action::ToggleCommandEditor {
         toggle_command_editor(host);
+        return true;
+    }
+    if matches!(action, Action::MoveTabToNewWindow | Action::MoveTabToWindow) {
+        let message = match action {
+            Action::MoveTabToNewWindow => {
+                WindowMessage::MoveTab(tab_id, super::TabDestination::NewWindow(None))
+            }
+            _ => WindowMessage::PickTabDestination(tab_id),
+        };
+        host.render.event_proxy.send_event(message);
         return true;
     }
     if action == Action::ClearAllHistory {
@@ -1532,6 +1540,9 @@ fn route_local_input(
         return None;
     }
 
+    if super::handle_window_picker_key(host, key) {
+        return None;
+    }
     let tab_id = host.input.active_tab?;
     let modifiers = source.modifiers(&host.keyboard);
     if handle_command_palette_key(host, tab_id, key, modifiers)

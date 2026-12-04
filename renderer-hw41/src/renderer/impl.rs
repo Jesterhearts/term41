@@ -21,9 +21,9 @@ use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::PermissionModal;
 use renderer41::PreeditState;
 use renderer41::RecordingPopup;
+use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
 use renderer41::TabId;
-use renderer41::TabInfo;
 use renderer41::Toast;
 use renderer41::compute_gutter_width;
 use renderer41::gutter_popup_origin;
@@ -758,7 +758,7 @@ impl Renderer {
         tab_id: TabId,
         visible_images: &[VisibleImage],
         snap: &TermSnapshot,
-        tabs: &[TabInfo],
+        tabs: &[TabBarEntry],
         new_tab_text: SmolStr,
         controls: &WindowControls,
         gutter_popup: Option<&GutterPopup>,

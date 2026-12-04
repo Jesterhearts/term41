@@ -3,8 +3,8 @@ use std::time::Duration;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
+use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
-use renderer41::TabInfo;
 use renderer41::card::CardStyle;
 use renderer41::card::card_paint;
 use renderer41::paint::TabTooltip;
@@ -29,7 +29,7 @@ pub(super) fn paint_tab_bar(
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
     buffer: &mut [u32],
-    tabs: &[TabInfo<'_>],
+    tabs: &[TabBarEntry<'_>],
     new_tab_text: SmolStr,
     cell_w: i32,
     width: usize,
@@ -127,7 +127,7 @@ pub(super) fn paint_tab_bar(
     plan.tooltip
 }
 
-fn paint_tab_label(
+pub(super) fn paint_tab_label(
     font_system: &mut FontSystem,
     buffer: &mut [u32],
     width: usize,
@@ -244,18 +244,18 @@ mod tests {
             detail: None,
         };
         let tabs = [
-            TabInfo {
+            TabBarEntry::Tab(renderer41::TabInfo {
                 label: "Shell",
                 active: true,
                 activity: None,
                 drag_left: None,
-            },
-            TabInfo {
+            }),
+            TabBarEntry::Tab(renderer41::TabInfo {
                 label: "Build",
                 active: false,
                 activity: Some(&activity),
                 drag_left: None,
-            },
+            }),
         ];
         let render = |font_system: &mut FontSystem, elapsed| {
             let mut buffer = vec![0; width * bar_h];
@@ -335,12 +335,12 @@ mod tests {
         let height = 5 * bar_h;
         let snap = test_snapshot(40, 4, &[0]);
         let title = "long tab title ".repeat(10);
-        let tabs = [TabInfo {
+        let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
             label: &title,
             active: true,
             activity: None,
             drag_left: None,
-        }];
+        })];
 
         for hovered in [None, Some(TabBarHover::Tab(0))] {
             let mut buffer = vec![0x123456; width * height];

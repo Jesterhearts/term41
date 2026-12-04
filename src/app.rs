@@ -21,6 +21,7 @@ use history41::HistoryStore;
 use parking_lot::Mutex;
 use terminal41::pane::ChildEnvironment;
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::ControlFlow;
@@ -52,16 +53,27 @@ use crate::window_host::ModalRuntime;
 use crate::window_host::MouseRuntime;
 use crate::window_host::RenderRuntime;
 use crate::window_host::StartupState;
+use crate::window_host::Tab;
+use crate::window_host::TabDestination;
+use crate::window_host::TabId;
+use crate::window_host::TabMessage;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMessage;
 use crate::window_host::WindowMetrics;
 use crate::window_host::create_window;
+
+mod tab_drop;
+mod tab_move;
+mod tab_preview;
+#[cfg(target_os = "linux")]
+mod wayland_tab_drag;
 
 const EVENT_QUEUE_SIZE: usize = 4096;
 
 pub(crate) enum AppEvent {
     Launch(LaunchId, Launch),
     Window(WindowAddress, WindowMessage),
+    Tab(TabId, TabMessage),
     ConfigChanged,
     LogToast(String),
 }
@@ -88,6 +100,30 @@ impl WindowProxy {
             .proxy
             .send_event(AppEvent::Window(self.address, message));
     }
+
+    pub(crate) fn send_tab_event(
+        &self,
+        id: TabId,
+        message: TabMessage,
+    ) {
+        let _ = self.proxy.send_event(AppEvent::Tab(id, message));
+    }
+}
+
+enum WindowStart {
+    Session(Option<Vec<String>>),
+    Transfer {
+        id: TabId,
+        position: Option<PhysicalPosition<i32>>,
+    },
+}
+
+struct PendingMove {
+    source: WindowAddress,
+    destination: TabDestination,
+    // The app can recover an attachment until the destination renderer
+    // takes the tab. Its input endpoint stays in the source until then.
+    attachment: Option<(WindowAddress, Arc<Mutex<Option<Tab>>>)>,
 }
 
 struct AppHost {
@@ -95,6 +131,12 @@ struct AppHost {
     proxy: EventLoopProxy<AppEvent>,
     windows: HashMap<WindowId, WindowHost>,
     running_renderers: HashSet<WindowAddress>,
+    pending_moves: HashMap<TabId, PendingMove>,
+    drag_preview_fonts: Option<FontSystem>,
+    desktop_tab_drag: Option<tab_preview::DesktopTabDrag>,
+    drop_slot_window: Option<WindowAddress>,
+    #[cfg(target_os = "linux")]
+    wayland_tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
     initial_command: Option<Option<Vec<String>>>,
@@ -146,6 +188,12 @@ pub(crate) fn run(
         proxy,
         windows: HashMap::new(),
         running_renderers: HashSet::new(),
+        pending_moves: HashMap::new(),
+        drag_preview_fonts: None,
+        desktop_tab_drag: None,
+        drop_slot_window: None,
+        #[cfg(target_os = "linux")]
+        wayland_tab_drag: None,
         next_window_generation: 0,
         last_focused: None,
         initial_command: Some(command),
@@ -163,10 +211,10 @@ impl AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
         cwd: Option<PathBuf>,
-        command: Option<Vec<String>>,
+        start: WindowStart,
         environment: Option<LaunchEnvironment>,
         start_time: Instant,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
         let config = config41::config();
         let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
             FontSystem::new(
@@ -178,6 +226,13 @@ impl AppHost {
         let cell_width = font_system.cell_width;
         let cell_height = font_system.cell_height;
         let window = create_window(event_loop, cell_width, cell_height, config.opacity)?;
+        if let WindowStart::Transfer {
+            position: Some(position),
+            ..
+        } = &start
+        {
+            window.set_outer_position(*position);
+        }
         let id = window.id();
         let address = WindowAddress {
             id,
@@ -191,41 +246,52 @@ impl AppHost {
 
         let (event_tx, event_rx) = cueue::cueue::<RenderEvent>(EVENT_QUEUE_SIZE)?;
         let (startup_release_tx, startup_release_rx) = mpsc::sync_channel(1);
-        let (child_exit_tx, child_exit_rx) = mpsc::channel();
+        let (transfer_tx, transfer_rx) = mpsc::channel();
         let config_reload = Arc::new(AtomicBool::new(false));
         let render_thread_handle = Arc::new(OnceLock::new());
 
         // Start the shell while the startup presenter and renderer are being
         // built.
-        let tab_id = session::next_tab_id();
-        let redraw_proxy = proxy.clone();
-        let initial_session = session::spawn_session(
-            session::SessionRequest {
-                id: tab_id,
-                pane: terminal41::pane::PaneRequest {
-                    cols: INITIAL_COLS,
-                    rows: INITIAL_ROWS,
-                    cwd: cwd.clone(),
-                    command,
-                    environment: environment.as_deref().cloned(),
-                },
-                window_sync_epoch: 0,
-                startup_redraw: Some(Box::new(move || {
-                    redraw_proxy.send_event(WindowMessage::RequestStartupRedraw);
-                })),
-            },
-            &config,
-            &font_system,
-            render_thread_handle.clone(),
-            proxy.clone(),
-            child_exit_tx.clone(),
-        )?;
+        let (tab_id, initial_session) = match start {
+            WindowStart::Transfer { id, .. } => (id, None),
+            WindowStart::Session(command) => {
+                let id = session::next_tab_id();
+                let session = session::spawn_session(
+                    session::SessionRequest {
+                        id,
+                        pane: terminal41::pane::PaneRequest {
+                            cols: INITIAL_COLS,
+                            rows: INITIAL_ROWS,
+                            cwd: cwd.clone(),
+                            command,
+                            environment: environment.as_deref().cloned(),
+                        },
+                        window_sync_epoch: 0,
+                    },
+                    &config,
+                    &font_system,
+                    render_thread_handle.clone(),
+                    proxy.clone(),
+                    true,
+                )?;
+                (id, Some(session))
+            }
+        };
+        let active_tab = initial_session.as_ref().map(|session| session.tab.id);
+        let (tabs, endpoints, start_terminal) = match initial_session {
+            Some(session) => (
+                vec![session.tab],
+                HashMap::from([(tab_id, session.endpoint)]),
+                Some(session.start_terminal),
+            ),
+            None => (Vec::new(), HashMap::new(), None),
+        };
 
         let input_state = Arc::new(Mutex::new(InputState {
             keybindings: config.keybindings.clone(),
             command_editor_config: config.command_editor.clone(),
-            tab_count: 1,
-            tab_order: vec![tab_id],
+            tab_count: tabs.len(),
+            tab_order: active_tab.into_iter().collect(),
             cell_width,
             cell_height,
             gutter_width: if config.gutter {
@@ -240,15 +306,15 @@ impl AppHost {
             window_occluded: false,
             startup: StartupState {
                 presenter: None,
-                tabs: vec![initial_session.tab],
+                tabs,
                 next_redraw: None,
                 release_tx: Some(startup_release_tx),
                 script_output: None,
                 start_time,
             },
             input: InputRuntime {
-                endpoints: HashMap::from([(tab_id, initial_session.endpoint)]),
-                active_tab: Some(tab_id),
+                endpoints,
+                active_tab,
                 window_hidden: false,
                 launch_directory: cwd.clone(),
                 launch_environment: environment.clone(),
@@ -264,6 +330,7 @@ impl AppHost {
             render: RenderRuntime {
                 input_state: input_state.clone(),
                 event_tx,
+                transfer_tx,
                 thread_handle: render_thread_handle.clone(),
                 event_proxy: proxy.clone(),
                 config_reload: config_reload.clone(),
@@ -283,7 +350,9 @@ impl AppHost {
                 next_toast_token: 1,
             },
         };
-        (initial_session.start_terminal)();
+        if let Some(start_terminal) = start_terminal {
+            start_terminal();
+        }
         host.start_presenting(&window, font_system.fork(), &config);
         let display = event_loop.owned_display_handle();
         thread::Builder::new()
@@ -298,8 +367,7 @@ impl AppHost {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let mut renderer = RenderHost::new(
                         event_rx,
-                        child_exit_rx,
-                        child_exit_tx,
+                        transfer_rx,
                         config_reload,
                         proxy.clone(),
                         font_system,
@@ -317,7 +385,7 @@ impl AppHost {
             })?;
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
-        Ok(())
+        Ok(address)
     }
 
     fn close_window(
@@ -326,9 +394,21 @@ impl AppHost {
         result: Result<(), &'static str>,
     ) {
         if let Some(host) = self.windows.remove(&id) {
+            let address = host.render.event_proxy.address;
+            #[cfg(target_os = "linux")]
+            if let Some(dnd) = &mut self.wayland_tab_drag {
+                dnd.cancel_from(address);
+            }
+            self.clear_desktop_tab_drag(id);
+            if self.drop_slot_window == Some(address) {
+                self.drop_slot_window = None;
+            }
             let thread_handle = host.render.thread_handle.clone();
             drop(host);
             unpark_thread_if_started(&thread_handle);
+            self.recover_transfers_to(address);
+            self.pending_moves
+                .retain(|_, pending| pending.source != address || pending.attachment.is_some());
         }
         if self.last_focused == Some(id) {
             self.last_focused = None;
@@ -345,8 +425,18 @@ impl ApplicationHandler<AppEvent> for AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
+        #[cfg(target_os = "linux")]
+        if self.initial_command.is_some() {
+            self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
+        }
         if let Some(command) = self.initial_command.take()
-            && let Err(error) = self.open_window(event_loop, None, command, None, self.start_time)
+            && let Err(error) = self.open_window(
+                event_loop,
+                None,
+                WindowStart::Session(command),
+                None,
+                self.start_time,
+            )
         {
             error!("failed to open initial window: {error}");
             self.exit_status = ExitCode::FAILURE;
@@ -355,12 +445,29 @@ impl ApplicationHandler<AppEvent> for AppHost {
 
     fn window_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         id: WindowId,
         event: WindowEvent,
     ) {
-        let Some(host) = self.windows.get_mut(&id) else {
+        #[cfg(target_os = "linux")]
+        self.dispatch_wayland_tab_drag();
+        #[cfg(target_os = "linux")]
+        if self.handle_wayland_drag_input(id, &event) {
             return;
+        }
+        let Some(host) = self.windows.get(&id) else {
+            return;
+        };
+        let overlapping_bar = match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.overlapping_tab_bar(id, (*position).into())
+            }
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Released,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => self.overlapping_tab_bar(id, host.mouse.pos),
+            _ => None,
         };
         match event {
             WindowEvent::Focused(true) => self.last_focused = Some(id),
@@ -370,7 +477,30 @@ impl ApplicationHandler<AppEvent> for AppHost {
             }
             _ => {}
         }
-        host.handle_window_event(event);
+        let moved = matches!(event, WindowEvent::CursorMoved { .. });
+        self.windows
+            .get_mut(&id)
+            .unwrap()
+            .handle_window_event(event, overlapping_bar.is_some());
+        #[cfg(target_os = "linux")]
+        if moved {
+            self.maybe_start_wayland_tab_drag(id);
+        }
+        if moved {
+            self.update_desktop_tab_drag(event_loop, id, overlapping_bar);
+        } else if self
+            .desktop_tab_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source.id == id)
+            && self.windows[&id]
+                .render
+                .input_state
+                .lock()
+                .tab_drag
+                .is_none()
+        {
+            self.clear_desktop_tab_drag(id);
+        }
     }
 
     fn user_event(
@@ -397,13 +527,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         self.open_window(
                             event_loop,
                             cwd,
-                            launch.command,
+                            WindowStart::Session(launch.command),
                             Some(Arc::new(environment)),
                             Instant::now(),
                         )
                     });
                 let reply = match opened {
-                    Ok(()) => LaunchReply::Opened,
+                    Ok(_) => LaunchReply::Opened,
                     Err(error) => LaunchReply::Failed(error.to_string()),
                 };
                 self.server.complete(id, reply);
@@ -443,17 +573,45 @@ impl ApplicationHandler<AppEvent> for AppHost {
                             return;
                         }
                         let environment = host.input.launch_environment.clone();
-                        if let Err(error) =
-                            self.open_window(event_loop, cwd, None, environment, Instant::now())
-                        {
+                        if let Err(error) = self.open_window(
+                            event_loop,
+                            cwd,
+                            WindowStart::Session(None),
+                            environment,
+                            Instant::now(),
+                        ) {
                             warn!("failed to open new window: {error}");
                         }
+                    }
+                    WindowMessage::MoveTab(tab, destination) => {
+                        self.begin_tab_move(address, tab, destination);
+                    }
+                    WindowMessage::DropTab(tab, position) => {
+                        self.drop_tab(address, tab, position);
+                    }
+                    WindowMessage::TabDetached(id, tab) => {
+                        self.finish_tab_detach(event_loop, address, id, tab);
+                    }
+                    WindowMessage::TabAttached(id) => {
+                        self.finish_tab_attach(address, id);
+                    }
+                    WindowMessage::PickTabDestination(tab) => {
+                        self.pick_tab_destination(address, tab);
                     }
                     message => {
                         if let Err(error) = host.handle_message(message) {
                             self.close_window(id, Err(error));
                         }
                     }
+                }
+            }
+            AppEvent::Tab(id, message) => {
+                if let Some(host) = self
+                    .windows
+                    .values_mut()
+                    .find(|host| host.input.endpoints.contains_key(&id))
+                {
+                    host.handle_tab_message(id, message);
                 }
             }
             AppEvent::ConfigChanged => {
@@ -481,6 +639,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
+        #[cfg(target_os = "linux")]
+        self.dispatch_wayland_tab_drag();
         if self.initial_command.is_none()
             && self.running_renderers.is_empty()
             && self.server.close_if_idle()
@@ -489,6 +649,15 @@ impl ApplicationHandler<AppEvent> for AppHost {
             return;
         }
         let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
+        #[cfg(target_os = "linux")]
+        let deadline = deadline
+            .into_iter()
+            .chain(
+                self.wayland_tab_drag
+                    .as_ref()
+                    .and_then(wayland_tab_drag::WaylandTabDrag::dispatch_deadline),
+            )
+            .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

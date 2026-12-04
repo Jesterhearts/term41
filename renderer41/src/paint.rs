@@ -14,8 +14,8 @@ use terminal41::TabActivity;
 use terminal41::TermSnapshot;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::TabBarEntry;
 use crate::TabBarHover;
-use crate::TabInfo;
 use crate::card::card_gap;
 use crate::tab_ui::BUTTON_CELLS;
 use crate::tab_ui::BUTTONS_REGION_CELLS;
@@ -30,6 +30,7 @@ pub struct TabBarPlan {
     divider: Srgb<u8>,
     pub tabs: Vec<TabVisual>,
     pub dragged_tab: Option<TabVisual>,
+    drop_slot: Option<(TabBarRegion, Srgb<u8>)>,
     pub new_tab_button: TabBarButtonVisual,
     pub buttons: [WindowButtonVisual; 3],
     pub tooltip: Option<TabTooltip>,
@@ -150,6 +151,25 @@ pub fn tab_bar_rects(
     ];
     for tab in &plan.tabs {
         push_tab_rects(&mut rects, plan, tab, cell_w, height, elapsed);
+    }
+    if let Some((slot, accent)) = plan.drop_slot {
+        push_chrome_button(
+            &mut rects,
+            slot.x,
+            slot.width,
+            height,
+            blend(plan.base_bg, accent, 0.12),
+            plan.base_bg,
+        );
+        if slot.width >= 4.0 {
+            rects.push(ChromeRect {
+                x: slot.x.round() + 2.0,
+                y: (height - 4.0).max(0.0),
+                width: slot.width.floor() - 4.0,
+                height: 2.0,
+                color: accent,
+            });
+        }
     }
     if let Some(bg) = plan.new_tab_button.bg {
         push_chrome_button(
@@ -713,7 +733,7 @@ fn clip_status_line_tail<'a>(
 }
 
 pub fn build_tab_bar_plan(
-    tabs: &[TabInfo<'_>],
+    entries: &[TabBarEntry<'_>],
     palette: &ColorPalette,
     new_tab_text: SmolStr,
     hovered_button: Option<TabBarHover>,
@@ -725,16 +745,21 @@ pub fn build_tab_bar_plan(
     let base_bg = blend(palette.bg, palette.fg, 0.06);
     let inactive_bg = blend(palette.bg, palette.fg, 0.13);
     let hover_bg = blend(palette.bg, palette.fg, 0.21);
-    let layout = build_tab_bar_layout(tabs.len(), surface_w, cell_w);
+    let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
     let margin = cell_w;
     let mut tooltip = None;
     let mut dragged_tab = None;
+    let mut drop_slot = None;
 
-    let tabs = tabs
+    let tabs = entries
         .iter()
         .zip(layout.tabs.iter().copied())
         .enumerate()
-        .filter_map(|(idx, (tab, region))| {
+        .filter_map(|(idx, (entry, region))| {
+            let TabBarEntry::Tab(tab) = entry else {
+                drop_slot = Some((region, palette.ansi[12]));
+                return None;
+            };
             let has_status_icon = tab
                 .activity
                 .is_some_and(|a| a.state != ActivityState::Working);
@@ -841,6 +866,7 @@ pub fn build_tab_bar_plan(
         divider: blend(palette.bg, palette.fg, 0.24),
         tabs,
         dragged_tab,
+        drop_slot,
         new_tab_button,
         buttons,
         tooltip,
@@ -947,6 +973,22 @@ pub fn build_tab_bar_layout(
         new_tab_button,
         buttons,
     }
+}
+
+/// The reserved position uses the same slot widths as the bar with the
+/// incoming tab in place, so shifting the other tabs does not move the hit
+/// area.
+pub fn tab_drop_slot_index(
+    other_tabs: usize,
+    surface_w: f32,
+    cell_w: f32,
+    x: f32,
+) -> usize {
+    build_tab_bar_layout(other_tabs + 1, surface_w, cell_w)
+        .tabs
+        .iter()
+        .position(|slot| x < slot.x + slot.width)
+        .unwrap_or(other_tabs)
 }
 
 pub fn tab_title_offset(cell_height: f32) -> f32 {
@@ -1484,18 +1526,18 @@ mod tests {
         for surface_w in [narrow_surface, 450.0] {
             let plan = build_tab_bar_plan(
                 &[
-                    TabInfo {
+                    TabBarEntry::Tab(crate::TabInfo {
                         label: "Idle tab",
                         active: true,
                         activity: None,
                         drag_left: None,
-                    },
-                    TabInfo {
+                    }),
+                    TabBarEntry::Tab(crate::TabInfo {
                         label: "Build tab",
                         active: false,
                         activity: Some(&activity),
                         drag_left: None,
-                    },
+                    }),
                 ],
                 &palette,
                 SmolStr::new_inline("+"),
@@ -1567,23 +1609,23 @@ mod tests {
     fn dragged_tab_keeps_its_position_when_the_order_changes() {
         let palette = ColorPalette::default();
         let mut tabs = [
-            TabInfo {
+            TabBarEntry::Tab(crate::TabInfo {
                 label: "Dragged",
                 active: true,
                 activity: None,
                 drag_left: Some(45.0),
-            },
-            TabInfo {
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
                 label: "Neighbor",
                 active: false,
                 activity: None,
                 drag_left: None,
-            },
+            }),
         ];
-        let build = |tabs: &[TabInfo<'_>]| {
+        let build = |tabs: &[TabBarEntry<'_>]| {
             build_tab_bar_plan(tabs, &palette, "+".into(), None, false, 360.0, 10.0)
         };
-        let check_drag = |tabs: &[TabInfo<'_>], neighbor_x| {
+        let check_drag = |tabs: &[TabBarEntry<'_>], neighbor_x| {
             let plan = build(tabs);
             assert_eq!(plan.tabs.len(), 1);
             assert_eq!(plan.tabs[0].x, neighbor_x);
@@ -1596,15 +1638,48 @@ mod tests {
         tabs.swap(0, 1);
         check_drag(&tabs, 0.0);
 
-        tabs[1].drag_left = Some(300.0);
+        let TabBarEntry::Tab(tab) = &mut tabs[1] else {
+            unreachable!();
+        };
+        tab.drag_left = Some(300.0);
         let plan = build(&tabs);
         let dragged = plan.dragged_tab.unwrap();
         assert_eq!(dragged.x + dragged.width, plan.new_tab_button.x);
 
-        tabs[1].drag_left = None;
+        let TabBarEntry::Tab(tab) = &mut tabs[1] else {
+            unreachable!();
+        };
+        tab.drag_left = None;
         let plan = build(&tabs);
         assert!(plan.dragged_tab.is_none());
         assert_eq!(plan.tabs[1].x, 100.0);
+    }
+
+    #[test]
+    fn drop_preview_reserves_the_slot_under_the_pointer() {
+        let palette = ColorPalette::default();
+        let before = TabBarEntry::Tab(crate::TabInfo {
+            label: "Before",
+            active: true,
+            activity: None,
+            drag_left: None,
+        });
+        let after = TabBarEntry::Tab(crate::TabInfo {
+            label: "After",
+            active: false,
+            activity: None,
+            drag_left: None,
+        });
+        let entries = [before, TabBarEntry::DropSlot, after];
+        let plan = build_tab_bar_plan(&entries, &palette, "+".into(), None, false, 460.0, 10.0);
+        let (slot, _) = plan.drop_slot.unwrap();
+        assert_eq!((slot.x, slot.width), (100.0, 100.0));
+        assert_eq!(plan.tabs[1].x, 200.0);
+        assert_eq!(plan.new_tab_button.x, 300.0);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 99.0), 0);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 100.0), 1);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 199.0), 1);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 200.0), 2);
     }
 
     #[test]
@@ -1632,18 +1707,18 @@ mod tests {
         let palette = ColorPalette::default();
         let title = "a".repeat(29);
         let tabs = [
-            TabInfo {
+            TabBarEntry::Tab(crate::TabInfo {
                 label: "Shell",
                 active: true,
                 activity: None,
                 drag_left: None,
-            },
-            TabInfo {
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
                 label: &title,
                 active: false,
                 activity: None,
                 drag_left: None,
-            },
+            }),
         ];
         for hover in [
             None,
@@ -1675,12 +1750,12 @@ mod tests {
             ("e\u{301}".repeat(29), 1000.0, true),
             (String::new(), 1000.0, false),
         ] {
-            let tabs = [TabInfo {
+            let tabs = [TabBarEntry::Tab(crate::TabInfo {
                 label: &title,
                 active: true,
                 activity: None,
                 drag_left: None,
-            }];
+            })];
             let plan = build_tab_bar_plan(
                 &tabs,
                 &palette,
@@ -1701,12 +1776,12 @@ mod tests {
     #[test]
     fn tab_tooltip_wraps_full_title_without_splitting_graphemes() {
         let title = "e\u{301}\u{1f469}\u{200d}\u{1f4bb}".repeat(50);
-        let tabs = [TabInfo {
+        let tabs = [TabBarEntry::Tab(crate::TabInfo {
             label: &title,
             active: true,
             activity: None,
             drag_left: None,
-        }];
+        })];
         let plan = build_tab_bar_plan(
             &tabs,
             &ColorPalette::default(),
@@ -1766,18 +1841,18 @@ mod tests {
     fn tab_tooltip_stays_inside_the_right_window_edge() {
         let title = "a".repeat(35);
         let tabs = [
-            TabInfo {
+            TabBarEntry::Tab(crate::TabInfo {
                 label: "Shell",
                 active: true,
                 activity: None,
                 drag_left: None,
-            },
-            TabInfo {
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
                 label: &title,
                 active: false,
                 activity: None,
                 drag_left: None,
-            },
+            }),
         ];
         let plan = build_tab_bar_plan(
             &tabs,
@@ -1799,12 +1874,12 @@ mod tests {
         for max_chars in 0..=3 {
             assert!(truncate_label("title", max_chars).graphemes(true).count() <= max_chars);
         }
-        let tabs = [TabInfo {
+        let tabs = [TabBarEntry::Tab(crate::TabInfo {
             label: "title",
             active: true,
             activity: None,
             drag_left: None,
-        }];
+        })];
         for (width, visible) in [(160.0, false), (170.0, true)] {
             let plan = build_tab_bar_plan(
                 &tabs,

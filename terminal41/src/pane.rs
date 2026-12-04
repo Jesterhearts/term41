@@ -206,11 +206,10 @@ mod tests {
             "pane-startup-test".into(),
             Arc::new(Mutex::new(terminal)),
             reader,
-            Arc::new(OnceLock::new()),
             publisher,
-            Some(Box::new(move || {
+            Box::new(move || {
                 let _ = redraw_tx.try_send(());
-            })),
+            }),
             Box::new(|_| {}),
             Box::new(|_| {}),
         );

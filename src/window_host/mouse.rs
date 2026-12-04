@@ -6,7 +6,9 @@ use commands41::EditorInput;
 use commands41::EditorSettings;
 use commands41::apply_input;
 use config41::keybindings::Action;
+use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
+use renderer41::TabMenuAction;
 use renderer41::build_tab_bar_layout;
 use terminal41::HostInput;
 use terminal41::HostInputEffects;
@@ -39,7 +41,6 @@ use super::PopupRerunPasteTarget;
 use super::RenderRuntime;
 use super::TabDrag;
 use super::TabId;
-use super::TabMenuActionLocal;
 use super::WindowButton;
 use super::WindowHost;
 use super::WindowMetrics;
@@ -91,6 +92,7 @@ pub(crate) fn handle_cursor_moved(
     host: &mut WindowHost,
     x: f64,
     y: f64,
+    over_another_bar: bool,
 ) {
     host.mouse.pos = (x, y);
     let tab_drag = host.render.input_state.lock().tab_drag;
@@ -121,6 +123,9 @@ pub(crate) fn handle_cursor_moved(
     if host.modals.recording_popup.is_some() {
         return;
     }
+    if host.render.input_state.lock().window_picker.is_some() {
+        return;
+    }
 
     let hovered_menu_item =
         tab_menu_item_at(&host.render, &host.metrics, x, y).map(|(_, _, idx)| idx);
@@ -145,8 +150,9 @@ pub(crate) fn handle_cursor_moved(
     }
 
     if tab_drag.is_some() {
-        update_tab_drag(host);
-        if let Some(w) = &host.window {
+        let in_bar = !over_another_bar && tab_drop_in_bar(host, (x, y));
+        update_tab_drag(host, in_bar);
+        if in_bar && let Some(w) = &host.window {
             w.set_cursor(winit::window::CursorIcon::Grabbing);
         }
         notify_interaction_changed(
@@ -369,6 +375,7 @@ pub(crate) fn handle_mouse_input(
     host: &mut WindowHost,
     pressed: bool,
     button: MouseButton,
+    over_another_bar: bool,
 ) {
     if pressed && update_hovered_tab_bar_button(&host.render, None) {
         notify_interaction_changed(
@@ -378,13 +385,17 @@ pub(crate) fn handle_mouse_input(
             host.window.as_ref(),
         );
     }
-    if !pressed
-        && button == MouseButton::Left
-        && host.render.input_state.lock().tab_drag.take().is_some()
-    {
-        host.mouse.mouse_buttons.set(button, false);
-        finish_tab_drag(host);
-        return;
+    if !pressed && button == MouseButton::Left {
+        let drag = host.render.input_state.lock().tab_drag.take();
+        if let Some(drag) = drag {
+            finish_tab_drag(host);
+            if over_another_bar || !tab_drop_in_bar(host, host.mouse.pos) {
+                host.render
+                    .event_proxy
+                    .send_event(super::WindowMessage::DropTab(drag.tab_id, host.mouse.pos));
+            }
+            return;
+        }
     }
     if handle_modal_mouse_input(host, pressed, button) == MouseHandling::Handled {
         return;
@@ -442,6 +453,9 @@ fn handle_modal_mouse_input(
         return MouseHandling::Handled;
     }
     if host.modals.recording_popup.is_some() {
+        return MouseHandling::Handled;
+    }
+    if super::handle_window_picker_mouse(host, pressed, button) {
         return MouseHandling::Handled;
     }
     MouseHandling::Unhandled
@@ -536,6 +550,7 @@ fn handle_tab_bar_mouse_input(
                     current_idx: idx,
                     grab_offset: host.mouse.pos.0 as f32 - left,
                     left,
+                    in_bar: true,
                 });
                 send(&mut host.render, RenderEvent::SetActiveTab(idx));
             }
@@ -972,6 +987,9 @@ pub(crate) fn handle_mouse_wheel(
     if host.modals.recording_popup.is_some() {
         return;
     }
+    if host.render.input_state.lock().window_picker.is_some() {
+        return;
+    }
     close_gutter_popup(&host.render, &mut host.input);
     let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
     let (x_lines, y_lines) = wheel_scroll_lines(
@@ -1088,14 +1106,22 @@ pub(crate) fn handle_mouse_wheel(
 
 pub(crate) fn execute_tab_menu_action(
     host: &mut WindowHost,
-    action: TabMenuActionLocal,
+    action: TabMenuAction,
     tab_id: TabId,
 ) {
     match action {
-        TabMenuActionLocal::NewTab => send(&mut host.render, RenderEvent::Action(Action::NewTab)),
-        TabMenuActionLocal::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
-        TabMenuActionLocal::CloseOtherTabs => {
+        TabMenuAction::NewTab => send(&mut host.render, RenderEvent::Action(Action::NewTab)),
+        TabMenuAction::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
+        TabMenuAction::CloseOtherTabs => {
             send(&mut host.render, RenderEvent::CloseOtherTabs(tab_id));
+        }
+        TabMenuAction::MoveTabToNewWindow => {
+            host.render
+                .event_proxy
+                .send_event(super::WindowMessage::MoveTab(
+                    tab_id,
+                    super::TabDestination::NewWindow(None),
+                ));
         }
     }
 }
@@ -1472,12 +1498,19 @@ pub(crate) fn tab_drag_target_at_x(
     )
 }
 
-fn update_tab_drag(host: &mut WindowHost) {
+fn update_tab_drag(
+    host: &mut WindowHost,
+    in_bar: bool,
+) {
     let (tab_id, to_idx) = {
         let mut state = host.render.input_state.lock();
         let Some(drag) = &mut state.tab_drag else {
             return;
         };
+        drag.in_bar = in_bar;
+        if !in_bar {
+            return;
+        }
         drag.left = host.mouse.pos.0 as f32 - drag.grab_offset;
         let drag = *drag;
         let Some(to_idx) = tab_drag_target_at_x(
@@ -1513,7 +1546,9 @@ fn update_tab_drag(host: &mut WindowHost) {
     send(&mut host.render, RenderEvent::ReorderTab { tab_id, to_idx });
 }
 
-fn finish_tab_drag(host: &mut WindowHost) {
+pub(crate) fn finish_tab_drag(host: &mut WindowHost) {
+    host.render.input_state.lock().tab_drag = None;
+    host.mouse.mouse_buttons.set(MouseButton::Left, false);
     if let Some(w) = &host.window {
         w.set_cursor(winit::window::CursorIcon::Default);
     }
@@ -1523,6 +1558,31 @@ fn finish_tab_drag(host: &mut WindowHost) {
         &host.startup,
         host.window.as_ref(),
     );
+}
+
+pub(crate) fn tab_drop_in_bar(
+    host: &WindowHost,
+    (x, y): (f64, f64),
+) -> bool {
+    let (_, cell_h, _, _) = layout_snapshot(&host.render);
+    (0.0..f64::from(host.metrics.window_size.0)).contains(&x)
+        && (0.0..f64::from(renderer41::layout::tab_bar_height(cell_h))).contains(&y)
+}
+
+pub(crate) fn tab_drop_before(
+    host: &WindowHost,
+    dragged: TabId,
+    x: f64,
+) -> Option<TabId> {
+    let state = host.render.input_state.lock();
+    let mut other_tabs = state.tab_order.iter().copied().filter(|id| *id != dragged);
+    let index = renderer41::paint::tab_drop_slot_index(
+        other_tabs.clone().count(),
+        host.metrics.window_size.0 as f32,
+        state.cell_width as f32,
+        x as f32,
+    );
+    other_tabs.nth(index)
 }
 
 pub(crate) fn is_on_new_tab_button(
@@ -1595,11 +1655,11 @@ pub(crate) fn tab_menu_item_at(
     metrics: &WindowMetrics,
     mx: f64,
     my: f64,
-) -> Option<(TabMenuActionLocal, TabId, usize)> {
+) -> Option<(TabMenuAction, TabId, usize)> {
     let state = render.input_state.lock();
     let menu = state.tab_context_menu.as_ref()?;
     let pw = state.cell_width as f32 * TAB_MENU_WIDTH_CELLS;
-    let ph = 3.0 * state.cell_height as f32;
+    let ph = TAB_MENU_ITEMS.len() as f32 * state.cell_height as f32;
     let px = menu.x.min(metrics.window_size.0 as f32 - pw).max(0.0);
     let py = renderer41::layout::tab_bar_height(state.cell_height) as f32;
     let fx = mx as f32;
@@ -1608,12 +1668,7 @@ pub(crate) fn tab_menu_item_at(
         return None;
     }
     let idx = ((fy - py) / state.cell_height as f32) as usize;
-    let action = match idx {
-        0 => TabMenuActionLocal::NewTab,
-        1 => TabMenuActionLocal::CloseTab,
-        2 => TabMenuActionLocal::CloseOtherTabs,
-        _ => return None,
-    };
+    let action = TAB_MENU_ITEMS.get(idx)?.action;
     Some((action, menu.tab_id, idx))
 }
 
