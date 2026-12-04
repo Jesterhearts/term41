@@ -226,6 +226,89 @@ fn search_refreshes_after_overwrite_even_without_an_intervening_snapshot() {
 }
 
 #[test]
+fn overwriting_a_closed_search_match_clears_its_selection() {
+    for alt_screen in [false, true] {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        if alt_screen {
+            term.process(b"\x1b[?1049h");
+        }
+        term.process(b"hit");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("hit"));
+        term.update_search(SearchAction::Close);
+        let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+        output.update();
+        assert!(output.read().rows.iter().any(|row| row.selected[0]));
+
+        term.process(b" ok");
+        assert!(term.has_selection());
+        term.process(b"\rbye");
+        assert!(term.selection().is_none());
+        publish_terminal_snapshot(&mut term, &mut publisher);
+        output.update();
+        assert!(
+            output
+                .read()
+                .rows
+                .iter()
+                .all(|row| !row.selected.iter().any(|selected| *selected))
+        );
+    }
+}
+
+#[test]
+fn evicting_a_completed_block_clears_its_search_selection() {
+    let mut term = TestTerm::new(20, 4, 12, 16, 8);
+    term.process(b"\x1b]133;A\x07$ run\x1b]133;B\x07\r\n\x1b]133;C\x07old hit\r\n");
+    term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ long\x1b]133;B\x07\r\n\x1b]133;C\x07");
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("old hit"));
+    term.update_search(SearchAction::Close);
+    assert!(term.has_selection());
+
+    term.process(&b"more output\r\n".repeat(20));
+    assert!(term.selection().is_none());
+}
+
+#[test]
+fn opening_another_search_clears_only_the_previous_search_selection() {
+    let mut term = TestTerm::new(10, 3, 100, 16, 8);
+    term.process(b"\x1b[?1049hfirst next");
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("first"));
+    term.update_search(SearchAction::Close);
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("next"));
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    let row = &output.read().rows[0];
+    assert!(row.selected.iter().all(|selected| !selected));
+    assert_eq!(&row.active_match[6..10], &[true; 4]);
+
+    term.update_search(SearchAction::Close);
+    let selection = start_rendered_selection(
+        term.active(),
+        term.viewport(),
+        term.on_alt_screen(),
+        1,
+        0,
+        SelectionMode::Word,
+    );
+    term.set_selection(selection);
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("missing"));
+    term.update_search(SearchAction::Close);
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    assert_eq!(
+        &output.read().rows[0].selected[..6],
+        &[true, true, true, true, true, false]
+    );
+}
+
+#[test]
 fn search_rebuilds_matches_when_reflow_changes_row_boundaries() {
     let mut term = TestTerm::new(8, 3, 100, 16, 8);
     term.process(b"abcxyz");

@@ -79,6 +79,7 @@ impl crate::Terminal {
             settings.scrollback_lines,
         );
         self.search.invalidate();
+        self.validate_search_selection();
         set_feature_permissions(&mut self.protocol, settings.permissions.clone());
         set_terminal_limits(&mut self.protocol, settings.limits);
         let report_palette_change =
