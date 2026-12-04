@@ -27,7 +27,6 @@ use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
 use super::ActionOwner;
-use super::AppEvent;
 use super::CommandPaletteArgument;
 use super::CommandPaletteInvocation;
 use super::ForwardedKey;
@@ -41,6 +40,7 @@ use super::RenderRuntime;
 use super::StartupState;
 use super::TabId;
 use super::WindowHost;
+use super::WindowMessage;
 use super::accept_command_palette_selection;
 use super::action_owner;
 use super::active_input_target;
@@ -104,7 +104,6 @@ use crate::renderer::legacy_encode_numpad_character;
 use crate::reset_tab_viewport_and_invalidate;
 use crate::reset_viewport_and_invalidate;
 use crate::resolve_command_palette_working_directory;
-use crate::spawn_new_window;
 use crate::unpark_thread_if_started;
 
 pub(crate) fn handle_recording_popup_key(
@@ -471,7 +470,7 @@ pub(crate) fn request_clipboard_permission(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
-        let _ = proxy.send_event(AppEvent::ResolveClipboardRequest {
+        proxy.send_event(WindowMessage::ResolveClipboardRequest {
             tab_id,
             request,
             decision,
@@ -509,7 +508,7 @@ pub(crate) fn request_kitty_file_permission(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
-        let _ = proxy.send_event(AppEvent::ResolveKittyFileRequest {
+        proxy.send_event(WindowMessage::ResolveKittyFileRequest {
             tab_id,
             request: Box::new(request),
             decision,
@@ -849,9 +848,17 @@ pub(crate) fn run_local_action(
             terminal.scroll_to(ScrollTarget::PreviousSuccessfulCommand);
             true
         }
-        Action::OpenNewWindow => {
-            let cwd = target.terminal.lock().metadata.current_directory.clone();
-            spawn_new_window(cwd);
+        Action::OpenWindow => {
+            let cwd = target
+                .terminal
+                .lock()
+                .metadata
+                .current_directory
+                .clone()
+                .or_else(|| host.input.launch_directory.clone());
+            host.render
+                .event_proxy
+                .send_event(WindowMessage::OpenWindow(cwd));
             true
         }
         Action::ToggleOutputRecording => {
@@ -887,16 +894,12 @@ pub(crate) fn run_local_command_palette_invocation(
 ) -> bool {
     match invocation.argument {
         Some(CommandPaletteArgument::WorkingDirectory(argument))
-            if invocation.action == Action::OpenNewWindow =>
+            if invocation.action == Action::OpenWindow =>
         {
             let cwd = host_command_palette_working_directory(host, tab_id, &argument);
-            if let Some(dir) = cwd.as_ref()
-                && !dir.is_dir()
-            {
-                show_toast(host, format!("No such directory: {}", dir.display()));
-                return true;
-            }
-            spawn_new_window(cwd);
+            host.render
+                .event_proxy
+                .send_event(WindowMessage::OpenWindow(cwd));
             true
         }
         Some(CommandPaletteArgument::WorkingDirectory(argument))
@@ -932,7 +935,8 @@ fn host_command_palette_working_directory(
         .input
         .endpoints
         .get(&tab_id)
-        .and_then(|target| target.terminal.lock().metadata.current_directory.clone());
+        .and_then(|target| target.terminal.lock().metadata.current_directory.clone())
+        .or_else(|| host.input.launch_directory.clone());
     resolve_command_palette_working_directory(current_dir, argument)
 }
 

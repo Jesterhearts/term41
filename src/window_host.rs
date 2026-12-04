@@ -13,6 +13,7 @@ mod state;
 pub(crate) use actions::*;
 pub(crate) use command_editor::*;
 pub(crate) use command_palette::*;
+pub(crate) use events::create_window;
 pub(crate) use history_deletion::*;
 use input::*;
 use mouse::*;

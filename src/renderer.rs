@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::Thread;
+use std::time::Instant;
 
 use clip41::Clipboard;
 use config41::BellMode;
@@ -33,12 +34,12 @@ pub(crate) use renderer41::gutter_popup_origin;
 use renderer41::ime_cursor_rect;
 pub(crate) use renderer41::permission_modal_button_at;
 use terminal41::settings;
-use winit::event_loop::EventLoopProxy;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
+use crate::app::WindowProxy;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
 use crate::renderer::command_editor_config::synced_command_editor_config;
 use crate::renderer::grid::resize_tab_to_grid;
@@ -64,16 +65,16 @@ use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::session;
 use crate::window_host::ActionOwner;
-use crate::window_host::AppEvent;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
+use crate::window_host::WindowMessage;
 use crate::window_host::action_owner;
 use crate::window_host::report_unhandled_action;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "hardware-accelerated")] {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         use renderer_hw41::{Renderer, WindowControls};
         use renderer41::{
@@ -83,7 +84,6 @@ cfg_if::cfg_if! {
         use terminal41::VisibleImage;
         use tracing::debug_span;
 
-        use crate::APP_START_TIME;
         use crate::renderer::script_status::apply_script_status_line;
         use crate::window_host::command_editor_view_for_input_tab;
     }
@@ -136,12 +136,12 @@ pub struct RenderHost {
     child_exit_rx: mpsc::Receiver<TabId>,
     child_exit_tx: mpsc::Sender<TabId>,
     config_reload: Arc<AtomicBool>,
-    proxy: EventLoopProxy<AppEvent>,
+    proxy: WindowProxy,
 
     tabs: Vec<Tab>,
     pending_child_exits: Vec<TabId>,
     active_tab_id: TabId,
-    next_tab_id: u64,
+    launch_directory: Option<PathBuf>,
     font_system: FontSystem,
 
     config: Config,
@@ -195,11 +195,13 @@ impl RenderHost {
         child_exit_rx: mpsc::Receiver<TabId>,
         child_exit_tx: mpsc::Sender<TabId>,
         config_reload: Arc<AtomicBool>,
-        proxy: EventLoopProxy<AppEvent>,
+        proxy: WindowProxy,
         font_system: FontSystem,
         config: Config,
         input_state: Arc<Mutex<InputState>>,
         render_thread_handle: Arc<OnceLock<Thread>>,
+        initial_tab_id: TabId,
+        launch_directory: Option<PathBuf>,
     ) -> Self {
         let scripts = ScriptRuntime::discover(
             config41::scripts_dir_path(),
@@ -216,8 +218,8 @@ impl RenderHost {
             proxy,
             tabs: Vec::new(),
             pending_child_exits: Vec::new(),
-            active_tab_id: TabId(0),
-            next_tab_id: 1,
+            active_tab_id: initial_tab_id,
+            launch_directory,
             font_system,
             config,
             applied_title: None,
@@ -246,14 +248,11 @@ impl RenderHost {
 
     pub fn run(
         &mut self,
-        window_rx: mpsc::Receiver<(Arc<Window>, OwnedDisplayHandle)>,
+        window: Arc<Window>,
+        display: OwnedDisplayHandle,
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
-    ) {
-        // Phase 1: wait for the window and initialize the renderer.
-        let (window, display) = match window_rx.recv() {
-            Ok(wd) => wd,
-            Err(_) => return,
-        };
+        start_time: Instant,
+    ) -> Result<(), &'static str> {
         self.window = Some(window.clone());
         self.sync_input_state();
 
@@ -274,11 +273,12 @@ impl RenderHost {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "hardware-accelerated")] {
-                self.run_hardware_loop(window, display, startup_release_rx);
+                self.run_hardware_loop(window, display, startup_release_rx, start_time)
             } else {
-                drop(display);
+                let _ = (display, start_time);
                 info!("hardware acceleration disabled; using software rendering");
                 self.run_software_loop(&startup_release_rx);
+                Ok(())
             }
         }
     }
@@ -289,7 +289,8 @@ impl RenderHost {
         window: Arc<Window>,
         display: OwnedDisplayHandle,
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
-    ) {
+        start_time: Instant,
+    ) -> Result<(), &'static str> {
         let mut frames = 0u64;
         let mut first_frame = true;
         let mut last_frame_time = Instant::now();
@@ -324,10 +325,13 @@ impl RenderHost {
                     // place instead of taking the session down with us.
                     error!("gpu: initialization failed; continuing with software rendering");
                     self.run_software_loop(&startup_release_rx);
+                    return Ok(());
                 };
 
-                let _ = self.proxy.send_event(AppEvent::ReleaseStartupSurface);
-                let startup_tabs = startup_release_rx.recv().ok();
+                self.proxy.send_event(WindowMessage::ReleaseStartupSurface);
+                let Ok(startup_tabs) = startup_release_rx.recv() else {
+                    return Ok(());
+                };
                 // Surface the precedence rule once at startup so the user
                 // isn't confused why their config edit appears to do
                 // nothing — the pasted bg overrides until cleared.
@@ -347,19 +351,16 @@ impl RenderHost {
                         self.config.opacity,
                         self.config.gutter,
                         self.config.vsync,
-                        *APP_START_TIME.get().unwrap(),
+                        start_time,
                     )
                 });
                 let Some(renderer) = renderer else {
                     // The startup surface was released to make room for this
                     // one, so there is no longer anything to fall back to.
-                    error!("gpu: cannot create a drawing surface for this window; exiting");
-                    std::process::exit(1);
+                    return Err("gpu: cannot create a drawing surface");
                 };
                 self.renderer = Some(renderer);
-                if let Some(startup_tabs) = startup_tabs {
-                    self.accept_startup_tabs(startup_tabs);
-                }
+                self.accept_startup_tabs(startup_tabs);
             }
 
             // Tab actions queued during startup need the initial tab in place.
@@ -377,22 +378,22 @@ impl RenderHost {
             if frames.is_multiple_of(100) {
                 debug!(
                     "rendering at {:0.0} fps",
-                    frames as f64 / APP_START_TIME.get().unwrap().elapsed().as_secs_f64()
+                    frames as f64 / start_time.elapsed().as_secs_f64()
                 );
             }
         }
 
-        std::process::exit(0);
+        Ok(())
     }
 
     /// Manage sessions and scripts while the window thread presents frames.
     fn run_software_loop(
         &mut self,
         startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
-    ) -> ! {
-        let _ = self.proxy.send_event(AppEvent::UseSoftwareRenderer);
+    ) {
+        self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
         let Ok(tabs) = startup_release_rx.recv() else {
-            std::process::exit(0);
+            return;
         };
         self.accept_startup_tabs(tabs);
         self.sync_software_layout();
@@ -424,9 +425,8 @@ impl RenderHost {
                     generation: self.script_status_generation,
                 };
                 if self.last_software_script.as_ref() != Some(&display) {
-                    let _ = self
-                        .proxy
-                        .send_event(AppEvent::SoftwareScriptOutput(display.clone()));
+                    self.proxy
+                        .send_event(WindowMessage::SoftwareScriptOutput(display.clone()));
                     self.last_software_script = Some(display);
                 }
             }
@@ -435,14 +435,15 @@ impl RenderHost {
             }
             std::thread::park();
         }
-
-        std::process::exit(0);
     }
 
     fn drain_render_events(&mut self) {
         let events: Vec<RenderEvent> = self.event_rx.read_chunk().to_vec();
         self.event_rx.commit();
         for event in &events {
+            if self.should_exit {
+                break;
+            }
             self.handle_render_event(event);
         }
     }
@@ -464,13 +465,6 @@ impl RenderHost {
         if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
             self.active_tab_id = self.tabs[0].id;
         }
-        self.next_tab_id = self
-            .tabs
-            .iter()
-            .map(|tab| tab.id.0)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
         self.sync_tab_font_dimensions();
         self.sync_input_state();
         self.sync_active_input_tab();
@@ -551,7 +545,7 @@ impl RenderHost {
         if self.renderer.is_some() {
             return;
         }
-        let _ = self.proxy.send_event(AppEvent::SoftwareLayout {
+        self.proxy.send_event(WindowMessage::SoftwareLayout {
             fonts: Box::new(self.font_system.fork()),
             gutter: self.config.gutter,
             new_tab_text: self.config.new_tab_text.clone(),
@@ -782,7 +776,7 @@ impl RenderHost {
             }
             return;
         }
-        let _ = self.proxy.send_event(AppEvent::SoftwareBackground {
+        self.proxy.send_event(WindowMessage::SoftwareBackground {
             path,
             opacity,
             replace,
@@ -801,7 +795,7 @@ impl RenderHost {
             renderer.notify_bell();
             return;
         }
-        let _ = self.proxy.send_event(AppEvent::SoftwareBell);
+        self.proxy.send_event(WindowMessage::SoftwareBell);
     }
 
     fn reset_glyph_atlas(&mut self) {
@@ -914,8 +908,7 @@ impl RenderHost {
         &mut self,
         cwd: Option<PathBuf>,
     ) {
-        let id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
+        let id = session::next_tab_id();
 
         let (cols, rows) = self
             .current_window_grid_size()
@@ -933,7 +926,7 @@ impl RenderHost {
                 cols,
                 rows,
                 scrollback_lines: self.config.scrollback_lines,
-                cwd,
+                cwd: cwd.or_else(|| self.launch_directory.clone()),
                 command: None,
                 window_sync_epoch: self.window_resize_epoch,
                 startup_redraw: None,
@@ -957,7 +950,7 @@ impl RenderHost {
 
         // The window thread installs the input endpoint and sets visibility
         // before the child can query its new terminal.
-        let _ = self.proxy.send_event(AppEvent::OpenInputTab {
+        self.proxy.send_event(WindowMessage::OpenInputTab {
             tab_id: id,
             endpoint: Box::new(session.endpoint),
             start_terminal: session.start_terminal,
@@ -998,7 +991,8 @@ impl RenderHost {
         };
         let was_active = self.active_tab_id == tab_id;
         self.tabs.remove(idx);
-        let _ = self.proxy.send_event(AppEvent::RemoveInputEndpoint(tab_id));
+        self.proxy
+            .send_event(WindowMessage::RemoveInputEndpoint(tab_id));
         if self.tabs.is_empty() {
             self.sync_input_state();
             self.sync_active_input_tab();
@@ -1309,7 +1303,7 @@ impl RenderHost {
             return;
         }
         let title = want.clone().unwrap_or_else(|| "term41".to_owned());
-        let _ = self.proxy.send_event(AppEvent::SetTitle(title));
+        self.proxy.send_event(WindowMessage::SetTitle(title));
         self.applied_title = want;
     }
 
@@ -1375,7 +1369,7 @@ impl RenderHost {
             BellMode::Off => {}
             BellMode::Visual => self.fire_ui_bell(),
             BellMode::Urgent => {
-                let _ = self.proxy.send_event(AppEvent::RequestUserAttention);
+                self.proxy.send_event(WindowMessage::RequestUserAttention);
             }
         }
     }
@@ -1438,7 +1432,7 @@ impl RenderHost {
     }
 
     fn sync_active_input_tab(&self) {
-        let _ = self.proxy.send_event(AppEvent::SetActiveInputTab(
+        self.proxy.send_event(WindowMessage::SetActiveInputTab(
             self.active_tab().map(|tab| tab.id),
         ));
     }
@@ -1484,7 +1478,8 @@ impl RenderHost {
             return;
         };
         for id in other_ids {
-            let _ = self.proxy.send_event(AppEvent::RemoveInputEndpoint(id));
+            self.proxy
+                .send_event(WindowMessage::RemoveInputEndpoint(id));
         }
 
         self.tabs.retain(|t| t.id == keep);
@@ -1502,7 +1497,8 @@ impl RenderHost {
             return;
         };
         self.tabs.remove(tab_idx);
-        let _ = self.proxy.send_event(AppEvent::RemoveInputEndpoint(tab_id));
+        self.proxy
+            .send_event(WindowMessage::RemoveInputEndpoint(tab_id));
         if self.tabs.is_empty() {
             self.sync_input_state();
             self.sync_active_input_tab();

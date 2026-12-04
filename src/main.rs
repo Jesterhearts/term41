@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 
+mod app;
 mod command_catalog;
 mod history_runtime;
 mod output_recording;
@@ -11,22 +12,16 @@ mod session;
 mod window_host;
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::ExitCode;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use command_catalog::CommandCatalog;
-use font41::FontSystem;
-use parking_lot::Mutex;
-use renderer::RenderHost;
 use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::fitted_cell_pitch;
 use terminal41::PasteMode;
@@ -35,31 +30,15 @@ use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::CommandTextSource;
 use terminal41::prompt::PromptRef;
 use terminal41::prompt::command_block_for_prompt;
-use winit::event_loop::EventLoop;
 use winit::event_loop::EventLoopProxy;
-use winit::keyboard::ModifiersState;
 
-use crate::renderer::RenderEvent;
-use crate::renderer::compute_gutter_width;
-use crate::window_host::AppEvent;
-use crate::window_host::CommandRuntime;
+use crate::app::AppEvent;
 use crate::window_host::InputEndpoint;
-use crate::window_host::InputRuntime;
-use crate::window_host::InputState;
-use crate::window_host::KeyboardRuntime;
-use crate::window_host::ModalRuntime;
-use crate::window_host::MouseButtonState;
 use crate::window_host::MouseReportPosition;
-use crate::window_host::MouseRuntime;
-use crate::window_host::PhysicalModifierState;
 use crate::window_host::PopupRerunPasteTarget;
-use crate::window_host::RenderRuntime;
 use crate::window_host::SelectionAutoscroll;
 use crate::window_host::SelectionCopySource;
-use crate::window_host::StartupState;
 use crate::window_host::TabId;
-use crate::window_host::WindowHost;
-use crate::window_host::WindowMetrics;
 
 #[macro_use]
 extern crate log;
@@ -70,14 +49,10 @@ pub(crate) fn unpark_thread_if_started(thread_handle: &OnceLock<Thread>) {
     }
 }
 
-static APP_START_TIME: OnceLock<Instant> = OnceLock::new();
 static LOG_TOAST_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
 
 const INITIAL_COLS: u32 = 80;
 const INITIAL_ROWS: u32 = 24;
-
-/// Size of the cueue ring buffer for window→renderer events (in elements).
-const EVENT_QUEUE_SIZE: usize = 4096;
 
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 
@@ -151,7 +126,7 @@ fn enqueue_log_toast(message: String) {
     }
 }
 
-fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
+pub(crate) fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
     let (tx, rx) = mpsc::channel();
     if LOG_TOAST_TX.set(tx).is_err() {
         return;
@@ -161,7 +136,7 @@ fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
         .name("log-toast-forwarder".into())
         .spawn(move || {
             for message in rx {
-                let _ = proxy.send_event(AppEvent::ShowToast(message));
+                let _ = proxy.send_event(AppEvent::LogToast(message));
             }
         })
         .expect("spawn log toast forwarder");
@@ -360,12 +335,12 @@ fn mouse_report_position_from_pixels(
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     use tracing_subscriber::fmt::format::FmtSpan;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let _ = APP_START_TIME.set(Instant::now());
+    let start_time = Instant::now();
 
     let directive = cfg_select! {
         debug_assertions => "term41=debug",
@@ -406,237 +381,7 @@ fn main() {
         });
     }
 
-    let command = parse_command_args();
-
-    let event_loop: EventLoop<AppEvent> =
-        tracing::debug_span!("create_event_loop").in_scope(|| {
-            EventLoop::with_user_event()
-                .build()
-                .expect("create event loop")
-        });
-    // Channels.
-    let (event_tx, event_rx) =
-        cueue::cueue::<RenderEvent>(EVENT_QUEUE_SIZE).expect("create event queue");
-    let (window_tx, window_rx) = mpsc::sync_channel(1);
-    let (startup_release_tx, startup_release_rx) = mpsc::sync_channel(1);
-    let (child_exit_tx, child_exit_rx) = mpsc::channel();
-    let config_reload = Arc::new(AtomicBool::new(false));
-    let render_thread_handle = Arc::new(OnceLock::new());
-
-    let proxy = event_loop.create_proxy();
-    install_log_toast_forwarder(proxy.clone());
-    let startup_redraw_proxy = proxy.clone();
-
-    let config = config41::init_config(config_reload.clone(), render_thread_handle.clone());
-
-    let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
-        FontSystem::new(
-            config.fonts.clone(),
-            config.font_size,
-            config.font_supersampling,
-        )
-    });
-    let cell_width = font_system.cell_width;
-    let cell_height = font_system.cell_height;
-    let opacity = config.opacity;
-    let startup_font_system = font_system.fork();
-    let startup_dpi_scale = config.dpi_scale;
-    let startup_gutter = config.gutter;
-    let startup_keybindings = config.keybindings.clone();
-    let startup_command_editor = config.command_editor.clone();
-    let command_history_store =
-        history_runtime::history_db_path().and_then(|path| match history41::open(&path) {
-            Ok(store) => Some(store),
-            Err(error) => {
-                warn!(
-                    "persistent command history: failed to open {}: {error}",
-                    path.display()
-                );
-                None
-            }
-        });
-    let command_history_writer = command_history_store
-        .as_ref()
-        .cloned()
-        .and_then(history_runtime::spawn_history_writer);
-
-    // Spawn the initial session early so the shell starts running while the
-    // window and renderer are still being built.
-    let initial_session = session::spawn_session(
-        session::SessionRequest {
-            id: TabId(0),
-            cols: INITIAL_COLS,
-            rows: INITIAL_ROWS,
-            scrollback_lines: config.scrollback_lines,
-            cwd: None,
-            command,
-            window_sync_epoch: 0,
-            startup_redraw: Some(Box::new(move || {
-                let _ = startup_redraw_proxy.send_event(AppEvent::RequestStartupRedraw);
-            })),
-        },
-        &config,
-        &font_system,
-        render_thread_handle.clone(),
-        proxy.clone(),
-        child_exit_tx.clone(),
-    )
-    .expect("failed to spawn PTY");
-    // The input endpoint is installed before the event loop can deliver
-    // replies.
-    (initial_session.start_terminal)();
-
-    let input_state = Arc::new(Mutex::new(InputState {
-        keybindings: startup_keybindings,
-        command_editor_config: startup_command_editor.clone(),
-        command_editor_views: HashMap::new(),
-        tab_count: 1,
-        tab_order: vec![TabId(0)],
-        tab_drag: None,
-        cell_width,
-        cell_height,
-        gutter_width: if startup_gutter {
-            compute_gutter_width(cell_width)
-        } else {
-            0
-        },
-        hovered_tab_bar_button: None,
-        tab_context_menu: None,
-        gutter_popup: None,
-        recording_popup: None,
-        permission_modal: None,
-        command_palette: None,
-        history_confirmation: None,
-        history_deletion: None,
-        toast: None,
-        preedit: None,
-    }));
-
-    // Spawn the render thread.
-    let config_reload_ = config_reload.clone();
-    let input_state_for_render = input_state.clone();
-    let render_thread_handle_for_render = render_thread_handle.clone();
-    let render_proxy = proxy.clone();
-    let new_tab_text = config.new_tab_text.clone();
-    thread::Builder::new()
-        .name("renderer".into())
-        .spawn(move || {
-            render_thread_handle_for_render
-                .set(thread::current())
-                .expect("set render thread handle");
-            let mut host = RenderHost::new(
-                event_rx,
-                child_exit_rx,
-                child_exit_tx,
-                config_reload_,
-                render_proxy,
-                font_system,
-                config,
-                input_state_for_render,
-                render_thread_handle_for_render.clone(),
-            );
-            host.run(window_rx, startup_release_rx);
-        })
-        .expect("spawn render thread");
-
-    let mut host = WindowHost {
-        window: None,
-        window_occluded: false,
-        startup: StartupState {
-            presenter: None,
-            font_system: Some(startup_font_system),
-            tabs: vec![initial_session.tab],
-            next_redraw: None,
-            release_tx: Some(startup_release_tx),
-            script_output: None,
-        },
-        input: InputRuntime {
-            endpoints: HashMap::from([(TabId(0), initial_session.endpoint)]),
-            active_tab: Some(TabId(0)),
-            window_hidden: false,
-        },
-        command: CommandRuntime {
-            catalog: CommandCatalog::from_config(&startup_command_editor),
-            history_store: command_history_store,
-            history_writer: command_history_writer,
-            shell_history_entries: Vec::new(),
-            shell_history_loaded: false,
-            shell_history_enabled: startup_command_editor.deep_history_integration,
-        },
-        render: RenderRuntime {
-            input_state,
-            event_tx,
-            window_tx: Some(window_tx),
-            thread_handle: render_thread_handle,
-            event_proxy: proxy,
-        },
-        keyboard: KeyboardRuntime {
-            modifiers: ModifiersState::default(),
-            physical_modifiers: PhysicalModifierState::default(),
-            forwarded_keys: std::collections::HashMap::new(),
-            ime_preedit_active: false,
-        },
-        mouse: MouseRuntime {
-            pos: (0.0, 0.0),
-            mouse_buttons: MouseButtonState::default(),
-            last_motion_position: None,
-            last_click_time: None,
-            last_click_cell: None,
-            click_count: 0,
-            left_drag_active: false,
-            selection_drag_moved: false,
-            selection_autoscroll_direction: None,
-            selection_autoscroll_next: None,
-            scroll_carry: (0.0, 0.0),
-        },
-        metrics: WindowMetrics {
-            window_size: (0, 0),
-            new_tab_text,
-            opacity,
-            cell_width,
-            cell_height,
-            startup_dpi_scale,
-            startup_gutter,
-        },
-        modals: ModalRuntime {
-            recording_popup: None,
-            permission_modal: None,
-            history_confirmation: None,
-            queued_permission_requests: VecDeque::new(),
-            next_recording_popup_token: 1,
-            next_toast_token: 1,
-        },
-    };
-    event_loop.run_app(&mut host).expect("run event loop");
-}
-
-fn spawn_new_window(cwd: Option<PathBuf>) {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("open-new-window: cannot locate term41 binary: {e}");
-            return;
-        }
-    };
-
-    let mut cmd = std::process::Command::new(&exe);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::Builder::new()
-                .name("new-window-waiter".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                })
-                .ok();
-        }
-        Err(e) => {
-            warn!("open-new-window: spawn failed: {e}");
-        }
-    }
+    app::run(parse_command_args(), start_time)
 }
 
 fn resolve_command_palette_working_directory(

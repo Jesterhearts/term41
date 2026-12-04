@@ -487,6 +487,11 @@ Notes:
   Shell-integration jump actions include `JumpToPreviousFailed`, `JumpToPreviousCommand`, and
   `JumpToPreviousSuccessful`.
 
+- Use `Ctrl+Shift+N` or choose `Open new window` in the command palette to start a new shell in a
+  separate window in the same term41 process. Closing a window closes only its tabs. Term41 exits
+  when the last window closes. The keybinding action is `OpenWindow`; `OpenNewWindow` still works in
+  existing configs.
+
 - `strict_altscreen_scrollback = true` restores a zero-scrollback alternate screen.
 
 - `status_line = "indicator"` enables the emulator-owned DEC indicator line by default; when UDKs
