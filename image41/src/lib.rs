@@ -1,5 +1,6 @@
 //! Image decoders for in-band graphics protocols (sixel, kitty, iterm).
 
+pub mod background;
 pub mod iterm;
 pub mod kitty;
 /// Sixel decoder.

@@ -1,20 +1,17 @@
-use renderer41::card::CardStyle;
+use unicode_segmentation::UnicodeSegmentation;
 
-use super::super::*;
-use super::popup::push_card;
+use super::Overlay;
+use crate::HistoryConfirmationModal;
+use crate::card::CardStyle;
+use crate::layout::FrameLayout;
 
-pub(in crate::renderer::r#impl) fn render_history_confirmation_modal(
-    renderer: &mut Renderer,
-    font_system: &mut FontSystem,
+pub fn history_confirmation_modal(
     modal: &HistoryConfirmationModal,
     layout: &FrameLayout,
     style: &CardStyle,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
-    fg: &mut FgGeometry,
-) {
-    let surface_w = renderer.surface_config.width as f32;
-    let surface_h = renderer.surface_config.height as f32;
+    (surface_w, surface_h): (f32, f32),
+) -> Overlay {
+    let mut overlay = Overlay::default();
     let surface_cols = (surface_w / layout.cell_w).floor().max(1.0) as usize;
     let title_cells = modal.title.graphemes(true).count();
     let message_cells = modal.message.graphemes(true).count();
@@ -30,44 +27,27 @@ pub(in crate::renderer::r#impl) fn render_history_confirmation_modal(
     let panel_y = ((surface_h - panel_h + layout.tab_bar_h) * 0.5).max(layout.tab_bar_h);
     let panel = (panel_x, panel_y, panel_w, panel_h);
 
-    let text_fg = pack_color(&style.text, 255);
-    let hint_fg = pack_color(&style.muted, 255);
-    push_card(panel, style, bg_vertices, bg_indices);
+    let text_fg = style.text;
+    let hint_fg = style.muted;
+    overlay.card(panel, style);
 
     let text_cells = width_cells.saturating_sub(4);
     let title: String = modal.title.graphemes(true).take(text_cells).collect();
     let message: String = modal.message.graphemes(true).take(text_cells).collect();
-    super::shape_centered_popup_line(
-        renderer,
-        font_system,
-        &title,
-        panel,
-        panel_y + layout.cell_h,
-        layout.baseline,
-        layout.cell_w,
-        text_fg,
-        fg,
-    );
-    super::shape_centered_popup_line(
-        renderer,
-        font_system,
+    overlay.centered_label(&title, panel, panel_y + layout.cell_h, layout, text_fg);
+    overlay.centered_label(
         &message,
         panel,
         panel_y + 2.0 * layout.cell_h,
-        layout.baseline,
-        layout.cell_w,
+        layout,
         hint_fg,
-        fg,
     );
-    super::shape_centered_popup_line(
-        renderer,
-        font_system,
+    overlay.centered_label(
         "[enter] confirm   [esc] cancel",
         panel,
         panel_y + 4.0 * layout.cell_h,
-        layout.baseline,
-        layout.cell_w,
+        layout,
         hint_fg,
-        fg,
     );
+    overlay
 }

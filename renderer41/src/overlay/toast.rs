@@ -1,32 +1,27 @@
-use renderer41::card::CardStyle;
-use renderer41::card::card_gap;
+use super::Overlay;
+use crate::Toast;
+use crate::card::CardStyle;
+use crate::card::card_gap;
+use crate::layout::FrameLayout;
 
-use super::super::*;
-use super::popup::push_card;
-
-pub(in crate::renderer::r#impl) fn render_toast(
-    renderer: &mut Renderer,
-    font_system: &mut FontSystem,
+pub fn toast(
     toast: &Toast,
     layout: &FrameLayout,
     style: &CardStyle,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
-    fg: &mut FgGeometry,
-) {
+    (surface_w, surface_h): (f32, f32),
+) -> Overlay {
+    let mut overlay = Overlay::default();
     let text_chars = toast.text.chars().count();
     if text_chars == 0 {
-        return;
+        return overlay;
     }
 
-    let surface_w = renderer.surface_config.width as f32;
-    let surface_h = renderer.surface_config.height as f32;
     let gap = card_gap(layout.cell_h);
     let available_w = surface_w - layout.gutter_px;
     let right_gap = gap.min((available_w - 3.0 * layout.cell_w).max(0.0));
     let card_space = available_w - right_gap;
     if card_space <= 0.0 {
-        return;
+        return overlay;
     }
     let padding = layout
         .cell_w
@@ -38,23 +33,13 @@ pub(in crate::renderer::r#impl) fn render_toast(
     let popup_h = 3.0 * layout.cell_h;
     let popup_x = surface_w - right_gap - popup_w;
     let popup_y = (surface_h - gap - popup_h).max(layout.tab_bar_h);
-    push_card(
-        (popup_x, popup_y, popup_w, popup_h),
-        style,
-        bg_vertices,
-        bg_indices,
-    );
+    overlay.card((popup_x, popup_y, popup_w, popup_h), style);
 
-    super::shape_popup_line(
-        renderer,
-        font_system,
+    overlay.label(
         &text,
         popup_x + padding,
         popup_y + layout.cell_h,
-        font_system.baseline_offset(),
-        layout.cell_w,
-        layout.cell_h,
-        pack_color(&style.text, 255),
-        fg,
+        style.text,
     );
+    overlay
 }

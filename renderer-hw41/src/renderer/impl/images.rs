@@ -1,9 +1,4 @@
-use std::cmp::Ordering;
-
-use terminal41::VisibleImage;
-
 use super::ClipRect;
-use super::FrameLayout;
 use super::ImageVertex;
 
 #[derive(Default)]
@@ -99,38 +94,4 @@ pub(super) fn image_vertex_z(
     draw_count: usize,
 ) -> f32 {
     (draw_index + 1) as f32 / (draw_count + 1).max(2) as f32
-}
-
-pub(super) fn image_render_order(
-    left: &VisibleImage,
-    right: &VisibleImage,
-    layout: &FrameLayout,
-) -> Ordering {
-    left.z_index
-        .cmp(&right.z_index)
-        .then_with(|| image_page_y(left, layout).total_cmp(&image_page_y(right, layout)))
-        .then_with(|| image_page_x(left, layout).total_cmp(&image_page_x(right, layout)))
-        .then_with(|| {
-            left.kitty_image_id
-                .unwrap_or(u32::MAX)
-                .cmp(&right.kitty_image_id.unwrap_or(u32::MAX))
-        })
-        .then_with(|| left.id.cmp(&right.id))
-}
-
-pub(super) fn image_page_y(
-    image: &VisibleImage,
-    layout: &FrameLayout,
-) -> f32 {
-    image.screen_row as f32 * layout.cell_h
-        + layout.terminal_y_offset
-        + layout.block_y_offset
-        + image.cell_y_offset as f32
-}
-
-pub(super) fn image_page_x(
-    image: &VisibleImage,
-    layout: &FrameLayout,
-) -> f32 {
-    image.screen_col as f32 * layout.cell_w + image.cell_x_offset as f32
 }

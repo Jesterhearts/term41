@@ -3,7 +3,15 @@ use terminal41::TermSnapshot;
 
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
 
-pub(super) fn apply_script_status_line(
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SoftwareScriptOutput {
+    pub tab_id: renderer41::TabId,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub generation: u64,
+}
+
+pub(crate) fn apply_script_status_line(
     snap: &mut TermSnapshot,
     status_text: Option<&str>,
     generation: u64,

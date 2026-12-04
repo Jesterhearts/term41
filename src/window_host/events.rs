@@ -86,6 +86,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     window.request_redraw();
                 }
             }
+            #[cfg(feature = "hardware-accelerated")]
             AppEvent::ReleaseStartupSurface => {
                 info!(
                     "Releasing startup surface: {} ms",
@@ -98,10 +99,40 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                 }
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            AppEvent::GpuRendererUnavailable => {
-                self.startup.gpu_unavailable = true;
+            AppEvent::UseSoftwareRenderer => {
+                if self.startup.presenter.is_none() {
+                    error!("software: cannot create a drawing surface for this window");
+                    event_loop.exit();
+                    return;
+                }
                 if let Some(tx) = self.startup.release_tx.take() {
                     let _ = tx.send(std::mem::take(&mut self.startup.tabs));
+                }
+            }
+            AppEvent::SoftwareScriptOutput(output) => {
+                self.startup.script_output = Some(output);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            AppEvent::SoftwareBackground {
+                path,
+                opacity,
+                replace,
+            } => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter.set_background(path, opacity, replace);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            AppEvent::SoftwareBell => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter.notify_bell();
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             AppEvent::SoftwareLayout {

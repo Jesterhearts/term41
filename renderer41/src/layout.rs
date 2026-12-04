@@ -1,5 +1,8 @@
+use std::cmp::Ordering;
+
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
+use terminal41::VisibleImage;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Keep the number of whole font cells and share leftover pixels between them.
@@ -39,6 +42,31 @@ pub struct ClipRect {
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
+}
+
+pub fn image_render_order(
+    left: &VisibleImage,
+    right: &VisibleImage,
+    layout: &FrameLayout,
+) -> Ordering {
+    let page_x =
+        |image: &VisibleImage| image.screen_col as f32 * layout.cell_w + image.cell_x_offset as f32;
+    let page_y = |image: &VisibleImage| {
+        image.screen_row as f32 * layout.cell_h
+            + layout.terminal_y_offset
+            + layout.block_y_offset
+            + image.cell_y_offset as f32
+    };
+    left.z_index
+        .cmp(&right.z_index)
+        .then_with(|| page_y(left).total_cmp(&page_y(right)))
+        .then_with(|| page_x(left).total_cmp(&page_x(right)))
+        .then_with(|| {
+            left.kitty_image_id
+                .unwrap_or(u32::MAX)
+                .cmp(&right.kitty_image_id.unwrap_or(u32::MAX))
+        })
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 impl ClipRect {

@@ -1,33 +1,5 @@
 use super::*;
 
-mod preedit_tests {
-    use super::byte_range_to_char_range;
-
-    #[test]
-    fn ascii_range_maps_straight_through() {
-        assert_eq!(byte_range_to_char_range("hello", 1, 4, 5), (1, 4));
-    }
-
-    #[test]
-    fn full_range_caps_at_visible_len() {
-        assert_eq!(byte_range_to_char_range("hi", 0, 2, 2), (0, 2));
-    }
-
-    #[test]
-    fn range_past_visible_len_clamps() {
-        // visible_len of 3 even though the string has 5 chars simulates
-        // clipping at the right edge of the terminal.
-        assert_eq!(byte_range_to_char_range("abcde", 0, 5, 3), (0, 3));
-    }
-
-    #[test]
-    fn multibyte_range_counts_chars_not_bytes() {
-        // 啊 and 不 are 3 bytes each in UTF-8. Byte range 3..6 = char 1..2.
-        let text = "啊不";
-        assert_eq!(byte_range_to_char_range(text, 3, 6, 2), (1, 2));
-    }
-}
-
 mod geometry_tests {
     use std::sync::Arc;
 

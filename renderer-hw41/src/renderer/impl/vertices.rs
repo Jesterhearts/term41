@@ -1,4 +1,3 @@
-use font41::attrs::CellAttrs;
 use palette::Srgb;
 
 use crate::renderer::glyph_atlas::GlyphSlot;
@@ -79,87 +78,6 @@ pub(super) fn label_ink_y_bounds(
     }
 
     top.is_finite().then_some((top, bottom))
-}
-
-/// Emit background-pass quads for the given underline style. `uy` is the
-/// baseline Y position for a single underline; `cell_w` and `cell_h` set
-/// the horizontal span and vertical budget for multi-line / patterned
-/// styles.
-pub(super) fn push_underline_quads(
-    style: CellAttrs,
-    x: f32,
-    uy: f32,
-    cell_w: f32,
-    thickness: f32,
-    cell_h: f32,
-    color: u32,
-    verts: &mut Vec<BgVertex>,
-    idxs: &mut Vec<u32>,
-) {
-    for style in style & CellAttrs::UNDERLINE_MASK {
-        match style {
-            CellAttrs::SINGLE_UNDERLINE => {
-                push_rect(x, uy, cell_w, thickness, color, verts, idxs);
-            }
-            CellAttrs::DOUBLE_UNDERLINE => {
-                let gap = thickness;
-                push_rect(
-                    x,
-                    uy - gap - thickness,
-                    cell_w,
-                    thickness,
-                    color,
-                    verts,
-                    idxs,
-                );
-                push_rect(x, uy, cell_w, thickness, color, verts, idxs);
-            }
-            CellAttrs::CURLY_UNDERLINE => {
-                // Approximate a sine wave with short line-segment quads. Four
-                // segments per cell gives a recognisable wave without bloating
-                // the vertex count.
-                let segments = 4u32;
-                let seg_w = cell_w / segments as f32;
-                let amplitude = (cell_h * 0.08).max(1.5);
-                for s in 0..segments {
-                    let t0 = s as f32 / segments as f32;
-                    let t1 = (s + 1) as f32 / segments as f32;
-                    let y0 = uy - amplitude * (t0 * std::f32::consts::TAU).sin();
-                    let y1 = uy - amplitude * (t1 * std::f32::consts::TAU).sin();
-                    let sx = x + s as f32 * seg_w;
-                    let (top, bot) = if y0 < y1 {
-                        (y0, y1 + thickness)
-                    } else {
-                        (y1, y0 + thickness)
-                    };
-                    push_rect(sx, top, seg_w, bot - top, color, verts, idxs);
-                }
-            }
-            CellAttrs::DOTTED_UNDERLINE => {
-                // Dots spaced at roughly 2× thickness apart.
-                let dot_size = thickness.max(1.0);
-                let gap = dot_size * 2.0;
-                let mut dx = x;
-                while dx + dot_size <= x + cell_w {
-                    push_rect(dx, uy, dot_size, thickness, color, verts, idxs);
-                    dx += gap;
-                }
-            }
-            CellAttrs::DASHED_UNDERLINE => {
-                // Three dashes per cell.
-                let dash_w = cell_w / 5.0;
-                let gap = dash_w;
-                let mut dx = x;
-                while dx + dash_w <= x + cell_w {
-                    push_rect(dx, uy, dash_w, thickness, color, verts, idxs);
-                    dx += dash_w + gap;
-                }
-            }
-            _ => {
-                unreachable!("unexpected underline style bit set: {style:?}");
-            }
-        }
-    }
 }
 
 /// Push a single axis-aligned rectangle into the background vertex/index

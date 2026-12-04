@@ -19,28 +19,14 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
-use std::time::Instant;
 
 use bytemuck::Pod;
 use bytemuck::Zeroable;
-use image41::decode_image;
-#[cfg(feature = "oxideav")]
-use image41::oxideav_decoder::FrameReader;
+use image41::background::BackgroundFrame;
+use image41::background::BackgroundPlayback;
 use renderer41::startup_snapshot_path;
 use utils41::lerp;
 use wgpu::util::DeviceExt;
-
-/// How many decoded frames the decoder thread is allowed to get ahead of
-/// the render thread. Pre-buffering absorbs render-thread hiccups
-/// (GC pauses, scheduler jitter) without dropping playback; too-large a
-/// buffer just pins more RAM for no visual gain. Four frames at 1080p
-/// RGBA is ~32 MB always-resident — cheap compared to loading a whole
-/// GIF/video into RAM, the failure mode this module exists to avoid.
-#[cfg(feature = "oxideav")]
-const FRAME_BUFFER_CAPACITY: usize = 4;
 
 /// One vertex of the background quad: position in pixels, UV into the
 /// background texture (computed CPU-side for the chosen fit mode), and a
@@ -61,7 +47,7 @@ pub(crate) struct Background {
     path: PathBuf,
     width: u32,
     height: u32,
-    source: BackgroundSource,
+    playback: BackgroundPlayback,
     /// `background_opacity` config — RGB multiplier in `[0.0, 1.0]`.
     dim: f32,
 
@@ -74,43 +60,6 @@ pub(crate) struct Background {
     /// Last window size used to compute the fill UVs. UVs are recomputed
     /// when the window resizes (and on opacity / image swap).
     window_size: (u32, u32),
-}
-
-struct Frame {
-    pixels: Vec<u8>,
-    delay: std::time::Duration,
-    width: u32,
-    height: u32,
-}
-
-/// How `Background` gets its frames. Static images upload once at load
-/// time; streaming sources own a decoder thread that produces frames on
-/// demand through a bounded channel.
-enum BackgroundSource {
-    /// One-shot: the frame was uploaded at load time and `frame_advance`
-    /// is a no-op. Covers PNGs and anything else that decodes to a
-    /// single frame.
-    Static,
-    /// Multi-frame, decoded off-thread. `frame_advance` drains the
-    /// receiver each render cycle, discarding all but the newest frame
-    /// so a lagging render doesn't pile up a backlog.
-    #[cfg_attr(not(feature = "oxideav"), allow(dead_code))]
-    Streaming {
-        rx: mpsc::Receiver<Frame>,
-        last_frame_at: Instant,
-        frame_delay: std::time::Duration,
-        shutdown: Arc<AtomicBool>,
-    },
-}
-
-impl Drop for Background {
-    fn drop(&mut self) {
-        // Wake a blocked sender so the worker can observe shutdown.
-        if let BackgroundSource::Streaming { shutdown, rx, .. } = &mut self.source {
-            shutdown.store(true, std::sync::atomic::Ordering::Release);
-            while rx.try_recv().is_ok() {}
-        }
-    }
 }
 
 impl Background {
@@ -129,120 +78,21 @@ impl Background {
         window_size: (u32, u32),
         startup_snapshot_size: (u32, u32),
     ) -> Option<Self> {
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                error!("background image: failed to read {}: {e}", path.display());
-                return None;
-            }
-        };
-
-        // Format sniff: animated paths go to the streaming decoder;
-        // everything else decodes to one frame up front.
-        let is_animated = is_animated_format(&bytes);
-
-        if is_animated {
-            return Self::load_streaming(
-                device,
-                queue,
-                layout,
-                path,
-                bytes,
-                dim,
-                window_size,
-                startup_snapshot_size,
-            );
-        }
-
-        let image = match decode_image(&bytes) {
-            Some(img) => img,
-            None => {
-                error!(
-                    "background image: failed to decode {} (supported: PNG, GIF, MP4, WebM, MKV, \
-                     MOV, AVI — GIF/video require the oxideav feature)",
-                    path.display()
-                );
-                return None;
-            }
-        };
-        let first = image.frames.first()?.clone();
-        Some(Self::build(
-            device,
-            queue,
-            layout,
-            path,
-            Frame {
-                pixels: first.pixels,
-                delay: first.delay,
-                width: image.width,
-                height: image.height,
-            },
-            BackgroundSource::Static,
-            dim,
-            window_size,
-            startup_snapshot_size,
-        ))
-    }
-
-    #[cfg(feature = "oxideav")]
-    fn load_streaming(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        path: PathBuf,
-        bytes: Vec<u8>,
-        dim: f32,
-        window_size: (u32, u32),
-        startup_snapshot_size: (u32, u32),
-    ) -> Option<Self> {
-        // Keep the reader on the worker and send packed RGBA frames to the
-        // renderer.
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(FRAME_BUFFER_CAPACITY);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_ = shutdown.clone();
-        let path_for_thread = path.clone();
-        std::thread::Builder::new()
-            .name("bg-decoder".into())
-            .spawn(move || decoder_thread(bytes, frame_tx, &path_for_thread, shutdown_))
+        let mut playback = BackgroundPlayback::open(path.clone())
+            .inspect_err(|error| warn!("background image: cannot start decoder: {error}"))
             .ok()?;
-
-        let meta = frame_rx.recv().ok()?;
-        let delay = meta.delay;
-
+        let first = playback.first_frame()?;
         Some(Self::build(
             device,
             queue,
             layout,
             path,
-            meta,
-            BackgroundSource::Streaming {
-                rx: frame_rx,
-                last_frame_at: Instant::now(),
-                frame_delay: delay,
-                shutdown,
-            },
+            first,
+            playback,
             dim,
             window_size,
             startup_snapshot_size,
         ))
-    }
-
-    #[cfg(not(feature = "oxideav"))]
-    fn load_streaming(
-        _device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        _layout: &wgpu::BindGroupLayout,
-        path: PathBuf,
-        _bytes: Vec<u8>,
-        _dim: f32,
-        _window_size: (u32, u32),
-        _startup_snapshot_size: (u32, u32),
-    ) -> Option<Self> {
-        error!(
-            "background image: {} looks animated but oxideav support isn't compiled in",
-            path.display()
-        );
-        None
     }
 
     fn build(
@@ -250,8 +100,8 @@ impl Background {
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         path: PathBuf,
-        first: Frame,
-        source: BackgroundSource,
+        first: BackgroundFrame,
+        playback: BackgroundPlayback,
         dim: f32,
         window_size: (u32, u32),
         startup_snapshot_size: (u32, u32),
@@ -304,7 +154,7 @@ impl Background {
             path,
             width: first.width,
             height: first.height,
-            source,
+            playback,
             dim,
             texture,
             bind_group,
@@ -348,38 +198,11 @@ impl Background {
         queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&verts));
     }
 
-    /// Swap in whatever frame the decoder thread has most recently
-    /// produced. For static sources this is a no-op (the single frame
-    /// was uploaded at load time). For streaming sources, drains the
-    /// channel and uploads the newest buffered frame — older ones are
-    /// discarded so a lagging render doesn't chase history.
     pub(crate) fn frame_advance(
         &mut self,
         queue: &wgpu::Queue,
     ) {
-        let BackgroundSource::Streaming {
-            rx,
-            last_frame_at,
-            frame_delay,
-            ..
-        } = &mut self.source
-        else {
-            return;
-        };
-
-        let mut total_delay = *frame_delay;
-        let mut new_frame = None;
-        while last_frame_at.elapsed() >= total_delay {
-            if let Ok(frame) = rx.try_recv() {
-                total_delay += frame.delay;
-                new_frame = Some(frame);
-            } else {
-                break;
-            }
-        }
-
-        if let Some(frame) = new_frame {
-            *last_frame_at = Instant::now();
+        if let Some(frame) = self.playback.advance() {
             upload_frame(
                 queue,
                 &self.texture,
@@ -387,15 +210,11 @@ impl Background {
                 frame.height,
                 &frame.pixels,
             );
-            *frame_delay = frame.delay;
         }
     }
 
-    /// Are we drawing more than one frame on a loop? The render thread
-    /// needs to know to wake up between frames so animations actually
-    /// progress instead of stalling on input idleness.
     pub(crate) fn is_animated(&self) -> bool {
-        matches!(self.source, BackgroundSource::Streaming { .. })
+        self.playback.next_frame_in().is_some()
     }
 
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
@@ -412,7 +231,7 @@ impl Background {
 }
 
 fn save_startup_snapshot(
-    frame: &Frame,
+    frame: &BackgroundFrame,
     dim: f32,
     window_size: (u32, u32),
 ) {
@@ -548,76 +367,6 @@ fn write_png_rgba(
     png.write_image_data(rgba).map_err(std::io::Error::other)?;
     png.finish().map_err(std::io::Error::other)?;
     Ok(())
-}
-
-/// Send frames and their presentation delays through the bounded channel.
-/// The renderer controls the playback clock. On decode failure it can
-/// continue displaying the last frame it received.
-#[cfg(feature = "oxideav")]
-fn decoder_thread(
-    bytes: Vec<u8>,
-    frame_tx: mpsc::SyncSender<Frame>,
-    path_for_log: &Path,
-    shutdown: Arc<AtomicBool>,
-) {
-    let Some(mut reader) = FrameReader::open(bytes) else {
-        return;
-    };
-
-    let width = reader.width;
-    let height = reader.height;
-
-    loop {
-        let (pixels, delay) = match reader.next_frame_looping() {
-            Some(f) => f,
-            None => {
-                warn!(
-                    "background image: decoder exiting for {} (stream unrecoverable)",
-                    path_for_log.display()
-                );
-                return;
-            }
-        };
-
-        // `send` blocks when the channel is full — that's the backpressure
-        // that keeps us a bounded number of frames ahead of the renderer.
-        // If the channel closed the receiver dropped; exit cleanly.
-        if frame_tx
-            .send(Frame {
-                pixels,
-                delay,
-                width,
-                height,
-            })
-            .is_err()
-        {
-            return;
-        }
-
-        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
-    }
-}
-
-/// Sniff whether the bytes represent a format we treat as animated (and
-/// therefore route through the streaming decoder). Covers GIF and the
-/// common video containers oxideav supports. Unknown or non-matching
-/// formats fall back to the static path — `decode_image` will either
-/// handle them or report a clean "unsupported format" error there.
-fn is_animated_format(bytes: &[u8]) -> bool {
-    let Some(kind) = infer::get(bytes) else {
-        return false;
-    };
-    matches!(
-        kind.mime_type(),
-        "image/gif"
-            | "video/mp4"
-            | "video/webm"
-            | "video/x-matroska"
-            | "video/quicktime"
-            | "video/x-msvideo"
-    )
 }
 
 /// Bind group layout for the background pipeline: one texture + one
@@ -786,40 +535,6 @@ mod tests {
         assert!((br[1] - 1.0).abs() < 1e-6);
         assert!((tl[0] - 0.375).abs() < 1e-6);
         assert!((br[0] - 0.625).abs() < 1e-6);
-    }
-
-    #[test]
-    fn sniffs_gif_as_animated() {
-        // GIF magic: "GIF89a" / "GIF87a".
-        assert!(is_animated_format(b"GIF89a\x00\x00"));
-        assert!(is_animated_format(b"GIF87a\x00\x00"));
-    }
-
-    #[test]
-    fn sniffs_video_as_animated() {
-        // Minimal ftyp box header for MP4/MOV.
-        let mut ftyp = vec![0u8; 12];
-        ftyp[3] = 12; // box size
-        ftyp[4..8].copy_from_slice(b"ftyp");
-        ftyp[8..12].copy_from_slice(b"isom");
-        assert!(is_animated_format(&ftyp));
-
-        // infer needs the EBML document type and enough bytes to sniff the
-        // header.
-        for header in [
-            b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm".as_slice(),
-            b"\x1A\x45\xDF\xA3\x8B\x42\x82\x88matroska".as_slice(),
-        ] {
-            let mut ebml = header.to_vec();
-            ebml.resize(512, 0);
-            assert!(is_animated_format(&ebml));
-        }
-    }
-
-    #[test]
-    fn png_not_treated_as_animated() {
-        let png_magic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
-        assert!(!is_animated_format(&png_magic));
     }
 
     #[test]

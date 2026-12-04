@@ -5,31 +5,30 @@ use renderer41::card::card_paint;
 
 use super::super::*;
 
-pub(in crate::renderer::r#impl) fn shape_centered_popup_line(
+pub(in crate::renderer::r#impl) fn render_overlay(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
-    text: &str,
-    panel: (f32, f32, f32, f32),
-    y: f32,
-    baseline: f32,
-    cell_w: f32,
-    color: u32,
+    overlay: renderer41::overlay::Overlay,
+    layout: &FrameLayout,
+    bg_vertices: &mut Vec<BgVertex>,
+    bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
 ) {
-    let width = text.chars().count() as f32 * cell_w;
-    let x = panel.0 + (panel.2 - width) * 0.5;
-    shape_popup_line(
-        renderer,
-        font_system,
-        text,
-        x,
-        y,
-        baseline,
-        cell_w,
-        0.0,
-        color,
-        fg,
-    );
+    push_card_paint(overlay.rects, bg_vertices, bg_indices);
+    for label in overlay.labels {
+        render_label_cells(
+            renderer,
+            font_system,
+            &label.cells,
+            label.x,
+            label.y,
+            layout.baseline,
+            layout.cell_w,
+            pack_color(&label.color, 255),
+            label.round_y_up,
+            fg,
+        );
+    }
 }
 
 /// Shape a single line of popup text and push its glyph quads.
@@ -52,8 +51,34 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
             smol_str::SmolStr::new_inline(c.encode_utf8(&mut buf))
         })
         .collect();
+    render_label_cells(
+        renderer,
+        font_system,
+        &cells,
+        x,
+        y,
+        baseline,
+        cell_w,
+        color,
+        false,
+        fg,
+    );
+}
+
+fn render_label_cells(
+    renderer: &mut Renderer,
+    font_system: &mut FontSystem,
+    cells: &[SmolStr],
+    x: f32,
+    y: f32,
+    baseline: f32,
+    cell_w: f32,
+    color: u32,
+    round_y_up: bool,
+    fg: &mut FgGeometry,
+) {
     let attrs = vec![CellAttrs::default(); cells.len()];
-    let shaped = font_system.shape_row(&cells, &attrs);
+    let shaped = font_system.shape_row(cells, &attrs);
 
     for sg in &shaped {
         let slot = match renderer.glyph_atlas.ensure_cached(
@@ -82,7 +107,7 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
         let gx = gx.floor();
 
         let gy = y + baseline - slot.bearing_y as f32 - sg.y_offset;
-        let gy = gy.floor();
+        let gy = if round_y_up { gy.ceil() } else { gy.floor() };
 
         let gw = sw as f32;
         let gh = sh as f32;

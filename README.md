@@ -211,8 +211,8 @@ From a local checkout, use:
 cargo install --path . --locked
 ```
 
-In the current checkout, `--no-default-features` also selects software rendering. To keep GPU
-acceleration without the other default features, install with
+`--no-default-features` selects software rendering. To keep GPU acceleration without the other
+default features, install with
 `cargo install --path . --locked --no-default-features --features hardware-accelerated`.
 
 To install the desktop launcher and icon assets for the current user:
@@ -265,8 +265,9 @@ To use software rendering and disable the other default features:
 cargo build --release --no-default-features
 ```
 
-Software rendering does not support background images. To use OpenGL acceleration with the other
-defaults disabled, add `--features hardware-accelerated` to the build command.
+This build does not include `renderer-hw41` or `wgpu`. To enable GIF and video decoding in software,
+add `--features oxideav`. To use OpenGL acceleration with the other defaults disabled, add
+`--features hardware-accelerated` instead.
 
 ### Logging
 
@@ -306,13 +307,14 @@ modal applies only to the single clipboard request that triggered the prompt.
 
 [`renderer-hw41`](renderer-hw41/) draws terminal snapshots with wgpu.
 [`renderer-sw41`](renderer-sw41/) draws the same snapshots in software at startup and when GPU
-rendering is unavailable. Both use [`renderer41`](renderer41/) for shared layout, text shaping, and
-UI types. The `term41` app coordinates the window, input, and renderer handoff.
+rendering is unavailable. Both support the status line, Lua status and title output, and interactive
+overlays. They use [`renderer41`](renderer41/) for shared layout, text shaping, and UI types. The
+`term41` app coordinates the window, input, and renderer handoff.
 
 - GPU text/background rendering via `wgpu`
-- configurable VSync and GPU power preference
+- configurable VSync, GPU power preference, and window opacity with the GPU renderer
 - startup software paint path for low time-to-first-paint
-- tabs, multiple windows, configurable opacity, and background images
+- tabs, multiple windows, and background images
 
 ### Text, Fonts, and Drawing
 

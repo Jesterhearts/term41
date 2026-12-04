@@ -5,27 +5,25 @@ edition = "2024"
 license = "Unlicense"
 
 [dependencies]
-atomic-write-file              = "0.3.1"
-bytemuck                       = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
-commands41.workspace           = true
-config41.workspace             = true
-dirs.workspace                 = true
-evictor                        = "0.7.2"
-font41.workspace               = true
-image41.workspace              = true
-infer.workspace                = true
-log.workspace                  = true
-palette.workspace              = true
-png.workspace                  = true
-renderer41.workspace           = true
-smol_str.workspace             = true
-terminal41.workspace           = true
-tracing.workspace              = true
-unicode-segmentation.workspace = true
-unicode-width.workspace        = true
-utils41.workspace              = true
-wgpu                           = { version = "30.0.2", default-features = false, features = ["gles", "serde", "wgsl"] }
-winit.workspace                = true
+atomic-write-file       = "0.3.1"
+bytemuck                = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
+commands41.workspace    = true
+config41.workspace      = true
+dirs.workspace          = true
+evictor                 = "0.7.2"
+font41.workspace        = true
+image41.workspace       = true
+log.workspace           = true
+palette.workspace       = true
+png.workspace           = true
+renderer41.workspace    = true
+smol_str.workspace      = true
+terminal41.workspace    = true
+tracing.workspace       = true
+unicode-width.workspace = true
+utils41.workspace       = true
+wgpu                    = { version = "30.0.2", default-features = false, features = ["gles", "serde", "wgsl"] }
+winit.workspace         = true
 
 [dev-dependencies]
 pollster = "1.0.3"

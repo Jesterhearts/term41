@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 
 pub mod card;
+pub mod decorations;
 pub mod frame_state;
 mod gutter_popup;
 pub mod layout;
+pub mod overlay;
 pub mod paint;
 pub mod permissions;
 mod tab_ui;
@@ -41,6 +43,7 @@ pub use ui_state::CommandPaletteView;
 pub use ui_state::HistoryConfirmationModal;
 pub use ui_state::HistoryDeletionRow;
 pub use ui_state::HistoryDeletionView;
+pub use ui_state::Overlays;
 pub use ui_state::PreeditState;
 pub use ui_state::RecordingPopup;
 pub use ui_state::Toast;
