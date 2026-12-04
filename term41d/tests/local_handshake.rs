@@ -1,8 +1,10 @@
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Child;
@@ -496,4 +498,94 @@ fn session_capacity_reclaims_the_oldest_exit_but_never_a_live_session() {
     ));
     let new = create_shell(&mut daemon, dir, 18, "exit 0");
     assert_eq!(new.number, 18);
+}
+
+#[test]
+fn cli_manages_sessions_without_a_display() {
+    let runtime = tempfile::Builder::new()
+        .prefix("term41ctl-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = runtime.path();
+    let mut daemon = Daemon::spawn(dir);
+    drop(daemon.connect(dir));
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_term41ctl"))
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("SHELL", "/bin/sh")
+            .env(
+                "TERM41_TEST_VALUE",
+                OsString::from_vec(b"value-\xff".to_vec()),
+            )
+            .output()
+            .unwrap()
+    };
+
+    let created = cli(&[
+        "create",
+        "--",
+        "/bin/sh",
+        "-c",
+        "umask 077; printf '%s:%s' \"$TERM41_TEST_VALUE\" \"$1\" > proof; printf '\\033]0;CLI \
+         test\\007'; exit 17",
+        "cli-test",
+        "two words",
+    ]);
+    assert!(created.status.success(), "{:?}", created.stderr);
+    let stdout = String::from_utf8(created.stdout).unwrap();
+    let id = stdout.trim();
+    assert_eq!(id.split_once(':').unwrap().1, "1");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = cli(&["list", "--json"]);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["id"], id);
+        if !list[0]["exit"].is_null() {
+            assert_eq!(list[0]["exit"]["exit_code"], 17);
+            assert_eq!(list[0]["exit"]["output_incomplete"], false);
+            assert_eq!(list[0]["title"], "CLI test");
+            assert_eq!(list[0]["reply_delivery_failed"], false);
+            break;
+        }
+        assert!(Instant::now() < deadline, "Child did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read(dir.join("proof")).unwrap(),
+        b"value-\xff:two words"
+    );
+    let output = cli(&["list"]);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        format!("{id}\texit 17\tCLI test\n").as_bytes()
+    );
+
+    assert!(cli(&["close", id]).status.success());
+    let output = cli(&["list", "--json"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"[]\n");
+
+    let missing = cli(&["close", id]);
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Session not found"));
+
+    let created = cli(&["create"]);
+    assert!(created.status.success(), "{:?}", created.stderr);
+    let stdout = String::from_utf8(created.stdout).unwrap();
+    let id = stdout.trim();
+    let output = cli(&["list", "--json"]);
+    assert!(output.status.success());
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(list[0]["id"], id);
+    assert!(list[0]["exit"].is_null());
+    assert!(cli(&["close", id]).status.success());
 }

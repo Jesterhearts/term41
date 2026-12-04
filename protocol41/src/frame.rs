@@ -61,8 +61,17 @@ pub fn write_frame(
     writer: &mut impl Write,
     envelope: &Envelope,
 ) -> io::Result<()> {
+    write_frame_with_limit(writer, envelope, MAX_FRAME_BYTES)
+}
+
+/// Write a frame with a payload limit specific to the connection phase.
+pub fn write_frame_with_limit(
+    writer: &mut impl Write,
+    envelope: &Envelope,
+    max_payload: usize,
+) -> io::Result<()> {
     let len = envelope.encoded_len();
-    if !(1..=MAX_FRAME_BYTES).contains(&len) {
+    if !(1..=max_payload.min(MAX_FRAME_BYTES)).contains(&len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid frame length: {len} bytes"),
@@ -147,6 +156,19 @@ mod tests {
 
     #[test]
     fn rejects_oversized_writes_before_touching_the_stream() {
+        let mut stream = Vec::new();
+        let small = Envelope {
+            request_id: 1,
+            body: Some(Body::Hello(Hello::default())),
+        };
+        assert_eq!(
+            write_frame_with_limit(&mut stream, &small, small.encoded_len() - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(stream.is_empty());
+
         let envelope = Envelope {
             request_id: 1,
             body: Some(Body::Error(ProtocolError {
@@ -154,7 +176,6 @@ mod tests {
                 ..ProtocolError::default()
             })),
         };
-        let mut stream = Vec::new();
         assert_eq!(
             write_frame(&mut stream, &envelope).unwrap_err().kind(),
             io::ErrorKind::InvalidInput

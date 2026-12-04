@@ -11,12 +11,17 @@ pub use frame::MAX_FRAME_BYTES;
 pub use frame::read_frame;
 pub use frame::read_frame_with_limit;
 pub use frame::write_frame;
+pub use frame::write_frame_with_limit;
 #[cfg(any(unix, windows))]
 pub use interprocess::local_socket::Stream as LocalStream;
 #[cfg(any(unix, windows))]
 pub use interprocess::local_socket::traits::Stream as LocalStreamExt;
 
 include!(concat!(env!("OUT_DIR"), "/term41.rs"));
+
+/// Payload limits for the handshake and one-shot session management.
+pub const MAX_HELLO_BYTES: usize = 4 * 1024;
+pub const MAX_CONTROL_BYTES: usize = 128 * 1024;
 
 /// Reply to the first request on a connection. A zero request ID cannot be
 /// correlated, so the caller should close the connection without a reply.

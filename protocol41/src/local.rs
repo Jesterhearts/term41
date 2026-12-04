@@ -5,6 +5,8 @@ use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
+use std::io::Read;
+use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
@@ -12,6 +14,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 use interprocess::ConnectWaitMode;
 use interprocess::local_socket::ConnectOptions;
@@ -20,6 +24,7 @@ use interprocess::local_socket::Listener;
 use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::ToFsName;
 use interprocess::local_socket::traits::Listener as _;
+use interprocess::local_socket::traits::Stream as _;
 use interprocess::local_socket::traits::StreamCommon as _;
 use rustix::fs::OFlags;
 use rustix::process::geteuid;
@@ -51,6 +56,65 @@ pub fn connect(runtime_directory: &Path) -> io::Result<LocalStream> {
     let stream = connect_without_wait(&path)?;
     verify_peer(&stream, geteuid().as_raw())?;
     Ok(stream)
+}
+
+/// Borrow a blocking local connection for one phase with an absolute deadline.
+pub fn with_deadline(
+    stream: &LocalStream,
+    deadline: Instant,
+) -> impl Read + Write + '_ {
+    DeadlineStream { stream, deadline }
+}
+
+struct DeadlineStream<'a> {
+    stream: &'a LocalStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC deadline expired",
+            ));
+        }
+        Ok(remaining)
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(
+        &mut self,
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        // The OS timeout applies to each read. Recompute it to bound the phase.
+        self.stream.set_recv_timeout(Some(self.remaining()?))?;
+        self.stream.read(buffer).map_err(deadline_error)
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(
+        &mut self,
+        buffer: &[u8],
+    ) -> io::Result<usize> {
+        self.stream.set_send_timeout(Some(self.remaining()?))?;
+        self.stream.write(buffer).map_err(deadline_error)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn deadline_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, "IPC deadline expired")
+    } else {
+        error
+    }
 }
 
 /// A listener that holds the startup lock for as long as its socket exists.

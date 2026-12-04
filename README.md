@@ -231,6 +231,27 @@ specific build or wrapper command:
 scripts/install_desktop_assets.sh --exec "$HOME/.cargo/bin/term41"
 ```
 
+### Experimental Linux Daemon
+
+Build the daemon and its command-line client with `cargo build --locked -p term41d`. On Linux 5.3 or
+newer, start `target/debug/term41d` in the foreground, then run these commands from another
+terminal:
+
+```sh
+target/debug/term41ctl create
+target/debug/term41ctl create -- /bin/sh -c 'printf "hello\n"'
+target/debug/term41ctl list --json
+target/debug/term41ctl close SESSION_ID
+```
+
+`create` launches a shell or program with the caller's working directory and environment and prints
+its session ID. The full request, including the environment and arguments, must fit within 128 KiB.
+Copy the ID from `create` or `list` to use with `close`. In JSON output, `signal_description` is
+text for display and can vary with the daemon's locale.
+
+The daemon and client use the same private `$XDG_RUNTIME_DIR`. These commands work without a
+display. Opening a session in the GUI is not available yet.
+
 ### Cargo Features
 
 | Feature                | Default | Description                                                                                     |
