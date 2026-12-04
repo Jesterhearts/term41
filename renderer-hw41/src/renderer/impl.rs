@@ -401,6 +401,7 @@ impl Renderer {
                     background_opacity.clamp(0.0, 1.0),
                     (size.width.max(1), size.height.max(1)),
                     startup_snapshot_size,
+                    false,
                 )
             })
         });
@@ -624,9 +625,8 @@ impl Renderer {
         true
     }
 
-    /// Reload the background image to match the supplied `path` and
-    /// `opacity`. Cheap when only opacity changed (rewrites four floats);
-    /// re-decodes from disk only when the path is actually different.
+    /// Set the background image and opacity. Reuse the current playback
+    /// when only the opacity changes.
     /// Logs and proceeds without a background on load failure.
     pub fn set_background(
         &mut self,
@@ -641,7 +641,7 @@ impl Renderer {
             bg.set_dim(&self.queue, opacity);
             return;
         }
-        self.replace_background(path, opacity, startup_snapshot_size);
+        self.load_background(path, opacity, startup_snapshot_size, false);
     }
 
     /// Reload the background after replacing the file at the same path.
@@ -650,6 +650,16 @@ impl Renderer {
         path: Option<&std::path::Path>,
         opacity: f32,
         startup_snapshot_size: (u32, u32),
+    ) {
+        self.load_background(path, opacity, startup_snapshot_size, true);
+    }
+
+    fn load_background(
+        &mut self,
+        path: Option<&std::path::Path>,
+        opacity: f32,
+        startup_snapshot_size: (u32, u32),
+        reload: bool,
     ) {
         let window = (
             self.surface_config.width.max(1),
@@ -664,6 +674,7 @@ impl Renderer {
                 opacity.clamp(0.0, 1.0),
                 window,
                 startup_snapshot_size,
+                reload,
             )
         });
     }

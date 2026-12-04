@@ -4,13 +4,9 @@
 //! linear-clamped sampler, a 4-vertex full-window quad, and the bookkeeping
 //! to swap the texture's pixels when an animated image advances frames.
 //!
-//! Static images (PNG) decode once at load time; the texture is written
-//! and the job is done. Animated content (GIF, MP4, WebM, etc.) runs on
-//! a dedicated decoder thread that produces frames through a bounded
-//! `sync_channel`. The render thread drains the channel each cycle and
-//! uploads the newest buffered frame — so memory stays bounded at the
-//! channel capacity regardless of stream length. A 20-minute video uses
-//! the same RAM as a 2-second GIF.
+//! Backgrounds for the same source share a decoder and playback clock.
+//! Each renderer uploads the current frame to its own texture when the
+//! shared frame changes.
 //!
 //! The `Renderer` draws the background quad at the start of the bg pass,
 //! before any cell quads. The cell loop then skips bg quads for cells
@@ -63,12 +59,8 @@ pub(crate) struct Background {
 }
 
 impl Background {
-    /// Decode or open the image at `path` and build all GPU resources
-    /// for it. Returns `None` if the file can't be read or the bytes
-    /// don't decode into a supported format (PNG always; GIF behind
-    /// the `oxideav` feature). Animated content (GIF and video)
-    /// spawns a decoder thread so only a bounded number of frames sit
-    /// in RAM regardless of the stream's duration.
+    /// Join playback for the image and build the window's GPU resources.
+    /// Returns `None` if the file cannot be read or decoded.
     pub(crate) fn load(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -77,17 +69,22 @@ impl Background {
         dim: f32,
         window_size: (u32, u32),
         startup_snapshot_size: (u32, u32),
+        reload: bool,
     ) -> Option<Self> {
-        let mut playback = BackgroundPlayback::open(path.clone())
-            .inspect_err(|error| warn!("background image: cannot start decoder: {error}"))
-            .ok()?;
+        let mut playback = if reload {
+            BackgroundPlayback::reload(&path)
+        } else {
+            BackgroundPlayback::open(&path)
+        }
+        .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
+        .ok()?;
         let first = playback.first_frame()?;
         Some(Self::build(
             device,
             queue,
             layout,
             path,
-            first,
+            &first,
             playback,
             dim,
             window_size,
@@ -100,13 +97,13 @@ impl Background {
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         path: PathBuf,
-        first: BackgroundFrame,
+        first: &BackgroundFrame,
         playback: BackgroundPlayback,
         dim: f32,
         window_size: (u32, u32),
         startup_snapshot_size: (u32, u32),
     ) -> Self {
-        save_startup_snapshot(&first, dim, startup_snapshot_size);
+        save_startup_snapshot(first, dim, startup_snapshot_size);
         let texture = create_texture(device, first.width, first.height);
         upload_frame(queue, &texture, first.width, first.height, &first.pixels);
 

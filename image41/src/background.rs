@@ -1,13 +1,23 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
-use std::sync::mpsc::TryRecvError;
-use std::sync::mpsc::{
-    self,
-};
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
-const QUEUED_FRAMES: usize = 4;
+static SOURCES: LazyLock<Mutex<HashMap<SourceKey, Weak<PlaybackLease>>>> =
+    LazyLock::new(Mutex::default);
+const DECODE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 
 pub struct BackgroundFrame {
     pub pixels: Vec<u8>,
@@ -17,128 +27,251 @@ pub struct BackgroundFrame {
     pub delay: Option<Duration>,
 }
 
-/// Decode on a worker and keep at most four frames queued. Dropping the
-/// receiver releases a blocked producer and stops playback.
+/// A view of a shared decoder's current frame, with its own last-seen frame
+/// number. Playback runs while at least one view is alive. The decoder only
+/// keeps the current frame and one upcoming frame, so a slow view can skip
+/// frames without stalling playback.
 pub struct BackgroundPlayback {
-    frames: Receiver<BackgroundFrame>,
-    next_frame: Option<Instant>,
+    source: Arc<PlaybackLease>,
+    seen: u64,
 }
 
 impl BackgroundPlayback {
-    pub fn open(path: PathBuf) -> std::io::Result<Self> {
-        let frames = decode_background(path)?;
-        Ok(Self {
-            frames,
-            next_frame: Some(Instant::now()),
-        })
+    pub fn open(path: &Path) -> io::Result<Self> {
+        open_playback(path, false)
     }
 
-    /// Wait for the first frame during GPU preparation.
-    pub fn first_frame(&mut self) -> Option<BackgroundFrame> {
-        let frame = self.frames.recv().ok()?;
-        self.next_frame = frame.delay.map(|delay| Instant::now() + delay);
-        Some(frame)
+    /// Start a new generation after an explicit replacement. Existing
+    /// subscribers can keep showing the previous generation.
+    pub fn reload(path: &Path) -> io::Result<Self> {
+        open_playback(path, true)
     }
 
-    /// Return the latest frame due for display without blocking.
-    pub fn advance(&mut self) -> Option<BackgroundFrame> {
-        self.advance_at(Instant::now())
+    /// Join the current generation without starting a decoder on a cache miss.
+    pub fn subscribe(path: &Path) -> Option<Self> {
+        let (key, _) = open_source_file(path).ok()?;
+        find_source(&SOURCES.lock().unwrap(), &key).map(|source| Self { source, seen: 0 })
     }
 
-    fn advance_at(
-        &mut self,
-        now: Instant,
-    ) -> Option<BackgroundFrame> {
-        let mut latest = None;
-        for _ in 0..QUEUED_FRAMES {
-            let Some(deadline) = self.next_frame.filter(|&deadline| deadline <= now) else {
-                break;
-            };
-            match self.frames.try_recv() {
-                Ok(frame) => {
-                    self.next_frame = frame.delay.map(|delay| deadline + delay);
-                    latest = Some(frame);
-                }
-                Err(TryRecvError::Empty) => {
-                    self.next_frame = Some(now + Duration::from_millis(16));
-                    break;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.next_frame = None;
-                    break;
-                }
-            }
-        }
-        // A long pause should not make one redraw consume an entire video.
-        if self.next_frame.is_some_and(|deadline| deadline <= now) {
-            self.next_frame = latest
-                .as_ref()
-                .and_then(|frame| frame.delay)
-                .map(|delay| now + delay);
-        }
-        latest
+    /// Get the current frame, waiting if the decoder has not published one yet.
+    pub fn first_frame(&mut self) -> Option<Arc<BackgroundFrame>> {
+        let shared = &self.source.0;
+        let state = shared
+            .changed
+            .wait_while(shared.state.lock().unwrap(), |state| {
+                state.frame.is_none() && !state.finished
+            })
+            .unwrap();
+        take_new_frame(&state, &mut self.seen)
+    }
+
+    /// Return the current frame if it has changed, without waiting for
+    /// decoding.
+    pub fn advance(&mut self) -> Option<Arc<BackgroundFrame>> {
+        take_new_frame(&self.source.0.state.lock().unwrap(), &mut self.seen)
     }
 
     pub fn next_frame_in(&self) -> Option<Duration> {
-        self.next_frame
-            .map(|at| at.saturating_duration_since(Instant::now()))
+        let state = self.source.0.state.lock().unwrap();
+        if self.seen != state.sequence {
+            return Some(Duration::ZERO);
+        }
+        if state.finished {
+            return None;
+        }
+        Some(
+            state
+                .next_frame_at
+                .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                .unwrap_or(DECODE_RETRY_INTERVAL),
+        )
     }
 }
 
-fn decode_background(path: PathBuf) -> std::io::Result<Receiver<BackgroundFrame>> {
-    let (tx, rx) = mpsc::sync_channel(QUEUED_FRAMES);
+#[derive(Eq, Hash, PartialEq)]
+struct SourceKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+fn open_source_file(path: &Path) -> io::Result<(SourceKey, File)> {
+    let path = path.canonicalize()?;
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = File::open(&path)?;
+    // Use the opened file's metadata so an atomic replacement cannot key the
+    // decoder on one file while the worker reads a different file.
+    let metadata = file.metadata()?;
+    let key = SourceKey {
+        path,
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+        #[cfg(not(unix))]
+        created: metadata.created().ok(),
+    };
+    Ok((key, file))
+}
+
+#[derive(Default)]
+struct SharedFrames {
+    state: Mutex<FrameState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FrameState {
+    frame: Option<Arc<BackgroundFrame>>,
+    sequence: u64,
+    next_frame_at: Option<Instant>,
+    finished: bool,
+}
+
+// The worker and the group of subscribers hold separate leases. Either can
+// end playback: the worker on exit, or the last subscriber on disconnect.
+struct PlaybackLease(Arc<SharedFrames>);
+
+impl Drop for PlaybackLease {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().finished = true;
+        self.0.changed.notify_all();
+    }
+}
+
+fn find_source(
+    sources: &HashMap<SourceKey, Weak<PlaybackLease>>,
+    key: &SourceKey,
+) -> Option<Arc<PlaybackLease>> {
+    let source = sources.get(key)?.upgrade()?;
+    let state = source.0.state.lock().unwrap();
+    let usable = !state.finished || state.frame.is_some();
+    drop(state);
+    usable.then_some(source)
+}
+
+fn open_playback(
+    path: &Path,
+    reload: bool,
+) -> io::Result<BackgroundPlayback> {
+    let (key, file) = open_source_file(path)?;
+    let mut sources = SOURCES.lock().unwrap();
+    sources.retain(|_, source| source.strong_count() != 0);
+    if !reload && let Some(source) = find_source(&sources, &key) {
+        return Ok(BackgroundPlayback { source, seen: 0 });
+    }
+
+    let shared = Arc::new(SharedFrames::default());
+    let source = Arc::new(PlaybackLease(shared.clone()));
+    let worker = PlaybackLease(shared);
+    let path = key.path.clone();
     std::thread::Builder::new()
         .name("bg-decoder".into())
-        .spawn(move || {
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    log::warn!("background image: cannot read {}: {error}", path.display());
-                    return;
-                }
-            };
+        .spawn(move || decode_background(worker, file, &path))?;
+    sources.insert(key, Arc::downgrade(&source));
+    Ok(BackgroundPlayback { source, seen: 0 })
+}
 
-            #[cfg(feature = "oxideav")]
-            if is_animated_format(&bytes) {
-                let Some(mut reader) = crate::oxideav_decoder::FrameReader::open(bytes) else {
-                    return;
-                };
-                let (width, height) = (reader.width, reader.height);
-                while let Some((pixels, delay)) = reader.next_frame_looping() {
-                    let delay = Some(delay.max(Duration::from_millis(1)));
-                    if tx
-                        .send(BackgroundFrame {
-                            pixels,
-                            width,
-                            height,
-                            delay,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                log::warn!(
-                    "background image: could not continue decoding {}",
-                    path.display()
-                );
+fn take_new_frame(
+    state: &FrameState,
+    seen: &mut u64,
+) -> Option<Arc<BackgroundFrame>> {
+    if *seen == state.sequence {
+        return None;
+    }
+    *seen = state.sequence;
+    state.frame.clone()
+}
+
+fn publish_frame(
+    shared: &SharedFrames,
+    frame: BackgroundFrame,
+) -> bool {
+    let mut state = shared.state.lock().unwrap();
+    if let Some(deadline) = state.next_frame_at {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        (state, _) = shared
+            .changed
+            .wait_timeout_while(state, wait, |state| !state.finished)
+            .unwrap();
+    }
+    if state.finished {
+        return false;
+    }
+    state.next_frame_at = frame
+        .delay
+        .and_then(|delay| Instant::now().checked_add(delay));
+    state.frame = Some(Arc::new(frame));
+    state.sequence += 1;
+    shared.changed.notify_all();
+    true
+}
+
+fn decode_background(
+    worker: PlaybackLease,
+    mut file: File,
+    path: &Path,
+) {
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        log::warn!("background image: cannot read {}: {error}", path.display());
+        return;
+    }
+    drop(file);
+
+    #[cfg(feature = "oxideav")]
+    if is_animated_format(&bytes) {
+        let Some(mut reader) = crate::oxideav_decoder::FrameReader::open(bytes) else {
+            return;
+        };
+        let (width, height) = (reader.width, reader.height);
+        while let Some((pixels, delay)) = reader.next_frame_looping() {
+            let frame = BackgroundFrame {
+                pixels,
+                width,
+                height,
+                delay: Some(delay.max(Duration::from_millis(1))),
+            };
+            if !publish_frame(&worker.0, frame) {
                 return;
             }
+        }
+        log::warn!(
+            "background image: could not continue decoding {}",
+            path.display()
+        );
+        return;
+    }
 
-            let Some(image) = crate::decode_image(&bytes) else {
-                log::warn!("background image: could not decode {}", path.display());
-                return;
-            };
-            if let Some(frame) = image.frames.first() {
-                let _ = tx.send(BackgroundFrame {
-                    pixels: frame.pixels.clone(),
-                    width: image.width,
-                    height: image.height,
-                    delay: None,
-                });
-            }
-        })?;
-    Ok(rx)
+    let Some(image) = crate::decode_image(&bytes) else {
+        log::warn!("background image: could not decode {}", path.display());
+        return;
+    };
+    if let Some(frame) = image.frames.first() {
+        publish_frame(
+            &worker.0,
+            BackgroundFrame {
+                pixels: frame.pixels.clone(),
+                width: image.width,
+                height: image.height,
+                delay: None,
+            },
+        );
+    }
 }
 
 #[cfg(any(feature = "oxideav", test))]
@@ -158,38 +291,150 @@ fn is_animated_format(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::Barrier;
     use std::time::Duration;
     use std::time::Instant;
 
     use super::BackgroundFrame;
     use super::BackgroundPlayback;
+    use super::DECODE_RETRY_INTERVAL;
+    use super::PlaybackLease;
+    use super::SharedFrames;
     use super::is_animated_format;
+    use super::publish_frame;
 
     #[test]
-    fn animated_background_waits_for_frame_deadlines_and_stops_at_disconnect() {
-        let (tx, frames) = mpsc::sync_channel(2);
-        let start = Instant::now();
-        let period = Duration::from_millis(40);
-        for pixel in [120, 240] {
-            tx.send(BackgroundFrame {
-                pixels: vec![pixel, 0, 0, 255],
-                width: 1,
-                height: 1,
-                delay: Some(period),
-            })
-            .unwrap();
-        }
-        drop(tx);
+    fn concurrent_static_opens_share_pixels_and_reload_starts_a_new_generation() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../resources/icon.png"
+        ));
+        assert!(BackgroundPlayback::subscribe(path).is_none());
+        let barrier = Barrier::new(2);
+        let mut original = std::thread::scope(|scope| {
+            let another = scope.spawn(|| {
+                barrier.wait();
+                BackgroundPlayback::open(path).unwrap()
+            });
+            barrier.wait();
+            let mut first = BackgroundPlayback::open(path).unwrap();
+            let mut second = another.join().unwrap();
+            assert!(Arc::ptr_eq(
+                &first.first_frame().unwrap(),
+                &second.first_frame().unwrap()
+            ));
+            first
+        });
+
+        // The worker has exited, but the original window still owns its frame.
+        let shared = &original.source.0;
+        drop(
+            shared
+                .changed
+                .wait_while(shared.state.lock().unwrap(), |state| !state.finished)
+                .unwrap(),
+        );
+        assert!(original.next_frame_in().is_none());
+        let mut before_reload = BackgroundPlayback::subscribe(path).unwrap();
+        let old_frame = before_reload.first_frame().unwrap();
+        let mut reopened = BackgroundPlayback::open(path).unwrap();
+        assert!(Arc::ptr_eq(&old_frame, &reopened.first_frame().unwrap()));
+
+        let mut reloaded = BackgroundPlayback::reload(path).unwrap();
+        let mut after_reload = BackgroundPlayback::open(path).unwrap();
+        let new_frame = reloaded.first_frame().unwrap();
+        assert!(!Arc::ptr_eq(&old_frame, &new_frame));
+        assert!(Arc::ptr_eq(
+            &new_frame,
+            &after_reload.first_frame().unwrap()
+        ));
+        assert!(original.advance().is_none());
+    }
+
+    #[test]
+    fn playback_stops_waiting_if_the_decoder_exits_without_a_frame() {
+        let shared = Arc::new(SharedFrames::default());
         let mut playback = BackgroundPlayback {
-            frames,
-            next_frame: Some(start),
+            source: Arc::new(PlaybackLease(shared.clone())),
+            seen: 0,
         };
-        assert_eq!(playback.advance_at(start).unwrap().pixels[0], 120);
-        assert!(playback.advance_at(start + period / 2).is_none());
-        assert_eq!(playback.advance_at(start + period).unwrap().pixels[0], 240);
-        assert!(playback.advance_at(start + period * 2).is_none());
+        let worker = PlaybackLease(shared);
+        assert_eq!(playback.next_frame_in(), Some(DECODE_RETRY_INTERVAL));
+        drop(worker);
+        assert!(playback.first_frame().is_none());
         assert!(playback.next_frame_in().is_none());
+    }
+
+    #[test]
+    fn new_and_slow_subscribers_pick_up_the_current_animation_frame() {
+        let shared = Arc::new(SharedFrames::default());
+        let source = Arc::new(PlaybackLease(shared.clone()));
+        let mut slow = BackgroundPlayback {
+            source: source.clone(),
+            seen: 0,
+        };
+
+        for pixel in [120, 180, 240] {
+            assert!(publish_frame(&shared, test_frame(pixel, Duration::ZERO)));
+        }
+        let mut newcomer = BackgroundPlayback { source, seen: 0 };
+        let latest = newcomer.first_frame().unwrap();
+        assert_eq!(latest.pixels[0], 240);
+        assert!(Arc::ptr_eq(&latest, &slow.advance().unwrap()));
+        assert!(slow.advance().is_none());
+    }
+
+    #[test]
+    fn animation_respects_frame_delay_and_delivers_the_last_frame_on_exit() {
+        let shared = Arc::new(SharedFrames::default());
+        let mut playback = BackgroundPlayback {
+            source: Arc::new(PlaybackLease(shared.clone())),
+            seen: 0,
+        };
+        let worker = PlaybackLease(shared);
+        let start = Instant::now();
+        let delay = Duration::from_millis(25);
+        assert!(publish_frame(&worker.0, test_frame(120, delay)));
+        assert_eq!(playback.first_frame().unwrap().pixels[0], 120);
+        assert!(publish_frame(&worker.0, test_frame(240, delay)));
+        assert!(start.elapsed() >= delay);
+        drop(worker);
+
+        assert_eq!(playback.next_frame_in(), Some(Duration::ZERO));
+        assert_eq!(playback.advance().unwrap().pixels[0], 240);
+        assert!(playback.next_frame_in().is_none());
+    }
+
+    #[test]
+    fn animation_stops_after_the_last_subscriber_leaves() {
+        let shared = Arc::new(SharedFrames::default());
+        let playback = BackgroundPlayback {
+            source: Arc::new(PlaybackLease(shared.clone())),
+            seen: 0,
+        };
+        assert!(publish_frame(
+            &shared,
+            test_frame(120, Duration::from_secs(60))
+        ));
+        drop(playback);
+        assert!(!publish_frame(
+            &shared,
+            test_frame(240, Duration::from_secs(60))
+        ));
+    }
+
+    fn test_frame(
+        pixel: u8,
+        delay: Duration,
+    ) -> BackgroundFrame {
+        BackgroundFrame {
+            pixels: vec![pixel, 0, 0, 255],
+            width: 1,
+            height: 1,
+            delay: Some(delay),
+        }
     }
 
     #[test]
