@@ -64,6 +64,7 @@ use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::session;
+use crate::session::LaunchEnvironment;
 use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
@@ -142,6 +143,7 @@ pub struct RenderHost {
     pending_child_exits: Vec<TabId>,
     active_tab_id: TabId,
     launch_directory: Option<PathBuf>,
+    launch_environment: Option<LaunchEnvironment>,
     font_system: FontSystem,
 
     config: Config,
@@ -202,6 +204,7 @@ impl RenderHost {
         render_thread_handle: Arc<OnceLock<Thread>>,
         initial_tab_id: TabId,
         launch_directory: Option<PathBuf>,
+        launch_environment: Option<LaunchEnvironment>,
     ) -> Self {
         let scripts = ScriptRuntime::discover(
             config41::scripts_dir_path(),
@@ -220,6 +223,7 @@ impl RenderHost {
             pending_child_exits: Vec::new(),
             active_tab_id: initial_tab_id,
             launch_directory,
+            launch_environment,
             font_system,
             config,
             applied_title: None,
@@ -922,7 +926,7 @@ impl RenderHost {
                     rows,
                     cwd: cwd.or_else(|| self.launch_directory.clone()),
                     command: None,
-                    environment: None,
+                    environment: self.launch_environment.as_deref().cloned(),
                 },
                 window_sync_epoch: self.window_resize_epoch,
                 startup_redraw: None,

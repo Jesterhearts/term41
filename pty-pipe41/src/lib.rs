@@ -142,7 +142,7 @@ impl Pty {
     ///
     /// When `command` is `Some`, the first element is the program and the rest
     /// are its arguments; otherwise the user's default shell is launched.
-    /// On Unix, `environment` replaces inherited variables before term41 adds
+    /// `environment` replaces inherited variables before term41 adds
     /// its terminal settings and selected shell hooks.
     ///
     /// `data_thread` is the thread that consumes PTY output (the terminal
@@ -329,14 +329,6 @@ fn prepare_pty(
     cwd: Option<std::path::PathBuf>,
     environment: Option<ChildEnvironment>,
 ) -> io::Result<PreparedPty> {
-    #[cfg(not(unix))]
-    if environment.is_some() {
-        // ConPTY can log caller-derived program paths on launch failure.
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Caller-supplied environments are currently supported only on Unix",
-        ));
-    }
     let (mut command, hooks) = shell_command(command, shell_hooks, environment.as_ref())?;
     command.env("TERM", "xterm-256color");
     // Advertise the iTerm2 features used by inline-image applications.
@@ -358,11 +350,13 @@ fn prepare_pty(
             }
             command.cwd(dir);
         }
-        None => {
+        // Leave the default directory to portable-pty for forwarded launches.
+        None if !scoped_environment => {
             if let Ok(dir) = std::env::current_dir() {
                 command.cwd(dir);
             }
         }
+        None => {}
     }
     let pair = native_pty_system()
         .openpty(size)

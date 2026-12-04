@@ -46,6 +46,7 @@ use crate::renderer::PermissionModal;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
+use crate::session::LaunchEnvironment;
 
 /// Messages addressed to one window on the event loop thread.
 pub(crate) enum WindowMessage {
@@ -248,6 +249,7 @@ pub(crate) struct InputRuntime {
     pub(crate) active_tab: Option<TabId>,
     pub(crate) window_hidden: bool,
     pub(crate) launch_directory: Option<PathBuf>,
+    pub(crate) launch_environment: Option<LaunchEnvironment>,
 }
 
 pub(crate) struct CommandRuntime {

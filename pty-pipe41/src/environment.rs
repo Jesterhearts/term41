@@ -5,12 +5,13 @@ use std::io;
 
 use portable_pty::CommandBuilder;
 
-/// A validated environment that replaces the inherited variables for one Unix
-/// child. If omitted, `SHELL` is supplied by portable-pty from the account's
-/// default shell. Values are never included in validation errors.
+/// A validated environment that replaces the inherited variables for one
+/// child. On Unix, portable-pty uses the account's default shell when `SHELL`
+/// is unset. Values are never included in validation errors.
 ///
-/// Keep logs from `portable_pty::cmdbuilder` disabled for caller-supplied
-/// environments. It can log `SHELL` if the file changes after validation.
+/// Keep portable-pty logs disabled for caller-supplied environments. They can
+/// include paths from the environment on launch failure.
+#[derive(Clone)]
 pub struct ChildEnvironment(BTreeMap<OsString, OsString>);
 
 impl ChildEnvironment {
@@ -41,6 +42,16 @@ impl ChildEnvironment {
     }
 
     pub(crate) fn shell(&self) -> Option<&OsStr> {
+        #[cfg(windows)]
+        {
+            return ["SHELL", "ComSpec"].into_iter().find_map(|key| {
+                self.0
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value.as_os_str())
+            });
+        }
+        #[cfg(not(windows))]
         self.0.get(OsStr::new("SHELL")).map(OsString::as_os_str)
     }
 

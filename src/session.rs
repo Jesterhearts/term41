@@ -18,6 +18,7 @@ use config41::Config;
 use font41::FontSystem;
 use parking_lot::Mutex;
 use terminal41::TerminalThread;
+use terminal41::pane::ChildEnvironment;
 use terminal41::pane::PaneRequest;
 use terminal41::pane::SpawnedPane;
 use terminal41::pane::spawn_pane;
@@ -29,6 +30,8 @@ use crate::window_host::Tab;
 use crate::window_host::TabId;
 use crate::window_host::WindowMessage;
 use crate::window_host::resolve_immediate_requests;
+
+pub(crate) type LaunchEnvironment = Arc<ChildEnvironment>;
 
 pub(crate) fn next_tab_id() -> TabId {
     static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(0);

@@ -24,11 +24,12 @@ pub struct PaneRequest {
     pub cols: u32,
     /// Includes the status row when it is visible.
     pub rows: u32,
-    /// `None` inherits the host's working directory.
+    /// With no directory, local launches use the host's current directory and
+    /// forwarded launches use the PTY's default.
     pub cwd: Option<PathBuf>,
     /// Program and arguments, or `None` to launch the default shell.
     pub command: Option<Vec<String>>,
-    /// Unix caller environment, or `None` to inherit the local host's.
+    /// Caller environment, or `None` to inherit the local host's.
     pub environment: Option<ChildEnvironment>,
 }
 
