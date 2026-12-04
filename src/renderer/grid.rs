@@ -77,13 +77,16 @@ fn finish_tab_resize(
     terminal: &mut Terminal,
 ) {
     let viewport = terminal.viewport();
-    tab.pty.resize(
+    if let Err(error) = tab.pty.resize(
         viewport.cols,
         viewport.rows,
         terminal.cell_width(),
         terminal.cell_height(),
-    );
-    terminal.queue_resize_report();
+    ) {
+        log::warn!("Failed to resize PTY for tab {:?}: {error}", tab.id);
+    } else {
+        terminal.queue_resize_report();
+    }
     crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
 }
 

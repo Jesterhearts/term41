@@ -8,6 +8,7 @@ use std::thread::Thread;
 
 use parking_lot::Mutex;
 use pty_pipe41::MAX_READ_CHUNK;
+use pty_pipe41::PtyRead;
 use pty_pipe41::PtyReader;
 
 use crate::SYNCHRONIZED_UPDATE_TIMEOUT;
@@ -33,17 +34,27 @@ pub(crate) fn run_terminal_thread(
 ) {
     let mut processor = TerminalProcessor::new();
     let mut buf = [0u8; MAX_READ_CHUNK];
+    let mut output_finished = false;
 
     loop {
         pty_reader.clear_pending();
         let mut hit_budget = false;
         let mut batch_effects = TerminalEffects::default();
         let batch_start = std::time::Instant::now();
-        loop {
-            let n = pty_reader.read(&mut buf);
-            if n == 0 {
-                break;
-            }
+        while !output_finished {
+            let n = match pty_reader.read(&mut buf) {
+                PtyRead::Data(n) => n,
+                PtyRead::Pending => break,
+                PtyRead::Eof => {
+                    output_finished = true;
+                    break;
+                }
+                PtyRead::Failed(error) => {
+                    warn!("PTY output ended with a read error: {error}");
+                    output_finished = true;
+                    break;
+                }
+            };
             trace!("Read {n} bytes from PTY");
             tee_read(&buf[..n]);
 
