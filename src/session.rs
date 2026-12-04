@@ -5,6 +5,7 @@
 //! thread, and an [`InputEndpoint`], owned by the window thread. Both new
 //! windows and new tabs use this setup.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,13 +31,15 @@ use crate::window_host::Tab;
 use crate::window_host::TabId;
 use crate::window_host::WindowMessage;
 
+pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
+
 pub(crate) fn next_tab_id() -> TabId {
     static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(0);
     TabId(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Everything that differs between one session and the next.
-pub(crate) struct SessionRequest {
+pub(crate) struct SessionRequest<'a> {
     pub(crate) id: TabId,
     /// Terminal grid width in cells.
     pub(crate) cols: u32,
@@ -48,6 +51,8 @@ pub(crate) struct SessionRequest {
     pub(crate) cwd: Option<PathBuf>,
     /// Program to run in place of the user's shell, from the command line.
     pub(crate) command: Option<Vec<String>>,
+    /// Launcher's environment for a window opened by another term41 process.
+    pub(crate) environment: Option<&'a [(OsString, OsString)]>,
     pub(crate) window_sync_epoch: u64,
     /// Invoked from the terminal thread when output arrives, so the startup
     /// presenter can redraw before the GPU renderer exists.
@@ -65,7 +70,7 @@ pub(crate) struct Session {
 
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
 pub(crate) fn spawn_session(
-    request: SessionRequest,
+    request: SessionRequest<'_>,
     config: &Config,
     fonts: &FontSystem,
     render_thread_handle: Arc<OnceLock<Thread>>,
@@ -79,6 +84,7 @@ pub(crate) fn spawn_session(
         scrollback_lines,
         cwd,
         command,
+        environment,
         window_sync_epoch,
         startup_redraw,
     } = request;
@@ -112,6 +118,7 @@ pub(crate) fn spawn_session(
             cell_height,
             Some(term_features),
             command,
+            environment,
             config.shell_integration.hooks || config.command_editor.enabled,
             cwd,
             terminal_thread.thread_handle.clone(),

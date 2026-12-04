@@ -6,6 +6,7 @@
 //! read/write/control handles, and pumps output into a bounded ring buffer so
 //! huge bursts of PTY output cannot grow memory without limit.
 
+use std::ffi::OsString;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -107,6 +108,8 @@ impl Pty {
     ///
     /// When `command` is `Some`, the first element is the program and the rest
     /// are its arguments; otherwise the user's default shell is launched.
+    /// When `environment` is `Some`, use those variables instead of inheriting
+    /// this process's environment, before applying terminal and hook settings.
     ///
     /// `data_thread` is the thread that consumes PTY output (the terminal
     /// thread). The PTY pump thread unparks it when new data arrives.
@@ -121,6 +124,7 @@ impl Pty {
         cell_height: u32,
         term_features: Option<String>,
         command: Option<Vec<String>>,
+        environment: Option<&[(OsString, OsString)]>,
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         data_thread: Arc<OnceLock<Thread>>,
@@ -137,7 +141,7 @@ impl Pty {
             .openpty(pty_size(cols, rows, cell_width, cell_height))
             .map_err(io::Error::other)?;
 
-        let (mut cmd, hooks) = shell_command(command, shell_hooks)?;
+        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment)?;
         cmd.env("TERM", "xterm-256color");
         // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
         // output on a hardcoded allowlist (viu, chafa, rich, etc.) emit the
@@ -149,13 +153,13 @@ impl Pty {
         if let Some(features) = term_features {
             cmd.env("TERM_FEATURES", features);
         }
-        match cwd {
-            Some(dir) => cmd.cwd(dir),
-            None => {
-                if let Ok(dir) = std::env::current_dir() {
-                    cmd.cwd(dir);
-                }
-            }
+        // A forwarded launch with no cwd must not pick up the master's cwd.
+        if let Some(dir) = cwd {
+            cmd.cwd(dir);
+        } else if environment.is_none()
+            && let Ok(dir) = std::env::current_dir()
+        {
+            cmd.cwd(dir);
         }
 
         let mut child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
@@ -263,15 +267,47 @@ fn pty_size(
 fn shell_command(
     command: Option<Vec<String>>,
     shell_hooks: bool,
+    environment: Option<&[(OsString, OsString)]>,
 ) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
-    match command {
-        Some(argv) if !argv.is_empty() => Ok((command_builder(argv), None)),
-        _ if shell_hooks => hooked_default_shell_command(),
+    let explicit_command = command.filter(|argv| !argv.is_empty());
+    let use_hooks = shell_hooks && explicit_command.is_none();
+    let mut builder = match explicit_command {
+        Some(argv) => command_builder(argv),
         // new_default_prog resolves to $SHELL (or the passwd entry) on
         // Unix and to %ComSpec%/cmd.exe on Windows, and arranges login-shell
         // argv0 semantics where applicable.
-        _ => Ok((CommandBuilder::new_default_prog(), None)),
+        None => CommandBuilder::new_default_prog(),
+    };
+    if let Some(environment) = environment {
+        builder.env_clear();
+        for (key, value) in environment {
+            builder.env(key, value);
+        }
     }
+    let hooks = if use_hooks {
+        let detection = match environment {
+            Some(_) => hooks41::detect_shell_path(
+                builder
+                    .get_env("SHELL")
+                    .or_else(|| builder.get_env("ComSpec")),
+            ),
+            None => hooks41::detect_current_shell(),
+        };
+        hooks41::install_shell_hooks(detection)
+            .map_err(|error| io::Error::other(error.to_string()))?
+    } else {
+        None
+    };
+    if let Some(hooks) = &hooks {
+        let command = hooks.command();
+        let argv = builder.get_argv_mut();
+        argv.push(command.program.clone());
+        argv.extend(command.args.iter().cloned());
+        for (key, value) in &command.env {
+            builder.env(key, value);
+        }
+    }
+    Ok((builder, hooks))
 }
 
 fn command_builder(argv: Vec<String>) -> CommandBuilder {
@@ -280,21 +316,6 @@ fn command_builder(argv: Vec<String>) -> CommandBuilder {
     let mut builder = CommandBuilder::new(program);
     builder.args(iter);
     builder
-}
-
-fn hooked_default_shell_command() -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
-    let Some(hooks) = hooks41::install_current_shell_hooks()
-        .map_err(|error| io::Error::other(error.to_string()))?
-    else {
-        return Ok((CommandBuilder::new_default_prog(), None));
-    };
-
-    let mut builder = CommandBuilder::new(&hooks.command().program);
-    builder.args(&hooks.command().args);
-    for (key, value) in &hooks.command().env {
-        builder.env(key, value);
-    }
-    Ok((builder, Some(hooks)))
 }
 
 impl Drop for Pty {
@@ -377,7 +398,7 @@ mod tests {
 
     #[test]
     fn default_shell_without_hooks_uses_portable_default_program() {
-        let (builder, hooks) = shell_command(None, false).unwrap();
+        let (builder, hooks) = shell_command(None, false, None).unwrap();
 
         assert!(builder.is_default_prog());
         assert!(hooks.is_none());
@@ -385,8 +406,12 @@ mod tests {
 
     #[test]
     fn explicit_command_ignores_shell_hooks_flag() {
-        let (builder, hooks) =
-            shell_command(Some(vec!["echo".to_owned(), "hello".to_owned()]), true).unwrap();
+        let (builder, hooks) = shell_command(
+            Some(vec!["echo".to_owned(), "hello".to_owned()]),
+            true,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             builder.get_argv(),
@@ -421,6 +446,7 @@ mod tests {
             16,
             None,
             Some(["/bin/sh", "-c", "exit 0"].map(String::from).into()),
+            None,
             false,
             None,
             Arc::new(OnceLock::new()),
@@ -506,6 +532,7 @@ mod tests {
             16,
             None,
             Some(["/bin/sh", "-c", "read -r line"].map(String::from).into()),
+            None,
             false,
             None,
             Arc::new(OnceLock::new()),

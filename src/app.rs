@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::io;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::path::PathBuf;
@@ -31,10 +32,16 @@ use crate::INITIAL_ROWS;
 use crate::command_catalog::CommandCatalog;
 use crate::history_runtime;
 use crate::history_runtime::HistoryWriter;
+use crate::instance::Launch;
+use crate::instance::LaunchId;
+use crate::instance::LaunchReply;
+use crate::instance::Master;
+use crate::instance::Server;
 use crate::renderer::RenderEvent;
 use crate::renderer::RenderHost;
 use crate::renderer::compute_gutter_width;
 use crate::session;
+use crate::session::LaunchEnvironment;
 use crate::unpark_thread_if_started;
 use crate::window_host::CommandRuntime;
 use crate::window_host::InputRuntime;
@@ -52,6 +59,7 @@ use crate::window_host::create_window;
 const EVENT_QUEUE_SIZE: usize = 4096;
 
 pub(crate) enum AppEvent {
+    Launch(LaunchId, Launch),
     Window(WindowAddress, WindowMessage),
     ConfigChanged,
     LogToast(String),
@@ -82,6 +90,7 @@ impl WindowProxy {
 }
 
 struct AppHost {
+    server: Server,
     proxy: EventLoopProxy<AppEvent>,
     windows: HashMap<WindowId, WindowHost>,
     running_renderers: HashSet<WindowAddress>,
@@ -97,13 +106,20 @@ struct AppHost {
 pub(crate) fn run(
     command: Option<Vec<String>>,
     start_time: Instant,
-) -> ExitCode {
+    master: &Master,
+) -> io::Result<ExitCode> {
     let event_loop = tracing::debug_span!("create_event_loop").in_scope(|| {
         EventLoop::with_user_event()
             .build()
             .expect("create event loop")
     });
     let proxy = event_loop.create_proxy();
+    let launch_proxy = proxy.clone();
+    let server = master.listen(move |id, launch| {
+        launch_proxy
+            .send_event(AppEvent::Launch(id, launch))
+            .is_ok()
+    })?;
     crate::install_log_toast_forwarder(proxy.clone());
     let config_proxy = proxy.clone();
     config41::init_config(move || {
@@ -125,6 +141,7 @@ pub(crate) fn run(
         .clone()
         .and_then(history_runtime::spawn_history_writer);
     let mut host = AppHost {
+        server,
         proxy,
         windows: HashMap::new(),
         running_renderers: HashSet::new(),
@@ -137,7 +154,7 @@ pub(crate) fn run(
         exit_status: ExitCode::SUCCESS,
     };
     event_loop.run_app(&mut host).expect("run event loop");
-    host.exit_status
+    Ok(host.exit_status)
 }
 
 impl AppHost {
@@ -146,13 +163,9 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         cwd: Option<PathBuf>,
         command: Option<Vec<String>>,
+        environment: Option<LaunchEnvironment>,
         start_time: Instant,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(dir) = cwd.as_ref()
-            && !dir.is_dir()
-        {
-            return Err(format!("no such directory: {}", dir.display()).into());
-        }
         let config = config41::config();
         let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
             FontSystem::new(
@@ -193,6 +206,7 @@ impl AppHost {
                 scrollback_lines: config.scrollback_lines,
                 cwd: cwd.clone(),
                 command,
+                environment: environment.as_deref(),
                 window_sync_epoch: 0,
                 startup_redraw: Some(Box::new(move || {
                     redraw_proxy.send_event(WindowMessage::RequestStartupRedraw);
@@ -235,6 +249,7 @@ impl AppHost {
                 active_tab: Some(tab_id),
                 window_hidden: false,
                 launch_directory: cwd.clone(),
+                launch_environment: environment.clone(),
             },
             command: CommandRuntime {
                 catalog: CommandCatalog::from_config(&config.command_editor),
@@ -291,6 +306,7 @@ impl AppHost {
                         render_thread_handle,
                         tab_id,
                         cwd,
+                        environment,
                     );
                     renderer.run(window, display, startup_release_rx, start_time)
                 }))
@@ -304,7 +320,6 @@ impl AppHost {
 
     fn close_window(
         &mut self,
-        event_loop: &ActiveEventLoop,
         id: WindowId,
         result: Result<(), &'static str>,
     ) {
@@ -320,9 +335,6 @@ impl AppHost {
             warn!("window closed: {error}");
             self.exit_status = ExitCode::FAILURE;
         }
-        if self.running_renderers.is_empty() {
-            event_loop.exit();
-        }
     }
 }
 
@@ -332,17 +344,16 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event_loop: &ActiveEventLoop,
     ) {
         if let Some(command) = self.initial_command.take()
-            && let Err(error) = self.open_window(event_loop, None, command, self.start_time)
+            && let Err(error) = self.open_window(event_loop, None, command, None, self.start_time)
         {
             error!("failed to open initial window: {error}");
             self.exit_status = ExitCode::FAILURE;
-            event_loop.exit();
         }
     }
 
     fn window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        _event_loop: &ActiveEventLoop,
         id: WindowId,
         event: WindowEvent,
     ) {
@@ -352,7 +363,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         match event {
             WindowEvent::Focused(true) => self.last_focused = Some(id),
             WindowEvent::Destroyed => {
-                self.close_window(event_loop, id, Ok(()));
+                self.close_window(id, Ok(()));
                 return;
             }
             _ => {}
@@ -366,6 +377,30 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event: AppEvent,
     ) {
         match event {
+            AppEvent::Launch(id, launch) => {
+                let cwd = launch.cwd.map(PathBuf::from).filter(|dir| dir.is_dir());
+                #[cfg(windows)]
+                let cwd = cwd.or_else(|| {
+                    launch
+                        .environment
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("USERPROFILE"))
+                        .map(|(_, value)| PathBuf::from(value))
+                        .filter(|dir| dir.is_dir())
+                        .or_else(dirs::home_dir)
+                });
+                let reply = match self.open_window(
+                    event_loop,
+                    cwd,
+                    launch.command,
+                    Some(launch.environment.into()),
+                    Instant::now(),
+                ) {
+                    Ok(()) => LaunchReply::Opened,
+                    Err(error) => LaunchReply::Failed(error.to_string()),
+                };
+                self.server.complete(id, reply);
+            }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
                 if !self.running_renderers.remove(&address) {
                     return;
@@ -377,9 +412,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     .get(&address.id)
                     .is_some_and(|host| host.render.event_proxy.address == address)
                 {
-                    self.close_window(event_loop, address.id, result);
-                } else if self.running_renderers.is_empty() {
-                    event_loop.exit();
+                    self.close_window(address.id, result);
                 }
             }
             AppEvent::Window(address, message) => {
@@ -393,14 +426,25 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 };
                 match message {
                     WindowMessage::OpenWindow(cwd) => {
-                        if let Err(error) = self.open_window(event_loop, cwd, None, Instant::now())
+                        if let Some(dir) = cwd.as_ref()
+                            && !dir.is_dir()
+                        {
+                            warn!(
+                                "failed to open new window: no such directory: {}",
+                                dir.display()
+                            );
+                            return;
+                        }
+                        let environment = host.input.launch_environment.clone();
+                        if let Err(error) =
+                            self.open_window(event_loop, cwd, None, environment, Instant::now())
                         {
                             warn!("failed to open new window: {error}");
                         }
                     }
                     message => {
                         if let Err(error) = host.handle_message(message) {
-                            self.close_window(event_loop, id, Err(error));
+                            self.close_window(id, Err(error));
                         }
                     }
                 }
@@ -430,6 +474,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
+        if self.initial_command.is_none()
+            && self.running_renderers.is_empty()
+            && self.server.close_if_idle()
+        {
+            event_loop.exit();
+            return;
+        }
         let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }

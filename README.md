@@ -487,10 +487,15 @@ Notes:
   Shell-integration jump actions include `JumpToPreviousFailed`, `JumpToPreviousCommand`, and
   `JumpToPreviousSuccessful`.
 
+- Running `term41` again opens a window in the running term41 process. The shell or command in that
+  window uses the launcher's working directory and environment. The launcher returns once the master
+  opens the window. To start using a newly installed version, close all existing term41 windows and
+  then launch it again.
+
 - Use `Ctrl+Shift+N` or choose `Open new window` in the command palette to start a new shell in a
-  separate window in the same term41 process. Closing a window closes only its tabs. Term41 exits
-  when the last window closes. The keybinding action is `OpenWindow`; `OpenNewWindow` still works in
-  existing configs.
+  separate window. Closing a window closes only its tabs. Term41 exits after the last window closes
+  unless another launch is already waiting to open a window. The keybinding action is `OpenWindow`;
+  `OpenNewWindow` still works in existing configs.
 
 - `strict_altscreen_scrollback = true` restores a zero-scrollback alternate screen.
 

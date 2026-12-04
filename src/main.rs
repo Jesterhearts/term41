@@ -4,6 +4,7 @@
 mod app;
 mod command_catalog;
 mod history_runtime;
+mod instance;
 mod output_recording;
 mod perf_ctrl_c;
 mod renderer;
@@ -357,6 +358,24 @@ fn main() -> ExitCode {
         .with(LogToastLayer)
         .init();
 
+    let result = run_launch(start_time);
+    result.unwrap_or_else(|error| {
+        error!("failed to launch term41: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+fn run_launch(start_time: Instant) -> std::io::Result<ExitCode> {
+    let launch = instance::Launch {
+        cwd: std::env::current_dir().ok().map(PathBuf::into_os_string),
+        command: parse_command_args(),
+        environment: std::env::vars_os().collect(),
+    };
+    let master = match instance::elect(&launch)? {
+        instance::Election::Master(master) => master,
+        instance::Election::Forwarded => return Ok(ExitCode::SUCCESS),
+    };
+
     #[cfg(feature = "deadlock-detection")]
     {
         use parking_lot::deadlock;
@@ -381,7 +400,7 @@ fn main() -> ExitCode {
         });
     }
 
-    app::run(parse_command_args(), start_time)
+    app::run(launch.command, start_time, &master)
 }
 
 fn resolve_command_palette_working_directory(

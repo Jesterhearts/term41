@@ -4560,6 +4560,7 @@ dependencies = [
  "flate2",
  "font41",
  "fontdb",
+ "getrandom 0.4.3",
  "harfrust",
  "history41",
  "hooks41",
@@ -4576,7 +4577,9 @@ dependencies = [
  "renderer-hw41",
  "renderer-sw41",
  "renderer41",
+ "rustix 1.1.6",
  "serde",
+ "serde_json",
  "shellhist41",
  "smol_str 0.3.7",
  "terminal41",
@@ -4586,6 +4589,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "vtepp",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

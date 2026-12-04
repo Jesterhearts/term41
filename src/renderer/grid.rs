@@ -122,6 +122,7 @@ mod tests {
                     .map(String::from)
                     .into(),
             ),
+            None,
             false,
             None,
             terminal_thread.thread_handle.clone(),

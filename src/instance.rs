@@ -1,0 +1,619 @@
+//! Elect one window host and forward launches to it.
+
+#[cfg(windows)]
+mod windows;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::fs::File;
+use std::fs::TryLockError;
+use std::io;
+use std::io::Read;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::net::Shutdown;
+use std::net::SocketAddr;
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const PROOF_TIMEOUT: Duration = Duration::from_millis(500);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const ELECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+const TOKEN_BYTES: usize = 16;
+const MAX_CONNECTIONS: usize = 128;
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Launch {
+    pub(crate) cwd: Option<OsString>,
+    pub(crate) command: Option<Vec<String>>,
+    pub(crate) environment: Vec<(OsString, OsString)>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum LaunchReply {
+    Opened,
+    Failed(String),
+    Retry,
+}
+
+pub(crate) enum Election {
+    Master(Master),
+    Forwarded,
+}
+
+pub(crate) struct Master {
+    endpoint_path: PathBuf,
+    // All contenders must open the same file, even across master generations.
+    _lock: File,
+    _dir: PrivateDir,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct LaunchId(u64);
+
+#[derive(Default)]
+struct Admission {
+    closed: bool,
+    next_id: u64,
+    pending: HashMap<LaunchId, mpsc::SyncSender<LaunchReply>>,
+}
+
+pub(crate) struct Server {
+    addr: SocketAddr,
+    admission: Arc<Mutex<Admission>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+struct ClientWorker {
+    thread: thread::JoinHandle<()>,
+    unverified: Weak<Mutex<Option<TcpStream>>>,
+}
+
+pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
+    let root = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .ok_or_else(|| io::Error::other("no term41 runtime directory"))?;
+    elect_in(&root.join("term41-instance"), launch)
+}
+
+fn elect_in(
+    dir: &Path,
+    launch: &Launch,
+) -> io::Result<Election> {
+    let private_dir = create_private_dir(dir)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("master.lock"))?;
+    let endpoint_path = dir.join("endpoint-v1");
+    let deadline = Instant::now() + ELECTION_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                return Ok(Election::Master(Master {
+                    endpoint_path,
+                    _lock: lock,
+                    _dir: private_dir,
+                }));
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        if let Ok(mut stream) = connect(&endpoint_path) {
+            write_frame(&mut stream, launch, MAX_REQUEST_BYTES)?;
+            // After authentication, only an explicit rejection is safe to
+            // retry. A lost reply could mean the requested command already ran.
+            let reply =
+                read_frame(&mut stream, MAX_REPLY_BYTES, REPLY_TIMEOUT).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("term41 master did not confirm the launch: {error}"),
+                    )
+                })?;
+            match reply {
+                LaunchReply::Opened => return Ok(Election::Forwarded),
+                LaunchReply::Failed(error) => return Err(io::Error::other(error)),
+                LaunchReply::Retry => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("timed out waiting for the term41 master"));
+        }
+        thread::sleep(RETRY_INTERVAL);
+    }
+}
+
+#[cfg(windows)]
+use windows::PrivateDir;
+#[cfg(windows)]
+use windows::create_private_dir;
+
+#[cfg(unix)]
+struct PrivateDir;
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<PrivateDir> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(dir)?;
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::other(format!(
+            "term41 runtime directory is not private: {}",
+            dir.display()
+        )));
+    }
+    Ok(PrivateDir)
+}
+
+impl Master {
+    pub(crate) fn listen(
+        &self,
+        notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Server> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addr = listener.local_addr()?;
+        // Each side proves it read the private endpoint file. An old port
+        // can be reused by an unrelated process after a master crashes.
+        let mut endpoint = [0; 2 + 2 * TOKEN_BYTES];
+        endpoint[..2].copy_from_slice(&addr.port().to_be_bytes());
+        getrandom::fill(&mut endpoint[2..]).map_err(|error| io::Error::other(error.to_string()))?;
+        let client_token = endpoint[2..2 + TOKEN_BYTES].try_into().unwrap();
+        let server_token = endpoint[2 + TOKEN_BYTES..].try_into().unwrap();
+        let admission = Arc::new(Mutex::new(Admission::default()));
+        let worker_admission = admission.clone();
+        let worker = thread::Builder::new()
+            .name("instance-listener".into())
+            .spawn(move || {
+                serve(
+                    listener,
+                    client_token,
+                    server_token,
+                    worker_admission,
+                    notify,
+                )
+            })?;
+        let server = Server {
+            addr,
+            admission,
+            worker: Some(worker),
+        };
+        match fs::remove_file(&self.endpoint_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        File::create_new(&self.endpoint_path)?.write_all(&endpoint)?;
+        Ok(server)
+    }
+}
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.endpoint_path);
+    }
+}
+
+fn connect(path: &Path) -> io::Result<TcpStream> {
+    let endpoint: [u8; 2 + 2 * TOKEN_BYTES] = fs::read(path)?
+        .try_into()
+        .map_err(|_| io::Error::other("incomplete term41 endpoint"))?;
+    let port = u16::from_be_bytes([endpoint[0], endpoint[1]]);
+    let mut stream =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), CONNECT_TIMEOUT)?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.write_all(&endpoint[2..2 + TOKEN_BYTES])?;
+    let mut proof = [0; TOKEN_BYTES];
+    read_before(&mut stream, &mut proof, Instant::now() + HANDSHAKE_TIMEOUT)?;
+    if proof != endpoint[2 + TOKEN_BYTES..] {
+        return Err(io::Error::other("unrecognized term41 master"));
+    }
+    Ok(stream)
+}
+
+fn serve(
+    listener: TcpListener,
+    client_token: [u8; TOKEN_BYTES],
+    server_token: [u8; TOKEN_BYTES],
+    admission: Arc<Mutex<Admission>>,
+    notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+) {
+    let notify = Arc::new(notify);
+    let mut workers: Vec<ClientWorker> = Vec::new();
+    for connection in listener.incoming() {
+        if admission.lock().closed {
+            break;
+        }
+        match connection {
+            Ok(stream) => {
+                workers.retain(|worker| !worker.thread.is_finished());
+                if workers.len() == MAX_CONNECTIONS && !cancel_unverified_client(&mut workers) {
+                    continue;
+                }
+                // Neither an incomplete handshake nor a pending GUI reply
+                // should hold up accepting the next client.
+                let admission = admission.clone();
+                let notify = notify.clone();
+                let Ok(cancel_handle) = stream.try_clone() else {
+                    continue;
+                };
+                let proof = Arc::new(Mutex::new(Some(cancel_handle)));
+                let unverified = Arc::downgrade(&proof);
+                if let Ok(thread) =
+                    thread::Builder::new()
+                        .name("instance-client".into())
+                        .spawn(move || {
+                            let _ = serve_launch(
+                                stream,
+                                &client_token,
+                                &server_token,
+                                &proof,
+                                &admission,
+                                &*notify,
+                            );
+                        })
+                {
+                    workers.push(ClientWorker { thread, unverified });
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => {
+                warn!("term41 listener stopped: {error}");
+                break;
+            }
+        }
+    }
+    drop(listener);
+    for worker in workers {
+        let _ = worker.thread.join();
+    }
+}
+
+fn cancel_unverified_client(workers: &mut Vec<ClientWorker>) -> bool {
+    // Give a new client a slot even if unverified sockets fill the limit.
+    // A peer that already proved it can read the endpoint file keeps its slot.
+    let candidate = workers.iter().enumerate().find_map(|(index, worker)| {
+        let proof = worker.unverified.upgrade()?;
+        let stream = proof.lock().take()?;
+        Some((index, stream))
+    });
+    let Some((index, stream)) = candidate else {
+        return false;
+    };
+    let _ = stream.shutdown(Shutdown::Both);
+    let _ = workers.remove(index).thread.join();
+    true
+}
+
+fn serve_launch(
+    mut stream: TcpStream,
+    client_token: &[u8; TOKEN_BYTES],
+    server_token: &[u8; TOKEN_BYTES],
+    unverified: &Mutex<Option<TcpStream>>,
+    admission: &Mutex<Admission>,
+    notify: &impl Fn(LaunchId, Launch) -> bool,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut proof = [0; TOKEN_BYTES];
+    read_before(&mut stream, &mut proof, Instant::now() + PROOF_TIMEOUT)?;
+    if &proof != client_token || unverified.lock().take().is_none() {
+        return Ok(());
+    }
+    stream.write_all(server_token)?;
+    let launch = read_frame(&mut stream, MAX_REQUEST_BYTES, HANDSHAKE_TIMEOUT)?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    {
+        // Shutdown and accepting a request must have a single order. Once
+        // queued, the event loop stays alive until it handles the request.
+        let mut state = admission.lock();
+        if state.closed {
+            drop(state);
+            return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
+        }
+        let id = LaunchId(state.next_id);
+        state.next_id += 1;
+        state.pending.insert(id, reply_tx);
+        if !notify(id, launch) {
+            state.pending.remove(&id);
+            state.closed = true;
+            drop(state);
+            return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
+        }
+    }
+    let reply = reply_rx
+        .recv()
+        .map_err(|_| io::Error::other("term41 stopped during launch"))?;
+    write_frame(&mut stream, &reply, MAX_REPLY_BYTES)
+}
+
+impl Server {
+    pub(crate) fn complete(
+        &self,
+        id: LaunchId,
+        reply: LaunchReply,
+    ) {
+        let Some(sender) = self.admission.lock().pending.remove(&id) else {
+            warn!("launch event without a pending request");
+            return;
+        };
+        let _ = sender.send(reply);
+    }
+
+    pub(crate) fn close_if_idle(&self) -> bool {
+        let mut admission = self.admission.lock();
+        if !admission.pending.is_empty() {
+            return false;
+        }
+        admission.closed = true;
+        true
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        {
+            let mut admission = self.admission.lock();
+            admission.closed = true;
+            admission.pending.clear();
+        }
+        // Wake a listener blocked in accept. If the backlog is full, an
+        // already queued connection will wake it instead.
+        let _ = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn write_frame(
+    stream: &mut TcpStream,
+    value: &impl Serialize,
+    limit: usize,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other("term41 message too large"));
+    }
+    // Send the size and body together to avoid a delayed ACK on small writes.
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&bytes);
+    stream.write_all(&frame)
+}
+
+fn read_frame<T: DeserializeOwned>(
+    stream: &mut TcpStream,
+    limit: usize,
+    timeout: Duration,
+) -> io::Result<T> {
+    let deadline = Instant::now() + timeout;
+    let mut size = [0; 4];
+    read_before(stream, &mut size, deadline)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > limit {
+        return Err(io::Error::other("term41 message too large"));
+    }
+    let mut bytes = vec![0; size];
+    read_before(stream, &mut bytes, deadline)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn read_before(
+    stream: &mut TcpStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+
+    use super::*;
+
+    pub(super) struct TestDir(pub(super) PathBuf);
+
+    impl TestDir {
+        pub(super) fn new() -> Self {
+            let dir = Self::unused_path();
+            create_private_dir(&dir.0).unwrap();
+            dir
+        }
+
+        pub(super) fn unused_path() -> Self {
+            let mut random = [0; 8];
+            getrandom::fill(&mut random).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "term41-instance-test-{:016x}",
+                u64::from_ne_bytes(random)
+            ));
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn launch(id: usize) -> Launch {
+        Launch {
+            cwd: Some(OsString::from(format!("directory {id}"))),
+            command: Some(vec![format!("command {id}"), String::new()]),
+            environment: vec![("TERM41_TEST".into(), id.to_string().into())],
+        }
+    }
+
+    #[test]
+    fn concurrent_cold_launches_elect_one_master_and_forward_each_request() {
+        let count = 8;
+        let dir = TestDir::new();
+        let barrier = Barrier::new(count);
+        let (master_tx, master_rx) = mpsc::channel();
+        let (launch_tx, launch_rx) = mpsc::channel();
+        let (server, master) = thread::scope(|scope| {
+            for id in 0..count {
+                let master_tx = master_tx.clone();
+                let barrier = &barrier;
+                let dir = &dir.0;
+                scope.spawn(move || {
+                    barrier.wait();
+                    if let Election::Master(master) = elect_in(dir, &launch(id)).unwrap() {
+                        assert!(master_tx.send((id, master)).is_ok());
+                    }
+                });
+            }
+            let (master_id, master) = master_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            let server = master
+                .listen(move |id, launch| launch_tx.send((id, launch)).is_ok())
+                .unwrap();
+            let mut received = HashSet::from([master_id]);
+            for _ in 1..count {
+                let (launch_id, request) = launch_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
+                let id = request.environment[0].1.to_str().unwrap().parse().unwrap();
+                assert!(received.insert(id));
+                assert_eq!(request.cwd, launch(id).cwd);
+                assert_eq!(request.command, launch(id).command);
+                assert!(!server.close_if_idle());
+                server.complete(launch_id, LaunchReply::Opened);
+            }
+            // Keep the lock until every launcher has read its acknowledgement.
+            (server, master)
+        });
+        assert!(master_rx.try_recv().is_err());
+        drop(server);
+        drop(master);
+    }
+
+    #[test]
+    fn authenticated_launch_retries_when_last_window_shutdown_wins() {
+        let dir = TestDir::new();
+        let request = launch(0);
+        let Election::Master(master) = elect_in(&dir.0, &request).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let server = master
+            .listen(|_, _| panic!("launch admitted after shutdown"))
+            .unwrap();
+        let mut stream = connect(&master.endpoint_path).unwrap();
+        assert!(server.close_if_idle());
+        write_frame(&mut stream, &request, MAX_REQUEST_BYTES).unwrap();
+        assert!(matches!(
+            read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
+            LaunchReply::Retry
+        ));
+        drop(server);
+        drop(master);
+        assert!(matches!(
+            elect_in(&dir.0, &request).unwrap(),
+            Election::Master(_)
+        ));
+    }
+
+    #[test]
+    fn lost_reply_to_an_admitted_launch_does_not_retry() {
+        let dir = TestDir::new();
+        let request = launch(0);
+        let Election::Master(master) = elect_in(&dir.0, &request).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let (launch_tx, launch_rx) = mpsc::channel();
+        let server = master
+            .listen(move |_, launch| launch_tx.send(launch).is_ok())
+            .unwrap();
+        thread::scope(|scope| {
+            let launcher = scope.spawn(|| elect_in(&dir.0, &request));
+            launch_rx.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            drop(server);
+            drop(master);
+            let Err(error) = launcher.join().unwrap() else {
+                panic!("launcher retried after the master stopped during an admitted launch");
+            };
+            assert!(error.to_string().contains("did not confirm the launch"));
+        });
+    }
+
+    #[test]
+    fn stalled_client_and_pending_launch_do_not_block_new_requests() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let (launch_tx, launch_rx) = mpsc::channel();
+        let server = master
+            .listen(move |id, _| launch_tx.send(id).is_ok())
+            .unwrap();
+        let mut first = connect(&master.endpoint_path).unwrap();
+        write_frame(&mut first, &launch(1), MAX_REQUEST_BYTES).unwrap();
+        let first_id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
+
+        // Complete this handshake without sending a request, as if the client
+        // stalled.
+        let stalled = connect(&master.endpoint_path).unwrap();
+        let mut second = connect(&master.endpoint_path).unwrap();
+        write_frame(&mut second, &launch(2), MAX_REQUEST_BYTES).unwrap();
+        let second_id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT / 2).unwrap();
+        assert_ne!(first_id, second_id);
+        server.complete(second_id, LaunchReply::Opened);
+        assert!(!server.close_if_idle());
+        server.complete(first_id, LaunchReply::Failed("test failure".into()));
+        assert!(matches!(
+            read_frame(&mut second, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
+            LaunchReply::Opened
+        ));
+        assert!(matches!(
+            read_frame(&mut first, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
+            LaunchReply::Failed(error) if error == "test failure"
+        ));
+        drop(stalled);
+        assert!(server.close_if_idle());
+    }
+}

@@ -1,0 +1,272 @@
+use std::ffi::c_void;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::OwnedHandle;
+use std::path::Path;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
+use windows_sys::Win32::Security::ACE_HEADER;
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
+use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
+use windows_sys::Win32::Security::CONTAINER_INHERIT_ACE;
+use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::EqualSid;
+use windows_sys::Win32::Security::GetAce;
+use windows_sys::Win32::Security::GetSecurityDescriptorControl;
+use windows_sys::Win32::Security::GetTokenInformation;
+use windows_sys::Win32::Security::OBJECT_INHERIT_ACE;
+use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::PSID;
+use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::TOKEN_QUERY;
+use windows_sys::Win32::Security::TOKEN_USER;
+use windows_sys::Win32::Security::TokenUser;
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+pub(super) type PrivateDir = File;
+
+struct LocalAllocation(*mut c_void);
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        // SAFETY: These Windows APIs allocate their output with LocalAlloc.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+pub(super) fn create_private_dir(path: &Path) -> io::Result<PrivateDir> {
+    let token = query_user_token()?;
+    // SAFETY: The aligned buffer contains a TOKEN_USER and keeps its SID live.
+    let sid = unsafe { (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    create_directory(path, sid)?;
+    // Deny delete sharing so the validated directory cannot be replaced while
+    // in use. Open the reparse point itself so a junction cannot redirect
+    // validation.
+    let dir = OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !is_private(&dir, sid)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "term41 runtime directory is not private: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(dir)
+}
+
+fn query_user_token() -> io::Result<Vec<usize>> {
+    let mut handle = ptr::null_mut();
+    // SAFETY: Windows writes an owned token handle on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken transferred ownership of the handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut size = 0;
+    // SAFETY: A null buffer requests only the required byte count.
+    unsafe {
+        GetTokenInformation(
+            handle.as_raw_handle(),
+            TokenUser,
+            ptr::null_mut(),
+            0,
+            &mut size,
+        )
+    };
+    if (size as usize) < size_of::<TOKEN_USER>() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: The buffer has pointer alignment and the requested capacity.
+    if unsafe {
+        GetTokenInformation(
+            handle.as_raw_handle(),
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buffer)
+}
+
+fn create_directory(
+    path: &Path,
+    sid: PSID,
+) -> io::Result<()> {
+    let mut sid_string = ptr::null_mut();
+    // SAFETY: The token buffer containing sid is live throughout this call.
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sid_allocation = LocalAllocation(sid_string.cast());
+    // SAFETY: Windows returns a null-terminated SID on success.
+    let mut length = 0;
+    while unsafe { *sid_string.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: length counts readable code units before the terminator.
+    let sid = unsafe { std::slice::from_raw_parts(sid_string, length) };
+    let descriptor: Vec<u16> = "O:"
+        .encode_utf16()
+        .chain(sid.iter().copied())
+        .chain("D:P(A;OICI;FA;;;".encode_utf16())
+        .chain(sid.iter().copied())
+        .chain([u16::from(b')'), 0])
+        .collect();
+    drop(sid_allocation);
+    create_directory_with_descriptor(path, &descriptor)
+}
+
+fn create_directory_with_descriptor(
+    path: &Path,
+    descriptor: &[u16],
+) -> io::Result<()> {
+    if descriptor.last() != Some(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut security = ptr::null_mut();
+    // SAFETY: The descriptor is null-terminated and security is an output
+    // pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor.as_ptr(),
+            SDDL_REVISION_1,
+            &mut security,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let security = LocalAllocation(security);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.0,
+        bInheritHandle: 0,
+    };
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    path.push(0);
+    // SAFETY: The terminated path and descriptor stay live until the call
+    // returns.
+    if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn is_private(
+    dir: &File,
+    user: PSID,
+) -> io::Result<bool> {
+    let mut owner = ptr::null_mut();
+    let mut acl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: The directory handle and output pointers are valid. The returned
+    // allocation owns the owner SID and ACL.
+    let status = unsafe {
+        GetSecurityInfo(
+            dir.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut acl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let descriptor = LocalAllocation(descriptor);
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: The descriptor owns the owner and DACL during these checks.
+    // Check the ACE type before reading its variable-length access entry.
+    unsafe {
+        if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if owner.is_null()
+            || EqualSid(owner, user) == 0
+            || control & SE_DACL_PROTECTED == 0
+            || acl.is_null()
+            || (*acl).AceCount != 1
+        {
+            return Ok(false);
+        }
+        let mut entry = ptr::null_mut();
+        if GetAce(acl, 0, &mut entry) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = &*entry.cast::<ACE_HEADER>();
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || u32::from(header.AceFlags) != OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        {
+            return Ok(false);
+        }
+        let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+        Ok((*entry).Mask == FILE_ALL_ACCESS
+            && EqualSid(ptr::addr_of_mut!((*entry).SidStart).cast(), user) != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instance::tests::TestDir;
+
+    #[test]
+    fn rejects_an_existing_directory_that_grants_everyone_access() {
+        let scratch = TestDir::unused_path();
+        let descriptor: Vec<u16> = "D:P(A;OICI;FA;;;WD)".encode_utf16().chain([0]).collect();
+        create_directory_with_descriptor(&scratch.0, &descriptor).unwrap();
+        let error = create_private_dir(&scratch.0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("not private"));
+    }
+}
