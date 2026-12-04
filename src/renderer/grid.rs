@@ -15,8 +15,7 @@ pub(crate) fn fit_startup_tab(
     let (cols, rows) = presenter.grid_dimensions(size);
     let needs_resize = {
         let mut terminal = tab.terminal.lock();
-        let needs_resize = terminal.viewport().cols != cols
-            || terminal41::view::total_rows(terminal.active(), terminal.viewport()) != rows
+        let needs_resize = !matches_grid(&terminal, cols, rows)
             || terminal.cell_width() != fonts.cell_width
             || terminal.cell_height() != fonts.cell_height;
         if !needs_resize {
@@ -42,8 +41,21 @@ pub(super) fn resize_tab_to_grid(
     if (terminal.cell_width(), terminal.cell_height()) != (cell_width, cell_height) {
         terminal.set_cell_dimensions(cell_width, cell_height);
     }
-    terminal.resize(cols, rows);
+    // A tab can catch up after a window resize without changing grid size.
+    // Preserve its scrolling margins and tab stops in that case.
+    if !matches_grid(&terminal, cols, rows) {
+        terminal.resize(cols, rows);
+    }
     finish_tab_resize(tab, &mut terminal);
+}
+
+fn matches_grid(
+    terminal: &Terminal,
+    cols: u32,
+    rows: u32,
+) -> bool {
+    let viewport = terminal.viewport();
+    viewport.cols == cols && terminal41::view::total_rows(terminal.active(), viewport) == rows
 }
 
 pub(super) fn update_terminal_cell_dimensions(
@@ -84,6 +96,7 @@ mod tests {
 
     use parking_lot::Mutex;
     use pty_pipe41::Pty;
+    use terminal41::TerminalProcessor;
     use terminal41::TerminalThread;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
@@ -93,7 +106,7 @@ mod tests {
     use crate::window_host::TabId;
 
     #[test]
-    fn resize_reports_reach_the_host_while_the_pty_is_idle() {
+    fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
         let id = TabId(0);
         let (child_exit_tx, _child_exit_rx) = mpsc::channel();
@@ -145,13 +158,27 @@ mod tests {
             b"\x1b[48;24;80;384;640t"
         );
 
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(&mut tab.terminal.lock(), b"\x1b[4;20r\x1b[5G\x1bH\x1b[?6h");
+        let move_to_bottom_and_tab = b"\x1b[99;1H\t\x1b[6n";
+
         let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 9;
         fonts.cell_height = 18;
+        resize_tab_to_grid(&tab, 80, 24, &fonts);
+        assert_eq!(
+            effects_rx.recv_timeout(timeout).unwrap(),
+            b"\x1b[48;24;80;432;720t"
+        );
+        let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
+        assert_eq!(effects.host_bytes, b"\x1b[20;5R");
+
         resize_tab_to_grid(&tab, 100, 30, &fonts);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;30;100;540;900t"
         );
+        let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
+        assert_eq!(effects.host_bytes, b"\x1b[30;9R");
     }
 }
