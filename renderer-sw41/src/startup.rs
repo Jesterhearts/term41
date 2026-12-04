@@ -85,7 +85,7 @@ type StartupGlyphKey = (usize, u16, u8, bool, Option<font41::DrcsGeometryClass>)
 struct CachedBackground {
     path: PathBuf,
     playback: BackgroundPlayback,
-    frame: Option<BackgroundFrame>,
+    frame: Option<Arc<BackgroundFrame>>,
     dim: f32,
 }
 
@@ -139,7 +139,8 @@ impl StartupPresenter {
         mut font_system: FontSystem,
         scale_factor: f64,
         gutter_enabled: bool,
-        background_path: Option<PathBuf>,
+        live_background: Option<(PathBuf, f32)>,
+        startup_snapshot: Option<PathBuf>,
         app_started: Instant,
     ) -> Option<Self> {
         let context = match Context::new(window.clone()) {
@@ -169,9 +170,21 @@ impl StartupPresenter {
             glyph_cache: HashMap::new(),
             drcs_glyphs: None,
             gutter_enabled,
-            background: background_path
-                .filter(|path| path.is_file())
-                .and_then(|path| load_cached_background(path, 1.0)),
+            background: live_background
+                .and_then(|(path, dim)| {
+                    let playback = BackgroundPlayback::subscribe(&path)?;
+                    Some(CachedBackground {
+                        path,
+                        playback,
+                        frame: None,
+                        dim: dim.clamp(0.0, 1.0),
+                    })
+                })
+                .or_else(|| {
+                    startup_snapshot
+                        .filter(|path| path.is_file())
+                        .and_then(|path| load_cached_background(path, 1.0, false))
+                }),
             bell_started: None,
             first_frame: true,
             terminal: TerminalFrameCache::default(),
@@ -234,7 +247,7 @@ impl StartupPresenter {
             background.dim = dim;
             return;
         }
-        self.background = path.and_then(|path| load_cached_background(path, dim));
+        self.background = path.and_then(|path| load_cached_background(path, dim, replace));
     }
 
     pub fn notify_bell(&mut self) {
@@ -1271,10 +1284,15 @@ fn paint_status_line_chrome(
 fn load_cached_background(
     path: PathBuf,
     dim: f32,
+    reload: bool,
 ) -> Option<CachedBackground> {
-    let playback = BackgroundPlayback::open(path.clone())
-        .inspect_err(|error| warn!("background image: cannot start decoder: {error}"))
-        .ok()?;
+    let playback = if reload {
+        BackgroundPlayback::reload(&path)
+    } else {
+        BackgroundPlayback::open(&path)
+    }
+    .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
+    .ok()?;
     Some(CachedBackground {
         path,
         playback,

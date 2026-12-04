@@ -54,6 +54,7 @@ use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::compute_gutter_width;
+use crate::renderer::effective_bg_path;
 use crate::unpark_thread_if_started;
 
 pub(crate) fn create_window(
@@ -280,6 +281,7 @@ impl WindowHost {
             fonts,
             scale_factor,
             config.gutter,
+            effective_bg_path(config).map(|path| (path, config.background_opacity)),
             startup_snapshot_path(),
             self.startup.start_time,
         );
