@@ -4,8 +4,12 @@ use std::io;
 
 mod frame;
 
+#[cfg(target_os = "linux")]
+pub mod local;
+
 pub use frame::MAX_FRAME_BYTES;
 pub use frame::read_frame;
+pub use frame::read_frame_with_limit;
 pub use frame::write_frame;
 
 include!(concat!(env!("OUT_DIR"), "/term41.rs"));

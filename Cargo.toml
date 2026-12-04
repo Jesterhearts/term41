@@ -21,6 +21,7 @@ members = [
   "renderer41",
   "selftest41",
   "shellhist41",
+  "term41d",
   "terminal41",
   "utils41",
   "vte-mode41",

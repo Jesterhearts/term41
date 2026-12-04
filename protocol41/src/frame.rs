@@ -14,6 +14,15 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// or a length outside the allowed range is an error. The caller must close
 /// the stream on error rather than attempt to resynchronize.
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Envelope>> {
+    read_frame_with_limit(reader, MAX_FRAME_BYTES)
+}
+
+/// Read a frame with a payload limit specific to the connection phase.
+/// The global [`MAX_FRAME_BYTES`] limit still applies.
+pub fn read_frame_with_limit(
+    reader: &mut impl Read,
+    max_payload: usize,
+) -> io::Result<Option<Envelope>> {
     let mut prefix = [0; 4];
     let mut remaining = prefix.as_mut_slice();
     while !remaining.is_empty() {
@@ -32,7 +41,7 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Envelope>> {
     }
 
     let len = u32::from_be_bytes(prefix) as usize;
-    if !(1..=MAX_FRAME_BYTES).contains(&len) {
+    if !(1..=max_payload.min(MAX_FRAME_BYTES)).contains(&len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Invalid frame length: {len} bytes"),
