@@ -20,17 +20,37 @@ pub enum TabBarHover {
 
 pub struct TabMenuItem {
     pub label: &'static str,
+    pub action: TabMenuAction,
+}
+
+#[derive(Clone, Copy)]
+pub enum TabMenuAction {
+    NewTab,
+    CloseTab,
+    CloseOtherTabs,
+    MoveTabToNewWindow,
 }
 
 pub const TAB_MENU_ITEMS: &[TabMenuItem] = &[
-    TabMenuItem { label: "New tab" },
-    TabMenuItem { label: "Close tab" },
+    TabMenuItem {
+        label: "New tab",
+        action: TabMenuAction::NewTab,
+    },
+    TabMenuItem {
+        label: "Close tab",
+        action: TabMenuAction::CloseTab,
+    },
     TabMenuItem {
         label: "Close others",
+        action: TabMenuAction::CloseOtherTabs,
+    },
+    TabMenuItem {
+        label: "Move Tab to New Window",
+        action: TabMenuAction::MoveTabToNewWindow,
     },
 ];
 
-pub const TAB_MENU_WIDTH_CELLS: f32 = 16.0;
+pub const TAB_MENU_WIDTH_CELLS: f32 = 24.0;
 
 /// The content and placement of a tab in the title bar.
 pub struct TabInfo<'a> {
@@ -39,6 +59,12 @@ pub struct TabInfo<'a> {
     pub activity: Option<&'a terminal41::TabActivity>,
     /// Left edge in window pixels while the pointer is dragging the tab.
     pub drag_left: Option<f32>,
+}
+
+/// A tab bar entry occupies one slot, including a reserved drop position.
+pub enum TabBarEntry<'a> {
+    Tab(TabInfo<'a>),
+    DropSlot,
 }
 
 /// State of the tab context popup while it is open.

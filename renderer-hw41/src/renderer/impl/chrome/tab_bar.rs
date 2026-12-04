@@ -14,7 +14,7 @@ use super::popup::push_card_item;
 pub(in crate::renderer::r#impl) fn render_tab_bar(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
-    tabs: &[TabInfo],
+    tabs: &[TabBarEntry],
     palette: &ColorPalette,
     new_tab_text: SmolStr,
     controls: &WindowControls,

@@ -109,7 +109,6 @@ mod tests {
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
         let id = TabId(0);
-        let (child_exit_tx, _child_exit_rx) = mpsc::channel();
         let (pty, _writer, reader) = Pty::spawn(
             id,
             80,
@@ -126,8 +125,7 @@ mod tests {
             false,
             None,
             terminal_thread.thread_handle.clone(),
-            Arc::new(OnceLock::new()),
-            child_exit_tx,
+            |_| {},
         )
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
@@ -139,15 +137,21 @@ mod tests {
             pty,
             window_sync_epoch: 0,
             terminal_thread,
+            route: Arc::new(crate::session::SessionRoute {
+                view: Mutex::new(crate::session::SessionView {
+                    renderer: Arc::new(OnceLock::new()),
+                    startup_redraw: None,
+                }),
+                exited: Default::default(),
+            }),
         };
         let (effects_tx, effects_rx) = mpsc::channel();
         tab.terminal_thread.spawn(
             "resize-test".into(),
             tab.terminal.clone(),
             reader,
-            Arc::new(OnceLock::new()),
             publisher,
-            None,
+            Box::new(|| {}),
             Box::new(|_| {}),
             Box::new(move |effects| {
                 let _ = effects_tx.send(effects.host_bytes);

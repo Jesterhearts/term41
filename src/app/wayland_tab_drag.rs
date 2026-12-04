@@ -1,0 +1,638 @@
+//! Wayland has no window positions in a shared coordinate space. Use the
+//! compositor's drag-and-drop protocol to find the surface under the drop.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use renderer_sw41::DragPreviewImages;
+use wayland_client::Connection;
+use wayland_client::Dispatch;
+use wayland_client::EventQueue;
+use wayland_client::Proxy;
+use wayland_client::QueueHandle;
+use wayland_client::WEnum;
+use wayland_client::backend::Backend;
+use wayland_client::globals::GlobalListContents;
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::wl_data_device;
+use wayland_client::protocol::wl_data_device_manager;
+use wayland_client::protocol::wl_data_offer;
+use wayland_client::protocol::wl_data_source;
+use wayland_client::protocol::wl_pointer;
+use wayland_client::protocol::wl_registry;
+use wayland_client::protocol::wl_seat;
+use wayland_client::protocol::wl_surface;
+use winit::event::ElementState;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::OwnedDisplayHandle;
+use winit::keyboard::Key;
+use winit::keyboard::NamedKey;
+use winit::raw_window_handle::HasDisplayHandle;
+use winit::raw_window_handle::HasWindowHandle;
+use winit::raw_window_handle::RawDisplayHandle;
+use winit::raw_window_handle::RawWindowHandle;
+use winit::window::Window;
+use winit::window::WindowId;
+
+use super::AppHost;
+use super::WindowAddress;
+use super::tab_preview::DropTarget;
+use crate::window_host::TabId;
+use crate::window_host::finish_tab_drag;
+use crate::window_host::tab_drop_in_bar;
+
+mod icon;
+use icon::DragIcon;
+use icon::IconFactory;
+
+const TAB_MIME: &str = "application/x-term41-tab";
+const BTN_LEFT: u32 = 0x110;
+const DRAG_DISPATCH_INTERVAL: Duration = Duration::from_millis(16);
+
+pub(super) struct WaylandTabDrag {
+    queue: EventQueue<DragState>,
+    state: DragState,
+    connection: Connection,
+    icons: Option<IconFactory>,
+    // Keeps winit's wl_display alive until the extra queue is dropped.
+    _display: OwnedDisplayHandle,
+}
+
+struct DragState {
+    manager: wl_data_device_manager::WlDataDeviceManager,
+    seats: HashMap<u32, Seat>,
+    active: Option<ActiveDrag>,
+    completed: Option<CompletedDrag>,
+}
+
+struct Seat {
+    seat: wl_seat::WlSeat,
+    device: wl_data_device::WlDataDevice,
+    pointer: Option<wl_pointer::WlPointer>,
+    surface: Option<wl_surface::WlSurface>,
+    press_serial: Option<u32>,
+    offer: Option<DropOffer>,
+}
+
+struct DropOffer {
+    offer: wl_data_offer::WlDataOffer,
+    surface: usize,
+    position: (f64, f64),
+}
+
+#[derive(Default)]
+struct OfferInfo {
+    offers_tab: AtomicBool,
+    move_selected: AtomicBool,
+}
+
+struct ActiveDrag {
+    source: WindowAddress,
+    tab: TabId,
+    seat: u32,
+    data: wl_data_source::WlDataSource,
+    icon: Option<DragIcon>,
+}
+
+struct CompletedDrag {
+    source: WindowAddress,
+    tab: TabId,
+    target: Option<(usize, (f64, f64))>,
+}
+
+impl WaylandTabDrag {
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        // Events on the extra Wayland queue don't necessarily wake winit.
+        // A GPU present can also read them from the shared socket. Keep
+        // dispatching that queue while the compositor owns the pointer grab.
+        self.state
+            .active
+            .as_ref()
+            .map(|_| Instant::now() + DRAG_DISPATCH_INTERVAL)
+    }
+
+    pub(super) fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
+        let display = event_loop.owned_display_handle();
+        let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // The display comes from winit. The owned handle pins its connection;
+        // we dispatch only our own queue and winit still reads the socket.
+        let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
+        let connection = Connection::from_backend(backend);
+        let (globals, queue) = registry_queue_init::<DragState>(&connection).ok()?;
+        let qh = queue.handle();
+        let manager = globals.bind(&qh, 3..=3, ()).ok()?;
+        let icons = IconFactory::bind(&globals, &qh);
+        let mut state = DragState {
+            manager,
+            seats: HashMap::new(),
+            active: None,
+            completed: None,
+        };
+        for global in globals.contents().clone_list() {
+            if global.interface == "wl_seat" {
+                state.add_seat(globals.registry(), global.name, global.version, &qh);
+            }
+        }
+        let _ = connection.flush();
+        Some(Self {
+            queue,
+            state,
+            connection,
+            icons,
+            _display: display,
+        })
+    }
+
+    fn dispatch(&mut self) -> Option<CompletedDrag> {
+        if let Err(error) = self.queue.dispatch_pending(&mut self.state) {
+            warn!("Wayland tab drag: {error}");
+            self.state.cancel();
+        }
+        let _ = self.connection.flush();
+        self.state.completed.take()
+    }
+
+    pub(super) fn cancel_from(
+        &mut self,
+        address: WindowAddress,
+    ) {
+        if self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.source == address)
+        {
+            self.state.cancel();
+            let _ = self.connection.flush();
+        }
+    }
+
+    fn begin(
+        &mut self,
+        source: WindowAddress,
+        tab: TabId,
+        window: &Window,
+        images: Option<DragPreviewImages>,
+    ) -> bool {
+        if self.state.active.is_some() {
+            return false;
+        }
+        let Some((name, seat, surface, serial)) = self.drag_origin(window) else {
+            return false;
+        };
+        let qh = self.queue.handle();
+        let mut icon = images.and_then(|images| self.icons.as_ref()?.create(images, &qh).ok());
+        let data = self.state.manager.create_data_source(&qh, ());
+        data.offer(TAB_MIME.into());
+        data.set_actions(wl_data_device_manager::DndAction::Move);
+        seat.device.start_drag(
+            Some(&data),
+            surface,
+            icon.as_ref().map(|icon| &icon.surface),
+            serial,
+        );
+        // Commit after start_drag assigns the icon its drag-and-drop role.
+        // Weston uses the first commit in that role to map the icon.
+        if let Some(icon) = &mut icon {
+            icon.show_window(true);
+        }
+        self.state.active = Some(ActiveDrag {
+            source,
+            tab,
+            seat: name,
+            data,
+            icon,
+        });
+        let _ = self.connection.flush();
+        true
+    }
+
+    fn drag_origin(
+        &self,
+        window: &Window,
+    ) -> Option<(u32, &Seat, &wl_surface::WlSurface, u32)> {
+        let key = surface_key(window)?;
+        self.state.seats.iter().find_map(|(&name, seat)| {
+            let surface = seat.surface.as_ref()?;
+            let serial = seat.press_serial?;
+            (surface.id().as_ptr() as usize == key).then_some((name, seat, surface, serial))
+        })
+    }
+
+    fn hovered_surface(&self) -> Option<(TabId, Option<(usize, (f64, f64))>)> {
+        let drag = self.state.active.as_ref()?;
+        let target = self
+            .state
+            .seats
+            .get(&drag.seat)
+            .and_then(|seat| seat.offer.as_ref())
+            .filter(|offer| offer.move_selected())
+            .map(|offer| (offer.surface, offer.position));
+        Some((drag.tab, target))
+    }
+
+    fn show_window_preview(
+        &mut self,
+        showing_window: bool,
+    ) {
+        if let Some(icon) = self
+            .state
+            .active
+            .as_mut()
+            .and_then(|drag| drag.icon.as_mut())
+        {
+            icon.show_window(showing_window);
+            let _ = self.connection.flush();
+        }
+    }
+}
+
+impl AppHost {
+    pub(super) fn dispatch_wayland_tab_drag(&mut self) {
+        let Some(dnd) = &mut self.wayland_tab_drag else {
+            return;
+        };
+        if let Some(drop) = dnd.dispatch() {
+            self.clear_tab_drop_slot();
+            let target = self.wayland_drop_target(drop.target);
+            self.complete_tab_drop(drop.source, drop.tab, target, None);
+        } else if let Some((tab, surface)) = dnd.hovered_surface() {
+            let target = self.wayland_drop_target(surface);
+            let joining = self.update_tab_drop_slot(tab, target);
+            self.wayland_tab_drag
+                .as_mut()
+                .unwrap()
+                .show_window_preview(!joining);
+        } else {
+            self.clear_tab_drop_slot();
+        }
+    }
+
+    fn wayland_drop_target(
+        &self,
+        target: Option<(usize, (f64, f64))>,
+    ) -> Option<DropTarget> {
+        target.and_then(|(surface, (x, y))| {
+            self.windows.iter().find_map(|(&id, host)| {
+                let window = host.window.as_ref()?;
+                let scale = window.scale_factor();
+                (surface_key(window) == Some(surface)).then_some((id, (x * scale, y * scale)))
+            })
+        })
+    }
+
+    pub(super) fn maybe_start_wayland_tab_drag(
+        &mut self,
+        id: WindowId,
+    ) {
+        let Some(dnd) = &self.wayland_tab_drag else {
+            return;
+        };
+        let Some(host) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let drag = host.render.input_state.lock().tab_drag;
+        if let (Some(drag), Some(window)) = (drag, host.window.clone())
+            && !tab_drop_in_bar(host, host.mouse.pos)
+            && dnd.state.active.is_none()
+            && dnd.drag_origin(&window).is_some()
+        {
+            let source = host.render.event_proxy.address;
+            let images = self.tab_drag_preview_images(source, drag.tab_id, false);
+            if self
+                .wayland_tab_drag
+                .as_mut()
+                .unwrap()
+                .begin(source, drag.tab_id, &window, images)
+            {
+                finish_tab_drag(self.windows.get_mut(&id).unwrap());
+            }
+        }
+    }
+
+    pub(super) fn handle_wayland_drag_input(
+        &mut self,
+        id: WindowId,
+        event: &WindowEvent,
+    ) -> bool {
+        let Some(dnd) = &mut self.wayland_tab_drag else {
+            return false;
+        };
+        if !dnd.owns_input(id) {
+            return false;
+        }
+        match event {
+            WindowEvent::MouseInput { .. } => true,
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                dnd.state.cancel();
+                let _ = dnd.connection.flush();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl WaylandTabDrag {
+    fn owns_input(
+        &self,
+        id: WindowId,
+    ) -> bool {
+        self.state
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.source.id == id)
+    }
+}
+
+fn surface_key(window: &Window) -> Option<usize> {
+    let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(handle.surface.as_ptr() as usize)
+}
+
+impl DragState {
+    fn add_seat(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        if version < 3 {
+            return;
+        }
+        let seat = registry.bind(name, version.min(5), qh, name);
+        let device = self.manager.get_data_device(&seat, qh, name);
+        self.seats.insert(
+            name,
+            Seat {
+                seat,
+                device,
+                pointer: None,
+                surface: None,
+                press_serial: None,
+                offer: None,
+            },
+        );
+    }
+
+    fn complete(
+        &mut self,
+        target: Option<(usize, (f64, f64))>,
+    ) {
+        if let Some(drag) = self.active.take() {
+            drag.data.destroy();
+            self.completed = Some(CompletedDrag {
+                source: drag.source,
+                tab: drag.tab,
+                target,
+            });
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(drag) = self.active.take() {
+            drag.data.destroy();
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DragState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_seat" => {
+                state.add_seat(registry, name, version, qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.active.as_ref().is_some_and(|drag| drag.seat == name) {
+                    state.cancel();
+                }
+                if let Some(seat) = state.seats.remove(&name) {
+                    if let Some(pointer) = seat.pointer {
+                        pointer.release();
+                    }
+                    if let Some(offer) = seat.offer {
+                        offer.offer.destroy();
+                    }
+                    seat.device.release();
+                    if seat.seat.version() >= 5 {
+                        seat.seat.release();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, u32> for DragState {
+    fn event(
+        state: &mut Self,
+        proxy: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        name: &u32,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(seat) = state.seats.get_mut(name) else {
+            return;
+        };
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        else {
+            return;
+        };
+        if caps.contains(wl_seat::Capability::Pointer) {
+            if seat.pointer.is_none() {
+                seat.pointer = Some(proxy.get_pointer(qh, *name));
+            }
+        } else if let Some(pointer) = seat.pointer.take() {
+            pointer.release();
+            seat.surface = None;
+            seat.press_serial = None;
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, u32> for DragState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(seat) = state.seats.get_mut(name) else {
+            return;
+        };
+        match event {
+            wl_pointer::Event::Enter { surface, .. } => seat.surface = Some(surface),
+            wl_pointer::Event::Leave { .. } => {
+                seat.surface = None;
+                seat.press_serial = None;
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button: BTN_LEFT,
+                state: WEnum::Value(button),
+                ..
+            } => {
+                seat.press_serial = (button == wl_pointer::ButtonState::Pressed).then_some(serial);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, u32> for DragState {
+    wayland_client::event_created_child!(DragState, wl_data_device::WlDataDevice, [
+        0 => (wl_data_offer::WlDataOffer, OfferInfo::default())
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_data_device_manager::DndAction;
+        let Some(seat) = state.seats.get_mut(name) else {
+            return;
+        };
+        match event {
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id: Some(offer),
+            } => {
+                if let Some(old) = seat.offer.take() {
+                    old.offer.destroy();
+                }
+                if state.active.as_ref().is_some_and(|drag| drag.seat == *name)
+                    && offer
+                        .data::<OfferInfo>()
+                        .is_some_and(|data| data.offers_tab.load(Ordering::Relaxed))
+                {
+                    offer.accept(serial, Some(TAB_MIME.into()));
+                    offer.set_actions(DndAction::Move, DndAction::Move);
+                    seat.offer = Some(DropOffer {
+                        offer,
+                        surface: surface.id().as_ptr() as usize,
+                        position: (x, y),
+                    });
+                } else {
+                    offer.destroy();
+                }
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some(offer) = seat.offer.as_mut() {
+                    offer.position = (x, y);
+                }
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(offer) = seat.offer.take() {
+                    offer.offer.destroy();
+                }
+            }
+            wl_data_device::Event::Drop => {
+                if let Some(offer) = seat.offer.take() {
+                    let accepted = state.active.as_ref().is_some_and(|drag| drag.seat == *name);
+                    let moved = accepted && offer.move_selected();
+                    if moved {
+                        offer.offer.finish();
+                    }
+                    offer.offer.destroy();
+                    if accepted {
+                        state.complete(moved.then_some((offer.surface, offer.position)));
+                    }
+                }
+            }
+            wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
+            _ => {}
+        }
+    }
+}
+
+impl DropOffer {
+    fn move_selected(&self) -> bool {
+        self.offer
+            .data::<OfferInfo>()
+            .is_some_and(|data| data.move_selected.load(Ordering::Relaxed))
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, OfferInfo> for DragState {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        info: &OfferInfo,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_offer::Event::Offer { mime_type } if mime_type == TAB_MIME => {
+                info.offers_tab.store(true, Ordering::Relaxed);
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                let moving = dnd_action == WEnum::Value(wl_data_device_manager::DndAction::Move);
+                info.move_selected.store(moving, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for DragState {
+    fn event(
+        state: &mut Self,
+        proxy: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.data == *proxy)
+            && matches!(
+                event,
+                wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished
+            )
+        {
+            // A release without an accepting surface ends as Cancelled.
+            state.complete(None);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(DragState: ignore wl_data_device_manager::WlDataDeviceManager);

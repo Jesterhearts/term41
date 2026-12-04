@@ -92,7 +92,13 @@ fn startup_tab_labels(
     input: &InputRuntime,
     render: &RenderRuntime,
     script: Option<&renderer::script_status::SoftwareScriptOutput>,
-) -> Vec<(String, bool, Option<terminal41::TabActivity>, Option<f32>)> {
+) -> Vec<(
+    TabId,
+    String,
+    bool,
+    Option<terminal41::TabActivity>,
+    Option<f32>,
+)> {
     let (tab_order, tab_drag) = {
         let state = render.input_state.lock();
         (state.tab_order.clone(), state.tab_drag)
@@ -109,6 +115,7 @@ fn startup_tab_labels(
                 .or_else(|| snapshot.current_title.clone())
                 .unwrap_or_else(|| "Shell".to_owned());
             Some((
+                *tab_id,
                 title,
                 Some(*tab_id) == input.active_tab,
                 snapshot.activity.clone(),
@@ -160,15 +167,23 @@ pub(crate) fn present_startup_frame(
         .as_ref()
         .filter(|output| output.tab_id == tab_id);
     let tab_labels = startup_tab_labels(&host.input, &host.render, script);
-    let tabs: Vec<renderer::TabInfo<'_>> = tab_labels
-        .iter()
-        .map(|(label, active, activity, drag_left)| renderer::TabInfo {
-            label,
-            active: *active,
-            activity: activity.as_ref(),
-            drag_left: *drag_left,
-        })
-        .collect();
+    let slot = host.render.input_state.lock().tab_drop_slot;
+    let tabs = super::tab_bar_entries(
+        tab_labels
+            .iter()
+            .map(|(id, label, active, activity, drag_left)| {
+                (
+                    *id,
+                    renderer::TabInfo {
+                        label,
+                        active: *active,
+                        activity: activity.as_ref(),
+                        drag_left: *drag_left,
+                    },
+                )
+            }),
+        slot,
+    );
     let startup_grid = host
         .startup
         .tabs

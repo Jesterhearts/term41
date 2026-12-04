@@ -32,6 +32,7 @@ impl CommandPaletteView {
             query: self.query.clone(),
             labels: self.items.iter().map(|item| item.label.clone()).collect(),
             selected: self.selected,
+            show_cursor: true,
         }
     }
 }
@@ -161,7 +162,14 @@ fn fuzzy_command_palette_items(
                 .map(|score| CommandPaletteMatch { item, score })
         })
         .collect();
-    matches.sort_by(command_palette_match_order);
+    matches.sort_by(|left, right| {
+        right
+            .item
+            .label
+            .eq_ignore_ascii_case(query.trim())
+            .cmp(&left.item.label.eq_ignore_ascii_case(query.trim()))
+            .then_with(|| command_palette_match_order(left, right))
+    });
     matches.into_iter().map(|matched| matched.item).collect()
 }
 
@@ -257,6 +265,14 @@ pub(crate) fn command_palette_selected_invocation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_move_commands_match_their_exact_labels() {
+        for action in [Action::MoveTabToWindow, Action::MoveTabToNewWindow] {
+            let items = command_palette_items(&action.palette_label().to_ascii_lowercase());
+            assert_eq!(items.first().map(|item| item.action), Some(action));
+        }
+    }
 
     #[test]
     fn command_palette_items_are_sorted_by_label() {

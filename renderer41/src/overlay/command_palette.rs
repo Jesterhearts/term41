@@ -5,31 +5,57 @@ use crate::CommandPaletteView;
 use crate::card::CardStyle;
 use crate::layout::FrameLayout;
 
-pub fn command_palette(
+struct PaletteLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    text_cells: usize,
+    first_row: usize,
+    visible_rows: usize,
+}
+
+pub fn command_palette_row_at(
+    view: &CommandPaletteView,
+    cell: (f32, f32),
+    surface: (f32, f32),
+    tab_bar_h: f32,
+    (x, y): (f32, f32),
+) -> Option<usize> {
+    let panel = palette_layout(view, cell, surface, tab_bar_h)?;
+    let rows_y = panel.y + 2.0 * cell.1;
+    (x >= panel.x
+        && x < panel.x + panel.width
+        && y >= rows_y
+        && y < rows_y + panel.visible_rows as f32 * cell.1)
+        .then(|| panel.first_row + ((y - rows_y) / cell.1) as usize)
+}
+
+fn palette_layout(
     palette_view: &CommandPaletteView,
-    layout: &FrameLayout,
-    style: &CardStyle,
+    (cell_w, cell_h): (f32, f32),
     (surface_w, surface_h): (f32, f32),
-) -> Overlay {
-    let mut overlay = Overlay::default();
-    let surface_cols = (surface_w / layout.cell_w).floor().max(1.0) as usize;
+    tab_bar_h: f32,
+) -> Option<PaletteLayout> {
+    if cell_w <= 0.0 || cell_h <= 0.0 {
+        return None;
+    }
+    let surface_cols = (surface_w / cell_w).floor().max(1.0) as usize;
     let max_label_cells = palette_view
         .labels
         .iter()
         .map(|label| label.graphemes(true).count())
         .max()
         .unwrap_or(0);
-    let max_text_cells = max_label_cells.max(palette_view.query.graphemes(true).count());
-    let width_cells = (max_text_cells + 2).clamp(28, 64).min(surface_cols);
-    let text_cells = width_cells.saturating_sub(2);
-    let panel_w = width_cells as f32 * layout.cell_w;
-    let panel_x = ((surface_w - panel_w) * 0.5).floor().max(0.0);
-    let panel_y = layout.tab_bar_h + 3.0 * layout.cell_h;
-    if panel_y >= surface_h {
-        return overlay;
+    let width_cells = (max_label_cells.max(palette_view.query.graphemes(true).count()) + 2)
+        .clamp(28, 64)
+        .min(surface_cols);
+    let width = width_cells as f32 * cell_w;
+    let x = ((surface_w - width) * 0.5).floor().max(0.0);
+    let y = tab_bar_h + 3.0 * cell_h;
+    if y >= surface_h {
+        return None;
     }
-
-    let available_rows = ((surface_h - panel_y) / layout.cell_h).floor().max(1.0) as usize;
+    let available_rows = ((surface_h - y) / cell_h).floor() as usize;
     let visible_rows = palette_view
         .labels
         .len()
@@ -37,10 +63,46 @@ pub fn command_palette(
     let selected = palette_view
         .selected
         .min(palette_view.labels.len().saturating_sub(1));
-    let first_row = selected
-        .saturating_add(1)
+    let first_row = (selected + 1)
         .saturating_sub(visible_rows)
         .min(palette_view.labels.len().saturating_sub(visible_rows));
+    Some(PaletteLayout {
+        x,
+        y,
+        width,
+        text_cells: width_cells.saturating_sub(2),
+        first_row,
+        visible_rows,
+    })
+}
+
+pub fn command_palette(
+    palette_view: &CommandPaletteView,
+    layout: &FrameLayout,
+    style: &CardStyle,
+    surface: (f32, f32),
+) -> Overlay {
+    let mut overlay = Overlay::default();
+    let Some(PaletteLayout {
+        x: panel_x,
+        y: panel_y,
+        width: panel_w,
+        text_cells,
+        first_row,
+        visible_rows,
+    }) = palette_layout(
+        palette_view,
+        (layout.cell_w, layout.cell_h),
+        surface,
+        layout.tab_bar_h,
+    )
+    else {
+        return overlay;
+    };
+
+    let selected = palette_view
+        .selected
+        .min(palette_view.labels.len().saturating_sub(1));
     let panel_h = (visible_rows + 3) as f32 * layout.cell_h;
 
     let text_fg = style.text;
@@ -62,16 +124,18 @@ pub fn command_palette(
         panel_y + layout.cell_h,
         text_fg,
     );
-    let query_cells = palette_view.query.graphemes(true).count().min(text_cells);
-    overlay.rect(
-        (
-            panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
-            panel_y + layout.cell_h + 2.0,
-            1.0,
-            (layout.cell_h - 4.0).max(1.0),
-        ),
-        text_fg,
-    );
+    if palette_view.show_cursor {
+        let query_cells = palette_view.query.graphemes(true).count().min(text_cells);
+        overlay.rect(
+            (
+                panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
+                panel_y + layout.cell_h + 2.0,
+                1.0,
+                (layout.cell_h - 4.0).max(1.0),
+            ),
+            text_fg,
+        );
+    }
 
     for (visible_idx, (item_idx, label)) in palette_view
         .labels
@@ -94,4 +158,25 @@ pub fn command_palette(
         overlay.label(&text, panel_x + layout.cell_w, row_y, text_fg);
     }
     overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicking_a_scrolled_picker_selects_the_visible_window() {
+        let view = CommandPaletteView {
+            query: "Move Tab to Window".into(),
+            labels: (1..=8).map(|id| format!("Window {id}")).collect(),
+            selected: 5,
+            show_cursor: false,
+        };
+        let row_at =
+            |x, y| command_palette_row_at(&view, (10.0, 20.0), (400.0, 190.0), 30.0, (x, y));
+        assert_eq!(row_at(200.0, 140.0), Some(4));
+        assert_eq!(row_at(200.0, 160.0), Some(5));
+        assert_eq!(row_at(58.0, 160.0), None);
+        assert_eq!(row_at(200.0, 180.0), None);
+    }
 }

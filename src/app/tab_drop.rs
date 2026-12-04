@@ -1,0 +1,250 @@
+use winit::dpi::PhysicalPosition;
+use winit::window::WindowId;
+
+use super::AppHost;
+use super::WindowAddress;
+use super::tab_preview::DropTarget;
+use crate::window_host::TabDestination;
+use crate::window_host::TabId;
+use crate::window_host::WindowHost;
+use crate::window_host::tab_drop_before;
+use crate::window_host::tab_drop_in_bar;
+
+impl AppHost {
+    pub(super) fn drop_tab(
+        &mut self,
+        source: WindowAddress,
+        tab: TabId,
+        position: (f64, f64),
+    ) {
+        let Some(host) = self.windows.get(&source.id) else {
+            return;
+        };
+        let screen = screen_position(host, position);
+        let target = screen.and_then(|point| self.tab_bar_at(source.id, point));
+        self.complete_tab_drop(source, tab, target, screen);
+    }
+
+    pub(super) fn tab_bar_at(
+        &self,
+        source: WindowId,
+        point: PhysicalPosition<i32>,
+    ) -> Option<DropTarget> {
+        let bar_at =
+            |id, host: &WindowHost| bar_position(host, point).map(|position| (id, position));
+        // Avoid a server hit test while the pointer is away from all our bars.
+        if !self
+            .windows
+            .values()
+            .any(|host| bar_position(host, point).is_some())
+        {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(top) = self.x11_window_at(source, point) {
+            return top.and_then(|id| bar_at(id, &self.windows[&id]));
+        }
+        #[cfg(windows)]
+        if let Some(top) = windows_window_at(&self.windows, point) {
+            return top.and_then(|id| bar_at(id, &self.windows[&id]));
+        }
+
+        // Some backends provide window positions without a native hit test.
+        let _ = source;
+        self.windows
+            .iter()
+            .filter_map(|(&id, host)| {
+                let window = host.window.as_ref()?;
+                if window.is_minimized() == Some(true) || window.is_visible() == Some(false) {
+                    return None;
+                }
+                let origin = window.inner_position().ok()?;
+                let size = window.inner_size();
+                let x = f64::from(point.x) - f64::from(origin.x);
+                let y = f64::from(point.y) - f64::from(origin.y);
+                ((0.0..f64::from(size.width)).contains(&x)
+                    && (0.0..f64::from(size.height)).contains(&y))
+                .then_some((id, host))
+            })
+            .max_by_key(|(id, host)| {
+                (
+                    self.last_focused == Some(*id),
+                    host.render.event_proxy.address.generation,
+                )
+            })
+            .and_then(|(id, host)| bar_at(id, host))
+    }
+
+    pub(super) fn overlapping_tab_bar(
+        &self,
+        source: WindowId,
+        local: (f64, f64),
+    ) -> Option<DropTarget> {
+        let host = self.windows.get(&source)?;
+        if host.render.input_state.lock().tab_drag.is_none() || !tab_drop_in_bar(host, local) {
+            return None;
+        }
+        let point = screen_position(host, local)?;
+        if !self
+            .windows
+            .iter()
+            .any(|(&id, host)| id != source && bar_position(host, point).is_some())
+        {
+            return None;
+        }
+        self.tab_bar_at(source, point)
+            .filter(|(id, _)| *id != source)
+    }
+
+    pub(super) fn complete_tab_drop(
+        &mut self,
+        source: WindowAddress,
+        id: TabId,
+        target: Option<DropTarget>,
+        position: Option<PhysicalPosition<i32>>,
+    ) {
+        let destination = match target.and_then(|(id, position)| {
+            let host = self.windows.get_mut(&id)?;
+            tab_drop_in_bar(host, position).then_some((host, position.0))
+        }) {
+            Some((host, x)) => {
+                let window = host.render.event_proxy.address;
+                let before = tab_drop_before(host, id, x);
+                if window == source {
+                    host.reorder_dropped_tab(id, before);
+                    return;
+                }
+                TabDestination::Existing { window, before }
+            }
+            None => TabDestination::NewWindow(position),
+        };
+        self.begin_tab_move(source, id, destination);
+    }
+}
+
+fn bar_position(
+    host: &WindowHost,
+    point: PhysicalPosition<i32>,
+) -> Option<(f64, f64)> {
+    let origin = host.window.as_ref()?.inner_position().ok()?;
+    let local = (
+        f64::from(point.x) - f64::from(origin.x),
+        f64::from(point.y) - f64::from(origin.y),
+    );
+    tab_drop_in_bar(host, local).then_some(local)
+}
+
+pub(super) fn screen_position(
+    host: &WindowHost,
+    position: (f64, f64),
+) -> Option<PhysicalPosition<i32>> {
+    let origin = host.window.as_ref()?.inner_position().ok()?;
+    Some(PhysicalPosition::new(
+        origin.x.saturating_add(position.0.round() as i32),
+        origin.y.saturating_add(position.1.round() as i32),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct X11DropConnection {
+    connection: x11rb::rust_connection::RustConnection,
+    root: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_id(host: &WindowHost) -> Option<u32> {
+    use winit::raw_window_handle::HasWindowHandle;
+    use winit::raw_window_handle::RawWindowHandle;
+    match host.window.as_ref()?.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl X11DropConnection {
+    pub(super) fn new(host: &WindowHost) -> Option<Self> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let source = x11_window_id(host)?;
+        let (connection, _) = x11rb::connect(None).ok()?;
+        let root = connection.get_geometry(source).ok()?.reply().ok()?.root;
+        Some(Self { connection, root })
+    }
+
+    fn window_at(
+        &self,
+        windows: &std::collections::HashMap<WindowId, WindowHost>,
+        point: PhysicalPosition<i32>,
+    ) -> Option<Option<WindowId>> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let x = i16::try_from(point.x).ok()?;
+        let y = i16::try_from(point.y).ok()?;
+        let mut child = self.root;
+        while child != x11rb::NONE {
+            if let Some((&id, _)) = windows
+                .iter()
+                .find(|(_, host)| x11_window_id(host) == Some(child))
+            {
+                return Some(Some(id));
+            }
+            child = self
+                .connection
+                .translate_coordinates(self.root, child, x, y)
+                .ok()?
+                .reply()
+                .ok()?
+                .child;
+        }
+        Some(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AppHost {
+    fn x11_window_at(
+        &self,
+        source: WindowId,
+        point: PhysicalPosition<i32>,
+    ) -> Option<Option<WindowId>> {
+        if let Some(drag) = &self.desktop_tab_drag
+            && drag.source.id == source
+        {
+            return drag.x11.as_ref()?.window_at(&self.windows, point);
+        }
+        X11DropConnection::new(self.windows.get(&source)?)?.window_at(&self.windows, point)
+    }
+}
+
+#[cfg(windows)]
+fn windows_window_at(
+    windows: &std::collections::HashMap<WindowId, WindowHost>,
+    point: PhysicalPosition<i32>,
+) -> Option<Option<WindowId>> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GA_ROOT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetAncestor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    use winit::raw_window_handle::HasWindowHandle;
+    use winit::raw_window_handle::RawWindowHandle;
+
+    // These queries use an ordinary screen position and tolerate a null HWND.
+    let target = unsafe {
+        WindowFromPoint(POINT {
+            x: point.x,
+            y: point.y,
+        })
+    };
+    let target = if target.is_null() {
+        target
+    } else {
+        unsafe { GetAncestor(target, GA_ROOT) }
+    };
+    Some(windows.iter().find_map(|(&id, host)| {
+        let RawWindowHandle::Win32(handle) = host.window.as_ref()?.window_handle().ok()?.as_raw()
+        else {
+            return None;
+        };
+        (handle.hwnd.get() == target as isize).then_some(id)
+    }))
+}

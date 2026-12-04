@@ -46,9 +46,8 @@ impl TerminalThread {
         name: String,
         terminal: Arc<Mutex<Terminal>>,
         pty_reader: PtyReader,
-        render_thread_handle: Arc<OnceLock<Thread>>,
         snapshot_publisher: TermSnapshotPublisher,
-        startup_redraw: Option<Box<dyn Fn() + Send + Sync>>,
+        snapshot_ready: Box<dyn Fn() + Send + Sync>,
         tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
     ) {
@@ -70,9 +69,8 @@ impl TerminalThread {
                     terminal,
                     pty_reader,
                     stop,
-                    render_thread_handle,
                     snapshot_publisher,
-                    startup_redraw,
+                    snapshot_ready,
                     tee_read,
                     deliver_effects,
                 );

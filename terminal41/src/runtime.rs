@@ -1,10 +1,8 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::thread::Thread;
 
 use parking_lot::Mutex;
 use pty_pipe41::MAX_READ_CHUNK;
@@ -25,9 +23,8 @@ pub(crate) fn run_terminal_thread(
     terminal: Arc<Mutex<Terminal>>,
     mut pty_reader: PtyReader,
     stop: Arc<AtomicBool>,
-    render_thread_handle: Arc<OnceLock<Thread>>,
     mut snapshot_publisher: TermSnapshotPublisher,
-    startup_redraw: Option<Box<dyn Fn() + Send + Sync>>,
+    snapshot_ready: Box<dyn Fn() + Send + Sync>,
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
 ) {
@@ -74,12 +71,7 @@ pub(crate) fn run_terminal_thread(
             deliver_effects(host_effects);
         }
 
-        if let Some(request_redraw) = startup_redraw.as_ref() {
-            request_redraw();
-        }
-        if let Some(thread) = render_thread_handle.get() {
-            thread.unpark();
-        }
+        snapshot_ready();
 
         if stop.load(Ordering::Acquire) {
             break;

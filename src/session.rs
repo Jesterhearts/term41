@@ -10,9 +10,9 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::thread::Thread;
 
 use commands41::CommandEditor;
@@ -26,9 +26,11 @@ use terminal41::settings;
 
 use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
+use crate::unpark_thread_if_started;
 use crate::window_host::InputEndpoint;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
+use crate::window_host::TabMessage;
 use crate::window_host::WindowMessage;
 
 pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
@@ -54,9 +56,17 @@ pub(crate) struct SessionRequest<'a> {
     /// Launcher's environment for a window opened by another term41 process.
     pub(crate) environment: Option<&'a [(OsString, OsString)]>,
     pub(crate) window_sync_epoch: u64,
-    /// Invoked from the terminal thread when output arrives, so the startup
-    /// presenter can redraw before the GPU renderer exists.
-    pub(crate) startup_redraw: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// The terminal and child watcher outlive changes in render ownership.
+pub(crate) struct SessionRoute {
+    pub(crate) view: Mutex<SessionView>,
+    pub(crate) exited: AtomicBool,
+}
+
+pub(crate) struct SessionView {
+    pub(crate) renderer: Arc<OnceLock<Thread>>,
+    pub(crate) startup_redraw: Option<WindowProxy>,
 }
 
 /// A live session, split by the thread that owns each half.
@@ -75,7 +85,7 @@ pub(crate) fn spawn_session(
     fonts: &FontSystem,
     render_thread_handle: Arc<OnceLock<Thread>>,
     proxy: WindowProxy,
-    child_exit_tx: mpsc::Sender<TabId>,
+    startup_redraw: bool,
 ) -> io::Result<Session> {
     let SessionRequest {
         id,
@@ -86,7 +96,6 @@ pub(crate) fn spawn_session(
         command,
         environment,
         window_sync_epoch,
-        startup_redraw,
     } = request;
     let cell_width = fonts.cell_width;
     let cell_height = fonts.cell_height;
@@ -107,7 +116,15 @@ pub(crate) fn spawn_session(
     // reader can unpark the terminal thread once it starts.
     let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.thread_handle.clone();
+    let route = Arc::new(SessionRoute {
+        view: Mutex::new(SessionView {
+            renderer: render_thread_handle,
+            startup_redraw: startup_redraw.then(|| proxy.clone()),
+        }),
+        exited: AtomicBool::new(false),
+    });
 
+    let child_route = route.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
         Pty::spawn(
@@ -122,8 +139,10 @@ pub(crate) fn spawn_session(
             config.shell_integration.hooks || config.command_editor.enabled,
             cwd,
             terminal_thread.thread_handle.clone(),
-            render_thread_handle.clone(),
-            child_exit_tx,
+            move |_| {
+                child_route.exited.store(true, Ordering::Release);
+                unpark_thread_if_started(&child_route.view.lock().renderer);
+            },
         )
     })?;
 
@@ -138,6 +157,7 @@ pub(crate) fn spawn_session(
     let record_output = recorder.clone();
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
+    let snapshot_route = route.clone();
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
             return;
@@ -146,18 +166,20 @@ pub(crate) fn spawn_session(
             format!("terminal-{}", id.0),
             worker_terminal,
             pty_reader,
-            render_thread_handle,
             snapshot_publisher,
-            startup_redraw,
+            Box::new(move || {
+                let view = snapshot_route.view.lock();
+                if let Some(proxy) = &view.startup_redraw {
+                    proxy.send_event(WindowMessage::RequestStartupRedraw);
+                }
+                unpark_thread_if_started(&view.renderer);
+            }),
             Box::new(move |bytes| {
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);
                 record_output.write_chunk(bytes);
             }),
             Box::new(move |effects| {
-                proxy.send_event(WindowMessage::ApplyTerminalEffects {
-                    tab_id: id,
-                    effects,
-                });
+                proxy.send_tab_event(id, TabMessage::TerminalEffects(effects));
             }),
         );
     });
@@ -172,6 +194,7 @@ pub(crate) fn spawn_session(
             recorder,
             command_editor: CommandEditor::new(),
             shell_editing: Default::default(),
+            route: route.clone(),
         },
         tab: Tab {
             id,
@@ -180,6 +203,7 @@ pub(crate) fn spawn_session(
             pty,
             window_sync_epoch,
             terminal_thread,
+            route,
         },
     })
 }

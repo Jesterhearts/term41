@@ -22,6 +22,7 @@ use super::InputRuntime;
 use super::PhysicalModifierState;
 use super::RecordingPopupState;
 use super::TabId;
+use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::apply_terminal_effects;
@@ -79,6 +80,42 @@ pub(crate) fn create_window(
 }
 
 impl WindowHost {
+    pub(crate) fn handle_tab_message(
+        &mut self,
+        id: TabId,
+        message: TabMessage,
+    ) {
+        match message {
+            TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
+            TabMessage::ClipboardDecision(request, decision) => {
+                resolve_clipboard_request(&mut self.input, id, request, decision);
+            }
+            TabMessage::KittyFileDecision(request, decision) => {
+                resolve_kitty_file_request(&mut self.input, id, *request, decision);
+            }
+        }
+    }
+
+    pub(crate) fn reorder_dropped_tab(
+        &mut self,
+        id: TabId,
+        before: Option<TabId>,
+    ) {
+        let state = self.render.input_state.lock();
+        let Some(from) = state.tab_order.iter().position(|tab| *tab == id) else {
+            return;
+        };
+        let insertion = before
+            .and_then(|id| state.tab_order.iter().position(|tab| *tab == id))
+            .unwrap_or(state.tab_order.len());
+        let to_idx = insertion - usize::from(insertion > from);
+        drop(state);
+        send(
+            &mut self.render,
+            RenderEvent::ReorderTab { tab_id: id, to_idx },
+        );
+    }
+
     pub(crate) fn tick(&mut self) -> Option<Instant> {
         request_due_startup_redraw(&mut self.startup, self.window.as_ref());
         run_selection_autoscroll(self);
@@ -94,7 +131,13 @@ impl WindowHost {
         event: WindowMessage,
     ) -> Result<(), &'static str> {
         match event {
-            WindowMessage::OpenWindow(_) | WindowMessage::RenderStopped(_) => {
+            WindowMessage::OpenWindow(_)
+            | WindowMessage::MoveTab(..)
+            | WindowMessage::DropTab(..)
+            | WindowMessage::PickTabDestination(_)
+            | WindowMessage::TabDetached(..)
+            | WindowMessage::TabAttached(_)
+            | WindowMessage::RenderStopped(_) => {
                 debug_assert!(false, "window lifecycle messages belong to the application");
                 warn!("window host received an application lifecycle message");
             }
@@ -174,9 +217,6 @@ impl WindowHost {
                     }
                 }
             }
-            WindowMessage::ApplyTerminalEffects { tab_id, effects } => {
-                apply_terminal_effects(self, tab_id, effects);
-            }
             WindowMessage::OpenInputTab {
                 tab_id,
                 endpoint,
@@ -197,20 +237,6 @@ impl WindowHost {
             }
             WindowMessage::SetActiveInputTab(tab_id) => {
                 activate_input_tab(self, tab_id);
-            }
-            WindowMessage::ResolveClipboardRequest {
-                tab_id,
-                request,
-                decision,
-            } => {
-                resolve_clipboard_request(&mut self.input, tab_id, request, decision);
-            }
-            WindowMessage::ResolveKittyFileRequest {
-                tab_id,
-                request,
-                decision,
-            } => {
-                resolve_kitty_file_request(&mut self.input, tab_id, *request, decision);
             }
             WindowMessage::DismissRecordingPopup(token) => {
                 let dismiss = matches!(
@@ -265,6 +291,7 @@ impl WindowHost {
     pub(crate) fn handle_window_event(
         &mut self,
         event: WindowEvent,
+        over_another_bar: bool,
     ) {
         let ev = match event {
             WindowEvent::CloseRequested => {
@@ -296,10 +323,12 @@ impl WindowHost {
                     update_hovered_tab_bar_button(&self.render, None);
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     self.keyboard.forwarded_keys.clear();
-                    self.render.input_state.lock().tab_drag = None;
-                    self.mouse.mouse_buttons.left = false;
-                    if let Some(window) = &self.window {
-                        window.set_cursor(winit::window::CursorIcon::Default);
+                    if !x11_tab_drag_has_pointer_grab(self) {
+                        self.render.input_state.lock().tab_drag = None;
+                        self.mouse.mouse_buttons.left = false;
+                        if let Some(window) = &self.window {
+                            window.set_cursor(winit::window::CursorIcon::Default);
+                        }
                     }
                 }
                 handle_focus_event(
@@ -319,6 +348,13 @@ impl WindowHost {
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(winit::keyboard::NamedKey::Escape)
+                    && self.render.input_state.lock().tab_drag.is_some()
+                {
+                    super::finish_tab_drag(self);
+                    return;
+                }
                 let key_without_modifiers = event.key_without_modifiers();
                 let text_with_all_modifiers =
                     event.text_with_all_modifiers().map(smol_str::SmolStr::new);
@@ -354,7 +390,7 @@ impl WindowHost {
             }
 
             WindowEvent::CursorMoved { position, .. } => {
-                handle_cursor_moved(self, position.x, position.y);
+                handle_cursor_moved(self, position.x, position.y, over_another_bar);
                 return;
             }
 
@@ -370,7 +406,12 @@ impl WindowHost {
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
-                handle_mouse_input(self, state == ElementState::Pressed, button);
+                handle_mouse_input(
+                    self,
+                    state == ElementState::Pressed,
+                    button,
+                    over_another_bar,
+                );
                 return;
             }
 
@@ -410,7 +451,35 @@ impl WindowHost {
     }
 }
 
-fn activate_input_tab(
+fn x11_tab_drag_has_pointer_grab(host: &WindowHost) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::raw_window_handle::HasWindowHandle;
+        use winit::raw_window_handle::RawWindowHandle;
+
+        // X11 keyboard focus can follow the pointer to another window while
+        // the press's implicit pointer grab still delivers our drag and
+        // release.
+        host.render.input_state.lock().tab_drag.is_some()
+            && host
+                .window
+                .as_ref()
+                .and_then(|window| window.window_handle().ok())
+                .is_some_and(|handle| {
+                    matches!(
+                        handle.as_raw(),
+                        RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+                    )
+                })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = host;
+        false
+    }
+}
+
+pub(crate) fn activate_input_tab(
     host: &mut WindowHost,
     tab_id: Option<TabId>,
 ) {

@@ -52,6 +52,10 @@ pub enum Action {
     /// directory.
     #[serde(alias = "OpenNewWindow")]
     OpenWindow,
+    /// Move the current session into a new window.
+    MoveTabToNewWindow,
+    /// Choose an existing window for the current session.
+    MoveTabToWindow,
     /// Open a new tab in the current window. The new session inherits the
     /// active tab's working directory (via OSC 7) when available.
     NewTab,
@@ -116,6 +120,8 @@ impl Action {
             Action::JumpToPreviousCommand => "Jump to previous command",
             Action::JumpToPreviousSuccessful => "Jump to previous successful",
             Action::OpenWindow => "Open new window",
+            Action::MoveTabToNewWindow => "Move Tab to New Window",
+            Action::MoveTabToWindow => "Move Tab to Window",
             Action::NewTab => "New tab",
             Action::CloseActiveTab => "Close active tab",
             Action::CloseWindow => "Close window",

@@ -69,6 +69,7 @@ use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
+use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
 use crate::window_host::action_owner;
 use crate::window_host::report_unhandled_action;
@@ -134,13 +135,13 @@ pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     renderer: Option<Renderer>,
     event_rx: cueue::Reader<RenderEvent>,
-    child_exit_rx: mpsc::Receiver<TabId>,
-    child_exit_tx: mpsc::Sender<TabId>,
+    transfer_rx: mpsc::Receiver<TabTransfer>,
     config_reload: Arc<AtomicBool>,
     proxy: WindowProxy,
 
     tabs: Vec<Tab>,
-    pending_child_exits: Vec<TabId>,
+    pending_departures: usize,
+    startup_complete: bool,
     active_tab_id: TabId,
     launch_directory: Option<PathBuf>,
     launch_environment: Option<LaunchEnvironment>,
@@ -194,8 +195,7 @@ pub struct RenderHost {
 impl RenderHost {
     pub fn new(
         event_rx: cueue::Reader<RenderEvent>,
-        child_exit_rx: mpsc::Receiver<TabId>,
-        child_exit_tx: mpsc::Sender<TabId>,
+        transfer_rx: mpsc::Receiver<TabTransfer>,
         config_reload: Arc<AtomicBool>,
         proxy: WindowProxy,
         font_system: FontSystem,
@@ -215,12 +215,12 @@ impl RenderHost {
             #[cfg(feature = "hardware-accelerated")]
             renderer: None,
             event_rx,
-            child_exit_rx,
-            child_exit_tx,
+            transfer_rx,
             config_reload,
             proxy,
             tabs: Vec::new(),
-            pending_child_exits: Vec::new(),
+            pending_departures: 0,
+            startup_complete: false,
             active_tab_id: initial_tab_id,
             launch_directory,
             launch_environment,
@@ -369,6 +369,7 @@ impl RenderHost {
 
             // Tab actions queued during startup need the initial tab in place.
             self.drain_render_events();
+            self.drain_transfers();
             self.drain_child_exit_notifications();
             self.reload_config_if_requested();
             if self.should_exit || self.event_rx.is_abandoned() {
@@ -405,6 +406,7 @@ impl RenderHost {
 
         loop {
             self.drain_render_events();
+            self.drain_transfers();
             self.drain_child_exit_notifications();
             self.reload_config_if_requested();
             self.sync_loaded_font_metrics();
@@ -457,13 +459,9 @@ impl RenderHost {
         startup_tabs: Vec<Tab>,
     ) {
         self.tabs = startup_tabs;
-        self.tabs
-            .retain(|tab| !self.pending_child_exits.contains(&tab.id));
-        self.pending_child_exits.clear();
+        self.startup_complete = true;
         if self.tabs.is_empty() {
             self.sync_input_state();
-            self.sync_active_input_tab();
-            self.should_exit = true;
             return;
         }
         if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
@@ -475,11 +473,54 @@ impl RenderHost {
     }
 
     fn drain_child_exit_notifications(&mut self) {
-        while let Ok(tab_id) = self.child_exit_rx.try_recv() {
-            if self.tabs.is_empty() {
-                self.pending_child_exits.push(tab_id);
-            } else {
-                self.handle_child_exited(tab_id);
+        while let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.route.exited.load(Ordering::Acquire))
+        {
+            self.handle_child_exited(tab.id);
+        }
+    }
+
+    fn drain_transfers(&mut self) {
+        while !self.should_exit
+            && let Ok(transfer) = self.transfer_rx.try_recv()
+        {
+            match transfer {
+                TabTransfer::Detach(id) => {
+                    let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
+                        self.pending_departures += 1;
+                        let tab = self.tabs.remove(idx);
+                        self.sync_after_tab_removed(id, idx);
+                        tab
+                    });
+                    self.proxy.send_event(WindowMessage::TabDetached(id, tab));
+                }
+                TabTransfer::Attach { tab, before } => {
+                    let Some(tab) = tab.lock().take() else {
+                        continue;
+                    };
+                    let id = tab.id;
+                    let idx = before
+                        .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                        .unwrap_or(self.tabs.len());
+                    if self.current_window_grid_size().is_none() {
+                        update_terminal_cell_dimensions(&tab, &self.font_system);
+                    }
+                    self.tabs.insert(idx, tab);
+                    self.active_tab_id = id;
+                    self.recalculate_grid_size();
+                    self.proxy.send_event(WindowMessage::TabAttached(id));
+                }
+                TabTransfer::FinishDetach => {
+                    self.pending_departures -= 1;
+                    self.should_exit = self.tabs.is_empty() && self.pending_departures == 0;
+                }
+                TabTransfer::Close(id) => {
+                    if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
+                        self.close_tab(idx);
+                    }
+                }
             }
         }
     }
@@ -660,6 +701,7 @@ impl RenderHost {
                 for _ in 0..self.tabs.len() {
                     self.close_tab(0);
                 }
+                self.should_exit = true;
             }
             Action::NextTab => {
                 self.switch_tab(1);
@@ -934,13 +976,12 @@ impl RenderHost {
                 command: None,
                 environment: self.launch_environment.as_deref(),
                 window_sync_epoch: self.window_resize_epoch,
-                startup_redraw: None,
             },
             &self.config,
             &self.font_system,
             self.render_thread_handle.clone(),
             self.proxy.clone(),
-            self.child_exit_tx.clone(),
+            false,
         ) {
             Ok(session) => session,
             Err(e) => {
@@ -994,17 +1035,24 @@ impl RenderHost {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        let was_active = self.active_tab_id == tab_id;
         self.tabs.remove(idx);
         self.proxy
             .send_event(WindowMessage::RemoveInputEndpoint(tab_id));
+        self.sync_after_tab_removed(tab_id, idx);
+    }
+
+    fn sync_after_tab_removed(
+        &mut self,
+        tab_id: TabId,
+        idx: usize,
+    ) {
         if self.tabs.is_empty() {
             self.sync_input_state();
             self.sync_active_input_tab();
-            self.should_exit = true;
+            self.should_exit = self.pending_departures == 0;
             return;
         }
-        if was_active {
+        if self.active_tab_id == tab_id {
             let new_idx = idx.min(self.tabs.len() - 1);
             self.active_tab_id = self.tabs[new_idx].id;
         }
@@ -1145,7 +1193,10 @@ impl RenderHost {
                 .is_some_and(Renderer::terminal_layer_needs_repaint),
         );
 
-        let tab_drag = self.input_state.lock().tab_drag;
+        let (tab_drag, slot) = {
+            let state = self.input_state.lock();
+            (state.tab_drag, state.tab_drop_slot)
+        };
         let tab_titles: Vec<_> = if self.tab_bar_visible() {
             self.tabs
                 .iter()
@@ -1164,6 +1215,7 @@ impl RenderHost {
                     };
                     let drag_left = tab_drag.and_then(|drag| drag.left_for(t.id));
                     (
+                        t.id,
                         title,
                         t.id == self.active_tab_id,
                         snapshot.activity.clone(),
@@ -1174,15 +1226,22 @@ impl RenderHost {
         } else {
             Vec::new()
         };
-        let tab_infos: Vec<TabInfo> = tab_titles
-            .iter()
-            .map(|(title, active, activity, drag_left)| TabInfo {
-                label: title,
-                active: *active,
-                activity: activity.as_ref(),
-                drag_left: *drag_left,
-            })
-            .collect();
+        let tab_infos = crate::window_host::tab_bar_entries(
+            tab_titles
+                .iter()
+                .map(|(id, title, active, activity, drag_left)| {
+                    (
+                        *id,
+                        TabInfo {
+                            label: title,
+                            active: *active,
+                            activity: activity.as_ref(),
+                            drag_left: *drag_left,
+                        },
+                    )
+                }),
+            slot,
+        );
 
         let Some(ref mut renderer) = self.renderer else {
             return;
@@ -1400,7 +1459,7 @@ impl RenderHost {
         {
             input_state.hovered_tab_bar_button = None;
         }
-        if !self.tabs.is_empty() {
+        if self.startup_complete {
             input_state.tab_count = self.tabs.len();
             input_state.tab_order = self.tabs.iter().map(|tab| tab.id).collect();
         }
@@ -1507,7 +1566,7 @@ impl RenderHost {
         if self.tabs.is_empty() {
             self.sync_input_state();
             self.sync_active_input_tab();
-            self.should_exit = true;
+            self.should_exit = self.pending_departures == 0;
             return;
         }
         self.activate_tab_idx(tab_idx.min(self.tabs.len() - 1));

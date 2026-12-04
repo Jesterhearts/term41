@@ -26,6 +26,7 @@ pub struct CommandPaletteView {
     pub query: String,
     pub labels: Vec<String>,
     pub selected: usize,
+    pub show_cursor: bool,
 }
 
 pub struct HistoryDeletionRow {

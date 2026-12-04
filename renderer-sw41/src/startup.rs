@@ -1,5 +1,9 @@
 mod overlays;
 mod tab_bar;
+pub use drag_preview::DragPreviewImage;
+pub use drag_preview::DragPreviewImages;
+pub use drag_preview::drag_preview;
+mod drag_preview;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -24,10 +28,10 @@ use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
 use renderer41::TAB_SPARK_INTERVAL;
+use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
 use renderer41::TabContextMenu;
 use renderer41::TabId;
-use renderer41::TabInfo;
 use renderer41::activity_animates;
 use renderer41::card::CardPaint;
 use renderer41::card::CardStyle;
@@ -244,7 +248,7 @@ impl StartupPresenter {
         snap: TermSnapshot,
         sticky_prompt_row: Option<RowSnapshot>,
         visible_images: Vec<VisibleImage>,
-        tabs: &[TabInfo<'_>],
+        tabs: &[TabBarEntry<'_>],
         new_tab_text: SmolStr,
         hovered_button: Option<TabBarHover>,
         tab_context_menu: Option<&TabContextMenu>,
@@ -587,7 +591,7 @@ impl StartupPresenter {
         let started = self.app_started;
         let spark_delay = tabs
             .iter()
-            .any(|tab| activity_animates(tab.activity))
+            .any(|entry| matches!(entry, TabBarEntry::Tab(tab) if activity_animates(tab.activity)))
             .then(|| duration_until_next_phase(started.elapsed(), TAB_SPARK_INTERVAL));
         (!terminal_suspended)
             .then(|| next_startup_redraw_delay(&frame, started))

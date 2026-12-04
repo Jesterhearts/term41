@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
@@ -114,8 +115,8 @@ impl Pty {
     /// `data_thread` is the thread that consumes PTY output (the terminal
     /// thread). The PTY pump thread unparks it when new data arrives.
     ///
-    /// `render_thread` is used by the child-watcher thread to unpark the
-    /// render loop when the child process exits.
+    /// `child_exited` is called on the child-watcher thread after the child
+    /// exits.
     pub fn spawn<TabId>(
         tab_id: TabId,
         cols: u32,
@@ -128,8 +129,7 @@ impl Pty {
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         data_thread: Arc<OnceLock<Thread>>,
-        render_thread: Arc<OnceLock<Thread>>,
-        child_exit_tx: mpsc::Sender<TabId>,
+        child_exited: impl FnOnce(TabId) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
         TabId: Send + 'static + Into<u64>,
@@ -207,18 +207,12 @@ impl Pty {
             pending_read,
         };
 
-        // The child watcher unparks the render thread so it can handle the
-        // tab close.
         let child_killer = child.clone_killer();
         thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
                 let _ = child.wait();
-                if child_exit_tx.send(tab_id).is_ok()
-                    && let Some(thread) = render_thread.get()
-                {
-                    thread.unpark();
-                }
+                child_exited(tab_id);
             })
             .map_err(io::Error::other)?;
 
@@ -422,22 +416,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn child_exit_wakes_renderer() {
+    fn child_exit_calls_watcher_callback_with_tab_id() {
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (observed_tx, observed_rx) = mpsc::channel();
-        let renderer = thread::spawn(move || {
-            loop {
-                thread::park_timeout(TEST_TIMEOUT * 2);
-                match exit_rx.try_recv() {
-                    Ok(tab_id) => {
-                        observed_tx.send(tab_id).unwrap();
-                        return;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                    Err(mpsc::TryRecvError::Disconnected) => return,
-                }
-            }
-        });
         let (_pty, _writer, _reader) = Pty::spawn(
             42u64,
             80,
@@ -450,13 +430,13 @@ mod tests {
             false,
             None,
             Arc::new(OnceLock::new()),
-            Arc::new(OnceLock::from(renderer.thread().clone())),
-            exit_tx,
+            move |id| {
+                let _ = exit_tx.send(id);
+            },
         )
         .unwrap();
 
-        assert_eq!(observed_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 42);
-        renderer.join().unwrap();
+        assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 42);
     }
 
     #[test]
@@ -523,7 +503,6 @@ mod tests {
             (size.cols, size.rows, size.pixel_width, size.pixel_height)
         }
 
-        let (exit_tx, _exit_rx) = mpsc::channel();
         let (pty, _writer, _reader) = Pty::spawn(
             0u64,
             80,
@@ -536,8 +515,7 @@ mod tests {
             false,
             None,
             Arc::new(OnceLock::new()),
-            Arc::new(OnceLock::new()),
-            exit_tx,
+            |_| {},
         )
         .unwrap();
 
