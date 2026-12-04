@@ -8,6 +8,10 @@ use commands41::EditOutcome;
 use commands41::EditorInput;
 use commands41::apply_input;
 use config41::keybindings::Action;
+use config41::keybindings::KeySpec;
+use config41::keybindings::Keybindings;
+use config41::keybindings::ModifiersState as ShortcutModifiers;
+use config41::keybindings::NamedKey as ShortcutNamedKey;
 use terminal41::ClipboardRequest;
 use terminal41::HostInput;
 use terminal41::KittyFileRequest;
@@ -939,6 +943,64 @@ fn host_command_palette_working_directory(
     resolve_command_palette_working_directory(current_dir, argument)
 }
 
+fn shortcut_named_key(key: NamedKey) -> Option<ShortcutNamedKey> {
+    Some(match key {
+        NamedKey::PageUp => ShortcutNamedKey::PageUp,
+        NamedKey::PageDown => ShortcutNamedKey::PageDown,
+        NamedKey::Home => ShortcutNamedKey::Home,
+        NamedKey::End => ShortcutNamedKey::End,
+        NamedKey::Enter => ShortcutNamedKey::Enter,
+        NamedKey::Tab => ShortcutNamedKey::Tab,
+        NamedKey::Escape => ShortcutNamedKey::Escape,
+        NamedKey::Backspace => ShortcutNamedKey::Backspace,
+        NamedKey::Space => ShortcutNamedKey::Space,
+        NamedKey::ArrowLeft => ShortcutNamedKey::ArrowLeft,
+        NamedKey::ArrowRight => ShortcutNamedKey::ArrowRight,
+        NamedKey::ArrowUp => ShortcutNamedKey::ArrowUp,
+        NamedKey::ArrowDown => ShortcutNamedKey::ArrowDown,
+        NamedKey::Delete => ShortcutNamedKey::Delete,
+        NamedKey::Insert => ShortcutNamedKey::Insert,
+        NamedKey::F1 => ShortcutNamedKey::F1,
+        NamedKey::F2 => ShortcutNamedKey::F2,
+        NamedKey::F3 => ShortcutNamedKey::F3,
+        NamedKey::F4 => ShortcutNamedKey::F4,
+        NamedKey::F5 => ShortcutNamedKey::F5,
+        NamedKey::F6 => ShortcutNamedKey::F6,
+        NamedKey::F7 => ShortcutNamedKey::F7,
+        NamedKey::F8 => ShortcutNamedKey::F8,
+        NamedKey::F9 => ShortcutNamedKey::F9,
+        NamedKey::F10 => ShortcutNamedKey::F10,
+        NamedKey::F11 => ShortcutNamedKey::F11,
+        NamedKey::F12 => ShortcutNamedKey::F12,
+        _ => return None,
+    })
+}
+
+fn lookup_shortcut(
+    bindings: &Keybindings,
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<Action> {
+    let key = match key {
+        Key::Named(key) => KeySpec::Named(shortcut_named_key(*key)?),
+        Key::Character(text) => {
+            let mut chars = text.chars();
+            let first = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeySpec::Char(first)
+        }
+        _ => return None,
+    };
+    let mut shortcut_modifiers = ShortcutModifiers::empty();
+    shortcut_modifiers.set(ShortcutModifiers::SHIFT, modifiers.shift_key());
+    shortcut_modifiers.set(ShortcutModifiers::CONTROL, modifiers.control_key());
+    shortcut_modifiers.set(ShortcutModifiers::ALT, modifiers.alt_key());
+    shortcut_modifiers.set(ShortcutModifiers::SUPER, modifiers.super_key());
+    bindings.lookup(key, shortcut_modifiers)
+}
+
 pub(crate) fn handle_key_event(
     host: &mut WindowHost,
     event: KeyEvent,
@@ -966,7 +1028,8 @@ pub(crate) fn handle_key_event(
         return;
     };
 
-    if let Some(action) = keybindings(&host.render).lookup(&key, host.keyboard.modifiers) {
+    if let Some(action) = lookup_shortcut(&keybindings(&host.render), &key, host.keyboard.modifiers)
+    {
         if run_local_action(host, action, active_tab_id) {
             notify_interaction_changed(
                 &host.input,
@@ -1522,9 +1585,57 @@ pub(crate) fn handle_ime_commit(
 
 #[cfg(test)]
 mod tests {
+    use config41::keybindings::Keybinding;
+    use config41::keybindings::KeybindingConfig;
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[test]
+    fn window_keys_match_configured_shortcuts() {
+        let defaults = Keybindings::defaults();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            lookup_shortcut(&defaults, &Key::Character("V".into()), mods),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            lookup_shortcut(
+                &defaults,
+                &Key::Character("V".into()),
+                mods | ModifiersState::ALT,
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_shortcut(&defaults, &Key::Character("VV".into()), mods),
+            None
+        );
+        assert_eq!(
+            lookup_shortcut(
+                &defaults,
+                &Key::Named(NamedKey::PageUp),
+                ModifiersState::SHIFT
+            ),
+            Some(Action::ScrollPageUp)
+        );
+
+        let binding = Keybinding::from_config_entry(KeybindingConfig {
+            keys: "Alt+Super+F012".into(),
+            action: Action::OpenSearch,
+        })
+        .unwrap();
+        let bindings = Keybindings::from_config(vec![binding]);
+        let mods = ModifiersState::ALT | ModifiersState::SUPER;
+        assert_eq!(
+            lookup_shortcut(&bindings, &Key::Named(NamedKey::F12), mods),
+            Some(Action::OpenSearch)
+        );
+        assert_eq!(
+            lookup_shortcut(&bindings, &Key::Named(NamedKey::F13), mods),
+            None
+        );
+    }
 
     #[test]
     fn open_search_consumes_committed_text() {
