@@ -1,0 +1,14 @@
+[package]
+name    = "protocol41"
+version = "0.2.2"
+edition = "2024"
+
+[dependencies]
+prost = "0.14.6"
+
+[build-dependencies]
+prost-build         = { version = "0.14.6", default-features = false }
+protoc-bin-vendored = "3.3.0"
+
+[lints]
+workspace = true
