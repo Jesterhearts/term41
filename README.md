@@ -194,10 +194,10 @@ cargo run --release
 
 ### Installing
 
-Releases are source-only. To build and install from the GitHub tag into your cargo bin dir:
+Releases are source-only. To build and install from the GitLab tag into your Cargo binary directory:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.1 --locked term41
+cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.2 --locked term41
 ```
 
 The default install enables OxideAV-backed GIF/video decoding, Vulkan rendering, and Wayland
@@ -205,7 +205,7 @@ data-control clipboard support. If you want the smallest dependency surface, or 
 times:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.1 --locked --no-default-features term41
+cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.2 --locked --no-default-features term41
 ```
 
 From a local checkout, use:

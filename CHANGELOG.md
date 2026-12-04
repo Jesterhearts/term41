@@ -2,7 +2,9 @@
 
 All notable changes to `term41` are documented here.
 
-## Unreleased
+## [0.2.2] - 2026-12-03
+
+Summarizes changes since `0.2.1`.
 
 ### Added
 
@@ -16,6 +18,51 @@ All notable changes to `term41` are documented here.
   indexed colors and theme-aware reset values.
 - Added the light/dark preference query (`CSI ? 996 n`) and opt-in notifications when the configured
   terminal palette changes (`DECSET 2031`).
+- Added Nushell integration hooks and support for iTerm2 `OSC 1337` session metadata.
+- Added Kitty text sizing, terminal visibility reports, DEC grapheme mode (`2027`), and in-band
+  resize reports (`2048`).
+- Added program status and progress indicators in tabs, plus hover tooltips for truncated tab
+  titles.
+
+### Changed
+
+- Moved command editing into the shell prompt.
+- Replaced the tab spinner with five stacked dots.
+- Enabled hardware acceleration by default through the `hardware-accelerated` feature and aligned
+  software rendering with hardware rendering, including shared rounded tab styling.
+- Replaced FFmpeg with OxideAV for GIF and video decoding.
+- Required shell permission for Lua scripts to launch processes.
+- Bounded retained command blocks by the configured scrollback limit and gave new tabs the
+  configured scrollback budget.
+
+### Fixed
+
+- Fixed resize reflow, scrollback search, and grid editing after resize. Preserved the terminal
+  layout when the grid dimensions stay the same and kept the main display usable in one-row windows.
+- Fixed scrolling in short grids, filled resize margins without changing the column count, and
+  corrected page memory handling on resize and hard reset.
+- Fixed PTY exit wakeups, pump shutdown, and reported pixel dimensions.
+- Fixed input routing, command history handling, fine-grained mouse wheel scrolling, and the
+  close-window action. Fixed Bash integration hooks and prompt redraws that could create extra
+  command blocks.
+- Fixed editor sizing and placement, including sticky prompts following rows of wide characters.
+- Fixed software prompt rendering and tab handling during startup. Added software fallback when GPU
+  initialization fails and a clean exit if the rendering surface cannot be created.
+- Bounded inline graphics resource use and fixed image placement, rendering, and cache invalidation,
+  including sixel images overlapping the next prompt.
+- Fixed stale glyphs after clearing rows, clipping of wide symbols, and text blink while idle.
+- Fixed paste freezes, first-run config watching, and executable discovery through symlinks.
+  Preserved the last valid configuration when a reload fails.
+
+### Documentation
+
+- Documented terminal protocol compatibility gaps and updated the terminal extensions roadmap.
+- Updated the README install commands for the `0.2.2` tag.
+
+### Internal
+
+- Split rendering into shared, hardware, and software crates.
+- Bumped workspace crate versions to `0.2.2`.
 
 ## [0.2.1] - 2026-05-13
 
@@ -205,3 +252,4 @@ Generated from the changes between tags `0.1.0` and `0.1.1`.
 [0.1.1]: https://gitlab.com/Jesterhearts/term41/compare/0.1.0...0.1.1
 [0.2.0]: https://gitlab.com/Jesterhearts/term41/compare/0.1.1...0.2.0
 [0.2.1]: https://gitlab.com/Jesterhearts/term41/compare/0.2.0...0.2.1
+[0.2.2]: https://gitlab.com/Jesterhearts/term41/compare/0.2.1...0.2.2
