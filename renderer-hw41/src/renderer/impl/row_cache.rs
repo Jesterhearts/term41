@@ -8,10 +8,7 @@ use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
-use super::ClipRect;
 use super::CursorRenderState;
-use super::FrameLayout;
-use super::terminal_row_y;
 
 /// Reuse tracks baked pixels in the terminal layer, not atlas-backed geometry.
 /// A cache hit holds no atlas references and does not need frame pins.
@@ -25,7 +22,6 @@ pub(super) struct RowRenderKey {
     pub(super) cursor: RowCursorKey,
     pub(super) blink: RowBlinkKey,
     pub(super) gutter_marker: RowGutterMarkerKey,
-    pub(super) popup_clip: Option<ClipRectKey>,
     pub(super) background_present: bool,
     pub(super) screen_reverse: bool,
     pub(super) bg_alpha: u8,
@@ -66,14 +62,6 @@ pub(super) struct RowGutterMarkerKey {
     pub(super) prompt_start: bool,
     pub(super) exit_status: Option<i32>,
     pub(super) block_separator: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ClipRectKey {
-    pub(super) left: u32,
-    pub(super) top: u32,
-    pub(super) right: u32,
-    pub(super) bottom: u32,
 }
 
 pub(super) fn invalidate_row_cache_with_neighbors(
@@ -139,25 +127,6 @@ pub(super) fn row_blink_key(
         blink_off: blink_off && blink_attrs.contains(CellAttrs::BLINK),
         rapid_blink_off: rapid_blink_off && blink_attrs.contains(CellAttrs::RAPID_BLINK),
     }
-}
-
-pub(super) fn row_popup_clip_key(
-    row: u32,
-    layout: &FrameLayout,
-    popup_clip: Option<&ClipRect>,
-) -> Option<ClipRectKey> {
-    let clip = popup_clip?;
-    let row_top = terminal_row_y(row, layout);
-    let row_bottom = row_top + layout.cell_h;
-    if row_bottom <= clip.top || row_top >= clip.bottom {
-        return None;
-    }
-    Some(ClipRectKey {
-        left: clip.left.to_bits(),
-        top: clip.top.to_bits(),
-        right: clip.right.to_bits(),
-        bottom: clip.bottom.to_bits(),
-    })
 }
 
 pub(super) fn blank_cached_row(

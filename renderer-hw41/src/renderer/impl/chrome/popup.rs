@@ -1,3 +1,8 @@
+use renderer41::card::CardPaint;
+use renderer41::card::CardStyle;
+use renderer41::card::card_item_paint;
+use renderer41::card::card_paint;
+
 use super::super::*;
 
 pub(in crate::renderer::r#impl) fn shape_centered_popup_line(
@@ -116,56 +121,44 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
     }
 }
 
-pub(super) fn push_bordered_panel(
+pub(super) fn push_card(
     panel: (f32, f32, f32, f32),
-    panel_bg: u32,
-    border: u32,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
 ) {
-    push_rect(
-        panel.0,
-        panel.1,
-        panel.2,
-        panel.3,
-        panel_bg,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0,
-        panel.1,
-        panel.2,
-        1.0,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0,
-        panel.1 + panel.3 - 1.0,
-        panel.2,
-        1.0,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0,
-        panel.1,
-        1.0,
-        panel.3,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0 + panel.2 - 1.0,
-        panel.1,
-        1.0,
-        panel.3,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
+    push_card_paint(card_paint(panel, style), bg_vertices, bg_indices);
+}
+
+pub(super) fn push_card_item(
+    rect: (f32, f32, f32, f32),
+    style: &CardStyle,
+    color: Srgb<u8>,
+    bg_vertices: &mut Vec<BgVertex>,
+    bg_indices: &mut Vec<u32>,
+) {
+    push_card_paint(card_item_paint(rect, style, color), bg_vertices, bg_indices);
+}
+
+fn push_card_paint(
+    paint: Vec<CardPaint>,
+    bg_vertices: &mut Vec<BgVertex>,
+    bg_indices: &mut Vec<u32>,
+) {
+    for CardPaint {
+        rect: (x, y, w, h),
+        color,
+        alpha,
+    } in paint
+    {
+        push_rect(
+            x,
+            y,
+            w,
+            h,
+            pack_color(&color, alpha),
+            bg_vertices,
+            bg_indices,
+        );
+    }
 }

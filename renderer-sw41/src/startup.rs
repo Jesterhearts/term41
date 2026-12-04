@@ -26,6 +26,10 @@ use renderer41::TabContextMenu;
 use renderer41::TabId;
 use renderer41::TabInfo;
 use renderer41::activity_animates;
+use renderer41::card::CardPaint;
+use renderer41::card::CardStyle;
+use renderer41::card::card_item_paint;
+use renderer41::card::card_paint;
 use renderer41::compute_gutter_width;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
@@ -643,48 +647,27 @@ fn paint_gutter_popup(
     let popup_x = popup_x.round() as i32;
     let popup_y = popup_y.round() as i32;
 
-    let panel_bg = Srgb::new(30, 30, 38);
-    let border = Srgb::new(80, 80, 100);
-    let dim_fg = Srgb::new(140, 140, 160);
-    let normal_fg = Srgb::new(220, 220, 220);
-    let hover_bg = Srgb::new(55, 55, 70);
-
-    fill_rect(
+    let style = CardStyle::new(&snap.palette, cell_h as f32);
+    paint_card_spans(
         buffer,
         width,
         height,
-        popup_x,
-        popup_y,
-        popup_w,
-        popup_h,
-        pack_rgb(panel_bg),
-    );
-    fill_rect(
-        buffer,
-        width,
-        height,
-        popup_x,
-        popup_y,
-        popup_w,
-        1,
-        pack_rgb(border),
-    );
-    fill_rect(
-        buffer,
-        width,
-        height,
-        popup_x,
-        popup_y + popup_h - 1,
-        popup_w,
-        1,
-        pack_rgb(border),
+        card_paint(
+            (
+                popup_x as f32,
+                popup_y as f32,
+                popup_w as f32,
+                popup_h as f32,
+            ),
+            &style,
+        ),
     );
 
     let margin = cell_w as f32 * 0.5;
     let max_chars = ((popup_w as f32 - margin * 2.0) / cell_w as f32).max(1.0) as usize;
     if let Some(duration) = popup.duration_text.as_ref() {
         let label: String = duration.chars().take(max_chars).collect();
-        let row = label_row(&label, dim_fg, panel_bg, false);
+        let row = label_row(&label, style.muted, style.surface, false);
         paint_shaped_label(
             font_system,
             snap,
@@ -700,20 +683,20 @@ fn paint_gutter_popup(
     for (idx, item) in GUTTER_MENU_ITEMS.iter().enumerate() {
         let row_y = popup_y + (header_rows + idx) as i32 * cell_h;
         if popup.hovered_item == Some(idx) {
-            fill_rect(
+            paint_card_spans(
                 buffer,
                 width,
                 height,
-                popup_x,
-                row_y,
-                popup_w,
-                cell_h,
-                pack_rgb(hover_bg),
+                card_item_paint(
+                    (popup_x as f32, row_y as f32, popup_w as f32, cell_h as f32),
+                    &style,
+                    style.highlight,
+                ),
             );
         }
 
         let label: String = item.label.chars().take(max_chars).collect();
-        let row = label_row(&label, normal_fg, panel_bg, false);
+        let row = label_row(&label, style.text, style.surface, false);
         paint_shaped_label(
             font_system,
             snap,
@@ -742,40 +725,15 @@ fn paint_tab_context_menu(
     let menu_h = TAB_MENU_ITEMS.len() as i32 * cell_h;
     let menu_x = (menu.x.round() as i32).min(width as i32 - menu_w).max(0);
 
-    let panel_bg = Srgb::new(30, 30, 38);
-    let border = Srgb::new(80, 80, 100);
-    let normal_fg = Srgb::new(220, 220, 220);
-    let hover_bg = Srgb::new(55, 55, 70);
-
-    fill_rect(
+    let style = CardStyle::new(&snap.palette, cell_h as f32);
+    paint_card_spans(
         buffer,
         width,
         height,
-        menu_x,
-        menu_y,
-        menu_w,
-        menu_h,
-        pack_rgb(panel_bg),
-    );
-    fill_rect(
-        buffer,
-        width,
-        height,
-        menu_x,
-        menu_y,
-        menu_w,
-        1,
-        pack_rgb(border),
-    );
-    fill_rect(
-        buffer,
-        width,
-        height,
-        menu_x,
-        menu_y + menu_h - 1,
-        menu_w,
-        1,
-        pack_rgb(border),
+        card_paint(
+            (menu_x as f32, menu_y as f32, menu_w as f32, menu_h as f32),
+            &style,
+        ),
     );
 
     let margin = cell_w as f32 * 0.5;
@@ -783,20 +741,20 @@ fn paint_tab_context_menu(
     for (idx, item) in TAB_MENU_ITEMS.iter().enumerate() {
         let item_y = menu_y + idx as i32 * cell_h;
         if menu.hovered_item == Some(idx) {
-            fill_rect(
+            paint_card_spans(
                 buffer,
                 width,
                 height,
-                menu_x,
-                item_y,
-                menu_w,
-                cell_h,
-                pack_rgb(hover_bg),
+                card_item_paint(
+                    (menu_x as f32, item_y as f32, menu_w as f32, cell_h as f32),
+                    &style,
+                    style.highlight,
+                ),
             );
         }
 
         let label: String = item.label.chars().take(max_chars).collect();
-        let row = label_row(&label, normal_fg, panel_bg, false);
+        let row = label_row(&label, style.text, style.surface, false);
         paint_shaped_label(
             font_system,
             snap,
@@ -1001,13 +959,12 @@ fn paint_command_editor(
         .min(layout.gutter_px + snap.viewport_cols as f32 * cell_w - list_w);
     let list_y = command_completion_list_y(&completion, list_h, snap, layout);
 
-    fill_rect_rgba(
+    let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
+    paint_card_spans(
         buffer,
         width,
         height,
-        rect_i32(list_x, list_y, list_w, list_h),
-        Srgb::new(22, 25, 34),
-        245,
+        card_paint((list_x, list_y, list_w, list_h), &style),
     );
     for (idx, candidate) in editor
         .candidates
@@ -1018,22 +975,16 @@ fn paint_command_editor(
         let row_y = list_y + idx as f32 * cell_h;
         let active = idx == editor.candidate_index;
         if active {
-            fill_rect_rgba(
+            paint_card_spans(
                 buffer,
                 width,
                 height,
-                rect_i32(list_x, row_y, list_w, cell_h),
-                Srgb::new(42, 55, 78),
-                245,
+                card_item_paint((list_x, row_y, list_w, cell_h), &style, style.highlight),
             );
         }
         let label = truncate_command_label(candidate, list_cells.saturating_sub(1));
-        let fg = if active {
-            Srgb::new(225, 232, 255)
-        } else {
-            Srgb::new(170, 180, 200)
-        };
-        let row = label_row(&label, fg, Srgb::new(22, 25, 34), false);
+        let fg = if active { style.text } else { style.muted };
+        let row = label_row(&label, fg, style.surface, false);
         paint_shaped_label(
             font_system,
             snap,
@@ -1525,6 +1476,22 @@ fn rect_i32(
         y: y.round() as i32,
         w: w.round() as i32,
         h: h.round() as i32,
+    }
+}
+
+fn paint_card_spans(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    paint: Vec<CardPaint>,
+) {
+    for CardPaint {
+        rect: (x, y, w, h),
+        color,
+        alpha,
+    } in paint
+    {
+        fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, alpha);
     }
 }
 

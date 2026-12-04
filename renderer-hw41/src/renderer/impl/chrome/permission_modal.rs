@@ -1,15 +1,19 @@
 use renderer41::PermissionChoice;
+use renderer41::card::CardStyle;
 use renderer41::permissions::permission_button_layout;
 use renderer41::permissions::permission_feature_line;
 use renderer41::permissions::permission_panel_rect;
 
 use super::super::*;
+use super::popup::push_card;
+use super::popup::push_card_item;
 
 pub(in crate::renderer::r#impl) fn render_permission_modal(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     modal: &PermissionModal,
     layout: &FrameLayout,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -33,89 +37,19 @@ pub(in crate::renderer::r#impl) fn render_permission_modal(
         layout.tab_bar_h,
     );
 
-    let panel_bg = pack_color(&palette::Srgb::new(24, 24, 32), 255);
-    let border = pack_color(&palette::Srgb::new(132, 132, 164), 255);
-    let button_bg = pack_color(&palette::Srgb::new(46, 46, 58), 255);
-    let button_hover = pack_color(&palette::Srgb::new(74, 74, 94), 255);
-    let button_no_bg = pack_color(&palette::Srgb::new(52, 42, 46), 255);
-    let button_no_hover = pack_color(&palette::Srgb::new(88, 58, 64), 255);
-    let text_fg = pack_color(&palette::Srgb::new(238, 238, 244), 255);
-    let hint_fg = pack_color(&palette::Srgb::new(202, 202, 214), 255);
-
-    push_rect(
-        panel.0,
-        panel.1,
-        panel.2,
-        panel.3,
-        panel_bg,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0,
-        panel.1,
-        panel.2,
-        1.0,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0,
-        panel.1 + panel.3 - 1.0,
-        panel.2,
-        1.0,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0,
-        panel.1,
-        1.0,
-        panel.3,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel.0 + panel.2 - 1.0,
-        panel.1,
-        1.0,
-        panel.3,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-
-    let yes_bg = if modal.hovered == Some(PermissionChoice::Allow) {
-        button_hover
-    } else {
-        button_bg
-    };
-    let no_bg = if modal.hovered == Some(PermissionChoice::Deny) {
-        button_no_hover
-    } else {
-        button_no_bg
-    };
-    push_rect(
-        buttons.yes.0,
-        buttons.yes.1,
-        buttons.yes.2,
-        buttons.yes.3,
-        yes_bg,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        buttons.no.0,
-        buttons.no.1,
-        buttons.no.2,
-        buttons.no.3,
-        no_bg,
-        bg_vertices,
-        bg_indices,
-    );
+    let text_fg = pack_color(&style.text, 255);
+    push_card(panel, style, bg_vertices, bg_indices);
+    for (button, choice) in [
+        (buttons.yes, PermissionChoice::Allow),
+        (buttons.no, PermissionChoice::Deny),
+    ] {
+        let fill = if modal.hovered == Some(choice) {
+            style.highlight
+        } else {
+            style.control
+        };
+        push_card_item(button, style, fill, bg_vertices, bg_indices);
+    }
 
     let baseline = font_system.baseline_offset();
     let feature_line = permission_feature_line(&modal.feature);
@@ -150,7 +84,7 @@ pub(in crate::renderer::r#impl) fn render_permission_modal(
         baseline,
         layout.cell_w,
         layout.cell_h,
-        hint_fg,
+        text_fg,
         fg,
     );
     super::shape_popup_line(
@@ -162,7 +96,7 @@ pub(in crate::renderer::r#impl) fn render_permission_modal(
         baseline,
         layout.cell_w,
         layout.cell_h,
-        hint_fg,
+        text_fg,
         fg,
     );
 }

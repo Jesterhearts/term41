@@ -1,9 +1,12 @@
 use std::time::Duration;
 
 use font41::FontSystem;
+use font41::attrs::CellAttrs;
 use palette::Srgb;
 use renderer41::TabBarHover;
 use renderer41::TabInfo;
+use renderer41::card::CardStyle;
+use renderer41::card::card_paint;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::centered_ink_origin_x;
@@ -11,14 +14,15 @@ use renderer41::paint::fitted_ink_origin_y;
 use renderer41::paint::shape_chrome_label;
 use renderer41::paint::tab_bar_rects;
 use renderer41::paint::tab_title_offset;
+use renderer41::paint::tab_tooltip_y;
 use smol_str::SmolStr;
 use terminal41::TermSnapshot;
 
 use super::blit_glyph;
+use super::dilate_alpha;
 use super::fill_rect;
-use super::label_row;
 use super::pack_rgb;
-use super::paint_shaped_label;
+use super::paint_card_spans;
 
 pub(super) fn paint_tab_bar(
     font_system: &mut FontSystem,
@@ -77,6 +81,7 @@ pub(super) fn paint_tab_bar(
             width,
             height,
             &tab.label,
+            CellAttrs::empty(),
             tab.label_x,
             None,
             title_y,
@@ -90,6 +95,7 @@ pub(super) fn paint_tab_bar(
         width,
         height,
         &plan.new_tab_button.label,
+        CellAttrs::empty(),
         plan.new_tab_button.x,
         Some(plan.new_tab_button.width),
         label_y,
@@ -103,6 +109,7 @@ pub(super) fn paint_tab_bar(
             width,
             height,
             button.label,
+            CellAttrs::empty(),
             button.x,
             Some(button.width),
             label_y,
@@ -119,12 +126,13 @@ fn paint_tab_label(
     width: usize,
     height: usize,
     text: &str,
+    attrs: CellAttrs,
     x: f32,
     centered_width: Option<f32>,
     y: f32,
     color: Srgb<u8>,
 ) {
-    let shaped = shape_chrome_label(font_system, text);
+    let shaped = shape_chrome_label(font_system, text, attrs);
     let baseline = font_system.baseline_offset();
     let cell_w = font_system.cell_width as f32;
     let mut left = f32::INFINITY;
@@ -133,7 +141,7 @@ fn paint_tab_label(
     let mut bottom = f32::NEG_INFINITY;
     let mut glyphs = Vec::with_capacity(shaped.len());
     for glyph in shaped {
-        let raster = font_system.rasterize_glyph_with_drcs(
+        let mut raster = font_system.rasterize_glyph_with_drcs(
             glyph.font_index,
             glyph.glyph_id,
             u32::from(glyph.cells_wide),
@@ -141,6 +149,9 @@ fn paint_tab_label(
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
+        }
+        if attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(glyph.font_index) {
+            dilate_alpha(&mut raster);
         }
         let gx = glyph.col as f32 * cell_w + raster.bearing_x as f32 + glyph.x_offset;
         let gy = baseline - raster.bearing_y as f32 - glyph.y_offset;
@@ -175,59 +186,32 @@ pub(super) fn paint_tab_tooltip(
     width: usize,
     height: usize,
     tooltip: &TabTooltip,
-    panel_y: i32,
+    tab_bar_h: i32,
 ) {
     let cell_w = font_system.cell_width as f32;
     let cell_h = font_system.cell_height as f32;
-    let panel_x = tooltip.x.round() as i32;
-    let panel_w = tooltip.width.round() as i32;
-    let panel_h = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round() as i32;
-    let panel_bg = Srgb::new(30, 30, 38);
-    let border = Srgb::new(80, 80, 100);
-    let normal_fg = Srgb::new(220, 220, 220);
-
-    fill_rect(
+    let panel_h = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
+    let panel_y = tab_tooltip_y(tab_bar_h as f32, panel_h, height as f32, cell_h);
+    let style = CardStyle::new(&snap.palette, cell_h);
+    paint_card_spans(
         buffer,
         width,
         height,
-        panel_x,
-        panel_y,
-        panel_w,
-        panel_h,
-        pack_rgb(panel_bg),
-    );
-    fill_rect(
-        buffer,
-        width,
-        height,
-        panel_x,
-        panel_y,
-        panel_w,
-        1,
-        pack_rgb(border),
-    );
-    fill_rect(
-        buffer,
-        width,
-        height,
-        panel_x,
-        panel_y + panel_h - 1,
-        panel_w,
-        1,
-        pack_rgb(border),
+        card_paint((tooltip.x, panel_y, tooltip.width, panel_h), &style),
     );
 
     for (idx, line) in tooltip.lines.iter().enumerate() {
-        let row = label_row(line, normal_fg, panel_bg, false);
-        paint_shaped_label(
+        paint_tab_label(
             font_system,
-            snap,
             buffer,
             width,
             height,
-            &row,
+            line,
+            tooltip.line_attrs(idx),
             tooltip.x + cell_w * 0.5,
-            panel_y as f32 + cell_h * (0.25 + idx as f32),
+            None,
+            panel_y + cell_h * (0.25 + idx as f32),
+            style.text,
         );
     }
 }
@@ -384,12 +368,16 @@ mod tests {
         let cell_h = font_system.cell_height as usize;
         let bar_h = tab_bar_height(font_system.cell_height) as usize;
         let width = 10 * cell_w;
-        let height = 4 * cell_h;
-        let snap = test_snapshot(10, 3, &[0]);
+        let height = bar_h + 4 * cell_h;
+        let mut snap = test_snapshot(10, 3, &[0]);
+        snap.palette.bg = Srgb::new(240, 238, 232);
+        snap.palette.fg = Srgb::new(35, 40, 45);
+        let style = CardStyle::new(&snap.palette, cell_h as f32);
         let tooltip = TabTooltip {
             x: (2 * cell_w) as f32,
             width: (5 * cell_w) as f32,
             lines: vec!["AAAA".into(), "BBBB".into()],
+            bold_title_lines: 0,
         };
         let mut buffer = vec![0x123456; width * height];
         paint_tab_tooltip(
@@ -404,26 +392,31 @@ mod tests {
 
         let left = 2 * cell_w;
         let right = 7 * cell_w;
-        let bottom = bar_h + (2.5 * cell_h as f32).round() as usize;
-        for y in 0..height {
-            for x in 0..width {
-                let pixel = buffer[y * width + x];
-                if y < bar_h || y >= bottom || x < left || x >= right {
-                    assert_eq!(pixel, 0x123456, "outside panel at ({x}, {y})");
-                } else if y == bar_h || y == bottom - 1 {
-                    assert_eq!(pixel, 0x505064, "border at ({x}, {y})");
-                } else if x == left || x == right - 1 {
-                    assert_eq!(pixel, 0x1e1e26, "horizontal padding at ({x}, {y})");
-                }
-            }
-        }
+        let middle = (left + right) / 2;
+        let gap = renderer41::card::card_gap(cell_h as f32) as usize;
+        let top = bar_h + gap;
+        let bottom = top + (2.5 * cell_h as f32).round() as usize;
+        let pixel = |x, y| buffer[y * width + x];
+        assert_eq!(pixel(middle, bar_h), 0x123456);
+        assert_eq!(pixel(middle, top), pack_rgb(style.border));
+        assert_eq!(pixel(left, top + cell_h), pack_rgb(style.border));
+        assert_eq!(pixel(right - 1, top + cell_h), pack_rgb(style.border));
+        assert_eq!(pixel(middle, bottom - 1), pack_rgb(style.border));
+        assert_eq!(pixel(left + 1, top + cell_h), pack_rgb(style.surface));
+        assert!(pixel(left, top) < 0x123456, "corner only shows shadow");
+        assert!(pixel(middle, bottom) < 0x123456, "shadow below card");
+        assert_eq!(pixel(middle, bottom + 7), 0x123456);
+
         for idx in 0..tooltip.lines.len() {
-            let top = bar_h + ((0.25 + idx as f32) * cell_h as f32).round() as usize;
-            assert!((top..top + cell_h).any(|y| {
-                buffer[y * width + left..y * width + right]
-                    .iter()
-                    .any(|&pixel| (pixel >> 16) > 80 && pixel <= 0xdcdcdc)
-            }));
+            let text_top = top + ((0.25 + idx as f32) * cell_h as f32).round() as usize;
+            assert!(
+                (text_top..text_top + cell_h).any(|y| {
+                    buffer[y * width + left + 1..y * width + right - 1]
+                        .iter()
+                        .any(|&pixel| pixel >> 16 < 150)
+                }),
+                "dark glyphs on line {idx}"
+            );
         }
 
         let clipped_height = 2 * cell_h;
@@ -437,6 +430,28 @@ mod tests {
             &tooltip,
             bar_h as i32,
         );
-        assert_eq!(clipped, buffer[..width * clipped_height]);
+        assert_eq!(clipped[bar_h * width + middle], pack_rgb(style.border));
+        assert_eq!(
+            clipped[(clipped_height - 1) * width + left],
+            pack_rgb(style.border)
+        );
+
+        let mut bold_buffer = vec![0x123456; width * height];
+        let tooltip = TabTooltip {
+            bold_title_lines: 1,
+            ..tooltip
+        };
+        paint_tab_tooltip(
+            &mut font_system,
+            &snap,
+            &mut bold_buffer,
+            width,
+            height,
+            &tooltip,
+            bar_h as i32,
+        );
+        let second_line = (top as f32 + 1.25 * cell_h as f32).floor() as usize * width;
+        assert_ne!(bold_buffer[..second_line], buffer[..second_line]);
+        assert_eq!(bold_buffer[second_line..], buffer[second_line..]);
     }
 }

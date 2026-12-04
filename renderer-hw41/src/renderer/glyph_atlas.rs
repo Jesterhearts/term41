@@ -228,9 +228,8 @@ impl GlyphAtlas {
     /// exhausted the entry or texture capacity. Existing frame slots stay
     /// valid.
     ///
-    /// `synthetic_bold` is only honoured when the underlying face is a colour
-    /// font — stems on outline fonts would smear unpleasantly under a blind
-    /// bitmap dilation, so the caller's request is silently dropped there.
+    /// Set `synthetic_bold` to thicken the raster when the caller needs bold
+    /// text and shaping could not select a bold face.
     pub fn ensure_cached(
         &mut self,
         device: &wgpu::Device,
@@ -242,9 +241,6 @@ impl GlyphAtlas {
         synthetic_bold: bool,
         drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
     ) -> Option<GlyphSlot> {
-        // Outline glyphs never take the synthetic-bold path, so collapse the
-        // key bit to avoid double-caching the same raster under two keys.
-        let synthetic_bold = synthetic_bold && font_system.font_is_color(font_index);
         let key = (
             font_index,
             glyph_id,
@@ -464,10 +460,8 @@ fn free_slot(
 /// Horizontally dilate an RGBA glyph's coverage by one pixel to fake bold
 /// weight. Colour rasters that look like `[r,g,b,a]` per pixel get each
 /// channel's value max'd with its left/right neighbour, which thickens
-/// strokes without disturbing hue. The result is intentionally crude —
-/// outline paths should come from a real bold font when one exists; this
-/// is only the fallback for COLR/CBDT/sbix glyphs (usually emoji or icon
-/// fonts) where a real bold variant almost never ships.
+/// strokes without changing the glyph's bounds. Prefer a real bold face
+/// when one is available.
 fn dilate_alpha(glyph: &mut RasterizedGlyph) {
     let w = glyph.width as usize;
     let h = glyph.height as usize;
