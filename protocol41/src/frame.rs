@@ -95,7 +95,7 @@ mod tests {
         write_frame(&mut stream, &request).unwrap();
         assert_eq!(stream, [0, 0, 0, 4, 0x08, 42, 0x12, 0]);
         let decoded = read_frame(&mut stream.as_slice()).unwrap().unwrap();
-        let reply = accept_hello(decoded, [3; 16]).unwrap();
+        let reply = accept_hello(decoded, [3; 16], &[]).unwrap();
         write_frame(&mut stream, &reply).unwrap();
 
         let mut reader = stream.as_slice();

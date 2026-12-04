@@ -13,6 +13,12 @@ message Envelope {
     Hello hello = 2;
     Welcome welcome = 3;
     ProtocolError error = 4;
+    Create create = 5;
+    List list = 6;
+    Created created = 7;
+    SessionList session_list = 8;
+    Close close = 9;
+    Closed closed = 10;
   }
 }
 
@@ -28,14 +34,86 @@ message Welcome {
   repeated Capability capabilities = 2;
 }
 
-// Optional extensions. None are implemented yet.
+// Optional extensions.
 enum Capability {
   CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_SESSION_CONTROL = 1;
 }
 
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_INVALID_REQUEST = 1;
+  ERROR_CODE_RESOURCE_LIMIT = 2;
+  ERROR_CODE_SPAWN_FAILED = 3;
+  ERROR_CODE_DUPLICATE_CREATE = 4;
+  ERROR_CODE_NOT_FOUND = 5;
+  ERROR_CODE_CLOSE_FAILED = 6;
+}
+
+message Create {
+  // A fresh, caller-generated 16-byte identifier for this create operation.
+  bytes create_id = 1;
+  // An absolute path on the PTY host, encoded as Unix pathname bytes.
+  bytes cwd = 2;
+  // Empty to launch the account's shell.
+  repeated string argv = 3;
+  repeated EnvironmentVariable environment = 4;
+  // Omit for the headless default of 8 by 16 pixels.
+  CellMetrics cell_metrics = 5;
+}
+
+message CellMetrics {
+  uint32 width_px = 1;
+  uint32 height_px = 2;
+}
+
+message EnvironmentVariable {
+  bytes name = 1;
+  bytes value = 2;
+}
+
+message List {}
+
+message SessionId {
+  bytes daemon_instance_id = 1;
+  uint64 number = 2;
+}
+
+message Created {
+  SessionId session_id = 1;
+}
+
+// Terminate the direct child of a detached session and release its retained
+// state. Closing does not guarantee termination of descendants.
+message Close {
+  SessionId session_id = 1;
+}
+
+message Closed {
+  SessionId session_id = 1;
+}
+
+message SessionList {
+  // At capacity a successful Create may replace the earliest-created session
+  // that has exited. Live sessions are never replaced.
+  repeated SessionSummary sessions = 1;
+}
+
+message SessionSummary {
+  SessionId session_id = 1;
+  bytes create_id = 2;
+  optional string title = 3;
+  ChildExit exit = 4;
+  bool reply_delivery_failed = 5;
+}
+
+message ChildExit {
+  oneof status {
+    uint32 exit_code = 1;
+    string signal = 2;
+    bool wait_failed = 3;
+  }
+  bool output_incomplete = 4;
 }
 
 message ProtocolError {

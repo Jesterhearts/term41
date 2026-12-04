@@ -1,9 +1,14 @@
 //! Foreground local daemon for term41.
+//! Managed PTYs use pidfds (Linux 5.3 or newer).
 
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod pane;
+#[cfg(target_os = "linux")]
+mod sessions;
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {

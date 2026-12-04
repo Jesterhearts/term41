@@ -24,6 +24,7 @@ include!(concat!(env!("OUT_DIR"), "/term41.rs"));
 pub fn accept_hello(
     request: Envelope,
     daemon_instance_id: [u8; 16],
+    supported_capabilities: &[Capability],
 ) -> io::Result<Envelope> {
     use envelope::Body;
 
@@ -34,10 +35,13 @@ pub fn accept_hello(
         ));
     }
     let body = match request.body {
-        Some(Body::Hello(_)) => Body::Welcome(Welcome {
+        Some(Body::Hello(hello)) => Body::Welcome(Welcome {
             daemon_instance_id: daemon_instance_id.to_vec(),
-            // No optional capabilities are implemented yet.
-            capabilities: Vec::new(),
+            capabilities: supported_capabilities
+                .iter()
+                .map(|capability| *capability as i32)
+                .filter(|capability| hello.capabilities.contains(capability))
+                .collect(),
         }),
         _ => Body::Error(ProtocolError {
             code: ErrorCode::InvalidRequest.into(),
@@ -72,7 +76,8 @@ mod tests {
         write_frame(&mut wire, &request).unwrap();
         let decoded = read_frame(&mut wire.as_slice()).unwrap().unwrap();
         assert_eq!(decoded, request);
-        let reply = accept_hello(decoded, daemon_instance_id).unwrap();
+        let reply =
+            accept_hello(decoded, daemon_instance_id, &[Capability::SessionControl]).unwrap();
         assert_eq!(reply.request_id, 42);
         let Some(Body::Welcome(welcome)) = reply.body else {
             panic!("Expected Welcome");
@@ -89,6 +94,7 @@ mod tests {
                 body: None,
             },
             [7; 16],
+            &[],
         )
         .unwrap();
         assert_eq!(reply.request_id, 42);
@@ -103,7 +109,7 @@ mod tests {
         let mut request = hello();
         request.request_id = 0;
         assert_eq!(
-            accept_hello(request, [7; 16]).unwrap_err().kind(),
+            accept_hello(request, [7; 16], &[]).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

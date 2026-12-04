@@ -31,6 +31,7 @@ pub use runtime::data_dir_path;
 pub(crate) use runtime::dedupe_paths;
 pub(crate) use runtime::expand_path;
 pub use runtime::init_config;
+pub use runtime::load_config;
 pub use runtime::scripts_dir_path;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;

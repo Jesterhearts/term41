@@ -64,6 +64,22 @@ fn load_from(path: &Path) -> Result<Config, ConfigLoadError> {
     })
 }
 
+/// Read the user's configuration without starting a file watcher.
+pub fn load_config() -> std::io::Result<Config> {
+    let Some(path) = config_path() else {
+        return Ok(Config::default());
+    };
+    match load_from(&path) {
+        Ok(config) => Ok(config),
+        Err(ConfigLoadError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(Config::default())
+        }
+        Err(error) => Err(std::io::Error::other(error)),
+    }
+}
+
 fn reload_from(
     current: &Mutex<Option<Config>>,
     path: &Path,

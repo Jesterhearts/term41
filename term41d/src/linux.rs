@@ -3,20 +3,27 @@ use std::io::Read;
 use std::time::Duration;
 use std::time::Instant;
 
+use protocol41::Capability;
+use protocol41::Envelope;
 use protocol41::LocalStream;
 use protocol41::LocalStreamExt as _;
 use protocol41::accept_hello;
+use protocol41::envelope::Body;
 use protocol41::local::LocalListener;
 use protocol41::local::runtime_directory;
 use protocol41::read_frame_with_limit;
 use protocol41::write_frame;
 
+use super::sessions::Sessions;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HELLO_BYTES: usize = 4 * 1024;
+const MAX_CONTROL_BYTES: usize = 128 * 1024;
 
 pub(super) fn run() -> io::Result<()> {
     let mut instance_id = [0; 16];
     getrandom::fill(&mut instance_id).map_err(io::Error::other)?;
+    let mut sessions = Sessions::new(instance_id)?;
     let listener = LocalListener::bind(&runtime_directory()?)?;
     eprintln!("term41d listening on {}", listener.path().display());
     loop {
@@ -36,33 +43,55 @@ pub(super) fn run() -> io::Result<()> {
             }
             Err(error) => return Err(error),
         };
-        if let Err(error) = reply_to_hello(&mut peer, instance_id, HANDSHAKE_TIMEOUT) {
-            eprintln!("term41d handshake failed: {error}");
+        if let Err(error) = serve_connection(&mut peer, instance_id, &mut sessions) {
+            eprintln!("term41d connection failed: {error}");
         }
     }
 }
 
-fn reply_to_hello(
+fn serve_connection(
     stream: &mut LocalStream,
     instance_id: [u8; 16],
-    timeout: Duration,
+    sessions: &mut Sessions,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut reader = HandshakeReader { stream, deadline };
-    if let Some(request) = read_frame_with_limit(&mut reader, MAX_HELLO_BYTES)? {
-        let reply = accept_hello(request, instance_id)?;
-        stream.set_send_timeout(Some(time_remaining(deadline)?))?;
-        write_frame(stream, &reply)?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let Some(request) = read_until(stream, deadline, MAX_HELLO_BYTES)? else {
+        return Ok(());
+    };
+    let reply = accept_hello(request, instance_id, &[Capability::SessionControl])?;
+    let control = matches!(
+        &reply.body,
+        Some(Body::Welcome(welcome)) if welcome.capabilities.contains(&(Capability::SessionControl as i32))
+    );
+    stream.set_send_timeout(Some(time_remaining(deadline)?))?;
+    write_frame(stream, &reply)?;
+
+    if control {
+        // Each management connection carries one request after Hello.
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        if let Some(request) = read_until(stream, deadline, MAX_CONTROL_BYTES)? {
+            let reply = sessions.request(request)?;
+            stream.set_send_timeout(Some(HANDSHAKE_TIMEOUT))?;
+            write_frame(stream, &reply)?;
+        }
     }
     Ok(())
 }
 
-struct HandshakeReader<'a> {
+fn read_until(
+    stream: &LocalStream,
+    deadline: Instant,
+    max_bytes: usize,
+) -> io::Result<Option<Envelope>> {
+    read_frame_with_limit(&mut DeadlineReader { stream, deadline }, max_bytes)
+}
+
+struct DeadlineReader<'a> {
     stream: &'a LocalStream,
     deadline: Instant,
 }
 
-impl Read for HandshakeReader<'_> {
+impl Read for DeadlineReader<'_> {
     fn read(
         &mut self,
         buffer: &mut [u8],

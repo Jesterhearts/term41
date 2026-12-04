@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -7,6 +8,8 @@ use std::thread::Thread;
 use config41::Config;
 use font41::FontSystem;
 pub use pty_pipe41::ChildEnvironment;
+#[cfg(target_os = "linux")]
+use pty_pipe41::PollingPty;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyReader;
 use pty_pipe41::PtyWriter;
@@ -29,6 +32,13 @@ pub struct PaneRequest {
     pub environment: Option<ChildEnvironment>,
 }
 
+/// Physical dimensions of a terminal cell, independent of any font.
+#[derive(Debug, Clone, Copy)]
+pub struct CellSize {
+    pub width_px: NonZeroU32,
+    pub height_px: NonZeroU32,
+}
+
 /// A terminal and its live PTY. The host decides when to start processing.
 pub struct SpawnedPane {
     pub terminal: Terminal,
@@ -37,11 +47,9 @@ pub struct SpawnedPane {
     pub reader: PtyReader,
 }
 
-/// Create a terminal and start its child with a PTY sized to the main text
-/// area. Pass the handle of the worker that will consume the PTY output as
-/// `data_thread`, so the pump can wake it when output arrives or ends.
-/// The exit callback observes child wait completion independently of pending
-/// output and may run before this function returns.
+/// Start a local pane using the frontend's font metrics and width resolver.
+/// `data_thread` must be the worker that processes PTY output. The exit
+/// callback may run before this function returns, independently of output.
 pub fn spawn_pane(
     request: PaneRequest,
     config: &Config,
@@ -49,26 +57,18 @@ pub fn spawn_pane(
     data_thread: Arc<OnceLock<Thread>>,
     on_child_exit: impl FnOnce() + Send + 'static,
 ) -> io::Result<SpawnedPane> {
-    // A pane on the alternate screen reports no scrollback; use the configured
-    // budget.
-    let mut terminal = Terminal::new(
-        request.cols,
-        request.rows,
-        config.scrollback_lines,
-        config.status_line,
-        config.feature_permissions.clone(),
-        config.limits,
-        fonts.cell_height,
-        fonts.cell_width,
-        config.palette.clone(),
-    );
+    let cell_size = CellSize {
+        width_px: NonZeroU32::new(fonts.cell_width).unwrap_or(NonZeroU32::MIN),
+        height_px: NonZeroU32::new(fonts.cell_height).unwrap_or(NonZeroU32::MIN),
+    };
+    let mut terminal = pane_terminal(&request, config, cell_size);
     let viewport = terminal.viewport();
     let (pty, writer, reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         Pty::spawn(
             viewport.cols,
             viewport.rows,
-            fonts.cell_width,
-            fonts.cell_height,
+            cell_size.width_px.get(),
+            cell_size.height_px.get(),
             Some(term_features(&config.feature_permissions)),
             request.command,
             config.shell_integration.hooks || config.command_editor.enabled,
@@ -88,6 +88,51 @@ pub fn spawn_pane(
         writer,
         reader,
     })
+}
+
+/// Start a Linux pane with supplied physical cell dimensions and Unicode
+/// grapheme widths. The caller drives the PTY and observes child exit.
+#[cfg(target_os = "linux")]
+pub fn spawn_polling_pane(
+    request: PaneRequest,
+    config: &Config,
+    cell_size: CellSize,
+) -> io::Result<(Terminal, PollingPty)> {
+    let mut terminal = pane_terminal(&request, config, cell_size);
+    let viewport = terminal.viewport();
+    let pty = PollingPty::spawn(
+        viewport.cols,
+        viewport.rows,
+        cell_size.width_px.get(),
+        cell_size.height_px.get(),
+        Some(term_features(&config.feature_permissions)),
+        request.command,
+        config.shell_integration.hooks || config.command_editor.enabled,
+        request.cwd,
+        request.environment,
+    )?;
+    terminal.apply_settings(RuntimeSettings::from(config));
+    Ok((terminal, pty))
+}
+
+fn pane_terminal(
+    request: &PaneRequest,
+    config: &Config,
+    cell_size: CellSize,
+) -> Terminal {
+    // A pane on the alternate screen reports no scrollback; use the configured
+    // budget.
+    Terminal::new(
+        request.cols,
+        request.rows,
+        config.scrollback_lines,
+        config.status_line,
+        config.feature_permissions.clone(),
+        config.limits,
+        cell_size.height_px.get(),
+        cell_size.width_px.get(),
+        config.palette.clone(),
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -12,10 +12,19 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use protocol41::Capability;
+use protocol41::CellMetrics;
+use protocol41::Close;
+use protocol41::Create;
 use protocol41::Envelope;
+use protocol41::EnvironmentVariable;
+use protocol41::ErrorCode;
 use protocol41::Hello;
+use protocol41::List;
 use protocol41::LocalStream;
 use protocol41::LocalStreamExt as _;
+use protocol41::SessionId;
+use protocol41::SessionSummary;
 use protocol41::envelope::Body;
 use protocol41::local::connect;
 use protocol41::read_frame;
@@ -30,6 +39,7 @@ impl Daemon {
                 .args(["-c", "umask 0777; exec \"$1\"", "term41d-test"])
                 .arg(env!("CARGO_BIN_EXE_term41d"))
                 .env("XDG_RUNTIME_DIR", runtime_directory)
+                .env("XDG_CONFIG_HOME", runtime_directory)
                 .env_remove("DISPLAY")
                 .env_remove("WAYLAND_DISPLAY")
                 .stdin(Stdio::null())
@@ -120,4 +130,370 @@ fn foreground_daemon_accepts_hello_and_recovers_after_restart() {
     drop(daemon);
     let mut restarted = Daemon::spawn(runtime.path());
     assert_ne!(hello(restarted.connect(runtime.path()), 4), instance);
+}
+
+fn control(
+    daemon: &mut Daemon,
+    runtime_directory: &Path,
+    request: Body,
+) -> Body {
+    let mut stream = daemon.connect(runtime_directory);
+    write_frame(
+        &mut stream,
+        &Envelope {
+            request_id: 1,
+            body: Some(Body::Hello(Hello {
+                capabilities: vec![Capability::SessionControl as i32],
+            })),
+        },
+    )
+    .unwrap();
+    let welcome = read_frame(&mut stream).unwrap().unwrap();
+    let Some(Body::Welcome(welcome)) = welcome.body else {
+        panic!("Expected Welcome")
+    };
+    assert_eq!(welcome.capabilities, [Capability::SessionControl as i32]);
+    write_frame(
+        &mut stream,
+        &Envelope {
+            request_id: 2,
+            body: Some(request),
+        },
+    )
+    .unwrap();
+    let reply = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(reply.request_id, 2);
+    reply.body.unwrap()
+}
+
+#[test]
+fn created_pane_runs_and_answers_the_child_after_the_client_disconnects() {
+    let runtime = tempfile::Builder::new()
+        .prefix("term41d-sessions-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let mut daemon = Daemon::spawn(runtime.path());
+    let command = r#"
+        printf '\033]0;running\007'
+        while [ ! -e continue ]; do sleep 0.02; done
+        stty raw -echo || exit 40
+        printf '\033[6n'
+        reply=$(dd bs=1 count=6 2>/dev/null)
+        [ "$reply" = "$(printf '\033[1;1R')" ] || exit 41
+        printf '\033[16t'
+        reply=$(dd bs=1 count=10 2>/dev/null)
+        [ "$reply" = "$(printf '\033[6;29;11t')" ] || exit 42
+        printf '\033]0;%s\007' "$TEST_TITLE"
+        exit 23
+    "#;
+    let request = Create {
+        create_id: vec![17; 16],
+        cwd: runtime.path().as_os_str().as_encoded_bytes().to_vec(),
+        argv: vec!["/bin/sh".into(), "-c".into(), command.into()],
+        environment: [
+            (b"PATH".as_slice(), b"/usr/bin:/bin".as_slice()),
+            (b"TEST_TITLE".as_slice(), b"detached".as_slice()),
+        ]
+        .into_iter()
+        .map(|(name, value)| EnvironmentVariable {
+            name: name.to_vec(),
+            value: value.to_vec(),
+        })
+        .collect(),
+        cell_metrics: Some(CellMetrics {
+            width_px: 11,
+            height_px: 29,
+        }),
+    };
+    for metrics in [
+        CellMetrics {
+            width_px: 0,
+            height_px: 29,
+        },
+        CellMetrics {
+            width_px: 820,
+            height_px: 29,
+        },
+        CellMetrics {
+            width_px: 11,
+            height_px: 0,
+        },
+        CellMetrics {
+            width_px: 11,
+            height_px: 2731,
+        },
+    ] {
+        let invalid = Create {
+            cell_metrics: Some(metrics),
+            ..request.clone()
+        };
+        let Body::Error(error) = control(&mut daemon, runtime.path(), Body::Create(invalid)) else {
+            panic!("Expected an invalid cell metrics error");
+        };
+        assert_eq!(error.code(), ErrorCode::InvalidRequest);
+    }
+    let Body::Created(created) =
+        control(&mut daemon, runtime.path(), Body::Create(request.clone()))
+    else {
+        panic!("Expected Created");
+    };
+    let Body::Error(error) = control(&mut daemon, runtime.path(), Body::Create(request.clone()))
+    else {
+        panic!("Expected a duplicate-create error");
+    };
+    assert_eq!(error.code(), ErrorCode::DuplicateCreate);
+
+    let Body::SessionList(list) = control(&mut daemon, runtime.path(), Body::List(List {})) else {
+        panic!("Expected SessionList");
+    };
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].session_id, created.session_id);
+    assert!(list.sessions[0].exit.is_none());
+    std::fs::write(runtime.path().join("continue"), b"").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Body::SessionList(list) = control(&mut daemon, runtime.path(), Body::List(List {}))
+        else {
+            panic!("Expected SessionList");
+        };
+        let session = &list.sessions[0];
+        assert_eq!(session.create_id, request.create_id);
+        if let Some(exit) = &session.exit {
+            assert_eq!(session.title.as_deref(), Some("detached"));
+            assert_eq!(
+                exit.status,
+                Some(protocol41::child_exit::Status::ExitCode(23))
+            );
+            assert!(!exit.output_incomplete);
+            assert!(!session.reply_delivery_failed);
+            break;
+        }
+        assert!(Instant::now() < deadline, "Detached child did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn child_exit_is_reported_when_a_descendant_keeps_the_slave_open() {
+    let runtime = tempfile::Builder::new()
+        .prefix("term41d-drain-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let mut daemon = Daemon::spawn(runtime.path());
+    let request = Create {
+        create_id: vec![43; 16],
+        cwd: runtime.path().as_os_str().as_encoded_bytes().to_vec(),
+        argv: [
+            "/bin/sh",
+            "-c",
+            r#"
+                stty raw -echo || exit 40
+                printf '\033[16t'
+                reply=$(dd bs=1 count=9 2>/dev/null)
+                [ "$reply" = "$(printf '\033[6;16;8t')" ] || exit 41
+                trap '' HUP
+                /bin/sleep 3 &
+                exit 7
+            "#,
+        ]
+        .map(String::from)
+        .into(),
+        environment: vec![EnvironmentVariable {
+            name: b"PATH".to_vec(),
+            value: b"/usr/bin:/bin".to_vec(),
+        }],
+        cell_metrics: None,
+    };
+    assert!(matches!(
+        control(&mut daemon, runtime.path(), Body::Create(request)),
+        Body::Created(_)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Body::SessionList(list) = control(&mut daemon, runtime.path(), Body::List(List {}))
+        else {
+            panic!("Expected SessionList");
+        };
+        if let Some(exit) = &list.sessions[0].exit {
+            assert_eq!(
+                exit.status,
+                Some(protocol41::child_exit::Status::ExitCode(7))
+            );
+            assert!(exit.output_incomplete);
+            assert_eq!(pty_master_count(&daemon), 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Drain deadline did not finish the pane"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn pty_master_count(daemon: &Daemon) -> usize {
+    std::fs::read_dir(format!("/proc/{}/fd", daemon.0.id()))
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.unwrap().path()).ok())
+        .filter(|target| target.file_name().is_some_and(|name| name == "ptmx"))
+        .count()
+}
+
+fn shell_request(
+    dir: &Path,
+    serial: u8,
+    script: &str,
+) -> Create {
+    Create {
+        create_id: vec![serial; 16],
+        cwd: dir.as_os_str().as_encoded_bytes().to_vec(),
+        argv: ["/bin/sh", "-c", script].map(String::from).into(),
+        environment: vec![EnvironmentVariable {
+            name: b"PATH".to_vec(),
+            value: b"/usr/bin:/bin".to_vec(),
+        }],
+        cell_metrics: None,
+    }
+}
+
+fn create_shell(
+    daemon: &mut Daemon,
+    dir: &Path,
+    serial: u8,
+    script: &str,
+) -> SessionId {
+    let Body::Created(created) = control(
+        daemon,
+        dir,
+        Body::Create(shell_request(dir, serial, script)),
+    ) else {
+        panic!("Expected Created");
+    };
+    created.session_id.unwrap()
+}
+
+fn sessions(
+    daemon: &mut Daemon,
+    dir: &Path,
+) -> Vec<SessionSummary> {
+    let Body::SessionList(list) = control(daemon, dir, Body::List(List {})) else {
+        panic!("Expected SessionList");
+    };
+    list.sessions
+}
+
+fn wait_for_session(
+    daemon: &mut Daemon,
+    dir: &Path,
+    id: &SessionId,
+    ready: impl Fn(&SessionSummary) -> bool,
+) -> SessionSummary {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let session = sessions(daemon, dir)
+            .into_iter()
+            .find(|session| session.session_id.as_ref() == Some(id))
+            .expect("Session remained listed");
+        if ready(&session) {
+            return session;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Session did not reach the expected state"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn close_reaps_a_live_child_with_stalled_replies_and_releases_its_pty() {
+    let runtime = tempfile::Builder::new()
+        .prefix("term41d-close-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = runtime.path();
+    let mut daemon = Daemon::spawn(dir);
+    let id = create_shell(
+        &mut daemon,
+        dir,
+        1,
+        r#"
+            trap '' HUP
+            printf '\033]0;%s\007' "$$"
+            stty raw -echo || exit 40
+            while printf '\033[6n'; do :; done
+        "#,
+    );
+    let session = wait_for_session(&mut daemon, dir, &id, |session| {
+        session.reply_delivery_failed
+    });
+    assert!(session.exit.is_none());
+    let pid: u32 = session.title.unwrap().parse().unwrap();
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(pty_master_count(&daemon), 1);
+
+    let request = Close {
+        session_id: Some(id.clone()),
+    };
+    let Body::Closed(closed) = control(&mut daemon, dir, Body::Close(request.clone())) else {
+        panic!("Expected Closed");
+    };
+    assert_eq!(closed.session_id, Some(id));
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(pty_master_count(&daemon), 0);
+    assert!(sessions(&mut daemon, dir).is_empty());
+    let Body::Error(error) = control(&mut daemon, dir, Body::Close(request)) else {
+        panic!("Expected NotFound for the closed session");
+    };
+    assert_eq!(error.code(), ErrorCode::NotFound);
+}
+
+#[test]
+fn session_capacity_reclaims_the_oldest_exit_but_never_a_live_session() {
+    let runtime = tempfile::Builder::new()
+        .prefix("term41d-capacity-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = runtime.path();
+    let mut daemon = Daemon::spawn(dir);
+    let live = create_shell(&mut daemon, dir, 1, "exec /bin/sleep 10");
+    for number in 2..=16 {
+        let id = create_shell(&mut daemon, dir, number, "exit 0");
+        assert_eq!(id.number, u64::from(number));
+        wait_for_session(&mut daemon, dir, &id, |session| session.exit.is_some());
+    }
+    let mut request = shell_request(dir, 17, "exit 0");
+    request.cwd = dir.join("missing").as_os_str().as_encoded_bytes().to_vec();
+    let Body::Error(error) = control(&mut daemon, dir, Body::Create(request)) else {
+        panic!("Expected SpawnFailed");
+    };
+    assert_eq!(error.code(), ErrorCode::SpawnFailed);
+    assert_eq!(sessions(&mut daemon, dir).len(), 16);
+    let replacement = create_shell(&mut daemon, dir, 17, "exit 0");
+    assert_eq!(replacement.number, 17);
+    let list = sessions(&mut daemon, dir);
+    let numbers: Vec<_> = list
+        .iter()
+        .map(|session| session.session_id.as_ref().unwrap().number)
+        .collect();
+    let expected: Vec<_> = std::iter::once(1).chain(3..=17).collect();
+    assert_eq!(numbers, expected);
+    assert!(list[0].exit.is_none());
+    assert!(matches!(
+        control(
+            &mut daemon,
+            dir,
+            Body::Close(Close {
+                session_id: Some(live)
+            })
+        ),
+        Body::Closed(_)
+    ));
+    let new = create_shell(&mut daemon, dir, 18, "exit 0");
+    assert_eq!(new.number, 18);
 }

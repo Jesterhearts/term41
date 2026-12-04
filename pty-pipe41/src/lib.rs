@@ -23,6 +23,7 @@ use portable_pty::ChildKiller;
 use portable_pty::CommandBuilder;
 pub use portable_pty::ExitStatus;
 use portable_pty::MasterPty;
+use portable_pty::PtyPair;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
 
@@ -30,8 +31,12 @@ use portable_pty::native_pty_system;
 extern crate log;
 
 mod environment;
+#[cfg(target_os = "linux")]
+mod polling;
 
 pub use environment::ChildEnvironment;
+#[cfg(target_os = "linux")]
+pub use polling::PollingPty;
 
 /// Maximum number of bytes read from the PTY in one pump iteration.
 pub const MAX_READ_CHUNK: usize = 64 * 1024;
@@ -158,54 +163,28 @@ impl Pty {
         data_thread: Arc<OnceLock<Thread>>,
         on_child_exit: impl FnOnce() + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)> {
-        #[cfg(not(unix))]
-        if environment.is_some() {
-            // ConPTY can log caller-derived program paths on launch failure.
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Caller-supplied environments are currently supported only on Unix",
-            ));
-        }
         let start_time = std::time::Instant::now();
-
-        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment.as_ref())?;
-        cmd.env("TERM", "xterm-256color");
-        // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
-        // output on a hardcoded allowlist (viu, chafa, rich, etc.) emit the
-        // iTerm2 OSC 1337 protocol — which we now implement. The app
-        // would otherwise fall back to half-blocks even though we could
-        // render full images.
-        cmd.env("TERM_PROGRAM", "iTerm.app");
-        cmd.env("TERM_PROGRAM_VERSION", "3.5.0");
-        match term_features {
-            Some(features) => cmd.env("TERM_FEATURES", features),
-            None if environment.is_some() => cmd.env_remove("TERM_FEATURES"),
-            None => {}
-        }
-        match cwd {
-            Some(dir) => {
-                if environment.is_some() && (!dir.is_absolute() || !dir.metadata()?.is_dir()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Child working directory must be an absolute directory",
-                    ));
-                }
-                cmd.cwd(dir);
-            }
-            None => {
-                if let Ok(dir) = std::env::current_dir() {
-                    cmd.cwd(dir);
-                }
-            }
-        }
+        let prepared = prepare_pty(
+            pty_size(cols, rows, cell_width, cell_height),
+            term_features,
+            command,
+            shell_hooks,
+            cwd,
+            environment,
+        )?;
 
         // Set up the pump and watcher before launching the child so a failure
         // to allocate a queue or start a thread cannot leave it running.
-        let pair = native_pty_system()
-            .openpty(pty_size(cols, rows, cell_width, cell_height))
+        let reader = prepared
+            .pair
+            .master
+            .try_clone_reader()
             .map_err(io::Error::other)?;
-        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let writer = prepared
+            .pair
+            .master
+            .take_writer()
+            .map_err(io::Error::other)?;
         let (read_tx, rx) = cueue(MAX_BUFFER)?;
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
@@ -251,24 +230,11 @@ impl Pty {
             })
             .map_err(io::Error::other)?;
 
-        let child = pair.slave.spawn_command(cmd).map_err(|error| {
-            if environment.is_some() {
-                // Path lookup errors can contain caller environment values.
-                io::Error::other("Failed to spawn the requested child program")
-            } else {
-                io::Error::other(error)
-            }
-        })?;
-        // Drop our copy of the slave so child exit can signal EOF.
-        drop(pair.slave);
-        #[cfg(unix)]
-        debug!(
-            "Spawned child with PID {:?}, PTY master fd {:?}.",
-            child.process_id(),
-            pair.master.as_raw_fd(),
-        );
-        #[cfg(not(unix))]
-        debug!("Spawned child with PID {:?}.", child.process_id());
+        let StartedPty {
+            master,
+            child,
+            hooks,
+        } = prepared.start()?;
         let child_killer = child.clone_killer();
         if let Err(mpsc::SendError(mut child)) = child_tx.send(child) {
             if child.kill().is_ok() {
@@ -281,7 +247,7 @@ impl Pty {
 
         Ok((
             Self {
-                master: pair.master,
+                master,
                 child_killer,
                 child_status,
                 _hooks: hooks,
@@ -308,6 +274,105 @@ impl Pty {
             .resize(pty_size(cols, rows, cell_width, cell_height))
             .map_err(io::Error::other)
     }
+}
+
+struct PreparedPty {
+    pair: PtyPair,
+    command: CommandBuilder,
+    hooks: Option<hooks41::InstalledHooks>,
+    scoped_environment: bool,
+}
+
+struct StartedPty {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    hooks: Option<hooks41::InstalledHooks>,
+}
+
+impl PreparedPty {
+    fn start(self) -> io::Result<StartedPty> {
+        let child = self
+            .pair
+            .slave
+            .spawn_command(self.command)
+            .map_err(|error| {
+                if self.scoped_environment {
+                    // Path lookup errors can contain caller environment values.
+                    io::Error::other("Failed to spawn the requested child program")
+                } else {
+                    io::Error::other(error)
+                }
+            })?;
+        // Drop our copy of the slave so child exit can signal EOF.
+        drop(self.pair.slave);
+        #[cfg(unix)]
+        debug!(
+            "Spawned child with PID {:?}, PTY master fd {:?}.",
+            child.process_id(),
+            self.pair.master.as_raw_fd(),
+        );
+        #[cfg(not(unix))]
+        debug!("Spawned child with PID {:?}.", child.process_id());
+        Ok(StartedPty {
+            master: self.pair.master,
+            child,
+            hooks: self.hooks,
+        })
+    }
+}
+
+fn prepare_pty(
+    size: PtySize,
+    term_features: Option<String>,
+    command: Option<Vec<String>>,
+    shell_hooks: bool,
+    cwd: Option<std::path::PathBuf>,
+    environment: Option<ChildEnvironment>,
+) -> io::Result<PreparedPty> {
+    #[cfg(not(unix))]
+    if environment.is_some() {
+        // ConPTY can log caller-derived program paths on launch failure.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Caller-supplied environments are currently supported only on Unix",
+        ));
+    }
+    let (mut command, hooks) = shell_command(command, shell_hooks, environment.as_ref())?;
+    command.env("TERM", "xterm-256color");
+    // Advertise the iTerm2 features used by inline-image applications.
+    command.env("TERM_PROGRAM", "iTerm.app");
+    command.env("TERM_PROGRAM_VERSION", "3.5.0");
+    let scoped_environment = environment.is_some();
+    match term_features {
+        Some(features) => command.env("TERM_FEATURES", features),
+        None if scoped_environment => command.env_remove("TERM_FEATURES"),
+        None => {}
+    }
+    match cwd {
+        Some(dir) => {
+            if scoped_environment && (!dir.is_absolute() || !dir.metadata()?.is_dir()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Child working directory must be an absolute directory",
+                ));
+            }
+            command.cwd(dir);
+        }
+        None => {
+            if let Ok(dir) = std::env::current_dir() {
+                command.cwd(dir);
+            }
+        }
+    }
+    let pair = native_pty_system()
+        .openpty(size)
+        .map_err(io::Error::other)?;
+    Ok(PreparedPty {
+        pair,
+        command,
+        hooks,
+        scoped_environment,
+    })
 }
 
 fn pty_size(

@@ -4765,9 +4765,14 @@ dependencies = [
 name = "term41d"
 version = "0.2.2"
 dependencies = [
+ "config41",
  "getrandom 0.4.3",
+ "parking_lot 0.13.0",
  "protocol41",
+ "pty-pipe41",
+ "rustix 1.1.6",
  "tempfile",
+ "terminal41",
 ]
 
 [[package]]
