@@ -153,6 +153,7 @@ pub(crate) struct InputState {
     pub(crate) command_editor_views: HashMap<TabId, CommandLineView>,
     pub(crate) tab_count: usize,
     pub(crate) tab_order: Vec<TabId>,
+    pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) cell_width: u32,
     pub(crate) cell_height: u32,
     pub(crate) gutter_width: u32,
@@ -271,7 +272,6 @@ pub(crate) struct MouseRuntime {
     pub(crate) click_count: u32,
     pub(crate) left_drag_active: bool,
     pub(crate) selection_drag_moved: bool,
-    pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) selection_autoscroll_direction: Option<SelectionAutoscroll>,
     pub(crate) selection_autoscroll_next: Option<Instant>,
     /// Sub-line wheel movement carried over between scroll events, as
@@ -283,10 +283,21 @@ pub(crate) struct MouseRuntime {
     pub(crate) scroll_carry: (f64, f64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct TabDrag {
     pub(crate) tab_id: TabId,
     pub(crate) current_idx: usize,
+    pub(crate) grab_offset: f32,
+    pub(crate) left: f32,
+}
+
+impl TabDrag {
+    pub(crate) fn left_for(
+        self,
+        tab_id: TabId,
+    ) -> Option<f32> {
+        (self.tab_id == tab_id).then_some(self.left)
+    }
 }
 
 pub(crate) struct WindowMetrics {
@@ -431,6 +442,7 @@ mod tests {
             command_editor_views: HashMap::new(),
             tab_count: 1,
             tab_order: vec![TabId(0)],
+            tab_drag: None,
             cell_width: 10,
             cell_height: 20,
             gutter_width: 0,

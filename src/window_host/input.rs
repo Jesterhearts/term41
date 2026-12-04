@@ -569,10 +569,7 @@ pub(crate) fn handle_focus_event(
     window: Option<&Arc<Window>>,
     focused: bool,
 ) {
-    {
-        let Some(target) = active_input_target(input) else {
-            return;
-        };
+    if let Some(target) = active_input_target(input) {
         emit_host_input(target, HostInput::FocusChanged { focused }, true);
     }
     notify_interaction_changed(input, render, startup, window);

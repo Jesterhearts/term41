@@ -494,6 +494,7 @@ fn main() {
         command_editor_views: HashMap::new(),
         tab_count: 1,
         tab_order: vec![TabId(0)],
+        tab_drag: None,
         cell_width,
         cell_height,
         gutter_width: if startup_gutter {
@@ -586,7 +587,6 @@ fn main() {
             click_count: 0,
             left_drag_active: false,
             selection_drag_moved: false,
-            tab_drag: None,
             selection_autoscroll_direction: None,
             selection_autoscroll_next: None,
             scroll_carry: (0.0, 0.0),

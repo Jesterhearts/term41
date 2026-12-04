@@ -2,6 +2,7 @@ use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
 use renderer41::card::CardStyle;
 use renderer41::paint::TabTooltip;
+use renderer41::paint::dragged_tab_rects;
 use renderer41::paint::tab_bar_rects;
 use renderer41::paint::tab_title_offset;
 use renderer41::paint::tab_tooltip_y;
@@ -44,41 +45,53 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         cell_w,
     );
 
-    for rect in tab_bar_rects(
-        &plan,
-        surface_w,
-        cell_w,
-        bar_h,
-        renderer.app_started.elapsed(),
-    ) {
-        push_rect(
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            pack_color(&rect.color, 255),
-            bg_vertices,
-            bg_indices,
-        );
-    }
-
     let label_fg = pack_color(&palette.fg, 255);
-
-    for tab in &plan.tabs {
-        super::shape_and_render_label(
-            renderer,
-            font_system,
-            &tab.label,
-            CellAttrs::empty(),
-            tab.label_x,
-            title_y,
-            baseline,
-            cell_w,
-            None,
-            Some(cell_h),
-            label_fg,
-            fg,
-        );
+    let elapsed = renderer.app_started.elapsed();
+    let bar_rects = tab_bar_rects(&plan, surface_w, cell_w, bar_h, elapsed);
+    let drag_rects = dragged_tab_rects(&plan, cell_w, bar_h, elapsed);
+    for (rects, tabs, vertices, indices, labels) in [
+        (
+            bar_rects,
+            plan.tabs.as_slice(),
+            &mut *bg_vertices,
+            &mut *bg_indices,
+            &mut *fg,
+        ),
+        (
+            drag_rects,
+            plan.dragged_tab.as_slice(),
+            &mut *overlay_bg_vertices,
+            &mut *overlay_bg_indices,
+            &mut *overlay_fg,
+        ),
+    ] {
+        for rect in rects {
+            push_rect(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                pack_color(&rect.color, 255),
+                vertices,
+                indices,
+            );
+        }
+        for tab in tabs {
+            super::shape_and_render_label(
+                renderer,
+                font_system,
+                &tab.label,
+                CellAttrs::empty(),
+                tab.label_x,
+                title_y,
+                baseline,
+                cell_w,
+                None,
+                Some(cell_h),
+                label_fg,
+                labels,
+            );
+        }
     }
 
     super::shape_and_render_label(
