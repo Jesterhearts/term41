@@ -39,3 +39,14 @@ pub struct HistoryDeletionView {
     pub rows: Vec<Option<HistoryDeletionRow>>,
     pub scroll: usize,
 }
+
+#[derive(Default)]
+pub struct Overlays {
+    pub recording_popup: Option<RecordingPopup>,
+    pub permission_modal: Option<crate::PermissionModal>,
+    pub command_palette: Option<CommandPaletteView>,
+    pub history_confirmation: Option<HistoryConfirmationModal>,
+    pub history_deletion: Option<HistoryDeletionView>,
+    pub toast: Option<Toast>,
+    pub preedit: Option<PreeditState>,
+}

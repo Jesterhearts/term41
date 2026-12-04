@@ -2,6 +2,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use font41::attrs::CellAttrs;
+use terminal41::RowSnapshot;
+use terminal41::TermSnapshot;
 
 use super::TabId;
 
@@ -9,6 +11,15 @@ use super::TabId;
 pub const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 pub const TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 pub const RAPID_TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(250);
+
+pub const BELL_FLASH_DURATION: Duration = Duration::from_millis(150);
+
+pub fn bell_flash_alpha(elapsed: Duration) -> Option<u8> {
+    (elapsed < BELL_FLASH_DURATION).then(|| {
+        let progress = elapsed.as_secs_f32() / BELL_FLASH_DURATION.as_secs_f32();
+        (80.0 * (1.0 - progress)) as u8
+    })
+}
 
 pub fn blink_phase_off(
     elapsed: Duration,
@@ -53,6 +64,40 @@ pub fn should_suspend_terminal_area(
         && !reset_cached_rows
         && !terminal_layer_needs_repaint
         && last_rendered_tab_id == Some(active_tab_id)
+}
+
+/// Apply the pinned prompt after deciding whether to reuse the terminal area.
+pub fn apply_sticky_prompt(
+    snap: &mut TermSnapshot,
+    row: Option<RowSnapshot>,
+) {
+    let Some(mut row) = row else {
+        return;
+    };
+    if snap.on_alt_screen || snap.viewport_rows == 0 {
+        return;
+    }
+    // The pinned prompt must not cover visible search results.
+    if snap
+        .rows
+        .iter()
+        .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
+    {
+        return;
+    }
+
+    row.screen_row = 0;
+    if let Some(first) = snap
+        .rows
+        .iter_mut()
+        .find(|row| row.screen_row == 0 && snap.status_line_row != Some(row.screen_row))
+    {
+        *first = row;
+    } else {
+        snap.rows.push(row);
+        snap.rows.sort_by_key(|row| row.screen_row);
+    }
+    snap.reset_cached_rows = true;
 }
 
 #[cfg(test)]

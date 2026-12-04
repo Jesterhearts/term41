@@ -1,3 +1,4 @@
+mod overlays;
 mod tab_bar;
 
 use std::collections::HashMap;
@@ -12,11 +13,13 @@ use config41::CursorShape;
 use font41::FontSystem;
 use font41::RasterizedGlyph;
 use font41::attrs::CellAttrs;
-use image41::decode_image;
+use image41::background::BackgroundFrame;
+use image41::background::BackgroundPlayback;
 use palette::Srgb;
 use renderer41::CURSOR_BLINK_HALF_PERIOD;
 use renderer41::GUTTER_MENU_ITEMS;
 use renderer41::GutterPopup;
+use renderer41::Overlays;
 use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
@@ -38,12 +41,13 @@ use renderer41::frame_state::duration_until_next_phase;
 use renderer41::gutter_popup_origin;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
-use renderer41::layout::apply_terminal_layout_offsets;
 use renderer41::layout::command_completion_layout;
 use renderer41::layout::command_completion_list_y;
 use renderer41::layout::command_cursor_shape;
+use renderer41::layout::image_render_order;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
+use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::layout::truncate_command_label;
 use renderer41::layout::visible_command_editor;
 use renderer41::paint::blink_animation_enabled;
@@ -75,17 +79,38 @@ use winit::window::Window;
 type StartupGlyphKey = (usize, u16, u8, bool, Option<font41::DrcsGeometryClass>);
 
 struct CachedBackground {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+    path: PathBuf,
+    playback: BackgroundPlayback,
+    frame: Option<BackgroundFrame>,
+    dim: f32,
 }
 
 struct StartupFrame {
     snap: TermSnapshot,
     visible_images: Vec<VisibleImage>,
+    block_y_offset_rows: u32,
     cursor_visible: bool,
     blink_off: bool,
     rapid_blink_off: bool,
+}
+
+struct PresentedTerminal {
+    tab: TabId,
+    size: winit::dpi::PhysicalSize<u32>,
+    font_generation: u64,
+    cursor: Option<(u32, u32)>,
+    cursor_style: config41::CursorStyle,
+    images: Vec<VisibleImage>,
+    drcs_glyphs: font41::DrcsGlyphMap,
+    block_y_offset_rows: u32,
+    frame_time: Instant,
+}
+
+#[derive(Default)]
+struct TerminalFrameCache {
+    presented: Option<PresentedTerminal>,
+    rows: Vec<RowSnapshot>,
+    row_generations: Vec<u64>,
 }
 
 pub struct StartupPresenter {
@@ -97,10 +122,9 @@ pub struct StartupPresenter {
     drcs_glyphs: Option<font41::DrcsGlyphMap>,
     gutter_enabled: bool,
     background: Option<CachedBackground>,
+    bell_started: Option<Instant>,
     first_frame: bool,
-    last_tab: Option<TabId>,
-    terminal_rows: Vec<RowSnapshot>,
-    terminal_row_generations: Vec<u64>,
+    terminal: TerminalFrameCache,
 }
 
 impl StartupPresenter {
@@ -141,11 +165,12 @@ impl StartupPresenter {
             glyph_cache: HashMap::new(),
             drcs_glyphs: None,
             gutter_enabled,
-            background: background_path.and_then(|path| load_cached_background(&path)),
+            background: background_path
+                .filter(|path| path.is_file())
+                .and_then(|path| load_cached_background(path, 1.0)),
+            bell_started: None,
             first_frame: true,
-            last_tab: None,
-            terminal_rows: Vec::new(),
-            terminal_row_generations: Vec::new(),
+            terminal: TerminalFrameCache::default(),
         })
     }
 
@@ -187,13 +212,37 @@ impl StartupPresenter {
         self.font_system = fonts;
         self.gutter_enabled = gutter;
         self.glyph_cache.clear();
+        self.terminal.presented = None;
+    }
+
+    pub fn set_background(
+        &mut self,
+        path: Option<PathBuf>,
+        dim: f32,
+        replace: bool,
+    ) {
+        let dim = dim.clamp(0.0, 1.0);
+        if !replace
+            && let Some(background) = &mut self.background
+            && path.as_ref() == Some(&background.path)
+            && (background.frame.is_some() || background.playback.next_frame_in().is_some())
+        {
+            background.dim = dim;
+            return;
+        }
+        self.background = path.and_then(|path| load_cached_background(path, dim));
+    }
+
+    pub fn notify_bell(&mut self) {
+        self.bell_started = Some(Instant::now());
     }
 
     pub fn present(
         &mut self,
         window: &Arc<Window>,
         tab_id: TabId,
-        mut snap: TermSnapshot,
+        snap: TermSnapshot,
+        sticky_prompt_row: Option<RowSnapshot>,
         visible_images: Vec<VisibleImage>,
         tabs: &[TabInfo<'_>],
         new_tab_text: SmolStr,
@@ -201,15 +250,9 @@ impl StartupPresenter {
         tab_context_menu: Option<&TabContextMenu>,
         gutter_popup: Option<&GutterPopup>,
         command_editor: Option<&commands41::CommandLineView>,
+        overlays: &Overlays,
         maximized: bool,
     ) -> Option<Duration> {
-        if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
-            !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
-                && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
-        }) {
-            self.glyph_cache.clear();
-            self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
-        }
         let size = window.inner_size();
         let width = NonZeroU32::new(size.width.max(1))?;
         let height = NonZeroU32::new(size.height.max(1))?;
@@ -218,30 +261,6 @@ impl StartupPresenter {
             warn!("startup presenter: resize failed: {err}");
             return None;
         }
-
-        let cell_w = self.font_system.cell_width as i32;
-        let cell_h = self.font_system.cell_height as i32;
-        let gutter_w = if self.gutter_enabled {
-            compute_gutter_width(self.font_system.cell_width) as i32
-        } else {
-            0
-        };
-        let command_editor = visible_command_editor(command_editor, &snap);
-        let mut layout = FrameLayout::new(
-            &self.font_system,
-            gutter_w as u32,
-            !tabs.is_empty(),
-            size.height,
-        );
-        apply_terminal_layout_offsets(&mut layout, &snap);
-
-        if self.last_tab.replace(tab_id) != Some(tab_id) {
-            snap.reset_cached_rows = true;
-        }
-        self.apply_terminal_snapshot_rows(&snap);
-        snap.rows = self.terminal_rows.clone();
-        let frame = build_startup_frame(snap, visible_images, self.app_started);
-
         let mut buffer = match self.surface.buffer_mut() {
             Ok(buffer) => buffer,
             Err(err) => {
@@ -250,15 +269,65 @@ impl StartupPresenter {
             }
         };
 
+        let cell_w = self.font_system.cell_width as i32;
+        let cell_h = self.font_system.cell_height as i32;
+        let gutter_w = if self.gutter_enabled {
+            compute_gutter_width(self.font_system.cell_width) as i32
+        } else {
+            0
+        };
+        let (mut frame, terminal_suspended) = self.terminal.prepare_frame(
+            tab_id,
+            size,
+            self.font_system.font_generation(),
+            snap,
+            sticky_prompt_row,
+            visible_images,
+            self.app_started,
+        );
+        let snap = &frame.snap;
+        if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
+            !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
+                && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
+        }) {
+            self.glyph_cache.clear();
+            self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
+        }
+        let command_editor = visible_command_editor(command_editor, snap);
+        let mut layout = FrameLayout::new(
+            &self.font_system,
+            gutter_w as u32,
+            !tabs.is_empty(),
+            size.height,
+        );
+        layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
+        frame
+            .visible_images
+            .sort_by(|left, right| image_render_order(left, right, &layout));
+        let first_over_text = frame
+            .visible_images
+            .partition_point(|image| image.z_index < 0);
+        let (under_text, over_text) = frame.visible_images.split_at(first_over_text);
+
         let width = width.get() as usize;
         let height = height.get() as usize;
         let baseline = self.font_system.baseline_offset();
         let tab_bar_h = layout.tab_bar_h.round() as i32;
 
         clear(buffer.as_mut(), pack_rgb(frame.snap.palette.bg));
-        if let Some(background) = self.background.as_ref() {
-            paint_cached_background(buffer.as_mut(), width, height, background);
-        }
+        let background_delay = self.background.as_mut().and_then(|background| {
+            if let Some(frame) = background.playback.advance() {
+                background.frame = Some(frame);
+            }
+            if let Some(frame) = &background.frame {
+                paint_cached_background(buffer.as_mut(), width, height, frame, background.dim);
+            }
+            background.playback.next_frame_in()
+        });
+        let has_background = self
+            .background
+            .as_ref()
+            .is_some_and(|bg| bg.frame.is_some());
         let tab_tooltip = paint_tab_bar(
             &mut self.font_system,
             &frame.snap,
@@ -273,6 +342,14 @@ impl StartupPresenter {
             maximized,
             self.app_started.elapsed(),
         );
+        paint_visible_images(
+            buffer.as_mut(),
+            width,
+            height,
+            under_text,
+            &layout,
+            gutter_w,
+        );
         let terminal_cursor_visible = frame.cursor_visible;
         let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, command_editor);
         let block_cursor = match cursor_shape {
@@ -282,6 +359,9 @@ impl StartupPresenter {
                 .map(|(row, col)| text_cursor(&frame.snap, row, col)),
             _ => None,
         };
+        let terminal_bottom = frame.snap.status_line_row.map_or(height as f32, |row| {
+            snapshot_row_y(row, &frame.snap, &layout)
+        });
 
         for row in &frame.snap.rows {
             let row_idx = row.screen_row;
@@ -293,11 +373,28 @@ impl StartupPresenter {
                 continue;
             }
             let row_top = snapshot_row_y(row_idx, &frame.snap, &layout);
-            let (y, row_height) = pixel_span(row_top, row_top + layout.cell_h);
-            if y >= height as i32 {
-                break;
+            let bottom = if frame.snap.status_line_row == Some(row_idx) {
+                height as f32
+            } else {
+                terminal_bottom
+            };
+            if pixel_edge(row_top) >= pixel_edge(bottom) {
+                // Shifted rows can fall below the status row.
+                continue;
             }
-
+            if row.block_separator {
+                let (x, y, w, h) =
+                    renderer41::decorations::block_separator_span(&frame.snap, row_top, &layout);
+                fill_rect_rgba(
+                    buffer.as_mut(),
+                    width,
+                    height,
+                    rect_i32(x, y, w, h),
+                    frame.snap.palette.fg,
+                    72,
+                );
+                continue;
+            }
             let effective_cell_w =
                 layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
             let visible_cols = visible_row_cols(&frame.snap, row);
@@ -309,12 +406,12 @@ impl StartupPresenter {
                 &frame.snap,
                 row,
                 row_idx,
-                y,
+                row_top,
                 effective_cell_w,
-                row_height,
+                layout.cell_h,
                 gutter_w,
                 block_cursor,
-                self.background.is_some(),
+                has_background,
             );
 
             let glyphs = collect_row_glyphs(
@@ -377,14 +474,6 @@ impl StartupPresenter {
             &layout,
         );
 
-        paint_visible_images(
-            buffer.as_mut(),
-            width,
-            height,
-            &frame.visible_images,
-            &layout,
-            gutter_w,
-        );
         paint_cursor_overlay(
             buffer.as_mut(),
             width,
@@ -395,13 +484,48 @@ impl StartupPresenter {
             &layout,
             gutter_w,
         );
+        let bell_delay = self.bell_started.and_then(|started| {
+            let alpha = renderer41::frame_state::bell_flash_alpha(started.elapsed())?;
+            fill_rect_rgba(
+                buffer.as_mut(),
+                width,
+                height,
+                rect_i32(0.0, 0.0, width as f32, height as f32),
+                Srgb::new(255, 255, 255),
+                alpha,
+            );
+            Some(Duration::from_millis(16))
+        });
+
+        let chrome_layout = FrameLayout {
+            cell_w: cell_w as f32,
+            cell_h: cell_h as f32,
+            ..layout
+        };
+        let mut overlay_painter = overlays::OverlayPainter {
+            font_system: &mut self.font_system,
+            glyph_cache: &mut self.glyph_cache,
+            buffer: buffer.as_mut(),
+            width,
+            height,
+        };
+        overlay_painter.paint_terminal(&frame.snap, &layout, overlays.preedit.as_ref());
+        paint_visible_images(
+            overlay_painter.buffer,
+            width,
+            height,
+            over_text,
+            &layout,
+            gutter_w,
+        );
+        overlay_painter.paint_popups(overlays, &chrome_layout, &frame.snap.palette);
         if let Some(command_editor) = command_editor {
             paint_command_editor(
-                &mut self.font_system,
+                overlay_painter.font_system,
                 &frame.snap,
                 command_editor,
                 &layout,
-                buffer.as_mut(),
+                overlay_painter.buffer,
                 width,
                 height,
             );
@@ -411,15 +535,16 @@ impl StartupPresenter {
             && let Some(tooltip) = tab_tooltip.as_ref()
         {
             paint_tab_tooltip(
-                &mut self.font_system,
+                overlay_painter.font_system,
                 &frame.snap,
-                buffer.as_mut(),
+                overlay_painter.buffer,
                 width,
                 height,
                 tooltip,
                 tab_bar_h,
             );
         }
+        overlay_painter.paint_top(overlays, &chrome_layout, &frame.snap.palette);
         if gutter_w > 0
             && let Some(popup) = gutter_popup
         {
@@ -464,42 +589,128 @@ impl StartupPresenter {
             .iter()
             .any(|tab| activity_animates(tab.activity))
             .then(|| duration_until_next_phase(started.elapsed(), TAB_SPARK_INTERVAL));
-        next_startup_redraw_delay(&frame, started)
+        (!terminal_suspended)
+            .then(|| next_startup_redraw_delay(&frame, started))
+            .flatten()
             .into_iter()
             .chain(spark_delay)
+            .chain(background_delay)
+            .chain(bell_delay)
             .min()
     }
+}
 
-    fn apply_terminal_snapshot_rows(
+impl TerminalFrameCache {
+    fn prepare_frame(
+        &mut self,
+        tab: TabId,
+        size: winit::dpi::PhysicalSize<u32>,
+        font_generation: u64,
+        mut snap: TermSnapshot,
+        sticky_prompt_row: Option<RowSnapshot>,
+        mut images: Vec<VisibleImage>,
+        started: Instant,
+    ) -> (StartupFrame, bool) {
+        let now = Instant::now();
+        let suspended = self.presented.as_ref().filter(|previous| {
+            renderer41::should_suspend_terminal_area(
+                tab,
+                Some(previous.tab),
+                snap.synchronized_update_active,
+                snap.reset_cached_rows,
+                previous.size != size || previous.font_generation != font_generation,
+            )
+        });
+        let terminal_suspended = suspended.is_some();
+        let (frame_time, block_y_offset_rows) = if let Some(previous) = suspended {
+            // Let the status line update without applying the incoming
+            // terminal rows, sticky prompt, cursor, or inline images.
+            snap.cursor = previous.cursor;
+            snap.cursor_style = previous.cursor_style;
+            snap.drcs_glyphs.clone_from(&previous.drcs_glyphs);
+            images.clone_from(&previous.images);
+            let layout = (previous.frame_time, previous.block_y_offset_rows);
+            self.apply_status_row(&snap);
+            layout
+        } else {
+            if self
+                .presented
+                .as_ref()
+                .is_none_or(|previous| previous.tab != tab)
+            {
+                snap.reset_cached_rows = true;
+            }
+            renderer41::frame_state::apply_sticky_prompt(&mut snap, sticky_prompt_row);
+            // The row cache pads up to the status line, but only the rows in
+            // the snapshot count toward the height of the command blocks.
+            let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, &snap);
+            self.apply_rows(&snap);
+            self.presented = Some(PresentedTerminal {
+                tab,
+                size,
+                font_generation,
+                cursor: snap.cursor,
+                cursor_style: snap.cursor_style,
+                images: images.clone(),
+                drcs_glyphs: snap.drcs_glyphs.clone(),
+                block_y_offset_rows,
+                frame_time: now,
+            });
+            (now, block_y_offset_rows)
+        };
+        snap.rows.clone_from(&self.rows);
+        let frame = build_startup_frame(
+            snap,
+            images,
+            block_y_offset_rows,
+            frame_time.duration_since(started),
+        );
+        (frame, terminal_suspended)
+    }
+
+    fn apply_rows(
         &mut self,
         snap: &TermSnapshot,
     ) {
         let total_rows = startup_cached_row_count(snap);
-        if snap.reset_cached_rows || self.terminal_rows.len() != total_rows {
-            self.terminal_rows = (0..total_rows)
+        if snap.reset_cached_rows || self.rows.len() != total_rows {
+            self.rows = (0..total_rows)
                 .map(|row| blank_startup_row(row as u32, snap.viewport_cols, &snap.palette))
                 .collect();
-            self.terminal_row_generations = vec![u64::MAX; total_rows];
+            self.row_generations = vec![u64::MAX; total_rows];
         }
 
         for row in &snap.rows {
             let idx = row.screen_row as usize;
-            if idx >= self.terminal_rows.len() {
-                self.terminal_rows.resize_with(idx + 1, || {
+            if idx >= self.rows.len() {
+                self.rows.resize_with(idx + 1, || {
                     blank_startup_row(0, snap.viewport_cols, &snap.palette)
                 });
-                self.terminal_rows[idx].screen_row = idx as u32;
-                self.terminal_row_generations.resize(idx + 1, u64::MAX);
+                self.rows[idx].screen_row = idx as u32;
+                self.row_generations.resize(idx + 1, u64::MAX);
             }
             if self
-                .terminal_row_generations
+                .row_generations
                 .get(idx)
                 .is_some_and(|generation| *generation == row.generation)
             {
                 continue;
             }
-            self.terminal_rows[idx] = row.clone();
-            self.terminal_row_generations[idx] = row.generation;
+            self.rows[idx] = row.clone();
+            self.row_generations[idx] = row.generation;
+        }
+    }
+
+    fn apply_status_row(
+        &mut self,
+        snap: &TermSnapshot,
+    ) {
+        if let Some(idx) = snap.status_line_row
+            && let Some(cached) = self.rows.get_mut(idx as usize)
+            && let Some(row) = snap.rows.iter().find(|row| row.screen_row == idx)
+        {
+            cached.clone_from(row);
+            self.row_generations[idx as usize] = row.generation;
         }
     }
 }
@@ -544,15 +755,16 @@ fn blank_startup_row(
 fn build_startup_frame(
     snap: TermSnapshot,
     visible_images: Vec<VisibleImage>,
-    started: Instant,
+    block_y_offset_rows: u32,
+    elapsed: Duration,
 ) -> StartupFrame {
-    let elapsed = started.elapsed();
     let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let cursor_visible = cursor_visible_for_frame(&snap, elapsed);
     StartupFrame {
         snap,
         visible_images,
+        block_y_offset_rows,
         cursor_visible,
         blink_off,
         rapid_blink_off,
@@ -864,9 +1076,13 @@ fn pixel_span(
     start: f32,
     end: f32,
 ) -> (i32, i32) {
-    let first = (start - 0.5).ceil() as i32;
-    let limit = (end - 0.5).ceil() as i32;
+    let first = pixel_edge(start);
+    let limit = pixel_edge(end);
     (first, limit - first)
+}
+
+fn pixel_edge(position: f32) -> i32 {
+    (position - 0.5).ceil() as i32
 }
 
 fn paint_row_backgrounds(
@@ -876,16 +1092,18 @@ fn paint_row_backgrounds(
     snap: &TermSnapshot,
     row: &RowSnapshot,
     row_idx: u32,
-    y: i32,
+    row_top: f32,
     cell_w: f32,
-    cell_h: i32,
+    cell_h: f32,
     gutter_w: i32,
     block_cursor: Option<(u32, u32)>,
     has_background_image: bool,
 ) {
+    let (y, row_height) = pixel_span(row_top, row_top + cell_h);
     for col in 0..visible_row_cols(snap, row) {
-        let x = gutter_w + (col as f32 * cell_w) as i32;
-        let width_px = cell_background_width(x as f32, cell_w, width as f32) as i32;
+        let cell_x = gutter_w as f32 + col as f32 * cell_w;
+        let bg_width = cell_background_width(cell_x, cell_w, width as f32);
+        let (x, width_px) = pixel_span(cell_x, cell_x + bg_width);
         let painted =
             resolve_painted_cell(snap, row, row_idx, col, block_cursor, has_background_image);
         if let Some(bg) = painted.fill_bg {
@@ -901,12 +1119,31 @@ fn paint_row_backgrounds(
                     0,
                     y,
                     gutter_w,
-                    cell_h,
+                    row_height,
                     pack_rgb(gutter_bg),
                 );
             }
-            fill_rect(buffer, width, height, x, y, width_px, cell_h, pack_rgb(bg));
+            fill_rect(
+                buffer,
+                width,
+                height,
+                x,
+                y,
+                width_px,
+                row_height,
+                pack_rgb(bg),
+            );
         }
+        renderer41::decorations::cell_decoration_spans(
+            snap,
+            row,
+            col as usize,
+            (cell_x, row_top, cell_w, cell_h),
+            painted.base_fg,
+            |(x, y, w, h), color| {
+                fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, 255);
+            },
+        );
     }
 }
 
@@ -1027,14 +1264,18 @@ fn paint_status_line_chrome(
     paint_shaped_label(font_system, snap, buffer, width, height, &row, x, y as f32);
 }
 
-fn load_cached_background(path: &PathBuf) -> Option<CachedBackground> {
-    let bytes = std::fs::read(path).ok()?;
-    let decoded = decode_image(&bytes)?;
-    let frame = decoded.frames.first()?.clone();
+fn load_cached_background(
+    path: PathBuf,
+    dim: f32,
+) -> Option<CachedBackground> {
+    let playback = BackgroundPlayback::open(path.clone())
+        .inspect_err(|error| warn!("background image: cannot start decoder: {error}"))
+        .ok()?;
     Some(CachedBackground {
-        width: decoded.width,
-        height: decoded.height,
-        pixels: frame.pixels,
+        path,
+        playback,
+        frame: None,
+        dim,
     })
 }
 
@@ -1042,36 +1283,25 @@ fn paint_cached_background(
     buffer: &mut [u32],
     width: usize,
     height: usize,
-    background: &CachedBackground,
+    frame: &BackgroundFrame,
+    dim: f32,
 ) {
-    let aspect_buffer = background.width as f32 / background.height as f32;
-    let aspect_window = width as f32 / height as f32;
-    let (dst_x, dst_y, dst_w, dst_h) = if aspect_buffer > aspect_window {
-        let w = width as i32;
-        let h = (w as f32 / aspect_buffer).round() as i32;
-        let x = 0;
-        let y = ((height as i32 - h) / 2).max(0);
-        (x, y, w, h)
-    } else {
-        let h = height as i32;
-        let w = (h as f32 * aspect_buffer).round() as i32;
-        let x = ((width as i32 - w) / 2).max(0);
-        let y = 0;
-        (x, y, w, h)
-    };
-
+    let scale = (width as f32 / frame.width as f32).max(height as f32 / frame.height as f32);
+    let dst_w = (scale * frame.width as f32).round() as i32;
+    let dst_h = (scale * frame.height as f32).round() as i32;
     blit_scaled_rgba(
         buffer,
         width,
         height,
         [0, 0, width as i32, height as i32],
-        dst_x,
-        dst_y,
+        (width as i32 - dst_w) / 2,
+        (height as i32 - dst_h) / 2,
         dst_w,
         dst_h,
-        background.width as usize,
-        background.height as usize,
-        &background.pixels,
+        frame.width as usize,
+        frame.height as usize,
+        &frame.pixels,
+        dim,
     );
 }
 
@@ -1122,6 +1352,7 @@ fn paint_visible_images(
             image.image.width as usize,
             image.image.height as usize,
             &frame.pixels,
+            1.0,
         );
     }
 }
@@ -1138,6 +1369,7 @@ fn blit_scaled_rgba(
     src_w: usize,
     src_h: usize,
     pixels: &[u8],
+    dim: f32,
 ) {
     if dst_w <= 0 || dst_h <= 0 {
         return;
@@ -1169,9 +1401,16 @@ fn blit_scaled_rgba(
         let src_y = ((y as i32 - dst_y) as f32 * scale_y).clamp(0.0, (src_h - 1) as f32);
         for x in min_x..max_x {
             let src_x = ((x as i32 - dst_x) as f32 * scale_x).clamp(0.0, (src_w - 1) as f32);
-            let rgba = sample_bilinear_rgba(pixels, src_w, src_h, src_x, src_y);
+            let [r, g, b, alpha] = sample_bilinear_rgba(pixels, src_w, src_h, src_x, src_y);
             let idx = y * width + x;
-            buffer[idx] = blend_rgba_over(buffer[idx], rgba[0], rgba[1], rgba[2], rgba[3]);
+            let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
+            buffer[idx] = blend_rgba_over(
+                buffer[idx],
+                dim_channel(r),
+                dim_channel(g),
+                dim_channel(b),
+                alpha,
+            );
         }
     }
 }
@@ -1579,9 +1818,9 @@ mod tests {
                 &snap,
                 &snap.rows[0],
                 0,
-                0,
+                0.0,
                 4.0,
-                1,
+                1.0,
                 0,
                 None,
                 false,
@@ -1611,7 +1850,20 @@ mod tests {
     fn scaled_rgba_blit_clips_negative_destination() {
         let mut buffer = vec![0x000000; 4];
         let pixels = vec![255, 0, 0, 255];
-        blit_scaled_rgba(&mut buffer, 2, 2, [0, 0, 2, 2], -1, -1, 2, 2, 1, 1, &pixels);
+        blit_scaled_rgba(
+            &mut buffer,
+            2,
+            2,
+            [0, 0, 2, 2],
+            -1,
+            -1,
+            2,
+            2,
+            1,
+            1,
+            &pixels,
+            1.0,
+        );
 
         assert_eq!(buffer[0], 0xff0000);
         assert_eq!(buffer[1], 0x000000);
@@ -1623,7 +1875,20 @@ mod tests {
     fn scaled_rgba_blit_respects_content_clip() {
         let mut buffer = vec![0x000000; 4];
         let pixels = vec![255, 0, 0, 255];
-        blit_scaled_rgba(&mut buffer, 2, 2, [0, 1, 2, 2], 0, 0, 2, 2, 1, 1, &pixels);
+        blit_scaled_rgba(
+            &mut buffer,
+            2,
+            2,
+            [0, 1, 2, 2],
+            0,
+            0,
+            2,
+            2,
+            1,
+            1,
+            &pixels,
+            1.0,
+        );
 
         assert_eq!(buffer[0], 0x000000);
         assert_eq!(buffer[1], 0x000000);
@@ -1635,7 +1900,20 @@ mod tests {
     fn scaled_rgba_blit_alpha_blends_over_existing_pixel() {
         let mut buffer = vec![0x0000ff];
         let pixels = vec![255, 0, 0, 128];
-        blit_scaled_rgba(&mut buffer, 1, 1, [0, 0, 1, 1], 0, 0, 1, 1, 1, 1, &pixels);
+        blit_scaled_rgba(
+            &mut buffer,
+            1,
+            1,
+            [0, 0, 1, 1],
+            0,
+            0,
+            1,
+            1,
+            1,
+            1,
+            &pixels,
+            1.0,
+        );
 
         assert_eq!(buffer[0], 0x80007f);
     }
@@ -1675,7 +1953,7 @@ mod tests {
                 time,
             )
             .collect();
-            let frame = build_startup_frame(test_snapshot(80, 24, &[]), images, now);
+            let frame = build_startup_frame(test_snapshot(80, 24, &[]), images, 0, Duration::ZERO);
             let mut buffer = [0u32; 1];
             paint_visible_images(&mut buffer, 1, 1, &frame.visible_images, &layout, 0);
             assert_eq!(buffer[0], expected);
@@ -1731,6 +2009,97 @@ mod tests {
         snap.rows.push(test_row(24, 80, &snap.palette));
 
         assert_eq!(startup_cached_row_count(&snap), 25);
+    }
+
+    #[test]
+    fn status_line_cache_padding_does_not_move_prompt_to_top() {
+        let mut cache = TerminalFrameCache::default();
+        let mut snap = test_snapshot(10, 4, &[0, 4]);
+        snap.total_rows = 5;
+        snap.status_line_row = Some(4);
+        snap.cursor = Some((0, 0));
+        let size = winit::dpi::PhysicalSize::new(80, 96);
+
+        let (frame, _) =
+            cache.prepare_frame(TabId(1), size, 0, snap, None, Vec::new(), Instant::now());
+
+        assert_eq!(frame.snap.rows.len(), 5);
+        assert_eq!(frame.block_y_offset_rows, 3);
+    }
+
+    #[test]
+    fn sticky_prompt_does_not_bypass_synchronized_output() {
+        let started = Instant::now();
+        let tab = TabId(1);
+        let size = winit::dpi::PhysicalSize::new(80, 48);
+        let mut cache = TerminalFrameCache::default();
+        let mut snap = test_snapshot(10, 2, &[0, 1, 2]);
+        snap.total_rows = 3;
+        snap.status_line_row = Some(2);
+        snap.cursor = Some((1, 0));
+        snap.rows[1].cells[0] = SmolStr::new_inline("A");
+        let mut sticky = snap.rows[0].clone();
+        sticky.sticky_prompt = true;
+        sticky.cells[0] = SmolStr::new_inline("P");
+        let image = VisibleImage {
+            image: image41::DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]),
+            id: 7,
+            kitty_image_id: None,
+            screen_row: 1,
+            screen_col: 0,
+            clip_cell: None,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            display_width: 1,
+            display_height: 1,
+            frame_index: 0,
+            next_frame_in: None,
+            z_index: 0,
+        };
+        let (first, suspended) = cache.prepare_frame(
+            tab,
+            size,
+            0,
+            snap.clone(),
+            Some(sticky.clone()),
+            vec![image],
+            started,
+        );
+        assert!(!suspended);
+        assert_eq!(first.snap.rows[0].cells[0], "P");
+
+        snap.reset_cached_rows = false;
+        snap.synchronized_update_active = true;
+        snap.cursor = Some((1, 1));
+        snap.rows[1].generation += 1;
+        snap.rows[1].cells[0] = SmolStr::new_inline("B");
+        snap.rows[2].generation += 1;
+        snap.rows[2].cells[0] = SmolStr::new_inline("S");
+        sticky.cells[0] = SmolStr::new_inline("Q");
+        let (frozen, suspended) = cache.prepare_frame(
+            tab,
+            size,
+            0,
+            snap.clone(),
+            Some(sticky.clone()),
+            Vec::new(),
+            started,
+        );
+        assert!(suspended);
+        assert_eq!(frozen.snap.rows[0].cells[0], "P");
+        assert_eq!(frozen.snap.rows[1].cells[0], "A");
+        assert_eq!(frozen.snap.rows[2].cells[0], "S");
+        assert_eq!(frozen.snap.cursor, Some((1, 0)));
+        assert_eq!(frozen.visible_images[0].id, 7);
+
+        snap.synchronized_update_active = false;
+        let (resumed, suspended) =
+            cache.prepare_frame(tab, size, 0, snap, Some(sticky), Vec::new(), started);
+        assert!(!suspended);
+        assert_eq!(resumed.snap.rows[0].cells[0], "Q");
+        assert_eq!(resumed.snap.rows[1].cells[0], "B");
+        assert_eq!(resumed.snap.cursor, Some((1, 1)));
+        assert!(resumed.visible_images.is_empty());
     }
 
     pub(super) fn test_snapshot(

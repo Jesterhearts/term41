@@ -50,6 +50,7 @@ pub(crate) enum AppEvent {
     SetTitle(String),
     RequestUserAttention,
     RequestStartupRedraw,
+    #[cfg(feature = "hardware-accelerated")]
     ReleaseStartupSurface,
     ApplyTerminalEffects {
         tab_id: TabId,
@@ -72,9 +73,14 @@ pub(crate) enum AppEvent {
         request: Box<KittyFileRequest>,
         decision: PermissionDecision,
     },
-    /// The render thread could not initialize a GPU renderer and is staying on
-    /// the software path for the rest of the session.
-    GpuRendererUnavailable,
+    UseSoftwareRenderer,
+    SoftwareScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
+    SoftwareBackground {
+        path: Option<PathBuf>,
+        opacity: f32,
+        replace: bool,
+    },
+    SoftwareBell,
     SoftwareLayout {
         fonts: Box<font41::FontSystem>,
         gutter: bool,
@@ -169,6 +175,32 @@ pub(crate) struct InputState {
 }
 
 impl InputState {
+    pub(crate) fn overlays(&self) -> renderer41::Overlays {
+        renderer41::Overlays {
+            recording_popup: self.recording_popup.as_ref().map(|popup| {
+                renderer41::RecordingPopup {
+                    lines: popup.lines.clone(),
+                }
+            }),
+            permission_modal: self.permission_modal.clone(),
+            command_palette: self.command_palette.as_ref().map(|view| view.render_view()),
+            history_confirmation: self.history_confirmation.as_ref().map(|modal| {
+                renderer41::HistoryConfirmationModal {
+                    title: modal.title.clone(),
+                    message: modal.message.clone(),
+                }
+            }),
+            history_deletion: self
+                .history_deletion
+                .as_ref()
+                .map(|view| view.render_view()),
+            toast: self.toast.as_ref().map(|toast| renderer41::Toast {
+                text: toast.text.clone(),
+            }),
+            preedit: self.preedit.clone(),
+        }
+    }
+
     pub(crate) fn tab_bar_hover(&self) -> Option<renderer::TabBarHover> {
         self.hovered_tab_bar_button.filter(|hover| {
             !matches!(hover, renderer::TabBarHover::Tab(_))
@@ -203,10 +235,7 @@ pub(crate) struct StartupState {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) next_redraw: Option<Instant>,
     pub(crate) release_tx: Option<mpsc::SyncSender<Vec<Tab>>>,
-    /// Set once the render thread reports that no GPU renderer is coming, so
-    /// the presenter is the renderer for the rest of the session. UI that the
-    /// presenter cannot draw has to degrade rather than wait to be seen.
-    pub(crate) gpu_unavailable: bool,
+    pub(crate) script_output: Option<crate::renderer::script_status::SoftwareScriptOutput>,
 }
 
 pub(crate) struct InputRuntime {

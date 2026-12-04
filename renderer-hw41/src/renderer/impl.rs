@@ -45,19 +45,16 @@ use renderer41::paint::fitted_ink_origin_y;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::status_line_label_row;
-use renderer41::paint::underline_style_for_render;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
 use renderer41::text::glyph_x;
 use renderer41::text::glyph_y;
 use smol_str::SmolStr;
-use smol_str::SmolStrBuilder;
 use smol_str::ToSmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
-use unicode_segmentation::UnicodeSegmentation;
 use wgpu::TextureFormat;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
@@ -101,7 +98,6 @@ use images::ImageGeometry;
 use images::ImageQuad;
 use images::clip_image_quad;
 use images::image_batch_for_page;
-use images::image_render_order;
 use images::image_vertex_z;
 use layers::IMAGE_DEPTH_FORMAT;
 use layers::ImageDepthLayer;
@@ -112,6 +108,7 @@ use pipelines::FgPipeline;
 use pipelines::ImagePipeline;
 use pipelines::LayerPipeline;
 use pipelines::build_pipeline_for_format;
+use renderer41::layout::image_render_order;
 use row_cache::CachedRowKey;
 use row_cache::RowGutterMarkerKey;
 use row_cache::RowLayoutKey;
@@ -137,7 +134,6 @@ use vertices::label_ink_bounds;
 use vertices::label_ink_y_bounds;
 use vertices::pack_color;
 use vertices::push_rect;
-use vertices::push_underline_quads;
 
 /// CSD window control state passed to the renderer each frame.
 pub struct WindowControls {
@@ -276,11 +272,7 @@ fn load_pipeline_cache(
 }
 
 /// How long the visual bell stays on screen, fading out linearly.
-const BELL_FLASH_DURATION: Duration = Duration::from_millis(150);
-
-/// Peak alpha of the bell flash overlay (0–255). Chosen so the flash is
-/// noticeable on dark themes without being eye-searing on light ones.
-const BELL_FLASH_PEAK_ALPHA: f32 = 80.0;
+use renderer41::frame_state::BELL_FLASH_DURATION;
 
 impl Renderer {
     pub async fn prepare(
@@ -838,38 +830,4 @@ impl Renderer {
     pub fn notify_bell(&mut self) {
         self.bell_started = Some(Instant::now());
     }
-}
-
-/// Convert a byte-indexed `(start, end)` range on `text` to a character-index
-/// `(start, end)` range, clamped to `visible_len`. winit reports the IME
-/// cursor/selection as byte offsets into the preedit string, but the renderer
-/// paints one cell per char — so every per-cell overlay needs the char-index
-/// form. Byte offsets that fall inside a multi-byte codepoint collapse onto
-/// the next char boundary, which is the behaviour every sane IME is after.
-fn byte_range_to_char_range(
-    text: &str,
-    start_byte: usize,
-    end_byte: usize,
-    visible_len: usize,
-) -> (usize, usize) {
-    let mut seg_start = visible_len;
-    let mut seg_end = visible_len;
-    let mut byte_offset = 0usize;
-    for (char_idx, ch) in text.chars().enumerate() {
-        if byte_offset >= start_byte && seg_start == visible_len {
-            seg_start = char_idx;
-        }
-        if byte_offset >= end_byte {
-            seg_end = char_idx;
-            break;
-        }
-        byte_offset += ch.len_utf8();
-        if char_idx + 1 >= visible_len {
-            seg_end = visible_len;
-            break;
-        }
-    }
-    let seg_start = seg_start.min(visible_len);
-    let seg_end = seg_end.min(visible_len).max(seg_start);
-    (seg_start, seg_end)
 }

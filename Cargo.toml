@@ -83,6 +83,7 @@ name    = "vte_parse"
 [dependencies]
 arc-swap                       = "1.9.5"
 bitflags.workspace             = true
+cfg-if                         = "1.0.5"
 clip41.workspace               = true
 commands41.workspace           = true
 config41.workspace             = true
@@ -101,9 +102,9 @@ nucleo-matcher.workspace       = true
 open                           = "5.4.5"
 parking_lot.workspace          = true
 png.workspace                  = true
-pollster                       = "1.0.3"
+pollster                       = { version = "1.0.3", optional = true }
 pty-pipe41.workspace           = true
-renderer-hw41.workspace        = true
+renderer-hw41                  = { workspace = true, optional = true }
 renderer-sw41.workspace        = true
 renderer41.workspace           = true
 serde.workspace                = true
@@ -129,9 +130,9 @@ ico            = "0.6.0"
 default              = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
 deadlock-detection   = ["parking_lot/deadlock_detection"]
 # Use the GPU renderer. Without this feature, keep the software presenter.
-hardware-accelerated = []
+hardware-accelerated = ["dep:pollster", "dep:renderer-hw41"]
 # Optional in-memory GIF and video decoding.
-oxideav              = ["renderer-hw41/oxideav", "renderer-sw41/oxideav"]
+oxideav              = ["renderer-hw41?/oxideav", "renderer-sw41/oxideav"]
 # Adds a hook which tracks Ctrl+C hits in the PTY output stream, allowing us
 # to measure end-to-end latency of Ctrl+C for performance testing. Used only
 # for development.
@@ -144,7 +145,7 @@ testonly-perf-ctrl-c = []
 # W/ software startup, the delay should be hidden, but if you want the fastest
 # time to handoff from software to GPU rendering, you can disable this and use
 # wgpu's OpenGL backend.
-vulkan               = ["renderer-hw41/vulkan"]
+vulkan               = ["renderer-hw41?/vulkan"]
 # Enables arboard's zwlr_data_control_manager_v1 backend on Wayland, giving
 # access to compositors that implement the protocol (sway, wayfire, Hyprland,
 # etc.) without requiring a focused-window hack. Disable only for

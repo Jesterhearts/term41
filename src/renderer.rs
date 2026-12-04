@@ -2,8 +2,8 @@ mod command_editor_config;
 pub(crate) mod grid;
 mod input_encoding;
 mod pasted_background;
-mod script_status;
-mod sticky_prompt;
+pub(crate) mod script_status;
+pub(crate) mod sticky_prompt;
 mod tab_ui;
 
 use std::path::PathBuf;
@@ -13,8 +13,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::Thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use clip41::Clipboard;
 use config41::BellMode;
@@ -23,34 +21,22 @@ use config41::config;
 use config41::keybindings::Action;
 use font41::FontSystem;
 use parking_lot::Mutex;
-use renderer_hw41::Renderer;
-use renderer_hw41::WindowControls;
-use renderer41::CURSOR_BLINK_HALF_PERIOD;
 pub(crate) use renderer41::GutterPopup;
-use renderer41::HistoryConfirmationModal;
 pub(crate) use renderer41::PermissionChoice;
 pub(crate) use renderer41::PermissionModal;
 pub(crate) use renderer41::PreeditState;
-use renderer41::RecordingPopup;
-use renderer41::TAB_SPARK_INTERVAL;
 pub(crate) use renderer41::TabBarHover;
 pub(crate) use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabInfo;
-use renderer41::Toast;
-use renderer41::activity_animates;
 pub(crate) use renderer41::compute_gutter_width;
 pub(crate) use renderer41::gutter_popup_origin;
 use renderer41::ime_cursor_rect;
 pub(crate) use renderer41::permission_modal_button_at;
-use renderer41::should_suspend_terminal_area;
-use terminal41::VisibleImage;
 use terminal41::settings;
-use tracing::debug_span;
 use winit::event_loop::EventLoopProxy;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
-use crate::APP_START_TIME;
 use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
@@ -70,7 +56,7 @@ use crate::renderer::pasted_background::encode_png_rgba;
 use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::pasted_background_dir;
 use crate::renderer::pasted_background::pasted_background_path;
-use crate::renderer::script_status::apply_script_status_line;
+use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 use crate::renderer::tab_ui::other_tab_ids;
 use crate::scripting::ScriptInput;
@@ -83,9 +69,27 @@ use crate::window_host::InputState;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
 use crate::window_host::action_owner;
-use crate::window_host::command_editor_view_for_input_tab;
 use crate::window_host::report_unhandled_action;
 
+cfg_if::cfg_if! {
+    if #[cfg(feature = "hardware-accelerated")] {
+        use std::time::{Duration, Instant};
+
+        use renderer_hw41::{Renderer, WindowControls};
+        use renderer41::{
+            CURSOR_BLINK_HALF_PERIOD, TAB_SPARK_INTERVAL, activity_animates,
+            should_suspend_terminal_area,
+        };
+        use terminal41::VisibleImage;
+        use tracing::debug_span;
+
+        use crate::APP_START_TIME;
+        use crate::renderer::script_status::apply_script_status_line;
+        use crate::window_host::command_editor_view_for_input_tab;
+    }
+}
+
+#[cfg(feature = "hardware-accelerated")]
 const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
 
 // ---------------------------------------------------------------------------
@@ -126,6 +130,7 @@ pub enum RenderEvent {
 }
 
 pub struct RenderHost {
+    #[cfg(feature = "hardware-accelerated")]
     renderer: Option<Renderer>,
     event_rx: cueue::Reader<RenderEvent>,
     child_exit_rx: mpsc::Receiver<TabId>,
@@ -147,7 +152,10 @@ pub struct RenderHost {
     last_script_status_text: Option<String>,
     script_status_generation: u64,
     last_script_error: Option<String>,
+    last_software_script: Option<SoftwareScriptOutput>,
+    #[cfg(feature = "hardware-accelerated")]
     last_rendered_tab_id: Option<TabId>,
+    #[cfg(feature = "hardware-accelerated")]
     last_visible_images: Vec<VisibleImage>,
 
     /// Last known window size in physical pixels. Updated on Resized events.
@@ -199,6 +207,7 @@ impl RenderHost {
             render_thread_handle.clone(),
         );
         Self {
+            #[cfg(feature = "hardware-accelerated")]
             renderer: None,
             event_rx,
             child_exit_rx,
@@ -217,7 +226,10 @@ impl RenderHost {
             last_script_status_text: None,
             script_status_generation: 1,
             last_script_error: None,
+            last_software_script: None,
+            #[cfg(feature = "hardware-accelerated")]
             last_rendered_tab_id: None,
+            #[cfg(feature = "hardware-accelerated")]
             last_visible_images: Vec::new(),
             window_size: (0, 0),
             window_resize_epoch: 0,
@@ -237,9 +249,6 @@ impl RenderHost {
         window_rx: mpsc::Receiver<(Arc<Window>, OwnedDisplayHandle)>,
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
     ) {
-        let mut frames = 0u64;
-        let mut first_frame = true;
-
         // Phase 1: wait for the window and initialize the renderer.
         let (window, display) = match window_rx.recv() {
             Ok(wd) => wd,
@@ -261,13 +270,28 @@ impl RenderHost {
 
         let initial_size = window.inner_size();
         self.window_size = (initial_size.width, initial_size.height);
-        self.handle_resize(initial_size.width, initial_size.height);
+        self.handle_resize();
 
-        if !cfg!(feature = "hardware-accelerated") {
-            info!("hardware acceleration disabled; using software rendering");
-            self.run_software_loop(&startup_release_rx);
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "hardware-accelerated")] {
+                self.run_hardware_loop(window, display, startup_release_rx);
+            } else {
+                drop(display);
+                info!("hardware acceleration disabled; using software rendering");
+                self.run_software_loop(&startup_release_rx);
+            }
         }
+    }
 
+    #[cfg(feature = "hardware-accelerated")]
+    fn run_hardware_loop(
+        &mut self,
+        window: Arc<Window>,
+        display: OwnedDisplayHandle,
+        startup_release_rx: mpsc::Receiver<Vec<Tab>>,
+    ) {
+        let mut frames = 0u64;
+        let mut first_frame = true;
         let mut last_frame_time = Instant::now();
 
         // Phase 2: frame loop.
@@ -361,24 +385,18 @@ impl RenderHost {
         std::process::exit(0);
     }
 
-    /// Manage the sessions while the window thread draws their snapshots.
-    ///
-    /// Reached either because the `hardware-accelerated` feature is disabled or
-    /// because GPU initialization failed before the startup surface was
-    /// released. Note that the software presenter draws terminal content,
-    /// tab bar, gutter, and command editor only -- overlays such as search,
-    /// the command palette, modals, and toasts have no software path.
+    /// Manage sessions and scripts while the window thread presents frames.
     fn run_software_loop(
         &mut self,
         startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
     ) -> ! {
-        // Tell the window thread the presenter is now permanent, so UI it
-        // cannot draw degrades instead of waiting to be seen.
-        let _ = self.proxy.send_event(AppEvent::GpuRendererUnavailable);
+        let _ = self.proxy.send_event(AppEvent::UseSoftwareRenderer);
         let Ok(tabs) = startup_release_rx.recv() else {
             std::process::exit(0);
         };
         self.accept_startup_tabs(tabs);
+        self.sync_software_layout();
+        self.update_background(effective_bg_path(&self.config), false);
 
         loop {
             self.drain_render_events();
@@ -391,6 +409,27 @@ impl RenderHost {
             }
 
             self.update_ime_cursor_area();
+            if let Some(active_idx) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.id == self.active_tab_id)
+            {
+                let script = self.sync_scripts(active_idx);
+                self.sync_window_title(&script);
+                self.update_script_status(&script);
+                let display = SoftwareScriptOutput {
+                    tab_id: self.active_tab_id,
+                    title: script.title,
+                    status: script.status_text,
+                    generation: self.script_status_generation,
+                };
+                if self.last_software_script.as_ref() != Some(&display) {
+                    let _ = self
+                        .proxy
+                        .send_event(AppEvent::SoftwareScriptOutput(display.clone()));
+                    self.last_software_script = Some(display);
+                }
+            }
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -458,13 +497,13 @@ impl RenderHost {
             return;
         }
 
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.reset_glyph_atlas();
-        }
+        self.reset_glyph_atlas();
         self.sync_tab_font_dimensions();
         self.sync_input_state();
+        self.sync_software_layout();
     }
 
+    #[cfg(feature = "hardware-accelerated")]
     fn next_render_wait(
         &self,
         last_frame_duration: Duration,
@@ -508,13 +547,15 @@ impl RenderHost {
     }
 
     fn sync_software_layout(&self) {
-        if self.renderer.is_none() {
-            let _ = self.proxy.send_event(AppEvent::SoftwareLayout {
-                fonts: Box::new(self.font_system.fork()),
-                gutter: self.config.gutter,
-                new_tab_text: self.config.new_tab_text.clone(),
-            });
+        #[cfg(feature = "hardware-accelerated")]
+        if self.renderer.is_some() {
+            return;
         }
+        let _ = self.proxy.send_event(AppEvent::SoftwareLayout {
+            fonts: Box::new(self.font_system.fork()),
+            gutter: self.config.gutter,
+            new_tab_text: self.config.new_tab_text.clone(),
+        });
     }
 
     // -- Event dispatch -----------------------------------------------------
@@ -528,7 +569,7 @@ impl RenderHost {
             RenderEvent::Bell(tab_id) => self.handle_bell(*tab_id),
             RenderEvent::Resized { width, height } => {
                 self.window_size = (*width, *height);
-                self.handle_resize(*width, *height);
+                self.handle_resize();
             }
             RenderEvent::Action(action) => {
                 self.run_action(*action);
@@ -566,16 +607,16 @@ impl RenderHost {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let cursor = tab.snapshot_output.lock().output_buffer().cursor;
+        let cursor = tab.snapshot_output.lock().read().cursor;
         let Some(cursor) = cursor else {
             return;
         };
 
-        let gutter_px = self
-            .renderer
-            .as_ref()
-            .map(|r| r.gutter_width_px(self.font_system.cell_width))
-            .unwrap_or(0);
+        let gutter_px = if self.config.gutter {
+            compute_gutter_width(self.font_system.cell_width)
+        } else {
+            0
+        };
         let new_area = ime_cursor_rect(
             &self.font_system,
             gutter_px,
@@ -678,14 +719,7 @@ impl RenderHost {
                 path.display(),
                 bytes.len()
             );
-            let startup_snapshot_size = self.startup_snapshot_size();
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.replace_background(
-                    Some(&path),
-                    self.config.background_opacity,
-                    startup_snapshot_size,
-                );
-            }
+            self.update_background(Some(path), true);
             return;
         }
 
@@ -716,14 +750,7 @@ impl RenderHost {
             img.width,
             img.height
         );
-        let startup_snapshot_size = self.startup_snapshot_size();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.replace_background(
-                Some(&path),
-                self.config.background_opacity,
-                startup_snapshot_size,
-            );
-        }
+        self.update_background(Some(path), true);
     }
 
     fn handle_clear_pasted_background(&mut self) {
@@ -735,14 +762,31 @@ impl RenderHost {
             "background: pasted image at {} cleared, reverting to config",
             path.display()
         );
+        self.update_background(self.config.background_image.clone(), false);
+    }
+
+    fn update_background(
+        &mut self,
+        path: Option<PathBuf>,
+        replace: bool,
+    ) {
+        let opacity = self.config.background_opacity;
+        #[cfg(feature = "hardware-accelerated")]
         let startup_snapshot_size = self.startup_snapshot_size();
+        #[cfg(feature = "hardware-accelerated")]
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.set_background(
-                self.config.background_image.as_deref(),
-                self.config.background_opacity,
-                startup_snapshot_size,
-            );
+            if replace {
+                renderer.replace_background(path.as_deref(), opacity, startup_snapshot_size);
+            } else {
+                renderer.set_background(path.as_deref(), opacity, startup_snapshot_size);
+            }
+            return;
         }
+        let _ = self.proxy.send_event(AppEvent::SoftwareBackground {
+            path,
+            opacity,
+            replace,
+        });
     }
 
     /// Trigger the visual bell + urgent-attention paths that the configured
@@ -752,8 +796,18 @@ impl RenderHost {
     /// feedback otherwise. The terminal bell config governs *app* bells,
     /// not UI errors that the user themselves initiated.
     fn fire_ui_bell(&mut self) {
+        #[cfg(feature = "hardware-accelerated")]
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.notify_bell();
+            return;
+        }
+        let _ = self.proxy.send_event(AppEvent::SoftwareBell);
+    }
+
+    fn reset_glyph_atlas(&mut self) {
+        #[cfg(feature = "hardware-accelerated")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_glyph_atlas();
         }
     }
 
@@ -768,21 +822,17 @@ impl RenderHost {
             return;
         }
         self.font_system.set_scale_factor(scale_factor as f32);
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.reset_glyph_atlas();
-        }
+        self.reset_glyph_atlas();
         self.sync_tab_font_dimensions();
         self.sync_software_layout();
     }
 
     // -- Resize -------------------------------------------------------------
 
-    fn handle_resize(
-        &mut self,
-        width: u32,
-        height: u32,
-    ) {
+    fn handle_resize(&mut self) {
+        #[cfg(feature = "hardware-accelerated")]
         if let Some(renderer) = self.renderer.as_mut() {
+            let (width, height) = self.window_size;
             renderer.resize(winit::dpi::PhysicalSize::new(width, height));
         }
         self.recalculate_grid_size();
@@ -810,10 +860,7 @@ impl RenderHost {
             return None;
         }
         let gutter_px = if self.config.gutter {
-            self.renderer
-                .as_ref()
-                .map(|renderer| renderer.gutter_width_px(self.font_system.cell_width))
-                .unwrap_or_else(|| compute_gutter_width(self.font_system.cell_width))
+            compute_gutter_width(self.font_system.cell_width)
         } else {
             0
         };
@@ -840,6 +887,7 @@ impl RenderHost {
         true
     }
 
+    #[cfg(feature = "hardware-accelerated")]
     fn startup_snapshot_size(&self) -> (u32, u32) {
         let gutter = if self.config.gutter {
             compute_gutter_width(self.font_system.cell_width)
@@ -994,7 +1042,10 @@ impl RenderHost {
         self.last_script_status_text = None;
         self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
         self.last_script_error = None;
-        self.last_rendered_tab_id = None;
+        #[cfg(feature = "hardware-accelerated")]
+        {
+            self.last_rendered_tab_id = None;
+        }
         self.applied_title = None;
         self.config.script_permissions = cfg.script_permissions.clone();
         self.config.compatibility = cfg.compatibility;
@@ -1003,6 +1054,7 @@ impl RenderHost {
 
         if cfg.gutter != self.config.gutter {
             self.config.gutter = cfg.gutter;
+            #[cfg(feature = "hardware-accelerated")]
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_gutter_enabled(cfg.gutter);
             }
@@ -1024,9 +1076,7 @@ impl RenderHost {
         if fonts_changed || size_changed || ss_changed || new_tab_text_changed {
             self.font_system
                 .reload(cfg.fonts.clone(), cfg.font_size, cfg.font_supersampling);
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.reset_glyph_atlas();
-            }
+            self.reset_glyph_atlas();
             self.sync_tab_font_dimensions();
             self.config.fonts = cfg.fonts.clone();
             self.config.font_size = cfg.font_size;
@@ -1062,20 +1112,13 @@ impl RenderHost {
         if bg_path_changed || bg_opacity_changed {
             self.config.background_image = cfg.background_image.clone();
             self.config.background_opacity = cfg.background_opacity;
-            let startup_snapshot_size = self.startup_snapshot_size();
-            if let Some(renderer) = self.renderer.as_mut() {
-                let path = effective_bg_path(&self.config);
-                renderer.set_background(
-                    path.as_deref(),
-                    self.config.background_opacity,
-                    startup_snapshot_size,
-                );
-            }
+            self.update_background(effective_bg_path(&self.config), false);
         }
     }
 
     // -- Per-frame rendering ------------------------------------------------
 
+    #[cfg(feature = "hardware-accelerated")]
     fn render_frame(&mut self) {
         if self.tabs.is_empty() {
             return;
@@ -1090,6 +1133,7 @@ impl RenderHost {
         self.tabs[active_idx].snapshot_output.lock().update();
         let script_output = self.sync_scripts(active_idx);
         self.sync_window_title(&script_output);
+        self.update_script_status(&script_output);
 
         let mut snap = self.tabs[active_idx].snapshot_output.lock().read().clone();
         let suspend_terminal_area = should_suspend_terminal_area(
@@ -1152,47 +1196,16 @@ impl RenderHost {
             return;
         };
 
-        let (
-            hovered_button,
-            tab_context_menu,
-            gutter_popup,
-            recording_popup,
-            permission_modal,
-            command_palette,
-            history_confirmation,
-            history_deletion,
-            toast,
-            preedit,
-            command_editor,
-        ) = {
+        let (hovered_button, tab_context_menu, gutter_popup, overlays, command_editor) = {
             let input_state = self.input_state.lock();
             (
                 input_state.tab_bar_hover(),
                 input_state.tab_context_menu.clone(),
                 input_state.gutter_popup.clone(),
-                input_state.recording_popup.clone(),
-                input_state.permission_modal.clone(),
-                input_state
-                    .command_palette
-                    .as_ref()
-                    .map(|view| view.render_view()),
-                input_state.history_confirmation.clone(),
-                input_state
-                    .history_deletion
-                    .as_ref()
-                    .map(|view| view.render_view()),
-                input_state.toast.clone(),
-                input_state.preedit.clone(),
+                input_state.overlays(),
                 command_editor_view_for_input_tab(&input_state, active_tab_id).cloned(),
             )
         };
-        let recording_popup = recording_popup.map(|popup| RecordingPopup { lines: popup.lines });
-        let history_confirmation = history_confirmation.map(|modal| HistoryConfirmationModal {
-            title: modal.title,
-            message: modal.message,
-        });
-        let toast = toast.map(|toast| Toast { text: toast.text });
-
         let controls = WindowControls {
             hovered: hovered_button,
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
@@ -1228,15 +1241,11 @@ impl RenderHost {
             snap.reset_cached_rows = true;
         }
         sticky_prompt::apply_to_snapshot(&mut snap, sticky_prompt_row);
-        if self.last_script_status_text != script_output.status_text {
-            self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
-        }
         apply_script_status_line(
             &mut snap,
             script_output.status_text.as_deref(),
             self.script_status_generation,
         );
-        self.last_script_status_text = script_output.status_text.clone();
         self.last_rendered_tab_id = Some(active_tab_id);
         renderer.render(
             acquired,
@@ -1248,16 +1257,26 @@ impl RenderHost {
             self.config.new_tab_text.clone(),
             &controls,
             gutter_popup.as_ref(),
-            recording_popup.as_ref(),
-            permission_modal.as_ref(),
-            command_palette.as_ref(),
-            history_confirmation.as_ref(),
-            history_deletion.as_ref(),
-            toast.as_ref(),
-            preedit.as_ref(),
+            overlays.recording_popup.as_ref(),
+            overlays.permission_modal.as_ref(),
+            overlays.command_palette.as_ref(),
+            overlays.history_confirmation.as_ref(),
+            overlays.history_deletion.as_ref(),
+            overlays.toast.as_ref(),
+            overlays.preedit.as_ref(),
             command_editor.as_ref(),
             suspend_terminal_area,
         );
+    }
+
+    fn update_script_status(
+        &mut self,
+        output: &ScriptOutput,
+    ) {
+        if self.last_script_status_text != output.status_text {
+            self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
+            self.last_script_status_text.clone_from(&output.status_text);
+        }
     }
 
     fn sync_window_title(
@@ -1267,13 +1286,10 @@ impl RenderHost {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let base = script_output.title.clone().or_else(|| {
-            tab.snapshot_output
-                .lock()
-                .output_buffer()
-                .current_title
-                .clone()
-        });
+        let base = script_output
+            .title
+            .clone()
+            .or_else(|| tab.terminal.lock().metadata.current_title.clone());
         let want = if self.tabs.len() > 1 {
             let idx = self
                 .tabs
@@ -1324,12 +1340,7 @@ impl RenderHost {
     ) -> ScriptInput {
         let terminal = self.tabs[active_idx].terminal.lock();
         ScriptInput {
-            tab_title: self.tabs[active_idx]
-                .snapshot_output
-                .lock()
-                .output_buffer()
-                .current_title
-                .clone(),
+            tab_title: terminal.metadata.current_title.clone(),
             cwd: terminal
                 .metadata
                 .current_directory
@@ -1362,11 +1373,7 @@ impl RenderHost {
         }
         match self.config.bell {
             BellMode::Off => {}
-            BellMode::Visual => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.notify_bell();
-                }
-            }
+            BellMode::Visual => self.fire_ui_bell(),
             BellMode::Urgent => {
                 let _ = self.proxy.send_event(AppEvent::RequestUserAttention);
             }
@@ -1401,10 +1408,7 @@ impl RenderHost {
         input_state.cell_width = self.font_system.cell_width;
         input_state.cell_height = self.font_system.cell_height;
         input_state.gutter_width = if self.config.gutter {
-            self.renderer
-                .as_ref()
-                .map(|r| r.gutter_width_px(self.font_system.cell_width))
-                .unwrap_or_else(|| compute_gutter_width(self.font_system.cell_width))
+            compute_gutter_width(self.font_system.cell_width)
         } else {
             0
         };

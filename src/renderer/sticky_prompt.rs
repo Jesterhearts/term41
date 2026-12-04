@@ -1,47 +1,12 @@
 use font41::attrs::CellAttrs;
+#[cfg(any(feature = "hardware-accelerated", test))]
+pub(super) use renderer41::frame_state::apply_sticky_prompt as apply_to_snapshot;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::Terminal;
 use terminal41::view;
 
-pub(super) fn apply_to_snapshot(
-    snap: &mut TermSnapshot,
-    sticky_prompt_row: Option<RowSnapshot>,
-) {
-    let Some(mut sticky_prompt_row) = sticky_prompt_row else {
-        return;
-    };
-    if snap.on_alt_screen || snap.viewport_rows == 0 {
-        return;
-    }
-    // The pinned prompt must not cover visible search results.
-    if snap
-        .rows
-        .iter()
-        .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
-    {
-        return;
-    }
-
-    sticky_prompt_row.screen_row = 0;
-    let mut sticky_prompt_row = Some(sticky_prompt_row);
-    for row in &mut snap.rows {
-        if row.screen_row == 0 && snap.status_line_row != Some(row.screen_row) {
-            *row = sticky_prompt_row
-                .take()
-                .expect("sticky prompt row is replaced once");
-            break;
-        }
-    }
-
-    if let Some(row) = sticky_prompt_row {
-        snap.rows.push(row);
-        snap.rows.sort_by_key(|row| row.screen_row);
-    }
-    snap.reset_cached_rows = true;
-}
-
-pub(super) fn row_snapshot(
+pub(crate) fn row_snapshot(
     terminal: &Terminal,
     snap: &TermSnapshot,
 ) -> Option<RowSnapshot> {

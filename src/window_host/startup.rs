@@ -93,6 +93,7 @@ pub(crate) fn active_input_target(input: &mut InputRuntime) -> Option<&mut Input
 fn startup_tab_labels(
     input: &InputRuntime,
     render: &RenderRuntime,
+    script: Option<&renderer::script_status::SoftwareScriptOutput>,
 ) -> Vec<(String, bool, Option<terminal41::TabActivity>, Option<f32>)> {
     let (tab_order, tab_drag) = {
         let state = render.input_state.lock();
@@ -104,9 +105,10 @@ fn startup_tab_labels(
             let tab = input.endpoints.get(tab_id)?;
             let mut output = tab.snapshot_output.lock();
             let snapshot = output.read();
-            let title = snapshot
-                .current_title
-                .clone()
+            let title = script
+                .filter(|output| output.tab_id == *tab_id)
+                .and_then(|output| output.title.clone())
+                .or_else(|| snapshot.current_title.clone())
                 .unwrap_or_else(|| "Shell".to_owned());
             Some((
                 title,
@@ -148,14 +150,19 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
-    if presenter.sync_loaded_fonts() && host.startup.gpu_unavailable {
+    if presenter.sync_loaded_fonts() && host.startup.release_tx.is_none() {
         unpark_thread_if_started(&host.render.thread_handle);
     }
     let Some(tab) = host.input.endpoints.get(&tab_id) else {
         return false;
     };
 
-    let tab_labels = startup_tab_labels(&host.input, &host.render);
+    let script = host
+        .startup
+        .script_output
+        .as_ref()
+        .filter(|output| output.tab_id == tab_id);
+    let tab_labels = startup_tab_labels(&host.input, &host.render, script);
     let tabs: Vec<renderer::TabInfo<'_>> = tab_labels
         .iter()
         .map(|(label, active, activity, drag_left)| renderer::TabInfo {
@@ -171,14 +178,15 @@ pub(crate) fn present_startup_frame(
         .iter()
         .find(|tab| tab.id == tab_id)
         .map(|tab| fit_startup_tab(tab, presenter, size));
-    let snap = tab.snapshot_output.lock().read().clone();
+    let mut snap = tab.snapshot_output.lock().read().clone();
     if startup_grid.is_some_and(|grid| grid != (snap.viewport_cols, snap.total_rows)) {
         // The PTY thread requests a redraw when it publishes the resized grid.
         return false;
     }
-    let visible_images = {
+    let (sticky_prompt_row, visible_images) = {
         let terminal = tab.terminal.lock();
-        terminal41::view::visible_images(
+        let sticky_prompt = renderer::sticky_prompt::row_snapshot(&terminal, &snap);
+        let images = terminal41::view::visible_images(
             terminal.active(),
             terminal.viewport(),
             terminal.cell_height(),
@@ -187,13 +195,24 @@ pub(crate) fn present_startup_frame(
             terminal.palette(),
             Instant::now(),
         )
-        .collect::<Vec<_>>()
+        .collect::<Vec<_>>();
+        (sticky_prompt, images)
     };
     let (hovered_button, tab_context_menu, gutter_popup) =
         startup_interaction_snapshot(&host.render);
-    let command_editor = {
+    if let Some(script) = script {
+        renderer::script_status::apply_script_status_line(
+            &mut snap,
+            script.status.as_deref(),
+            script.generation,
+        );
+    }
+    let (command_editor, overlays) = {
         let input_state = host.render.input_state.lock();
-        command_editor_view_for_input_tab(&input_state, tab_id).cloned()
+        (
+            command_editor_view_for_input_tab(&input_state, tab_id).cloned(),
+            input_state.overlays(),
+        )
     };
     let maximized = window.is_maximized();
 
@@ -201,6 +220,7 @@ pub(crate) fn present_startup_frame(
         window,
         tab_id,
         snap,
+        sticky_prompt_row,
         visible_images,
         &tabs,
         host.metrics.new_tab_text.clone(),
@@ -208,6 +228,7 @@ pub(crate) fn present_startup_frame(
         tab_context_menu.as_ref(),
         gutter_popup.as_ref(),
         command_editor.as_ref(),
+        &overlays,
         maximized,
     );
     schedule_startup_redraw(&mut host.startup, event_loop, delay);
@@ -1252,19 +1273,6 @@ pub(crate) fn request_permission(
     feature: String,
     response_tx: mpsc::Sender<PermissionDecision>,
 ) {
-    // With no GPU renderer coming, the software presenter is what the user
-    // sees, and it has no permission-modal painter. Denying is the safe
-    // resolution -- the alternative is a prompt that is waiting on an answer
-    // to a question nobody can read.
-    if host.startup.gpu_unavailable {
-        error!(
-            "permission: denying \"{feature}\" because software rendering cannot display the \
-             permission prompt"
-        );
-        let _ = response_tx.send(PermissionDecision::Deny);
-        return;
-    }
-
     let request = PermissionRequest {
         feature,
         response_tx,

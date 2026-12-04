@@ -548,7 +548,7 @@ fn main() {
             tabs: vec![initial_session.tab],
             next_redraw: None,
             release_tx: Some(startup_release_tx),
-            gpu_unavailable: false,
+            script_output: None,
         },
         input: InputRuntime {
             endpoints: HashMap::from([(TabId(0), initial_session.endpoint)]),

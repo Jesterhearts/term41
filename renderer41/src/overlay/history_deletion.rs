@@ -1,21 +1,17 @@
-use renderer41::card::CardStyle;
+use unicode_segmentation::UnicodeSegmentation;
 
-use super::super::*;
-use super::popup::push_card;
-use super::popup::push_card_item;
+use super::Overlay;
+use crate::HistoryDeletionView;
+use crate::card::CardStyle;
+use crate::layout::FrameLayout;
 
-pub(in crate::renderer::r#impl) fn render_history_deletion(
-    renderer: &mut Renderer,
-    font_system: &mut FontSystem,
+pub fn history_deletion(
     history_view: &HistoryDeletionView,
     layout: &FrameLayout,
     style: &CardStyle,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
-    fg: &mut FgGeometry,
-) {
-    let surface_w = renderer.surface_config.width as f32;
-    let surface_h = renderer.surface_config.height as f32;
+    (surface_w, surface_h): (f32, f32),
+) -> Overlay {
+    let mut overlay = Overlay::default();
     let surface_cols = (surface_w / layout.cell_w).floor().max(1.0) as usize;
     let width_cells = 96.min(surface_cols).max(1);
     let text_cells = width_cells.saturating_sub(4);
@@ -23,7 +19,7 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
     let panel_x = ((surface_w - panel_w) * 0.5).floor().max(0.0);
     let panel_y = layout.tab_bar_h + 3.0 * layout.cell_h;
     if panel_y >= surface_h {
-        return;
+        return overlay;
     }
 
     let available_rows = ((surface_h - panel_y) / layout.cell_h).floor().max(1.0) as usize;
@@ -36,100 +32,69 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
         .min(history_view.rows.len().saturating_sub(visible_rows));
     let panel_h = (visible_rows + 6) as f32 * layout.cell_h;
 
-    let border = pack_color(&style.border, 255);
-    let text_fg = pack_color(&style.text, 255);
-    let hint_fg = pack_color(&style.muted, 255);
+    let border = style.border;
+    let text_fg = style.text;
+    let hint_fg = style.muted;
 
-    push_card(
-        (panel_x, panel_y, panel_w, panel_h),
-        style,
-        bg_vertices,
-        bg_indices,
-    );
-    push_card_item(
+    overlay.card((panel_x, panel_y, panel_w, panel_h), style);
+    overlay.item(
         (panel_x, panel_y + layout.cell_h, panel_w, layout.cell_h),
         style,
         style.control,
-        bg_vertices,
-        bg_indices,
     );
-    push_rect(
-        panel_x + 1.0,
-        panel_y + 4.0 * layout.cell_h,
-        (panel_w - 2.0).max(0.0),
-        1.0,
+    overlay.rect(
+        (
+            panel_x + 1.0,
+            panel_y + 4.0 * layout.cell_h,
+            (panel_w - 2.0).max(0.0),
+            1.0,
+        ),
         border,
-        bg_vertices,
-        bg_indices,
     );
 
-    super::shape_popup_line(
-        renderer,
-        font_system,
+    overlay.label(
         "Filter history entries",
         panel_x + layout.cell_w,
         panel_y,
-        layout.baseline,
-        layout.cell_w,
-        layout.cell_h,
         hint_fg,
-        fg,
     );
     let query: String = history_view
         .query
         .graphemes(true)
         .take(text_cells)
         .collect();
-    super::shape_popup_line(
-        renderer,
-        font_system,
+    overlay.label(
         &query,
         panel_x + layout.cell_w,
         panel_y + layout.cell_h,
-        layout.baseline,
-        layout.cell_w,
-        layout.cell_h,
         text_fg,
-        fg,
     );
     let query_cells = history_view.query.graphemes(true).count().min(text_cells);
-    push_rect(
-        panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
-        panel_y + layout.cell_h + 2.0,
-        1.0,
-        (layout.cell_h - 4.0).max(1.0),
+    overlay.rect(
+        (
+            panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
+            panel_y + layout.cell_h + 2.0,
+            1.0,
+            (layout.cell_h - 4.0).max(1.0),
+        ),
         text_fg,
-        bg_vertices,
-        bg_indices,
     );
     let instructions: String = "Type to filter. Enter deletes displayed entries. Empty input or \
                                 Escape cancels."
         .graphemes(true)
         .take(text_cells)
         .collect();
-    super::shape_popup_line(
-        renderer,
-        font_system,
+    overlay.label(
         &instructions,
         panel_x + layout.cell_w,
         panel_y + 2.0 * layout.cell_h,
-        layout.baseline,
-        layout.cell_w,
-        layout.cell_h,
         hint_fg,
-        fg,
     );
-    super::shape_popup_line(
-        renderer,
-        font_system,
+    overlay.label(
         &format!("{} displayed", history_view.rows.len()),
         panel_x + layout.cell_w,
         panel_y + 3.0 * layout.cell_h,
-        layout.baseline,
-        layout.cell_w,
-        layout.cell_h,
         hint_fg,
-        fg,
     );
 
     for (visible_idx, entry) in history_view
@@ -143,40 +108,21 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
             continue;
         };
         let row_y = panel_y + (visible_idx + 5) as f32 * layout.cell_h;
-        push_card_item(
+        overlay.item(
             (panel_x, row_y, panel_w, layout.cell_h),
             style,
             style.control,
-            bg_vertices,
-            bg_indices,
         );
         let command_cells = text_cells.saturating_mul(2) / 3;
         let cwd_cells = text_cells.saturating_sub(command_cells + 1);
         let command: String = entry.command.graphemes(true).take(command_cells).collect();
         let cwd: String = entry.cwd.graphemes(true).take(cwd_cells).collect();
-        super::shape_popup_line(
-            renderer,
-            font_system,
-            &command,
-            panel_x + layout.cell_w,
-            row_y,
-            layout.baseline,
-            layout.cell_w,
-            layout.cell_h,
-            text_fg,
-            fg,
-        );
-        super::shape_popup_line(
-            renderer,
-            font_system,
+        overlay.label(&command, panel_x + layout.cell_w, row_y, text_fg);
+        overlay.label(
             &cwd,
             panel_x + (command_cells + 2) as f32 * layout.cell_w,
             row_y,
-            layout.baseline,
-            layout.cell_w,
-            layout.cell_h,
             hint_fg,
-            fg,
         );
     }
 
@@ -189,9 +135,9 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
         layout.cell_w,
         layout.cell_h,
         style,
-        bg_vertices,
-        bg_indices,
+        &mut overlay,
     );
+    overlay
 }
 
 fn render_history_deletion_scrollbar(
@@ -203,8 +149,7 @@ fn render_history_deletion_scrollbar(
     cell_w: f32,
     cell_h: f32,
     style: &CardStyle,
-    bg_vertices: &mut Vec<BgVertex>,
-    bg_indices: &mut Vec<u32>,
+    overlay: &mut Overlay,
 ) {
     let visible = visible_rows.max(1);
     let total = history_view.rows.len();
@@ -214,27 +159,11 @@ fn render_history_deletion_scrollbar(
     let track_h = visible as f32 * cell_h;
     let track_w = (cell_w * 0.18).max(2.0);
     let track_x = x + (cell_w - track_w) * 0.5;
-    push_rect(
-        track_x,
-        y,
-        track_w,
-        track_h,
-        pack_color(&style.border, 255),
-        bg_vertices,
-        bg_indices,
-    );
+    overlay.rect((track_x, y, track_w, track_h), style.border);
 
     let thumb_h = (track_h * visible as f32 / total as f32).max(cell_h * 0.45);
     let max_start = total.saturating_sub(visible).max(1);
     let scroll_ratio = first_row as f32 / max_start as f32;
     let thumb_y = y + (track_h - thumb_h).max(0.0) * scroll_ratio;
-    push_rect(
-        track_x,
-        thumb_y,
-        track_w,
-        thumb_h,
-        pack_color(&style.muted, 255),
-        bg_vertices,
-        bg_indices,
-    );
+    overlay.rect((track_x, thumb_y, track_w, thumb_h), style.muted);
 }

@@ -3880,7 +3880,6 @@ dependencies = [
  "evictor",
  "font41",
  "image41",
- "infer",
  "log",
  "palette",
  "png",
@@ -3889,7 +3888,6 @@ dependencies = [
  "smol_str 0.3.7",
  "terminal41",
  "tracing",
- "unicode-segmentation",
  "unicode-width",
  "utils41",
  "wgpu",
@@ -4551,6 +4549,7 @@ version = "0.2.2"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
+ "cfg-if",
  "clip41",
  "commands41",
  "config41",

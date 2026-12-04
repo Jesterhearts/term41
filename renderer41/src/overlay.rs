@@ -1,0 +1,233 @@
+mod command_palette;
+mod history_confirmation;
+mod history_deletion;
+mod permission_modal;
+mod recording_popup;
+mod toast;
+
+pub use command_palette::command_palette;
+pub use history_confirmation::history_confirmation_modal;
+pub use history_deletion::history_deletion;
+use palette::Srgb;
+pub use permission_modal::permission_modal;
+pub use recording_popup::recording_popup;
+use smol_str::SmolStr;
+use terminal41::TermSnapshot;
+pub use toast::toast;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::card::CardPaint;
+use crate::card::CardStyle;
+use crate::card::card_item_paint;
+use crate::card::card_paint;
+use crate::layout::FrameLayout;
+
+#[derive(Default)]
+pub struct Overlay {
+    pub rects: Vec<CardPaint>,
+    pub labels: Vec<Label>,
+}
+
+pub struct Label {
+    pub cells: Vec<SmolStr>,
+    pub x: f32,
+    pub y: f32,
+    pub color: Srgb<u8>,
+    pub round_y_up: bool,
+}
+
+impl Overlay {
+    pub fn rect(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        color: Srgb<u8>,
+    ) {
+        self.rects.push(CardPaint {
+            rect,
+            color,
+            alpha: 255,
+        });
+    }
+
+    fn card(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        style: &CardStyle,
+    ) {
+        self.rects.extend(card_paint(rect, style));
+    }
+
+    fn item(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        style: &CardStyle,
+        color: Srgb<u8>,
+    ) {
+        self.rects.extend(card_item_paint(rect, style, color));
+    }
+
+    fn label(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        color: Srgb<u8>,
+    ) {
+        let cells = text
+            .chars()
+            .map(|c| SmolStr::new_inline(c.encode_utf8(&mut [0; 4])))
+            .collect();
+        self.labels.push(Label {
+            cells,
+            x,
+            y,
+            color,
+            round_y_up: false,
+        });
+    }
+
+    fn centered_label(
+        &mut self,
+        text: &str,
+        panel: (f32, f32, f32, f32),
+        y: f32,
+        layout: &FrameLayout,
+        color: Srgb<u8>,
+    ) {
+        let text_width = text.chars().count() as f32 * layout.cell_w;
+        let x = panel.0 + (panel.2 - text_width) * 0.5;
+        self.label(text, x, y, color);
+    }
+}
+
+pub fn search_bar(
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+    width: f32,
+) -> Overlay {
+    let mut overlay = Overlay::default();
+    let Some(search) = &snap.search else {
+        return overlay;
+    };
+    let cols = snap.viewport_cols;
+    let rows = snap.viewport_rows;
+    if rows == 0 || cols == 0 {
+        return overlay;
+    }
+
+    let counter = match search.match_count {
+        0 if search.query.is_empty() => String::new(),
+        0 => "  (no match)".to_owned(),
+        count => format!("  ({}/{count})", search.active_idx + 1),
+    };
+    let text = format!("Find: {}{counter}", search.query);
+    let cells = text
+        .graphemes(true)
+        .take(cols as usize)
+        .map(SmolStr::new)
+        .collect();
+    let caret_col = (6 + search.query.chars().count() as u32).min(cols - 1);
+    let y = (rows - 1) as f32 * layout.cell_h + layout.tab_bar_h;
+    let color = Srgb::new(220, 220, 220);
+    overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
+    overlay.rect(
+        (
+            caret_col as f32 * layout.cell_w,
+            y + layout.cell_h * 0.1,
+            (layout.cell_w * 0.1).max(1.0),
+            layout.cell_h * 0.8,
+        ),
+        color,
+    );
+    overlay.labels.push(Label {
+        cells,
+        x: 0.0,
+        y,
+        color,
+        round_y_up: false,
+    });
+    overlay
+}
+
+pub fn preedit(
+    snap: &TermSnapshot,
+    preedit: &crate::PreeditState,
+    layout: &FrameLayout,
+) -> Overlay {
+    let mut overlay = Overlay::default();
+    let Some((row, col)) = snap.cursor else {
+        return overlay;
+    };
+    let cells: Vec<_> = preedit
+        .text
+        .graphemes(true)
+        .take(snap.viewport_cols.saturating_sub(col) as usize)
+        .map(SmolStr::new)
+        .collect();
+    if cells.is_empty() {
+        return overlay;
+    }
+
+    let x = col as f32 * layout.cell_w + layout.gutter_px;
+    let y = row as f32 * layout.cell_h + layout.tab_bar_h;
+    let width = cells.len() as f32 * layout.cell_w;
+    let bottom = y + layout.cell_h;
+    let underline = Srgb::new(180, 180, 220);
+    let underline_h = (layout.cell_h * 0.08).max(1.5);
+    overlay.rect((x, y, width, layout.cell_h), Srgb::new(40, 40, 55));
+    overlay.rect((x, bottom - underline_h, width, underline_h), underline);
+
+    if let Some((start, end)) = preedit.cursor {
+        let (start, end) = preedit_grapheme_range(&preedit.text, start, end, cells.len());
+        if end > start {
+            let segment_h = (layout.cell_h * 0.14).max(2.5);
+            overlay.rect(
+                (
+                    x + start as f32 * layout.cell_w,
+                    bottom - segment_h,
+                    (end - start) as f32 * layout.cell_w,
+                    segment_h,
+                ),
+                underline,
+            );
+        }
+    }
+    overlay.labels.push(Label {
+        cells,
+        x,
+        y,
+        color: Srgb::new(235, 235, 245),
+        round_y_up: true,
+    });
+    overlay
+}
+
+fn preedit_grapheme_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    visible: usize,
+) -> (usize, usize) {
+    let grapheme_at = |byte| {
+        text.grapheme_indices(true)
+            .take(visible)
+            .take_while(|(index, _)| *index < byte)
+            .count()
+    };
+    let start = grapheme_at(start);
+    (start, grapheme_at(end).max(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preedit_grapheme_range;
+
+    #[test]
+    fn preedit_range_uses_visible_grapheme_positions() {
+        assert_eq!(preedit_grapheme_range("hello", 1, 4, 5), (1, 4));
+        assert_eq!(preedit_grapheme_range("hi", 0, 2, 2), (0, 2));
+        assert_eq!(preedit_grapheme_range("abcde", 0, 5, 3), (0, 3));
+        assert_eq!(preedit_grapheme_range("あいう", 3, 6, 2), (1, 2));
+        assert_eq!(preedit_grapheme_range("e\u{301}x", 3, 4, 2), (1, 2));
+    }
+}

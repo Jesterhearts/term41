@@ -23,8 +23,6 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 
-use super::BELL_FLASH_DURATION;
-use super::BELL_FLASH_PEAK_ALPHA;
 use super::BgVertex;
 use super::CachedRowKey;
 use super::ClipRect;
@@ -51,18 +49,11 @@ use super::blank_cached_row;
 use super::cached_rows_match_snapshot_shape;
 use super::chrome::cursor_state_from_snapshot;
 use super::chrome::render_command_editor;
-use super::chrome::render_command_palette;
 use super::chrome::render_gutter_popup;
-use super::chrome::render_history_confirmation_modal;
-use super::chrome::render_history_deletion;
-use super::chrome::render_permission_modal;
-use super::chrome::render_preedit;
-use super::chrome::render_recording_popup;
-use super::chrome::render_search_bar;
+use super::chrome::render_overlay;
 use super::chrome::render_status_line_chrome;
 use super::chrome::render_tab_bar;
 use super::chrome::render_tab_tooltip;
-use super::chrome::render_toast;
 use super::clip_image_quad;
 use super::collect_row_glyphs;
 use super::dirty_rect_clear_geometry;
@@ -79,7 +70,6 @@ use super::push_fg_quad;
 use super::push_rect;
 use super::push_terminal_area_dirty_rect;
 use super::push_terminal_dirty_rect;
-use super::push_underline_quads;
 use super::resolve_painted_cell;
 use super::row_blink_key;
 use super::row_cache::RowBlinkKey;
@@ -88,7 +78,6 @@ use super::row_cursor_key;
 use super::row_hidden_by_sticky_prompt;
 use super::row_suspended_by_terminal_area;
 use super::snapshot_row_y;
-use super::underline_style_for_render;
 use super::upload_fg_geometry;
 use super::upload_image_geometry;
 use super::visible_row_cols;
@@ -485,24 +474,27 @@ pub(super) fn build_render_geometry(
         &mut geometry.overlay_bg_indices,
         &mut geometry.overlay_fg,
     );
-    render_search_bar(
+    render_overlay(
         renderer,
         font_system,
-        snap,
+        renderer41::overlay::search_bar(snap, layout, renderer.surface_config.width as f32),
         layout,
         &mut geometry.bg_vertices,
         &mut geometry.bg_indices,
         &mut geometry.fg,
     );
 
+    let surface_size = (
+        renderer.surface_config.width as f32,
+        renderer.surface_config.height as f32,
+    );
     let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
     if let Some(popup) = recording_popup {
-        render_recording_popup(
+        render_overlay(
             renderer,
             font_system,
-            popup,
+            renderer41::overlay::recording_popup(popup, &chrome_layout, &card_style, surface_size),
             &chrome_layout,
-            &card_style,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -523,12 +515,11 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(toast) = toast {
-        render_toast(
+        render_overlay(
             renderer,
             font_system,
-            toast,
+            renderer41::overlay::toast(toast, &chrome_layout, &card_style, surface_size),
             &chrome_layout,
-            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -536,12 +527,16 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(command_palette) = command_palette {
-        render_command_palette(
+        render_overlay(
             renderer,
             font_system,
-            command_palette,
+            renderer41::overlay::command_palette(
+                command_palette,
+                &chrome_layout,
+                &card_style,
+                surface_size,
+            ),
             &chrome_layout,
-            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -549,12 +544,16 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(history_deletion) = history_deletion {
-        render_history_deletion(
+        render_overlay(
             renderer,
             font_system,
-            history_deletion,
+            renderer41::overlay::history_deletion(
+                history_deletion,
+                &chrome_layout,
+                &card_style,
+                surface_size,
+            ),
             &chrome_layout,
-            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -562,12 +561,16 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(modal) = history_confirmation {
-        render_history_confirmation_modal(
+        render_overlay(
             renderer,
             font_system,
-            modal,
+            renderer41::overlay::history_confirmation_modal(
+                modal,
+                &chrome_layout,
+                &card_style,
+                surface_size,
+            ),
             &chrome_layout,
-            &card_style,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -575,12 +578,11 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(modal) = permission_modal {
-        render_permission_modal(
+        render_overlay(
             renderer,
             font_system,
-            modal,
+            renderer41::overlay::permission_modal(modal, &chrome_layout, &card_style, surface_size),
             &chrome_layout,
-            &card_style,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -590,16 +592,11 @@ pub(super) fn build_render_geometry(
     if let Some(preedit) = preedit
         && !snap.search_active
     {
-        render_preedit(
+        render_overlay(
             renderer,
             font_system,
-            snap,
-            preedit,
-            layout.gutter_px,
-            layout.cell_w,
-            layout.cell_h,
-            layout.baseline,
-            layout.tab_bar_h,
+            renderer41::overlay::preedit(snap, preedit, layout),
+            layout,
             &mut geometry.bg_vertices,
             &mut geometry.bg_indices,
             &mut geometry.fg,
@@ -710,8 +707,6 @@ pub(super) fn append_row_geometry(
             block_cursor,
             renderer.background.is_some(),
         );
-        let cell_attrs = snap_row.attrs[col as usize];
-        let slice = snap_row.sized_text_at(col as usize);
         if let Some(fill_bg) = painted.fill_bg {
             let bg_color = pack_color(&fill_bg, renderer.bg_alpha);
             if col == 0
@@ -764,84 +759,24 @@ pub(super) fn append_row_geometry(
                 .extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
         }
 
-        let ul_style = underline_style_for_render(snap, snap_row.attrs[col as usize]);
-        let has_link = snap_row.has_link[col as usize];
-        let effective_ul = if has_link && ul_style & CellAttrs::UNDERLINE_MASK == CellAttrs::empty()
-        {
-            CellAttrs::SINGLE_UNDERLINE
-        } else {
-            ul_style
-        };
-        if effective_ul & CellAttrs::UNDERLINE_MASK != CellAttrs::empty()
-            && slice.is_none_or(|slice| slice.row_offset + 1 == slice.size.rows())
-        {
-            let ul_rgb = snap_row.underline_color[col as usize].unwrap_or(painted.base_fg);
-            let ul_packed = pack_color(&ul_rgb, 255);
-            let thickness = (layout.cell_h * 0.06).max(1.0);
-            let uy = y + layout.cell_h - thickness;
-            push_underline_quads(
-                effective_ul,
-                x,
-                uy,
-                effective_cell_w,
-                thickness,
-                layout.cell_h,
-                ul_packed,
-                &mut geometry.bg.vertices,
-                &mut geometry.bg.indices,
-            );
-        }
-
-        if cell_attrs.contains(CellAttrs::OVERLINE)
-            && slice.is_none_or(|slice| slice.row_offset == 0)
-        {
-            let ol_color = pack_color(&painted.base_fg, 255);
-            let thickness = (layout.cell_h * 0.06).max(1.0);
-            push_rect(
-                x,
-                y,
-                effective_cell_w,
-                thickness,
-                ol_color,
-                &mut geometry.bg.vertices,
-                &mut geometry.bg.indices,
-            );
-        }
-
-        if cell_attrs.contains(CellAttrs::STRIKETHROUGH)
-            && slice.is_none_or(|slice| slice.row_offset == slice.size.rows() / 2)
-        {
-            let st_color = pack_color(&painted.base_fg, 255);
-            let thickness = (layout.cell_h * 0.06).max(1.0);
-            let sy = if slice.is_some_and(|slice| slice.size.rows() % 2 == 0) {
-                y
-            } else {
-                y + (layout.cell_h - thickness) * 0.5
-            };
-            let bi = geometry.bg.vertices.len() as u32;
-            geometry.bg.vertices.extend_from_slice(&[
-                BgVertex {
-                    pos: [x, sy],
-                    color: st_color,
-                },
-                BgVertex {
-                    pos: [x + effective_cell_w, sy],
-                    color: st_color,
-                },
-                BgVertex {
-                    pos: [x, sy + thickness],
-                    color: st_color,
-                },
-                BgVertex {
-                    pos: [x + effective_cell_w, sy + thickness],
-                    color: st_color,
-                },
-            ]);
-            geometry
-                .bg
-                .indices
-                .extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
-        }
+        renderer41::decorations::cell_decoration_spans(
+            snap,
+            snap_row,
+            col as usize,
+            (x, y, effective_cell_w, layout.cell_h),
+            painted.base_fg,
+            |(x, y, w, h), color| {
+                push_rect(
+                    x,
+                    y,
+                    w,
+                    h,
+                    pack_color(&color, 255),
+                    &mut geometry.bg.vertices,
+                    &mut geometry.bg.indices,
+                )
+            },
+        );
     }
 
     append_gutter_marker(snap_row, layout.gutter_px, layout.cell_h, y, geometry);
@@ -1035,11 +970,7 @@ pub(super) fn append_visual_bell_overlay(
 ) {
     if let Some(start) = renderer.bell_started {
         let elapsed = start.elapsed();
-        if elapsed >= BELL_FLASH_DURATION {
-            renderer.bell_started = None;
-        } else {
-            let progress = elapsed.as_secs_f32() / BELL_FLASH_DURATION.as_secs_f32();
-            let alpha = (BELL_FLASH_PEAK_ALPHA * (1.0 - progress)) as u8;
+        if let Some(alpha) = renderer41::frame_state::bell_flash_alpha(elapsed) {
             let surface_w = renderer.surface_config.width as f32;
             let surface_h = renderer.surface_config.height as f32;
             let color = u32::from_be_bytes([255, 255, 255, alpha]);
@@ -1065,6 +996,8 @@ pub(super) fn append_visual_bell_overlay(
             geometry
                 .bg_indices
                 .extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
+        } else {
+            renderer.bell_started = None;
         }
     }
 }
@@ -1404,11 +1337,7 @@ fn append_block_separator_row(
     layout: &FrameLayout,
     geometry: &mut RowGeometry,
 ) {
-    let thickness = (layout.cell_h * 0.08).max(1.0);
-    let inset = layout.cell_w * 0.5;
-    let x = layout.gutter_px + inset;
-    let width = (snap.viewport_cols as f32 * layout.cell_w - inset * 2.0).max(0.0);
-    let y = y + (layout.cell_h - thickness) * 0.5;
+    let (x, y, width, thickness) = renderer41::decorations::block_separator_span(snap, y, layout);
     push_rect(
         x,
         y,
