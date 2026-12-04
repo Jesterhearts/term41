@@ -1,10 +1,15 @@
+use renderer41::card::CardStyle;
+
 use super::super::*;
+use super::popup::push_card;
+use super::popup::push_card_item;
 
 pub(in crate::renderer::r#impl) fn render_command_palette(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     palette_view: &CommandPaletteView,
     layout: &FrameLayout,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -42,73 +47,17 @@ pub(in crate::renderer::r#impl) fn render_command_palette(
         .min(palette_view.labels.len().saturating_sub(visible_rows));
     let panel_h = (visible_rows + 3) as f32 * layout.cell_h;
 
-    let panel_bg = pack_color(&palette::Srgb::new(18, 20, 24), 246);
-    let input_bg = pack_color(&palette::Srgb::new(27, 30, 35), 255);
-    let border = pack_color(&palette::Srgb::new(112, 122, 130), 255);
-    let selected_bg = pack_color(&palette::Srgb::new(43, 72, 76), 255);
-    let text_fg = pack_color(&palette::Srgb::new(238, 241, 242), 255);
-    let selected_fg = pack_color(&palette::Srgb::new(255, 255, 255), 255);
-
-    push_rect(
-        panel_x,
-        panel_y,
-        panel_w,
-        panel_h,
-        panel_bg,
+    let text_fg = pack_color(&style.text, 255);
+    push_card(
+        (panel_x, panel_y, panel_w, panel_h),
+        style,
         bg_vertices,
         bg_indices,
     );
-    push_rect(
-        panel_x,
-        panel_y,
-        panel_w,
-        1.0,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel_x,
-        panel_y + panel_h - 1.0,
-        panel_w,
-        1.0,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel_x,
-        panel_y,
-        1.0,
-        panel_h,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel_x + panel_w - 1.0,
-        panel_y,
-        1.0,
-        panel_h,
-        border,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel_x + 1.0,
-        panel_y + layout.cell_h,
-        (panel_w - 2.0).max(0.0),
-        layout.cell_h,
-        input_bg,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel_x,
-        panel_y + 2.0 * layout.cell_h,
-        panel_w,
-        1.0,
-        border,
+    push_card_item(
+        (panel_x, panel_y + layout.cell_h, panel_w, layout.cell_h),
+        style,
+        style.control,
         bg_vertices,
         bg_indices,
     );
@@ -150,14 +99,11 @@ pub(in crate::renderer::r#impl) fn render_command_palette(
         .enumerate()
     {
         let row_y = panel_y + (visible_idx + 2) as f32 * layout.cell_h;
-        let is_selected = item_idx == selected;
-        if is_selected {
-            push_rect(
-                panel_x + 1.0,
-                row_y,
-                (panel_w - 2.0).max(0.0),
-                layout.cell_h,
-                selected_bg,
+        if item_idx == selected {
+            push_card_item(
+                (panel_x, row_y, panel_w, layout.cell_h),
+                style,
+                style.highlight,
                 bg_vertices,
                 bg_indices,
             );
@@ -173,7 +119,7 @@ pub(in crate::renderer::r#impl) fn render_command_palette(
             layout.baseline,
             layout.cell_w,
             layout.cell_h,
-            if is_selected { selected_fg } else { text_fg },
+            text_fg,
             fg,
         );
     }

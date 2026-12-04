@@ -1,10 +1,14 @@
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
+use renderer41::card::CardStyle;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::tab_bar_rects;
 use renderer41::paint::tab_title_offset;
+use renderer41::paint::tab_tooltip_y;
 
 use super::super::*;
+use super::popup::push_card;
+use super::popup::push_card_item;
 
 pub(in crate::renderer::r#impl) fn render_tab_bar(
     renderer: &mut Renderer,
@@ -65,6 +69,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
             renderer,
             font_system,
             &tab.label,
+            CellAttrs::empty(),
             tab.label_x,
             title_y,
             baseline,
@@ -80,6 +85,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         renderer,
         font_system,
         &plan.new_tab_button.label.to_smolstr(),
+        CellAttrs::empty(),
         plan.new_tab_button.x,
         label_y,
         baseline,
@@ -95,6 +101,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
             renderer,
             font_system,
             button.label,
+            CellAttrs::empty(),
             button.x,
             label_y,
             baseline,
@@ -114,53 +121,24 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         let mx = menu_x.min(surface_w - menu_w).max(0.0);
         let my = bar_h;
 
-        // Panel background.
-        let panel_bg = pack_color(&Srgb::new(30, 30, 38), 255);
-        push_rect(
-            mx,
-            my,
-            menu_w,
-            menu_h,
-            panel_bg,
+        let style = CardStyle::new(palette, cell_h);
+        push_card(
+            (mx, my, menu_w, menu_h),
+            &style,
             overlay_bg_vertices,
             overlay_bg_indices,
         );
 
-        // Border lines (top and bottom).
-        let border_color = pack_color(&Srgb::new(80, 80, 100), 255);
-        push_rect(
-            mx,
-            my,
-            menu_w,
-            1.0,
-            border_color,
-            overlay_bg_vertices,
-            overlay_bg_indices,
-        );
-        push_rect(
-            mx,
-            my + menu_h - 1.0,
-            menu_w,
-            1.0,
-            border_color,
-            overlay_bg_vertices,
-            overlay_bg_indices,
-        );
-
-        let normal_fg = pack_color(&Srgb::new(220, 220, 220), 255);
-        let hover_bg = pack_color(&Srgb::new(55, 55, 70), 255);
         let margin = cell_w * 0.5;
 
         for (i, item) in menu_items.iter().enumerate() {
             let iy = my + i as f32 * cell_h;
 
             if hovered_idx == Some(i) {
-                push_rect(
-                    mx,
-                    iy,
-                    menu_w,
-                    cell_h,
-                    hover_bg,
+                push_card_item(
+                    (mx, iy, menu_w, cell_h),
+                    &style,
+                    style.highlight,
                     overlay_bg_vertices,
                     overlay_bg_indices,
                 );
@@ -170,13 +148,14 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
                 renderer,
                 font_system,
                 item.label,
+                CellAttrs::empty(),
                 mx + margin,
                 iy,
                 baseline,
                 cell_w,
                 None,
                 Some(cell_h),
-                normal_fg,
+                label_fg,
                 overlay_fg,
             );
         }
@@ -189,7 +168,8 @@ pub(in crate::renderer::r#impl) fn render_tab_tooltip(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     tooltip: &TabTooltip,
-    y: f32,
+    tab_bar_h: f32,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -197,41 +177,32 @@ pub(in crate::renderer::r#impl) fn render_tab_tooltip(
     let cell_w = font_system.cell_width as f32;
     let cell_h = font_system.cell_height as f32;
     let baseline = font_system.baseline_offset();
-    let height = (tooltip.lines.len() as f32 + 0.5) * cell_h;
-    let panel_bg = pack_color(&Srgb::new(30, 30, 38), 255);
-    let border = pack_color(&Srgb::new(80, 80, 100), 255);
-    push_rect(
-        tooltip.x,
-        y,
-        tooltip.width,
+    let height = ((tooltip.lines.len() as f32 + 0.5) * cell_h).round();
+    let y = tab_tooltip_y(
+        tab_bar_h,
         height,
-        panel_bg,
+        renderer.surface_config.height as f32,
+        cell_h,
+    );
+    push_card(
+        (tooltip.x, y, tooltip.width, height),
+        style,
         bg_vertices,
         bg_indices,
     );
-    for border_y in [y, y + height - 1.0] {
-        push_rect(
-            tooltip.x,
-            border_y,
-            tooltip.width,
-            1.0,
-            border,
-            bg_vertices,
-            bg_indices,
-        );
-    }
     for (idx, line) in tooltip.lines.iter().enumerate() {
         super::shape_and_render_label(
             renderer,
             font_system,
             line,
+            tooltip.line_attrs(idx),
             tooltip.x + cell_w * 0.5,
             y + (idx as f32 + 0.25) * cell_h,
             baseline,
             cell_w,
             None,
             Some(cell_h),
-            pack_color(&Srgb::new(220, 220, 220), 255),
+            pack_color(&style.text, 255),
             fg,
         );
     }

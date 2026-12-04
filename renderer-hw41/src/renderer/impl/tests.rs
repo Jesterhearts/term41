@@ -36,6 +36,7 @@ mod geometry_tests {
     use font41::DrcsGeometryClass;
     use font41::attrs::CellAttrs;
     use palette::Srgb;
+    use renderer41::layout::terminal_row_y;
     use renderer41::text::GlyphLayout;
     use terminal41::LineAttr;
 
@@ -70,7 +71,6 @@ mod geometry_tests {
     use super::row_suspended_by_terminal_area;
     use super::snapshot_row_y;
     use super::terminal_block_y_offset_rows;
-    use super::terminal_row_y;
     use super::visible_command_editor;
 
     fn blank_row(cols: usize) -> RowSnapshot {

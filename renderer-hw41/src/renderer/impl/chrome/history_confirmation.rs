@@ -1,11 +1,14 @@
+use renderer41::card::CardStyle;
+
 use super::super::*;
-use super::popup::push_bordered_panel;
+use super::popup::push_card;
 
 pub(in crate::renderer::r#impl) fn render_history_confirmation_modal(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     modal: &HistoryConfirmationModal,
     layout: &FrameLayout,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -27,12 +30,9 @@ pub(in crate::renderer::r#impl) fn render_history_confirmation_modal(
     let panel_y = ((surface_h - panel_h + layout.tab_bar_h) * 0.5).max(layout.tab_bar_h);
     let panel = (panel_x, panel_y, panel_w, panel_h);
 
-    let panel_bg = pack_color(&palette::Srgb::new(24, 24, 32), 255);
-    let border = pack_color(&palette::Srgb::new(132, 132, 164), 255);
-    let text_fg = pack_color(&palette::Srgb::new(238, 238, 244), 255);
-    let hint_fg = pack_color(&palette::Srgb::new(202, 202, 214), 255);
-
-    push_bordered_panel(panel, panel_bg, border, bg_vertices, bg_indices);
+    let text_fg = pack_color(&style.text, 255);
+    let hint_fg = pack_color(&style.muted, 255);
+    push_card(panel, style, bg_vertices, bg_indices);
 
     let text_cells = width_cells.saturating_sub(4);
     let title: String = modal.title.graphemes(true).take(text_cells).collect();

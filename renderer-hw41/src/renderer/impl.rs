@@ -37,7 +37,6 @@ use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 #[cfg(test)]
 use renderer41::layout::terminal_block_y_offset_rows;
-use renderer41::layout::terminal_row_y;
 use renderer41::layout::truncate_command_label;
 use renderer41::layout::visible_command_editor;
 use renderer41::paint::build_tab_bar_plan;
@@ -122,7 +121,6 @@ use row_cache::cached_rows_match_snapshot_shape;
 use row_cache::invalidate_row_cache_with_neighbors;
 use row_cache::row_blink_key;
 use row_cache::row_cursor_key;
-use row_cache::row_popup_clip_key;
 use row_cache::row_suspended_by_terminal_area;
 use uploads::GeometryUpload;
 #[cfg(test)]
@@ -158,7 +156,7 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
 
-    bg_pipeline: wgpu::RenderPipeline,
+    bg_pipeline: BgPipeline,
     bg_image_pipeline: wgpu::RenderPipeline,
     fg_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
@@ -511,7 +509,7 @@ impl Renderer {
 
         let (
             FgPipeline(fg_pipeline),
-            BgPipeline(bg_pipeline),
+            bg_pipeline,
             ImagePipeline(image_pipeline),
             BgImagePipeline(bg_image_pipeline),
             LayerPipeline(layer_pipeline),

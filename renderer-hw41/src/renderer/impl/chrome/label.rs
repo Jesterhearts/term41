@@ -7,6 +7,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     text: &str,
+    attrs: CellAttrs,
     x: f32,
     y: f32,
     baseline: f32,
@@ -16,7 +17,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     color: u32,
     fg: &mut FgGeometry,
 ) {
-    let shaped = shape_chrome_label(font_system, text);
+    let shaped = shape_chrome_label(font_system, text, attrs);
     let mut glyphs = Vec::with_capacity(shaped.len());
 
     for sg in &shaped {
@@ -27,7 +28,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             sg.font_index,
             sg.glyph_id,
             sg.cells_wide,
-            false,
+            attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(sg.font_index),
             None,
         ) {
             Some(e) => e,

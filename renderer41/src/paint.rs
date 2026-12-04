@@ -16,6 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::TabBarHover;
 use crate::TabInfo;
+use crate::card::card_gap;
 use crate::tab_ui::BUTTON_CELLS;
 use crate::tab_ui::BUTTONS_REGION_CELLS;
 use crate::tab_ui::MIN_TITLEBAR_DRAG_CELLS;
@@ -37,6 +38,31 @@ pub struct TabTooltip {
     pub x: f32,
     pub width: f32,
     pub lines: Vec<String>,
+    pub bold_title_lines: usize,
+}
+
+impl TabTooltip {
+    pub fn line_attrs(
+        &self,
+        index: usize,
+    ) -> CellAttrs {
+        if index < self.bold_title_lines {
+            CellAttrs::BOLD
+        } else {
+            CellAttrs::empty()
+        }
+    }
+}
+
+/// Keep the tooltip below the hovered tab. Use any room left over after the
+/// card itself fits for the gap, so short windows keep more text visible.
+pub fn tab_tooltip_y(
+    tab_bar_h: f32,
+    panel_h: f32,
+    surface_h: f32,
+    cell_h: f32,
+) -> f32 {
+    tab_bar_h + (surface_h - tab_bar_h - panel_h).clamp(0.0, card_gap(cell_h))
 }
 
 #[derive(Clone, Copy)]
@@ -790,7 +816,12 @@ fn build_tab_tooltip(
     surface_w: f32,
     cell_w: f32,
 ) -> TabTooltip {
-    let max_chars = ((surface_w - cell_w) / cell_w).max(1.0) as usize;
+    let edge = (cell_w * 0.35)
+        .round()
+        .clamp(1.0, 6.0)
+        .min(((surface_w - 2.0 * cell_w) * 0.5).max(0.0));
+    let available_w = surface_w - 2.0 * edge;
+    let max_chars = ((available_w - cell_w) / cell_w).max(1.0) as usize;
     let mut text = vec![label.to_owned()];
     if let Some(activity) = activity {
         let state = match activity.state {
@@ -811,16 +842,24 @@ fn build_tab_tooltip(
     }
     let mut width_chars = 0;
     let mut lines = Vec::new();
-    for text in text {
+    let mut bold_title_lines = 0;
+    let emphasize_title = activity.is_some_and(|activity| {
+        activity.state == ActivityState::Working || activity.progress.is_some()
+    });
+    for (index, text) in text.into_iter().enumerate() {
         let graphemes: Vec<_> = text.graphemes(true).collect();
         width_chars = width_chars.max(graphemes.len().min(max_chars));
         lines.extend(graphemes.chunks(max_chars).map(|line| line.concat()));
+        if index == 0 && emphasize_title {
+            bold_title_lines = lines.len();
+        }
     }
-    let width = ((width_chars + 1) as f32 * cell_w).min(surface_w);
+    let width = ((width_chars + 1) as f32 * cell_w).min(available_w);
     TabTooltip {
-        x: tab_x.min(surface_w - width).max(0.0),
+        x: tab_x.clamp(edge, (surface_w - edge - width).max(edge)),
         width,
         lines,
+        bold_title_lines,
     }
 }
 
@@ -889,9 +928,10 @@ pub fn centered_ink_origin_x(
 pub fn shape_chrome_label(
     font_system: &mut font41::FontSystem,
     text: &str,
+    attrs: CellAttrs,
 ) -> Vec<font41::ShapedGlyph> {
     let cells: Vec<_> = text.graphemes(true).map(SmolStr::new).collect();
-    font_system.shape_row(&cells, &vec![CellAttrs::default(); cells.len()])
+    font_system.shape_row(&cells, &vec![attrs; cells.len()])
 }
 
 pub fn fitted_ink_origin_y(
@@ -1591,7 +1631,7 @@ mod tests {
         let tooltip = plan.tooltip.unwrap();
         assert_eq!(tooltip.lines.concat(), title);
         assert_eq!(tooltip.lines.len(), 3);
-        assert_eq!(tooltip.width, 400.0);
+        assert_eq!(tooltip.width, 390.0);
         let original: Vec<_> = title.graphemes(true).collect();
         let wrapped: Vec<_> = tooltip
             .lines
@@ -1603,8 +1643,35 @@ mod tests {
             tooltip
                 .lines
                 .iter()
-                .all(|line| line.graphemes(true).count() <= 39)
+                .all(|line| line.graphemes(true).count() <= 38)
         );
+    }
+
+    #[test]
+    fn tab_tooltip_bolds_only_wrapped_title_lines_for_work_or_progress() {
+        let title = "A title that wraps";
+        for (state, progress, status, bold) in [
+            (ActivityState::Working, Some(0), "Working (0%)", true),
+            (ActivityState::Working, None, "Working", true),
+            (ActivityState::Paused, Some(50), "Paused (50%)", true),
+            (ActivityState::Paused, None, "Paused", false),
+        ] {
+            let activity = TabActivity {
+                state,
+                progress,
+                detail: Some("Building".to_owned()),
+            };
+            let tooltip = build_tab_tooltip(title, Some(&activity), 0.0, 100.0, 10.0);
+            assert_eq!(tooltip.lines[..3].concat(), title);
+            assert_eq!(tooltip.lines[3..].concat(), format!("{status}Building"));
+            for index in 0..tooltip.lines.len() {
+                assert_eq!(
+                    tooltip.line_attrs(index).contains(CellAttrs::BOLD),
+                    bold && index < 3,
+                    "{status}, line {index}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1633,7 +1700,7 @@ mod tests {
         );
         let tooltip = plan.tooltip.unwrap();
         assert_eq!(tooltip.lines, [title]);
-        assert_eq!(tooltip.x + tooltip.width, 500.0);
+        assert_eq!(tooltip.x + tooltip.width, 496.0);
         assert!(tooltip.x < plan.tabs[1].x);
     }
 

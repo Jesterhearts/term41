@@ -1,11 +1,15 @@
+use renderer41::card::CardStyle;
+
 use super::super::*;
-use super::popup::push_bordered_panel;
+use super::popup::push_card;
+use super::popup::push_card_item;
 
 pub(in crate::renderer::r#impl) fn render_history_deletion(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     history_view: &HistoryDeletionView,
     layout: &FrameLayout,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
@@ -32,34 +36,27 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
         .min(history_view.rows.len().saturating_sub(visible_rows));
     let panel_h = (visible_rows + 6) as f32 * layout.cell_h;
 
-    let panel_bg = pack_color(&palette::Srgb::new(18, 20, 24), 246);
-    let input_bg = pack_color(&palette::Srgb::new(27, 30, 35), 255);
-    let border = pack_color(&palette::Srgb::new(112, 122, 130), 255);
-    let item_bg = pack_color(&palette::Srgb::new(30, 35, 40), 255);
-    let text_fg = pack_color(&palette::Srgb::new(238, 241, 242), 255);
-    let hint_fg = pack_color(&palette::Srgb::new(172, 182, 188), 255);
-    let dim_fg = pack_color(&palette::Srgb::new(130, 142, 150), 255);
+    let border = pack_color(&style.border, 255);
+    let text_fg = pack_color(&style.text, 255);
+    let hint_fg = pack_color(&style.muted, 255);
 
-    push_bordered_panel(
+    push_card(
         (panel_x, panel_y, panel_w, panel_h),
-        panel_bg,
-        border,
+        style,
+        bg_vertices,
+        bg_indices,
+    );
+    push_card_item(
+        (panel_x, panel_y + layout.cell_h, panel_w, layout.cell_h),
+        style,
+        style.control,
         bg_vertices,
         bg_indices,
     );
     push_rect(
         panel_x + 1.0,
-        panel_y + layout.cell_h,
-        (panel_w - 2.0).max(0.0),
-        layout.cell_h,
-        input_bg,
-        bg_vertices,
-        bg_indices,
-    );
-    push_rect(
-        panel_x,
         panel_y + 4.0 * layout.cell_h,
-        panel_w,
+        (panel_w - 2.0).max(0.0),
         1.0,
         border,
         bg_vertices,
@@ -131,7 +128,7 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
         layout.baseline,
         layout.cell_w,
         layout.cell_h,
-        dim_fg,
+        hint_fg,
         fg,
     );
 
@@ -146,12 +143,10 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
             continue;
         };
         let row_y = panel_y + (visible_idx + 5) as f32 * layout.cell_h;
-        push_rect(
-            panel_x + 1.0,
-            row_y,
-            (panel_w - 2.0).max(0.0),
-            layout.cell_h,
-            item_bg,
+        push_card_item(
+            (panel_x, row_y, panel_w, layout.cell_h),
+            style,
+            style.control,
             bg_vertices,
             bg_indices,
         );
@@ -180,7 +175,7 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
             layout.baseline,
             layout.cell_w,
             layout.cell_h,
-            dim_fg,
+            hint_fg,
             fg,
         );
     }
@@ -193,6 +188,7 @@ pub(in crate::renderer::r#impl) fn render_history_deletion(
         panel_y + 5.0 * layout.cell_h,
         layout.cell_w,
         layout.cell_h,
+        style,
         bg_vertices,
         bg_indices,
     );
@@ -206,6 +202,7 @@ fn render_history_deletion_scrollbar(
     y: f32,
     cell_w: f32,
     cell_h: f32,
+    style: &CardStyle,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
 ) {
@@ -222,7 +219,7 @@ fn render_history_deletion_scrollbar(
         y,
         track_w,
         track_h,
-        pack_color(&Srgb::new(54, 62, 78), 220),
+        pack_color(&style.border, 255),
         bg_vertices,
         bg_indices,
     );
@@ -236,7 +233,7 @@ fn render_history_deletion_scrollbar(
         thumb_y,
         track_w,
         thumb_h,
-        pack_color(&Srgb::new(145, 160, 190), 255),
+        pack_color(&style.muted, 255),
         bg_vertices,
         bg_indices,
     );

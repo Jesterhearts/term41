@@ -1,4 +1,8 @@
+use renderer41::card::CardStyle;
+
 use super::super::*;
+use super::popup::push_card;
+use super::popup::push_card_item;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::renderer::r#impl) fn render_command_editor(
@@ -19,6 +23,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
             renderer,
             font_system,
             &truncate_command_label(text, completion.cols),
+            CellAttrs::empty(),
             completion.x,
             completion.y,
             layout.baseline,
@@ -46,12 +51,10 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
         .x
         .min(layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w - list_w);
     let list_y = command_completion_list_y(&completion, list_h, snap, layout);
-    push_rect(
-        list_x,
-        list_y,
-        list_w,
-        list_h,
-        pack_color(&Srgb::new(22, 25, 34), 245),
+    let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
+    push_card(
+        (list_x, list_y, list_w, list_h),
+        &style,
         bg_vertices,
         bg_indices,
     );
@@ -64,12 +67,10 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
         let row_y = list_y + idx as f32 * layout.cell_h;
         let active = idx == editor.candidate_index;
         if active {
-            push_rect(
-                list_x,
-                row_y,
-                list_w,
-                layout.cell_h,
-                pack_color(&Srgb::new(42, 55, 78), 245),
+            push_card_item(
+                (list_x, row_y, list_w, layout.cell_h),
+                &style,
+                style.highlight,
                 bg_vertices,
                 bg_indices,
             );
@@ -78,6 +79,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
             renderer,
             font_system,
             &truncate_command_label(candidate, list_cells.saturating_sub(1)),
+            CellAttrs::empty(),
             list_x + layout.cell_w,
             row_y,
             layout.baseline,
@@ -85,9 +87,9 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
             None,
             None,
             if active {
-                pack_color(&Srgb::new(225, 232, 255), 255)
+                pack_color(&style.text, 255)
             } else {
-                pack_color(&Srgb::new(170, 180, 200), 255)
+                pack_color(&style.muted, 255)
             },
             fg,
         );

@@ -11,7 +11,10 @@ use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::image_atlas::ImageAtlas;
 
 pub(super) struct FgPipeline(pub(super) wgpu::RenderPipeline);
-pub(super) struct BgPipeline(pub(super) wgpu::RenderPipeline);
+pub(super) struct BgPipeline {
+    pub(super) replace: wgpu::RenderPipeline,
+    pub(super) overlay: wgpu::RenderPipeline,
+}
 pub(super) struct ImagePipeline(pub(super) wgpu::RenderPipeline);
 pub(super) struct BgImagePipeline(pub(super) wgpu::RenderPipeline);
 pub(super) struct LayerPipeline(pub(super) wgpu::RenderPipeline);
@@ -61,38 +64,49 @@ pub(super) fn build_pipeline_for_format(
         immediate_size: 0,
     });
 
-    let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("bg_pipeline"),
-        layout: Some(&bg_pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &bg_shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<BgVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32],
-            })],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &bg_shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
-    });
+    let build_background = |label, blend| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&bg_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &bg_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BgVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &bg_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        })
+    };
+    // Terminal cells replace the layer's pixels, including window opacity.
+    // Overlays instead blend shadows and rounded edges over the composed scene.
+    let bg_pipeline = BgPipeline {
+        replace: build_background("bg_pipeline", None),
+        overlay: build_background(
+            "overlay_bg_pipeline",
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        ),
+    };
 
     // ---- Foreground pipeline ----
     let fg_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -324,9 +338,144 @@ pub(super) fn build_pipeline_for_format(
 
     (
         FgPipeline(fg_pipeline),
-        BgPipeline(bg_pipeline),
+        bg_pipeline,
         ImagePipeline(image_pipeline),
         BgImagePipeline(bg_image_pipeline),
         LayerPipeline(layer_pipeline),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use wgpu::util::DeviceExt;
+
+    use super::super::push_rect;
+    use super::*;
+    use crate::renderer::background;
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn floating_card_shadow_blends_over_the_scene() {
+        let (device, queue) = pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .expect("graphics adapter");
+            adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .expect("graphics device")
+        });
+        let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&[1.0_f32, 1.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let screen = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &screen_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        let format = TextureFormat::Rgba8Unorm;
+        let (_, bg, ..) = build_pipeline_for_format(
+            format,
+            &device,
+            None,
+            &screen_layout,
+            &background::bind_group_layout(&device),
+            &GlyphAtlas::new(&device),
+            &ImageAtlas::new(&device),
+        );
+        let size = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        push_rect(0.0, 0.0, 1.0, 1.0, 0x00000040, &mut vertices, &mut indices);
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&bg.overlay);
+            pass.set_bind_group(0, &screen, &[]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..6, 0, 0..1);
+        }
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output,
+                layout: wgpu::TexelCopyBufferLayout::default(),
+            },
+            size,
+        );
+        queue.submit([encoder.finish()]);
+        output
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.expect("map pixel"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("render shadow");
+        assert_eq!(
+            &*output.slice(..).get_mapped_range().expect("rendered pixel"),
+            &[191, 191, 191, 255]
+        );
+    }
 }

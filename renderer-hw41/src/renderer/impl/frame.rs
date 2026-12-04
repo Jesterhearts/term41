@@ -5,21 +5,19 @@ use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::CommandPaletteView;
-use renderer41::GUTTER_MENU_ITEMS;
 use renderer41::GutterPopup;
 use renderer41::HistoryConfirmationModal;
 use renderer41::HistoryDeletionView;
-use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::PermissionModal;
 use renderer41::PreeditState;
 use renderer41::RecordingPopup;
 use renderer41::TabId;
 use renderer41::Toast;
+use renderer41::card::CardStyle;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::next_text_blink_deadline;
-use renderer41::gutter_popup_origin;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -88,7 +86,6 @@ use super::row_cache::RowBlinkKey;
 use super::row_cache::row_blink_attrs;
 use super::row_cursor_key;
 use super::row_hidden_by_sticky_prompt;
-use super::row_popup_clip_key;
 use super::row_suspended_by_terminal_area;
 use super::snapshot_row_y;
 use super::underline_style_for_render;
@@ -329,7 +326,6 @@ pub(super) fn build_render_geometry(
         cell_h: font_system.cell_height as f32,
         ..*layout
     };
-    let popup_clip = popup_clip(renderer, gutter_popup, &chrome_layout);
     let frame_time = Instant::now();
     let elapsed = frame_time.duration_since(renderer.app_started);
     let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
@@ -404,7 +400,6 @@ pub(super) fn build_render_geometry(
             snap_row,
             row,
             cursor_state,
-            popup_clip.as_ref(),
             blink_key,
             font_generation,
             layout,
@@ -437,7 +432,6 @@ pub(super) fn build_render_geometry(
             snap_row,
             row,
             cursor_state,
-            popup_clip.as_ref(),
             blink_off,
             rapid_blink_off,
             layout,
@@ -449,7 +443,6 @@ pub(super) fn build_render_geometry(
             snap_row,
             row,
             cursor_state,
-            popup_clip.as_ref(),
             blink_key,
             font_generation,
             layout,
@@ -502,12 +495,14 @@ pub(super) fn build_render_geometry(
         &mut geometry.fg,
     );
 
+    let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
     if let Some(popup) = recording_popup {
         render_recording_popup(
             renderer,
             font_system,
             popup,
             &chrome_layout,
+            &card_style,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -520,6 +515,7 @@ pub(super) fn build_render_geometry(
             font_system,
             tooltip,
             layout.tab_bar_h,
+            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -532,6 +528,7 @@ pub(super) fn build_render_geometry(
             font_system,
             toast,
             &chrome_layout,
+            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -544,6 +541,7 @@ pub(super) fn build_render_geometry(
             font_system,
             command_palette,
             &chrome_layout,
+            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -556,6 +554,7 @@ pub(super) fn build_render_geometry(
             font_system,
             history_deletion,
             &chrome_layout,
+            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -568,6 +567,7 @@ pub(super) fn build_render_geometry(
             font_system,
             modal,
             &chrome_layout,
+            &card_style,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -580,6 +580,7 @@ pub(super) fn build_render_geometry(
             font_system,
             modal,
             &chrome_layout,
+            &card_style,
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
@@ -628,6 +629,7 @@ pub(super) fn build_render_geometry(
             chrome_layout.cell_w,
             chrome_layout.cell_h,
             layout.tab_bar_h,
+            &card_style,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
@@ -644,7 +646,6 @@ pub(super) fn row_render_key(
     snap_row: &RowSnapshot,
     row: u32,
     cursor_state: CursorRenderState,
-    popup_clip: Option<&ClipRect>,
     blink: RowBlinkKey,
     font_generation: u64,
     layout: &FrameLayout,
@@ -666,7 +667,6 @@ pub(super) fn row_render_key(
             exit_status: snap_row.exit_status,
             block_separator: snap_row.block_separator,
         },
-        popup_clip: row_popup_clip_key(row, layout, popup_clip),
         background_present: renderer.background.is_some(),
         screen_reverse: snap.screen_reverse,
         bg_alpha: renderer.bg_alpha,
@@ -678,36 +678,6 @@ pub(super) fn row_render_key(
     }
 }
 
-pub(super) fn popup_clip(
-    renderer: &Renderer,
-    gutter_popup: Option<&GutterPopup>,
-    layout: &FrameLayout,
-) -> Option<ClipRect> {
-    gutter_popup.map(|popup| {
-        let header = if popup.duration_text.is_some() { 1 } else { 0 };
-        let total = (header + GUTTER_MENU_ITEMS.len()) as f32;
-        let width = layout.cell_w * POPUP_WIDTH_CELLS;
-        let height = total * layout.cell_h;
-        let surface_h = renderer.surface_config.height as f32;
-        let (left, top) = gutter_popup_origin(
-            popup,
-            width,
-            height,
-            layout.cell_w,
-            layout.tab_bar_h,
-            layout.gutter_px,
-            renderer.surface_config.width as f32,
-            surface_h,
-        );
-        ClipRect {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        }
-    })
-}
-
 pub(super) fn append_row_geometry(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
@@ -715,7 +685,6 @@ pub(super) fn append_row_geometry(
     snap_row: &RowSnapshot,
     row: u32,
     cursor_state: CursorRenderState,
-    popup_clip: Option<&ClipRect>,
     blink_off: bool,
     rapid_blink_off: bool,
     layout: &FrameLayout,
@@ -931,7 +900,6 @@ pub(super) fn append_row_geometry(
         effective_cell_w,
         visible_cols,
         cursor_state,
-        popup_clip,
         blink_off,
         rapid_blink_off,
         layout,
@@ -950,7 +918,6 @@ pub(super) fn append_row_glyphs(
     effective_cell_w: f32,
     visible_cols: u32,
     cursor_state: CursorRenderState,
-    popup_clip: Option<&ClipRect>,
     blink_off: bool,
     rapid_blink_off: bool,
     layout: &FrameLayout,
@@ -975,21 +942,6 @@ pub(super) fn append_row_glyphs(
         rapid_blink_off,
     );
     for glyph in glyphs {
-        if let Some(clip) = popup_clip {
-            let cx = glyph.col as f32 * effective_cell_w + layout.gutter_px;
-            let w = glyph
-                .layout
-                .columns
-                .map_or(effective_cell_w, |cols| cols as f32 * layout.cell_w);
-            if cx < clip.right
-                && cx + w > clip.left
-                && y < clip.bottom
-                && y + layout.cell_h > clip.top
-            {
-                continue;
-            }
-        }
-
         let slot = match renderer.glyph_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
@@ -997,7 +949,7 @@ pub(super) fn append_row_glyphs(
             glyph.font_index,
             glyph.glyph_id,
             glyph.cells_wide,
-            glyph.synth_bold,
+            glyph.synth_bold && font_system.font_is_color(glyph.font_index),
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
         ) {
             Some(e) => e,
@@ -1271,7 +1223,7 @@ pub(super) fn submit_render_passes(
         );
         draw_bg_upload(
             &mut pass,
-            &renderer.bg_pipeline,
+            &renderer.bg_pipeline.replace,
             &renderer.screen_size_bind_group,
             &renderer.uploads.bg,
         );
@@ -1307,7 +1259,7 @@ pub(super) fn submit_render_passes(
 
         draw_bg_upload(
             &mut pass,
-            &renderer.bg_pipeline,
+            &renderer.bg_pipeline.overlay,
             &renderer.screen_size_bind_group,
             &renderer.uploads.overlay_bg,
         );
@@ -1320,7 +1272,7 @@ pub(super) fn submit_render_passes(
         );
         draw_bg_upload(
             &mut pass,
-            &renderer.bg_pipeline,
+            &renderer.bg_pipeline.overlay,
             &renderer.screen_size_bind_group,
             &renderer.uploads.top_overlay_bg,
         );
@@ -1370,13 +1322,13 @@ pub(super) fn update_terminal_layer(
 
         draw_bg_upload(
             &mut pass,
-            &renderer.bg_pipeline,
+            &renderer.bg_pipeline.replace,
             &renderer.screen_size_bind_group,
             &renderer.uploads.terminal_clear,
         );
         draw_bg_upload(
             &mut pass,
-            &renderer.bg_pipeline,
+            &renderer.bg_pipeline.replace,
             &renderer.screen_size_bind_group,
             &renderer.uploads.terminal_bg,
         );

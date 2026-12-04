@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+pub mod card;
 pub mod frame_state;
 mod gutter_popup;
 pub mod layout;
