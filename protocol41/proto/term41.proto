@@ -19,6 +19,10 @@ message Envelope {
     SessionList session_list = 8;
     Close close = 9;
     Closed closed = 10;
+    Attach attach = 11;
+    Attached attached = 12;
+    Detach detach = 13;
+    Detached detached = 14;
   }
 }
 
@@ -38,6 +42,9 @@ message Welcome {
 enum Capability {
   CAPABILITY_UNSPECIFIED = 0;
   CAPABILITY_SESSION_CONTROL = 1;
+  // Allows Attach as the first request after Hello. On success, the
+  // connection stays open for attachment commands.
+  CAPABILITY_SESSION_ATTACHMENT = 2;
 }
 
 enum ErrorCode {
@@ -48,6 +55,8 @@ enum ErrorCode {
   ERROR_CODE_DUPLICATE_CREATE = 4;
   ERROR_CODE_NOT_FOUND = 5;
   ERROR_CODE_CLOSE_FAILED = 6;
+  ERROR_CODE_BUSY = 7;
+  ERROR_CODE_STALE_ATTACHMENT = 8;
 }
 
 message Create {
@@ -83,8 +92,9 @@ message Created {
   SessionId session_id = 1;
 }
 
-// Terminate the direct child of a detached session and release its retained
-// state. Closing does not guarantee termination of descendants.
+// Terminate the direct child and release the session's retained state.
+// An attached session can only be closed from its controller's connection.
+// Closing does not guarantee termination of descendants.
 message Close {
   SessionId session_id = 1;
 }
@@ -93,9 +103,31 @@ message Closed {
   SessionId session_id = 1;
 }
 
+// Acquire sole control on this connection. A competing attach returns Busy.
+// Disconnecting releases control without ending the child.
+message Attach {
+  SessionId session_id = 1;
+}
+
+message Attached {
+  // Nonzero and unique for the lifetime of the daemon instance.
+  uint64 attachment_id = 1;
+  // Initial summary, including status for a retained exited session.
+  SessionSummary session = 2;
+}
+
+// Release control and end the attachment connection after the reply.
+message Detach {
+  uint64 attachment_id = 1;
+}
+
+message Detached {
+  uint64 attachment_id = 1;
+}
+
 message SessionList {
   // At capacity a successful Create may replace the earliest-created session
-  // that has exited. Live sessions are never replaced.
+  // that has exited and is detached.
   repeated SessionSummary sessions = 1;
 }
 
@@ -105,6 +137,7 @@ message SessionSummary {
   optional string title = 3;
   ChildExit exit = 4;
   bool reply_delivery_failed = 5;
+  bool attached = 6;
 }
 
 message ChildExit {

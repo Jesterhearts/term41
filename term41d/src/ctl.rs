@@ -77,7 +77,12 @@ pub(super) fn run() -> io::Result<()> {
                         .as_ref()
                         .map_or_else(|| String::from("running"), |exit| exit.status.to_string());
                     let title = session.title.as_deref().unwrap_or_default().escape_debug();
-                    writeln!(output, "{}\t{status}\t{title}", session.id)?;
+                    let attachment = if session.attached {
+                        "attached"
+                    } else {
+                        "detached"
+                    };
+                    writeln!(output, "{}\t{status}\t{attachment}\t{title}", session.id)?;
                 }
             }
         }
@@ -275,6 +280,7 @@ fn invalid_reply(message: &'static str) -> io::Error {
 #[derive(Serialize)]
 struct SessionView {
     id: String,
+    attached: bool,
     title: Option<String>,
     exit: Option<ExitView>,
     reply_delivery_failed: bool,
@@ -316,6 +322,7 @@ fn session_view(
 ) -> io::Result<SessionView> {
     Ok(SessionView {
         id: display_id(session.session_id.as_ref(), instance)?,
+        attached: session.attached,
         title: session.title,
         exit: session.exit.map(exit_view).transpose()?,
         reply_delivery_failed: session.reply_delivery_failed,

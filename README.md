@@ -250,7 +250,8 @@ Copy the ID from `create` or `list` to use with `close`. In JSON output, `signal
 text for display and can vary with the daemon's locale.
 
 The daemon and client use the same private `$XDG_RUNTIME_DIR`. These commands work without a
-display. Opening a session in the GUI is not available yet.
+display. `list` reports whether a session has a controller. `close` from the CLI requires the
+session to be detached. Opening a session in the GUI is not available yet.
 
 ### Cargo Features
 

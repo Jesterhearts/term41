@@ -3,15 +3,18 @@ use std::io;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Weak;
 
 use config41::Config;
 use config41::PermissionPolicy;
+use protocol41::Attach;
+use protocol41::Attached;
 use protocol41::CellMetrics;
 use protocol41::Close;
 use protocol41::Closed;
 use protocol41::Create;
 use protocol41::Created;
-use protocol41::Envelope;
 use protocol41::ErrorCode;
 use protocol41::ProtocolError;
 use protocol41::SessionId;
@@ -34,6 +37,7 @@ pub(super) struct Sessions {
     instance_id: [u8; 16],
     config: Config,
     next_session_number: u64,
+    next_attachment_id: u64,
     entries: Vec<Session>,
 }
 
@@ -41,6 +45,32 @@ struct Session {
     id: SessionId,
     create_id: [u8; 16],
     pane: Pane,
+    controller: Weak<()>,
+}
+
+/// The connection owns the only strong reference to its control lease.
+pub(super) struct Attachment {
+    pub(super) id: u64,
+    session_id: SessionId,
+    lease: Arc<()>,
+}
+
+impl Session {
+    fn is_attached(&self) -> bool {
+        self.controller.strong_count() != 0
+    }
+
+    fn summary(&self) -> SessionSummary {
+        let (title, exit, reply_delivery_failed) = self.pane.status();
+        SessionSummary {
+            session_id: Some(self.id.clone()),
+            create_id: self.create_id.to_vec(),
+            title,
+            exit,
+            reply_delivery_failed,
+            attached: self.is_attached(),
+        }
+    }
 }
 
 impl Sessions {
@@ -63,7 +93,7 @@ impl Sessions {
             .limits
             .inline_graphics_payload_bytes
             .min(MAX_GRAPHICS_BYTES);
-        // Without an attached client, there is no desktop or approval UI.
+        // The daemon does not have desktop or approval callbacks.
         config.feature_permissions.clipboard.read = PermissionPolicy::Deny;
         config.feature_permissions.clipboard.write = PermissionPolicy::Deny;
         config.feature_permissions.kitty_graphics_files = PermissionPolicy::Deny;
@@ -72,27 +102,22 @@ impl Sessions {
             instance_id,
             config,
             next_session_number: 1,
+            next_attachment_id: 1,
             entries: Vec::new(),
         })
     }
 
     pub(super) fn request(
         &mut self,
-        request: Envelope,
-    ) -> io::Result<Envelope> {
-        if request.request_id == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Control requests require a nonzero ID",
-            ));
-        }
-        let body = match request.body {
+        body: Option<Body>,
+    ) -> Body {
+        match body {
             Some(Body::Create(create)) => match self.create(create) {
                 Ok(created) => Body::Created(created),
                 Err(error) => Body::Error(error),
             },
             Some(Body::List(_)) => Body::SessionList(self.list()),
-            Some(Body::Close(close)) => match self.close(close) {
+            Some(Body::Close(close)) => match self.close(close, None) {
                 Ok(closed) => Body::Closed(closed),
                 Err(error) => Body::Error(error),
             },
@@ -100,11 +125,42 @@ impl Sessions {
                 ErrorCode::InvalidRequest,
                 "Expected Create, List, or Close",
             )),
-        };
-        Ok(Envelope {
-            request_id: request.request_id,
-            body: Some(body),
-        })
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        request: Attach,
+    ) -> Result<(Attached, Attachment), ProtocolError> {
+        let session_id = request.session_id.ok_or_else(|| {
+            protocol_error(ErrorCode::InvalidRequest, "Attach requires a session ID")
+        })?;
+        let session = self
+            .entries
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| protocol_error(ErrorCode::NotFound, "Session not found"))?;
+        if session.is_attached() {
+            return Err(session_busy());
+        }
+
+        let id = self.next_attachment_id;
+        self.next_attachment_id = id.checked_add(1).ok_or_else(|| {
+            protocol_error(ErrorCode::ResourceLimit, "No attachment IDs are available")
+        })?;
+        let lease = Arc::new(());
+        session.controller = Arc::downgrade(&lease);
+        Ok((
+            Attached {
+                attachment_id: id,
+                session: Some(session.summary()),
+            },
+            Attachment {
+                id,
+                session_id,
+                lease,
+            },
+        ))
     }
 
     fn create(
@@ -131,11 +187,12 @@ impl Sessions {
             Some(
                 self.entries
                     .iter()
-                    .position(|session| session.pane.is_finished())
+                    .position(|session| !session.is_attached() && session.pane.is_finished())
                     .ok_or_else(|| {
                         protocol_error(
                             ErrorCode::ResourceLimit,
-                            "Session limit reached and no exited session can be reclaimed",
+                            "Session limit reached and no detached, exited session can be \
+                             reclaimed",
                         )
                     })?,
             )
@@ -197,15 +254,17 @@ impl Sessions {
             id: id.clone(),
             create_id,
             pane,
+            controller: Weak::new(),
         });
         Ok(Created {
             session_id: Some(id),
         })
     }
 
-    fn close(
+    pub(super) fn close(
         &mut self,
         request: Close,
+        attachment: Option<&Attachment>,
     ) -> Result<Closed, ProtocolError> {
         let id = request.session_id.ok_or_else(|| {
             protocol_error(ErrorCode::InvalidRequest, "Close requires a session ID")
@@ -215,7 +274,22 @@ impl Sessions {
             .iter()
             .position(|session| session.id == id)
             .ok_or_else(|| protocol_error(ErrorCode::NotFound, "Session not found"))?;
-        self.entries[index]
+        let session = &self.entries[index];
+        if let Some(attachment) = attachment {
+            if attachment.session_id != id
+                || !session
+                    .controller
+                    .ptr_eq(&Arc::downgrade(&attachment.lease))
+            {
+                return Err(protocol_error(
+                    ErrorCode::StaleAttachment,
+                    "Connection does not control this session",
+                ));
+            }
+        } else if session.is_attached() {
+            return Err(session_busy());
+        }
+        session
             .pane
             .close()
             .map_err(|error| protocol_error(ErrorCode::CloseFailed, error.to_string()))?;
@@ -227,20 +301,7 @@ impl Sessions {
 
     fn list(&self) -> SessionList {
         SessionList {
-            sessions: self
-                .entries
-                .iter()
-                .map(|session| {
-                    let (title, exit, reply_delivery_failed) = session.pane.status();
-                    SessionSummary {
-                        session_id: Some(session.id.clone()),
-                        create_id: session.create_id.to_vec(),
-                        title,
-                        exit,
-                        reply_delivery_failed,
-                    }
-                })
-                .collect(),
+            sessions: self.entries.iter().map(Session::summary).collect(),
         }
     }
 }
@@ -271,7 +332,11 @@ fn initial_cell_size(metrics: Option<CellMetrics>) -> Result<CellSize, ProtocolE
     })
 }
 
-fn protocol_error(
+fn session_busy() -> ProtocolError {
+    protocol_error(ErrorCode::Busy, "Session already has a controller")
+}
+
+pub(super) fn protocol_error(
     code: ErrorCode,
     message: impl Into<String>,
 ) -> ProtocolError {

@@ -14,10 +14,13 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use protocol41::Attach;
+use protocol41::Attached;
 use protocol41::Capability;
 use protocol41::CellMetrics;
 use protocol41::Close;
 use protocol41::Create;
+use protocol41::Detach;
 use protocol41::Envelope;
 use protocol41::EnvironmentVariable;
 use protocol41::ErrorCode;
@@ -117,13 +120,18 @@ fn foreground_daemon_accepts_hello_and_recovers_after_restart() {
 
     let mut incomplete = daemon.connect(runtime.path());
     incomplete.write_all(&[0]).unwrap();
+    let concurrent = daemon.connect(runtime.path());
+    concurrent
+        .set_recv_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    assert_eq!(hello(concurrent, 3), instance);
     let result = read_frame(&mut incomplete);
     assert!(
         matches!(result, Ok(None))
             || matches!(&result, Err(error) if error.kind() == io::ErrorKind::ConnectionReset),
         "Expected the daemon to close the stalled connection: {result:?}"
     );
-    assert_eq!(hello(daemon.connect(runtime.path()), 3), instance);
+    assert_eq!(hello(daemon.connect(runtime.path()), 4), instance);
 
     let mut oversized = daemon.connect(runtime.path());
     oversized.write_all(&4097u32.to_be_bytes()).unwrap();
@@ -131,7 +139,7 @@ fn foreground_daemon_accepts_hello_and_recovers_after_restart() {
 
     drop(daemon);
     let mut restarted = Daemon::spawn(runtime.path());
-    assert_ne!(hello(restarted.connect(runtime.path()), 4), instance);
+    assert_ne!(hello(restarted.connect(runtime.path()), 5), instance);
 }
 
 fn control(
@@ -139,33 +147,8 @@ fn control(
     runtime_directory: &Path,
     request: Body,
 ) -> Body {
-    let mut stream = daemon.connect(runtime_directory);
-    write_frame(
-        &mut stream,
-        &Envelope {
-            request_id: 1,
-            body: Some(Body::Hello(Hello {
-                capabilities: vec![Capability::SessionControl as i32],
-            })),
-        },
-    )
-    .unwrap();
-    let welcome = read_frame(&mut stream).unwrap().unwrap();
-    let Some(Body::Welcome(welcome)) = welcome.body else {
-        panic!("Expected Welcome")
-    };
-    assert_eq!(welcome.capabilities, [Capability::SessionControl as i32]);
-    write_frame(
-        &mut stream,
-        &Envelope {
-            request_id: 2,
-            body: Some(request),
-        },
-    )
-    .unwrap();
-    let reply = read_frame(&mut stream).unwrap().unwrap();
-    assert_eq!(reply.request_id, 2);
-    reply.body.unwrap()
+    let mut stream = negotiated_peer(daemon, runtime_directory, Capability::SessionControl);
+    exchange(&mut stream, 2, request)
 }
 
 #[test]
@@ -410,6 +393,64 @@ fn wait_for_session(
     }
 }
 
+fn negotiated_peer(
+    daemon: &mut Daemon,
+    dir: &Path,
+    capability: Capability,
+) -> LocalStream {
+    let mut stream = daemon.connect(dir);
+    let capabilities = vec![capability.into()];
+    let Body::Welcome(welcome) = exchange(
+        &mut stream,
+        1,
+        Body::Hello(Hello {
+            capabilities: capabilities.clone(),
+        }),
+    ) else {
+        panic!("Expected Welcome");
+    };
+    assert_eq!(welcome.capabilities, capabilities);
+    stream
+}
+
+fn exchange(
+    stream: &mut LocalStream,
+    request_id: u64,
+    body: Body,
+) -> Body {
+    write_frame(
+        stream,
+        &Envelope {
+            request_id,
+            body: Some(body),
+        },
+    )
+    .unwrap();
+    let reply = read_frame(stream).unwrap().expect("Expected response");
+    assert_eq!(reply.request_id, request_id);
+    reply.body.unwrap()
+}
+
+fn attach(
+    stream: &mut LocalStream,
+    id: &SessionId,
+) -> Attached {
+    let Body::Attached(attached) = exchange(
+        stream,
+        2,
+        Body::Attach(Attach {
+            session_id: Some(id.clone()),
+        }),
+    ) else {
+        panic!("Expected Attached");
+    };
+    assert_ne!(attached.attachment_id, 0);
+    let summary = attached.session.as_ref().unwrap();
+    assert_eq!(summary.session_id.as_ref(), Some(id));
+    assert!(summary.attached);
+    attached
+}
+
 #[test]
 fn close_reaps_a_live_child_with_stalled_replies_and_releases_its_pty() {
     let runtime = tempfile::Builder::new()
@@ -464,10 +505,15 @@ fn session_capacity_reclaims_the_oldest_exit_but_never_a_live_session() {
     let dir = runtime.path();
     let mut daemon = Daemon::spawn(dir);
     let live = create_shell(&mut daemon, dir, 1, "exec /bin/sleep 10");
+    let mut retained_peer = negotiated_peer(&mut daemon, dir, Capability::SessionAttachment);
     for number in 2..=16 {
         let id = create_shell(&mut daemon, dir, number, "exit 0");
         assert_eq!(id.number, u64::from(number));
         wait_for_session(&mut daemon, dir, &id, |session| session.exit.is_some());
+        if number == 2 {
+            let attached = attach(&mut retained_peer, &id);
+            assert!(attached.session.unwrap().exit.is_some());
+        }
     }
     let mut request = shell_request(dir, 17, "exit 0");
     request.cwd = dir.join("missing").as_os_str().as_encoded_bytes().to_vec();
@@ -483,9 +529,19 @@ fn session_capacity_reclaims_the_oldest_exit_but_never_a_live_session() {
         .iter()
         .map(|session| session.session_id.as_ref().unwrap().number)
         .collect();
-    let expected: Vec<_> = std::iter::once(1).chain(3..=17).collect();
+    let expected: Vec<_> = [1, 2].into_iter().chain(4..=17).collect();
     assert_eq!(numbers, expected);
     assert!(list[0].exit.is_none());
+    let Body::Error(error) = exchange(
+        &mut retained_peer,
+        3,
+        Body::Close(Close {
+            session_id: Some(live.clone()),
+        }),
+    ) else {
+        panic!("Expected the controller to be denied close of a different session");
+    };
+    assert_eq!(error.code(), ErrorCode::StaleAttachment);
     assert!(matches!(
         control(
             &mut daemon,
@@ -498,6 +554,118 @@ fn session_capacity_reclaims_the_oldest_exit_but_never_a_live_session() {
     ));
     let new = create_shell(&mut daemon, dir, 18, "exit 0");
     assert_eq!(new.number, 18);
+}
+
+#[test]
+fn attachment_owns_control_until_detach_or_socket_loss() {
+    let runtime = tempfile::Builder::new()
+        .prefix("term41d-attach-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = runtime.path();
+    let mut daemon = Daemon::spawn(dir);
+    let id = create_shell(
+        &mut daemon,
+        dir,
+        1,
+        r#"
+            printf '\033]0;before:%s\007' "$$"
+            while [ ! -f resume ]; do /bin/sleep .02; done
+            printf '\033]0;after:%s\007' "$$"
+            exec /bin/sleep 30
+        "#,
+    );
+    let initial = wait_for_session(&mut daemon, dir, &id, |session| session.title.is_some());
+    let title = initial.title.unwrap();
+    let pid = title.strip_prefix("before:").unwrap();
+    let Body::Error(error) = control(
+        &mut daemon,
+        dir,
+        Body::Attach(Attach {
+            session_id: Some(id.clone()),
+        }),
+    ) else {
+        panic!("Expected Attach to require the attachment capability");
+    };
+    assert_eq!(error.code(), ErrorCode::InvalidRequest);
+    let mut first = negotiated_peer(&mut daemon, dir, Capability::SessionAttachment);
+    let mut second = negotiated_peer(&mut daemon, dir, Capability::SessionAttachment);
+    let request = Body::Attach(Attach {
+        session_id: Some(id.clone()),
+    });
+    let start = std::sync::Barrier::new(2);
+    let (first_reply, second_reply) = thread::scope(|scope| {
+        let first_reply = scope.spawn(|| {
+            start.wait();
+            exchange(&mut first, 2, request.clone())
+        });
+        start.wait();
+        let second_reply = exchange(&mut second, 2, request.clone());
+        (first_reply.join().unwrap(), second_reply)
+    });
+    let (mut owner, original, error) = match (first_reply, second_reply) {
+        (Body::Attached(attached), Body::Error(error)) => (first, attached, error),
+        (Body::Error(error), Body::Attached(attached)) => (second, attached, error),
+        replies => panic!("Expected one controller and one Busy reply, got {replies:?}"),
+    };
+    assert_eq!(error.code(), ErrorCode::Busy);
+    assert_ne!(original.attachment_id, 0);
+    assert!(original.session.as_ref().unwrap().attached);
+    let close = Close {
+        session_id: Some(id.clone()),
+    };
+
+    let Body::Error(error) = control(&mut daemon, dir, Body::Close(close.clone())) else {
+        panic!("Expected Busy for management close");
+    };
+    assert_eq!(error.code(), ErrorCode::Busy);
+    assert!(sessions(&mut daemon, dir)[0].attached);
+
+    let detach = Detach {
+        attachment_id: original.attachment_id,
+    };
+    let Body::Detached(detached) = exchange(&mut owner, 3, Body::Detach(detach)) else {
+        panic!("Expected Detached");
+    };
+    assert_eq!(detached.attachment_id, original.attachment_id);
+    assert!(read_frame(&mut owner).unwrap().is_none());
+    assert!(!sessions(&mut daemon, dir)[0].attached);
+    std::fs::write(dir.join("resume"), []).unwrap();
+    let expected_title = format!("after:{pid}");
+    wait_for_session(&mut daemon, dir, &id, |session| {
+        session.title.as_deref() == Some(&expected_title)
+    });
+
+    let mut replacement = negotiated_peer(&mut daemon, dir, Capability::SessionAttachment);
+    let attached = attach(&mut replacement, &id);
+    assert_ne!(attached.attachment_id, original.attachment_id);
+    assert_eq!(
+        attached.session.unwrap().title.as_deref(),
+        Some(expected_title.as_str())
+    );
+    let Body::Error(error) = exchange(&mut replacement, 3, Body::Detach(detach)) else {
+        panic!("Expected StaleAttachment");
+    };
+    assert_eq!(error.code(), ErrorCode::StaleAttachment);
+    drop(replacement);
+    let detached = wait_for_session(&mut daemon, dir, &id, |session| !session.attached);
+    assert!(detached.exit.is_none());
+
+    let mut stalled = negotiated_peer(&mut daemon, dir, Capability::SessionAttachment);
+    attach(&mut stalled, &id);
+    stalled.write_all(&[0]).unwrap();
+    assert!(sessions(&mut daemon, dir)[0].attached);
+    assert!(read_frame(&mut stalled).unwrap().is_none());
+    wait_for_session(&mut daemon, dir, &id, |session| !session.attached);
+
+    let mut final_owner = negotiated_peer(&mut daemon, dir, Capability::SessionAttachment);
+    attach(&mut final_owner, &id);
+    let Body::Closed(closed) = exchange(&mut final_owner, 3, Body::Close(close)) else {
+        panic!("Expected the controller to close its own session");
+    };
+    assert_eq!(closed.session_id, Some(id));
+    assert!(sessions(&mut daemon, dir).is_empty());
 }
 
 #[test]
@@ -565,7 +733,7 @@ fn cli_manages_sessions_without_a_display() {
     assert!(output.status.success());
     assert_eq!(
         output.stdout,
-        format!("{id}\texit 17\tCLI test\n").as_bytes()
+        format!("{id}\texit 17\tdetached\tCLI test\n").as_bytes()
     );
 
     assert!(cli(&["close", id]).status.success());
