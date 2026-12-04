@@ -2,13 +2,14 @@
 //!
 //! A session is one PTY, one [`Terminal`], one terminal thread, and the two
 //! halves the application keeps them in: a [`Tab`], owned by the render
-//! thread, and an [`InputEndpoint`], owned by the window thread. The initial
-//! session created in `main` and every session the render thread opens later
-//! both come from here, so per-session setup only exists once.
+//! thread, and an [`InputEndpoint`], owned by the window thread. Both new
+//! windows and new tabs use this setup.
 
 use std::io;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::Thread;
 
@@ -20,14 +21,19 @@ use terminal41::TerminalThread;
 use terminal41::pane::PaneRequest;
 use terminal41::pane::SpawnedPane;
 use terminal41::pane::spawn_pane;
-use winit::event_loop::EventLoopProxy;
 
+use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
-use crate::window_host::AppEvent;
 use crate::window_host::InputEndpoint;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
+use crate::window_host::WindowMessage;
 use crate::window_host::resolve_immediate_requests;
+
+pub(crate) fn next_tab_id() -> TabId {
+    static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(0);
+    TabId(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed))
+}
 
 /// Everything that differs between one session and the next.
 pub(crate) struct SessionRequest {
@@ -54,7 +60,7 @@ pub(crate) fn spawn_session(
     config: &Config,
     fonts: &FontSystem,
     render_thread_handle: Arc<OnceLock<Thread>>,
-    proxy: EventLoopProxy<AppEvent>,
+    proxy: WindowProxy,
     child_exit_tx: mpsc::Sender<TabId>,
 ) -> io::Result<Session> {
     let SessionRequest {
@@ -121,7 +127,7 @@ pub(crate) fn spawn_session(
                         return;
                     }
                 }
-                let _ = proxy.send_event(AppEvent::ApplyTerminalEffects {
+                proxy.send_event(WindowMessage::ApplyTerminalEffects {
                     tab_id: id,
                     effects,
                 });

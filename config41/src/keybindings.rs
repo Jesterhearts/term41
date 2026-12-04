@@ -45,16 +45,16 @@ pub enum Action {
     /// Jump to the previous completed shell-integration command whose exit
     /// status was zero. Unbound by default.
     JumpToPreviousSuccessful,
-    /// Launch a detached copy of this binary with its working directory
-    /// inherited from the current session — typically bound to
-    /// `Ctrl+Shift+N`. The new process gets its own winit window.
-    OpenNewWindow,
+    /// Open a window in this process with a new shell in the current session's
+    /// directory.
+    #[serde(alias = "OpenNewWindow")]
+    OpenWindow,
     /// Open a new tab in the current window. The new session inherits the
     /// active tab's working directory (via OSC 7) when available.
     NewTab,
-    /// Close the active tab. If it's the last tab, exit the application.
+    /// Close the active tab. If it's the last tab, close the window.
     CloseActiveTab,
-    /// Close all tabs, then exit the application.
+    /// Close the current window and all its tabs.
     CloseWindow,
     /// Switch to the next tab (wraps around).
     NextTab,
@@ -112,7 +112,7 @@ impl Action {
             Action::JumpToPreviousFailed => "Jump to previous failed",
             Action::JumpToPreviousCommand => "Jump to previous command",
             Action::JumpToPreviousSuccessful => "Jump to previous successful",
-            Action::OpenNewWindow => "Open new window",
+            Action::OpenWindow => "Open new window",
             Action::NewTab => "New tab",
             Action::CloseActiveTab => "Close active tab",
             Action::CloseWindow => "Close window",
@@ -243,7 +243,7 @@ impl Keybindings {
                 Keybinding {
                     key: KeySpec::Char('n'),
                     mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::OpenNewWindow,
+                    action: Action::OpenWindow,
                 },
                 Keybinding {
                     key: KeySpec::Char('t'),
@@ -583,7 +583,16 @@ mod tests {
         let bindings = Keybindings::defaults();
         let key = KeySpec::Char('n');
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(bindings.lookup(key, mods), Some(Action::OpenNewWindow));
+        assert_eq!(bindings.lookup(key, mods), Some(Action::OpenWindow));
+    }
+
+    #[test]
+    fn open_window_accepts_legacy_config_action() {
+        for name in ["OpenWindow", "OpenNewWindow"] {
+            let binding: KeybindingConfig =
+                toml::from_str(&format!("keys = 'F8'\naction = '{name}'")).unwrap();
+            assert_eq!(binding.action, Action::OpenWindow);
+        }
     }
 
     #[test]

@@ -1,8 +1,11 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::thread::Thread;
 use std::time::Instant;
@@ -27,8 +30,6 @@ use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
 use winit::event::MouseButton;
-use winit::event_loop::EventLoopProxy;
-use winit::event_loop::OwnedDisplayHandle;
 use winit::keyboard::Key;
 use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
@@ -36,6 +37,7 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
+use crate::app::WindowProxy;
 use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::HistoryWriter;
 use crate::output_recording::RecorderControl;
@@ -45,8 +47,10 @@ use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
 
-/// Commands sent from the render thread back to the window thread.
-pub(crate) enum AppEvent {
+/// Messages addressed to one window on the event loop thread.
+pub(crate) enum WindowMessage {
+    OpenWindow(Option<PathBuf>),
+    RenderStopped(Result<(), &'static str>),
     SetTitle(String),
     RequestUserAttention,
     RequestStartupRedraw,
@@ -153,6 +157,7 @@ pub(crate) enum RecordingPopupState {
     Completed { token: u64 },
 }
 
+#[derive(Default)]
 pub(crate) struct InputState {
     pub(crate) keybindings: Keybindings,
     pub(crate) command_editor_config: CommandEditorConfig,
@@ -231,24 +236,24 @@ pub(crate) struct WindowHost {
 
 pub(crate) struct StartupState {
     pub(crate) presenter: Option<StartupPresenter>,
-    /// Transferred to the presenter when the initial window is created.
-    pub(crate) font_system: Option<font41::FontSystem>,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) next_redraw: Option<Instant>,
     pub(crate) release_tx: Option<mpsc::SyncSender<Vec<Tab>>>,
     pub(crate) script_output: Option<crate::renderer::script_status::SoftwareScriptOutput>,
+    pub(crate) start_time: Instant,
 }
 
 pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) active_tab: Option<TabId>,
     pub(crate) window_hidden: bool,
+    pub(crate) launch_directory: Option<PathBuf>,
 }
 
 pub(crate) struct CommandRuntime {
     pub(crate) catalog: CommandCatalog,
     pub(crate) history_store: Option<HistoryStore>,
-    pub(crate) history_writer: Option<HistoryWriter>,
+    pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     pub(crate) shell_history_entries: Vec<HistoryEntry>,
     pub(crate) shell_history_loaded: bool,
     pub(crate) shell_history_enabled: bool,
@@ -257,14 +262,12 @@ pub(crate) struct CommandRuntime {
 pub(crate) struct RenderRuntime {
     pub(crate) input_state: Arc<Mutex<InputState>>,
     pub(crate) event_tx: cueue::Writer<RenderEvent>,
-    /// One-shot channel to deliver the window + display handle to the render
-    /// thread after `resumed()` creates the window. Taken (set to `None`)
-    /// after the first send.
-    pub(crate) window_tx: Option<mpsc::SyncSender<(Arc<Window>, OwnedDisplayHandle)>>,
     pub(crate) thread_handle: Arc<OnceLock<std::thread::Thread>>,
-    pub(crate) event_proxy: EventLoopProxy<AppEvent>,
+    pub(crate) event_proxy: WindowProxy,
+    pub(crate) config_reload: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
 pub(crate) struct KeyboardRuntime {
     pub(crate) modifiers: ModifiersState,
     pub(crate) physical_modifiers: PhysicalModifierState,
@@ -292,6 +295,7 @@ pub(crate) enum ForwardedKeyEncoding {
     },
 }
 
+#[derive(Default)]
 pub(crate) struct MouseRuntime {
     pub(crate) pos: (f64, f64),
     pub(crate) mouse_buttons: MouseButtonState,
@@ -332,11 +336,6 @@ impl TabDrag {
 pub(crate) struct WindowMetrics {
     pub(crate) window_size: (u32, u32),
     pub(crate) new_tab_text: SmolStr,
-    pub(crate) opacity: f32,
-    pub(crate) cell_width: u32,
-    pub(crate) cell_height: u32,
-    pub(crate) startup_dpi_scale: Option<f32>,
-    pub(crate) startup_gutter: bool,
 }
 
 pub(crate) struct ModalRuntime {

@@ -36,7 +36,7 @@ pub(crate) fn action_owner(action: Action) -> ActionOwner {
         | Action::JumpToPreviousFailed
         | Action::JumpToPreviousCommand
         | Action::JumpToPreviousSuccessful
-        | Action::OpenNewWindow
+        | Action::OpenWindow
         | Action::ToggleOutputRecording
         | Action::CycleEmojiCompatibility
         | Action::ToggleCommandEditor

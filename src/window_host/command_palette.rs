@@ -101,7 +101,7 @@ fn parse_command_palette_input(query: &str) -> CommandPaletteInput<'_> {
 
 fn command_palette_items_for_action(action: Action) -> Vec<CommandPaletteItem> {
     let mut items = vec![command_palette_item(action, action.palette_label(), None)];
-    if action == Action::OpenNewWindow {
+    if action == Action::OpenWindow {
         items.push(command_palette_item(
             action,
             "Open new window in dir:",
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(
             command_palette_selected_invocation(&view),
             Some(CommandPaletteAccept::Ready(CommandPaletteInvocation {
-                action: Action::OpenNewWindow,
+                action: Action::OpenWindow,
                 argument: Some(CommandPaletteArgument::WorkingDirectory(
                     "Documents".to_owned()
                 )),

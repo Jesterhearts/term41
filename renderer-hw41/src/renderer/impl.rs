@@ -455,6 +455,10 @@ impl Renderer {
         })?;
 
         let surface_caps = surface.get_capabilities(&adapter);
+        if surface_caps.formats.is_empty() || surface_caps.alpha_modes.is_empty() {
+            error!("gpu: selected adapter cannot present to this window");
+            return None;
+        }
         let preferred_formats = [
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,

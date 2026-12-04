@@ -17,11 +17,8 @@ use config41::keybindings::Keybindings;
 use terminal41::selection::extend_rendered_selection;
 use terminal41::selection::selection_text;
 use terminal41::view;
-use winit::event_loop::ActiveEventLoop;
-use winit::event_loop::ControlFlow;
 use winit::window::Window;
 
-use super::AppEvent;
 use super::CommandPaletteAccept;
 use super::CommandPaletteInvocation;
 use super::HistoryConfirmation;
@@ -42,6 +39,7 @@ use super::StartupState;
 use super::TabId;
 use super::ToastView;
 use super::WindowHost;
+use super::WindowMessage;
 use super::cell_at;
 use super::close_gutter_popup;
 use super::command_editor_view;
@@ -137,7 +135,6 @@ pub(crate) fn startup_interaction_snapshot(
 
 pub(crate) fn present_startup_frame(
     host: &mut WindowHost,
-    event_loop: &ActiveEventLoop,
     window: &Arc<Window>,
 ) -> bool {
     let Some(tab_id) = host.input.active_tab else {
@@ -231,7 +228,8 @@ pub(crate) fn present_startup_frame(
         &overlays,
         maximized,
     );
-    schedule_startup_redraw(&mut host.startup, event_loop, delay);
+    host.startup.next_redraw =
+        delay.map(|delay| Instant::now() + delay.max(Duration::from_millis(1)));
     true
 }
 
@@ -689,7 +687,8 @@ pub(crate) fn enqueue_persistent_command_history(
     cwd: PathBuf,
     config: &CommandEditorConfig,
 ) {
-    let Some(writer) = &mut host.command.history_writer else {
+    let mut writer = host.command.history_writer.borrow_mut();
+    let Some(writer) = writer.as_mut() else {
         return;
     };
     writer.enqueue(history_runtime::store_request(command, cwd, config));
@@ -697,10 +696,11 @@ pub(crate) fn enqueue_persistent_command_history(
 
 pub(crate) fn flush_persistent_command_history(host: &mut WindowHost) {
     let store = host.command.history_store.clone();
-    if let Some(writer) = host.command.history_writer.take() {
+    let mut shared_writer = host.command.history_writer.borrow_mut();
+    if let Some(writer) = shared_writer.take() {
         writer.finish();
     }
-    host.command.history_writer = store.and_then(history_runtime::spawn_history_writer);
+    *shared_writer = store.and_then(history_runtime::spawn_history_writer);
 }
 
 pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {
@@ -1042,17 +1042,6 @@ pub(crate) fn stop_selection_drag(mouse: &mut MouseRuntime) {
     clear_selection_autoscroll(mouse);
 }
 
-pub(crate) fn set_idle_control_flow(
-    startup: &StartupState,
-    event_loop: &ActiveEventLoop,
-) {
-    if let Some(when) = startup.next_redraw {
-        event_loop.set_control_flow(ControlFlow::WaitUntil(when));
-    } else {
-        event_loop.set_control_flow(ControlFlow::Wait);
-    }
-}
-
 pub(crate) fn apply_selection_autoscroll(
     host: &mut WindowHost,
     direction: SelectionAutoscroll,
@@ -1089,20 +1078,15 @@ pub(crate) fn apply_selection_autoscroll(
     true
 }
 
-pub(crate) fn run_selection_autoscroll(
-    host: &mut WindowHost,
-    event_loop: &ActiveEventLoop,
-) {
+pub(crate) fn run_selection_autoscroll(host: &mut WindowHost) {
     let Some(direction) = refresh_selection_autoscroll_direction(host) else {
         clear_selection_autoscroll(&mut host.mouse);
-        set_idle_control_flow(&host.startup, event_loop);
         return;
     };
 
     let now = Instant::now();
     let due = host.mouse.selection_autoscroll_next.unwrap_or(now);
     if now < due {
-        event_loop.set_control_flow(ControlFlow::WaitUntil(due));
         return;
     }
 
@@ -1113,12 +1097,9 @@ pub(crate) fn run_selection_autoscroll(
             &host.startup,
             host.window.as_ref(),
         );
-        let next = now + SELECTION_AUTOSCROLL_INTERVAL;
-        host.mouse.selection_autoscroll_next = Some(next);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        host.mouse.selection_autoscroll_next = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
     } else {
         clear_selection_autoscroll(&mut host.mouse);
-        set_idle_control_flow(&host.startup, event_loop);
     }
 }
 
@@ -1132,25 +1113,9 @@ pub(crate) fn publish_active_input_snapshot(input: &InputRuntime) {
     unpark_thread_if_started(&target.terminal_thread);
 }
 
-pub(crate) fn schedule_startup_redraw(
-    startup: &mut StartupState,
-    event_loop: &ActiveEventLoop,
-    delay: Option<Duration>,
-) {
-    let Some(delay) = delay else {
-        startup.next_redraw = None;
-        event_loop.set_control_flow(ControlFlow::Wait);
-        return;
-    };
-    let when = Instant::now() + delay.max(Duration::from_millis(1));
-    startup.next_redraw = Some(when);
-    event_loop.set_control_flow(ControlFlow::WaitUntil(when));
-}
-
 pub(crate) fn request_due_startup_redraw(
     startup: &mut StartupState,
     window: Option<&Arc<Window>>,
-    event_loop: &ActiveEventLoop,
 ) {
     if startup.presenter.is_none() {
         return;
@@ -1159,11 +1124,9 @@ pub(crate) fn request_due_startup_redraw(
         return;
     };
     if Instant::now() < when {
-        event_loop.set_control_flow(ControlFlow::WaitUntil(when));
         return;
     }
     startup.next_redraw = None;
-    event_loop.set_control_flow(ControlFlow::Wait);
     if let Some(window) = window {
         window.request_redraw();
     }
@@ -1251,7 +1214,7 @@ pub(crate) fn show_toast(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(2));
-        let _ = proxy.send_event(AppEvent::DismissToast(token));
+        proxy.send_event(WindowMessage::DismissToast(token));
     });
 }
 
@@ -1332,7 +1295,7 @@ pub(crate) fn show_recording_completed_popup(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(3));
-        let _ = proxy.send_event(AppEvent::DismissRecordingPopup(token));
+        proxy.send_event(WindowMessage::DismissRecordingPopup(token));
     });
 }
 
@@ -1355,7 +1318,7 @@ pub(crate) fn show_recording_error_popup(
     let proxy = host.render.event_proxy.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(3));
-        let _ = proxy.send_event(AppEvent::DismissRecordingPopup(token));
+        proxy.send_event(WindowMessage::DismissRecordingPopup(token));
     });
 }
 

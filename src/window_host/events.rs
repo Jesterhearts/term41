@@ -1,27 +1,28 @@
 use std::sync::Arc;
+use std::time::Instant;
 
+use config41::Config;
 use config41::keybindings::Action;
+use font41::FontSystem;
 use renderer_sw41::StartupPresenter;
 use renderer41::startup_snapshot_path;
-use winit::application::ApplicationHandler;
+use winit::error::OsError;
 use winit::event::ElementState;
 use winit::event::Ime;
 use winit::event::MouseScrollDelta;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
-use winit::event_loop::ControlFlow;
 use winit::keyboard::Key;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::Window;
-use winit::window::WindowId;
 
-use super::AppEvent;
 use super::InputRuntime;
 use super::PhysicalModifierState;
 use super::RecordingPopupState;
 use super::TabId;
 use super::WindowHost;
+use super::WindowMessage;
 use super::apply_terminal_effects;
 use super::dismiss_recording_popup;
 use super::handle_cursor_moved;
@@ -46,7 +47,6 @@ use super::sync_modifier_key_from_keyboard_event;
 use super::update_hovered_tab_bar_button;
 use super::update_preedit;
 use super::update_toast_view;
-use crate::APP_START_TIME;
 use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
@@ -54,32 +54,60 @@ use crate::renderer::RenderEvent;
 use crate::renderer::compute_gutter_width;
 use crate::unpark_thread_if_started;
 
-impl ApplicationHandler<AppEvent> for WindowHost {
-    fn about_to_wait(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-    ) {
-        request_due_startup_redraw(&mut self.startup, self.window.as_ref(), event_loop);
-        run_selection_autoscroll(self, event_loop);
+pub(crate) fn create_window(
+    event_loop: &ActiveEventLoop,
+    cell_width: u32,
+    cell_height: u32,
+    opacity: f32,
+) -> Result<Arc<Window>, OsError> {
+    let pixel_width = INITIAL_COLS * cell_width + compute_gutter_width(cell_width);
+    let pixel_height = INITIAL_ROWS * cell_height + renderer41::layout::tab_bar_height(cell_height);
+    // Logical size keeps the same visual area on monitors at different scales.
+    let attrs = Window::default_attributes()
+        .with_decorations(false)
+        .with_title("term41")
+        .with_transparent(opacity < 1.0)
+        .with_inner_size(winit::dpi::LogicalSize::new(pixel_width, pixel_height));
+    #[cfg(target_os = "linux")]
+    let attrs = attrs.with_name("com.jesterhearts.term41", "com.jesterhearts.term41");
+
+    let window = event_loop.create_window(attrs)?;
+    window.set_ime_allowed(true);
+    window.set_ime_purpose(winit::window::ImePurpose::Terminal);
+    Ok(Arc::new(window))
+}
+
+impl WindowHost {
+    pub(crate) fn tick(&mut self) -> Option<Instant> {
+        request_due_startup_redraw(&mut self.startup, self.window.as_ref());
+        run_selection_autoscroll(self);
+        self.startup
+            .next_redraw
+            .into_iter()
+            .chain(self.mouse.selection_autoscroll_next)
+            .min()
     }
 
-    fn user_event(
+    pub(crate) fn handle_message(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        event: AppEvent,
-    ) {
+        event: WindowMessage,
+    ) -> Result<(), &'static str> {
         match event {
-            AppEvent::SetTitle(title) => {
+            WindowMessage::OpenWindow(_) | WindowMessage::RenderStopped(_) => {
+                debug_assert!(false, "window lifecycle messages belong to the application");
+                warn!("window host received an application lifecycle message");
+            }
+            WindowMessage::SetTitle(title) => {
                 if let Some(w) = &self.window {
                     w.set_title(&title);
                 }
             }
-            AppEvent::RequestUserAttention => {
+            WindowMessage::RequestUserAttention => {
                 if let Some(w) = &self.window {
                     w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
                 }
             }
-            AppEvent::RequestStartupRedraw => {
+            WindowMessage::RequestStartupRedraw => {
                 if self.startup.presenter.is_some()
                     && let Some(window) = &self.window
                 {
@@ -87,35 +115,32 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                 }
             }
             #[cfg(feature = "hardware-accelerated")]
-            AppEvent::ReleaseStartupSurface => {
+            WindowMessage::ReleaseStartupSurface => {
                 info!(
                     "Releasing startup surface: {} ms",
-                    APP_START_TIME.get().unwrap().elapsed().as_millis()
+                    self.startup.start_time.elapsed().as_millis()
                 );
                 self.startup.presenter = None;
                 self.startup.next_redraw = None;
                 if let Some(tx) = self.startup.release_tx.take() {
                     let _ = tx.send(std::mem::take(&mut self.startup.tabs));
                 }
-                event_loop.set_control_flow(ControlFlow::Wait);
             }
-            AppEvent::UseSoftwareRenderer => {
+            WindowMessage::UseSoftwareRenderer => {
                 if self.startup.presenter.is_none() {
-                    error!("software: cannot create a drawing surface for this window");
-                    event_loop.exit();
-                    return;
+                    return Err("software: cannot create a drawing surface");
                 }
                 if let Some(tx) = self.startup.release_tx.take() {
                     let _ = tx.send(std::mem::take(&mut self.startup.tabs));
                 }
             }
-            AppEvent::SoftwareScriptOutput(output) => {
+            WindowMessage::SoftwareScriptOutput(output) => {
                 self.startup.script_output = Some(output);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
-            AppEvent::SoftwareBackground {
+            WindowMessage::SoftwareBackground {
                 path,
                 opacity,
                 replace,
@@ -127,7 +152,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     window.request_redraw();
                 }
             }
-            AppEvent::SoftwareBell => {
+            WindowMessage::SoftwareBell => {
                 if let Some(presenter) = &mut self.startup.presenter {
                     presenter.notify_bell();
                 }
@@ -135,7 +160,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     window.request_redraw();
                 }
             }
-            AppEvent::SoftwareLayout {
+            WindowMessage::SoftwareLayout {
                 fonts,
                 gutter,
                 new_tab_text,
@@ -148,10 +173,10 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     }
                 }
             }
-            AppEvent::ApplyTerminalEffects { tab_id, effects } => {
+            WindowMessage::ApplyTerminalEffects { tab_id, effects } => {
                 apply_terminal_effects(self, tab_id, effects);
             }
-            AppEvent::OpenInputTab {
+            WindowMessage::OpenInputTab {
                 tab_id,
                 endpoint,
                 start_terminal,
@@ -160,7 +185,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                 activate_input_tab(self, Some(tab_id));
                 start_terminal();
             }
-            AppEvent::RemoveInputEndpoint(tab_id) => {
+            WindowMessage::RemoveInputEndpoint(tab_id) => {
                 self.input.endpoints.remove(&tab_id);
                 self.render
                     .input_state
@@ -169,24 +194,24 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     .remove(&tab_id);
                 self.startup.tabs.retain(|tab| tab.id != tab_id);
             }
-            AppEvent::SetActiveInputTab(tab_id) => {
+            WindowMessage::SetActiveInputTab(tab_id) => {
                 activate_input_tab(self, tab_id);
             }
-            AppEvent::ResolveClipboardRequest {
+            WindowMessage::ResolveClipboardRequest {
                 tab_id,
                 request,
                 decision,
             } => {
                 resolve_clipboard_request(&mut self.input, tab_id, request, decision);
             }
-            AppEvent::ResolveKittyFileRequest {
+            WindowMessage::ResolveKittyFileRequest {
                 tab_id,
                 request,
                 decision,
             } => {
                 resolve_kitty_file_request(&mut self.input, tab_id, *request, decision);
             }
-            AppEvent::DismissRecordingPopup(token) => {
+            WindowMessage::DismissRecordingPopup(token) => {
                 let dismiss = matches!(
                     self.modals.recording_popup,
                     Some(RecordingPopupState::Completed { token: current }) if current == token
@@ -201,93 +226,43 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     );
                 }
             }
-            AppEvent::ShowToast(message) => {
+            WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
             }
-            AppEvent::DismissToast(token) => {
+            WindowMessage::DismissToast(token) => {
                 if token + 1 == self.modals.next_toast_token {
                     update_toast_view(self, None);
                 }
             }
         }
+        Ok(())
     }
 
-    fn resumed(
+    pub(crate) fn start_presenting(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        window: &Arc<Window>,
+        fonts: FontSystem,
+        config: &Config,
     ) {
-        if self.window.is_some() {
-            return;
-        }
-
-        let pixel_width =
-            INITIAL_COLS * self.metrics.cell_width + compute_gutter_width(self.metrics.cell_width);
-        let pixel_height = INITIAL_ROWS * self.metrics.cell_height
-            + renderer41::layout::tab_bar_height(self.metrics.cell_height);
-        let transparent = self.metrics.opacity < 1.0;
-        // LogicalSize so the window occupies the same visual area regardless
-        // of the monitor's DPI scale factor. Cell metrics are computed at 1x
-        // here; the render thread rescales them once it knows the actual
-        // scale factor.
-        let attrs = Window::default_attributes()
-            .with_decorations(false)
-            .with_title("term41")
-            .with_transparent(transparent)
-            .with_inner_size(winit::dpi::LogicalSize::new(pixel_width, pixel_height));
-
-        // On Wayland, also set the app ID and class to help with
-        // compositor-specific configuration. The app ID is supposed to be
-        // the executable name, but winit doesn't have a way to get that
-        // directly, so we just hardcode it.
-        #[cfg(target_os = "linux")]
-        let attrs = attrs.with_name("com.jesterhearts.term41", "com.jesterhearts.term41");
-
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        let startup_window_size = window.inner_size();
-
-        let scale_factor = self
-            .metrics
-            .startup_dpi_scale
-            .map(|s| s as f64)
+        let scale_factor = config
+            .dpi_scale
+            .map(f64::from)
             .unwrap_or_else(|| window.scale_factor());
-        let startup_background = startup_snapshot_path();
-        self.startup.presenter = self.startup.font_system.take().and_then(|fonts| {
-            StartupPresenter::new(
-                window.clone(),
-                fonts,
-                scale_factor,
-                self.metrics.startup_gutter,
-                startup_background,
-                *APP_START_TIME.get().unwrap(),
-            )
-        });
-        if present_startup_frame(self, event_loop, &window) {
+        self.startup.presenter = StartupPresenter::new(
+            window.clone(),
+            fonts,
+            scale_factor,
+            config.gutter,
+            startup_snapshot_path(),
+            self.startup.start_time,
+        );
+        if present_startup_frame(self, window) {
             window.request_redraw();
         }
-
-        // Opt into IME events. `ImePurpose::Terminal` is a hint some
-        // Wayland compositors and Android IMEs use to expose extra keys
-        // (arrows, Tab, etc.) that wouldn't normally appear on a text-input
-        // OSK; on platforms that don't understand it, it's a no-op.
-        window.set_ime_allowed(true);
-        window.set_ime_purpose(winit::window::ImePurpose::Terminal);
-
-        if let Some(tx) = self.render.window_tx.take() {
-            let _ = tx.send((window.clone(), event_loop.owned_display_handle()));
-        }
-
-        self.metrics.window_size = (startup_window_size.width, startup_window_size.height);
-        self.window = Some(window);
-
-        if self.startup.next_redraw.is_none() {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
     }
 
-    fn window_event(
+    pub(crate) fn handle_window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
         event: WindowEvent,
     ) {
         let ev = match event {
@@ -308,10 +283,8 @@ impl ApplicationHandler<AppEvent> for WindowHost {
             }
 
             WindowEvent::RedrawRequested => {
-                if let Some(window) = self.window.as_ref().cloned()
-                    && present_startup_frame(self, event_loop, &window)
-                {
-                    return;
+                if let Some(window) = self.window.clone() {
+                    present_startup_frame(self, &window);
                 }
                 return;
             }

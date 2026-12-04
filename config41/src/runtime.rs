@@ -1,9 +1,5 @@
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 use notify::Event;
@@ -129,10 +125,8 @@ pub fn scripts_dir_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("term41").join("scripts"))
 }
 
-pub fn init_config(
-    config_reload: Arc<AtomicBool>,
-    render_thread_handle: Arc<OnceLock<std::thread::Thread>>,
-) -> Config {
+/// Load configuration and notify the caller when config or scripts change.
+pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
     let mut current = CONFIG.lock();
     if let Some(config) = current.as_ref() {
         warn!("Init config called twice");
@@ -168,13 +162,7 @@ pub fn init_config(
     drop(current);
 
     if let Some(watcher) = watcher {
-        spawn_config_watcher(
-            watcher,
-            events,
-            config_path,
-            config_reload,
-            render_thread_handle,
-        );
+        spawn_config_watcher(watcher, events, config_path, on_change);
     }
     config
 }
@@ -214,21 +202,14 @@ fn spawn_config_watcher(
     watcher: RecommendedWatcher,
     events: mpsc::Receiver<notify::Result<Event>>,
     config_path: PathBuf,
-    config_reload: Arc<AtomicBool>,
-    render_thread_handle: Arc<OnceLock<std::thread::Thread>>,
+    on_change: impl Fn() + Send + 'static,
 ) {
     std::thread::Builder::new()
         .name("config-watcher".into())
         .spawn(move || {
             // Keep the watch registered until the event loop exits.
             let _watcher = watcher;
-            watch_config_events(
-                events,
-                &config_path,
-                &CONFIG,
-                &config_reload,
-                &render_thread_handle,
-            );
+            watch_config_events(events, &config_path, &CONFIG, on_change);
         })
         .expect("spawn config watcher");
 }
@@ -237,8 +218,7 @@ fn watch_config_events(
     events: mpsc::Receiver<notify::Result<Event>>,
     config_path: &Path,
     current: &Mutex<Option<Config>>,
-    config_reload: &AtomicBool,
-    render_thread_handle: &OnceLock<std::thread::Thread>,
+    on_change: impl Fn(),
 ) {
     let scripts_dir = config_path.with_file_name("scripts");
     for result in events {
@@ -266,10 +246,7 @@ fn watch_config_events(
             continue;
         }
 
-        config_reload.store(true, Ordering::Release);
-        if let Some(thread) = render_thread_handle.get() {
-            thread.unpark();
-        }
+        on_change();
     }
 }
 
@@ -292,14 +269,17 @@ mod tests {
         let dir = root.join("term41");
         let path = dir.join("config.toml");
         let current = Mutex::new(Some(Config::default()));
-        let config_reload = AtomicBool::new(false);
-        let render_thread = OnceLock::from(thread::current());
 
         thread::scope(|scope| {
             let (sender, events) = mpsc::channel();
             let _watcher = watch_config_dir(&dir, sender).expect("watch missing config directory");
-            scope.spawn(|| {
-                watch_config_events(events, &path, &current, &config_reload, &render_thread)
+            let (changed, changes) = mpsc::channel();
+            let changed_path = &path;
+            let changed_config = &current;
+            scope.spawn(move || {
+                watch_config_events(events, changed_path, changed_config, || {
+                    let _ = changed.send(());
+                });
             });
 
             assert!(!path.exists());
@@ -307,14 +287,12 @@ mod tests {
 
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                if config_reload.swap(false, Ordering::Acquire)
-                    && current.lock().as_ref().unwrap().font_size == 37.0
-                {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("config reload timed out");
+                if current.lock().as_ref().unwrap().font_size == 37.0 {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(!remaining.is_zero(), "config reload timed out");
-                thread::park_timeout(remaining);
             }
         });
         std::fs::remove_dir_all(root).unwrap();
