@@ -192,7 +192,7 @@ pub(crate) fn apply(
         dispatch::TerminalAction::Osc(action) => {
             dispatch::apply_osc_action(
                 action,
-                &mut terminal.clipboard,
+                &mut effects.immediate_clipboard_requests,
                 &mut effects.host_bytes,
                 &mut effects.clipboard_requests,
                 &terminal.protocol.feature_permissions,

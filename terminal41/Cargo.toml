@@ -7,7 +7,6 @@ edition = "2024"
 base64.workspace         = true
 bitflags.workspace       = true
 bon                      = { version = "3.10.3", default-features = false, features = ["std"] }
-clip41.workspace         = true
 config41.workspace       = true
 font41.workspace         = true
 icu_properties.workspace = true

@@ -39,15 +39,12 @@ pub use search::search_backspace;
 pub use search::search_state;
 pub use search::search_step_next;
 pub use search::search_step_prev;
-pub use text::copy_selection;
 pub use text::selection_text;
 pub use word::expand_to_line;
 pub use word::expand_to_word;
 
 #[cfg(test)]
 mod integration_tests {
-    use clip41::Clipboard;
-    use clip41::ClipboardKind;
 
     use super::*;
     use crate::test_support::TestTerm;
@@ -768,9 +765,8 @@ mod integration_tests {
     }
 
     #[test]
-    fn copy_selection_writes_to_clipboard() {
+    fn reading_selected_text_keeps_selection() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        term.clipboard = Clipboard::in_memory();
         write_row(&mut term, 0, "copy-me");
         term.inner.selection = start_selection(
             &term.inner.active,
@@ -786,21 +782,8 @@ mod integration_tests {
             6,
             0,
         );
-        term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
-            &term.inner.active,
-            &term.inner.viewport,
-            6,
-            0,
-        );
-        copy_selection(
-            &mut term.inner.clipboard,
-            term.inner.selection.as_ref(),
-            &term.inner.active,
-            ClipboardKind::Clipboard,
-        );
         assert_eq!(
-            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            selection_text(term.selection(), term.active()).as_deref(),
             Some("copy-me")
         );
         assert!(term.has_selection());

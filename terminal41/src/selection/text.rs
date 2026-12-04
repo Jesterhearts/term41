@@ -1,6 +1,3 @@
-use clip41::Clipboard;
-use clip41::ClipboardKind;
-
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
@@ -109,16 +106,4 @@ fn rendered_selection_text(
         }
     }
     Some(out)
-}
-
-/// Copy selected text into the requested clipboard selection.
-pub fn copy_selection(
-    clipboard: &mut Clipboard,
-    selection: Option<&Selection>,
-    screen: &Screen,
-    kind: ClipboardKind,
-) {
-    if let Some(text) = selection_text(selection, screen) {
-        clipboard.set(kind, &text);
-    }
 }

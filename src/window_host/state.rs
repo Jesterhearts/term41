@@ -100,6 +100,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) terminal_thread: Arc<OnceLock<Thread>>,
     pub(crate) writer: PtyWriter,
+    pub(crate) clipboard: Arc<Mutex<clip41::Clipboard>>,
     pub(crate) recorder: RecorderControl,
     pub(crate) command_editor: CommandEditor,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,

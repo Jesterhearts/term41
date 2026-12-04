@@ -27,6 +27,7 @@ use crate::window_host::AppEvent;
 use crate::window_host::InputEndpoint;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
+use crate::window_host::resolve_immediate_requests;
 
 /// Everything that differs between one session and the next.
 pub(crate) struct SessionRequest {
@@ -85,8 +86,10 @@ pub(crate) fn spawn_session(
     let snapshot_output = Arc::new(Mutex::new(snapshot_output));
     let terminal = Arc::new(Mutex::new(terminal));
     let recorder = RecorderControl::new();
+    let clipboard = Arc::new(Mutex::new(clip41::Clipboard::new()));
 
     let record_output = recorder.clone();
+    let output_clipboard = clipboard.clone();
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
     let start_terminal = Box::new(move || {
@@ -104,7 +107,20 @@ pub(crate) fn spawn_session(
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);
                 record_output.write_chunk(bytes);
             }),
-            Box::new(move |effects| {
+            Box::new(move |mut effects| {
+                // Keep clipboard work in the local host and apply it before
+                // queuing the replies, so PTY output cannot outrun a slow
+                // clipboard.
+                if !effects.immediate_clipboard_requests.is_empty() {
+                    effects.host_bytes = resolve_immediate_requests(
+                        &mut output_clipboard.lock(),
+                        effects.host_bytes,
+                        std::mem::take(&mut effects.immediate_clipboard_requests),
+                    );
+                    if effects.is_empty() {
+                        return;
+                    }
+                }
                 let _ = proxy.send_event(AppEvent::ApplyTerminalEffects {
                     tab_id: id,
                     effects,
@@ -120,6 +136,7 @@ pub(crate) fn spawn_session(
             terminal: terminal.clone(),
             terminal_thread: terminal_thread_handle,
             writer,
+            clipboard,
             recorder,
             command_editor: CommandEditor::new(),
             shell_editing: Default::default(),

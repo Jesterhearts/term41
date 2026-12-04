@@ -1,11 +1,11 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use clip41::Clipboard;
-use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
 
 use crate::C1Mode;
+use crate::ImmediateClipboardRequest;
+use crate::io::clipboard::ClipboardKind;
 use crate::io::clipboard::ClipboardRequest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,43 +50,36 @@ pub(super) fn parse(rest: &[u8]) -> Option<ClipboardAction> {
 
 pub(super) fn apply(
     action: ClipboardAction,
-    clipboard: &mut Clipboard,
     c1_mode: C1Mode,
-    pending_output: &mut Vec<u8>,
+    after_host_bytes: usize,
+    immediate_requests: &mut Vec<ImmediateClipboardRequest>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     clipboard_permissions: &ClipboardPermissions,
 ) {
-    match action {
+    let (policy, request) = match action {
         ClipboardAction::Read {
             kind,
             response_selector,
-        } => match clipboard_permissions.read {
-            PermissionPolicy::Allow => {
-                pending_output.extend(crate::io::clipboard::osc52_read_response(
-                    clipboard,
-                    kind,
-                    &response_selector,
-                    c1_mode,
-                ));
-            }
-            PermissionPolicy::Ask => clipboard_requests.push(ClipboardRequest::Read {
+        } => (
+            clipboard_permissions.read,
+            ClipboardRequest::Read {
                 kind,
                 response_selector,
                 c1_mode,
-            }),
-            PermissionPolicy::Deny => {}
-        },
-        ClipboardAction::Write { kinds, text } => match clipboard_permissions.write {
-            PermissionPolicy::Allow => {
-                for kind in kinds {
-                    clipboard.set(kind, &text);
-                }
-            }
-            PermissionPolicy::Ask => {
-                clipboard_requests.push(ClipboardRequest::Write { kinds, text })
-            }
-            PermissionPolicy::Deny => {}
-        },
+            },
+        ),
+        ClipboardAction::Write { kinds, text } => (
+            clipboard_permissions.write,
+            ClipboardRequest::Write { kinds, text },
+        ),
+    };
+    match policy {
+        PermissionPolicy::Allow => immediate_requests.push(ImmediateClipboardRequest {
+            after_host_bytes,
+            request,
+        }),
+        PermissionPolicy::Ask => clipboard_requests.push(request),
+        PermissionPolicy::Deny => {}
     }
 }
 

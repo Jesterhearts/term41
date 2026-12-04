@@ -16,7 +16,6 @@ use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
 use terminal41::apply_host_input;
 use terminal41::host;
-use terminal41::io::clipboard::copy_to_clipboard;
 use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::PromptRef;
 use terminal41::prompt::command_block_document;
@@ -24,6 +23,7 @@ use terminal41::prompt::command_block_for_prompt;
 use terminal41::prompt::command_block_for_screen_row;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_rendered_selection;
+use terminal41::selection::selection_text;
 use terminal41::selection::start_rendered_selection;
 use terminal41::view;
 use winit::event::MouseButton;
@@ -60,6 +60,7 @@ use super::history_confirmation_is_open;
 use super::history_deletion_is_open;
 use super::layout_snapshot;
 use super::notify_interaction_changed;
+use super::paste_from_clipboard;
 use super::refresh_selection_autoscroll_direction;
 use super::scroll_host_history_deletion;
 use super::send;
@@ -262,10 +263,7 @@ pub(crate) fn right_click_command_editor(host: &mut WindowHost) -> bool {
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return false;
     };
-    let text = {
-        let mut terminal = target.terminal.lock();
-        terminal.clipboard.get(ClipboardKind::Clipboard)
-    };
+    let text = target.clipboard.lock().get(ClipboardKind::Clipboard);
     if let Some(text) = text {
         apply_input(
             &mut target.command_editor,
@@ -293,10 +291,7 @@ pub(crate) fn paste_command_editor_selection(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return false;
     };
-    let text = {
-        let mut terminal = target.terminal.lock();
-        terminal.clipboard.get(kind)
-    };
+    let text = target.clipboard.lock().get(kind);
     if let Some(text) = text {
         apply_input(
             &mut target.command_editor,
@@ -687,12 +682,17 @@ fn finish_mouse_selection(
     if !pressed && button == MouseButton::Left && host.mouse.left_drag_active {
         stop_selection_drag(&mut host.mouse);
         if let Some(target) = active_input_target(&mut host.input) {
-            let mut guard = target.terminal.lock();
-            let terminal = &mut *guard;
-            if terminal.has_selection() {
-                terminal.copy_selection(ClipboardKind::Primary);
-            } else {
-                terminal.clear_selection();
+            let text = {
+                let mut terminal = target.terminal.lock();
+                if terminal.has_selection() {
+                    selection_text(terminal.selection(), terminal.active())
+                } else {
+                    terminal.clear_selection();
+                    None
+                }
+            };
+            if let Some(text) = text {
+                target.clipboard.lock().set(ClipboardKind::Primary, &text);
             }
         }
         notify_interaction_changed(
@@ -851,29 +851,18 @@ fn handle_terminal_mouse_input(
         (MouseButton::Left, false) => {}
         (MouseButton::Right, true) => {
             if let Some(target) = active_input_target(&mut host.input) {
-                let mut guard = target.terminal.lock();
-                let terminal = &mut *guard;
+                let mut terminal = target.terminal.lock();
                 if terminal.has_selection() {
-                    terminal.copy_selection(ClipboardKind::Clipboard);
+                    let text = selection_text(terminal.selection(), terminal.active());
                     terminal.clear_selection();
+                    drop(terminal);
+                    if let Some(text) = text {
+                        target.clipboard.lock().set(ClipboardKind::Clipboard, &text);
+                    }
                 } else {
-                    drop(guard);
-                    emit_host_input(
-                        target,
-                        HostInput::PasteFromClipboard {
-                            kind: ClipboardKind::Clipboard,
-                        },
-                        true,
-                    );
-                    notify_interaction_changed(
-                        &host.input,
-                        &mut host.render,
-                        &host.startup,
-                        host.window.as_ref(),
-                    );
-                    return;
+                    drop(terminal);
+                    paste_from_clipboard(target, ClipboardKind::Clipboard);
                 }
-                drop(guard);
             }
             notify_interaction_changed(
                 &host.input,
@@ -1214,15 +1203,15 @@ pub(crate) fn execute_popup_action(
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                 return;
             };
-            let mut guard = target.terminal.lock();
-            let terminal = &mut *guard;
+            let mut terminal = target.terminal.lock();
             let document =
                 command_block_document(terminal.active(), &terminal.metadata.command_metas);
+            terminal.clear_selection();
+            drop(terminal);
             if let Some(command) = popup_command_text(&document, popup.prompt) {
                 let text = popup_rerun_command_text(command);
-                copy_to_clipboard(&mut terminal.clipboard, &text);
+                target.clipboard.lock().set(ClipboardKind::Clipboard, &text);
             }
-            terminal.clear_selection();
         }
         2 => {
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -1231,12 +1220,16 @@ pub(crate) fn execute_popup_action(
             let mut terminal = target.terminal.lock();
             let document =
                 command_block_document(terminal.active(), &terminal.metadata.command_metas);
+            terminal.clear_selection();
+            drop(terminal);
             if let Some(text) = command_block_for_prompt(&document, popup.prompt)
                 .and_then(|block| block.command_and_output.as_deref())
             {
-                copy_to_clipboard(&mut terminal.clipboard, text.trim());
+                target
+                    .clipboard
+                    .lock()
+                    .set(ClipboardKind::Clipboard, text.trim());
             }
-            terminal.clear_selection();
         }
         3 => {
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -1245,12 +1238,16 @@ pub(crate) fn execute_popup_action(
             let mut terminal = target.terminal.lock();
             let document =
                 command_block_document(terminal.active(), &terminal.metadata.command_metas);
+            terminal.clear_selection();
+            drop(terminal);
             if let Some(text) = command_block_for_prompt(&document, popup.prompt)
                 .and_then(|block| block.output.as_deref())
             {
-                copy_to_clipboard(&mut terminal.clipboard, text.trim());
+                target
+                    .clipboard
+                    .lock()
+                    .set(ClipboardKind::Clipboard, text.trim());
             }
-            terminal.clear_selection();
         }
         _ => return,
     }

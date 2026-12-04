@@ -50,6 +50,7 @@ use super::action_owner;
 use super::active_input_target;
 use super::cancel_history_confirmation;
 use super::clear_terminal_selection_for_tab;
+use super::clipboard;
 use super::close_command_palette;
 use super::close_history_deletion;
 use super::command_editor_config;
@@ -425,6 +426,23 @@ pub(crate) fn emit_host_input(
     write_host_bytes(target, effects.host_bytes, reset_viewport);
 }
 
+pub(crate) fn paste_from_clipboard(
+    target: &mut InputEndpoint,
+    kind: ClipboardKind,
+) {
+    let text = clipboard::paste_text(&mut target.clipboard.lock(), kind);
+    if let Some(text) = text {
+        emit_host_input(
+            target,
+            HostInput::PasteText {
+                text: &text,
+                mode: terminal41::PasteMode::Terminal,
+            },
+            true,
+        );
+    }
+}
+
 pub(crate) fn apply_terminal_effects(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -438,9 +456,14 @@ pub(crate) fn apply_terminal_effects(
         input_context_changed: _,
         resize_request,
         bell,
+        immediate_clipboard_requests,
         clipboard_requests,
         kitty_file_requests,
     } = effects;
+    debug_assert!(
+        immediate_clipboard_requests.is_empty(),
+        "the session must resolve immediate clipboard requests before sending effects"
+    );
     write_host_bytes(target, host_bytes, false);
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)
@@ -495,10 +518,8 @@ pub(crate) fn resolve_clipboard_request(
     let Some(target) = input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let host_bytes = {
-        let mut terminal = target.terminal.lock();
-        terminal41::io::clipboard::apply_clipboard_request(&mut terminal.clipboard, request)
-    };
+    let mut host_bytes = Vec::new();
+    clipboard::apply_request(&mut target.clipboard.lock(), request, &mut host_bytes);
     unpark_thread_if_started(&target.terminal_thread);
     write_host_bytes(target, host_bytes, false);
 }
@@ -719,10 +740,7 @@ pub(crate) fn handle_command_editor_clipboard_action(
 
         match action {
             Action::Paste => {
-                let text = {
-                    let mut terminal = target.terminal.lock();
-                    terminal.clipboard.get(ClipboardKind::Clipboard)
-                };
+                let text = target.clipboard.lock().get(ClipboardKind::Clipboard);
                 if let Some(text) = text {
                     apply_input(
                         &mut target.command_editor,
@@ -817,13 +835,7 @@ pub(crate) fn run_local_action(
         }
         Action::Copy => true,
         Action::Paste => {
-            emit_host_input(
-                target,
-                HostInput::PasteFromClipboard {
-                    kind: ClipboardKind::Clipboard,
-                },
-                true,
-            );
+            paste_from_clipboard(target, ClipboardKind::Clipboard);
             true
         }
         Action::OpenSearch => {

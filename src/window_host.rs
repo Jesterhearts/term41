@@ -1,4 +1,5 @@
 mod actions;
+mod clipboard;
 mod command_editor;
 mod command_palette;
 mod events;
@@ -11,6 +12,7 @@ mod startup;
 mod state;
 
 pub(crate) use actions::*;
+pub(crate) use clipboard::resolve_immediate_requests;
 pub(crate) use command_editor::*;
 pub(crate) use command_palette::*;
 pub(crate) use history_deletion::*;

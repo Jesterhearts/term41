@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use clip41::Clipboard;
 use config41::ColorPalette;
 use config41::PermissionPolicy;
 use smol_str::SmolStr;
@@ -343,7 +342,7 @@ pub(super) fn apply_esc_action(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_osc_action(
     action: OscAction,
-    clipboard: &mut Clipboard,
+    immediate_clipboard_requests: &mut Vec<crate::ImmediateClipboardRequest>,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<crate::ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -387,7 +386,7 @@ pub(super) fn apply_osc_action(
         OscAction::Standard(data) => {
             handle_osc()
                 .payload(&data)
-                .clipboard(clipboard)
+                .immediate_clipboard_requests(immediate_clipboard_requests)
                 .pending_output(pending_output)
                 .clipboard_requests(clipboard_requests)
                 .feature_permissions(feature_permissions)

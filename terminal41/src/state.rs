@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use clip41::Clipboard;
 use config41::ColorPalette;
 use config41::CursorStyle;
 use config41::EmojiCompatibilityMode;
@@ -60,10 +59,6 @@ pub struct Terminal {
     /// once that path is wired up.
     pub(crate) cell_width: u32,
     pub(crate) grapheme_widths: Option<font41::GraphemeWidths>,
-
-    /// System clipboard gateway. Shared between OSC 52 and mouse-driven
-    /// copy/paste paths.
-    pub clipboard: Clipboard,
 
     /// Terminal-level modes toggled by escape sequences (DECSET/DECRST,
     /// mode 2004, mode 2026, etc.) and reset together by RIS.
@@ -239,7 +234,6 @@ impl Terminal {
             viewport: Viewport { rows, cols, top: 0 },
             on_alt_screen: false,
             cell_height,
-            clipboard: Clipboard::new(),
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
             pending_color_scheme_reports: Vec::new(),

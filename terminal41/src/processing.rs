@@ -1,5 +1,3 @@
-use clip41::ClipboardKind;
-
 use crate::MouseButton;
 use crate::MouseEventKind;
 use crate::MouseModifiers;
@@ -112,11 +110,6 @@ pub enum HostInput<'a> {
         /// Paste wrapping behavior.
         mode: PasteMode,
     },
-    /// Paste text from the selected clipboard.
-    PasteFromClipboard {
-        /// Clipboard selection to read from.
-        kind: ClipboardKind,
-    },
 }
 
 /// Apply one host-originated input event to terminal state and collect bytes
@@ -161,13 +154,6 @@ pub fn apply_host_input(
                 text,
             );
         }
-        HostInput::PasteFromClipboard { kind } => io::clipboard::paste_from_clipboard(
-            &mut terminal.clipboard,
-            &mut effects.host_bytes,
-            terminal.modes.c1_mode,
-            terminal.modes.bracketed_paste,
-            kind,
-        ),
     }
 
     effects

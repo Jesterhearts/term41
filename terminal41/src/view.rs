@@ -138,19 +138,6 @@ impl crate::Terminal {
         }
     }
 
-    /// Copy the current selection without exposing mutable screen state.
-    pub fn copy_selection(
-        &mut self,
-        kind: clip41::ClipboardKind,
-    ) {
-        selection::copy_selection(
-            &mut self.clipboard,
-            self.selection.as_ref(),
-            &self.active,
-            kind,
-        );
-    }
-
     pub fn select_command_for_prompt(
         &mut self,
         prompt: prompt::PromptRef,

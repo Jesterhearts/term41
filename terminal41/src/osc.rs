@@ -5,9 +5,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
-use clip41::Clipboard;
-#[cfg(test)]
-use clip41::ClipboardKind;
 #[cfg(test)]
 use config41::ClipboardPermissions;
 use config41::ColorPalette;
@@ -36,6 +33,8 @@ use crate::activity::{
 };
 use crate::dynamic_color::DynamicColorTarget;
 use crate::dynamic_color::RuntimeColorOverrides;
+#[cfg(test)]
+use crate::io::clipboard::ClipboardKind;
 use crate::io::clipboard::ClipboardRequest;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
@@ -141,7 +140,7 @@ fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
 #[bon::builder]
 pub(super) fn handle_osc(
     payload: &[u8],
-    clipboard: &mut Clipboard,
+    immediate_clipboard_requests: &mut Vec<crate::ImmediateClipboardRequest>,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -177,7 +176,7 @@ pub(super) fn handle_osc(
     let action = parse_osc(payload);
     apply_parsed_osc()
         .action(action)
-        .clipboard(clipboard)
+        .immediate_clipboard_requests(immediate_clipboard_requests)
         .pending_output(pending_output)
         .clipboard_requests(clipboard_requests)
         .feature_permissions(feature_permissions)
@@ -284,7 +283,7 @@ fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 #[bon::builder]
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
-    clipboard: &mut Clipboard,
+    immediate_clipboard_requests: &mut Vec<crate::ImmediateClipboardRequest>,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -338,9 +337,9 @@ fn apply_parsed_osc(
         ),
         ParsedOscAction::Clipboard(action) => clipboard::apply(
             action,
-            clipboard,
             c1_mode,
-            pending_output,
+            pending_output.len(),
+            immediate_clipboard_requests,
             clipboard_requests,
             &feature_permissions.clipboard,
         ),
@@ -522,7 +521,7 @@ mod tests {
     }
 
     struct Bag {
-        clipboard: Clipboard,
+        immediate_clipboard_requests: Vec<crate::ImmediateClipboardRequest>,
         pending: Vec<u8>,
         cwd: Option<PathBuf>,
         user_vars: HashMap<String, String>,
@@ -556,7 +555,7 @@ mod tests {
             let dec_color = crate::dec_color_state_from_palette(&base_palette);
             let palette = crate::dec::color::effective_palette(&base_palette, &dec_color);
             Self {
-                clipboard: Clipboard::in_memory(),
+                immediate_clipboard_requests: Vec::new(),
                 pending: Vec::new(),
                 cwd: None,
                 user_vars: HashMap::new(),
@@ -618,7 +617,7 @@ mod tests {
         ) {
             handle_osc()
                 .payload(payload)
-                .clipboard(&mut self.clipboard)
+                .immediate_clipboard_requests(&mut self.immediate_clipboard_requests)
                 .pending_output(&mut self.pending)
                 .clipboard_requests(&mut self.clipboard_requests)
                 .feature_permissions(&self.feature_permissions)
@@ -643,6 +642,23 @@ mod tests {
                 .cell_width(8)
                 .cell_height(16)
                 .call();
+        }
+
+        fn assert_immediate_write(
+            &self,
+            kinds: &[ClipboardKind],
+        ) {
+            assert_eq!(
+                self.immediate_clipboard_requests,
+                [crate::ImmediateClipboardRequest {
+                    after_host_bytes: 0,
+                    request: ClipboardRequest::Write {
+                        kinds: kinds.to_vec(),
+                        text: "hello".to_owned(),
+                    },
+                }]
+            );
+            assert!(self.clipboard_requests.is_empty());
         }
     }
 
@@ -706,10 +722,7 @@ mod tests {
     fn osc_52_writes_clipboard_with_c_selector() {
         let mut bag = Bag::new();
         bag.dispatch(b"52;c;aGVsbG8=");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("hello")
-        );
+        bag.assert_immediate_write(&[ClipboardKind::Clipboard]);
         assert!(bag.pending.is_empty());
     }
 
@@ -717,74 +730,54 @@ mod tests {
     fn osc_52_writes_primary_with_p_selector() {
         let mut bag = Bag::new();
         bag.dispatch(b"52;p;aGVsbG8=");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Primary).as_deref(),
-            Some("hello")
-        );
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("")
-        );
+        bag.assert_immediate_write(&[ClipboardKind::Primary]);
     }
 
     #[test]
     fn osc_52_empty_selector_defaults_to_clipboard() {
         let mut bag = Bag::new();
         bag.dispatch(b"52;;aGVsbG8=");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("hello")
-        );
+        bag.assert_immediate_write(&[ClipboardKind::Clipboard]);
     }
 
     #[test]
     fn osc_52_multi_selector_sets_both() {
         let mut bag = Bag::new();
         bag.dispatch(b"52;cp;aGVsbG8=");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("hello")
-        );
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Primary).as_deref(),
-            Some("hello")
-        );
+        bag.assert_immediate_write(&[ClipboardKind::Clipboard, ClipboardKind::Primary]);
     }
 
     #[test]
     fn osc_52_tolerates_embedded_whitespace_in_base64() {
         let mut bag = Bag::new();
         bag.dispatch(b"52;c;aGVs\nbG8=");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("hello")
-        );
+        bag.assert_immediate_write(&[ClipboardKind::Clipboard]);
     }
 
     #[test]
     fn osc_52_rejects_invalid_base64() {
         let mut bag = Bag::new();
         bag.dispatch(b"52;c;!!not-base64!!");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("")
-        );
+        assert!(bag.immediate_clipboard_requests.is_empty());
     }
 
     #[test]
-    fn osc_52_query_emits_base64_response() {
+    fn osc_52_query_records_where_its_response_belongs() {
         let mut bag = Bag::new();
-        bag.clipboard.set(ClipboardKind::Clipboard, "hi");
+        bag.pending.extend_from_slice(b"earlier reply");
         bag.dispatch(b"52;c;?");
-        assert_eq!(bag.pending, b"\x1b]52;c;aGk=\x1b\\");
-    }
-
-    #[test]
-    fn osc_52_query_echoes_original_selector() {
-        let mut bag = Bag::new();
-        bag.clipboard.set(ClipboardKind::Primary, "hi");
-        bag.dispatch(b"52;p;?");
-        assert_eq!(bag.pending, b"\x1b]52;p;aGk=\x1b\\");
+        assert_eq!(bag.pending, b"earlier reply");
+        assert_eq!(
+            bag.immediate_clipboard_requests,
+            [crate::ImmediateClipboardRequest {
+                after_host_bytes: b"earlier reply".len(),
+                request: ClipboardRequest::Read {
+                    kind: ClipboardKind::Clipboard,
+                    response_selector: b"c".to_vec(),
+                    c1_mode: C1Mode::SevenBit,
+                },
+            }]
+        );
     }
 
     #[test]
@@ -795,10 +788,7 @@ mod tests {
         });
         bag.dispatch(b"52;c;aGVsbG8=");
 
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("")
-        );
+        assert!(bag.immediate_clipboard_requests.is_empty());
         assert_eq!(
             bag.clipboard_requests,
             vec![ClipboardRequest::Write {
@@ -814,10 +804,10 @@ mod tests {
             read: PermissionPolicy::Ask,
             write: PermissionPolicy::Allow,
         });
-        bag.clipboard.set(ClipboardKind::Clipboard, "hi");
         bag.dispatch(b"52;;?");
 
         assert!(bag.pending.is_empty());
+        assert!(bag.immediate_clipboard_requests.is_empty());
         assert_eq!(
             bag.clipboard_requests,
             vec![ClipboardRequest::Read {
@@ -834,14 +824,10 @@ mod tests {
             read: PermissionPolicy::Deny,
             write: PermissionPolicy::Deny,
         });
-        bag.clipboard.set(ClipboardKind::Clipboard, "old");
         bag.dispatch(b"52;c;aGVsbG8=");
         bag.dispatch(b"52;c;?");
 
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("old")
-        );
+        assert!(bag.immediate_clipboard_requests.is_empty());
         assert!(bag.pending.is_empty());
         assert!(bag.clipboard_requests.is_empty());
     }
@@ -850,10 +836,7 @@ mod tests {
     fn osc_52_ignored_for_unknown_command() {
         let mut bag = Bag::new();
         bag.dispatch(b"99;nothing");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("")
-        );
+        assert!(bag.immediate_clipboard_requests.is_empty());
         assert!(bag.pending.is_empty());
     }
 
@@ -862,10 +845,7 @@ mod tests {
         // \xFF\xFE is valid base64 of 0xF5 0xFD 0xBF which is invalid UTF-8.
         let mut bag = Bag::new();
         bag.dispatch(b"52;c;//2/");
-        assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-            Some("")
-        );
+        assert!(bag.immediate_clipboard_requests.is_empty());
     }
 
     // ---- OSC 7 ----

@@ -2,13 +2,18 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use clip41::Clipboard;
-use clip41::ClipboardKind;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
 
-/// Host-driven OSC 52 clipboard operation that needs app-level approval.
+/// Desktop clipboard selection addressed by OSC 52.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardKind {
+    Clipboard,
+    Primary,
+}
+
+/// Host-driven OSC 52 operation to perform if policy allows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardRequest {
     /// Read one local clipboard selection and report it to the PTY.
@@ -61,76 +66,24 @@ pub fn paste(
     }
 }
 
-/// Read from the selected clipboard and append paste bytes if text exists.
-pub fn paste_from_clipboard(
-    clipboard: &mut Clipboard,
+/// Append the OSC 52 reply for a successful clipboard read.
+pub fn write_osc52_read_response(
     pending_output: &mut Vec<u8>,
-    c1_mode: C1Mode,
-    bracketed_paste: bool,
-    kind: ClipboardKind,
-) {
-    if let Some(text) = clipboard.get(kind)
-        && !text.is_empty()
-    {
-        paste(pending_output, c1_mode, bracketed_paste, &text);
-    }
-}
-
-/// Copy text into the ordinary system clipboard.
-pub fn copy_to_clipboard(
-    clipboard: &mut Clipboard,
     text: &str,
-) {
-    clipboard.set(ClipboardKind::Clipboard, text);
-}
-
-/// Apply one approved OSC 52 clipboard request. Write requests mutate the
-/// clipboard and return no host bytes; read requests return an OSC 52 response
-/// when the selected clipboard contains text.
-pub fn apply_clipboard_request(
-    clipboard: &mut Clipboard,
-    request: ClipboardRequest,
-) -> Vec<u8> {
-    match request {
-        ClipboardRequest::Read {
-            kind,
-            response_selector,
-            c1_mode,
-        } => osc52_read_response(clipboard, kind, &response_selector, c1_mode),
-        ClipboardRequest::Write { kinds, text } => {
-            for kind in kinds {
-                clipboard.set(kind, &text);
-            }
-            Vec::new()
-        }
-    }
-}
-
-pub(crate) fn osc52_read_response(
-    clipboard: &mut Clipboard,
-    kind: ClipboardKind,
     response_selector: &[u8],
     c1_mode: C1Mode,
-) -> Vec<u8> {
-    let Some(text) = clipboard.get(kind) else {
-        return Vec::new();
-    };
+) {
     let encoded = BASE64.encode(text.as_bytes());
-    let mut pending_output = Vec::new();
-    conformance::push_osc_prefix(&mut pending_output, c1_mode);
+    conformance::push_osc_prefix(pending_output, c1_mode);
     pending_output.extend_from_slice(b"52;");
     pending_output.extend_from_slice(response_selector);
     pending_output.push(b';');
     pending_output.extend_from_slice(encoded.as_bytes());
-    conformance::push_st(&mut pending_output, c1_mode);
-    pending_output
+    conformance::push_st(pending_output, c1_mode);
 }
 
 #[cfg(test)]
 mod tests {
-    use clip41::Clipboard;
-
-    use super::*;
     use crate::test_support::TestTerm;
 
     #[test]
@@ -194,22 +147,5 @@ mod tests {
             term.take_pending_output(),
             b"\x1b[200~evilinjection\x1b[201~"
         );
-    }
-
-    #[test]
-    fn paste_from_clipboard_round_trips() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.clipboard = Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "hello");
-        term.paste_from_clipboard(ClipboardKind::Clipboard);
-        assert_eq!(term.take_pending_output(), b"hello");
-    }
-
-    #[test]
-    fn paste_from_clipboard_ignores_empty_selection() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.clipboard = Clipboard::in_memory();
-        term.paste_from_clipboard(ClipboardKind::Clipboard);
-        assert!(term.take_pending_output().is_empty());
     }
 }
