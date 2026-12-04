@@ -1102,6 +1102,7 @@ impl RenderHost {
                 .is_some_and(Renderer::terminal_layer_needs_repaint),
         );
 
+        let tab_drag = self.input_state.lock().tab_drag;
         let tab_titles: Vec<_> = if self.tab_bar_visible() {
             self.tabs
                 .iter()
@@ -1118,7 +1119,13 @@ impl RenderHost {
                     } else {
                         terminal_title
                     };
-                    (title, t.id == self.active_tab_id, snapshot.activity.clone())
+                    let drag_left = tab_drag.and_then(|drag| drag.left_for(t.id));
+                    (
+                        title,
+                        t.id == self.active_tab_id,
+                        snapshot.activity.clone(),
+                        drag_left,
+                    )
                 })
                 .collect()
         } else {
@@ -1126,10 +1133,11 @@ impl RenderHost {
         };
         let tab_infos: Vec<TabInfo> = tab_titles
             .iter()
-            .map(|(title, active, activity)| TabInfo {
+            .map(|(title, active, activity, drag_left)| TabInfo {
                 label: title,
                 active: *active,
                 activity: activity.as_ref(),
+                drag_left: *drag_left,
             })
             .collect();
 

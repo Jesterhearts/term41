@@ -10,6 +10,7 @@ use renderer41::card::card_paint;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::centered_ink_origin_x;
+use renderer41::paint::dragged_tab_rects;
 use renderer41::paint::fitted_ink_origin_y;
 use renderer41::paint::shape_chrome_label;
 use renderer41::paint::tab_bar_rects;
@@ -55,38 +56,44 @@ pub(super) fn paint_tab_bar(
     let label_y = ((tab_bar_h as f32 - cell_h) * 0.5).round();
     let title_y = label_y + tab_title_offset(cell_h);
 
-    for rect in tab_bar_rects(
+    let bar_rects = tab_bar_rects(
         &plan,
         width as f32,
         cell_w as f32,
         tab_bar_h as f32,
         elapsed,
-    ) {
-        fill_rect(
-            buffer,
-            width,
-            height,
-            rect.x as i32,
-            rect.y as i32,
-            rect.width as i32,
-            rect.height as i32,
-            pack_rgb(rect.color),
-        );
-    }
-
-    for tab in &plan.tabs {
-        paint_tab_label(
-            font_system,
-            buffer,
-            width,
-            height,
-            &tab.label,
-            CellAttrs::empty(),
-            tab.label_x,
-            None,
-            title_y,
-            fg,
-        );
+    );
+    let drag_rects = dragged_tab_rects(&plan, cell_w as f32, tab_bar_h as f32, elapsed);
+    for (rects, tabs) in [
+        (bar_rects, plan.tabs.as_slice()),
+        (drag_rects, plan.dragged_tab.as_slice()),
+    ] {
+        for rect in rects {
+            fill_rect(
+                buffer,
+                width,
+                height,
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as i32,
+                rect.height as i32,
+                pack_rgb(rect.color),
+            );
+        }
+        for tab in tabs {
+            paint_tab_label(
+                font_system,
+                buffer,
+                width,
+                height,
+                &tab.label,
+                CellAttrs::empty(),
+                tab.label_x,
+                None,
+                title_y,
+                fg,
+            );
+        }
     }
 
     paint_tab_label(
@@ -241,11 +248,13 @@ mod tests {
                 label: "Shell",
                 active: true,
                 activity: None,
+                drag_left: None,
             },
             TabInfo {
                 label: "Build",
                 active: false,
                 activity: Some(&activity),
+                drag_left: None,
             },
         ];
         let render = |font_system: &mut FontSystem, elapsed| {
@@ -330,6 +339,7 @@ mod tests {
             label: &title,
             active: true,
             activity: None,
+            drag_left: None,
         }];
 
         for hovered in [None, Some(TabBarHover::Tab(0))] {

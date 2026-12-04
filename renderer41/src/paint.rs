@@ -29,6 +29,7 @@ pub struct TabBarPlan {
     base_bg: Srgb<u8>,
     divider: Srgb<u8>,
     pub tabs: Vec<TabVisual>,
+    pub dragged_tab: Option<TabVisual>,
     pub new_tab_button: TabBarButtonVisual,
     pub buttons: [WindowButtonVisual; 3],
     pub tooltip: Option<TabTooltip>,
@@ -147,68 +148,8 @@ pub fn tab_bar_rects(
             color: plan.divider,
         },
     ];
-    let top = (height * 0.15).round();
     for tab in &plan.tabs {
-        let left = tab.x.round();
-        let right = (tab.x + tab.width).round();
-        let gap = (height * 0.04).min((right - left) * 0.15);
-        let flare = (right - left - 2.0 * gap).min(2.0 * cell_w) * 0.3;
-        let bottom = height - if tab.active { 0.0 } else { 1.0 };
-        let side_length = (bottom - top).hypot(flare);
-        let top_left = left + gap + flare;
-        let top_width = right - gap - flare - top_left;
-        let path_length = 2.0 * side_length + top_width;
-        let activity_rects = tab_activity_rects(tab, cell_w, height, bottom);
-        let spark = tab
-            .activity
-            .as_ref()
-            .filter(|a| a.state == ActivityState::Working)
-            .map(|activity| {
-                let radius = height.max(6.0);
-                let phase = (elapsed.as_secs_f64() / 1.8).fract() as f32;
-                TabSpark {
-                    color: activity.color,
-                    head: phase * (path_length + 2.0 * radius) - radius,
-                    radius,
-                    side_length,
-                    top_left,
-                    top_width,
-                }
-            });
-        for y in top as i32..bottom as i32 {
-            let y = y as f32;
-            // The curved ends ease the flat top and sloping sides into the
-            // foot.
-            let t = (y + 0.5 - top) / (bottom - top);
-            let inset = gap + flare * (0.5 + (1.0 - 2.0 * t).asin() / std::f32::consts::PI);
-            let under = if y == height - 1.0 {
-                plan.divider
-            } else {
-                plan.base_bg
-            };
-            let left = left + inset;
-            let right = right - inset;
-            push_chrome_span(&mut rects, left, right, y, tab.bg, under);
-            if let Some(spark) = &spark {
-                push_tab_spark(&mut rects, spark, left, right, y, y - top, t, tab.bg, under);
-            }
-            for activity in &activity_rects {
-                if y < activity.y || y >= activity.y + activity.height {
-                    continue;
-                }
-                let x = activity.x.max(left.ceil());
-                let width = (activity.x + activity.width).min(right.floor()) - x;
-                if width > 0.0 {
-                    rects.push(ChromeRect {
-                        x,
-                        y,
-                        width,
-                        height: 1.0,
-                        color: activity.color,
-                    });
-                }
-            }
-        }
+        push_tab_rects(&mut rects, plan, tab, cell_w, height, elapsed);
     }
     if let Some(bg) = plan.new_tab_button.bg {
         push_chrome_button(
@@ -226,6 +167,91 @@ pub fn tab_bar_rects(
         }
     }
     rects
+}
+
+/// Paint the dragged tab above both the background and labels of the tab bar.
+pub fn dragged_tab_rects(
+    plan: &TabBarPlan,
+    cell_w: f32,
+    height: f32,
+    elapsed: Duration,
+) -> Vec<ChromeRect> {
+    let mut rects = Vec::new();
+    if let Some(tab) = &plan.dragged_tab {
+        push_tab_rects(&mut rects, plan, tab, cell_w, height, elapsed);
+    }
+    rects
+}
+
+fn push_tab_rects(
+    rects: &mut Vec<ChromeRect>,
+    plan: &TabBarPlan,
+    tab: &TabVisual,
+    cell_w: f32,
+    height: f32,
+    elapsed: Duration,
+) {
+    let top = (height * 0.15).round();
+    let left = tab.x.round();
+    let right = (tab.x + tab.width).round();
+    let gap = (height * 0.04).min((right - left) * 0.15);
+    let flare = (right - left - 2.0 * gap).min(2.0 * cell_w) * 0.3;
+    let bottom = height - if tab.active { 0.0 } else { 1.0 };
+    let side_length = (bottom - top).hypot(flare);
+    let top_left = left + gap + flare;
+    let top_width = right - gap - flare - top_left;
+    let path_length = 2.0 * side_length + top_width;
+    let activity_rects = tab_activity_rects(tab, cell_w, height, bottom);
+    let spark = tab
+        .activity
+        .as_ref()
+        .filter(|a| a.state == ActivityState::Working)
+        .map(|activity| {
+            let radius = height.max(6.0);
+            let phase = (elapsed.as_secs_f64() / 1.8).fract() as f32;
+            TabSpark {
+                color: activity.color,
+                head: phase * (path_length + 2.0 * radius) - radius,
+                radius,
+                side_length,
+                top_left,
+                top_width,
+            }
+        });
+    for y in top as i32..bottom as i32 {
+        let y = y as f32;
+        // The curved ends ease the flat top and sloping sides into the
+        // foot.
+        let t = (y + 0.5 - top) / (bottom - top);
+        let inset = gap + flare * (0.5 + (1.0 - 2.0 * t).asin() / std::f32::consts::PI);
+        let under = if y == height - 1.0 {
+            plan.divider
+        } else {
+            plan.base_bg
+        };
+        let left = left + inset;
+        let right = right - inset;
+        push_chrome_span(rects, left, right, y, tab.bg, under);
+        if let Some(spark) = &spark {
+            push_tab_spark(rects, spark, left, right, y, y - top, t, tab.bg, under);
+        }
+        for activity in &activity_rects {
+            if y < activity.y || y >= activity.y + activity.height {
+                continue;
+            }
+            let x = activity.x.max(left.ceil());
+            let width = (activity.x + activity.width).min(right.floor()) - x;
+            if width > 0.0 {
+                rects.push(ChromeRect {
+                    x,
+                    y,
+                    width,
+                    height: 1.0,
+                    color: activity.color,
+                });
+            }
+        }
+    }
 }
 
 fn push_chrome_button(
@@ -702,12 +728,13 @@ pub fn build_tab_bar_plan(
     let layout = build_tab_bar_layout(tabs.len(), surface_w, cell_w);
     let margin = cell_w;
     let mut tooltip = None;
+    let mut dragged_tab = None;
 
     let tabs = tabs
         .iter()
         .zip(layout.tabs.iter().copied())
         .enumerate()
-        .map(|(idx, (tab, region))| {
+        .filter_map(|(idx, (tab, region))| {
             let has_status_icon = tab
                 .activity
                 .is_some_and(|a| a.state != ActivityState::Working);
@@ -738,12 +765,16 @@ pub fn build_tab_bar_plan(
             } else {
                 inactive_bg
             };
-            TabVisual {
-                x: region.x,
+            let drag_left = tab.drag_left.filter(|_| region.width > 0.0);
+            let x = drag_left.map_or(region.x, |left| {
+                left.clamp(0.0, (layout.new_tab_button.x - region.width).max(0.0))
+            });
+            let visual = TabVisual {
+                x,
                 width: region.width,
                 bg,
                 active: tab.active,
-                label_x: region.x + label_inset,
+                label_x: x + label_inset,
                 label,
                 activity: tab.activity.map(|activity| {
                     let color = match activity.state {
@@ -759,6 +790,12 @@ pub fn build_tab_bar_plan(
                         track: blend(bg, color, 0.35),
                     }
                 }),
+            };
+            if drag_left.is_some() {
+                dragged_tab = Some(visual);
+                None
+            } else {
+                Some(visual)
             }
         })
         .collect();
@@ -803,6 +840,7 @@ pub fn build_tab_bar_plan(
         base_bg,
         divider: blend(palette.bg, palette.fg, 0.24),
         tabs,
+        dragged_tab,
         new_tab_button,
         buttons,
         tooltip,
@@ -1450,11 +1488,13 @@ mod tests {
                         label: "Idle tab",
                         active: true,
                         activity: None,
+                        drag_left: None,
                     },
                     TabInfo {
                         label: "Build tab",
                         active: false,
                         activity: Some(&activity),
+                        drag_left: None,
                     },
                 ],
                 &palette,
@@ -1524,6 +1564,50 @@ mod tests {
     }
 
     #[test]
+    fn dragged_tab_keeps_its_position_when_the_order_changes() {
+        let palette = ColorPalette::default();
+        let mut tabs = [
+            TabInfo {
+                label: "Dragged",
+                active: true,
+                activity: None,
+                drag_left: Some(45.0),
+            },
+            TabInfo {
+                label: "Neighbor",
+                active: false,
+                activity: None,
+                drag_left: None,
+            },
+        ];
+        let build = |tabs: &[TabInfo<'_>]| {
+            build_tab_bar_plan(tabs, &palette, "+".into(), None, false, 360.0, 10.0)
+        };
+        let check_drag = |tabs: &[TabInfo<'_>], neighbor_x| {
+            let plan = build(tabs);
+            assert_eq!(plan.tabs.len(), 1);
+            assert_eq!(plan.tabs[0].x, neighbor_x);
+            let dragged = plan.dragged_tab.unwrap();
+            assert_eq!(dragged.x, 45.0);
+            assert_eq!(dragged.label_x, 55.0);
+        };
+
+        check_drag(&tabs, 100.0);
+        tabs.swap(0, 1);
+        check_drag(&tabs, 0.0);
+
+        tabs[1].drag_left = Some(300.0);
+        let plan = build(&tabs);
+        let dragged = plan.dragged_tab.unwrap();
+        assert_eq!(dragged.x + dragged.width, plan.new_tab_button.x);
+
+        tabs[1].drag_left = None;
+        let plan = build(&tabs);
+        assert!(plan.dragged_tab.is_none());
+        assert_eq!(plan.tabs[1].x, 100.0);
+    }
+
+    #[test]
     fn tab_hover_hit_testing_preserves_buttons_and_drag_region() {
         let layout = build_tab_bar_layout(3, 460.0, 10.0);
         for (x, expected) in [
@@ -1552,11 +1636,13 @@ mod tests {
                 label: "Shell",
                 active: true,
                 activity: None,
+                drag_left: None,
             },
             TabInfo {
                 label: &title,
                 active: false,
                 activity: None,
+                drag_left: None,
             },
         ];
         for hover in [
@@ -1593,6 +1679,7 @@ mod tests {
                 label: &title,
                 active: true,
                 activity: None,
+                drag_left: None,
             }];
             let plan = build_tab_bar_plan(
                 &tabs,
@@ -1618,6 +1705,7 @@ mod tests {
             label: &title,
             active: true,
             activity: None,
+            drag_left: None,
         }];
         let plan = build_tab_bar_plan(
             &tabs,
@@ -1682,11 +1770,13 @@ mod tests {
                 label: "Shell",
                 active: true,
                 activity: None,
+                drag_left: None,
             },
             TabInfo {
                 label: &title,
                 active: false,
                 activity: None,
+                drag_left: None,
             },
         ];
         let plan = build_tab_bar_plan(
@@ -1713,6 +1803,7 @@ mod tests {
             label: "title",
             active: true,
             activity: None,
+            drag_left: None,
         }];
         for (width, visible) in [(160.0, false), (170.0, true)] {
             let plan = build_tab_bar_plan(

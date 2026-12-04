@@ -92,7 +92,8 @@ pub(crate) fn handle_cursor_moved(
     y: f64,
 ) {
     host.mouse.pos = (x, y);
-    let hovered_button = if host.mouse.tab_drag.is_none() {
+    let tab_drag = host.render.input_state.lock().tab_drag;
+    let hovered_button = if tab_drag.is_none() {
         tab_bar_hover_at(&host.mouse, &host.render, &host.metrics)
     } else {
         None
@@ -142,7 +143,7 @@ pub(crate) fn handle_cursor_moved(
         }
     }
 
-    if host.mouse.tab_drag.is_some() {
+    if tab_drag.is_some() {
         update_tab_drag(host);
         if let Some(w) = &host.window {
             w.set_cursor(winit::window::CursorIcon::Grabbing);
@@ -382,7 +383,10 @@ pub(crate) fn handle_mouse_input(
             host.window.as_ref(),
         );
     }
-    if !pressed && button == MouseButton::Left && host.mouse.tab_drag.is_some() {
+    if !pressed
+        && button == MouseButton::Left
+        && host.render.input_state.lock().tab_drag.take().is_some()
+    {
         host.mouse.mouse_buttons.set(button, false);
         finish_tab_drag(host);
         return;
@@ -529,8 +533,15 @@ fn handle_tab_bar_mouse_input(
         if is_in_tab_bar(&host.mouse, &host.render) {
             close_gutter_popup(&host.render, &mut host.input);
             update_tab_context_menu(&host.render, None);
-            if let Some((idx, _)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
-                host.mouse.tab_drag = tab_drag_at_index(&host.render, idx);
+            if let Some((idx, tab_id, left)) =
+                tab_at_mouse(&host.mouse, &host.render, &host.metrics)
+            {
+                host.render.input_state.lock().tab_drag = Some(TabDrag {
+                    tab_id,
+                    current_idx: idx,
+                    grab_offset: host.mouse.pos.0 as f32 - left,
+                    left,
+                });
                 send(&mut host.render, RenderEvent::SetActiveTab(idx));
             }
             notify_interaction_changed(
@@ -546,7 +557,7 @@ fn handle_tab_bar_mouse_input(
     if pressed && button == MouseButton::Middle && is_in_tab_bar(&host.mouse, &host.render) {
         close_gutter_popup(&host.render, &mut host.input);
         update_tab_context_menu(&host.render, None);
-        if let Some((_, tab_id)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
+        if let Some((_, tab_id, _)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
             send(&mut host.render, RenderEvent::CloseTab(tab_id));
         }
         notify_interaction_changed(
@@ -572,7 +583,7 @@ fn handle_tab_bar_mouse_input(
         } else {
             update_tab_context_menu(
                 &host.render,
-                tab_at_mouse(&host.mouse, &host.render, &host.metrics).map(|(_, tab_id)| {
+                tab_at_mouse(&host.mouse, &host.render, &host.metrics).map(|(_, tab_id, _)| {
                     TabContextMenu {
                         tab_id,
                         x: host.mouse.pos.0 as f32,
@@ -1426,7 +1437,7 @@ pub(crate) fn tab_at_mouse(
     mouse: &MouseRuntime,
     render: &RenderRuntime,
     metrics: &WindowMetrics,
-) -> Option<(usize, TabId)> {
+) -> Option<(usize, TabId, f32)> {
     let state = render.input_state.lock();
     let mx = mouse.pos.0.max(0.0) as f32;
     let layout = build_tab_bar_layout(
@@ -1438,12 +1449,12 @@ pub(crate) fn tab_at_mouse(
         .tabs
         .iter()
         .position(|tab| mx >= tab.x && mx < tab.x + tab.width)?;
-    Some((idx, state.tab_order[idx]))
+    Some((idx, state.tab_order[idx], layout.tabs[idx].x))
 }
 
 pub(crate) fn tab_drag_target_at_x(
     current_idx: usize,
-    mouse_x: f64,
+    drag_left: f32,
     tab_count: usize,
     surface_width: f32,
     cell_width: f32,
@@ -1454,84 +1465,58 @@ pub(crate) fn tab_drag_target_at_x(
         return None;
     }
 
-    let mouse_x = mouse_x.max(0.0) as f32;
-    if mouse_x >= current.x && mouse_x < current.x + current.width {
-        return Some(current_idx);
-    }
-
+    let center_x = drag_left + current.width * 0.5;
     Some(
         layout
             .tabs
             .iter()
-            .position(|tab| mouse_x < tab.x + tab.width)
+            .position(|tab| center_x < tab.x + tab.width)
             .unwrap_or(tab_count - 1),
     )
 }
 
-fn tab_drag_at_index(
-    render: &RenderRuntime,
-    tab_idx: usize,
-) -> Option<TabDrag> {
-    let state = render.input_state.lock();
-    Some(TabDrag {
-        tab_id: *state.tab_order.get(tab_idx)?,
-        current_idx: tab_idx,
-    })
-}
-
 fn update_tab_drag(host: &mut WindowHost) {
-    let Some(drag) = host.mouse.tab_drag else {
-        return;
-    };
-    let (cell_width, _, _, tab_count) = layout_snapshot(&host.render);
-    let Some(to_idx) = tab_drag_target_at_x(
-        drag.current_idx,
-        host.mouse.pos.0,
-        tab_count,
-        host.metrics.window_size.0 as f32,
-        cell_width as f32,
-    ) else {
-        return;
-    };
-    if to_idx == drag.current_idx {
-        return;
-    }
-
-    {
+    let (tab_id, to_idx) = {
         let mut state = host.render.input_state.lock();
+        let Some(drag) = &mut state.tab_drag else {
+            return;
+        };
+        drag.left = host.mouse.pos.0 as f32 - drag.grab_offset;
+        let drag = *drag;
+        let Some(to_idx) = tab_drag_target_at_x(
+            drag.current_idx,
+            drag.left,
+            state.tab_order.len(),
+            host.metrics.window_size.0 as f32,
+            state.cell_width as f32,
+        ) else {
+            return;
+        };
+        if to_idx == drag.current_idx {
+            return;
+        }
         let Some(from_idx) = state
             .tab_order
             .iter()
             .position(|tab_id| *tab_id == drag.tab_id)
         else {
-            host.mouse.tab_drag = None;
+            state.tab_drag = None;
             return;
         };
         renderer::move_tab(&mut state.tab_order, from_idx, to_idx);
-    }
-    if let Some(from_idx) = host
-        .startup
-        .tabs
-        .iter()
-        .position(|tab| tab.id == drag.tab_id)
-    {
+        state.tab_drag = Some(TabDrag {
+            current_idx: to_idx,
+            ..drag
+        });
+        (drag.tab_id, to_idx)
+    };
+    if let Some(from_idx) = host.startup.tabs.iter().position(|tab| tab.id == tab_id) {
         renderer::move_tab(&mut host.startup.tabs, from_idx, to_idx);
     }
-    host.mouse.tab_drag = Some(TabDrag {
-        current_idx: to_idx,
-        ..drag
-    });
-    send(
-        &mut host.render,
-        RenderEvent::ReorderTab {
-            tab_id: drag.tab_id,
-            to_idx,
-        },
-    );
+    send(&mut host.render, RenderEvent::ReorderTab { tab_id, to_idx });
 }
 
 fn finish_tab_drag(host: &mut WindowHost) {
-    host.mouse.tab_drag = None;
     if let Some(w) = &host.window {
         w.set_cursor(winit::window::CursorIcon::Default);
     }

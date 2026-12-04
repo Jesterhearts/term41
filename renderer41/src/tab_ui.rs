@@ -32,11 +32,13 @@ pub const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 
 pub const TAB_MENU_WIDTH_CELLS: f32 = 16.0;
 
-/// The label, selection, and activity shown for a tab.
+/// The content and placement of a tab in the title bar.
 pub struct TabInfo<'a> {
     pub label: &'a str,
     pub active: bool,
     pub activity: Option<&'a terminal41::TabActivity>,
+    /// Left edge in window pixels while the pointer is dragging the tab.
+    pub drag_left: Option<f32>,
 }
 
 /// State of the tab context popup while it is open.

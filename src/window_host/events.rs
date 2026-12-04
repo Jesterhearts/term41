@@ -291,7 +291,7 @@ impl ApplicationHandler<AppEvent> for WindowHost {
                     update_hovered_tab_bar_button(&self.render, None);
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     self.keyboard.forwarded_keys.clear();
-                    self.mouse.tab_drag = None;
+                    self.render.input_state.lock().tab_drag = None;
                     self.mouse.mouse_buttons.left = false;
                     if let Some(window) = &self.window {
                         window.set_cursor(winit::window::CursorIcon::Default);

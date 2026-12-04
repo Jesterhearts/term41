@@ -93,8 +93,11 @@ pub(crate) fn active_input_target(input: &mut InputRuntime) -> Option<&mut Input
 fn startup_tab_labels(
     input: &InputRuntime,
     render: &RenderRuntime,
-) -> Vec<(String, bool, Option<terminal41::TabActivity>)> {
-    let tab_order = render.input_state.lock().tab_order.clone();
+) -> Vec<(String, bool, Option<terminal41::TabActivity>, Option<f32>)> {
+    let (tab_order, tab_drag) = {
+        let state = render.input_state.lock();
+        (state.tab_order.clone(), state.tab_drag)
+    };
     tab_order
         .iter()
         .filter_map(|tab_id| {
@@ -109,6 +112,7 @@ fn startup_tab_labels(
                 title,
                 Some(*tab_id) == input.active_tab,
                 snapshot.activity.clone(),
+                tab_drag.and_then(|drag| drag.left_for(*tab_id)),
             ))
         })
         .collect()
@@ -154,10 +158,11 @@ pub(crate) fn present_startup_frame(
     let tab_labels = startup_tab_labels(&host.input, &host.render);
     let tabs: Vec<renderer::TabInfo<'_>> = tab_labels
         .iter()
-        .map(|(label, active, activity)| renderer::TabInfo {
+        .map(|(label, active, activity, drag_left)| renderer::TabInfo {
             label,
             active: *active,
             activity: activity.as_ref(),
+            drag_left: *drag_left,
         })
         .collect();
     let startup_grid = host
