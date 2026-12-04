@@ -881,6 +881,7 @@ impl RenderHost {
                     rows,
                     cwd,
                     command: None,
+                    environment: None,
                 },
                 window_sync_epoch: self.window_resize_epoch,
                 startup_redraw: None,

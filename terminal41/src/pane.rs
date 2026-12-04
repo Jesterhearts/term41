@@ -6,6 +6,7 @@ use std::thread::Thread;
 
 use config41::Config;
 use font41::FontSystem;
+pub use pty_pipe41::ChildEnvironment;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyReader;
 use pty_pipe41::PtyWriter;
@@ -24,6 +25,8 @@ pub struct PaneRequest {
     pub cwd: Option<PathBuf>,
     /// Program and arguments, or `None` to launch the default shell.
     pub command: Option<Vec<String>>,
+    /// Unix caller environment, or `None` to inherit the local host's.
+    pub environment: Option<ChildEnvironment>,
 }
 
 /// A terminal and its live PTY. The host decides when to start processing.
@@ -70,6 +73,7 @@ pub fn spawn_pane(
             request.command,
             config.shell_integration.hooks || config.command_editor.enabled,
             request.cwd,
+            request.environment,
             data_thread,
             on_child_exit,
         )
@@ -121,10 +125,17 @@ mod tests {
                     [
                         "/bin/sh",
                         "-c",
-                        r#"printf '%s %s ' "$PWD" "$TERM"; stty size; exit 23"#,
+                        r#"printf '%s %s %s ' "$TERM41_PANE_TEST" "$PWD" "$TERM"; stty size; exit 23"#,
                     ]
                     .map(String::from)
                     .into(),
+                ),
+                environment: Some(
+                    ChildEnvironment::new([
+                        ("PATH".into(), "/usr/bin:/bin".into()),
+                        ("TERM41_PANE_TEST".into(), "caller".into()),
+                    ])
+                    .unwrap(),
                 ),
             },
             &config,
@@ -171,7 +182,7 @@ mod tests {
                 .collect();
             // The terminal has 24 rows, but stty must see only the 23 text
             // rows.
-            if text.trim_end() == "/ xterm-256color 23 80" {
+            if text.trim_end() == "caller / xterm-256color 23 80" {
                 assert_eq!(frame.total_rows, 24);
                 assert_eq!(frame.status_line_row, Some(23));
                 break;

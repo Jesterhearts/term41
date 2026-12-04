@@ -125,6 +125,7 @@ mod tests {
             ),
             false,
             None,
+            None,
             terminal_thread.thread_handle.clone(),
             || {},
         )

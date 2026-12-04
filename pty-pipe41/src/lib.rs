@@ -13,10 +13,12 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
 
 use cueue::cueue;
+use portable_pty::Child;
 use portable_pty::ChildKiller;
 use portable_pty::CommandBuilder;
 pub use portable_pty::ExitStatus;
@@ -26,6 +28,10 @@ use portable_pty::native_pty_system;
 
 #[macro_use]
 extern crate log;
+
+mod environment;
+
+pub use environment::ChildEnvironment;
 
 /// Maximum number of bytes read from the PTY in one pump iteration.
 pub const MAX_READ_CHUNK: usize = 64 * 1024;
@@ -131,6 +137,8 @@ impl Pty {
     ///
     /// When `command` is `Some`, the first element is the program and the rest
     /// are its arguments; otherwise the user's default shell is launched.
+    /// On Unix, `environment` replaces inherited variables before term41 adds
+    /// its terminal settings and selected shell hooks.
     ///
     /// `data_thread` is the thread that consumes PTY output (the terminal
     /// thread). The PTY pump thread unparks it when new data arrives.
@@ -146,17 +154,21 @@ impl Pty {
         command: Option<Vec<String>>,
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
+        environment: Option<ChildEnvironment>,
         data_thread: Arc<OnceLock<Thread>>,
         on_child_exit: impl FnOnce() + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)> {
+        #[cfg(not(unix))]
+        if environment.is_some() {
+            // ConPTY can log caller-derived program paths on launch failure.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Caller-supplied environments are currently supported only on Unix",
+            ));
+        }
         let start_time = std::time::Instant::now();
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(pty_size(cols, rows, cell_width, cell_height))
-            .map_err(io::Error::other)?;
-
-        let (mut cmd, hooks) = shell_command(command, shell_hooks)?;
+        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment.as_ref())?;
         cmd.env("TERM", "xterm-256color");
         // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
         // output on a hardcoded allowlist (viu, chafa, rich, etc.) emit the
@@ -165,11 +177,21 @@ impl Pty {
         // render full images.
         cmd.env("TERM_PROGRAM", "iTerm.app");
         cmd.env("TERM_PROGRAM_VERSION", "3.5.0");
-        if let Some(features) = term_features {
-            cmd.env("TERM_FEATURES", features);
+        match term_features {
+            Some(features) => cmd.env("TERM_FEATURES", features),
+            None if environment.is_some() => cmd.env_remove("TERM_FEATURES"),
+            None => {}
         }
         match cwd {
-            Some(dir) => cmd.cwd(dir),
+            Some(dir) => {
+                if environment.is_some() && (!dir.is_absolute() || !dir.metadata()?.is_dir()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Child working directory must be an absolute directory",
+                    ));
+                }
+                cmd.cwd(dir);
+            }
             None => {
                 if let Ok(dir) = std::env::current_dir() {
                     cmd.cwd(dir);
@@ -177,23 +199,13 @@ impl Pty {
             }
         }
 
-        let mut child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
-        // Drop our handle on the slave so the child is the only side keeping
-        // it open; that way closing the master at shutdown delivers SIGHUP
-        // (or the ConPTY equivalent) cleanly.
-        drop(pair.slave);
-
+        // Set up the pump and watcher before launching the child so a failure
+        // to allocate a queue or start a thread cannot leave it running.
+        let pair = native_pty_system()
+            .openpty(pty_size(cols, rows, cell_width, cell_height))
+            .map_err(io::Error::other)?;
         let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
-        #[cfg(unix)]
-        debug!(
-            "Spawned child with PID {:?}, PTY master fd {:?}.",
-            child.process_id(),
-            pair.master.as_raw_fd(),
-        );
-        #[cfg(not(unix))]
-        debug!("Spawned child with PID {:?}.", child.process_id());
-
         let (read_tx, rx) = cueue(MAX_BUFFER)?;
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
@@ -226,16 +238,46 @@ impl Pty {
             read_end,
         };
 
-        let child_killer = child.clone_killer();
         let child_status = Arc::new(OnceLock::new());
         let watcher_status = child_status.clone();
+        let (child_tx, child_rx) = mpsc::channel::<Box<dyn Child + Send + Sync>>();
         thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
-                let _ = watcher_status.set(child.wait());
-                on_child_exit();
+                if let Ok(mut child) = child_rx.recv() {
+                    let _ = watcher_status.set(child.wait());
+                    on_child_exit();
+                }
             })
             .map_err(io::Error::other)?;
+
+        let child = pair.slave.spawn_command(cmd).map_err(|error| {
+            if environment.is_some() {
+                // Path lookup errors can contain caller environment values.
+                io::Error::other("Failed to spawn the requested child program")
+            } else {
+                io::Error::other(error)
+            }
+        })?;
+        // Drop our copy of the slave so child exit can signal EOF.
+        drop(pair.slave);
+        #[cfg(unix)]
+        debug!(
+            "Spawned child with PID {:?}, PTY master fd {:?}.",
+            child.process_id(),
+            pair.master.as_raw_fd(),
+        );
+        #[cfg(not(unix))]
+        debug!("Spawned child with PID {:?}.", child.process_id());
+        let child_killer = child.clone_killer();
+        if let Err(mpsc::SendError(mut child)) = child_tx.send(child) {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            } else {
+                let _ = child.try_wait();
+            }
+            return Err(io::Error::other("Child status watcher stopped"));
+        }
 
         Ok((
             Self {
@@ -288,15 +330,27 @@ fn pty_size(
 fn shell_command(
     command: Option<Vec<String>>,
     shell_hooks: bool,
+    environment: Option<&ChildEnvironment>,
 ) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
-    match command {
-        Some(argv) if !argv.is_empty() => Ok((command_builder(argv), None)),
-        _ if shell_hooks => hooked_default_shell_command(),
-        // new_default_prog resolves to $SHELL (or the passwd entry) on
-        // Unix and to %ComSpec%/cmd.exe on Windows, and arranges login-shell
-        // argv0 semantics where applicable.
-        _ => Ok((CommandBuilder::new_default_prog(), None)),
+    #[cfg(unix)]
+    if let Some(environment) = environment {
+        environment::validate_shell(environment)?;
     }
+    let (mut builder, hooks) = match command {
+        Some(argv) if !argv.is_empty() => (command_builder(argv), None),
+        _ if shell_hooks => hooked_default_shell_command(environment)?,
+        // Leave default-shell lookup and login argv0 to portable-pty.
+        _ => (CommandBuilder::new_default_prog(), None),
+    };
+    if let Some(environment) = environment {
+        environment.apply(&mut builder);
+    }
+    if let Some(hooks) = &hooks {
+        for (key, value) in &hooks.command().env {
+            builder.env(key, value);
+        }
+    }
+    Ok((builder, hooks))
 }
 
 fn command_builder(argv: Vec<String>) -> CommandBuilder {
@@ -307,18 +361,25 @@ fn command_builder(argv: Vec<String>) -> CommandBuilder {
     builder
 }
 
-fn hooked_default_shell_command() -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
-    let Some(hooks) = hooks41::install_current_shell_hooks()
-        .map_err(|error| io::Error::other(error.to_string()))?
-    else {
+fn hooked_default_shell_command(
+    environment: Option<&ChildEnvironment>
+) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
+    let installation = match environment {
+        Some(environment) => {
+            let detection = hooks41::detect_shell_path(environment.shell());
+            if !matches!(detection, hooks41::ShellDetection::Supported { .. }) {
+                return Ok((CommandBuilder::new_default_prog(), None));
+            }
+            hooks41::install_shell_hooks(detection)
+        }
+        None => hooks41::install_current_shell_hooks(),
+    };
+    let Some(hooks) = installation.map_err(io::Error::other)? else {
         return Ok((CommandBuilder::new_default_prog(), None));
     };
 
     let mut builder = CommandBuilder::new(&hooks.command().program);
     builder.args(&hooks.command().args);
-    for (key, value) in &hooks.command().env {
-        builder.env(key, value);
-    }
     Ok((builder, Some(hooks)))
 }
 
@@ -417,7 +478,7 @@ mod tests {
 
     #[test]
     fn default_shell_without_hooks_uses_portable_default_program() {
-        let (builder, hooks) = shell_command(None, false).unwrap();
+        let (builder, hooks) = shell_command(None, false, None).unwrap();
 
         assert!(builder.is_default_prog());
         assert!(hooks.is_none());
@@ -425,14 +486,56 @@ mod tests {
 
     #[test]
     fn explicit_command_ignores_shell_hooks_flag() {
-        let (builder, hooks) =
-            shell_command(Some(vec!["echo".to_owned(), "hello".to_owned()]), true).unwrap();
+        let (builder, hooks) = shell_command(
+            Some(vec!["echo".to_owned(), "hello".to_owned()]),
+            true,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             builder.get_argv(),
             &[OsStr::new("echo"), OsStr::new("hello")]
         );
         assert!(hooks.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_use_the_callers_shell_and_override_its_hook_variables() {
+        let directory = tempfile::tempdir().unwrap();
+        let shell = directory.path().join("zsh");
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+        let environment = ChildEnvironment::new([
+            ("SHELL".into(), shell.clone().into_os_string()),
+            ("ZDOTDIR".into(), "caller-zdotdir".into()),
+        ])
+        .unwrap();
+
+        let (builder, hooks) = shell_command(None, true, Some(&environment)).unwrap();
+        let hooks = hooks.unwrap();
+        assert_eq!(builder.get_argv()[0], shell);
+        assert_eq!(builder.get_env("SHELL"), Some(shell.as_os_str()));
+        assert_eq!(
+            builder.get_env("ZDOTDIR"),
+            Some(hooks.command().env[0].1.as_os_str())
+        );
+        assert_ne!(
+            builder.get_env("ZDOTDIR"),
+            Some(OsStr::new("caller-zdotdir"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_caller_shell_is_rejected_without_exposing_its_value() {
+        let shell = "caller-private-relative-shell";
+        let environment = ChildEnvironment::new([("SHELL".into(), shell.into())]).unwrap();
+        let error = shell_command(None, false, Some(&environment))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!error.to_string().contains(shell));
     }
 
     #[cfg(unix)]
@@ -452,6 +555,7 @@ mod tests {
             ),
             false,
             None,
+            None,
             Arc::new(OnceLock::from(thread::current())),
             move || {
                 exit_tx.send(()).unwrap();
@@ -464,6 +568,11 @@ mod tests {
         assert_eq!(status.exit_code(), 23);
         assert!(status.signal().is_none());
 
+        assert_eq!(read_to_eof(&mut reader), b"final-output");
+    }
+
+    #[cfg(unix)]
+    fn read_to_eof(reader: &mut PtyReader) -> Vec<u8> {
         let deadline = Instant::now() + TEST_TIMEOUT;
         let mut output = Vec::new();
         // Force more than one read even if the pump queued all output at once.
@@ -481,7 +590,153 @@ mod tests {
                 PtyRead::Failed(error) => panic!("PTY read failed: {error}"),
             }
         }
-        assert_eq!(output, b"final-output");
+        output
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_gets_the_callers_environment_and_term41_overrides() {
+        check_child_environment(Some("term41-features"), "term41-features");
+        check_child_environment(None, "unset");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_child_environment(
+        term_features: Option<&str>,
+        expected_features: &str,
+    ) {
+        let original_term = std::env::var_os("TERM");
+        let env = ChildEnvironment::new(
+            [
+                ("TERM", "caller-term"),
+                ("TERM_PROGRAM", "caller-term-program"),
+                ("TERM_FEATURES", "caller-term-features"),
+                ("TERM41_TEST_ENV", "from-caller"),
+                ("SHELL", "/bin/sh"),
+            ]
+            .map(|(name, value)| (name.into(), value.into())),
+        )
+        .unwrap();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (pty, _writer, mut reader) = Pty::spawn(
+            80,
+            24,
+            8,
+            16,
+            term_features.map(String::from),
+            Some(
+                [
+                    "/bin/sh",
+                    "-c",
+                    r#"printf '%s\n' "$TERM41_TEST_ENV" "$PWD" "$TERM" "$TERM_PROGRAM" "${TERM_FEATURES-unset}" "${CARGO_MANIFEST_DIR-unset}""#,
+                ]
+                .map(String::from)
+                .into(),
+            ),
+            false,
+            Some("/".into()),
+            Some(env),
+            Arc::new(OnceLock::from(thread::current())),
+            move || {
+                exit_tx.send(()).unwrap();
+            },
+        )
+        .unwrap();
+
+        let expected = [
+            "from-caller",
+            "/",
+            "xterm-256color",
+            "iTerm.app",
+            expected_features,
+            "unset",
+            "",
+        ]
+        .join("\r\n");
+        assert_eq!(read_to_eof(&mut reader), expected.as_bytes());
+        exit_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(pty.child_status().unwrap().as_ref().unwrap().success());
+        assert_eq!(std::env::var_os("TERM"), original_term);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_launch_uses_the_callers_shell() {
+        let environment = ChildEnvironment::new([("SHELL".into(), "/bin/false".into())]).unwrap();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (pty, _writer, _reader) = Pty::spawn(
+            80,
+            24,
+            8,
+            16,
+            None,
+            None,
+            false,
+            Some("/".into()),
+            Some(environment),
+            Arc::new(OnceLock::from(thread::current())),
+            move || {
+                exit_tx.send(()).unwrap();
+            },
+        )
+        .unwrap();
+
+        exit_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(pty.child_status().unwrap().as_ref().unwrap().exit_code(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_launch_does_not_report_an_exit_or_expose_the_callers_path() {
+        let environment =
+            ChildEnvironment::new([("PATH".into(), "/term41-private-test-path".into())]).unwrap();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let result = Pty::spawn(
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(vec!["missing-program".into()]),
+            false,
+            Some("/".into()),
+            Some(environment),
+            Arc::new(OnceLock::new()),
+            move || {
+                let _ = exit_tx.send(());
+            },
+        );
+        let error = result.err().unwrap();
+        assert!(!error.to_string().contains("term41-private-test-path"));
+        assert_eq!(
+            exit_rx.recv_timeout(TEST_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_launch_rejects_relative_or_missing_working_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        for (cwd, kind) in [
+            ("relative".into(), io::ErrorKind::InvalidInput),
+            (directory.path().join("missing"), io::ErrorKind::NotFound),
+        ] {
+            let result = Pty::spawn(
+                80,
+                24,
+                8,
+                16,
+                None,
+                Some(vec!["/bin/sh".into()]),
+                false,
+                Some(cwd),
+                Some(ChildEnvironment::new([]).unwrap()),
+                Arc::new(OnceLock::new()),
+                || {},
+            );
+            assert_eq!(result.err().unwrap().kind(), kind);
+        }
     }
 
     #[test]
@@ -608,6 +863,7 @@ mod tests {
             None,
             Some(["/bin/sh", "-c", "read -r line"].map(String::from).into()),
             false,
+            None,
             None,
             Arc::new(OnceLock::new()),
             || {},

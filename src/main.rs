@@ -470,6 +470,7 @@ fn main() {
                 rows: INITIAL_ROWS,
                 cwd: None,
                 command,
+                environment: None,
             },
             window_sync_epoch: 0,
             startup_redraw: Some(Box::new(move || {
