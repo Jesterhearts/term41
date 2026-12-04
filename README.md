@@ -29,9 +29,6 @@ Yes, it is my primary shell. I use it for quite a large portion of the day every
 
 1. You use AI.
    - Fair enough.
-1. It's ugly.
-   - I don't think it's that bad, but only using the same graphics primitives for menus/modals as
-     the rest of the terminal does give it a certain character. Maybe someday it won't be.
 1. It doesn't support `$feature` from the VT feature set.
    - I probably haven't implemented it yet, or it has security concerns and I'm leery of
      implementing it.
