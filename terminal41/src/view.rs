@@ -23,7 +23,9 @@ pub enum ScrollTarget {
 
 /// An edit or navigation step in the terminal's search interface.
 pub enum SearchAction<'a> {
+    /// Start a new search and clear any selection left by the previous one.
     Open,
+    /// Close search and select the focused match for copying, if there is one.
     Close,
     Append(&'a str),
     Backspace,
@@ -105,11 +107,25 @@ impl crate::Terminal {
         self.refresh_search_matches();
         let offset = match action {
             SearchAction::Open => {
+                if self.search_selection_cells.is_some() {
+                    self.clear_selection();
+                }
                 selection::open_search(&mut self.search);
                 self.active.offset
             }
             SearchAction::Close => {
-                selection::close_search(&mut self.search, &mut self.selection);
+                let mut selection = None;
+                selection::close_search(&mut self.search, &mut selection);
+                if let Some(selection) = selection
+                    && let Some(cells) = selection::search::search_selection_cells(
+                        &selection,
+                        &self.active,
+                        self.viewport.cols,
+                    )
+                {
+                    self.search_selection_cells = Some(cells.to_vec());
+                    self.selection = Some(selection);
+                }
                 self.active.offset
             }
             SearchAction::Append(text) => {
@@ -138,6 +154,18 @@ impl crate::Terminal {
         }
     }
 
+    pub(crate) fn validate_search_selection(&mut self) {
+        let Some(original_cells) = self.search_selection_cells.as_deref() else {
+            return;
+        };
+        let current_cells = self.selection.as_ref().and_then(|selection| {
+            selection::search::search_selection_cells(selection, &self.active, self.viewport.cols)
+        });
+        if current_cells != Some(original_cells) {
+            self.clear_selection();
+        }
+    }
+
     /// Copy the current selection without exposing mutable screen state.
     pub fn copy_selection(
         &mut self,
@@ -155,13 +183,16 @@ impl crate::Terminal {
         &mut self,
         prompt: prompt::PromptRef,
     ) {
+        let mut selection = None;
         prompt::select_command_for_prompt(
-            &mut self.selection,
+            &mut selection,
             prompt,
             &self.metadata.command_metas,
             &self.active,
         );
-        self.invalidate_snapshot_rows();
+        if selection.is_some() {
+            self.set_selection(selection);
+        }
     }
 }
 

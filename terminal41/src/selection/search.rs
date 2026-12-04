@@ -4,9 +4,13 @@
 //! command blocks. Alternate-screen matches use absolute grid rows.
 //! Matching is exact, case-sensitive, and confined to a single row.
 
+use smol_str::SmolStr;
+
+use super::coords::absolute_row_to_local;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
+use super::rendered::rendered_row_ref;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -111,6 +115,23 @@ pub fn close_search(
     search.matches.clear();
     search.active_idx = 0;
     search.dirty = false;
+}
+
+pub(crate) fn search_selection_cells<'a>(
+    selection: &Selection,
+    screen: &'a Screen,
+    cols: u32,
+) -> Option<&'a [SmolStr]> {
+    let (start, end) = selection.ordered();
+    if start.row != end.row {
+        return None;
+    }
+    let row = if selection.rendered {
+        rendered_row_ref(screen, start.row)?
+    } else {
+        &screen.grid.rows[absolute_row_to_local(screen, start.row)?]
+    };
+    searchable_cells(row, cols).get(start.col as usize..=end.col as usize)
 }
 
 /// Open search and reset any prior query/matches.
@@ -288,6 +309,14 @@ fn first_match_at_viewport(
         .unwrap_or(0)
 }
 
+fn searchable_cells(
+    row: &Row,
+    cols: u32,
+) -> &[SmolStr] {
+    let cols = cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
+    &row.cells[..row.cells.len().min(cols as usize)]
+}
+
 fn recompute_matches(
     search: &mut SearchState,
     screen: &Screen,
@@ -302,8 +331,7 @@ fn recompute_matches(
     let mut text = String::new();
     let mut cell_byte_starts: Vec<usize> = Vec::new();
     let mut scan = |base: u64, local: usize, row: &Row| {
-        let cols = viewport.cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
-        let cells = &row.cells[..row.cells.len().min(cols as usize)];
+        let cells = searchable_cells(row, viewport.cols);
         text.clear();
         cell_byte_starts.clear();
         cell_byte_starts.reserve(cells.len());

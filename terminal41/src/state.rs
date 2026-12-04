@@ -84,6 +84,8 @@ pub struct Terminal {
     /// Active text selection, if any. Positions use absolute row indices so
     /// the selection stays locked to content across scrollback trimming.
     pub(crate) selection: Option<Selection>,
+    /// Original cell text for a selection created by closing search.
+    pub(crate) search_selection_cells: Option<Vec<smol_str::SmolStr>>,
 
     /// Search-in-scrollback state: open/closed, query text, match cache.
     /// When `active`, the host reroutes keyboard events into this struct
@@ -179,11 +181,13 @@ impl Terminal {
         selection: Option<Selection>,
     ) {
         self.selection = selection;
+        self.search_selection_cells = None;
         self.snapshot.mark_all();
     }
 
     /// Clear a selection and return whether any selection state was present.
     pub fn clear_selection(&mut self) -> bool {
+        self.search_selection_cells = None;
         if self.selection.take().is_none() {
             return false;
         }
@@ -246,6 +250,7 @@ impl Terminal {
             view_hidden: false,
             pending_visibility_reports: Vec::new(),
             selection: None,
+            search_selection_cells: None,
             search: SearchState::new(),
             hyperlinks: HyperlinkRegistry::new(),
             kitty_keyboard: KittyKeyboardState::new(),
@@ -442,6 +447,7 @@ impl Terminal {
         );
         shift_visible_absolute_rows(&mut self.selection, outcome.active.prepended_rows);
         self.search.invalidate();
+        self.validate_search_selection();
         let primary_prepend = if self.on_alt_screen {
             outcome.stash.prepended_rows
         } else {
@@ -477,8 +483,8 @@ impl Terminal {
         self.snapshot.mark_all();
     }
 
-    /// Adjust image positions and prune stale command metadata after rows
-    /// have been scrolled off the top of the grid.
+    /// Update scrollback before checking whether the search selection survived
+    /// output.
     pub(crate) fn track_scroll(
         &mut self,
         popped_before: usize,
@@ -489,5 +495,6 @@ impl Terminal {
             &mut self.metadata.command_metas,
             popped_before,
         );
+        self.validate_search_selection();
     }
 }
