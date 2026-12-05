@@ -202,7 +202,10 @@ Includes:
 - kitty file transfer over the TTY
 - iTerm2 `RequestUpload`
 - iTerm2 download/silent file-placement behavior
-- arbitrary local file reads from image or graphics protocols
+- local file reads from image or graphics protocols without a permission policy
+
+Kitty graphics file and temp-file reads are supported with the `[security.kitty_graphics]` file
+access policy. Temp-file deletion also requires a recognized filename in a temporary directory.
 
 Why:
 
