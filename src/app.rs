@@ -508,7 +508,19 @@ impl ApplicationHandler<AppEvent> for AppHost {
     ) {
         match event {
             AppEvent::Launch(id, launch) => {
-                let cwd = launch.cwd.map(PathBuf::from).filter(|dir| dir.is_dir());
+                let cwd = launch.cwd.map(PathBuf::from);
+                if let Some(dir) = &cwd
+                    && !dir.is_dir()
+                {
+                    self.server.complete(
+                        id,
+                        LaunchReply::Failed(format!(
+                            "Working directory is unavailable: {}",
+                            dir.display()
+                        )),
+                    );
+                    return;
+                }
                 #[cfg(windows)]
                 let cwd = cwd.or_else(|| {
                     launch
