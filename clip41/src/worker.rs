@@ -1,6 +1,7 @@
 //! Keep platform clipboard calls from blocking terminal and window threads
 //! forever.
 
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::SyncSender;
@@ -32,13 +33,17 @@ pub(super) struct ClipboardWorker {
     // A timed-out platform call still owns the worker. Require its completion
     // before accepting another request, especially a clipboard write that
     // could otherwise run long after the user has copied something else.
-    idle: Receiver<()>,
+    idle: Mutex<Receiver<()>>,
 }
 
 fn worker_channels() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
     let (requests, receiver) = mpsc::sync_channel(1);
     let (idle_tx, idle) = mpsc::sync_channel(1);
-    (ClipboardWorker { requests, idle }, receiver, idle_tx)
+    let worker = ClipboardWorker {
+        requests,
+        idle: Mutex::new(idle),
+    };
+    (worker, receiver, idle_tx)
 }
 
 pub(super) fn spawn() -> Result<ClipboardWorker, String> {
@@ -120,10 +125,11 @@ fn complete<T>(
 }
 
 fn send(
-    worker: &mut ClipboardWorker,
+    worker: &ClipboardWorker,
     request: Request,
 ) -> Result<(), String> {
-    worker.idle.try_recv().map_err(|error| match error {
+    let idle = worker.idle.lock().unwrap().try_recv();
+    idle.map_err(|error| match error {
         mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
         mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
     })?;
@@ -147,7 +153,7 @@ fn receive<T>(
 }
 
 pub(super) fn get_text(
-    worker: &mut ClipboardWorker,
+    worker: &ClipboardWorker,
     kind: ClipboardKind,
 ) -> Result<String, String> {
     let reply_rx = begin_get_text(worker, kind, None)?;
@@ -155,7 +161,7 @@ pub(super) fn get_text(
 }
 
 pub(super) fn begin_get_text(
-    worker: &mut ClipboardWorker,
+    worker: &ClipboardWorker,
     kind: ClipboardKind,
     wake: Option<thread::Thread>,
 ) -> Result<Receiver<Result<String, arboard::Error>>, String> {
@@ -165,7 +171,7 @@ pub(super) fn begin_get_text(
 }
 
 pub(super) fn read_text_async(
-    worker: &mut ClipboardWorker,
+    worker: &ClipboardWorker,
     kind: ClipboardKind,
     callback: TextCallback,
 ) -> bool {
@@ -173,7 +179,7 @@ pub(super) fn read_text_async(
 }
 
 pub(super) fn set_text(
-    worker: &mut ClipboardWorker,
+    worker: &ClipboardWorker,
     kind: ClipboardKind,
     text: &str,
 ) -> Result<(), String> {
@@ -183,14 +189,14 @@ pub(super) fn set_text(
 }
 
 pub(super) fn begin_set_selections(
-    worker: &mut ClipboardWorker,
+    worker: &ClipboardWorker,
     kinds: Vec<ClipboardKind>,
     text: String,
 ) -> Result<(), String> {
     send(worker, Request::SetSelections(kinds, text))
 }
 
-pub(super) fn get_image(worker: &mut ClipboardWorker) -> Result<ClipboardImage, String> {
+pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     send(worker, Request::GetImage(reply_tx))?;
     receive(reply_rx, REQUEST_TIMEOUT)
@@ -202,11 +208,11 @@ mod tests {
 
     #[test]
     fn stalled_read_times_out_without_queueing_later_requests() {
-        let (mut worker, requests, idle) = worker_channels();
+        let (worker, requests, idle) = worker_channels();
         idle.send(()).unwrap();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         send(
-            &mut worker,
+            &worker,
             Request::GetText(ClipboardKind::Clipboard, reply_tx, None),
         )
         .unwrap();
@@ -219,11 +225,11 @@ mod tests {
             "clipboard request timed out"
         );
         assert_eq!(
-            get_text(&mut worker, ClipboardKind::Primary).unwrap_err(),
+            get_text(&worker, ClipboardKind::Primary).unwrap_err(),
             "previous clipboard request is still running"
         );
         assert_eq!(
-            set_text(&mut worker, ClipboardKind::Clipboard, "new copy").unwrap_err(),
+            set_text(&worker, ClipboardKind::Clipboard, "new copy").unwrap_err(),
             "previous clipboard request is still running"
         );
         assert!(matches!(
@@ -241,7 +247,7 @@ mod tests {
             complete(&idle, reply, Ok("current selection".into()));
         });
         assert_eq!(
-            get_text(&mut worker, ClipboardKind::Primary).unwrap(),
+            get_text(&worker, ClipboardKind::Primary).unwrap(),
             "current selection"
         );
         server.join().unwrap();
@@ -249,7 +255,7 @@ mod tests {
 
     #[test]
     fn completed_write_is_followed_by_a_fresh_read() {
-        let (mut worker, requests, idle) = worker_channels();
+        let (worker, requests, idle) = worker_channels();
         idle.send(()).unwrap();
         let server = thread::spawn(move || {
             let Request::SetText(kind, text, reply) = requests.recv().unwrap() else {
@@ -264,9 +270,9 @@ mod tests {
             assert_eq!(kind, ClipboardKind::Clipboard);
             complete(&idle, reply, Ok("changed by another application".into()));
         });
-        set_text(&mut worker, ClipboardKind::Clipboard, "copied text").unwrap();
+        set_text(&worker, ClipboardKind::Clipboard, "copied text").unwrap();
         assert_eq!(
-            get_text(&mut worker, ClipboardKind::Clipboard).unwrap(),
+            get_text(&worker, ClipboardKind::Clipboard).unwrap(),
             "changed by another application"
         );
         server.join().unwrap();
@@ -274,7 +280,7 @@ mod tests {
 
     #[test]
     fn backend_failure_leaves_worker_available() {
-        let (mut worker, requests, idle) = worker_channels();
+        let (worker, requests, idle) = worker_channels();
         idle.send(()).unwrap();
         let server = thread::spawn(move || {
             let Request::GetImage(reply) = requests.recv().unwrap() else {
@@ -286,9 +292,9 @@ mod tests {
             };
             complete(&idle, reply, Ok("text only".into()));
         });
-        assert!(get_image(&mut worker).is_err());
+        assert!(get_image(&worker).is_err());
         assert_eq!(
-            get_text(&mut worker, ClipboardKind::Clipboard).unwrap(),
+            get_text(&worker, ClipboardKind::Clipboard).unwrap(),
             "text only"
         );
         server.join().unwrap();
@@ -296,11 +302,11 @@ mod tests {
 
     #[test]
     fn stopped_worker_returns_an_error() {
-        let (mut worker, requests, idle) = worker_channels();
+        let (worker, requests, idle) = worker_channels();
         drop(requests);
         drop(idle);
         assert_eq!(
-            get_text(&mut worker, ClipboardKind::Clipboard).unwrap_err(),
+            get_text(&worker, ClipboardKind::Clipboard).unwrap_err(),
             "clipboard worker stopped"
         );
     }

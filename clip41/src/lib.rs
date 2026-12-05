@@ -9,6 +9,9 @@
 //! prevents further requests on that clipboard until it finishes, without
 //! keeping the terminal locked for the platform's full timeout.
 
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::task::Poll;
 
@@ -49,7 +52,7 @@ impl PendingText {
 /// Clipboard facade with a real system backend when available and an
 /// in-memory fallback for headless or unsupported environments.
 pub struct Clipboard {
-    backend: Backend,
+    backend: Arc<Backend>,
 }
 
 impl Default for Clipboard {
@@ -60,26 +63,53 @@ impl Default for Clipboard {
 
 enum Backend {
     Real(worker::ClipboardWorker),
-    InMemory { clipboard: String, primary: String },
+    InMemory(Mutex<Selections>),
+}
+
+#[derive(Default)]
+struct Selections {
+    clipboard: String,
+    primary: String,
+}
+
+impl Selections {
+    fn slot(
+        &mut self,
+        kind: ClipboardKind,
+    ) -> &mut String {
+        match kind {
+            ClipboardKind::Clipboard => &mut self.clipboard,
+            ClipboardKind::Primary => &mut self.primary,
+        }
+    }
+
+    fn set(
+        &mut self,
+        kind: ClipboardKind,
+        text: &str,
+    ) {
+        let slot = self.slot(kind);
+        slot.clear();
+        slot.push_str(text);
+    }
 }
 
 impl Clipboard {
-    /// Create a clipboard backed by the platform clipboard when possible.
+    /// Open a handle to the process-wide clipboard.
     ///
-    /// If the platform backend cannot be initialized, this falls back to an
-    /// in-memory clipboard and logs a warning.
+    /// The first call initializes the platform backend. If initialization
+    /// fails, it logs a warning and all handles share an in-memory clipboard.
     pub fn new() -> Self {
-        let backend = match worker::spawn() {
-            Ok(cb) => Backend::Real(cb),
+        static CLIPBOARD: LazyLock<Arc<Backend>> = LazyLock::new(|| match worker::spawn() {
+            Ok(worker) => Arc::new(Backend::Real(worker)),
             Err(e) => {
                 warn!("clipboard unavailable, falling back to in-memory: {e}");
-                Backend::InMemory {
-                    clipboard: String::new(),
-                    primary: String::new(),
-                }
+                Clipboard::in_memory().backend
             }
-        };
-        Self { backend }
+        });
+        Self {
+            backend: Arc::clone(&CLIPBOARD),
+        }
     }
 
     /// Create an isolated in-memory clipboard.
@@ -88,10 +118,7 @@ impl Clipboard {
     /// behavior without touching the OS.
     pub fn in_memory() -> Self {
         Self {
-            backend: Backend::InMemory {
-                clipboard: String::new(),
-                primary: String::new(),
-            },
+            backend: Arc::new(Backend::InMemory(Mutex::default())),
         }
     }
 
@@ -102,20 +129,15 @@ impl Clipboard {
         kind: ClipboardKind,
         text: &str,
     ) {
-        match &mut self.backend {
+        match self.backend.as_ref() {
             Backend::Real(cb) => {
                 let result = worker::set_text(cb, kind, text);
                 if let Err(e) = result {
                     warn!("clipboard set failed: {e}");
                 }
             }
-            Backend::InMemory { clipboard, primary } => {
-                let slot = match kind {
-                    ClipboardKind::Clipboard => clipboard,
-                    ClipboardKind::Primary => primary,
-                };
-                slot.clear();
-                slot.push_str(text);
+            Backend::InMemory(selections) => {
+                selections.lock().unwrap().set(kind, text);
             }
         }
     }
@@ -129,7 +151,7 @@ impl Clipboard {
         &mut self,
         kind: ClipboardKind,
     ) -> Option<String> {
-        match &mut self.backend {
+        match self.backend.as_ref() {
             Backend::Real(cb) => match worker::get_text(cb, kind) {
                 Ok(text) => Some(text),
                 Err(e) => {
@@ -137,13 +159,7 @@ impl Clipboard {
                     None
                 }
             },
-            Backend::InMemory { clipboard, primary } => {
-                let slot = match kind {
-                    ClipboardKind::Clipboard => clipboard,
-                    ClipboardKind::Primary => primary,
-                };
-                Some(slot.clone())
-            }
+            Backend::InMemory(selections) => Some(selections.lock().unwrap().slot(kind).clone()),
         }
     }
 
@@ -162,17 +178,14 @@ impl Clipboard {
         kind: ClipboardKind,
         wake: Option<std::thread::Thread>,
     ) -> Option<ClipboardRead> {
-        match &mut self.backend {
+        match self.backend.as_ref() {
             Backend::Real(worker) => {
                 let receiver = worker::begin_get_text(worker, kind, wake).ok()?;
                 Some(ClipboardRead::Pending(PendingText(receiver)))
             }
-            Backend::InMemory { clipboard, primary } => {
-                let text = match kind {
-                    ClipboardKind::Clipboard => clipboard,
-                    ClipboardKind::Primary => primary,
-                };
-                Some(ClipboardRead::Ready(text.clone()))
+            Backend::InMemory(selections) => {
+                let text = selections.lock().unwrap().slot(kind).clone();
+                Some(ClipboardRead::Ready(text))
             }
         }
     }
@@ -185,14 +198,11 @@ impl Clipboard {
         kind: ClipboardKind,
         callback: impl FnOnce(Option<String>) + Send + 'static,
     ) -> bool {
-        match &mut self.backend {
+        match self.backend.as_ref() {
             Backend::Real(worker) => worker::read_text_async(worker, kind, Box::new(callback)),
-            Backend::InMemory { clipboard, primary } => {
-                let text = match kind {
-                    ClipboardKind::Clipboard => clipboard,
-                    ClipboardKind::Primary => primary,
-                };
-                callback(Some(text.clone()));
+            Backend::InMemory(selections) => {
+                let text = selections.lock().unwrap().slot(kind).clone();
+                callback(Some(text));
                 true
             }
         }
@@ -205,16 +215,17 @@ impl Clipboard {
         kinds: Vec<ClipboardKind>,
         text: String,
     ) -> bool {
-        match &mut self.backend {
+        match self.backend.as_ref() {
             Backend::Real(worker) => {
                 if let Err(error) = worker::begin_set_selections(worker, kinds, text) {
                     warn!("clipboard set failed: {error}");
                     return false;
                 }
             }
-            Backend::InMemory { .. } => {
+            Backend::InMemory(selections) => {
+                let mut selections = selections.lock().unwrap();
                 for kind in kinds {
-                    self.set(kind, &text);
+                    selections.set(kind, &text);
                 }
             }
         }
@@ -228,7 +239,7 @@ impl Clipboard {
     /// rather than `warn!` because "no image on the clipboard" lands here
     /// too, and that's the expected path for a regular paste.
     pub fn get_image(&mut self) -> Option<ClipboardImage> {
-        let Backend::Real(cb) = &mut self.backend else {
+        let Backend::Real(cb) = self.backend.as_ref() else {
             return None;
         };
         match worker::get_image(cb) {
@@ -374,9 +385,9 @@ impl std::fmt::Debug for Clipboard {
         &self,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        let variant = match self.backend {
+        let variant = match self.backend.as_ref() {
             Backend::Real(_) => "real",
-            Backend::InMemory { .. } => "in-memory",
+            Backend::InMemory(_) => "in-memory",
         };
         f.debug_struct("Clipboard")
             .field("backend", &variant)
@@ -433,8 +444,35 @@ fn get_real(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::Clipboard;
     use super::ClipboardKind;
+
+    #[test]
+    fn default_handles_share_one_backend() {
+        let opener = std::thread::spawn(Clipboard::new);
+        let mut first = Clipboard::default();
+        let mut second = opener.join().unwrap();
+        assert!(Arc::ptr_eq(&first.backend, &second.backend));
+
+        if matches!(first.backend.as_ref(), super::Backend::InMemory(_)) {
+            first.set(ClipboardKind::Clipboard, "copied in another tab");
+            first.set(ClipboardKind::Primary, "selected in another window");
+            drop(first);
+            assert_eq!(
+                second.get(ClipboardKind::Clipboard).as_deref(),
+                Some("copied in another tab")
+            );
+            assert_eq!(
+                second.get(ClipboardKind::Primary).as_deref(),
+                Some("selected in another window")
+            );
+            let mut isolated = Clipboard::in_memory();
+            assert_eq!(isolated.get(ClipboardKind::Clipboard).as_deref(), Some(""));
+            assert_eq!(isolated.get(ClipboardKind::Primary).as_deref(), Some(""));
+        }
+    }
 
     #[test]
     fn async_reads_return_the_requested_in_memory_selection() {
