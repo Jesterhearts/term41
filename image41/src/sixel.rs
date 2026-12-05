@@ -52,6 +52,9 @@ pub fn parse_sixel(
 
     let mut max_w = 0;
     let mut rows = vec![];
+    // Overdrawing the same pixels does not grow the output, but still costs
+    // work. Allow several full passes over a canvas that fills the byte budget.
+    let mut paint_remaining = max_bytes.max(256 * 1024);
 
     let mut cursor = 0;
     while cursor < string.len() {
@@ -63,6 +66,7 @@ pub fn parse_sixel(
             &string[cursor..],
             transparent,
             max_bytes,
+            &mut paint_remaining,
         )?;
     }
 
@@ -102,6 +106,7 @@ fn process_data(
     string: &[u8],
     transparent: bool,
     max_bytes: usize,
+    paint_remaining: &mut usize,
 ) -> Option<usize> {
     let height = rows.len().max(1) * 6;
     let row_color = if transparent {
@@ -130,6 +135,8 @@ fn process_data(
             }
             let mask = byte - 0x3F;
             if mask != 0 {
+                *paint_remaining =
+                    paint_remaining.checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
                 let width = (*max_w).max(end);
                 checked_size(width, height, max_bytes)?;
                 *max_w = width;
@@ -341,4 +348,33 @@ const fn default_palette() -> [Srgba<u8>; 256] {
     }
 
     palette
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_sixel_params() -> Params {
+        let mut parser = vtepp::Parser::new();
+        let Some(vtepp::Action::Hook { params, .. }) = parser.parse(b"\x1bPq").next() else {
+            panic!("expected a sixel hook");
+        };
+        params
+    }
+
+    #[test]
+    fn repeat_with_no_count_draws_a_single_sixel() {
+        let plain = parse_sixel(default_sixel_params(), b"~", 24).unwrap();
+        let repeated = parse_sixel(default_sixel_params(), b"!~", 24).unwrap();
+        assert_eq!((repeated.width, repeated.height), (1, 6));
+        assert_eq!(repeated.frames[0].pixels, plain.frames[0].pixels);
+    }
+
+    #[test]
+    fn repainting_the_same_canvas_counts_toward_raster_work() {
+        let paints = b"!64~$";
+        let canvas_bytes = 64 * 6 * 4;
+        assert!(parse_sixel(default_sixel_params(), &paints.repeat(2), canvas_bytes).is_some());
+        assert!(parse_sixel(default_sixel_params(), &paints.repeat(700), canvas_bytes).is_none());
+    }
 }

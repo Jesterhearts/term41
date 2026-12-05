@@ -971,6 +971,25 @@ pub fn format_response(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn reads_and_removes_a_named_temporary_image() {
+        let timestamp = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("term41-image-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("tty-graphics-protocol-test");
+        std::fs::write(&path, [12, 34, 56, 255]).unwrap();
+        let cmd = parse_command(b"t=t,f=32,s=1,v=1");
+        let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
+        assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
+        assert!(!path.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn bounded_decode_rejects_expansion_and_dimension_overflow() {
         use std::io::Write;
