@@ -50,4 +50,5 @@ pub struct Overlays {
     pub history_deletion: Option<HistoryDeletionView>,
     pub toast: Option<Toast>,
     pub preedit: Option<PreeditState>,
+    pub image_hover_pointer: Option<(f32, f32)>,
 }

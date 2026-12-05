@@ -561,6 +561,21 @@ impl StartupPresenter {
                 tab_bar_h,
             );
         }
+        if !terminal_suspended
+            && !frame.snap.search_active
+            && command_editor
+                .is_none_or(|editor| editor.completion.is_none() && editor.candidates.is_empty())
+            && let Some(pointer) = overlays.image_hover_pointer
+            && let Some(tooltip) = renderer41::overlay::image_tooltip(
+                &frame.visible_images,
+                pointer,
+                &layout,
+                &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
+                (width as f32, height as f32),
+            )
+        {
+            overlay_painter.paint(tooltip, &layout);
+        }
         overlay_painter.paint_top(overlays, &chrome_layout, &frame.snap.palette);
         if gutter_w > 0
             && let Some(popup) = gutter_popup
@@ -1364,21 +1379,15 @@ fn paint_visible_images(
             continue;
         }
 
-        let dst_x = gutter_w
-            + (image.screen_col as f32 * layout.cell_w + image.cell_x_offset as f32).round() as i32;
-        let dst_y = (image.screen_row as f32 * layout.cell_h
-            + layout.tab_bar_h
-            + layout.block_y_offset
-            + image.cell_y_offset as f32)
-            .round() as i32;
+        let (dst_x, dst_y) = layout.image_origin(image);
         let clip = content_clip.for_image(image, layout);
         blit_scaled_rgba(
             buffer,
             width,
             height,
             [clip.left, clip.top, clip.right, clip.bottom].map(|edge| edge.round() as i32),
-            dst_x,
-            dst_y,
+            dst_x.round() as i32,
+            dst_y.round() as i32,
             image.display_width as i32,
             image.display_height as i32,
             image.image.width as usize,
@@ -1955,6 +1964,53 @@ mod tests {
         );
 
         assert_eq!(buffer[0], 0x80007f);
+    }
+
+    #[test]
+    fn iterm_image_name_tooltip_follows_the_clipped_image() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(
+            concat!(
+                "\x1b]1337;File=inline=1;name=cGljdHVyZS5wbmc=;width=2;height=2:",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+                "iZk9HQAAAABJRU5ErkJggg==\x07",
+            )
+            .as_bytes(),
+        );
+        let mut images: Vec<_> = terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .collect();
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 16.0,
+        };
+        let style = renderer41::card::CardStyle::new(term.palette(), layout.cell_h);
+        let tooltip = |images: &[VisibleImage], pointer| {
+            renderer41::overlay::image_tooltip(images, pointer, &layout, &style, (120.0, 96.0))
+        };
+        assert!(tooltip(&images, (13.0, 39.0)).is_none());
+        assert!(tooltip(&images, (11.0, 41.0)).is_none());
+        let overlay = tooltip(&images, (13.0, 41.0)).unwrap();
+        assert_eq!(overlay.labels[0].cells.concat(), "picture.png");
+
+        let mut covering = images[0].clone();
+        covering.name = None;
+        covering.z_index += 1;
+        covering.clip_cell = Some((0, 0));
+        images.push(covering);
+        assert!(tooltip(&images, (13.0, 41.0)).is_none());
+        assert!(tooltip(&images, (21.0, 41.0)).is_some());
     }
 
     #[test]

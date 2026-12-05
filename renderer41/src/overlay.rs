@@ -1,6 +1,7 @@
 mod command_palette;
 mod history_confirmation;
 mod history_deletion;
+mod image_tooltip;
 mod permission_modal;
 mod recording_popup;
 mod toast;
@@ -10,6 +11,7 @@ pub use command_palette::command_palette_row_at;
 pub use history_confirmation::history_confirmation_modal;
 pub use history_deletion::history_deletion;
 pub use history_deletion::history_deletion_visible_rows;
+pub use image_tooltip::image_tooltip;
 use palette::Srgb;
 pub use permission_modal::permission_modal;
 pub use recording_popup::recording_popup;

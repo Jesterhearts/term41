@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ColorPalette;
@@ -528,44 +529,22 @@ fn append_placeholder_references(
     kitty_images: &image41::kitty::KittyImageStore,
     palette: &ColorPalette,
 ) {
-    let mut colors = PlaceholderColors::new(palette);
-    for block in &screen.scrollback_blocks {
-        append_placeholder_references_from_rows(
-            referenced,
-            block.grid.rows.iter(),
-            kitty_images,
-            &mut colors,
-        );
+    if !kitty_images.has_virtual_placements() {
+        return;
     }
-    append_placeholder_references_from_rows(
-        referenced,
-        screen.grid.rows.iter(),
-        kitty_images,
-        &mut colors,
-    );
-}
-
-fn append_placeholder_references_from_rows<'a>(
-    referenced: &mut HashSet<u32>,
-    rows: impl Iterator<Item = &'a Row>,
-    kitty_images: &image41::kitty::KittyImageStore,
-    colors: &mut PlaceholderColors<'_>,
-) {
+    let mut scan = PlaceholderScan::new(screen, kitty_images, palette);
+    let rows = screen
+        .scrollback_blocks
+        .iter()
+        .flat_map(|block| block.grid.rows.iter())
+        .chain(screen.grid.rows.iter());
     for row in rows {
         if !row.may_have_kitty_placeholder {
             continue;
         }
-        let mut previous: Option<PlaceholderCell> = None;
-        for col in 0..row.cells.len() {
-            let Some(cell) = decode_placeholder_cell(row, col, previous.as_ref()) else {
-                previous = None;
-                continue;
-            };
-            if let Some(placement) = resolve_placeholder_image(kitty_images, &cell, colors) {
-                referenced.insert(placement.image_id);
-            }
-            previous = Some(cell);
-        }
+        let mut cached = row.kitty_placeholders.lock();
+        let summary = scan.row_summary(row, &mut cached, None);
+        referenced.extend(summary.references.iter().copied());
     }
 }
 
@@ -636,6 +615,9 @@ pub(super) fn virtual_placement_anchors(
     store: &image41::kitty::KittyImageStore,
     palette: &ColorPalette,
 ) -> VirtualAnchors {
+    if !store.has_virtual_placements() {
+        return VirtualAnchors::new();
+    }
     let wanted: HashSet<_> = screen
         .images
         .values()
@@ -649,17 +631,13 @@ pub(super) fn virtual_placement_anchors(
     }
 
     // A placeholder outside the viewport can still anchor a visible child.
+    let mut scan = PlaceholderScan::new(screen, store, palette);
     let (base, mut anchors) = if command_blocks_rendered_for_images(screen) {
-        completed_block_anchors(screen, cols, store, palette, &wanted)
+        completed_block_anchors(screen, cols, &mut scan, &wanted)
     } else {
         (0, VirtualAnchors::new())
     };
-    PlaceholderAnchorScan::new(cols, store, palette).collect_rows(
-        &mut anchors,
-        base,
-        &screen.grid.rows,
-        Some(&wanted),
-    );
+    scan.collect_anchors(&mut anchors, cols, base, &screen.grid.rows, Some(&wanted));
     anchors
 }
 
@@ -667,7 +645,7 @@ pub(super) fn virtual_placement_anchors(
 pub(crate) struct ArchivedKittyAnchors {
     revision: u64,
     cols: u32,
-    palette: ColorPalette,
+    palette: Arc<ColorPalette>,
     rendered_rows: usize,
     anchors: VirtualAnchors,
 }
@@ -675,28 +653,28 @@ pub(crate) struct ArchivedKittyAnchors {
 fn completed_block_anchors(
     screen: &Screen,
     cols: u32,
-    store: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
+    scan: &mut PlaceholderScan<'_>,
     wanted: &HashSet<VirtualParent>,
 ) -> (usize, VirtualAnchors) {
-    let revision = store.virtual_placement_revision();
+    let revision = scan.store.virtual_placement_revision();
     let mut cached = screen.archived_kitty_anchors.lock();
     if cached.as_ref().is_none_or(|cached| {
-        cached.revision != revision || cached.cols != cols || &cached.palette != palette
+        cached.revision != revision
+            || cached.cols != cols
+            || !Arc::ptr_eq(&cached.palette, &scan.palette)
     }) {
         // Completed grids change only on archival, eviction, resize or palette
         // remapping. Cache one origin per virtual placement, not per cell.
-        let mut scan = PlaceholderAnchorScan::new(cols, store, palette);
         let mut anchors = VirtualAnchors::new();
         let mut rendered_rows = 0;
         for block in &screen.scrollback_blocks {
-            scan.collect_rows(&mut anchors, rendered_rows, &block.grid.rows, None);
+            scan.collect_anchors(&mut anchors, cols, rendered_rows, &block.grid.rows, None);
             rendered_rows += screen::command_block_rendered_rows_len(block) + 1;
         }
         *cached = Some(ArchivedKittyAnchors {
             revision,
             cols,
-            palette: palette.clone(),
+            palette: scan.palette.clone(),
             rendered_rows,
             anchors,
         });
@@ -709,68 +687,134 @@ fn completed_block_anchors(
     (cached.rendered_rows, anchors)
 }
 
-struct PlaceholderAnchorScan<'a> {
+/// One entry per resolved placement or referenced image in a row. Origins
+/// are relative to the row, so whole-row scrolling can reuse this summary.
+#[derive(Debug)]
+pub(crate) struct KittyPlaceholderSummary {
+    revision: u64,
     cols: u32,
+    palette: Arc<ColorPalette>,
+    anchors: VirtualAnchors,
+    references: HashSet<u32>,
+}
+
+struct PlaceholderScan<'a> {
+    palette: Arc<ColorPalette>,
     store: &'a image41::kitty::KittyImageStore,
     colors: PlaceholderColors<'a>,
     resolved: PlaceholderLookup<'a>,
 }
 
-impl<'a> PlaceholderAnchorScan<'a> {
+impl<'a> PlaceholderScan<'a> {
     fn new(
-        cols: u32,
+        screen: &Screen,
         store: &'a image41::kitty::KittyImageStore,
         palette: &'a ColorPalette,
     ) -> Self {
+        let mut cached = screen.kitty_placeholder_palette.lock();
+        if cached.as_deref() != Some(palette) {
+            *cached = Some(Arc::new(palette.clone()));
+        }
         Self {
-            cols,
+            palette: cached.as_ref().unwrap().clone(),
             store,
             colors: PlaceholderColors::new(palette),
             resolved: PlaceholderLookup::default(),
         }
     }
 
-    fn collect_rows(
+    fn row_summary<'cache>(
+        &mut self,
+        row: &Row,
+        cached: &'cache mut Option<Box<KittyPlaceholderSummary>>,
+        cols: Option<u32>,
+    ) -> &'cache KittyPlaceholderSummary {
+        let revision = self.store.virtual_placement_revision();
+        if cached.as_ref().is_none_or(|summary| {
+            summary.revision != revision
+                || !Arc::ptr_eq(&summary.palette, &self.palette)
+                || cols.is_some_and(|cols| cols != summary.cols)
+        }) {
+            let cols = cols
+                .or(cached.as_ref().map(|summary| summary.cols))
+                .unwrap_or(row.len());
+            let mut anchors = VirtualAnchors::new();
+            let mut references = HashSet::new();
+            let mut previous = None;
+            let mut last_reference = None;
+            let mut last_anchor = None;
+            for col in 0..row.cells.len() {
+                let Some(cell) = decode_placeholder_cell(row, col, previous.as_ref()) else {
+                    previous = None;
+                    continue;
+                };
+                previous = Some(cell);
+                let Some(placement) = self.resolved.get(self.store, &cell, &mut self.colors) else {
+                    continue;
+                };
+                // Retained cells can protect image data even when they are
+                // clipped or their coordinates are outside the placement.
+                if last_reference.replace(placement.image_id) != Some(placement.image_id) {
+                    references.insert(placement.image_id);
+                }
+                if col >= cols as usize || !placeholder_in_placement(&cell, placement) {
+                    continue;
+                }
+                let parent = VirtualParent::from(placement);
+                let top = -i64::from(cell.row);
+                let left = col as i64 - i64::from(cell.col);
+                let candidate = (parent, top, left);
+                if last_anchor.replace(candidate) != Some(candidate) {
+                    merge_anchor(&mut anchors, parent, top, left);
+                }
+            }
+            *cached = Some(Box::new(KittyPlaceholderSummary {
+                revision,
+                cols,
+                palette: self.palette.clone(),
+                anchors,
+                references,
+            }));
+        }
+        cached.as_deref().unwrap()
+    }
+
+    fn collect_anchors(
         &mut self,
         anchors: &mut VirtualAnchors,
+        cols: u32,
         base: usize,
         rows: &VecDeque<Row>,
         wanted: Option<&HashSet<VirtualParent>>,
     ) {
-        for (row, cells) in rows.iter().enumerate() {
-            if !cells.may_have_kitty_placeholder {
+        for (index, row) in rows.iter().enumerate() {
+            if !row.may_have_kitty_placeholder {
                 continue;
             }
-            let mut previous = None;
-            visit_resolved_placeholders(
-                cells,
-                self.cols,
-                self.store,
-                &mut self.colors,
-                &mut self.resolved,
-                |col, cell, placement| {
-                    let parent = VirtualParent::from(placement);
-                    let top = (base + row) as i64 - i64::from(cell.row);
-                    let left = col as i64 - i64::from(cell.col);
-                    let candidate = (parent, top, left);
-                    // Contiguous cells of the same image often describe the
-                    // same origin.
-                    if previous.replace(candidate) == Some(candidate)
-                        || wanted.is_some_and(|wanted| !wanted.contains(&parent))
-                    {
-                        return;
-                    }
-                    anchors
-                        .entry(parent)
-                        .and_modify(|anchor| {
-                            anchor.0 = anchor.0.min(top);
-                            anchor.1 = anchor.1.min(left);
-                        })
-                        .or_insert((top, left));
-                },
-            );
+            let mut cached = row.kitty_placeholders.lock();
+            let summary = self.row_summary(row, &mut cached, Some(cols));
+            for (&parent, &(top, left)) in &summary.anchors {
+                if wanted.is_none_or(|wanted| wanted.contains(&parent)) {
+                    merge_anchor(anchors, parent, (base + index) as i64 + top, left);
+                }
+            }
         }
     }
+}
+
+fn merge_anchor(
+    anchors: &mut VirtualAnchors,
+    parent: VirtualParent,
+    top: i64,
+    left: i64,
+) {
+    anchors
+        .entry(parent)
+        .and_modify(|anchor| {
+            anchor.0 = anchor.0.min(top);
+            anchor.1 = anchor.1.min(left);
+        })
+        .or_insert((top, left));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -852,13 +896,20 @@ fn visit_resolved_placeholders<'a>(
             continue;
         };
         if let Some(placement) = resolved.get(store, &cell, colors)
-            && (placement.columns == 0 || cell.col < placement.columns)
-            && (placement.rows == 0 || cell.row < placement.rows)
+            && placeholder_in_placement(&cell, placement)
         {
             visit(col, &cell, placement);
         }
         previous = Some(cell);
     }
+}
+
+fn placeholder_in_placement(
+    cell: &PlaceholderCell,
+    placement: &image41::kitty::KittyVirtualPlacement,
+) -> bool {
+    (placement.columns == 0 || cell.col < placement.columns)
+        && (placement.rows == 0 || cell.row < placement.rows)
 }
 
 type PlaceholderIdentity = (u32, Option<u32>, u32);

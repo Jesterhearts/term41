@@ -96,7 +96,7 @@ impl OverlayPainter<'_> {
         }
     }
 
-    fn paint(
+    pub(super) fn paint(
         &mut self,
         overlay: Overlay,
         layout: &FrameLayout,

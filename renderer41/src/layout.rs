@@ -88,6 +88,19 @@ impl ClipRect {
 }
 
 impl FrameLayout {
+    pub fn image_origin(
+        &self,
+        image: &VisibleImage,
+    ) -> (f32, f32) {
+        (
+            image.screen_col as f32 * self.cell_w + self.gutter_px + image.cell_x_offset as f32,
+            image.screen_row as f32 * self.cell_h
+                + self.tab_bar_h
+                + self.block_y_offset
+                + image.cell_y_offset as f32,
+        )
+    }
+
     pub fn new(
         fonts: &font41::FontSystem,
         gutter: u32,

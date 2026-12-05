@@ -215,8 +215,10 @@ fn prune_recordings(directory: &Path) -> io::Result<()> {
 }
 
 fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
-    let file = File::options().read(true).write(true).open(path)?;
-    match file.try_lock() {
+    let file = File::open(path)?;
+    // A shared lock also conflicts with the recorder's exclusive lock, and
+    // works for completed recordings whose write permission has been removed.
+    match file.try_lock_shared() {
         Ok(()) => {
             let metadata = file.metadata()?;
             Ok(Some((
@@ -286,5 +288,36 @@ mod tests {
         assert!(!canceled.exists());
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(remaining, (false, true, true));
+    }
+
+    #[test]
+    fn read_only_recordings_use_their_actual_size() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-read-only-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let active = RecorderControl::prepare(directory.join("active.rec")).unwrap();
+        let mut read_only = Vec::new();
+        for index in 0..8 {
+            let path = directory.join(format!("{index}.rec"));
+            std::fs::write(&path, b"old").unwrap();
+            let mut permissions = path.metadata().unwrap().permissions();
+            read_only.push((path.clone(), permissions.clone()));
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&path, permissions).unwrap();
+            assert_eq!(completed_recording(&path).unwrap().unwrap().1, 3);
+        }
+        assert!(
+            completed_recording(&directory.join("active.rec"))
+                .unwrap()
+                .is_none()
+        );
+        drop(RecorderControl::prepare(directory.join("next.rec")).unwrap());
+        drop(active);
+        for (path, permissions) in read_only {
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

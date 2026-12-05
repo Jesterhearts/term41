@@ -156,6 +156,8 @@ pub struct Screen {
     pub(crate) scrollback_blocks: Vec<CommandBlock>,
     pub(crate) archived_kitty_anchors:
         parking_lot::Mutex<Option<crate::lifecycle_ops::ArchivedKittyAnchors>>,
+    pub(crate) kitty_placeholder_palette:
+        parking_lot::Mutex<Option<std::sync::Arc<crate::ColorPalette>>>,
     /// Rendered-document row number of the first row of the first retained
     /// command block.
     ///
@@ -291,6 +293,7 @@ impl Screen {
             },
             scrollback_blocks: Vec::new(),
             archived_kitty_anchors: parking_lot::Mutex::new(None),
+            kitty_placeholder_palette: parking_lot::Mutex::new(None),
             rendered_row_base: 0,
             active_command_block_started: false,
             cursor: Cursor::default(),

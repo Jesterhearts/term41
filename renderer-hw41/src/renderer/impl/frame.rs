@@ -245,12 +245,7 @@ pub(super) fn build_image_geometry(
             None => continue,
         };
 
-        let base_x =
-            vis.screen_col as f32 * layout.cell_w + layout.gutter_px + vis.cell_x_offset as f32;
-        let base_y = vis.screen_row as f32 * layout.cell_h
-            + layout.tab_bar_h
-            + layout.block_y_offset
-            + vis.cell_y_offset as f32;
+        let (base_x, base_y) = layout.image_origin(vis);
         let scale_x = vis.display_width as f32 / width as f32;
         let scale_y = vis.display_height as f32 / height as f32;
 
@@ -339,6 +334,7 @@ pub(super) fn build_render_geometry(
     tabs: &[TabBarEntry],
     new_tab_text: SmolStr,
     controls: &WindowControls,
+    visible_images: &[VisibleImage],
     gutter_popup: Option<&GutterPopup>,
     recording_popup: Option<&RecordingPopup>,
     permission_modal: Option<&PermissionModal>,
@@ -557,6 +553,30 @@ pub(super) fn build_render_geometry(
             tooltip,
             layout.tab_bar_h,
             &card_style,
+            &mut geometry.top_overlay_bg_vertices,
+            &mut geometry.top_overlay_bg_indices,
+            &mut geometry.top_overlay_fg,
+        );
+    }
+
+    if !suspend_terminal_area
+        && !snap.search_active
+        && command_editor
+            .is_none_or(|editor| editor.completion.is_none() && editor.candidates.is_empty())
+        && let Some(pointer) = controls.image_hover_pointer
+        && let Some(tooltip) = renderer41::overlay::image_tooltip(
+            visible_images,
+            pointer,
+            layout,
+            &card_style,
+            surface_size,
+        )
+    {
+        render_overlay(
+            renderer,
+            font_system,
+            tooltip,
+            layout,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,

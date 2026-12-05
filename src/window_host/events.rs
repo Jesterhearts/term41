@@ -395,6 +395,7 @@ impl WindowHost {
                 sync_window_visibility(self);
                 if !f {
                     update_hovered_tab_bar_button(&self.render, None);
+                    self.render.input_state.lock().image_hover_pointer = None;
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     self.keyboard.forwarded_keys.clear();
                     if !x11_tab_drag_has_pointer_grab(self) {
@@ -471,6 +472,7 @@ impl WindowHost {
 
             WindowEvent::CursorLeft { .. } => {
                 update_hovered_tab_bar_button(&self.render, None);
+                self.render.input_state.lock().image_hover_pointer = None;
                 notify_interaction_changed(
                     &self.input,
                     &mut self.render,

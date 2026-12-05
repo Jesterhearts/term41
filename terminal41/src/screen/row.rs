@@ -110,12 +110,22 @@ pub struct Row {
     /// Conservative hint for locating Kitty placeholders in retained rows.
     /// Partial edits may remove the last placeholder without clearing this.
     pub(crate) may_have_kitty_placeholder: bool,
+    pub(crate) kitty_placeholders:
+        parking_lot::Mutex<Option<Box<crate::lifecycle_ops::KittyPlaceholderSummary>>>,
     /// Sorted, non-overlapping block slices. Only the anchor row stores
     /// the block's text in `cells`, so text extraction emits it once.
     pub(crate) sized_text: Vec<TextSlice>,
 }
 
 impl Row {
+    /// Invalidate before editing the text, foreground, or underline color.
+    #[inline]
+    pub(crate) fn invalidate_kitty_placeholders(&mut self) {
+        if self.may_have_kitty_placeholder {
+            *self.kitty_placeholders.get_mut() = None;
+        }
+    }
+
     pub fn sized_text(&self) -> &[TextSlice] {
         &self.sized_text
     }
@@ -233,6 +243,7 @@ impl Row {
             wrap_end: None,
             has_wide_cells: false,
             may_have_kitty_placeholder: false,
+            kitty_placeholders: parking_lot::Mutex::new(None),
         }
     }
 
@@ -300,6 +311,7 @@ impl Row {
         bg_source: ColorSource,
     ) {
         let new_len = new_len as usize;
+        self.invalidate_kitty_placeholders();
         self.cells.resize(new_len, blank_cell());
         self.fg.resize(new_len, fg);
         self.fg_index.resize(new_len, fg_source);
@@ -316,6 +328,7 @@ impl Row {
         new_len: u32,
     ) {
         let new_len = new_len as usize;
+        self.invalidate_kitty_placeholders();
         self.cells.truncate(new_len);
         self.fg.truncate(new_len);
         self.fg_index.truncate(new_len);
@@ -411,6 +424,7 @@ impl Row {
         bg: Srgb<u8>,
         bg_source: ColorSource,
     ) {
+        self.invalidate_kitty_placeholders();
         self.cells[range.clone()].fill(blank_cell());
         self.fg[range.clone()].fill(fg);
         self.fg_index[range.clone()].fill(fg_source);
@@ -433,6 +447,7 @@ impl Row {
         bg_source: ColorSource,
     ) {
         let range = self.expand_grapheme_erase_range(range);
+        self.invalidate_kitty_placeholders();
         for i in range {
             if !self.attrs[i].contains(CellAttrs::PROTECTED) {
                 self.cells[i] = blank_cell();
@@ -527,6 +542,7 @@ impl Row {
     ) where
         R: RangeBounds<usize> + Clone,
     {
+        self.invalidate_kitty_placeholders();
         // SmolStr isn't Copy, so copy_within isn't available - use a manual
         // forward/backward clone loop to handle overlapping ranges.
         let (start, end) = range_bounds(src.clone(), self.cells.len());
@@ -571,6 +587,7 @@ impl Row {
         src: std::ops::Range<usize>,
         dest_offset: usize,
     ) {
+        self.invalidate_kitty_placeholders();
         let dest = dest_offset..dest_offset + src.len();
         self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
         self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
@@ -626,6 +643,7 @@ impl Row {
             wrap_end: None,
             has_wide_cells: cells_contain_wide(&self.cells[left..right_excl]),
             may_have_kitty_placeholder: self.may_have_kitty_placeholder,
+            kitty_placeholders: parking_lot::Mutex::new(None),
         }
     }
 
@@ -642,6 +660,7 @@ impl Row {
         if copy_len == 0 {
             return;
         }
+        self.invalidate_kitty_placeholders();
         self.cells[dst_start..dst_start + copy_len].clone_from_slice(&snap.cells[..copy_len]);
         self.fg[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg[..copy_len]);
         self.fg_index[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg_index[..copy_len]);

@@ -252,6 +252,7 @@ pub(crate) struct InputState {
     pub(crate) cell_height: u32,
     pub(crate) gutter_width: u32,
     pub(crate) hovered_tab_bar_button: Option<renderer::TabBarHover>,
+    pub(crate) image_hover_pointer: Option<(f32, f32)>,
     pub(crate) tab_context_menu: Option<TabContextMenu>,
     pub(crate) gutter_popup: Option<renderer::GutterPopup>,
     pub(crate) recording_popup: Option<RecordingPopupView>,
@@ -293,6 +294,7 @@ impl InputState {
                 text: toast.text.clone(),
             }),
             preedit: self.preedit.clone(),
+            image_hover_pointer: self.tooltip_pointer(),
         }
     }
 
@@ -301,16 +303,28 @@ impl InputState {
             return None;
         }
         self.hovered_tab_bar_button.filter(|hover| {
-            !matches!(hover, renderer::TabBarHover::Tab(_))
-                || (self.tab_context_menu.is_none()
-                    && self.gutter_popup.is_none()
-                    && self.recording_popup.is_none()
-                    && self.permission_modal.is_none()
-                    && self.command_palette.is_none()
-                    && self.window_picker.is_none()
-                    && self.history_confirmation.is_none()
-                    && self.history_deletion.is_none())
+            !matches!(hover, renderer::TabBarHover::Tab(_)) || !self.popups_cover_terminal()
         })
+    }
+
+    fn tooltip_pointer(&self) -> Option<(f32, f32)> {
+        self.image_hover_pointer.filter(|_| {
+            self.tab_drag.is_none()
+                && self.tab_drop_slot.is_none()
+                && self.preedit.is_none()
+                && !self.popups_cover_terminal()
+        })
+    }
+
+    fn popups_cover_terminal(&self) -> bool {
+        self.tab_context_menu.is_some()
+            || self.gutter_popup.is_some()
+            || self.recording_popup.is_some()
+            || self.permission_modal.is_some()
+            || self.command_palette.is_some()
+            || self.window_picker.is_some()
+            || self.history_confirmation.is_some()
+            || self.history_deletion.is_some()
     }
 }
 
@@ -565,7 +579,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modal_suppresses_tab_tooltips_but_not_window_button_hover() {
+    fn modal_suppresses_tooltips_but_not_window_button_hover() {
         let mut state = InputState {
             keybindings: Keybindings::default(),
             command_editor_config: CommandEditorConfig::default(),
@@ -578,6 +592,7 @@ mod tests {
             cell_height: 20,
             gutter_width: 0,
             hovered_tab_bar_button: Some(renderer::TabBarHover::Tab(0)),
+            image_hover_pointer: Some((12.0, 40.0)),
             tab_context_menu: None,
             gutter_popup: None,
             recording_popup: None,
@@ -591,9 +606,11 @@ mod tests {
             pending_bell: None,
         };
         assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Tab(0)));
+        assert_eq!(state.overlays().image_hover_pointer, Some((12.0, 40.0)));
 
         state.recording_popup = Some(RecordingPopupView { lines: vec![] });
         assert_eq!(state.tab_bar_hover(), None);
+        assert_eq!(state.overlays().image_hover_pointer, None);
         state.hovered_tab_bar_button = Some(renderer::TabBarHover::Close);
         assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Close));
 
@@ -605,5 +622,12 @@ mod tests {
             hovered: None,
         });
         assert_eq!(state.tab_bar_hover(), None);
+
+        state.permission_modal = None;
+        state.preedit = Some(PreeditState {
+            text: "abc".into(),
+            cursor: None,
+        });
+        assert_eq!(state.overlays().image_hover_pointer, None);
     }
 }

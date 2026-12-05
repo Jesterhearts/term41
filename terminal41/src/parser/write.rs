@@ -491,6 +491,7 @@ fn extend_grapheme(
         grapheme_width(&combined, row.attrs[col], widths).max(old_width)
     };
     if width == old_width || (col + width > cols && (!can_wrap || width > cols)) {
+        row.invalidate_kitty_placeholders();
         row.cells[col] = combined.clone();
         width = old_width;
     } else {
@@ -505,6 +506,7 @@ fn extend_grapheme(
             link: row.links[col],
         };
         if col + width > cols {
+            row.invalidate_kitty_placeholders();
             row.cells[col..end].fill_with(blank_cell);
             let Some(fitted_width) = fit_char_to_target(screen, viewport, target, width) else {
                 return false;
@@ -972,6 +974,7 @@ fn fill_row_style(
     width: usize,
     style: CellStyle,
 ) {
+    row.invalidate_kitty_placeholders();
     row.fg[col..col + width].fill(style.fg);
     row.fg_index[col..col + width].fill(style.fg_index);
     row.bg[col..col + width].fill(style.bg);
@@ -1368,6 +1371,7 @@ fn try_extend_row_cell(
         return None;
     }
 
+    row.invalidate_kitty_placeholders();
     row.cells[col] = combined.clone();
     if combined.width() > 1 {
         row.has_wide_cells = true;

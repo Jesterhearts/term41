@@ -169,6 +169,7 @@ fn remap_row_palette_colors(
     remap: &PaletteColorRemap,
     status_line: bool,
 ) {
+    row.invalidate_kitty_placeholders();
     for (color, index) in row.fg.iter_mut().zip(&row.fg_index) {
         *color = if status_line {
             remap.status_fg(*color, *index)

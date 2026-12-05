@@ -99,7 +99,13 @@ pub(crate) fn handle_cursor_moved(
     over_another_bar: bool,
 ) {
     host.mouse.pos = (x, y);
-    let tab_drag = host.render.input_state.lock().tab_drag;
+    let (tab_drag, pointer_moved) = {
+        let mut state = host.render.input_state.lock();
+        let pointer = Some((x as f32, y as f32));
+        let pointer_moved = state.image_hover_pointer != pointer;
+        state.image_hover_pointer = pointer;
+        (state.tab_drag, pointer_moved)
+    };
     let hovered_button = if tab_drag.is_none() {
         tab_bar_hover_at(&host.mouse, &host.render, &host.metrics)
     } else {
@@ -193,6 +199,14 @@ pub(crate) fn handle_cursor_moved(
     {
         let motion_position = mouse_motion_position_key(host, pos);
         if host.mouse.last_motion_position == Some(motion_position) {
+            if pointer_moved {
+                notify_interaction_changed(
+                    &host.input,
+                    &mut host.render,
+                    &host.startup,
+                    host.window.as_ref(),
+                );
+            }
             return;
         }
         host.mouse.last_motion_position = Some(motion_position);

@@ -95,9 +95,11 @@ pub(crate) fn finish_recording_start(
     {
         return;
     }
-    if let Err(error) = prepared.and_then(|prepared| target.recorder.start(prepared)) {
-        super::show_toast(host, format!("Could not start output recording: {error}"));
-    }
+    let message = match prepared.and_then(|prepared| target.recorder.start(prepared)) {
+        Ok(()) => "Output recording started".to_owned(),
+        Err(error) => format!("Could not start output recording: {error}"),
+    };
+    super::show_toast(host, message);
 }
 
 pub(crate) fn show_recording_completed_popup(

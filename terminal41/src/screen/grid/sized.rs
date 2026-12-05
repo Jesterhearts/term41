@@ -124,6 +124,7 @@ pub(crate) fn extend_text(
         return Some((slice.text.clone(), width));
     }
     let text = SmolStr::from(format!("{}{suffix}", slice.text));
+    grid.rows[top].invalidate_kitty_placeholders();
     grid.rows[top].cells[col] = text.clone();
     for row in grid.rows.range_mut(top..top + height) {
         let slice = row

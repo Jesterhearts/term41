@@ -337,8 +337,8 @@ transfer. Each tab retains up to 128 MiB of decoded pixels across inline placeme
 Sixel, iTerm2, and Kitty images without an ID. The limit includes all animation frames and images in
 scrollback. The terminal refuses new placements that would exceed this limit. Set these limits in
 `[security.limits]`. Inline animations can contain at most 4,096 frames, and placements are limited
-to 4,096 cells and 32,768 pixels per axis. An iTerm2 inline image's `name` is retained as placement
-metadata. It is not used as a local path.
+to 4,096 cells and 32,768 pixels per axis. Hover over a named iTerm2 inline image to see its `name`
+in a tooltip. term41 does not use the name as a local path.
 
 ### Input, Selection, and Shell Integration
 
@@ -350,9 +350,10 @@ metadata. It is not used as a local path.
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
 
-Saved output recordings use the term41 cache directory. Each recording is limited to 128 MiB.
-Starting a recording removes the oldest completed recordings as needed to stay within 1 GiB and 64
-files. Active recordings reserve up to 128 MiB each and are never removed by this cleanup.
+term41 shows a notification when output recording starts. Saved recordings use the term41 cache
+directory. Each recording is limited to 128 MiB. Starting a recording removes the oldest completed
+recordings as needed to stay within 1 GiB and 64 files. Active recordings reserve up to 128 MiB each
+and are never removed by this cleanup.
 
 </details>
 

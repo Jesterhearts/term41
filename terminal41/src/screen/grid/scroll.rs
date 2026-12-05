@@ -199,6 +199,7 @@ pub(crate) fn scroll_up_in_rect(
         let underline_index = grid.rows[src].underline_index[l..r].to_vec();
         let links = grid.rows[src].links[l..r].to_vec();
 
+        grid.rows[row].invalidate_kitty_placeholders();
         grid.rows[row].cells[l..r].clone_from_slice(&cells);
         grid.rows[row].has_wide_cells |= has_wide_cells;
         grid.rows[row].may_have_kitty_placeholder |= may_have_kitty_placeholder;
@@ -258,6 +259,7 @@ pub(crate) fn scroll_down_in_rect(
         let underline_index = grid.rows[src].underline_index[l..r].to_vec();
         let links = grid.rows[src].links[l..r].to_vec();
 
+        grid.rows[row].invalidate_kitty_placeholders();
         grid.rows[row].cells[l..r].clone_from_slice(&cells);
         grid.rows[row].has_wide_cells |= has_wide_cells;
         grid.rows[row].may_have_kitty_placeholder |= may_have_kitty_placeholder;

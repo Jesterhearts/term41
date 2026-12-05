@@ -762,6 +762,10 @@ impl KittyImageStore {
         self.virtual_placement_revision
     }
 
+    pub fn has_virtual_placements(&self) -> bool {
+        !self.virtual_placements.is_empty()
+    }
+
     fn mark_virtual_placements_changed(&mut self) {
         use std::sync::atomic::AtomicU64;
         use std::sync::atomic::Ordering;

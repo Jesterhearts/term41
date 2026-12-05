@@ -9,6 +9,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
 
 const BASH_HOOK: &str = r#"
 if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
@@ -594,7 +596,7 @@ pub fn install_shell_hooks_with_environment(
     lock.lock()?;
     hooks.temp_lock = Some(lock);
     static PRUNE: std::sync::Once = std::sync::Once::new();
-    PRUNE.call_once(|| prune_hook_directories(temp_dir));
+    PRUNE.call_once(|| prune_hook_directories(temp_dir, SystemTime::now()));
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
     use std::fmt::Write;
@@ -665,7 +667,10 @@ fn create_temp_dir() -> io::Result<PathBuf> {
     ))
 }
 
-fn prune_hook_directories(current: &Path) {
+fn prune_hook_directories(
+    current: &Path,
+    now: SystemTime,
+) {
     let Some(parent) = current.parent() else {
         return;
     };
@@ -678,6 +683,7 @@ fn prune_hook_directories(current: &Path) {
     let Ok(owner) = current.metadata().map(|metadata| metadata.uid()) else {
         return;
     };
+    let mut lockless = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some((pid, id)) = name
@@ -687,7 +693,10 @@ fn prune_hook_directories(current: &Path) {
         else {
             continue;
         };
-        if pid.parse::<u32>().is_err() || id.parse::<u64>().is_err() {
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || id.parse::<u64>().is_err() {
             continue;
         }
         let Ok(metadata) = entry.path().symlink_metadata() else {
@@ -700,22 +709,70 @@ fn prune_hook_directories(current: &Path) {
         if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
             continue;
         }
-        let lock_path = entry.path().join(".owner.lock");
-        // Give another process time to take its lock after creating the file.
-        let stale = lock_path.symlink_metadata().is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata
-                    .modified()
-                    .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age.as_secs() >= 60))
-        });
-        if stale
-            && let Ok(lock) = fs::File::options().read(true).write(true).open(lock_path)
-            && lock.try_lock().is_ok()
-        {
-            drop(lock);
-            let _ = fs::remove_dir_all(entry.path());
+        let path = entry.path();
+        let lock_path = path.join(".owner.lock");
+        match lock_path.symlink_metadata() {
+            // Give another process time to take its lock after creating the
+            // file.
+            Ok(metadata) if metadata.is_file() && old_enough_to_prune(&metadata, now) => {
+                if let Ok(lock) = fs::File::options().read(true).write(true).open(lock_path)
+                    && lock.try_lock().is_ok()
+                {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && old_enough_to_prune(&metadata, now) =>
+            {
+                // Older versions did not create locks. Preserve their files
+                // for as long as the process named in the directory is alive.
+                lockless.push((sysinfo::Pid::from_u32(pid), path));
+            }
+            _ => {}
         }
     }
+    prune_lockless_hook_directories(lockless);
+}
+
+fn prune_lockless_hook_directories(directories: Vec<(sysinfo::Pid, PathBuf)>) {
+    if directories.is_empty() {
+        return;
+    }
+    let Ok(mut processes) = sysinfo::System::new() else {
+        return;
+    };
+    let current_pid = sysinfo::Pid::from_u32(std::process::id());
+    let pids: Vec<_> = directories
+        .iter()
+        .map(|(pid, _)| *pid)
+        .chain(std::iter::once(current_pid))
+        .collect();
+    processes.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&pids),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    // If even this process is missing, the process list cannot establish
+    // that the owners of the directories have exited.
+    if processes.process(current_pid).is_none() {
+        return;
+    }
+    for (pid, path) in directories {
+        if processes.process(pid).is_none() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn old_enough_to_prune(
+    metadata: &fs::Metadata,
+    now: SystemTime,
+) -> bool {
+    metadata.modified().is_ok_and(|modified| {
+        now.duration_since(modified)
+            .is_ok_and(|age| age >= Duration::from_secs(60))
+    })
 }
 
 fn install_bash_hooks(
@@ -908,11 +965,20 @@ mod tests {
         active_lock.lock().unwrap();
         drop(write_old_lock(&stale));
 
-        prune_hook_directories(&current);
-        let remaining = (active.exists(), stale.exists());
+        let legacy_active = root.join(format!("term41-hooks-{}-1", std::process::id()));
+        let legacy_stale = root.join("term41-hooks-2147483647-0");
+        for path in [&legacy_active, &legacy_stale] {
+            builder.create(path).unwrap();
+        }
+
+        let now = SystemTime::now();
+        prune_hook_directories(&current, now);
+        assert!(legacy_stale.exists());
+        prune_hook_directories(&current, now + Duration::from_secs(60));
+        let remaining = [active, stale, legacy_active, legacy_stale].map(|path| path.exists());
         drop(active_lock);
         fs::remove_dir_all(root).unwrap();
-        assert_eq!(remaining, (true, false));
+        assert_eq!(remaining, [true, false, true, false]);
     }
 
     #[test]

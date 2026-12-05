@@ -274,6 +274,7 @@ fn shrink(
                     sized_text: grid.rows[row].sized_text.split_off(first_slice),
                     has_wide_cells,
                     may_have_kitty_placeholder: grid.rows[row].may_have_kitty_placeholder,
+                    kitty_placeholders: parking_lot::Mutex::new(None),
                 };
                 shift_sized_text_left(&mut overflow, split);
                 move_markers_after_split(&mut grid.rows[row], &mut overflow, split as u32);

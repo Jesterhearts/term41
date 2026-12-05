@@ -138,6 +138,7 @@ use vertices::push_rect;
 
 /// CSD window control state passed to the renderer each frame.
 pub struct WindowControls {
+    pub image_hover_pointer: Option<(f32, f32)>,
     /// Which tab or button the mouse is hovering, if any.
     pub hovered: Option<TabBarHover>,
     /// Whether the window is currently maximized (affects the maximize icon).
@@ -853,6 +854,7 @@ impl Renderer {
             tabs,
             new_tab_text,
             controls,
+            visible_images,
             gutter_popup,
             recording_popup,
             permission_modal,

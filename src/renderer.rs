@@ -1243,6 +1243,7 @@ impl RenderHost {
         };
         let controls = WindowControls {
             hovered: hovered_button,
+            image_hover_pointer: overlays.image_hover_pointer,
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
             tab_menu: tab_context_menu.as_ref().map(|m| (m.x, m.hovered_item)),
         };

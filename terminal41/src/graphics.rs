@@ -2049,11 +2049,34 @@ mod tests {
     }
 
     #[test]
+    fn virtual_kitty_anchor_resolution_tracks_palette_changes() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,H=2,q=2;AP8A/w==\x1b\\");
+        term.process("\x1b[38;2;0;215;135m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        let child_is_visible = |term: &TestTerm| {
+            visible_images(term)
+                .iter()
+                .any(|image| image.kitty_image_id == Some(8))
+        };
+        assert!(child_is_visible(&term));
+        term.process(b"\x1b]4;42;rgb:01/02/03\x07");
+        assert!(!child_is_visible(&term));
+        term.process(b"\x1b]104;42\x07");
+        assert!(child_is_visible(&term));
+    }
+
+    #[test]
     fn virtual_kitty_children_follow_a_placeholder_copied_to_another_row() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,H=2,q=2;AP8A/w==\x1b\\");
         term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        assert!(
+            visible_images(&term)
+                .iter()
+                .any(|image| image.kitty_image_id == Some(8))
+        );
         term.process(b"\x1b[1;1;1;1;1;3;4;1$v\x1b[1;1H\x1b[2K");
 
         let child = visible_images(&term)
@@ -2074,6 +2097,11 @@ mod tests {
             term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
             assert_eq!(term.active.left_margin, 1);
             assert_eq!(term.active.right_margin, 9);
+            assert!(
+                visible_images(&term)
+                    .iter()
+                    .any(|image| image.kitty_image_id == Some(8))
+            );
             term.process(format!("\x1b[1;2H\x1b[2{edit}").as_bytes());
 
             let child = visible_images(&term)
@@ -2265,6 +2293,14 @@ mod tests {
         term.process(&kitty_virtual_rgba(1, &[255, 0, 0, 255, 0, 0, 255, 255]));
         term.process(kitty_placeholder(1).as_bytes());
         assert_eq!(visible_images(&term).len(), 1);
+        assert!(
+            crate::lifecycle_ops::referenced_kitty_image_ids(
+                term.active(),
+                term.kitty_images(),
+                term.palette()
+            )
+            .contains(&1)
+        );
 
         term.process(b"\r \r");
         term.process(&kitty_virtual_rgba(2, &[0, 255, 0, 255, 0, 255, 0, 255]));
