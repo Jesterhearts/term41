@@ -22,6 +22,21 @@ pub(crate) fn ctrl_byte(c: &str) -> Option<u8> {
     }
 }
 
+pub(crate) fn latin_shortcut_letter(
+    key: &Key,
+    physical: PhysicalKey,
+) -> Option<char> {
+    let Key::Character(text) = key else {
+        return None;
+    };
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch.is_ascii() || !ch.is_alphabetic() {
+        return None;
+    }
+    char::from_u32(kitty_base_layout_code(physical)?).filter(char::is_ascii_alphabetic)
+}
+
 fn kitty_modifier_bits(mods: ModifiersState) -> u8 {
     let mut b = 0;
     if mods.shift_key() {

@@ -38,8 +38,8 @@ pub(super) fn shell_edit_bytes(
         .sum::<usize>();
     let removed = &before[prefix..before.len() - suffix];
     let inserted = &after[prefix..after.len() - suffix];
-    if !bracketed_paste && inserted.contains(['\n', '\t']) {
-        return Err("multi-line and tab insertion require shell bracketed paste support");
+    if inserted.contains(['\n', '\t']) {
+        return Err("the command editor accepts single-line text without literal tabs");
     }
     let mut bytes = Vec::new();
     move_cursor(&mut bytes, before, before_cursor, prefix, app_cursor);
@@ -114,10 +114,7 @@ mod tests {
 
     #[test]
     fn multiline_paste_is_never_submitted_by_an_edit() {
-        assert_eq!(
-            shell_edit_bytes("", 0, "echo one\necho two", 17, true, false).unwrap(),
-            b"\x1b[200~echo one\necho two\x1b[201~"
-        );
+        assert!(shell_edit_bytes("", 0, "echo one\necho two", 17, true, false).is_err());
         assert!(shell_edit_bytes("", 0, "a\nb", 3, false, false).is_err());
         assert!(shell_edit_bytes("", 0, "\x1b[201~oops", 10, true, false).is_err());
     }

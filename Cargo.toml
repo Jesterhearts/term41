@@ -96,6 +96,7 @@ getrandom                      = "0.4.3"
 harfrust                       = "0.16.1"
 history41.workspace            = true
 hooks41.workspace              = true
+image41.workspace              = true
 infer.workspace                = true
 log.workspace                  = true
 mlua                           = { version = "0.12.3", default-features = false, features = ["lua54", "vendored"] }

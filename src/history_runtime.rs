@@ -1,10 +1,7 @@
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
-use std::thread::Thread;
-use std::time::Duration;
 
 use config41::CommandEditorConfig;
 use history41::HistoryRetention;
@@ -12,44 +9,39 @@ use history41::HistoryStore;
 use history41::StoreCommandRequest;
 
 const HISTORY_WRITE_QUEUE_SIZE: usize = 1024;
-const HISTORY_WRITER_IDLE_POLL: Duration = Duration::from_millis(250);
 const GLOBAL_HISTORY_RETENTION_MULTIPLIER: usize = 20;
 
 pub(crate) struct HistoryWriter {
-    tx: Option<cueue::Writer<StoreCommandRequest>>,
-    thread: Arc<OnceLock<Thread>>,
+    tx: Option<mpsc::SyncSender<HistoryJob>>,
     join_handle: Option<JoinHandle<()>>,
     dropped_writes: u64,
 }
+
+type HistoryJob = Box<dyn FnOnce(Option<&HistoryStore>) + Send>;
 
 impl HistoryWriter {
     pub(crate) fn enqueue(
         &mut self,
         request: StoreCommandRequest,
     ) {
-        let Some(tx) = self.tx.as_mut() else {
+        if !self.submit(move |store| {
+            if let Some(store) = store
+                && let Err(error) = history41::store_command(store, request)
+            {
+                warn!("persistent command history write failed: {error}");
+            }
+        }) {
             self.record_drop();
-            return;
-        };
-        if tx.push(request).is_err() {
-            self.record_drop();
-            return;
-        }
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
         }
     }
 
-    pub(crate) fn finish(mut self) {
-        self.tx.take();
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
-        }
-        if let Some(handle) = self.join_handle.take()
-            && let Err(error) = handle.join()
-        {
-            debug!("persistent command history writer join failed: {error:?}");
-        }
+    pub(crate) fn submit(
+        &self,
+        job: impl FnOnce(Option<&HistoryStore>) + Send + 'static,
+    ) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(Box::new(job)).is_ok())
     }
 
     fn record_drop(&mut self) {
@@ -66,9 +58,6 @@ impl HistoryWriter {
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
-        }
         if let Some(handle) = self.join_handle.take()
             && let Err(error) = handle.join()
         {
@@ -77,23 +66,24 @@ impl Drop for HistoryWriter {
     }
 }
 
-pub(crate) fn spawn_history_writer(store: HistoryStore) -> Option<HistoryWriter> {
-    let (tx, rx) = match cueue::cueue::<StoreCommandRequest>(HISTORY_WRITE_QUEUE_SIZE) {
-        Ok(queue) => queue,
-        Err(error) => {
-            warn!("persistent command history: failed to create write queue: {error}");
-            return None;
-        }
-    };
-    let thread = Arc::new(OnceLock::new());
-    let writer_thread = thread.clone();
+pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
+    let (tx, rx) = mpsc::sync_channel::<HistoryJob>(HISTORY_WRITE_QUEUE_SIZE);
     let join_handle = thread::Builder::new()
         .name("history-writer".into())
         .spawn(move || {
-            writer_thread
-                .set(thread::current())
-                .expect("set history writer thread handle");
-            run_history_writer(store, rx);
+            let store = match history41::open(&path) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    warn!(
+                        "persistent command history: failed to open {}: {error}",
+                        path.display()
+                    );
+                    None
+                }
+            };
+            while let Ok(job) = rx.recv() {
+                job(store.as_ref());
+            }
         })
         .map_err(|error| {
             warn!("persistent command history: failed to spawn writer thread: {error}");
@@ -102,7 +92,6 @@ pub(crate) fn spawn_history_writer(store: HistoryStore) -> Option<HistoryWriter>
         .ok()?;
     Some(HistoryWriter {
         tx: Some(tx),
-        thread,
         join_handle: Some(join_handle),
         dropped_writes: 0,
     })
@@ -126,33 +115,6 @@ pub(crate) fn store_request(
             max_global_entries: global_retention_limit(config.max_persistent_history_per_dir),
         },
         ignore_leading_space: true,
-    }
-}
-
-fn run_history_writer(
-    store: HistoryStore,
-    mut rx: cueue::Reader<StoreCommandRequest>,
-) {
-    loop {
-        drain_history_writes(&store, &mut rx);
-        if rx.is_abandoned() {
-            drain_history_writes(&store, &mut rx);
-            break;
-        }
-        thread::park_timeout(HISTORY_WRITER_IDLE_POLL);
-    }
-}
-
-fn drain_history_writes(
-    store: &HistoryStore,
-    rx: &mut cueue::Reader<StoreCommandRequest>,
-) {
-    let requests = rx.read_chunk().to_vec();
-    rx.commit();
-    for request in requests {
-        if let Err(error) = history41::store_command(store, request) {
-            warn!("persistent command history write failed: {error}");
-        }
     }
 }
 

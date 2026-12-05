@@ -17,7 +17,6 @@ use std::thread;
 use std::time::Instant;
 
 use font41::FontSystem;
-use history41::HistoryStore;
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -31,7 +30,6 @@ use winit::window::WindowId;
 use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::command_catalog::CommandCatalog;
-use crate::history_runtime;
 use crate::history_runtime::HistoryWriter;
 use crate::instance::Launch;
 use crate::instance::LaunchId;
@@ -67,14 +65,12 @@ mod tab_preview;
 #[cfg(target_os = "linux")]
 mod wayland_tab_drag;
 
-const EVENT_QUEUE_SIZE: usize = 4096;
-
 pub(crate) enum AppEvent {
     Launch(LaunchId, Launch),
     Window(WindowAddress, WindowMessage),
     Tab(TabId, TabMessage),
     ConfigChanged,
-    LogToast(String),
+    LogToast,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,7 +136,6 @@ struct AppHost {
     last_focused: Option<WindowId>,
     initial_command: Option<Option<Vec<String>>>,
     start_time: Instant,
-    history_store: Option<HistoryStore>,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     exit_status: ExitCode,
 }
@@ -168,20 +163,6 @@ pub(crate) fn run(
         let _ = config_proxy.send_event(AppEvent::ConfigChanged);
     });
 
-    let history_store =
-        history_runtime::history_db_path().and_then(|path| match history41::open(&path) {
-            Ok(store) => Some(store),
-            Err(error) => {
-                warn!(
-                    "persistent command history: failed to open {}: {error}",
-                    path.display()
-                );
-                None
-            }
-        });
-    let history_writer = history_store
-        .clone()
-        .and_then(history_runtime::spawn_history_writer);
     let mut host = AppHost {
         server,
         proxy,
@@ -197,8 +178,7 @@ pub(crate) fn run(
         last_focused: None,
         initial_command: Some(command),
         start_time,
-        history_store,
-        history_writer: Rc::new(RefCell::new(history_writer)),
+        history_writer: Rc::new(RefCell::new(None)),
         exit_status: ExitCode::SUCCESS,
     };
     event_loop.run_app(&mut host).expect("run event loop");
@@ -243,7 +223,7 @@ impl AppHost {
             proxy: self.proxy.clone(),
         };
 
-        let (event_tx, event_rx) = cueue::cueue::<RenderEvent>(EVENT_QUEUE_SIZE)?;
+        let (event_tx, event_rx) = mpsc::channel::<RenderEvent>();
         let (startup_release_tx, startup_release_rx) = mpsc::sync_channel(1);
         let (transfer_tx, transfer_rx) = mpsc::channel();
         let config_reload = Arc::new(AtomicBool::new(false));
@@ -318,12 +298,15 @@ impl AppHost {
                 launch_environment: environment.clone(),
             },
             command: CommandRuntime {
-                catalog: CommandCatalog::from_config(&config.command_editor),
-                history_store: self.history_store.clone(),
+                catalog: CommandCatalog::default(),
+                catalog_updated: None,
+                catalog_loading: false,
                 history_writer: self.history_writer.clone(),
                 shell_history_entries: Vec::new(),
-                shell_history_loaded: false,
-                shell_history_enabled: config.command_editor.deep_history_integration,
+                shell_history_limit: None,
+                shell_history_loading: false,
+                recent_history: None,
+                recent_history_loading: false,
             },
             render: RenderRuntime {
                 input_state: input_state.clone(),
@@ -345,7 +328,7 @@ impl AppHost {
                 history_confirmation: None,
                 queued_permission_requests: VecDeque::new(),
                 next_recording_popup_token: 1,
-                next_toast_token: 1,
+                toast_deadline: None,
             },
         };
         if let Some(start_terminal) = start_terminal {
@@ -625,7 +608,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     unpark_thread_if_started(&host.render.thread_handle);
                 }
             }
-            AppEvent::LogToast(message) => {
+            AppEvent::LogToast => {
+                let Some(message) = crate::take_log_toast() else {
+                    return;
+                };
                 let id = self.last_focused.or_else(|| {
                     self.windows
                         .values()

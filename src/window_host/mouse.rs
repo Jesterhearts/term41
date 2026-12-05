@@ -25,18 +25,22 @@ use terminal41::prompt::command_block_document;
 use terminal41::prompt::command_block_for_prompt;
 use terminal41::prompt::command_block_for_screen_row;
 use terminal41::selection::SelectionMode;
+use terminal41::selection::extend_document_selection;
 use terminal41::selection::extend_rendered_selection;
+use terminal41::selection::start_document_selection;
 use terminal41::selection::start_rendered_selection;
 use terminal41::view;
 use winit::event::MouseButton;
 use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
+use super::InputEndpoint;
 use super::InputRuntime;
 use super::KeyboardRuntime;
 use super::MouseReportPosition;
 use super::MouseRuntime;
 use super::PermissionDecision;
+use super::PermissionRequest;
 use super::PopupRerunPasteTarget;
 use super::RenderRuntime;
 use super::TabDrag;
@@ -62,6 +66,7 @@ use super::history_deletion_is_open;
 use super::layout_snapshot;
 use super::notify_interaction_changed;
 use super::refresh_selection_autoscroll_direction;
+use super::request_permission;
 use super::scroll_host_history_deletion;
 use super::send;
 use super::set_command_editor_view;
@@ -235,21 +240,27 @@ pub(crate) fn command_editor_settings_for_mouse(
         return None;
     }
     let vim_mode = config.vim_mode;
-    host.command.catalog.refresh_for_config(&config);
-    let command_words = host.command.catalog.names().to_vec();
     let target = host.input.endpoints.get_mut(&tab_id)?;
     super::adopt_shell_input(target);
     if !super::shell_editing_active(target) {
         return None;
     }
+    let shell = target.hooked_shell;
     let context = {
         let terminal = target.terminal.lock();
         command_editor_view_context(&terminal)
     }?;
+    let command_words = super::editor_command_words(host, &config);
     let history_entries =
         command_editor_history_entries(host, &config, context.current_dir.as_deref());
     Some((
-        command_editor_settings(&config, context.current_dir, command_words, history_entries),
+        command_editor_settings(
+            &config,
+            shell,
+            context.current_dir,
+            command_words,
+            history_entries,
+        ),
         vim_mode,
     ))
 }
@@ -370,6 +381,20 @@ pub(crate) fn permission_choice_at(
     )
 }
 
+pub(crate) fn permission_details_fit(host: &WindowHost) -> bool {
+    let state = host.render.input_state.lock();
+    state.permission_modal.as_ref().is_some_and(|modal| {
+        renderer41::permissions::permission_details_fit(
+            &modal.feature,
+            state.cell_width as f32,
+            state.cell_height as f32,
+            host.metrics.window_size.0 as f32,
+            host.metrics.window_size.1 as f32,
+            renderer41::layout::tab_bar_height(state.cell_height) as f32,
+        )
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MouseHandling {
     Handled,
@@ -436,21 +461,32 @@ fn handle_modal_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) -> MouseHandling {
-    if host.modals.permission_modal.is_some() {
-        if pressed
-            && button == MouseButton::Left
-            && let Some(choice) = permission_choice_at(
+    if let Some(modal) = host.modals.permission_modal.as_mut() {
+        if button == MouseButton::Left {
+            let choice = permission_choice_at(
                 &host.render,
                 &host.metrics,
                 host.mouse.pos.0,
                 host.mouse.pos.1,
-            )
-        {
-            let decision = match choice {
-                PermissionChoice::Allow => PermissionDecision::Allow,
-                PermissionChoice::Deny => PermissionDecision::Deny,
-            };
-            settle_permission_modal(host, decision);
+            );
+            if pressed {
+                let ready = modal.shown_at.elapsed() >= std::time::Duration::from_millis(300)
+                    && host
+                        .window
+                        .as_ref()
+                        .is_some_and(|window| window.has_focus());
+                modal.pressed = choice.filter(|_| ready);
+            } else if let Some(choice) = modal
+                .pressed
+                .take()
+                .filter(|pressed| Some(*pressed) == choice)
+            {
+                let decision = match choice {
+                    PermissionChoice::Allow => PermissionDecision::Allow,
+                    PermissionChoice::Deny => PermissionDecision::Deny,
+                };
+                settle_permission_modal(host, decision);
+            }
         }
         return MouseHandling::Handled;
     }
@@ -533,8 +569,12 @@ fn handle_tab_bar_mouse_input(
             let now = Instant::now();
             let double_click = host
                 .mouse
-                .last_click_time
-                .is_some_and(|t| now.duration_since(t) <= MULTI_CLICK_WINDOW);
+                .last_titlebar_click
+                .is_some_and(|(time, (x, y))| {
+                    let (current_x, current_y) = host.mouse.pos;
+                    now.duration_since(time) <= MULTI_CLICK_WINDOW
+                        && (x - current_x).hypot(y - current_y) <= 4.0
+                });
             if double_click {
                 if let Some(w) = &host.window {
                     w.set_maximized(!w.is_maximized());
@@ -542,7 +582,7 @@ fn handle_tab_bar_mouse_input(
             } else if let Some(w) = &host.window {
                 let _ = w.drag_window();
             }
-            host.mouse.last_click_time = Some(now);
+            host.mouse.last_titlebar_click = (!double_click).then_some((now, host.mouse.pos));
         }
         if is_in_tab_bar(&host.mouse, &host.render) {
             close_gutter_popup(&host.render, &mut host.input);
@@ -782,23 +822,41 @@ fn handle_terminal_mouse_input(
     match (button, pressed) {
         (MouseButton::Left, true) => {
             if host.keyboard.modifiers.control_key()
-                && let Some(target) = active_input_target(&mut host.input)
+                && let Some(tab_id) = host.input.active_tab
+                && let Some(target) = host.input.endpoints.get(&tab_id)
             {
-                let url = target.terminal.lock();
-                let row = terminal41::selection::active_screen_row_at_viewport_row(
-                    url.active(),
-                    url.viewport(),
-                    url.on_alt_screen(),
-                    viewport_row,
-                );
-                let url = row
-                    .and_then(|row| {
-                        view::hyperlink_at(url.active(), url.viewport(), &url.hyperlinks, row, col)
-                    })
-                    .map(str::to_owned);
+                let url = {
+                    let terminal = target.terminal.lock();
+                    let link = if let Some(prompt) =
+                        sticky_prompt_at_pointer(target, &terminal, viewport_row)
+                    {
+                        view::hyperlink_in_row(prompt.row, &terminal.hyperlinks, col)
+                    } else {
+                        terminal41::selection::active_screen_row_at_viewport_row(
+                            terminal.active(),
+                            terminal.viewport(),
+                            terminal.on_alt_screen(),
+                            viewport_row,
+                        )
+                        .and_then(|row| {
+                            view::hyperlink_at(
+                                terminal.active(),
+                                terminal.viewport(),
+                                &terminal.hyperlinks,
+                                row,
+                                col,
+                            )
+                        })
+                    };
+                    link.map(str::to_owned)
+                };
                 if let Some(url) = url {
-                    if let Err(e) = open::that_detached(&url) {
-                        warn!("failed to open hyperlink {url:?}: {e}");
+                    if url.split_once("://").is_some_and(|(scheme, rest)| {
+                        !rest.is_empty()
+                            && (scheme.eq_ignore_ascii_case("https")
+                                || scheme.eq_ignore_ascii_case("http"))
+                    }) {
+                        request_permission(host, tab_id, PermissionRequest::OpenLink(url));
                     }
                     return;
                 }
@@ -806,15 +864,8 @@ fn handle_terminal_mouse_input(
             if host.keyboard.modifiers.shift_key() {
                 let extended = if let Some(target) = active_input_target(&mut host.input) {
                     let mut terminal = target.terminal.lock();
-                    if let Some(selection) = terminal.selection()
-                        && let Some(new_selection) = extend_rendered_selection(
-                            selection,
-                            terminal.active(),
-                            terminal.viewport(),
-                            terminal.on_alt_screen(),
-                            col,
-                            viewport_row,
-                        )
+                    if let Some(new_selection) =
+                        extend_mouse_selection(target, &terminal, (col, viewport_row))
                     {
                         terminal.set_selection(Some(new_selection));
                         true
@@ -849,17 +900,22 @@ fn handle_terminal_mouse_input(
                 _ => SelectionMode::Char,
             };
             if let Some(target) = active_input_target(&mut host.input) {
-                let mut target = target.terminal.lock();
-                let target = &mut *target;
-                let selection = start_rendered_selection(
-                    target.active(),
-                    target.viewport(),
-                    target.on_alt_screen(),
-                    col,
-                    viewport_row,
-                    mode,
-                );
-                target.set_selection(selection);
+                let mut terminal = target.terminal.lock();
+                let selection = if let Some(prompt) =
+                    sticky_prompt_at_pointer(target, &terminal, viewport_row)
+                {
+                    start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
+                } else {
+                    start_rendered_selection(
+                        terminal.active(),
+                        terminal.viewport(),
+                        terminal.on_alt_screen(),
+                        col,
+                        viewport_row,
+                        mode,
+                    )
+                };
+                terminal.set_selection(selection);
             }
             if let Some(tab_id) = host.input.active_tab {
                 clear_command_editor_selection_for_tab(host, tab_id);
@@ -884,13 +940,15 @@ fn handle_terminal_mouse_input(
                     terminal.clear_selection();
                 } else {
                     drop(guard);
-                    emit_host_input(
+                    if !emit_host_input(
                         target,
                         HostInput::PasteFromClipboard {
                             kind: ClipboardKind::Clipboard,
                         },
                         true,
-                    );
+                    ) {
+                        show_toast(host, "Could not paste: terminal input is full or closed");
+                    }
                     notify_interaction_changed(
                         &host.input,
                         &mut host.render,
@@ -909,6 +967,50 @@ fn handle_terminal_mouse_input(
             );
         }
         _ => {}
+    }
+}
+
+fn sticky_prompt_at_pointer<'a>(
+    target: &InputEndpoint,
+    terminal: &'a terminal41::Terminal,
+    viewport_row: u32,
+) -> Option<view::StickyPrompt<'a>> {
+    if viewport_row != 0 || terminal.on_alt_screen() {
+        return None;
+    }
+    let snapshot = target.snapshot_output.lock();
+    let snapshot = snapshot.output_buffer();
+    if snapshot
+        .rows
+        .iter()
+        .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
+    {
+        return None;
+    }
+    view::sticky_prompt_above_view(
+        terminal.active(),
+        terminal.viewport(),
+        snapshot.viewport_rows,
+    )
+}
+
+pub(crate) fn extend_mouse_selection(
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+    (col, row): (u32, u32),
+) -> Option<terminal41::selection::Selection> {
+    let selection = terminal.selection()?;
+    if let Some(prompt) = sticky_prompt_at_pointer(target, terminal, row) {
+        extend_document_selection(selection, terminal.active(), prompt.rendered_row, col)
+    } else {
+        extend_rendered_selection(
+            selection,
+            terminal.active(),
+            terminal.viewport(),
+            terminal.on_alt_screen(),
+            col,
+            row,
+        )
     }
 }
 
@@ -1236,8 +1338,12 @@ pub(crate) fn execute_popup_action(
                         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                             return;
                         };
-                        emit_host_input(target, HostInput::PasteText { text: &text, mode }, true);
-                        show_toast(host, "Pasted command; review before Enter");
+                        if emit_host_input(target, HostInput::PasteText { text: &text, mode }, true)
+                        {
+                            show_toast(host, "Pasted command; review before Enter");
+                        } else {
+                            show_toast(host, "Could not paste: terminal input is full or closed");
+                        }
                     }
                 }
             } else {

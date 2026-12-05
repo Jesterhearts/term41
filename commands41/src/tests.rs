@@ -3,7 +3,7 @@ use super::*;
 fn settings(words: &[&str]) -> EditorSettings {
     EditorSettings {
         completion_words: words.iter().map(|word| (*word).to_owned()).collect(),
-        command_words: Vec::new(),
+        command_words: Default::default(),
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: None,
@@ -29,7 +29,7 @@ fn command_settings(words: &[&str]) -> EditorSettings {
 fn path_settings(current_dir: PathBuf) -> EditorSettings {
     EditorSettings {
         completion_words: Vec::new(),
-        command_words: Vec::new(),
+        command_words: Default::default(),
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: Some(current_dir),

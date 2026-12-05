@@ -26,6 +26,7 @@ use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::apply_terminal_effects;
+use super::discard_tab_permissions;
 use super::dismiss_recording_popup;
 use super::handle_cursor_moved;
 use super::handle_focus_event;
@@ -37,11 +38,10 @@ use super::handle_mouse_input;
 use super::handle_mouse_wheel;
 use super::notify_interaction_changed;
 use super::present_startup_frame;
+use super::receive_permission_requests;
 use super::refresh_command_editor_view;
 use super::request_due_startup_redraw;
 use super::request_window_size_for_tab;
-use super::resolve_clipboard_request;
-use super::resolve_kitty_file_request;
 use super::run_selection_autoscroll;
 use super::send;
 use super::show_toast;
@@ -88,12 +88,7 @@ impl WindowHost {
     ) {
         match message {
             TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
-            TabMessage::ClipboardDecision(request, decision) => {
-                resolve_clipboard_request(&mut self.input, id, request, decision);
-            }
-            TabMessage::KittyFileDecision(request, decision) => {
-                resolve_kitty_file_request(&mut self.input, id, *request, decision);
-            }
+            TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
         }
     }
 
@@ -120,10 +115,19 @@ impl WindowHost {
     pub(crate) fn tick(&mut self) -> Option<Instant> {
         request_due_startup_redraw(&mut self.startup, self.window.as_ref());
         run_selection_autoscroll(self);
+        if self
+            .modals
+            .toast_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.modals.toast_deadline = None;
+            update_toast_view(self, None);
+        }
         self.startup
             .next_redraw
             .into_iter()
             .chain(self.mouse.selection_autoscroll_next)
+            .chain(self.modals.toast_deadline)
             .min()
     }
 
@@ -179,6 +183,15 @@ impl WindowHost {
                     let _ = tx.send(std::mem::take(&mut self.startup.tabs));
                 }
             }
+            #[cfg(feature = "hardware-accelerated")]
+            WindowMessage::RestoreSoftwareRenderer(fonts) => {
+                if let Some(window) = self.window.clone() {
+                    self.start_presenting(&window, *fonts, &config41::config());
+                }
+                if self.startup.presenter.is_none() {
+                    return Err("software: cannot restore a drawing surface");
+                }
+            }
             WindowMessage::SoftwareScriptOutput(output) => {
                 self.startup.script_output = Some(output);
                 if let Some(window) = &self.window {
@@ -229,12 +242,54 @@ impl WindowHost {
             }
             WindowMessage::RemoveInputEndpoint(tab_id) => {
                 self.input.endpoints.remove(&tab_id);
+                discard_tab_permissions(self, tab_id);
                 self.render
                     .input_state
                     .lock()
                     .command_editor_views
                     .remove(&tab_id);
                 self.startup.tabs.retain(|tab| tab.id != tab_id);
+            }
+            WindowMessage::ShellHistoryLoaded { limit, entries } => {
+                self.command.shell_history_loading = false;
+                let config = super::command_editor_config(&self.render);
+                if config.deep_history_integration && config.max_history == limit {
+                    self.command.shell_history_limit = Some(limit);
+                    self.command.shell_history_entries = entries;
+                }
+                refresh_command_editor_view(self);
+            }
+            WindowMessage::RecentHistoryLoaded {
+                cwd,
+                limit,
+                entries,
+            } => {
+                self.command.recent_history_loading = false;
+                self.command.recent_history = Some(super::RecentHistory {
+                    cwd,
+                    limit,
+                    entries,
+                    received_at: Instant::now(),
+                });
+                refresh_command_editor_view(self);
+            }
+            WindowMessage::AllHistoryLoaded(entries) => super::show_history_deletion(self, entries),
+            WindowMessage::HistoryMutationFinished(result) => {
+                let message = match result {
+                    Ok(message) => {
+                        self.command.recent_history = None;
+                        refresh_command_editor_view(self);
+                        message
+                    }
+                    Err(message) => message,
+                };
+                show_toast(self, message);
+            }
+            WindowMessage::CommandCatalogLoaded(catalog) => {
+                self.command.catalog = catalog;
+                self.command.catalog_updated = Some(Instant::now());
+                self.command.catalog_loading = false;
+                refresh_command_editor_view(self);
             }
             WindowMessage::SetActiveInputTab(tab_id) => {
                 activate_input_tab(self, tab_id);
@@ -256,11 +311,6 @@ impl WindowHost {
             }
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
-            }
-            WindowMessage::DismissToast(token) => {
-                if token + 1 == self.modals.next_toast_token {
-                    update_toast_view(self, None);
-                }
             }
         }
         Ok(())
@@ -488,6 +538,7 @@ pub(crate) fn activate_input_tab(
     let previous = host.input.active_tab;
     host.input.active_tab = tab_id;
     if let Some(previous) = previous.filter(|previous| Some(*previous) != tab_id) {
+        discard_tab_permissions(host, previous);
         sync_tab_visibility(&host.input, previous);
     }
     if let Some(tab_id) = tab_id {

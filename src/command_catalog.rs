@@ -3,36 +3,34 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use config41::CommandEditorConfig;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
     binary_dirs: Vec<PathBuf>,
-    names: Vec<String>,
+    names: Arc<[String]>,
 }
 
 impl CommandCatalog {
     pub(crate) fn from_config(config: &CommandEditorConfig) -> Self {
         let binary_dirs = config.binary_dirs.clone();
         Self {
-            names: command_names_in_dirs(command_dirs_from_environment(&binary_dirs)),
+            names: command_names_in_dirs(command_dirs_from_environment(&binary_dirs)).into(),
             binary_dirs,
         }
     }
 
-    pub(crate) fn names(&self) -> &[String] {
-        &self.names
+    pub(crate) fn names(&self) -> Arc<[String]> {
+        self.names.clone()
     }
 
-    pub(crate) fn refresh_for_config(
-        &mut self,
+    pub(crate) fn matches_config(
+        &self,
         config: &CommandEditorConfig,
-    ) {
-        if self.binary_dirs == config.binary_dirs {
-            return;
-        }
-        *self = Self::from_config(config);
+    ) -> bool {
+        self.binary_dirs == config.binary_dirs
     }
 }
 
@@ -236,11 +234,12 @@ mod tests {
             binary_dirs: vec![second_dir],
             ..CommandEditorConfig::default()
         };
-        let mut catalog = CommandCatalog::from_config(&first);
+        let catalog = CommandCatalog::from_config(&first);
 
         assert!(catalog.names().contains(&"first-tool".to_owned()));
         assert!(!catalog.names().contains(&"second-tool".to_owned()));
-        catalog.refresh_for_config(&second);
+        assert!(!catalog.matches_config(&second));
+        let catalog = CommandCatalog::from_config(&second);
         assert!(!catalog.names().contains(&"first-tool".to_owned()));
         assert!(catalog.names().contains(&"second-tool".to_owned()));
 

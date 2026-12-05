@@ -4568,6 +4568,7 @@ dependencies = [
  "history41",
  "hooks41",
  "ico",
+ "image41",
  "infer",
  "log",
  "mlua",

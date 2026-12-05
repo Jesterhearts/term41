@@ -330,10 +330,12 @@ most 4096 frames. New frames that exceed either limit return `ENOSPC` without ch
 To try terminal-driven playback, run `python3 examples/kitty_animation.py`. The program exits after
 uploading the frames, and the terminal plays three loops.
 
-Sixel and iTerm2 inline transfers default to 32 MiB of payload and 128 MiB of decoded RGBA pixels
-per image. The payload limit covers all parts of an iTerm2 transfer, and the decoded limit covers
-all frames of an animation. Set these limits in `[security.limits]`. Inline animations can contain
-at most 4,096 frames, and placements are limited to 4,096 cells and 32,768 pixels per axis.
+Sixel and iTerm2 transfers default to a 32 MiB payload limit, including all parts of a multipart
+transfer. Each tab retains up to 128 MiB of decoded pixels across inline placements, including
+Sixel, iTerm2, and Kitty images without an ID. The limit includes all animation frames and images in
+scrollback. The terminal refuses new placements that would exceed this limit. Set these limits in
+`[security.limits]`. Inline animations can contain at most 4,096 frames, and placements are limited
+to 4,096 cells and 32,768 pixels per axis.
 
 ### Input, Selection, and Shell Integration
 
@@ -373,7 +375,6 @@ fonts = "JetBrains Mono, monospace"
 font_size = 24.0
 font_supersampling = 4
 scrollback_lines = 10000
-strict_altscreen_scrollback = false
 
 cursor_shape = "block"
 cursor_blink = true
@@ -389,6 +390,7 @@ vsync = "auto"
 # background_opacity = 0.3
 
 [security.features]
+# Set host_resize = true to allow programs to request window grid sizes.
 # Only turn this on if you need it.
 # macros = "all"
 # udks = "all"
@@ -434,8 +436,9 @@ vsync = "auto"
 
 [command_editor]
 # Edit directly at the shell prompt using term41's editing keys and completions.
-# Off by default. Enabling this also installs the basic lifecycle hooks in new
-# default-shell sessions. Existing sessions need OSC 133 / OSC 633 prompt marks.
+# Off by default. Enabling this installs authenticated prompt hooks for Bash,
+# Zsh, Fish, and PowerShell in new default-shell sessions. Other prompt markers
+# can still drive shell integration but cannot enable the command editor.
 # The shell must use its normal insertion/Emacs bindings for arrows and Delete.
 # enabled = true
 # Vim bindings are handled by term41; keep the shell's own Vi mode disabled.
@@ -504,8 +507,6 @@ Notes:
   `Move Tab to Window` from the palette to pick a destination with the arrow keys and Enter, or by
   clicking a window. Moving a tab keeps its running session and closes the source window if it was
   the last tab.
-
-- `strict_altscreen_scrollback = true` restores a zero-scrollback alternate screen.
 
 - `status_line = "indicator"` enables the emulator-owned DEC indicator line by default; when UDKs
   are enabled, it also shows UDK status and programmed key badges such as `[F6]`.
@@ -593,12 +594,13 @@ Notes:
 
   It supports common readline-style editing keys: `Ctrl+A/E`, `Ctrl+D`, `Alt+B/F`, `Ctrl+W`,
   `Alt+Backspace`, `Alt+D`, `Ctrl+K/U`, and `Ctrl+Y`; `Ctrl+Left/Right` and `Ctrl+Backspace/Delete`
-  are also accepted. `Shift+Enter` inserts a newline for multi-line input. Newlines and literal tabs
-  require the shell to enable bracketed paste; otherwise the edit is rejected with a message. Plain
-  Enter accepts the command already in the shell, without sending a second copy. `Ctrl+C` cancels
-  the shell input, and `Ctrl+D` at an empty non-Vim prompt sends EOF. Set `vim_mode = true` to start
-  in normal mode with mostly-vim emulation. I've probably missed just enough commands you use to
-  annoy you, but it's everything I use so I don't know it. File a bug if you want more emulation!
+  are also accepted. In the default editing mode, `Ctrl+_` undoes, `Ctrl+Shift+Z` redoes, and
+  `Ctrl+R` goes to the shell's history search. Escape clears the current input. The command editor
+  accepts single-line text without literal tabs. Plain Enter accepts the command already in the
+  shell, without sending a second copy. `Ctrl+C` cancels the shell input, and `Ctrl+D` at an empty
+  non-Vim prompt sends EOF. Set `vim_mode = true` to start in normal mode with mostly-vim emulation.
+  I've probably missed just enough commands you use to annoy you, but it's everything I use so I
+  don't know it. File a bug if you want more emulation!
 
 - Example scripts are available under `examples/`, including `examples/sys_info.lua` for Linux CPU
   and memory status text.

@@ -143,6 +143,7 @@ mod tests {
                     startup_redraw: None,
                 }),
                 exited: Default::default(),
+                pending_permissions: Mutex::default(),
             }),
         };
         let (effects_tx, effects_rx) = mpsc::channel();

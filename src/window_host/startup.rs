@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -14,7 +13,6 @@ use commands41::clear_selection as clear_editor_selection;
 use commands41::selected_text;
 use config41::CommandEditorConfig;
 use config41::keybindings::Keybindings;
-use terminal41::selection::extend_rendered_selection;
 use terminal41::selection::selection_text;
 use terminal41::view;
 use winit::window::Window;
@@ -50,7 +48,9 @@ use super::command_palette_selected_invocation;
 use super::command_palette_view;
 use super::complete_command_palette_selection;
 use super::history_deletion_view;
+use super::mouse::extend_mouse_selection;
 use super::move_command_palette_selection;
+use super::resolve_permission_request;
 use super::scroll_history_deletion_view;
 use super::set_command_palette_query;
 use super::set_history_deletion_query;
@@ -71,13 +71,7 @@ pub(crate) fn send(
     render: &mut RenderRuntime,
     ev: RenderEvent,
 ) {
-    // A full ring drops the event outright, which for these variants means a
-    // user action vanishing with no other symptom. Log it so the cause is
-    // recoverable from the session log instead of looking like a broken
-    // keybinding.
-    if let Err(dropped) = render.event_tx.push(ev) {
-        warn!("render event queue full; dropped {dropped:?}");
-    }
+    let _ = render.event_tx.send(ev);
     if let Some(thread) = render.thread_handle.get() {
         thread.unpark();
     }
@@ -358,10 +352,19 @@ pub(crate) fn scroll_host_history_deletion(
     delta: isize,
 ) {
     let mut state = render.input_state.lock();
+    let cell_h = state.cell_height.max(1);
+    let visible_rows = window.map_or(1, |window| {
+        renderer41::overlay::history_deletion_visible_rows(
+            window.inner_size().height as f32,
+            renderer41::layout::tab_bar_height(cell_h) as f32,
+            cell_h as f32,
+        )
+        .max(1)
+    });
     let Some(view) = state.history_deletion.as_mut() else {
         return;
     };
-    scroll_history_deletion_view(view, delta, 1);
+    scroll_history_deletion_view(view, delta, visible_rows);
     drop(state);
     notify_interaction_changed(input, render, startup, window);
 }
@@ -555,7 +558,7 @@ pub(crate) fn command_editor_view_for_tab(
     if !super::shell_editing_active(target) {
         return None;
     }
-    host.command.catalog.refresh_for_config(&config);
+    let command_words = editor_command_words(host, &config);
     let context = {
         let target = host.input.endpoints.get(&tab_id)?;
         let terminal = target.terminal.lock();
@@ -566,11 +569,34 @@ pub(crate) fn command_editor_view_for_tab(
     let target = host.input.endpoints.get(&tab_id)?;
     let settings = command_editor_settings(
         &config,
+        target.hooked_shell,
         context.current_dir,
-        host.command.catalog.names().to_vec(),
+        command_words,
         history_entries,
     );
     command_editor_view(&target.command_editor, &settings, config.vim_mode)
+}
+
+pub(crate) fn editor_command_words(
+    host: &mut WindowHost,
+    config: &CommandEditorConfig,
+) -> Arc<[String]> {
+    let stale = host
+        .command
+        .catalog_updated
+        .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(5));
+    if !host.command.catalog_loading && (stale || !host.command.catalog.matches_config(config)) {
+        let config = config.clone();
+        let proxy = host.render.event_proxy.clone();
+        let worker = thread::Builder::new()
+            .name("command-catalog".into())
+            .spawn(move || {
+                let catalog = crate::command_catalog::CommandCatalog::from_config(&config);
+                proxy.send_event(WindowMessage::CommandCatalogLoaded(catalog));
+            });
+        host.command.catalog_loading = worker.is_ok();
+    }
+    host.command.catalog.names()
 }
 
 pub(crate) fn command_editor_history_entries(
@@ -589,76 +615,104 @@ pub(crate) fn shell_history_entries(
 ) -> Vec<HistoryEntry> {
     if !config.deep_history_integration {
         host.command.shell_history_entries.clear();
-        host.command.shell_history_loaded = false;
-        host.command.shell_history_enabled = false;
+        host.command.shell_history_limit = None;
         return Vec::new();
     }
 
-    if host.command.shell_history_enabled != config.deep_history_integration {
-        host.command.shell_history_entries.clear();
-        host.command.shell_history_loaded = false;
-        host.command.shell_history_enabled = config.deep_history_integration;
-    }
-
-    if !host.command.shell_history_loaded {
-        host.command.shell_history_entries =
-            match shellhist41::load_current_shell_history(&shellhist41::ShellHistoryOptions {
-                max_entries: config.max_history,
-                ..shellhist41::ShellHistoryOptions::default()
-            }) {
-                Ok(entries) => entries
-                    .into_iter()
-                    .map(|entry| HistoryEntry::external(entry.command))
-                    .collect(),
-                Err(error) => {
-                    log::debug!("command editor deep history unavailable: {error}");
-                    Vec::new()
-                }
-            };
-        host.command.shell_history_loaded = true;
+    let limit = config.max_history;
+    if host.command.shell_history_limit != Some(limit) && !host.command.shell_history_loading {
+        let proxy = host.render.event_proxy.clone();
+        let worker = thread::Builder::new()
+            .name("shell-history".into())
+            .spawn(move || {
+                let entries =
+                    shellhist41::load_current_shell_history(&shellhist41::ShellHistoryOptions {
+                        max_entries: limit,
+                        ..shellhist41::ShellHistoryOptions::default()
+                    })
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|entry| HistoryEntry::external(entry.command))
+                            .collect()
+                    })
+                    .unwrap_or_else(|error| {
+                        debug!("command editor deep history unavailable: {error}");
+                        Vec::new()
+                    });
+                proxy.send_event(WindowMessage::ShellHistoryLoaded { limit, entries });
+            });
+        match worker {
+            Ok(_) => host.command.shell_history_loading = true,
+            Err(error) => {
+                debug!("could not start shell history loader: {error}");
+                host.command.shell_history_limit = Some(limit);
+            }
+        }
     }
 
     host.command.shell_history_entries.clone()
 }
 
-pub(crate) fn persistent_history_entries(
-    host: &WindowHost,
+fn persistent_history_entries(
+    host: &mut WindowHost,
     config: &CommandEditorConfig,
     current_dir: Option<&std::path::Path>,
 ) -> Vec<HistoryEntry> {
-    let Some(store) = &host.command.history_store else {
-        return Vec::new();
-    };
     let Some(current_dir) = current_dir else {
         return Vec::new();
     };
-    match history41::recent_commands(
-        store,
-        history41::HistoryQuery {
-            cwd: current_dir.to_owned(),
-            limit: config.max_history,
-            include_global_fallback: true,
-        },
-    ) {
-        Ok(entries) => entries
-            .into_iter()
-            .rev()
-            .map(|entry| HistoryEntry::external(entry.command))
-            .collect(),
-        Err(error) => {
-            debug!("persistent command history unavailable: {error}");
-            Vec::new()
-        }
+    let limit = config.max_history;
+    let cached = host
+        .command
+        .recent_history
+        .as_ref()
+        .filter(|recent| recent.cwd == current_dir && recent.limit == limit);
+    let entries = cached.map_or_else(Vec::new, |recent| recent.entries.clone());
+    if !host.command.recent_history_loading
+        && cached.is_none_or(|recent| recent.received_at.elapsed() >= Duration::from_secs(1))
+    {
+        let cwd = current_dir.to_owned();
+        let proxy = host.render.event_proxy.clone();
+        let writer = &mut *host.command.history_writer.borrow_mut();
+        host.command.recent_history_loading = history_writer(writer).is_some_and(|writer| {
+            writer.submit(move |store| {
+                let entries = store
+                    .and_then(|store| {
+                        history41::recent_commands(
+                            store,
+                            history41::HistoryQuery {
+                                cwd: cwd.clone(),
+                                limit,
+                                include_global_fallback: true,
+                            },
+                        )
+                        .map_err(|error| debug!("persistent command history unavailable: {error}"))
+                        .ok()
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .rev()
+                    .map(|entry| HistoryEntry::external(entry.command))
+                    .collect();
+                proxy.send_event(WindowMessage::RecentHistoryLoaded {
+                    cwd,
+                    limit,
+                    entries,
+                });
+            })
+        });
     }
+    entries
 }
 
 pub(crate) fn command_editor_settings(
     config: &CommandEditorConfig,
+    shell: Option<hooks41::Shell>,
     current_dir: Option<PathBuf>,
-    command_words: Vec<String>,
+    command_words: Arc<[String]>,
     history_entries: Vec<HistoryEntry>,
 ) -> EditorSettings {
-    let shell = hooks41::detect_current_shell();
     EditorSettings {
         completion_words: config.completions.clone(),
         command_words,
@@ -666,12 +720,9 @@ pub(crate) fn command_editor_settings(
         history_entries,
         current_dir,
         max_history: config.max_history,
-        escape_character: shell.escape_character(),
+        escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: match shell {
-            hooks41::ShellDetection::Supported {
-                shell: hooks41::Shell::Nushell,
-                ..
-            } => commands41::PathCompletionSyntax::Nushell,
+            Some(hooks41::Shell::Nushell) => commands41::PathCompletionSyntax::Nushell,
             _ => commands41::PathCompletionSyntax::ShellEscapes,
         },
     }
@@ -702,26 +753,23 @@ pub(crate) fn enqueue_persistent_command_history(
     config: &CommandEditorConfig,
 ) {
     let mut writer = host.command.history_writer.borrow_mut();
-    let Some(writer) = writer.as_mut() else {
+    let Some(writer) = history_writer(&mut writer) else {
         return;
     };
     writer.enqueue(history_runtime::store_request(command, cwd, config));
 }
 
-pub(crate) fn flush_persistent_command_history(host: &mut WindowHost) {
-    let store = host.command.history_store.clone();
-    let mut shared_writer = host.command.history_writer.borrow_mut();
-    if let Some(writer) = shared_writer.take() {
-        writer.finish();
+fn history_writer(
+    writer: &mut Option<history_runtime::HistoryWriter>
+) -> Option<&mut history_runtime::HistoryWriter> {
+    if writer.is_none() {
+        *writer =
+            history_runtime::history_db_path().and_then(history_runtime::spawn_history_writer);
     }
-    *shared_writer = store.and_then(history_runtime::spawn_history_writer);
+    writer.as_mut()
 }
 
 pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {
-    if host.command.history_store.is_none() {
-        show_toast(host, "Persistent history is not available");
-        return;
-    }
     host.modals.history_confirmation = Some(HistoryConfirmation::ClearAll);
     update_history_confirmation_view(
         host,
@@ -736,10 +784,6 @@ pub(crate) fn open_clear_directory_history_confirmation(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if host.command.history_store.is_none() {
-        show_toast(host, "Persistent history is not available");
-        return;
-    }
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
     };
@@ -761,12 +805,33 @@ pub(crate) fn open_clear_directory_history_confirmation(
 }
 
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
-    let Some(store) = host.command.history_store.clone() else {
-        show_toast(host, "Persistent history is not available");
-        return;
+    let proxy = host.render.event_proxy.clone();
+    let queued = {
+        let mut writer = host.command.history_writer.borrow_mut();
+        history_writer(&mut writer).is_some_and(|writer| {
+            writer.submit(move |store| {
+                let entries = store
+                    .ok_or_else(|| "Persistent history is not available".to_owned())
+                    .and_then(|store| {
+                        history41::all_commands(store).map_err(|error| {
+                            debug!("persistent command history query failed: {error}");
+                            "Could not load persistent history".to_owned()
+                        })
+                    });
+                proxy.send_event(WindowMessage::AllHistoryLoaded(entries));
+            })
+        })
     };
-    flush_persistent_command_history(host);
-    match history41::all_commands(&store) {
+    if !queued {
+        show_toast(host, "Could not schedule persistent history lookup");
+    }
+}
+
+pub(crate) fn show_history_deletion(
+    host: &mut WindowHost,
+    entries: Result<Vec<history41::StoredHistoryEntry>, String>,
+) {
+    match entries {
         Ok(entries) if entries.is_empty() => show_toast(host, "Persistent history is empty"),
         Ok(entries) => {
             host.render.input_state.lock().history_deletion = Some(history_deletion_view(entries));
@@ -777,10 +842,7 @@ pub(crate) fn open_history_deletion(host: &mut WindowHost) {
                 host.window.as_ref(),
             );
         }
-        Err(error) => {
-            debug!("persistent command history query failed: {error}");
-            show_toast(host, "Could not load persistent history");
-        }
+        Err(message) => show_toast(host, message),
     }
 }
 
@@ -799,25 +861,41 @@ pub(crate) fn confirm_history_clear(host: &mut WindowHost) {
         return;
     };
     update_history_confirmation_view(host, None);
-    let Some(store) = host.command.history_store.clone() else {
-        show_toast(host, "Persistent history is not available");
-        return;
+    let proxy = host.render.event_proxy.clone();
+    let queued = {
+        let mut writer = host.command.history_writer.borrow_mut();
+        history_writer(&mut writer).is_some_and(|writer| {
+            writer.submit(move |store| {
+                let result = store
+                    .ok_or_else(|| "Persistent history is not available".to_owned())
+                    .and_then(|store| mutate_history(store, confirmation));
+                proxy.send_event(WindowMessage::HistoryMutationFinished(result));
+            })
+        })
     };
-    flush_persistent_command_history(host);
-    let result = match confirmation {
-        HistoryConfirmation::ClearAll => history41::clear_all(&store),
-        HistoryConfirmation::ClearDirectory(cwd) => history41::clear_cwd(&store, &cwd),
-    };
-    match result {
-        Ok(_) => {
-            refresh_command_editor_view(host);
-            show_toast(host, "History cleared");
-        }
-        Err(error) => {
-            debug!("persistent command history clear failed: {error}");
-            show_toast(host, "Could not clear history");
-        }
+    if !queued {
+        show_toast(host, "Could not schedule persistent history change");
     }
+}
+
+fn mutate_history(
+    store: &history41::HistoryStore,
+    confirmation: HistoryConfirmation,
+) -> Result<String, String> {
+    let result = match confirmation {
+        HistoryConfirmation::ClearAll => {
+            history41::clear_all(store).map(|_| "History cleared".to_owned())
+        }
+        HistoryConfirmation::ClearDirectory(cwd) => {
+            history41::clear_cwd(store, &cwd).map(|_| "History cleared".to_owned())
+        }
+        HistoryConfirmation::DeleteEntries(keys) => history41::delete_entries(store, &keys)
+            .map(|_| format!("Deleted {} history entries", keys.len())),
+    };
+    result.map_err(|error| {
+        debug!("persistent command history change failed: {error}");
+        "Could not change persistent history".to_owned()
+    })
 }
 
 pub(crate) fn cancel_history_confirmation(host: &mut WindowHost) {
@@ -834,10 +912,6 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         show_toast(host, "History deletion canceled");
         return;
     }
-    let Some(store) = host.command.history_store.clone() else {
-        show_toast(host, "Persistent history is not available");
-        return;
-    };
     let keys: Vec<_> = view
         .displayed
         .iter()
@@ -848,17 +922,15 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         show_toast(host, "No matching history entries");
         return;
     }
-    flush_persistent_command_history(host);
-    match history41::delete_entries(&store, &keys) {
-        Ok(_) => {
-            refresh_command_editor_view(host);
-            show_toast(host, format!("Deleted {} history entries", keys.len()));
-        }
-        Err(error) => {
-            debug!("persistent command history delete failed: {error}");
-            show_toast(host, "Could not delete history entries");
-        }
-    }
+    let count = keys.len();
+    host.modals.history_confirmation = Some(HistoryConfirmation::DeleteEntries(keys));
+    update_history_confirmation_view(
+        host,
+        Some(HistoryConfirmationView {
+            title: format!("Delete {count} history entries?"),
+            message: "Enter deletes the matching entries. Escape cancels.".to_owned(),
+        }),
+    );
 }
 
 pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
@@ -967,11 +1039,6 @@ pub(crate) fn notify_interaction_changed(
                 .is_some_and(super::shell_editing_active)
         });
     publish_active_input_snapshot(input);
-    // Deliberately silent, unlike `send`: this pushes nothing but a wakeup
-    // nudge, and a full ring already means the render thread has work queued
-    // and will be unparked below regardless. Warning here would also feed the
-    // log-toast forwarder, which lands back in this function.
-    let _ = render.event_tx.push(RenderEvent::None);
     if let Some(thread) = render.thread_handle.get() {
         thread.unpark();
     }
@@ -989,17 +1056,7 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
-    let Some(selection) = terminal.selection() else {
-        return false;
-    };
-    let Some(new_sel) = extend_rendered_selection(
-        selection,
-        terminal.active(),
-        terminal.viewport(),
-        terminal.on_alt_screen(),
-        cell.0,
-        cell.1,
-    ) else {
+    let Some(new_sel) = extend_mouse_selection(target, terminal, cell) else {
         return false;
     };
     terminal.set_selection(Some(new_sel));
@@ -1076,16 +1133,7 @@ pub(crate) fn apply_selection_autoscroll(
     if scrolled == 0 {
         return false;
     }
-    if let Some(selection) = terminal.selection()
-        && let Some(new_sel) = extend_rendered_selection(
-            selection,
-            terminal.active(),
-            terminal.viewport(),
-            terminal.on_alt_screen(),
-            cell.0,
-            cell.1,
-        )
-    {
+    if let Some(new_sel) = extend_mouse_selection(target, terminal, cell) {
         terminal.set_selection(Some(new_sel));
     }
     terminal.invalidate_snapshot_rows();
@@ -1222,14 +1270,8 @@ pub(crate) fn show_toast(
     host: &mut WindowHost,
     text: impl Into<String>,
 ) {
-    let token = host.modals.next_toast_token;
-    host.modals.next_toast_token += 1;
+    host.modals.toast_deadline = Some(Instant::now() + Duration::from_secs(2));
     update_toast_view(host, Some(ToastView { text: text.into() }));
-    let proxy = host.render.event_proxy.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(2));
-        proxy.send_event(WindowMessage::DismissToast(token));
-    });
 }
 
 pub(crate) fn show_recording_start_popup(
@@ -1248,33 +1290,69 @@ pub(crate) fn show_recording_start_popup(
 
 pub(crate) fn request_permission(
     host: &mut WindowHost,
-    feature: String,
-    response_tx: mpsc::Sender<PermissionDecision>,
-) {
-    let request = PermissionRequest {
-        feature,
-        response_tx,
-    };
-    if host.modals.permission_modal.is_some() {
-        host.modals.queued_permission_requests.push_back(request);
-        return;
-    }
-    show_permission_modal(host, request);
-}
-
-pub(crate) fn show_permission_modal(
-    host: &mut WindowHost,
+    tab_id: TabId,
     request: PermissionRequest,
 ) {
+    if host.input.active_tab != Some(tab_id) {
+        resolve_permission_request(&mut host.input, tab_id, request, PermissionDecision::Deny);
+        return;
+    }
+    if let Some(modal) = &host.modals.permission_modal {
+        let pending = &mut host.modals.queued_permission_requests;
+        if (modal.tab_id == tab_id && modal.request.coalesces_with(&request))
+            || pending
+                .iter()
+                .any(|(tab, queued)| *tab == tab_id && queued.coalesces_with(&request))
+        {
+            return;
+        }
+        if pending.len() >= 3 {
+            resolve_permission_request(&mut host.input, tab_id, request, PermissionDecision::Deny);
+        } else {
+            pending.push_back((tab_id, request));
+        }
+        return;
+    }
+    show_permission_modal(host, tab_id, request);
+}
+
+fn show_permission_modal(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: PermissionRequest,
+) {
+    let detail = match &request {
+        PermissionRequest::Clipboard(request) => request.permission_feature(),
+        PermissionRequest::KittyFile(request) => request.permission_feature(),
+        PermissionRequest::OpenLink(url) => {
+            let escaped: String = url.chars().flat_map(char::escape_default).collect();
+            format!("Open link in browser\n{escaped}")
+        }
+    };
+    let position = host
+        .render
+        .input_state
+        .lock()
+        .tab_order
+        .iter()
+        .position(|id| *id == tab_id);
+    let title = position.map_or_else(
+        || "Active tab".to_owned(),
+        |index| format!("Tab {}", index + 1),
+    );
     close_gutter_popup(&host.render, &mut host.input);
     update_tab_context_menu(&host.render, None);
+    stop_selection_drag(&mut host.mouse);
     host.modals.permission_modal = Some(PermissionModalState {
-        response_tx: request.response_tx,
+        tab_id,
+        request,
+        shown_at: Instant::now(),
+        pressed: None,
     });
     update_permission_modal_view(
         host,
         Some(PermissionModal {
-            feature: request.feature,
+            feature: format!("{title}: {detail}"),
             hovered: None,
         }),
     );
@@ -1285,11 +1363,35 @@ pub(crate) fn settle_permission_modal(
     decision: PermissionDecision,
 ) {
     if let Some(modal) = host.modals.permission_modal.take() {
-        let _ = modal.response_tx.send(decision);
+        resolve_permission_request(&mut host.input, modal.tab_id, modal.request, decision);
     }
     update_permission_modal_view(host, None);
-    if let Some(next) = host.modals.queued_permission_requests.pop_front() {
-        show_permission_modal(host, next);
+    if let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front() {
+        show_permission_modal(host, tab_id, next);
+    }
+}
+
+pub(crate) fn discard_tab_permissions(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    let mut queued = std::mem::take(&mut host.modals.queued_permission_requests);
+    while let Some((tab, request)) = queued.pop_front() {
+        if tab == tab_id {
+            resolve_permission_request(&mut host.input, tab, request, PermissionDecision::Deny);
+        } else {
+            host.modals
+                .queued_permission_requests
+                .push_back((tab, request));
+        }
+    }
+    if host
+        .modals
+        .permission_modal
+        .as_ref()
+        .is_some_and(|modal| modal.tab_id == tab_id)
+    {
+        settle_permission_modal(host, PermissionDecision::Deny);
     }
 }
 

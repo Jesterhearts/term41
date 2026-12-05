@@ -218,7 +218,9 @@ impl AppHost {
             .lock()
             .command_editor_views
             .remove(&id);
-        host.input.endpoints.remove(&id)
+        let endpoint = host.input.endpoints.remove(&id);
+        crate::window_host::discard_tab_permissions(host, id);
+        endpoint
     }
 
     pub(super) fn finish_tab_attach(

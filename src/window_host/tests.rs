@@ -423,10 +423,7 @@ mod command_editor_context_tests {
             command_editor_view_context(&term),
             Some(CommandEditorContext { current_dir: None })
         );
-        assert_eq!(
-            command_editor_input_context(&term),
-            Some(CommandEditorContext { current_dir: None })
-        );
+        assert_eq!(command_editor_input_context(&term), None);
     }
 
     #[test]
@@ -475,7 +472,8 @@ mod command_editor_context_tests {
     #[test]
     fn command_editor_view_context_keeps_prompt_editor_despite_prompt_keypad_modes() {
         let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b]133;B\x07");
+        term.inner.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07\x1b]133;B;term41=test-token\x07");
 
         assert_eq!(
             term.metadata.shell_integration_phase,
@@ -577,6 +575,18 @@ mod command_editor_input_tests {
         );
         assert_eq!(
             command_editor_input(&Key::Character("r".into()), ModifiersState::CONTROL, false),
+            None
+        );
+        assert_eq!(
+            command_editor_input(&Key::Character("_".into()), ModifiersState::CONTROL, false),
+            Some(EditorInput::Undo)
+        );
+        assert_eq!(
+            command_editor_input(
+                &Key::Character("z".into()),
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+                false,
+            ),
             Some(EditorInput::Redo)
         );
     }

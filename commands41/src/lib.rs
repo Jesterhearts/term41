@@ -46,7 +46,7 @@ pub enum PathCompletionSyntax {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorSettings {
     pub completion_words: Vec<String>,
-    pub command_words: Vec<String>,
+    pub command_words: std::sync::Arc<[String]>,
     pub command_completions: Vec<CommandCompletion>,
     pub history_entries: Vec<HistoryEntry>,
     pub current_dir: Option<PathBuf>,
@@ -59,7 +59,7 @@ impl Default for EditorSettings {
     fn default() -> Self {
         Self {
             completion_words: Vec::new(),
-            command_words: Vec::new(),
+            command_words: Default::default(),
             command_completions: Vec::new(),
             history_entries: Vec::new(),
             current_dir: None,

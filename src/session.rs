@@ -21,6 +21,7 @@ use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
 use terminal41::Terminal;
+use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
 use terminal41::settings;
 
@@ -62,6 +63,7 @@ pub(crate) struct SessionRequest<'a> {
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
     pub(crate) exited: AtomicBool,
+    pub(crate) pending_permissions: Mutex<TerminalEffects>,
 }
 
 pub(crate) struct SessionView {
@@ -122,6 +124,7 @@ pub(crate) fn spawn_session(
             startup_redraw: startup_redraw.then(|| proxy.clone()),
         }),
         exited: AtomicBool::new(false),
+        pending_permissions: Mutex::default(),
     });
 
     let child_route = route.clone();
@@ -147,6 +150,7 @@ pub(crate) fn spawn_session(
     })?;
 
     terminal.apply_settings(settings::RuntimeSettings::from(config));
+    terminal.set_shell_prompt_token(pty.shell_prompt_token());
     terminal.set_grapheme_fonts(fonts);
 
     let (snapshot_publisher, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
@@ -158,6 +162,7 @@ pub(crate) fn spawn_session(
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
     let snapshot_route = route.clone();
+    let effects_route = route.clone();
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
             return;
@@ -178,8 +183,24 @@ pub(crate) fn spawn_session(
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);
                 record_output.write_chunk(bytes);
             }),
-            Box::new(move |effects| {
-                proxy.send_tab_event(id, TabMessage::TerminalEffects(effects));
+            Box::new(move |mut effects| {
+                let requests = TerminalEffects {
+                    clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
+                    kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),
+                    ..TerminalEffects::default()
+                };
+                if !requests.is_empty() {
+                    let mut pending = effects_route.pending_permissions.lock();
+                    let notify = pending.is_empty();
+                    pending.extend(requests);
+                    drop(pending);
+                    if notify {
+                        proxy.send_tab_event(id, TabMessage::PermissionRequestsReady);
+                    }
+                }
+                if !effects.is_empty() {
+                    proxy.send_tab_event(id, TabMessage::TerminalEffects(effects));
+                }
             }),
         );
     });
@@ -193,6 +214,7 @@ pub(crate) fn spawn_session(
             writer,
             recorder,
             command_editor: CommandEditor::new(),
+            hooked_shell: pty.hooked_shell(),
             shell_editing: Default::default(),
             route: route.clone(),
         },

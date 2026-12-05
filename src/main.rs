@@ -17,7 +17,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
-use std::sync::mpsc;
+#[cfg(feature = "deadlock-detection")]
 use std::thread;
 use std::thread::Thread;
 use std::time::Duration;
@@ -50,7 +50,8 @@ pub(crate) fn unpark_thread_if_started(thread_handle: &OnceLock<Thread>) {
     }
 }
 
-static LOG_TOAST_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+static LOG_TOAST_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
+static PENDING_LOG_TOAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 const INITIAL_COLS: u32 = 80;
 const INITIAL_ROWS: u32 = 24;
@@ -121,26 +122,23 @@ fn log_toast_message(
     target.to_string()
 }
 
-fn enqueue_log_toast(message: String) {
-    if let Some(tx) = LOG_TOAST_TX.get() {
-        let _ = tx.send(message);
+fn enqueue_log_toast(mut message: String) {
+    let Some(proxy) = LOG_TOAST_PROXY.get() else {
+        return;
+    };
+    message.truncate(message.floor_char_boundary(4096));
+    let notify = PENDING_LOG_TOAST.lock().replace(message).is_none();
+    if notify && proxy.send_event(AppEvent::LogToast).is_err() {
+        PENDING_LOG_TOAST.lock().take();
     }
 }
 
 pub(crate) fn install_log_toast_forwarder(proxy: EventLoopProxy<AppEvent>) {
-    let (tx, rx) = mpsc::channel();
-    if LOG_TOAST_TX.set(tx).is_err() {
-        return;
-    }
+    let _ = LOG_TOAST_PROXY.set(proxy);
+}
 
-    thread::Builder::new()
-        .name("log-toast-forwarder".into())
-        .spawn(move || {
-            for message in rx {
-                let _ = proxy.send_event(AppEvent::LogToast(message));
-            }
-        })
-        .expect("spawn log toast forwarder");
+pub(crate) fn take_log_toast() -> Option<String> {
+    PENDING_LOG_TOAST.lock().take()
 }
 
 fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
@@ -343,15 +341,10 @@ fn main() -> ExitCode {
 
     let start_time = Instant::now();
 
-    let directive = cfg_select! {
-        debug_assertions => "term41=debug",
-        not(debug_assertions) => "term41=warn",
-    };
-
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::builder()
-                .with_default_directive(directive.parse().expect("parse log filter directive"))
+                .with_default_directive(tracing::Level::WARN.into())
                 .from_env_lossy(),
         )
         .with(tracing_subscriber::fmt::layer().with_span_events(FmtSpan::CLOSE))

@@ -24,6 +24,7 @@ pub(crate) use mouse::tab_drop_before;
 pub(crate) use mouse::tab_drop_in_bar;
 use mouse::*;
 use shell_editing::*;
+pub(crate) use startup::discard_tab_permissions;
 use startup::*;
 pub(crate) use state::*;
 pub(crate) use tab_preview::*;

@@ -63,7 +63,10 @@ pub(crate) fn command_editor_view_open_for_input_tab(
 }
 
 pub(crate) fn command_editor_input_context(terminal: &Terminal) -> Option<CommandEditorContext> {
-    command_editor_view_context(terminal)
+    terminal
+        .trusted_shell_prompt()
+        .then(|| command_editor_view_context(terminal))
+        .flatten()
 }
 
 pub(crate) fn command_editor_mouse_paste_kind(
@@ -174,6 +177,16 @@ fn modified_command_editor_input(
     key: &Key,
     mods: ModifiersState,
 ) -> Option<EditorInput> {
+    if mods.control_key() && !mods.alt_key() && matches!(key, Key::Character(text) if text == "_") {
+        return Some(EditorInput::Undo);
+    }
+    if mods.control_key()
+        && mods.shift_key()
+        && !mods.alt_key()
+        && matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("z"))
+    {
+        return Some(EditorInput::Redo);
+    }
     if mods.shift_key() {
         return None;
     }
@@ -219,7 +232,6 @@ fn control_command_editor_input(text: &str) -> Option<EditorInput> {
         "u" | "U" => Some(EditorInput::KillToStart),
         "w" | "W" => Some(EditorInput::DeleteWordLeft),
         "y" | "Y" => Some(EditorInput::Yank),
-        "r" | "R" => Some(EditorInput::Redo),
         _ => None,
     }
 }

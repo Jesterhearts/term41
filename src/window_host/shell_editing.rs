@@ -40,6 +40,10 @@ fn prepare_shell_input(
     if terminal.metadata.shell_integration_phase != ShellIntegrationPhase::Command {
         return;
     }
+    if !terminal.trusted_shell_prompt() {
+        editing.suspended = true;
+        return;
+    }
     if editing.sent.is_some() && !editing.suspended {
         return;
     }
@@ -101,17 +105,24 @@ pub(crate) fn sync_shell_input(
     );
     match bytes {
         Ok(bytes) => {
-            write_host_bytes(target, bytes, true);
+            if !write_host_bytes(target, bytes, true) {
+                restore_shell_editor(target);
+                return Err("terminal input queue is full or closed");
+            }
             target.shell_editing.sent = Some((view.text.clone(), view.cursor));
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(())
         }
         Err(error) => {
-            if let Some(editor) = &target.shell_editing.confirmed {
-                target.command_editor = editor.clone();
-            }
+            restore_shell_editor(target);
             Err(error)
         }
+    }
+}
+
+pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
+    if let Some(editor) = &target.shell_editing.confirmed {
+        target.command_editor = editor.clone();
     }
 }
 
@@ -128,14 +139,15 @@ mod tests {
     #[test]
     fn acquire_only_an_empty_marked_prompt_and_release_for_output() {
         let mut term = TestTerm::new_80x24();
+        term.inner.set_shell_prompt_token(Some("test-token"));
         let mut editor = CommandEditor::new();
         let mut editing = ShellEditing::default();
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editing.sent.is_none());
-        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07already typed");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07already typed");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editing.sent.is_none());
-        term.process(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        term.process(b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_eq!(editing.sent, Some((String::new(), 0)));
         assert!(!editing.suspended);
@@ -150,13 +162,13 @@ mod tests {
         term.process(b"\r\x1b[2K\x1b]133;A\x07$ ");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(!editing.suspended);
-        term.process(b"\x1b]133;B\x07echo hello");
+        term.process(b"\x1b]133;B;term41=test-token\x07echo hello");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_eq!(editor.view(&EditorSettings::default()).text, "echo hello");
         term.process(b"\r\n\x1b]133;C\x07hello\r\n");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editing.suspended);
-        term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(!editing.suspended);
         assert!(editor.is_empty());
@@ -165,15 +177,27 @@ mod tests {
     #[test]
     fn suspended_prompt_and_alternate_screen_do_not_reacquire_input() {
         let mut term = TestTerm::new_80x24();
+        term.inner.set_shell_prompt_token(Some("test-token"));
         let mut editor = CommandEditor::new();
         let mut editing = ShellEditing::default();
-        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
         editing.suspended = true;
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editing.suspended);
-        term.process(b"\x1b[?1049h\x1b]133;A\x07$ \x1b]133;B\x07");
+        term.process(b"\x1b[?1049h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editing.suspended);
+    }
+
+    #[test]
+    fn ordinary_prompt_markers_never_activate_local_editing() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let mut editing = ShellEditing::default();
+        prepare_shell_input(&term, &mut CommandEditor::new(), &mut editing);
+        assert!(editing.sent.is_none());
+        assert!(command_editor_input_context(&term).is_none());
     }
 }

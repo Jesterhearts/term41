@@ -15,7 +15,6 @@ use std::sync::mpsc;
 use std::thread::Thread;
 use std::time::Instant;
 
-use clip41::Clipboard;
 use config41::BellMode;
 use config41::Config;
 use config41::config;
@@ -49,14 +48,14 @@ pub(crate) use crate::renderer::input_encoding::KittyKeyEventType;
 pub(crate) use crate::renderer::input_encoding::ctrl_byte;
 pub(crate) use crate::renderer::input_encoding::kitty_encode_ime_commit;
 pub(crate) use crate::renderer::input_encoding::kitty_encode_input;
+pub(crate) use crate::renderer::input_encoding::latin_shortcut_letter;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_named;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_numpad_character;
+use crate::renderer::pasted_background::WallpaperPaste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 pub(crate) use crate::renderer::pasted_background::effective_bg_path;
-use crate::renderer::pasted_background::encode_png_rgba;
 use crate::renderer::pasted_background::find_pasted_background;
-use crate::renderer::pasted_background::pasted_background_dir;
-use crate::renderer::pasted_background::pasted_background_path;
+use crate::renderer::pasted_background::read_wallpaper_paste;
 use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 use crate::renderer::tab_ui::other_tab_ids;
@@ -94,20 +93,10 @@ cfg_if::cfg_if! {
 #[cfg(feature = "hardware-accelerated")]
 const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
 
-// ---------------------------------------------------------------------------
-// RenderEvent — window thread → render thread (via cueue ring buffer)
-// ---------------------------------------------------------------------------
-
-/// Event sent from the window thread to the render thread through a cueue
-/// SPSC ring buffer. Must be `Default` (for cueue slot initialization).
-/// Only contains types that are small or cheap to clone — the heavyweight
-/// `(Arc<Window>, OwnedDisplayHandle)` for renderer init is sent through a
-/// separate one-shot mpsc channel.
-#[derive(Clone, Debug, Default)]
+/// Ordered window actions sent to the rendering thread. Terminal bells use
+/// a separate coalesced notification because the PTY can generate them.
+#[derive(Debug)]
 pub enum RenderEvent {
-    #[default]
-    None,
-    Bell(TabId),
     Resized {
         width: u32,
         height: u32,
@@ -134,7 +123,7 @@ pub enum RenderEvent {
 pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     renderer: Option<Renderer>,
-    event_rx: cueue::Reader<RenderEvent>,
+    event_rx: mpsc::Receiver<RenderEvent>,
     transfer_rx: mpsc::Receiver<TabTransfer>,
     config_reload: Arc<AtomicBool>,
     proxy: WindowProxy,
@@ -148,6 +137,7 @@ pub struct RenderHost {
     font_system: FontSystem,
 
     config: Config,
+    requested_dpi_scale: Option<f32>,
 
     applied_title: Option<String>,
     scripts: ScriptRuntime,
@@ -177,11 +167,8 @@ pub struct RenderHost {
     /// hammering it every frame would churn without value.
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
-    /// Window-level clipboard, separate from the per-tab terminal
-    /// clipboards (which exist so OSC 52 sets are scoped per-tab). Used
-    /// by `PasteAsBackground` to read image data from the system
-    /// clipboard regardless of which tab is active.
-    clipboard: Clipboard,
+    wallpaper_paste: Option<mpsc::Receiver<std::io::Result<WallpaperPaste>>>,
+    ignore_wallpaper_paste: bool,
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
@@ -194,7 +181,7 @@ pub struct RenderHost {
 
 impl RenderHost {
     pub fn new(
-        event_rx: cueue::Reader<RenderEvent>,
+        event_rx: mpsc::Receiver<RenderEvent>,
         transfer_rx: mpsc::Receiver<TabTransfer>,
         config_reload: Arc<AtomicBool>,
         proxy: WindowProxy,
@@ -225,6 +212,7 @@ impl RenderHost {
             launch_directory,
             launch_environment,
             font_system,
+            requested_dpi_scale: config.dpi_scale,
             config,
             applied_title: None,
             scripts,
@@ -242,7 +230,8 @@ impl RenderHost {
             window: None,
             render_thread_handle,
             ime_cursor_area: None,
-            clipboard: Clipboard::new(),
+            wallpaper_paste: None,
+            ignore_wallpaper_paste: false,
             input_state,
             should_exit: false,
         }
@@ -359,9 +348,9 @@ impl RenderHost {
                     )
                 });
                 let Some(renderer) = renderer else {
-                    // The startup surface was released to make room for this
-                    // one, so there is no longer anything to fall back to.
-                    return Err("gpu: cannot create a drawing surface");
+                    self.accept_startup_tabs(startup_tabs);
+                    self.restore_software_renderer();
+                    return Ok(());
                 };
                 self.renderer = Some(renderer);
                 self.accept_startup_tabs(startup_tabs);
@@ -372,8 +361,16 @@ impl RenderHost {
             self.drain_transfers();
             self.drain_child_exit_notifications();
             self.reload_config_if_requested();
-            if self.should_exit || self.event_rx.is_abandoned() {
+            if self.should_exit {
                 break;
+            }
+            if self
+                .renderer
+                .as_ref()
+                .is_some_and(Renderer::lost_device_or_surface)
+            {
+                self.restore_software_renderer();
+                return Ok(());
             }
             self.update_ime_cursor_area();
             self.renderer.as_mut().unwrap().advance_background_frame();
@@ -401,6 +398,21 @@ impl RenderHost {
             return;
         };
         self.accept_startup_tabs(tabs);
+        self.run_software_frames();
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    fn restore_software_renderer(&mut self) {
+        warn!("GPU surface or device unavailable; continuing with software rendering");
+        self.renderer = None;
+        self.proxy
+            .send_event(WindowMessage::RestoreSoftwareRenderer(Box::new(
+                self.font_system.fork(),
+            )));
+        self.run_software_frames();
+    }
+
+    fn run_software_frames(&mut self) {
         self.sync_software_layout();
         self.update_background(effective_bg_path(&self.config), false);
 
@@ -411,7 +423,7 @@ impl RenderHost {
             self.reload_config_if_requested();
             self.sync_loaded_font_metrics();
 
-            if self.should_exit || self.event_rx.is_abandoned() {
+            if self.should_exit {
                 break;
             }
 
@@ -444,13 +456,19 @@ impl RenderHost {
     }
 
     fn drain_render_events(&mut self) {
-        let events: Vec<RenderEvent> = self.event_rx.read_chunk().to_vec();
-        self.event_rx.commit();
-        for event in &events {
-            if self.should_exit {
-                break;
+        self.finish_wallpaper_paste();
+        while !self.should_exit {
+            match self.event_rx.try_recv() {
+                Ok(event) => self.handle_render_event(&event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.should_exit = true;
+                }
             }
-            self.handle_render_event(event);
+        }
+        let bell = self.input_state.lock().pending_bell.take();
+        if let Some(tab_id) = bell.filter(|_| !self.should_exit) {
+            self.handle_bell(tab_id);
         }
     }
 
@@ -604,8 +622,6 @@ impl RenderHost {
         event: &RenderEvent,
     ) {
         match event {
-            RenderEvent::None => {}
-            RenderEvent::Bell(tab_id) => self.handle_bell(*tab_id),
             RenderEvent::Resized { width, height } => {
                 self.window_size = (*width, *height);
                 self.handle_resize();
@@ -726,77 +742,52 @@ impl RenderHost {
     // -- Background-image actions ------------------------------------------
 
     fn handle_paste_as_background(&mut self) {
-        let Some(dir) = pasted_background_dir() else {
-            warn!("paste-as-background: no data directory available on this platform");
-            self.fire_ui_bell();
-            return;
-        };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            warn!(
-                "paste-as-background: failed to create {}: {e}",
-                dir.display()
-            );
-            self.fire_ui_bell();
+        if self.wallpaper_paste.is_some() {
             return;
         }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let render_thread = std::thread::current();
+        let worker = std::thread::Builder::new()
+            .name("wallpaper-paste".into())
+            .spawn(move || {
+                let _ = sender.send(read_wallpaper_paste());
+                render_thread.unpark();
+            });
+        if worker.is_ok() {
+            self.wallpaper_paste = Some(receiver);
+            self.ignore_wallpaper_paste = false;
+        }
+    }
 
-        // Try raw clipboard bytes first — preserves GIF animation that
-        // arboard's decoded-RGBA path would flatten to a single frame.
-        if let Some(bytes) = clip41::get_raw_image_bytes()
-            && let Some(kind) = infer::get(&bytes)
-        {
-            let ext = kind.extension();
-            let path = dir.join(format!("pasted_background.{ext}"));
-            clear_pasted_backgrounds();
-            if let Err(e) = std::fs::write(&path, &bytes) {
-                warn!(
-                    "paste-as-background: failed to write {}: {e}",
-                    path.display()
-                );
-                self.fire_ui_bell();
-                return;
+    fn finish_wallpaper_paste(&mut self) {
+        let Some(receiver) = &self.wallpaper_paste else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("wallpaper worker stopped"))
             }
-            info!(
-                "background: pasted {} saved to {} ({} bytes)",
-                kind.mime_type(),
-                path.display(),
-                bytes.len()
-            );
-            self.update_background(Some(path), true);
+        };
+        self.wallpaper_paste = None;
+        if self.ignore_wallpaper_paste {
             return;
         }
-
-        // Fallback: arboard decoded RGBA → PNG. Handles cases where the
-        // raw-bytes path isn't available (non-Linux, tools not installed,
-        // or the clipboard holds a bitmap with no encoded-format version).
-        let Some(img) = self.clipboard.get_image() else {
-            warn!("paste-as-background: clipboard does not hold image data");
-            self.fire_ui_bell();
-            return;
-        };
-        let Some(path) = pasted_background_path("png") else {
-            self.fire_ui_bell();
-            return;
-        };
-        clear_pasted_backgrounds();
-        if let Err(e) = encode_png_rgba(&path, img.width, img.height, &img.rgba) {
-            warn!(
-                "paste-as-background: failed to write {}: {e}",
-                path.display()
-            );
-            self.fire_ui_bell();
-            return;
+        match result.and_then(WallpaperPaste::save) {
+            Ok(path) => {
+                info!("background: pasted image saved to {}", path.display());
+                self.update_background(Some(path), true);
+            }
+            Err(error) => {
+                warn!("paste-as-background: {error}");
+                self.fire_ui_bell();
+            }
         }
-        info!(
-            "background: pasted image saved to {} ({}x{})",
-            path.display(),
-            img.width,
-            img.height
-        );
-        self.update_background(Some(path), true);
     }
 
     fn handle_clear_pasted_background(&mut self) {
+        self.ignore_wallpaper_paste = true;
         let Some(path) = find_pasted_background() else {
             return;
         };
@@ -1099,6 +1090,7 @@ impl RenderHost {
         self.applied_title = None;
         self.config.script_permissions = cfg.script_permissions.clone();
         self.config.compatibility = cfg.compatibility;
+        self.config.shell_integration = cfg.shell_integration;
         self.config.command_editor = cfg.command_editor.clone();
         self.sync_input_state_from_config();
 
@@ -1112,18 +1104,19 @@ impl RenderHost {
             self.sync_input_state();
         }
 
-        if cfg.dpi_scale != self.config.dpi_scale {
+        if cfg.dpi_scale != self.requested_dpi_scale {
             warn!(
-                "config: dpi_scale changed ({:?} → {:?}); restart to apply",
-                self.config.dpi_scale, cfg.dpi_scale
+                "config: dpi_scale changed ({:?} to {:?}); restart to apply",
+                self.requested_dpi_scale, cfg.dpi_scale
             );
+            self.requested_dpi_scale = cfg.dpi_scale;
         }
 
         let fonts_changed = cfg.fonts != self.config.fonts;
         let size_changed = (cfg.font_size - self.config.font_size).abs() > f32::EPSILON;
         let ss_changed = cfg.font_supersampling != self.config.font_supersampling;
         let new_tab_text_changed = cfg.new_tab_text != self.config.new_tab_text;
-        if fonts_changed || size_changed || ss_changed || new_tab_text_changed {
+        if fonts_changed || size_changed || ss_changed {
             self.font_system
                 .reload(cfg.fonts.clone(), cfg.font_size, cfg.font_supersampling);
             self.reset_glyph_atlas();
@@ -1131,8 +1124,10 @@ impl RenderHost {
             self.config.fonts = cfg.fonts.clone();
             self.config.font_size = cfg.font_size;
             self.config.font_supersampling = cfg.font_supersampling;
-            self.config.new_tab_text = cfg.new_tab_text;
             self.sync_input_state();
+        }
+        if new_tab_text_changed {
+            self.config.new_tab_text = cfg.new_tab_text;
         }
         if status_line_changed {
             self.recalculate_grid_size();
@@ -1140,15 +1135,24 @@ impl RenderHost {
         self.sync_software_layout();
         if (cfg.opacity - self.config.opacity).abs() > f32::EPSILON {
             warn!(
-                "config: opacity changed ({} → {}); restart to apply",
+                "config: opacity changed ({} to {}); restart to apply",
                 self.config.opacity, cfg.opacity
             );
+            self.config.opacity = cfg.opacity;
         }
         if self.config.power_preference != cfg.power_preference {
             warn!(
-                "config: power_preference changed ({:?} → {:?}); restart to apply",
+                "config: power_preference changed ({:?} to {:?}); restart to apply",
                 self.config.power_preference, cfg.power_preference
             );
+            self.config.power_preference = cfg.power_preference;
+        }
+        if self.config.vsync != cfg.vsync {
+            warn!(
+                "config: vsync changed ({:?} to {:?}); restart to apply",
+                self.config.vsync, cfg.vsync
+            );
+            self.config.vsync = cfg.vsync;
         }
 
         // Background hot-reload. Path: pasted-on-disk always wins
@@ -1294,10 +1298,9 @@ impl RenderHost {
                     let sticky_prompt_row = sticky_prompt::row_snapshot(&terminal, &snap);
                     (images, sticky_prompt_row)
                 });
-            self.last_visible_images = images.clone();
+            self.last_visible_images = images;
             sticky_prompt_row
         };
-        let visible_images = self.last_visible_images.clone();
         if self.last_rendered_tab_id != Some(active_tab_id) {
             snap.reset_cached_rows = true;
         }
@@ -1312,7 +1315,7 @@ impl RenderHost {
             acquired,
             &mut self.font_system,
             active_tab_id,
-            &visible_images,
+            &self.last_visible_images,
             &snap,
             &tab_infos,
             self.config.new_tab_text.clone(),

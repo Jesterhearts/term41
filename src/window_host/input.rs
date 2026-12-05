@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc;
-use std::thread;
+use std::sync::atomic::Ordering;
 
 use clip41::ClipboardKind;
 use commands41::EditOutcome;
@@ -35,6 +34,7 @@ use super::InputEndpoint;
 use super::InputRuntime;
 use super::KeyboardRuntime;
 use super::PermissionDecision;
+use super::PermissionRequest;
 use super::RecordingPopupState;
 use super::RenderRuntime;
 use super::StartupState;
@@ -99,6 +99,7 @@ use crate::renderer::RenderEvent;
 use crate::renderer::ctrl_byte;
 use crate::renderer::kitty_encode_ime_commit;
 use crate::renderer::kitty_encode_input;
+use crate::renderer::latin_shortcut_letter;
 use crate::renderer::legacy_encode_named;
 use crate::renderer::legacy_encode_numpad_character;
 use crate::reset_tab_viewport_and_invalidate;
@@ -178,6 +179,9 @@ pub(crate) fn handle_permission_modal_key(
     let Some(decision) = permission_key_decision(key) else {
         return;
     };
+    if decision == PermissionDecision::Allow && !super::permission_details_fit(host) {
+        return;
+    }
     settle_permission_modal(host, decision);
 }
 
@@ -392,23 +396,26 @@ pub(crate) fn write_host_bytes(
     target: &mut InputEndpoint,
     host_bytes: Vec<u8>,
     reset_viewport: bool,
-) {
+) -> bool {
     if host_bytes.is_empty() {
-        return;
+        return true;
     }
-    let _ = target.writer.write(&host_bytes);
+    if target.writer.write(&host_bytes).is_err() {
+        return false;
+    }
     if reset_viewport {
         let mut terminal = target.terminal.lock();
         reset_viewport_and_invalidate(&mut terminal);
         unpark_thread_if_started(&target.terminal_thread);
     }
+    true
 }
 
 pub(crate) fn emit_host_input(
     target: &mut InputEndpoint,
     input: HostInput<'_>,
     reset_viewport: bool,
-) {
+) -> bool {
     let effects = {
         let mut terminal = target.terminal.lock();
         apply_host_input(&mut terminal, input)
@@ -417,7 +424,7 @@ pub(crate) fn emit_host_input(
         super::suspend_shell_editing(target);
     }
     unpark_thread_if_started(&target.terminal_thread);
-    write_host_bytes(target, effects.host_bytes, reset_viewport);
+    write_host_bytes(target, effects.host_bytes, reset_viewport)
 }
 
 pub(crate) fn apply_terminal_effects(
@@ -442,15 +449,11 @@ pub(crate) fn apply_terminal_effects(
     {
         request_window_grid_size(host, cols, rows);
     }
-    if bell {
-        send(&mut host.render, RenderEvent::Bell(tab_id));
+    if bell && host.input.active_tab == Some(tab_id) {
+        host.render.input_state.lock().pending_bell = Some(tab_id);
+        unpark_thread_if_started(&host.render.thread_handle);
     }
-    for request in clipboard_requests {
-        request_clipboard_permission(host, tab_id, request);
-    }
-    for request in kitty_file_requests {
-        request_kitty_file_permission(host, tab_id, request);
-    }
+    debug_assert!(clipboard_requests.is_empty() && kitty_file_requests.is_empty());
     let has_cached_editor_view = {
         let state = host.render.input_state.lock();
         state.command_editor_views.contains_key(&tab_id)
@@ -460,21 +463,56 @@ pub(crate) fn apply_terminal_effects(
     }
 }
 
-pub(crate) fn request_clipboard_permission(
+pub(crate) fn receive_permission_requests(
     host: &mut WindowHost,
     tab_id: TabId,
-    request: ClipboardRequest,
 ) {
-    let (response_tx, response_rx) = mpsc::channel();
-    request_permission(host, request.permission_feature().to_string(), response_tx);
-    let proxy = host.render.event_proxy.clone();
-    thread::spawn(move || {
-        let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
-        proxy.send_tab_event(
-            tab_id,
-            super::TabMessage::ClipboardDecision(request, decision),
-        );
-    });
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
+        return;
+    };
+    let pending = std::mem::take(&mut *target.route.pending_permissions.lock());
+    for request in pending
+        .clipboard_requests
+        .into_iter()
+        .map(PermissionRequest::Clipboard)
+        .chain(
+            pending
+                .kitty_file_requests
+                .into_iter()
+                .map(|request| PermissionRequest::KittyFile(Box::new(request))),
+        )
+    {
+        request_permission(host, tab_id, request);
+    }
+}
+
+pub(crate) fn resolve_permission_request(
+    input: &mut InputRuntime,
+    tab_id: TabId,
+    request: PermissionRequest,
+    decision: PermissionDecision,
+) {
+    if !input
+        .endpoints
+        .get(&tab_id)
+        .is_some_and(|target| !target.route.exited.load(Ordering::Acquire))
+    {
+        return;
+    }
+    match request {
+        PermissionRequest::Clipboard(request) => {
+            resolve_clipboard_request(input, tab_id, request, decision)
+        }
+        PermissionRequest::KittyFile(request) => {
+            resolve_kitty_file_request(input, tab_id, *request, decision)
+        }
+        PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
+            if let Err(error) = open::that_detached(&url) {
+                warn!("failed to open hyperlink: {error}");
+            }
+        }
+        PermissionRequest::OpenLink(_) => {}
+    }
 }
 
 pub(crate) fn resolve_clipboard_request(
@@ -495,23 +533,6 @@ pub(crate) fn resolve_clipboard_request(
     };
     unpark_thread_if_started(&target.terminal_thread);
     write_host_bytes(target, host_bytes, false);
-}
-
-pub(crate) fn request_kitty_file_permission(
-    host: &mut WindowHost,
-    tab_id: TabId,
-    request: KittyFileRequest,
-) {
-    let (response_tx, response_rx) = mpsc::channel();
-    request_permission(host, request.permission_feature(), response_tx);
-    let proxy = host.render.event_proxy.clone();
-    thread::spawn(move || {
-        let decision = response_rx.recv().unwrap_or(PermissionDecision::Deny);
-        proxy.send_tab_event(
-            tab_id,
-            super::TabMessage::KittyFileDecision(Box::new(request), decision),
-        );
-    });
 }
 
 pub(crate) fn resolve_kitty_file_request(
@@ -585,8 +606,6 @@ fn handle_command_editor_input(
     if !super::shell_editing_active(target) {
         return false;
     }
-    host.command.catalog.refresh_for_config(&config);
-    let command_words = host.command.catalog.names().to_vec();
     let modifiers = source.modifiers(&host.keyboard);
     let input = match (source, key) {
         (InputSource::Ime, Key::Character(text)) => Some(EditorInput::Insert(text.to_string())),
@@ -595,6 +614,7 @@ fn handle_command_editor_input(
     let Some(input) = input else {
         return false;
     };
+    let command_words = super::editor_command_words(host, &config);
     let (editor_context, terminal_has_selection) = {
         let Some(target) = host.input.endpoints.get(&tab_id) else {
             return false;
@@ -618,15 +638,26 @@ fn handle_command_editor_input(
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return false;
         };
-        let settings =
-            command_editor_settings(&config, context.current_dir, command_words, history_entries);
+        let settings = command_editor_settings(
+            &config,
+            target.hooked_shell,
+            context.current_dir,
+            command_words,
+            history_entries,
+        );
         let editor_was_empty = target.command_editor.is_empty();
         let outcome = apply_input(&mut target.command_editor, input.clone(), &settings);
         match outcome {
             EditOutcome::Submitted(command) => {
-                super::suspend_shell_editing(target);
-                write_host_bytes(target, vec![b'\r'], true);
-                (true, None, Some(command))
+                if write_host_bytes(target, vec![b'\r'], true) {
+                    super::suspend_shell_editing(target);
+                    (true, None, Some(command))
+                } else {
+                    super::restore_shell_editor(target);
+                    let view =
+                        command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                    (true, view, None)
+                }
             }
             EditOutcome::Updated => {
                 let view = command_editor_view(&target.command_editor, &settings, config.vim_mode);
@@ -634,9 +665,15 @@ fn handle_command_editor_input(
             }
             EditOutcome::Canceled => {
                 if control_c {
-                    super::suspend_shell_editing(target);
-                    write_host_bytes(target, vec![3], true);
-                    (true, None, None)
+                    if write_host_bytes(target, vec![3], true) {
+                        super::suspend_shell_editing(target);
+                        (true, None, None)
+                    } else {
+                        super::restore_shell_editor(target);
+                        let view =
+                            command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                        (true, view, None)
+                    }
                 } else {
                     let view =
                         command_editor_view(&target.command_editor, &settings, config.vim_mode);
@@ -686,8 +723,7 @@ pub(crate) fn handle_command_editor_clipboard_action(
     if !super::shell_editing_active(target) {
         return false;
     }
-    host.command.catalog.refresh_for_config(&config);
-    let command_words = host.command.catalog.names().to_vec();
+    let command_words = super::editor_command_words(host, &config);
     let context = {
         let Some(target) = host.input.endpoints.get(&tab_id) else {
             return false;
@@ -704,8 +740,13 @@ pub(crate) fn handle_command_editor_clipboard_action(
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return false;
         };
-        let settings =
-            command_editor_settings(&config, context.current_dir, command_words, history_entries);
+        let settings = command_editor_settings(
+            &config,
+            target.hooked_shell,
+            context.current_dir,
+            command_words,
+            history_entries,
+        );
 
         match action {
             Action::Paste => {
@@ -817,13 +858,15 @@ pub(crate) fn run_local_action(
         }
         Action::Copy => true,
         Action::Paste => {
-            emit_host_input(
+            if !emit_host_input(
                 target,
                 HostInput::PasteFromClipboard {
                     kind: ClipboardKind::Clipboard,
                 },
                 true,
-            );
+            ) {
+                show_toast(host, "Could not paste: terminal input is full or closed");
+            }
             true
         }
         Action::OpenSearch => {
@@ -963,6 +1006,11 @@ pub(crate) fn handle_key_event(
         repeat,
         ..
     } = event;
+    if repeat
+        && (host.modals.permission_modal.is_some() || host.modals.history_confirmation.is_some())
+    {
+        return;
+    }
     if repeat && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
         forward_recorded_repeat(
             host,
@@ -973,11 +1021,28 @@ pub(crate) fn handle_key_event(
         );
         return;
     }
-    let Some(active_tab_id) = route_local_input(host, &key, InputSource::Keyboard) else {
+    let modifiers = host.keyboard.modifiers;
+    let latin_key =
+        latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
+    let local_key = if modifiers.control_key() && !modifiers.alt_key() {
+        latin_key.as_ref().unwrap_or(&key)
+    } else {
+        &key
+    };
+    let Some(active_tab_id) = route_local_input(host, local_key, InputSource::Keyboard) else {
         return;
     };
 
-    if let Some(action) = keybindings(&host.render).lookup(&key, host.keyboard.modifiers) {
+    let bindings = keybindings(&host.render);
+    let binding = bindings.lookup(&key, modifiers).or_else(|| {
+        if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+            && !modifiers.alt_key()
+        {
+            return bindings.lookup(latin_key.as_ref()?, modifiers);
+        }
+        None
+    });
+    if let Some(action) = binding {
         if run_local_action(host, action, active_tab_id) {
             notify_interaction_changed(
                 &host.input,
@@ -1004,9 +1069,11 @@ pub(crate) fn handle_key_event(
     if let Some(selector) = dec_udk_selector(&key, host.keyboard.modifiers) {
         let bytes = { target.terminal.lock().user_defined_key(selector) };
         if let Some(bytes) = bytes {
+            if target.writer.write(&bytes).is_err() {
+                return;
+            }
             super::handoff_shell_input(target, &bytes);
             reset_viewport_and_invalidate(&mut target.terminal.lock());
-            let _ = target.writer.write(&bytes);
             record_forwarded_key(
                 &mut host.keyboard,
                 physical,
@@ -1058,9 +1125,11 @@ pub(crate) fn handle_key_event(
         kitty_flags,
         c1_mode,
     ) {
+        if target.writer.write(&bytes).is_err() {
+            return;
+        }
         super::handoff_shell_input(target, &bytes);
         reset_viewport_and_invalidate(&mut target.terminal.lock());
-        let _ = target.writer.write(&bytes);
         record_forwarded_key(
             &mut host.keyboard,
             physical,
@@ -1083,7 +1152,10 @@ pub(crate) fn handle_key_event(
 
     if host.keyboard.modifiers.control_key()
         && match &key {
-            Key::Character(c) => ctrl_byte(c),
+            Key::Character(c) => ctrl_byte(c).or_else(|| {
+                let letter = latin_shortcut_letter(&key, physical)?;
+                Some(letter as u8 - b'a' + 1)
+            }),
             Key::Named(NamedKey::Space) => Some(0x00),
             _ => None,
         } == Some(0x03)
@@ -1111,9 +1183,11 @@ pub(crate) fn handle_key_event(
     );
 
     if let Some(bytes) = bytes {
+        if target.writer.write(&bytes).is_err() {
+            return;
+        }
         super::handoff_shell_input(target, &bytes);
         reset_viewport_and_invalidate(&mut target.terminal.lock());
-        let _ = target.writer.write(&bytes);
         record_forwarded_key(
             &mut host.keyboard,
             physical,
@@ -1293,7 +1367,10 @@ fn legacy_encode_key(
 ) -> Option<Vec<u8>> {
     if modifiers.control_key() {
         let byte = match key {
-            Key::Character(c) => ctrl_byte(c),
+            Key::Character(c) => ctrl_byte(c).or_else(|| {
+                let letter = latin_shortcut_letter(key, physical)?;
+                Some(letter as u8 - b'a' + 1)
+            }),
             Key::Named(NamedKey::Space) => Some(0x00),
             _ => None,
         };

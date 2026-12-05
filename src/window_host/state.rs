@@ -15,7 +15,6 @@ use commands41::CommandLineView;
 use commands41::HistoryEntry;
 use config41::CommandEditorConfig;
 use config41::keybindings::Keybindings;
-use history41::HistoryStore;
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyWriter;
@@ -70,8 +69,22 @@ pub(crate) enum WindowMessage {
         start_terminal: Box<dyn FnOnce() + Send>,
     },
     RemoveInputEndpoint(TabId),
+    ShellHistoryLoaded {
+        limit: usize,
+        entries: Vec<HistoryEntry>,
+    },
+    RecentHistoryLoaded {
+        cwd: PathBuf,
+        limit: usize,
+        entries: Vec<HistoryEntry>,
+    },
+    AllHistoryLoaded(Result<Vec<history41::StoredHistoryEntry>, String>),
+    HistoryMutationFinished(Result<String, String>),
+    CommandCatalogLoaded(CommandCatalog),
     SetActiveInputTab(Option<TabId>),
     UseSoftwareRenderer,
+    #[cfg(feature = "hardware-accelerated")]
+    RestoreSoftwareRenderer(Box<font41::FontSystem>),
     SoftwareScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
     SoftwareBackground {
         path: Option<PathBuf>,
@@ -86,14 +99,12 @@ pub(crate) enum WindowMessage {
     },
     DismissRecordingPopup(u64),
     ShowToast(String),
-    DismissToast(u64),
 }
 
 /// Worker replies addressed to a session follow it across window moves.
 pub(crate) enum TabMessage {
     TerminalEffects(TerminalEffects),
-    ClipboardDecision(ClipboardRequest, PermissionDecision),
-    KittyFileDecision(Box<KittyFileRequest>, PermissionDecision),
+    PermissionRequestsReady,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +144,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) writer: PtyWriter,
     pub(crate) recorder: RecorderControl,
     pub(crate) command_editor: CommandEditor,
+    pub(crate) hooked_shell: Option<hooks41::Shell>,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
     pub(crate) route: Arc<SessionRoute>,
 }
@@ -156,6 +168,7 @@ pub(crate) struct HistoryConfirmationView {
 pub(crate) enum HistoryConfirmation {
     ClearAll,
     ClearDirectory(PathBuf),
+    DeleteEntries(Vec<history41::HistoryEntryKey>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,13 +177,31 @@ pub(crate) enum PermissionDecision {
     Deny,
 }
 
-pub(crate) struct PermissionRequest {
-    pub(crate) feature: String,
-    pub(crate) response_tx: mpsc::Sender<PermissionDecision>,
+pub(crate) enum PermissionRequest {
+    Clipboard(ClipboardRequest),
+    KittyFile(Box<KittyFileRequest>),
+    OpenLink(String),
+}
+
+impl PermissionRequest {
+    pub(crate) fn coalesces_with(
+        &self,
+        other: &Self,
+    ) -> bool {
+        match (self, other) {
+            (Self::Clipboard(a), Self::Clipboard(b)) => a == b,
+            (Self::KittyFile(a), Self::KittyFile(b)) => a.coalesces_with(b),
+            (Self::OpenLink(a), Self::OpenLink(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct PermissionModalState {
-    pub(crate) response_tx: mpsc::Sender<PermissionDecision>,
+    pub(crate) tab_id: TabId,
+    pub(crate) request: PermissionRequest,
+    pub(crate) shown_at: Instant,
+    pub(crate) pressed: Option<renderer::PermissionChoice>,
 }
 
 pub(crate) enum RecordingPopupState {
@@ -201,6 +232,7 @@ pub(crate) struct InputState {
     pub(crate) history_deletion: Option<super::HistoryDeletionView>,
     pub(crate) toast: Option<ToastView>,
     pub(crate) preedit: Option<PreeditState>,
+    pub(crate) pending_bell: Option<TabId>,
 }
 
 impl InputState {
@@ -284,17 +316,26 @@ pub(crate) struct InputRuntime {
 
 pub(crate) struct CommandRuntime {
     pub(crate) catalog: CommandCatalog,
-    pub(crate) history_store: Option<HistoryStore>,
+    pub(crate) catalog_updated: Option<Instant>,
+    pub(crate) catalog_loading: bool,
     pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     pub(crate) shell_history_entries: Vec<HistoryEntry>,
-    pub(crate) shell_history_loaded: bool,
-    pub(crate) shell_history_enabled: bool,
+    pub(crate) shell_history_limit: Option<usize>,
+    pub(crate) shell_history_loading: bool,
+    pub(crate) recent_history: Option<RecentHistory>,
+    pub(crate) recent_history_loading: bool,
+}
+
+pub(crate) struct RecentHistory {
+    pub(crate) cwd: PathBuf,
+    pub(crate) limit: usize,
+    pub(crate) entries: Vec<HistoryEntry>,
+    pub(crate) received_at: Instant,
 }
 
 pub(crate) struct RenderRuntime {
     pub(crate) input_state: Arc<Mutex<InputState>>,
-    pub(crate) event_tx: cueue::Writer<RenderEvent>,
-    // The bounded input queue can drop events under load. A move cannot.
+    pub(crate) event_tx: mpsc::Sender<RenderEvent>,
     pub(crate) transfer_tx: mpsc::Sender<TabTransfer>,
     pub(crate) thread_handle: Arc<OnceLock<std::thread::Thread>>,
     pub(crate) event_proxy: WindowProxy,
@@ -335,6 +376,7 @@ pub(crate) struct MouseRuntime {
     pub(crate) mouse_buttons: MouseButtonState,
     pub(crate) last_motion_position: Option<(u32, u32)>,
     pub(crate) last_click_time: Option<Instant>,
+    pub(crate) last_titlebar_click: Option<(Instant, (f64, f64))>,
     pub(crate) last_click_cell: Option<(u32, u32)>,
     pub(crate) click_count: u32,
     pub(crate) left_drag_active: bool,
@@ -377,9 +419,9 @@ pub(crate) struct ModalRuntime {
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
     pub(crate) history_confirmation: Option<HistoryConfirmation>,
-    pub(crate) queued_permission_requests: VecDeque<PermissionRequest>,
+    pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) next_recording_popup_token: u64,
-    pub(crate) next_toast_token: u64,
+    pub(crate) toast_deadline: Option<Instant>,
 }
 
 pub(crate) fn permission_key_decision(key: &Key) -> Option<PermissionDecision> {
@@ -514,6 +556,7 @@ mod tests {
             history_deletion: None,
             toast: None,
             preedit: None,
+            pending_bell: None,
         };
         assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Tab(0)));
 
