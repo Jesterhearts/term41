@@ -1266,6 +1266,7 @@ pub(crate) fn handle_key_event(
             location,
             physical,
             modifiers: kitty_modifiers,
+            lock_keys: native_lock_keys(),
             event_type: KittyKeyEventType::Press,
         },
         kitty_flags,
@@ -1394,6 +1395,7 @@ pub(crate) fn handle_key_release(
             location,
             physical: event.physical_key,
             modifiers,
+            lock_keys: native_lock_keys(),
             event_type: KittyKeyEventType::Release,
         },
         flags,
@@ -1459,6 +1461,7 @@ fn forward_recorded_repeat(
                     location: *location,
                     physical,
                     modifiers,
+                    lock_keys: native_lock_keys(),
                     event_type: KittyKeyEventType::Repeat,
                 },
                 flags,
@@ -1625,6 +1628,7 @@ pub(crate) fn handle_modifiers_changed(
 pub(crate) fn sync_modifier_key_from_keyboard_event(
     keyboard: &mut KeyboardRuntime,
     physical: PhysicalKey,
+    logical: &Key,
     state: ElementState,
 ) {
     let pressed = state == ElementState::Pressed;
@@ -1638,13 +1642,46 @@ pub(crate) fn sync_modifier_key_from_keyboard_event(
             keyboard.physical_modifiers.control_right = pressed;
         }
         PhysicalKey::Code(KeyCode::AltLeft) => keyboard.physical_modifiers.alt_left = pressed,
-        PhysicalKey::Code(KeyCode::AltRight) => keyboard.physical_modifiers.alt_right = pressed,
+        PhysicalKey::Code(KeyCode::AltRight) => {
+            // Winit filters synthetic Alt and Ctrl when the Windows layout
+            // treats right Alt as AltGraph. Keep that distinction here too.
+            keyboard.physical_modifiers.alt_right =
+                pressed && *logical != Key::Named(NamedKey::AltGraph);
+        }
         PhysicalKey::Code(KeyCode::SuperLeft) => keyboard.physical_modifiers.super_left = pressed,
         PhysicalKey::Code(KeyCode::SuperRight) => {
             keyboard.physical_modifiers.super_right = pressed;
         }
         _ => {}
     }
+}
+
+#[cfg(windows)]
+fn native_lock_keys() -> terminal41::KittyKeys {
+    use terminal41::KittyKeys;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CAPITAL;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_NUMLOCK;
+
+    // The low bit is the toggle state associated with this message queue.
+    // SAFETY: These are valid virtual-key codes and the API takes no pointers.
+    unsafe {
+        let mut locks = KittyKeys::empty();
+        locks.set(
+            KittyKeys::CAPS_LOCK,
+            GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0,
+        );
+        locks.set(
+            KittyKeys::NUM_LOCK,
+            GetKeyState(i32::from(VK_NUMLOCK)) & 1 != 0,
+        );
+        locks
+    }
+}
+
+#[cfg(not(windows))]
+fn native_lock_keys() -> terminal41::KittyKeys {
+    terminal41::KittyKeys::empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

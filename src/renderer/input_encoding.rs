@@ -37,8 +37,13 @@ pub(crate) fn latin_shortcut_letter(
     char::from_u32(kitty_base_layout_code(physical)?).filter(char::is_ascii_alphabetic)
 }
 
-fn kitty_modifier_bits(mods: ModifiersState) -> u8 {
-    let mut b = 0;
+const LOCK_MODIFIERS: u8 = KittyKeys::CAPS_LOCK.bits() | KittyKeys::NUM_LOCK.bits();
+
+fn kitty_modifier_bits(
+    mods: ModifiersState,
+    lock_keys: KittyKeys,
+) -> u8 {
+    let mut b = lock_keys.bits() & LOCK_MODIFIERS;
     if mods.shift_key() {
         b |= KittyKeys::SHIFT.bits();
     }
@@ -97,6 +102,7 @@ pub(crate) struct KittyInput<'a> {
     pub(crate) location: KeyLocation,
     pub(crate) physical: PhysicalKey,
     pub(crate) modifiers: ModifiersState,
+    pub(crate) lock_keys: KittyKeys,
     pub(crate) event_type: KittyKeyEventType,
 }
 
@@ -112,7 +118,7 @@ pub(crate) fn kitty_encode_input(
         return None;
     }
 
-    let mod_bits = kitty_modifier_bits(input.modifiers);
+    let mod_bits = kitty_modifier_bits(input.modifiers, input.lock_keys);
     let all_as_escape = flags.contains(KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
     let disambiguate = all_as_escape || flags.contains(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
     let report_events = flags.contains(KittyFlags::REPORT_EVENT_TYPES);
@@ -139,7 +145,8 @@ pub(crate) fn kitty_encode_input(
                 ));
             }
 
-            let has_non_shift_modifier = mod_bits & !KittyKeys::SHIFT.bits() != 0;
+            let has_non_shift_modifier =
+                mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
             if !(all_as_escape
                 || disambiguate && has_non_shift_modifier
                 || report_events && !produces_text)
@@ -225,7 +232,7 @@ fn format_csi_u(
         }
     }
 
-    out.write_fmt(format_args!(";{}", mod_bits + 1))
+    out.write_fmt(format_args!(";{}", u16::from(mod_bits) + 1))
         .expect("write to Vec is infallible");
     if let Some(event_type) = event_type {
         out.write_fmt(format_args!(":{}", event_type as u8))
@@ -309,7 +316,7 @@ fn kitty_encode_named(
         let legacy_reset_key =
             matches!(named, NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace);
         let space_needs_disambiguation =
-            named == NamedKey::Space && mod_bits & !KittyKeys::SHIFT.bits() != 0;
+            named == NamedKey::Space && mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
         let encode = all_as_escape
             || (!legacy_reset_key
                 && ((report_events && !produces_text)
@@ -453,7 +460,7 @@ fn format_legacy_function_key(
     action: char,
     c1_mode: C1Mode,
 ) -> Vec<u8> {
-    let mod_param = mod_bits + 1;
+    let mod_param = u16::from(mod_bits) + 1;
     match event_type {
         Some(event_type) => encode_csi_bytes(
             format_args!("{first_param};{mod_param}:{}{action}", event_type as u8),
@@ -956,6 +963,7 @@ mod kitty_encode_tests {
                 location: KeyLocation::Standard,
                 physical,
                 modifiers: mods,
+                lock_keys: KittyKeys::empty(),
                 event_type,
             },
             flags,
@@ -1091,6 +1099,7 @@ mod kitty_encode_tests {
                 location: KeyLocation::Standard,
                 physical: PhysicalKey::Code(KeyCode::KeyA),
                 modifiers: ModifiersState::CONTROL,
+                lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Press,
             },
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
@@ -1098,6 +1107,61 @@ mod kitty_encode_tests {
         )
         .expect("encoded");
         assert_eq!(bytes, b"\x9b97;5u");
+    }
+
+    #[test]
+    fn locking_modifiers_are_reported_without_disambiguating_ordinary_text() {
+        let key = char_key("A");
+        let base = char_key("a");
+        let encode = |flags| {
+            kitty_encode_input(
+                KittyInput {
+                    key: &key,
+                    key_without_modifiers: &base,
+                    text: Some("A"),
+                    location: KeyLocation::Standard,
+                    physical: PhysicalKey::Code(KeyCode::KeyA),
+                    modifiers: ModifiersState::empty(),
+                    lock_keys: KittyKeys::CAPS_LOCK | KittyKeys::NUM_LOCK,
+                    event_type: KittyKeyEventType::Press,
+                },
+                flags,
+                C1Mode::SevenBit,
+            )
+        };
+        assert!(encode(KittyFlags::DISAMBIGUATE_ESCAPE_CODES).is_none());
+        assert_eq!(
+            encode(KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES).unwrap(),
+            b"\x1b[97;193u"
+        );
+    }
+
+    #[test]
+    fn kitty_disambiguation_reports_lock_keys_on_arrows() {
+        let key = Key::Named(NamedKey::ArrowUp);
+        let encode = |flags, modifiers| {
+            kitty_encode_input(
+                KittyInput {
+                    key: &key,
+                    key_without_modifiers: &key,
+                    text: None,
+                    location: KeyLocation::Standard,
+                    physical: PhysicalKey::Code(KeyCode::ArrowUp),
+                    modifiers,
+                    lock_keys: KittyKeys::CAPS_LOCK,
+                    event_type: KittyKeyEventType::Press,
+                },
+                flags,
+                C1Mode::SevenBit,
+            )
+        };
+        assert!(encode(KittyFlags::empty(), ModifiersState::empty()).is_none());
+        let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
+        assert_eq!(
+            encode(flags, ModifiersState::empty()).unwrap(),
+            b"\x1b[1;65A"
+        );
+        assert_eq!(encode(flags, ModifiersState::SHIFT).unwrap(), b"\x1b[1;66A");
     }
 
     #[test]
@@ -1179,6 +1243,7 @@ mod kitty_encode_tests {
                 location: KeyLocation::Numpad,
                 physical: PhysicalKey::Code(KeyCode::Numpad4),
                 modifiers: ModifiersState::empty(),
+                lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Press,
             },
             KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
@@ -1266,6 +1331,7 @@ mod kitty_encode_tests {
                 location: KeyLocation::Standard,
                 physical: PhysicalKey::Code(KeyCode::KeyA),
                 modifiers: ModifiersState::empty(),
+                lock_keys: KittyKeys::empty(),
                 event_type: KittyKeyEventType::Release,
             },
             KittyFlags::REPORT_EVENT_TYPES,

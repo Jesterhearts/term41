@@ -167,6 +167,7 @@ mod selection_autoscroll_tests {
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
             PhysicalKey::Code(KeyCode::ShiftLeft),
+            &Key::Named(NamedKey::Shift),
             ElementState::Pressed,
         );
 
@@ -186,16 +187,19 @@ mod selection_autoscroll_tests {
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
             PhysicalKey::Code(KeyCode::ShiftLeft),
+            &Key::Named(NamedKey::Shift),
             ElementState::Pressed,
         );
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
             PhysicalKey::Code(KeyCode::ShiftRight),
+            &Key::Named(NamedKey::Shift),
             ElementState::Pressed,
         );
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
             PhysicalKey::Code(KeyCode::ShiftLeft),
+            &Key::Named(NamedKey::Shift),
             ElementState::Released,
         );
 
@@ -204,10 +208,31 @@ mod selection_autoscroll_tests {
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
             PhysicalKey::Code(KeyCode::ShiftRight),
+            &Key::Named(NamedKey::Shift),
             ElementState::Released,
         );
 
         assert!(!effective_mouse_modifiers(&keyboard).shift_key());
+    }
+
+    #[test]
+    fn physical_right_alt_does_not_turn_altgraph_into_an_alt_modifier() {
+        let mut keyboard = KeyboardRuntime::default();
+        sync_modifier_key_from_keyboard_event(
+            &mut keyboard,
+            PhysicalKey::Code(KeyCode::AltRight),
+            &Key::Named(NamedKey::AltGraph),
+            ElementState::Pressed,
+        );
+        assert!(!effective_mouse_modifiers(&keyboard).alt_key());
+
+        sync_modifier_key_from_keyboard_event(
+            &mut keyboard,
+            PhysicalKey::Code(KeyCode::AltRight),
+            &Key::Named(NamedKey::Alt),
+            ElementState::Pressed,
+        );
+        assert!(effective_mouse_modifiers(&keyboard).alt_key());
     }
 
     #[test]

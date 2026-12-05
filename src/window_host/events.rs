@@ -423,6 +423,7 @@ impl WindowHost {
                 sync_modifier_key_from_keyboard_event(
                     &mut self.keyboard,
                     event.physical_key,
+                    &event.logical_key,
                     event.state,
                 );
                 if event.state == ElementState::Released {

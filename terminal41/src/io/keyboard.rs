@@ -21,7 +21,8 @@ use crate::conformance;
 const MAX_STACK: usize = 16;
 
 bitflags::bitflags! {
-    /// Physical modifier keys carried by kitty keyboard protocol reports.
+    /// Modifier bits carried by Kitty keyboard protocol reports.
+    /// The window host currently queries lock state on Windows.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct KittyKeys: u8 {
         /// Shift key.
@@ -32,6 +33,10 @@ bitflags::bitflags! {
         const CTRL  = 0b0000_0100;
         /// Super/Command/Windows key.
         const SUPER = 0b0000_1000;
+        /// Caps Lock is active.
+        const CAPS_LOCK = 0b0100_0000;
+        /// Num Lock is active.
+        const NUM_LOCK = 0b1000_0000;
     }
 }
 
