@@ -1,7 +1,10 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::mpsc;
@@ -14,15 +17,21 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use config41::ScriptPermissions;
 use mlua::Function;
+use mlua::HookTriggers;
 use mlua::Lua;
 use mlua::LuaOptions;
 use mlua::StdLib;
 use mlua::Table;
 use mlua::Value;
+use mlua::VmState;
 use mlua::chunk::ChunkMode;
 use parking_lot::Mutex;
 
 const MAX_SCRIPT_TEXT_BYTES: usize = 4096;
+const MAX_SCRIPT_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_LUA_BYTES: usize = 16 * 1024 * 1024;
+const INSTRUCTION_CHECK_INTERVAL: u32 = 1000;
+const INSTRUCTION_CHECKS_PER_CALL: u32 = 1000;
 const SCRIPT_IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -184,7 +193,7 @@ fn run_script(
     output: Arc<ArcSwap<ScriptOutput>>,
     render_thread_handle: Arc<OnceLock<Thread>>,
 ) {
-    let source = match fs::read_to_string(&script.path) {
+    let source = match read_script(&script.path) {
         Ok(source) => source,
         Err(e) => {
             publish_script_output(
@@ -222,6 +231,18 @@ fn run_script(
         );
         return;
     }
+    let budget = match install_instruction_limit(&lua) {
+        Ok(budget) => budget,
+        Err(e) => {
+            publish_context_output(
+                &context,
+                &output,
+                Some(e.to_string()),
+                &render_thread_handle,
+            );
+            return;
+        }
+    };
     if let Err(e) = lua
         .load(&source)
         .set_mode(ChunkMode::Text)
@@ -250,11 +271,71 @@ fn run_script(
             Err(RecvTimeoutError::Disconnected) => break,
         }
         let update_started = Instant::now();
+        budget.set(INSTRUCTION_CHECKS_PER_CALL);
         let result = call_update(&lua);
+        let exhausted = budget.get() == 0;
         let error = result.err().map(|e| e.to_string());
         publish_context_output(&context, &output, error, &render_thread_handle);
+        if exhausted {
+            break;
+        }
         next_update = next_script_update_deadline(update_started, Instant::now());
     }
+}
+
+fn read_script(path: &Path) -> std::io::Result<String> {
+    let mut source = String::new();
+    fs::File::open(path)?
+        .take((MAX_SCRIPT_SOURCE_BYTES + 1) as u64)
+        .read_to_string(&mut source)?;
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES {
+        return Err(std::io::Error::other(
+            "script exceeds the source size limit",
+        ));
+    }
+    Ok(source)
+}
+
+fn install_instruction_limit(lua: &Lua) -> mlua::Result<Rc<Cell<u32>>> {
+    let remaining = Rc::new(Cell::new(INSTRUCTION_CHECKS_PER_CALL));
+    let protected_call_budget = remaining.clone();
+    let check =
+        lua.create_function(move |_, ()| check_instruction_limit(&protected_call_budget))?;
+    // A script must not be able to catch the limit error and start another
+    // protected call. Check again after each pcall or xpcall returns.
+    lua.load(
+        r#"
+        local check = ...
+        local original_pcall, original_xpcall = pcall, xpcall
+        local pack, unpack = table.pack, table.unpack
+        local function checked_call(call, ...)
+            check()
+            local results = pack(call(...))
+            check()
+            return unpack(results, 1, results.n)
+        end
+        pcall = function(...) return checked_call(original_pcall, ...) end
+        xpcall = function(...) return checked_call(original_xpcall, ...) end
+        "#,
+    )
+    .call::<()>(check)?;
+    let hook_budget = remaining.clone();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(INSTRUCTION_CHECK_INTERVAL),
+        move |_, _| {
+            hook_budget.set(hook_budget.get().saturating_sub(1));
+            check_instruction_limit(&hook_budget)?;
+            Ok(VmState::Continue)
+        },
+    )?;
+    Ok(remaining)
+}
+
+fn check_instruction_limit(remaining: &Cell<u32>) -> mlua::Result<()> {
+    if remaining.get() == 0 {
+        return Err(mlua::Error::runtime("script instruction limit exceeded"));
+    }
+    Ok(())
 }
 
 fn set_latest_script_input(
@@ -296,6 +377,7 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
         libs |= StdLib::OS;
     }
     let lua = Lua::new_with(libs, LuaOptions::default())?;
+    lua.set_memory_limit(MAX_LUA_BYTES)?;
     let globals = lua.globals();
     globals.get::<Table>("string")?.set("dump", Value::Nil)?;
     restrict_chunk_loaders(&lua, permissions.filesystem)?;
