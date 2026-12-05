@@ -584,11 +584,13 @@ impl RenderHost {
             None
         };
         drop(output);
-        let spark_wait = (self.tab_bar_visible()
-            && self.tabs.iter().any(|tab| {
+        let spark_wait = self
+            .tabs
+            .iter()
+            .any(|tab| {
                 activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
-            }))
-        .then(|| TAB_SPARK_INTERVAL.saturating_sub(last_frame_duration));
+            })
+            .then(|| TAB_SPARK_INTERVAL.saturating_sub(last_frame_duration));
         let image_wait = self
             .last_visible_images
             .iter()
@@ -676,7 +678,7 @@ impl RenderHost {
             ime_cursor_rect(
                 &self.font_system,
                 gutter_px,
-                self.tab_bar_visible(),
+                true,
                 self.window_size.1,
                 cursor,
                 snap,
@@ -899,11 +901,7 @@ impl RenderHost {
             0
         };
         let usable_width = width.saturating_sub(gutter_px);
-        let tab_bar_px = if self.tab_bar_visible() {
-            renderer41::layout::tab_bar_height(self.font_system.cell_height)
-        } else {
-            0
-        };
+        let tab_bar_px = renderer41::layout::tab_bar_height(self.font_system.cell_height);
         let usable_height = height.saturating_sub(tab_bar_px);
         Some(
             self.font_system
@@ -915,10 +913,6 @@ impl RenderHost {
 
     fn active_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active_tab_id)
-    }
-
-    fn tab_bar_visible(&self) -> bool {
-        true
     }
 
     #[cfg(feature = "hardware-accelerated")]
@@ -1204,35 +1198,32 @@ impl RenderHost {
             let state = self.input_state.lock();
             (state.tab_drag, state.tab_drop_slot)
         };
-        let tab_titles: Vec<_> = if self.tab_bar_visible() {
-            self.tabs
-                .iter()
-                .enumerate()
-                .map(|(idx, t)| {
-                    let mut output = t.snapshot_output.lock();
-                    let snapshot = output.read();
-                    let terminal_title = snapshot
-                        .current_title
-                        .clone()
-                        .unwrap_or_else(|| "Shell".to_owned());
-                    let title = if idx == active_idx {
-                        script_output.title.clone().unwrap_or(terminal_title)
-                    } else {
-                        terminal_title
-                    };
-                    let drag_left = tab_drag.and_then(|drag| drag.left_for(t.id));
-                    (
-                        t.id,
-                        title,
-                        t.id == self.active_tab_id,
-                        snapshot.activity.clone(),
-                        drag_left,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let tab_titles: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| {
+                let mut output = t.snapshot_output.lock();
+                let snapshot = output.read();
+                let terminal_title = snapshot
+                    .current_title
+                    .clone()
+                    .unwrap_or_else(|| "Shell".to_owned());
+                let title = if idx == active_idx {
+                    script_output.title.clone().unwrap_or(terminal_title)
+                } else {
+                    terminal_title
+                };
+                let drag_left = tab_drag.and_then(|drag| drag.left_for(t.id));
+                (
+                    t.id,
+                    title,
+                    t.id == self.active_tab_id,
+                    snapshot.activity.clone(),
+                    drag_left,
+                )
+            })
+            .collect();
         let tab_infos = crate::window_host::tab_bar_entries(
             tab_titles
                 .iter()
