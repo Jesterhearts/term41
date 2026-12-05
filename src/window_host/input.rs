@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use clip41::ClipboardKind;
 use commands41::EditOutcome;
@@ -39,6 +41,7 @@ use super::RecordingPopupState;
 use super::RenderRuntime;
 use super::StartupState;
 use super::TabId;
+use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::accept_command_palette_selection;
@@ -487,12 +490,13 @@ pub(crate) fn receive_permission_requests(
 }
 
 pub(crate) fn resolve_permission_request(
-    input: &mut InputRuntime,
+    host: &mut WindowHost,
     tab_id: TabId,
     request: PermissionRequest,
     decision: PermissionDecision,
 ) {
-    if !input
+    if !host
+        .input
         .endpoints
         .get(&tab_id)
         .is_some_and(|target| !target.route.exited.load(Ordering::Acquire))
@@ -501,10 +505,10 @@ pub(crate) fn resolve_permission_request(
     }
     match request {
         PermissionRequest::Clipboard(request) => {
-            resolve_clipboard_request(input, tab_id, request, decision)
+            resolve_clipboard_request(&mut host.input, tab_id, request, decision)
         }
         PermissionRequest::KittyFile(request) => {
-            resolve_kitty_file_request(input, tab_id, *request, decision)
+            resolve_kitty_file_request(host, tab_id, *request, decision)
         }
         PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
             if let Err(error) = open::that_detached(&url) {
@@ -529,28 +533,78 @@ pub(crate) fn resolve_clipboard_request(
     };
     let host_bytes = {
         let mut terminal = target.terminal.lock();
-        terminal41::io::clipboard::apply_clipboard_request(&mut terminal.clipboard, request)
+        terminal41::io::clipboard::queue_approved_clipboard_request(
+            &mut terminal,
+            request,
+            target.terminal_thread.get().cloned(),
+        )
     };
     unpark_thread_if_started(&target.terminal_thread);
     write_host_bytes(target, host_bytes, false);
 }
 
-pub(crate) fn resolve_kitty_file_request(
-    input: &mut InputRuntime,
+fn resolve_kitty_file_request(
+    host: &mut WindowHost,
     tab_id: TabId,
     request: KittyFileRequest,
     decision: PermissionDecision,
 ) {
-    let Some(target) = input.endpoints.get_mut(&tab_id) else {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let effects = {
-        let mut terminal = target.terminal.lock();
-        match decision {
-            PermissionDecision::Allow => terminal.apply_kitty_file_request(request),
-            PermissionDecision::Deny => terminal.deny_kitty_file_request(request),
+    if decision == PermissionDecision::Allow {
+        let approved = request.clone();
+        let route = Arc::downgrade(&target.route);
+        let proxy = host.render.event_proxy.clone();
+        if queue_kitty_file_job(move || {
+            if route
+                .upgrade()
+                .is_some_and(|route| !route.exited.load(Ordering::Acquire))
+            {
+                let file = approved.prepare();
+                proxy.send_tab_event(tab_id, TabMessage::KittyFileReady(Box::new(file)));
+            }
+        }) {
+            return;
         }
+        warn!("Kitty image file worker is busy");
+    }
+    let effects = target.terminal.lock().deny_kitty_file_request(request);
+    unpark_thread_if_started(&target.terminal_thread);
+    write_host_bytes(target, effects.host_bytes, false);
+}
+
+fn queue_kitty_file_job(job: impl FnOnce() + Send + 'static) -> bool {
+    type Job = Box<dyn FnOnce() + Send>;
+    static SEND: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    SEND.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<Job>(1);
+        std::thread::Builder::new()
+            .name("kitty-file-reader".to_owned())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    job();
+                }
+            })
+            .ok()?;
+        Some(sender)
+    })
+    .as_ref()
+    .is_some_and(|sender| sender.try_send(Box::new(job)).is_ok())
+}
+
+pub(crate) fn apply_approved_kitty_file(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    file: terminal41::PreparedKittyFile,
+) {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
     };
+    if target.route.exited.load(Ordering::Acquire) {
+        return;
+    }
+    let effects = target.terminal.lock().apply_prepared_kitty_file(file);
     unpark_thread_if_started(&target.terminal_thread);
     write_host_bytes(target, effects.host_bytes, false);
 }

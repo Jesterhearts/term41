@@ -20,11 +20,12 @@ pub(crate) fn drain_host_reports(
     out.append(&mut terminal.pending_resize_report);
     out.append(&mut terminal.pending_color_scheme_reports);
     out.append(&mut terminal.pending_visibility_reports);
-    if terminal.protocol.feature_permissions.clipboard.read == config41::PermissionPolicy::Allow {
-        crate::io::clipboard::drain_clipboard_read(&mut terminal.pending_clipboard_read, out);
-    } else {
-        terminal.pending_clipboard_read = None;
-    }
+    crate::io::clipboard::drain_clipboard_read(
+        &mut terminal.clipboard,
+        &mut terminal.pending_clipboard_read,
+        terminal.protocol.feature_permissions.clipboard.read,
+        out,
+    );
 }
 
 impl Terminal {

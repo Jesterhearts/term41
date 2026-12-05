@@ -6,8 +6,8 @@ use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
 
 use crate::C1Mode;
+use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardRequest;
-use crate::io::clipboard::PendingClipboardRead;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardAction {
@@ -69,7 +69,7 @@ pub(super) fn parse(
 pub(super) fn apply(
     action: ClipboardAction,
     clipboard: &mut Clipboard,
-    pending_read: &mut Option<PendingClipboardRead>,
+    pending_read: &mut ClipboardReads,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
@@ -86,6 +86,7 @@ pub(super) fn apply(
                     kind,
                     response_selector,
                     c1_mode,
+                    crate::io::clipboard::ClipboardReadOrigin::Automatic,
                     pending_read,
                     pending_output,
                 );
@@ -102,9 +103,7 @@ pub(super) fn apply(
         },
         ClipboardAction::Write { kinds, text } => match clipboard_permissions.write {
             PermissionPolicy::Allow => {
-                for kind in kinds {
-                    clipboard.set(kind, &text);
-                }
+                clipboard.begin_write(kinds, text);
             }
             PermissionPolicy::Ask => {
                 crate::effects::push_permission(

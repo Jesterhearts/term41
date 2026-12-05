@@ -37,8 +37,8 @@ use crate::activity::{
 };
 use crate::dynamic_color::DynamicColorTarget;
 use crate::dynamic_color::RuntimeColorOverrides;
+use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardRequest;
-use crate::io::clipboard::PendingClipboardRead;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
 #[cfg(test)]
@@ -161,7 +161,7 @@ fn bounded_metadata(
 pub(super) fn handle_osc(
     payload: &[u8],
     clipboard: &mut Clipboard,
-    pending_clipboard_read: &mut Option<PendingClipboardRead>,
+    pending_clipboard_read: &mut ClipboardReads,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -319,7 +319,7 @@ fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
     clipboard: &mut Clipboard,
-    pending_clipboard_read: &mut Option<PendingClipboardRead>,
+    pending_clipboard_read: &mut ClipboardReads,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -576,7 +576,7 @@ mod tests {
         dec_color: DecColorState,
         runtime_colors: RuntimeColorOverrides,
         clipboard_requests: Vec<ClipboardRequest>,
-        pending_clipboard_read: Option<PendingClipboardRead>,
+        pending_clipboard_read: ClipboardReads,
         feature_permissions: FeaturePermissions,
     }
 
@@ -627,7 +627,7 @@ mod tests {
                 dec_color,
                 runtime_colors: RuntimeColorOverrides::default(),
                 clipboard_requests: Vec::new(),
-                pending_clipboard_read: None,
+                pending_clipboard_read: ClipboardReads::default(),
                 feature_permissions: FeaturePermissions {
                     clipboard: ClipboardPermissions {
                         read: PermissionPolicy::Allow,

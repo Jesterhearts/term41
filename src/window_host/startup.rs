@@ -1294,7 +1294,7 @@ pub(crate) fn request_permission(
     request: PermissionRequest,
 ) {
     if host.input.active_tab != Some(tab_id) {
-        resolve_permission_request(&mut host.input, tab_id, request, PermissionDecision::Deny);
+        resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
         return;
     }
     if let Some(modal) = &host.modals.permission_modal {
@@ -1307,7 +1307,7 @@ pub(crate) fn request_permission(
             return;
         }
         if pending.len() >= 3 {
-            resolve_permission_request(&mut host.input, tab_id, request, PermissionDecision::Deny);
+            resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
         } else {
             pending.push_back((tab_id, request));
         }
@@ -1363,7 +1363,7 @@ pub(crate) fn settle_permission_modal(
     decision: PermissionDecision,
 ) {
     if let Some(modal) = host.modals.permission_modal.take() {
-        resolve_permission_request(&mut host.input, modal.tab_id, modal.request, decision);
+        resolve_permission_request(host, modal.tab_id, modal.request, decision);
     }
     update_permission_modal_view(host, None);
     if let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front() {
@@ -1378,7 +1378,7 @@ pub(crate) fn discard_tab_permissions(
     let mut queued = std::mem::take(&mut host.modals.queued_permission_requests);
     while let Some((tab, request)) = queued.pop_front() {
         if tab == tab_id {
-            resolve_permission_request(&mut host.input, tab, request, PermissionDecision::Deny);
+            resolve_permission_request(host, tab, request, PermissionDecision::Deny);
         } else {
             host.modals
                 .queued_permission_requests

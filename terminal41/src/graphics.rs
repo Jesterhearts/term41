@@ -210,6 +210,15 @@ pub struct KittyFileRequest {
 }
 
 impl KittyFileRequest {
+    /// Load the approved file without borrowing the terminal.
+    pub fn prepare(self) -> PreparedKittyFile {
+        let image = decode_kitty_file_request(&self);
+        PreparedKittyFile {
+            request: self,
+            image,
+        }
+    }
+
     pub fn coalesces_with(
         &self,
         other: &Self,
@@ -233,6 +242,12 @@ impl KittyFileRequest {
             .collect();
         format!("{action}\n{path}")
     }
+}
+
+/// The result of reading an approved file, ready to apply to the terminal.
+pub struct PreparedKittyFile {
+    pub(crate) request: KittyFileRequest,
+    pub(crate) image: Option<image41::DecodedImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,32 +363,6 @@ fn store_kitty_image(
         })
 }
 
-pub(crate) fn apply_kitty_file_request(
-    request: KittyFileRequest,
-    store: &mut image41::kitty::KittyImageStore,
-    screen: &mut Screen,
-    viewport: &Viewport,
-    palette: &ColorPalette,
-    next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
-    pending_output: &mut Vec<u8>,
-) {
-    let decoded = decode_kitty_file_request(&request);
-    apply_decoded_kitty_file_request(
-        request,
-        decoded,
-        store,
-        screen,
-        viewport,
-        palette,
-        next_image_id,
-        cell_height,
-        cell_width,
-        pending_output,
-    );
-}
-
 fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::DecodedImage> {
     image41::kitty::decode_file_payload_from_path(
         &request.cmd,
@@ -383,7 +372,7 @@ fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::Deco
     )
 }
 
-fn apply_decoded_kitty_file_request(
+pub(crate) fn apply_decoded_kitty_file_request(
     request: KittyFileRequest,
     decoded: Option<image41::DecodedImage>,
     store: &mut image41::kitty::KittyImageStore,
@@ -609,10 +598,12 @@ fn place_kitty_image_at(
     .ok_or("EINVAL")?;
 
     let image = if kitty_image_id == 0 {
-        screen
-            .inline_image_budget
-            .retain(image41::kitty::crop_source_rect(image, cmd), inline_limit)
-            .ok_or("ENOSPC")?
+        crate::image::retain_inline_kitty(
+            screen,
+            image41::kitty::crop_source_rect(image, cmd),
+            inline_limit,
+        )
+        .ok_or("ENOSPC")?
     } else {
         crate::image::PlacedImageData::Kitty {
             generation: store.image_generation(kitty_image_id),
@@ -1584,6 +1575,19 @@ mod tests {
                 .values()
                 .any(|image| image.kitty_image_id == Some(7))
         );
+    }
+
+    #[test]
+    fn anonymous_kitty_placements_keep_redrawing_at_the_inline_limit() {
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        term.inner.protocol.limits.inline_graphics_decoded_bytes = 4;
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;/wAA/w==\x1b\\");
+        let first = visible_images(&term).pop().unwrap();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;AP8A/w==\x1b\\");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_ne!(images[0].id, first.id);
+        assert_eq!(images[0].image.frames[0].pixels, [0, 255, 0, 255]);
     }
 
     #[test]

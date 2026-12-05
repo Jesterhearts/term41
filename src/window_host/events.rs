@@ -89,6 +89,7 @@ impl WindowHost {
         match message {
             TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
+            TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
         }
     }
 

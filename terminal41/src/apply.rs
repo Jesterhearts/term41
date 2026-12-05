@@ -352,15 +352,16 @@ pub fn place_sixel_image(
 
 /// Apply one approved kitty graphics file request after the app-level
 /// permission path has allowed reading the local file.
-pub fn apply_kitty_file_request(
+pub fn apply_prepared_kitty_file(
     terminal: &mut Terminal,
-    request: KittyFileRequest,
+    file: crate::PreparedKittyFile,
 ) -> TerminalEffects {
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let popped_before = terminal.active.grid.total_popped;
     let mut effects = TerminalEffects::default();
-    graphics::apply_kitty_file_request(
-        request,
+    graphics::apply_decoded_kitty_file_request(
+        file.request,
+        file.image,
         &mut terminal.images.kitty_images,
         &mut terminal.active,
         &terminal.viewport,

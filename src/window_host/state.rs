@@ -105,6 +105,7 @@ pub(crate) enum WindowMessage {
 pub(crate) enum TabMessage {
     TerminalEffects(TerminalEffects),
     PermissionRequestsReady,
+    KittyFileReady(Box<terminal41::PreparedKittyFile>),
 }
 
 #[derive(Clone, Copy)]

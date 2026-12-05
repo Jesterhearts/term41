@@ -21,6 +21,7 @@ type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 enum Request {
     GetText(ClipboardKind, Reply<String>, Option<thread::Thread>),
     SetText(ClipboardKind, String, Reply<()>),
+    SetSelections(Vec<ClipboardKind>, String),
     GetImage(Reply<ClipboardImage>),
 }
 
@@ -78,6 +79,14 @@ fn run(
             Request::SetText(kind, text, reply) => {
                 let result = set_real(&mut clipboard, kind, &text);
                 complete(&idle, reply, result);
+            }
+            Request::SetSelections(kinds, text) => {
+                for kind in kinds {
+                    if let Err(error) = set_real(&mut clipboard, kind, &text) {
+                        log::warn!("clipboard set failed: {error}");
+                    }
+                }
+                let _ = idle.send(());
             }
             Request::GetImage(reply) => {
                 let result = clipboard.get_image().map(|image| ClipboardImage {
@@ -156,6 +165,14 @@ pub(super) fn set_text(
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     send(worker, Request::SetText(kind, text.to_owned(), reply_tx))?;
     receive(reply_rx, REQUEST_TIMEOUT)
+}
+
+pub(super) fn begin_set_selections(
+    worker: &mut ClipboardWorker,
+    kinds: Vec<ClipboardKind>,
+    text: String,
+) -> Result<(), String> {
+    send(worker, Request::SetSelections(kinds, text))
 }
 
 pub(super) fn get_image(worker: &mut ClipboardWorker) -> Result<ClipboardImage, String> {

@@ -64,7 +64,7 @@ pub struct Terminal {
     /// System clipboard gateway. Shared between OSC 52 and mouse-driven
     /// copy/paste paths.
     pub clipboard: Clipboard,
-    pub(crate) pending_clipboard_read: Option<crate::io::clipboard::PendingClipboardRead>,
+    pub(crate) pending_clipboard_read: crate::io::clipboard::ClipboardReads,
 
     /// Terminal-level modes toggled by escape sequences (DECSET/DECRST,
     /// mode 2004, mode 2026, etc.) and reset together by RIS.
@@ -244,7 +244,7 @@ impl Terminal {
             on_alt_screen: false,
             cell_height,
             clipboard: Clipboard::new(),
-            pending_clipboard_read: None,
+            pending_clipboard_read: Default::default(),
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
             pending_color_scheme_reports: Vec::new(),
@@ -427,7 +427,15 @@ impl Terminal {
         &mut self,
         request: crate::KittyFileRequest,
     ) -> crate::TerminalEffects {
-        crate::apply::apply_kitty_file_request(self, request)
+        self.apply_prepared_kitty_file(request.prepare())
+    }
+
+    /// Apply a file result prepared without holding the terminal lock.
+    pub fn apply_prepared_kitty_file(
+        &mut self,
+        file: crate::PreparedKittyFile,
+    ) -> crate::TerminalEffects {
+        crate::apply::apply_prepared_kitty_file(self, file)
     }
 
     /// Reject one kitty graphics file request.

@@ -1,5 +1,6 @@
 //! Clipboard-to-host byte conversion helpers.
 
+use std::collections::VecDeque;
 use std::task::Poll;
 
 use base64::Engine;
@@ -13,10 +14,29 @@ use vte_mode41::C1Mode;
 use crate::conformance;
 
 #[derive(Debug)]
-pub(crate) struct PendingClipboardRead {
+struct PendingClipboardRead {
     text: PendingText,
+    request: QueuedClipboardRead,
+}
+
+#[derive(Debug)]
+struct QueuedClipboardRead {
+    kind: ClipboardKind,
     selector: Vec<u8>,
     c1_mode: C1Mode,
+    origin: ClipboardReadOrigin,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ClipboardReads {
+    active: Option<PendingClipboardRead>,
+    waiting: VecDeque<QueuedClipboardRead>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ClipboardReadOrigin {
+    Automatic,
+    Approved(Option<std::thread::Thread>),
 }
 
 pub(crate) fn begin_clipboard_read(
@@ -24,40 +44,129 @@ pub(crate) fn begin_clipboard_read(
     kind: ClipboardKind,
     selector: Vec<u8>,
     c1_mode: C1Mode,
-    pending: &mut Option<PendingClipboardRead>,
+    origin: ClipboardReadOrigin,
+    reads: &mut ClipboardReads,
     output: &mut Vec<u8>,
 ) {
-    if pending.is_some() {
+    let request = QueuedClipboardRead {
+        kind,
+        selector,
+        c1_mode,
+        origin,
+    };
+    if reads.active.is_some() {
+        if reads.waiting.len() < crate::effects::MAX_PERMISSION_REQUESTS {
+            reads.waiting.push_back(request);
+        } else {
+            respond_to_read(&request, "", output);
+        }
         return;
     }
-    match clipboard.begin_read(kind) {
+    start_clipboard_read(clipboard, reads, request, output);
+}
+
+fn start_clipboard_read(
+    clipboard: &mut Clipboard,
+    reads: &mut ClipboardReads,
+    request: QueuedClipboardRead,
+    output: &mut Vec<u8>,
+) {
+    let read = match &request.origin {
+        ClipboardReadOrigin::Automatic => clipboard.begin_read(request.kind),
+        ClipboardReadOrigin::Approved(wake) => {
+            clipboard.begin_read_waking(request.kind, wake.clone())
+        }
+    };
+    match read {
         Some(ClipboardRead::Pending(text)) => {
-            *pending = Some(PendingClipboardRead {
-                text,
-                selector,
-                c1_mode,
-            });
+            reads.active = Some(PendingClipboardRead { text, request });
         }
-        Some(ClipboardRead::Ready(text)) => {
-            output.extend(encode_osc52_response(&text, &selector, c1_mode))
-        }
-        None => {}
+        Some(ClipboardRead::Ready(text)) => respond_to_read(&request, &text, output),
+        None => respond_to_read(&request, "", output),
     }
 }
 
 pub(crate) fn drain_clipboard_read(
-    pending: &mut Option<PendingClipboardRead>,
+    clipboard: &mut Clipboard,
+    reads: &mut ClipboardReads,
+    policy: config41::PermissionPolicy,
     output: &mut Vec<u8>,
 ) {
-    let Some(read) = pending.as_ref() else {
-        return;
-    };
-    if let Poll::Ready(text) = read.text.poll() {
-        if let Some(text) = text {
-            output.extend(encode_osc52_response(&text, &read.selector, read.c1_mode));
+    let permitted = |request: &QueuedClipboardRead| match policy {
+        config41::PermissionPolicy::Allow => true,
+        config41::PermissionPolicy::Ask => {
+            matches!(request.origin, ClipboardReadOrigin::Approved(_))
         }
-        *pending = None;
+        config41::PermissionPolicy::Deny => false,
+    };
+    loop {
+        if let Some(read) = &reads.active {
+            if !permitted(&read.request) {
+                respond_to_read(&read.request, "", output);
+            } else if let Poll::Ready(text) = read.text.poll() {
+                respond_to_read(&read.request, text.as_deref().unwrap_or_default(), output);
+            } else {
+                return;
+            }
+            reads.active = None;
+        }
+        let Some(request) = reads.waiting.pop_front() else {
+            return;
+        };
+        if permitted(&request) {
+            start_clipboard_read(clipboard, reads, request, output);
+        } else {
+            respond_to_read(&request, "", output);
+        }
     }
+}
+
+fn respond_to_read(
+    request: &QueuedClipboardRead,
+    text: &str,
+    output: &mut Vec<u8>,
+) {
+    output.extend(encode_osc52_response(
+        text,
+        &request.selector,
+        request.c1_mode,
+    ));
+}
+
+/// Start an approved OSC 52 operation without blocking the terminal.
+/// Immediate clipboard reads return their response. Platform reads wake the
+/// terminal worker, which delivers the response once the worker replies.
+pub fn queue_approved_clipboard_request(
+    terminal: &mut crate::Terminal,
+    request: ClipboardRequest,
+    terminal_thread: Option<std::thread::Thread>,
+) -> Vec<u8> {
+    let mut output = Vec::new();
+    let permissions = &terminal.protocol.feature_permissions.clipboard;
+    match request {
+        ClipboardRequest::Read {
+            kind,
+            response_selector,
+            c1_mode,
+        } if permissions.read != config41::PermissionPolicy::Deny => {
+            begin_clipboard_read(
+                &mut terminal.clipboard,
+                kind,
+                response_selector,
+                c1_mode,
+                ClipboardReadOrigin::Approved(terminal_thread),
+                &mut terminal.pending_clipboard_read,
+                &mut output,
+            );
+        }
+        ClipboardRequest::Write { kinds, text }
+            if permissions.write != config41::PermissionPolicy::Deny =>
+        {
+            terminal.clipboard.begin_write(kinds, text);
+        }
+        _ => {}
+    }
+    output
 }
 
 /// Host-driven OSC 52 clipboard operation that needs app-level approval.
@@ -218,6 +327,43 @@ mod tests {
 
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn queued_osc52_reads_reply_to_both_selections_in_order() {
+        let mut clipboard = Clipboard::in_memory();
+        clipboard.set(ClipboardKind::Clipboard, "first");
+        clipboard.set(ClipboardKind::Primary, "next");
+        let mut reads = ClipboardReads {
+            active: None,
+            waiting: [
+                QueuedClipboardRead {
+                    kind: ClipboardKind::Clipboard,
+                    selector: b"c".to_vec(),
+                    c1_mode: C1Mode::SevenBit,
+                    origin: ClipboardReadOrigin::Automatic,
+                },
+                QueuedClipboardRead {
+                    kind: ClipboardKind::Primary,
+                    selector: b"p".to_vec(),
+                    c1_mode: C1Mode::SevenBit,
+                    origin: ClipboardReadOrigin::Automatic,
+                },
+            ]
+            .into(),
+        };
+        let mut responses = Vec::new();
+        drain_clipboard_read(
+            &mut clipboard,
+            &mut reads,
+            config41::PermissionPolicy::Allow,
+            &mut responses,
+        );
+        assert_eq!(
+            responses,
+            b"\x1b]52;c;Zmlyc3Q=\x1b\\\x1b]52;p;bmV4dA==\x1b\\"
+        );
+        assert!(reads.active.is_none() && reads.waiting.is_empty());
+    }
 
     #[test]
     fn paste_default_is_raw() {

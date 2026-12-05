@@ -349,7 +349,7 @@ pub(super) fn apply_esc_action(
 pub(super) fn apply_osc_action(
     action: OscAction,
     clipboard: &mut Clipboard,
-    pending_clipboard_read: &mut Option<crate::io::clipboard::PendingClipboardRead>,
+    pending_clipboard_read: &mut crate::io::clipboard::ClipboardReads,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<crate::ClipboardRequest>,
     feature_permissions: &FeaturePermissions,

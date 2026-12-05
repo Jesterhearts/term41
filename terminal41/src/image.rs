@@ -293,6 +293,43 @@ pub(super) fn retain_inline_replacement(
     budget.retain(image, limit)
 }
 
+pub(super) fn retain_inline_kitty(
+    screen: &mut Screen,
+    image: DecodedImage,
+    limit: usize,
+) -> Option<PlacedImageData> {
+    let budget = &screen.inline_image_budget;
+    let bytes = decoded_bytes(&image)?;
+    if bytes > limit {
+        return None;
+    }
+    let used = budget.0.load(Ordering::Relaxed);
+    let mut reclaim = used.saturating_sub(limit - bytes);
+    if reclaim != 0 {
+        let mut evict = Vec::new();
+        // Terminal-local placement IDs increase in insertion order.
+        for (&id, placement) in &screen.images {
+            if placement.is_kitty
+                && let PlacedImageData::Inline(inline) = &placement.image
+                && Arc::strong_count(inline) == 1
+            {
+                evict.push(id);
+                reclaim = reclaim.saturating_sub(inline.bytes);
+                if reclaim == 0 {
+                    break;
+                }
+            }
+        }
+        if reclaim != 0 {
+            return None;
+        }
+        for id in evict {
+            screen.images.remove(&id);
+        }
+    }
+    budget.retain(image, limit)
+}
+
 fn remove_overlapping(
     images: &mut BTreeMap<u64, PlacedImage>,
     top_row: usize,

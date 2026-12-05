@@ -153,10 +153,18 @@ impl Clipboard {
         &mut self,
         kind: ClipboardKind,
     ) -> Option<ClipboardRead> {
+        self.begin_read_waking(kind, Some(std::thread::current()))
+    }
+
+    /// Begin reading and wake the given thread when the platform replies.
+    pub fn begin_read_waking(
+        &mut self,
+        kind: ClipboardKind,
+        wake: Option<std::thread::Thread>,
+    ) -> Option<ClipboardRead> {
         match &mut self.backend {
             Backend::Real(worker) => {
-                let receiver =
-                    worker::begin_get_text(worker, kind, Some(std::thread::current())).ok()?;
+                let receiver = worker::begin_get_text(worker, kind, wake).ok()?;
                 Some(ClipboardRead::Pending(PendingText(receiver)))
             }
             Backend::InMemory { clipboard, primary } => {
@@ -165,6 +173,26 @@ impl Clipboard {
                     ClipboardKind::Primary => primary,
                 };
                 Some(ClipboardRead::Ready(text.clone()))
+            }
+        }
+    }
+
+    /// Start an ordered write to one or more selections without waiting.
+    pub fn begin_write(
+        &mut self,
+        kinds: Vec<ClipboardKind>,
+        text: String,
+    ) {
+        match &mut self.backend {
+            Backend::Real(worker) => {
+                if let Err(error) = worker::begin_set_selections(worker, kinds, text) {
+                    warn!("clipboard set failed: {error}");
+                }
+            }
+            Backend::InMemory { .. } => {
+                for kind in kinds {
+                    self.set(kind, &text);
+                }
             }
         }
     }
