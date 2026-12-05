@@ -58,6 +58,7 @@ use super::clip_image_quad;
 use super::collect_row_glyphs;
 use super::dirty_rect_clear_geometry;
 use super::drcs_geometry_class;
+use super::geometry::LayerRect;
 use super::glyph_x;
 use super::glyph_y;
 use super::gutter_fill_bg_for_col0;
@@ -282,6 +283,46 @@ pub(super) fn build_image_geometry(
     geometry
 }
 
+pub(super) fn surface_clear_color(
+    snap: &TermSnapshot,
+    bg_alpha: u8,
+    has_background_image: bool,
+) -> wgpu::Color {
+    if has_background_image {
+        return wgpu::Color::TRANSPARENT;
+    }
+    let background = if snap.screen_reverse {
+        &snap.palette.fg
+    } else {
+        &snap.palette.bg
+    };
+    let alpha = f64::from(bg_alpha) / 255.0;
+    wgpu::Color {
+        r: f64::from(background.red) / 255.0 * alpha,
+        g: f64::from(background.green) / 255.0 * alpha,
+        b: f64::from(background.blue) / 255.0 * alpha,
+        a: alpha,
+    }
+}
+
+pub(super) fn cell_background_cutout(
+    has_background_image: bool,
+    bg_alpha: u8,
+    right: Option<f32>,
+    y: f32,
+    height: f32,
+) -> Option<LayerRect> {
+    if has_background_image || !(1..255).contains(&bg_alpha) {
+        return None;
+    }
+    Some(LayerRect {
+        x: 0.0,
+        y,
+        w: right?,
+        h: height,
+    })
+}
+
 pub(super) fn build_render_geometry(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
@@ -302,6 +343,10 @@ pub(super) fn build_render_geometry(
     layout: &FrameLayout,
     suspend_terminal_area: bool,
 ) -> RenderGeometry {
+    if !suspend_terminal_area {
+        renderer.terminal_layer.surface_clear_color =
+            surface_clear_color(snap, renderer.bg_alpha, renderer.background.is_some());
+    }
     let mut geometry = RenderGeometry::default();
     let cursor = cursor_state_from_snapshot(snap, command_editor, renderer.app_started);
     let text_cursor = match cursor {
@@ -323,6 +368,13 @@ pub(super) fn build_render_geometry(
     let font_generation = font_system.font_generation();
     let force_terminal_layer_repaint = layout.terminal_y_offset != 0.0;
     let force_row_repaint_by_area = force_terminal_layer_repaint && !suspend_terminal_area;
+    if renderer.terminal_layer.needs_full_repaint || force_row_repaint_by_area {
+        renderer.terminal_layer.cell_background_rects.clear();
+    }
+    renderer
+        .terminal_layer
+        .cell_background_rects
+        .resize_with(rows.len(), || None);
 
     if force_row_repaint_by_area {
         push_terminal_area_dirty_rect(
@@ -351,6 +403,7 @@ pub(super) fn build_render_geometry(
             _ => CursorRenderState::Hidden,
         };
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
+            renderer.terminal_layer.cell_background_rects[row as usize] = None;
             if !force_row_repaint_by_area {
                 push_terminal_dirty_rect(
                     &mut geometry,
@@ -367,6 +420,7 @@ pub(super) fn build_render_geometry(
             continue;
         }
         if snap.search_active && row == snap.viewport_rows - 1 {
+            renderer.terminal_layer.cell_background_rects[row as usize] = None;
             push_terminal_dirty_rect(
                 &mut geometry,
                 snap,
@@ -414,7 +468,7 @@ pub(super) fn build_render_geometry(
             );
         }
         let mut row_geometry = RowGeometry::default();
-        append_row_geometry(
+        let cell_background_rect = append_row_geometry(
             renderer,
             font_system,
             snap,
@@ -426,6 +480,7 @@ pub(super) fn build_render_geometry(
             layout,
             &mut row_geometry,
         );
+        renderer.terminal_layer.cell_background_rects[row as usize] = cell_background_rect;
         let cache_key = row_render_key(
             renderer,
             snap,
@@ -686,15 +741,16 @@ pub(super) fn append_row_geometry(
     rapid_blink_off: bool,
     layout: &FrameLayout,
     geometry: &mut RowGeometry,
-) {
+) -> Option<LayerRect> {
     let y = snapshot_row_y(row, snap, layout);
     if snap_row.block_separator {
-        append_block_separator_row(snap, y, layout, geometry);
-        return;
+        append_block_separator_row(snap, y, layout, renderer.background.is_some(), geometry);
+        return None;
     }
     let effective_cell_w =
         layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
     let visible_cols = visible_row_cols(snap, snap_row);
+    let mut cell_background_right = None;
 
     for col in 0..visible_cols {
         let x = col as f32 * effective_cell_w + layout.gutter_px;
@@ -734,6 +790,9 @@ pub(super) fn append_row_geometry(
                 effective_cell_w,
                 renderer.surface_config.width as f32,
             );
+            if col + 1 == visible_cols {
+                cell_background_right = Some(right);
+            }
             let bi = geometry.bg.vertices.len() as u32;
             geometry.bg.vertices.extend_from_slice(&[
                 BgVertex {
@@ -840,6 +899,13 @@ pub(super) fn append_row_geometry(
         layout,
         geometry,
     );
+    cell_background_cutout(
+        renderer.background.is_some(),
+        renderer.bg_alpha,
+        cell_background_right,
+        y,
+        layout.cell_h,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1012,7 +1078,7 @@ pub(super) fn upload_render_geometry(
     let queue = &renderer.queue;
 
     let (terminal_clear_vertices, terminal_clear_indices) =
-        dirty_rect_clear_geometry(&geometry.terminal_dirty_rects);
+        dirty_rect_clear_geometry(geometry.terminal_dirty_rects.iter());
     renderer.uploads.terminal_clear.upload(
         device,
         queue,
@@ -1020,6 +1086,21 @@ pub(super) fn upload_render_geometry(
         "terminal_clear_idx",
         &terminal_clear_vertices,
         &terminal_clear_indices,
+    );
+    let (surface_clear_vertices, surface_clear_indices) = dirty_rect_clear_geometry(
+        renderer
+            .terminal_layer
+            .cell_background_rects
+            .iter()
+            .flatten(),
+    );
+    renderer.uploads.surface_clear.upload(
+        device,
+        queue,
+        "surface_clear_verts",
+        "surface_clear_idx",
+        &surface_clear_vertices,
+        &surface_clear_indices,
     );
     renderer.uploads.terminal_bg.upload(
         device,
@@ -1113,7 +1194,7 @@ pub(super) fn submit_render_passes(
                 view: &view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load: wgpu::LoadOp::Clear(renderer.terminal_layer.surface_clear_color),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -1128,6 +1209,16 @@ pub(super) fn submit_render_passes(
             pass.set_vertex_buffer(0, background.vbuf().slice(..));
             pass.set_index_buffer(background.ibuf().slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..6, 0, 0..1);
+        } else {
+            // Cached cell backgrounds already carry the window opacity. Remove
+            // the base beneath them before drawing inline images behind the
+            // cells.
+            draw_bg_upload(
+                &mut pass,
+                &renderer.bg_pipeline.replace,
+                &renderer.screen_size_bind_group,
+                &renderer.uploads.surface_clear,
+            );
         }
     }
 
@@ -1331,19 +1422,25 @@ pub(super) fn submit_image_pass(
     }
 }
 
-fn append_block_separator_row(
+pub(super) fn append_block_separator_row(
     snap: &TermSnapshot,
     y: f32,
     layout: &FrameLayout,
+    has_background_image: bool,
     geometry: &mut RowGeometry,
 ) {
     let (x, y, width, thickness) = renderer41::decorations::block_separator_span(snap, y, layout);
+    let foreground = if snap.screen_reverse && !has_background_image {
+        &snap.palette.bg
+    } else {
+        &snap.palette.fg
+    };
     push_rect(
         x,
         y,
         width,
         thickness,
-        pack_color(&snap.palette.fg, 72),
+        pack_color(foreground, 72),
         &mut geometry.bg.vertices,
         &mut geometry.bg.indices,
     );

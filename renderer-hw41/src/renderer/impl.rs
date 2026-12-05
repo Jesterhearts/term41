@@ -665,6 +665,7 @@ impl Renderer {
             self.surface_config.width.max(1),
             self.surface_config.height.max(1),
         );
+        let had_background = self.background.is_some();
         self.background = path.and_then(|path| {
             Background::load(
                 &self.device,
@@ -677,6 +678,10 @@ impl Renderer {
                 reload,
             )
         });
+        if had_background != self.background.is_some() {
+            self.terminal_layer.needs_full_repaint = true;
+            self.row_geometry_cache.clear();
+        }
     }
 
     /// Advance the background's animation clock. No-op for static images

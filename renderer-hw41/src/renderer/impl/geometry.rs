@@ -3,6 +3,7 @@ use terminal41::TermSnapshot;
 use super::BgVertex;
 use super::FgVertex;
 use super::FrameLayout;
+use super::push_rect;
 use super::snapshot_row_y;
 
 #[derive(Clone, Default)]
@@ -62,7 +63,7 @@ pub(super) struct RowGeometry {
     pub(super) fg: FgGeometry,
 }
 
-pub(super) struct DirtyLayerRect {
+pub(super) struct LayerRect {
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) w: f32,
@@ -122,7 +123,7 @@ pub(super) fn push_terminal_dirty_rect(
     if h <= 0.0 {
         return;
     }
-    geometry.terminal_dirty_rects.push(DirtyLayerRect {
+    geometry.terminal_dirty_rects.push(LayerRect {
         x: 0.0,
         y: top,
         w: surface_width as f32,
@@ -141,7 +142,7 @@ pub(super) fn push_terminal_area_dirty_rect(
     if h <= 0.0 {
         return;
     }
-    geometry.terminal_dirty_rects.push(DirtyLayerRect {
+    geometry.terminal_dirty_rects.push(LayerRect {
         x: 0.0,
         y,
         w: surface_width as f32,
@@ -149,38 +150,29 @@ pub(super) fn push_terminal_area_dirty_rect(
     });
 }
 
-pub(super) fn dirty_rect_clear_geometry(rects: &[DirtyLayerRect]) -> (Vec<BgVertex>, Vec<u32>) {
-    let mut vertices = Vec::with_capacity(rects.len() * 4);
-    let mut indices = Vec::with_capacity(rects.len() * 6);
-    let transparent = 0_u32;
+pub(super) fn dirty_rect_clear_geometry<'a>(
+    rects: impl Iterator<Item = &'a LayerRect>
+) -> (Vec<BgVertex>, Vec<u32>) {
+    let (min_rects, _) = rects.size_hint();
+    let mut vertices = Vec::with_capacity(min_rects * 4);
+    let mut indices = Vec::with_capacity(min_rects * 6);
     for rect in rects {
-        let base = vertices.len() as u32;
-        vertices.extend_from_slice(&[
-            BgVertex {
-                pos: [rect.x, rect.y],
-                color: transparent,
-            },
-            BgVertex {
-                pos: [rect.x + rect.w, rect.y],
-                color: transparent,
-            },
-            BgVertex {
-                pos: [rect.x, rect.y + rect.h],
-                color: transparent,
-            },
-            BgVertex {
-                pos: [rect.x + rect.w, rect.y + rect.h],
-                color: transparent,
-            },
-        ]);
-        indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        push_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            0,
+            &mut vertices,
+            &mut indices,
+        );
     }
     (vertices, indices)
 }
 
 #[derive(Default)]
 pub(super) struct RenderGeometry {
-    pub(super) terminal_dirty_rects: Vec<DirtyLayerRect>,
+    pub(super) terminal_dirty_rects: Vec<LayerRect>,
     pub(super) terminal_bg_vertices: Vec<BgVertex>,
     pub(super) terminal_bg_indices: Vec<u32>,
     pub(super) terminal_fg: FgGeometry,
