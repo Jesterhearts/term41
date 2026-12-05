@@ -122,8 +122,23 @@ pub(crate) fn keybindings_opt<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    match Option::<Vec<KeybindingConfig>>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
+    match Option::<Vec<toml::Value>>::deserialize(deserializer) {
+        Ok(Some(entries)) => {
+            let explicit_empty = entries.is_empty();
+            let parsed: Vec<KeybindingConfig> = entries
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match entry.try_into() {
+                    Ok(binding) => Some(binding),
+                    Err(error) => {
+                        warn!("ignoring keybinding {}: {error}", index + 1);
+                        None
+                    }
+                })
+                .collect();
+            Ok((explicit_empty || !parsed.is_empty()).then_some(parsed))
+        }
+        Ok(None) => Ok(None),
         Err(e) => {
             warn!("failed to parse keybindings in config: {e}");
             Ok(None)

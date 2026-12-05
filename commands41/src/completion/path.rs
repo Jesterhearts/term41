@@ -509,6 +509,11 @@ fn escape_double_quoted_path_text(
 ) -> String {
     let mut out = String::new();
     for ch in text.chars() {
+        if ch == '!' && escape_character == '\\' {
+            // Bash keeps the backslash in "\!". Quote the character separately.
+            out.push_str("\"'!'\"");
+            continue;
+        }
         if double_quoted_path_char_needs_escape(ch, escape_character) {
             out.push(escape_character);
         }
