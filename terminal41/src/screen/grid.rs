@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn reflow_grow_collision_continues_when_wrapped() {
         // "abcdefghi" at width 3, grow to 4. Collision on row 1 which IS
-        // wrapped — merging should continue through the chain.
+        // wrapped - merging should continue through the chain.
         let mut grid = make_grid(3, &[("abc", true), ("def", true), ("ghi", false)]);
         grid.reflow(4);
         assert_eq!(row_chars(&grid.rows[0]), "abcd");
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn reflow_shrink_pulls_from_continuation() {
-        // "abcde" wrapped into "fg" — overflow "de" (len 2) should pull "f"
+        // "abcde" wrapped into "fg" - overflow "de" (len 2) should pull "f"
         // from the continuation row to produce "def".
         let mut grid = make_grid(5, &[("abcde", true), ("fg   ", false)]);
         grid.reflow(3);
@@ -576,7 +576,7 @@ mod tests {
         let red = Srgb::new(255, 0, 0);
         grid.rows[1].fg[0] = red; // 'f' is red
         grid.reflow(3);
-        // "def" in row 1 — 'f' is at col 2.
+        // "def" in row 1 - 'f' is at col 2.
         assert_eq!(grid.rows[1].cells[2], "f");
         assert_eq!(grid.rows[1].fg[2], red);
     }
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn reflow_shrink_drops_trailing_space_overflow() {
-        // Wrapped row where overflow portion is all spaces — no split needed.
+        // Wrapped row where overflow portion is all spaces - no split needed.
         let mut grid = make_grid(6, &[("abc   ", true), ("def   ", false)]);
         grid.reflow(3);
         assert_eq!(row_chars(&grid.rows[0]), "abc");
@@ -855,9 +855,9 @@ mod tests {
     #[test]
     fn reflow_mixed_wrapping_shrink_then_grow() {
         // Three logical lines at width 8:
-        //   "Hi"                 — short unwrapped
-        //   "ABCDEFGHIJKLMNOP"   — 16-char wrapped across two rows
-        //   "Bye"                — short unwrapped
+        //   "Hi"                 - short unwrapped
+        //   "ABCDEFGHIJKLMNOP"   - 16-char wrapped across two rows
+        //   "Bye"                - short unwrapped
         let mut grid = make_grid(
             8,
             &[
@@ -885,7 +885,7 @@ mod tests {
         assert!(!grid.rows[5].wrapped);
         assert_eq!(grid.rows.len(), 6);
 
-        // Grow 4 → 6: wrapped chains partially re-merge.
+        // Grow 4 -> 6: wrapped chains partially re-merge.
         // 16 chars at width 6 = three rows: 6 + 6 + 4.
         grid.reflow(6);
         assert_eq!(row_chars(&grid.rows[0]), "Hi    ");
@@ -958,9 +958,9 @@ mod tests {
     #[test]
     fn reflow_mixed_wrapping_roundtrip() {
         // Shrink then grow back to original width with mixed lines.
-        //   "Hi"             — short unwrapped
-        //   "abcdefghijkl"   — 12-char wrapped across two rows
-        //   "Lo"             — short unwrapped
+        //   "Hi"             - short unwrapped
+        //   "abcdefghijkl"   - 12-char wrapped across two rows
+        //   "Lo"             - short unwrapped
 
         let mut grid = make_grid(
             6,
@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn reflow_shrink_exact_fit_no_overflow() {
-        // Content exactly fills the new width — no split needed.
+        // Content exactly fills the new width - no split needed.
         let mut grid = make_grid(6, &[("abc   ", false)]);
         grid.reflow(3);
         // "abc" fits in 3 cols, trailing spaces are not content.
@@ -1115,7 +1115,7 @@ mod tests {
             row.cells.fill(char_cell(ch));
             grid.rows.push_back(row);
         }
-        // Push 3 more rows — each should pop one.
+        // Push 3 more rows - each should pop one.
         grid.push_visible_row(&vp);
         grid.push_visible_row(&vp);
         grid.push_visible_row(&vp);
@@ -1149,7 +1149,7 @@ mod tests {
 
     #[test]
     fn reflow_grow_across_deque_boundary_partial_merge() {
-        // 4 rows where only the first 2 are wrapped — merge should stop at
+        // 4 rows where only the first 2 are wrapped - merge should stop at
         // the unwrapped boundary. Rotation forces ring buffer wrap-around.
         let mut grid = make_grid(
             3,
@@ -1243,7 +1243,7 @@ mod tests {
         grid.rows[0].fg[6] = red; // 'g' is red
 
         grid.reflow(3);
-        // After shrink: "abc"W "def"W "ghi"W "j  "U — 'g' at row 2 col 0.
+        // After shrink: "abc"W "def"W "ghi"W "j  "U - 'g' at row 2 col 0.
         assert_eq!(grid.rows[2].cells[0], "g");
         assert_eq!(grid.rows[2].fg[0], red);
 

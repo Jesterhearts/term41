@@ -1,30 +1,30 @@
 //! Custom rasteriser for block drawing, braille, and legacy-computing shapes.
 //!
 //! Covers:
-//! - Block Elements (U+2580–U+259F) — halves, eighths, quadrants, shades
-//! - Braille Patterns (U+2800–U+28FF) — all 256 8-dot combinations
+//! - Block Elements (U+2580-U+259F) - halves, eighths, quadrants, shades
+//! - Braille Patterns (U+2800-U+28FF) - all 256 8-dot combinations
 //! - Light box-drawing junctions used by DEC Special Graphics
-//! - Symbols for Legacy Computing sextants (U+1FB00–U+1FB3B)
-//! - SFLC smooth-mosaic wedge/triangle shapes (U+1FB3C–U+1FB67)
-//! - SFLC block diagonal quarter/three-quarter fills (U+1FB68–U+1FB6F)
-//! - SFLC one-eighth blocks and partial fills (U+1FB70–U+1FB80,
-//!   U+1FB82–U+1FB8F)
+//! - Symbols for Legacy Computing sextants (U+1FB00-U+1FB3B)
+//! - SFLC smooth-mosaic wedge/triangle shapes (U+1FB3C-U+1FB67)
+//! - SFLC block diagonal quarter/three-quarter fills (U+1FB68-U+1FB6F)
+//! - SFLC one-eighth blocks and partial fills (U+1FB70-U+1FB80,
+//!   U+1FB82-U+1FB8F)
 //! - SFLC shade combos, checkerboards, hatching, diagonal splits, and
-//!   triangular medium shade (U+1FB90–U+1FB9F)
-//! - SFLC diagonal box-drawing lines and plus/cross (U+1FBA0–U+1FBAF)
+//!   triangular medium shade (U+1FB90-U+1FB9F)
+//! - SFLC diagonal box-drawing lines and plus/cross (U+1FBA0-U+1FBAF)
 //!
 //! These codepoints are the building blocks of "pixel art" in the terminal,
 //! where users expect adjacent filled cells to abut without visible gaps and
 //! dots inside a cell to tile flush with neighbouring cells. Font-supplied
 //! glyphs for the same characters typically render dots as circles, reserve
-//! empty margins around each cell, or anti-alias the pixel boundaries — all
+//! empty margins around each cell, or anti-alias the pixel boundaries - all
 //! fine for isolated use, ruinous when you're using them as drawing
 //! primitives. We side-step the font entirely and fill the exact shapes
 //! each codepoint represents.
 //!
 //! Output contract matches the outline path: alpha coverage in the RGBA
 //! bitmap's A byte (RGB = 0), `is_color = false`, bitmap sized to
-//! `cell_width × cell_height`, `bearing_x = 0`, `bearing_y = ascent` so the
+//! `cell_width x cell_height`, `bearing_x = 0`, `bearing_y = ascent` so the
 //! bitmap's top edge sits flush with the cell top.
 //!
 //! Wiring: [`super::FontSystem::shape_row`] runs a pre-pass that emits a
@@ -262,7 +262,7 @@ fn fill_rect_with(
 
 /// Pixel boundary for `n`-eighths of `total`, rounded to the nearest integer.
 /// Using one rounding rule everywhere means "upper 4/8" and "lower 4/8" meet
-/// at the same pixel for any cell dimension — no one-pixel seam when
+/// at the same pixel for any cell dimension - no one-pixel seam when
 /// abutting blocks stack.
 fn eighths(
     n: usize,
@@ -271,8 +271,8 @@ fn eighths(
     (n * total + 4) / 8
 }
 
-/// Signed area of the triangle edge (a→b) evaluated at point p.
-/// Positive when p is to the left of a→b, negative to the right.
+/// Signed area of the triangle edge (a->b) evaluated at point p.
+/// Positive when p is to the left of a->b, negative to the right.
 fn edge_fn(
     a: (f32, f32),
     b: (f32, f32),
@@ -282,7 +282,7 @@ fn edge_fn(
 }
 
 /// Fill a triangle defined by three vertices. Uses an edge-function test
-/// at each pixel centre — O(w×h) per call, which is fine for the small
+/// at each pixel centre - O(wxh) per call, which is fine for the small
 /// cell sizes we deal with.
 fn fill_tri(
     alpha: &mut [u8],
@@ -353,7 +353,7 @@ fn complement_tri(
     }
 }
 
-/// Squared distance from point `p` to the line segment `a`→`b`.
+/// Squared distance from point `p` to the line segment `a`->`b`.
 fn dist_to_segment_sq(
     p: (f32, f32),
     a: (f32, f32),
@@ -396,7 +396,7 @@ fn stroke_line(
     }
 }
 
-// --- Block Elements (U+2580–U+259F) ---------------------------------------
+// --- Block Elements (U+2580-U+259F) ---------------------------------------
 
 fn draw_block_element(
     cp: u32,
@@ -431,7 +431,7 @@ fn draw_block_element(
         0x2593 => fill_rect_with(alpha, w, h, 0, 0, w, h, 0xC0), // dark 75%
         0x2594 => fill_rect(alpha, w, h, 0, 0, w, eighths(1, h)), // upper 1/8
         0x2595 => fill_rect(alpha, w, h, w - eighths(1, w), 0, w, h), // right 1/8
-        // Quadrants — bit layout: UL=8, UR=4, LL=2, LR=1.
+        // Quadrants - bit layout: UL=8, UR=4, LL=2, LR=1.
         0x2596 => draw_quadrants(alpha, w, h, 0b0010), // ▖ LL
         0x2597 => draw_quadrants(alpha, w, h, 0b0001), // ▗ LR
         0x2598 => draw_quadrants(alpha, w, h, 0b1000), // ▘ UL
@@ -458,7 +458,7 @@ fn draw_quadrants(
     // `eighths(4, h)`); LL/LR's top edge matches ▄ (lower half starts at
     // `h - eighths(4, h)`). Same for x: UL/LL's right edge matches ▌,
     // UR/LR's left edge matches ▐. For odd cell dimensions the two
-    // halves overlap by one pixel at the midline — harmless (all four
+    // halves overlap by one pixel at the midline - harmless (all four
     // quadrants filled still yields a solid full block) and it keeps
     // the outer edges seam-free against all half-block neighbours.
     let mx_top = eighths(4, w);
@@ -483,7 +483,7 @@ fn draw_quadrants(
     }
 }
 
-// --- Braille (U+2800–U+28FF) ----------------------------------------------
+// --- Braille (U+2800-U+28FF) ----------------------------------------------
 
 fn draw_braille(
     cp: u32,
@@ -492,7 +492,7 @@ fn draw_braille(
     h: usize,
 ) {
     let bits = (cp - 0x2800) as u8;
-    // 2 columns × 4 rows. Dot numbering:
+    // 2 columns x 4 rows. Dot numbering:
     //   1 4
     //   2 5
     //   3 6
@@ -532,12 +532,12 @@ fn draw_braille(
     }
 }
 
-// --- Sextants (U+1FB00–U+1FB3B) -------------------------------------------
+// --- Sextants (U+1FB00-U+1FB3B) -------------------------------------------
 
 /// Return the 6-bit sextant mask for a codepoint in U+1FB00..=U+1FB3B.
 /// The block enumerates the 60 non-trivial subsets of {1..6} in numeric
-/// order; subsets 0 (empty → space), 21 (left half → U+258C),
-/// 42 (right half → U+2590), and 63 (full → U+2588) are already encoded
+/// order; subsets 0 (empty -> space), 21 (left half -> U+258C),
+/// 42 (right half -> U+2590), and 63 (full -> U+2588) are already encoded
 /// elsewhere and get skipped in the sextant sequence.
 fn sextant_subset(cp: u32) -> u8 {
     let idx = (cp - 0x1FB00) as u8;
@@ -571,7 +571,7 @@ fn draw_sextant(
     // plain floor-division is fine and adjacent sextants stack identically.
     let cols = [[0usize, eighths(4, w)], [w - eighths(4, w), w]];
     let ys = [0, h / 3, 2 * h / 3, h];
-    // Positions → bit index:
+    // Positions -> bit index:
     //   1 2     bits 0 1
     //   3 4           2 3
     //   5 6           4 5
@@ -594,7 +594,7 @@ fn draw_sextant(
     }
 }
 
-// --- SFLC 1/8 blocks (U+1FB70–U+1FB80, U+1FB82–U+1FB8F) -------------------
+// --- SFLC 1/8 blocks (U+1FB70-U+1FB80, U+1FB82-U+1FB8F) -------------------
 
 fn draw_sflc_block(
     cp: u32,
@@ -670,11 +670,11 @@ fn draw_sflc_block(
     }
 }
 
-// --- Smooth-mosaic wedge shapes (U+1FB3C–U+1FB67) -------------------------
+// --- Smooth-mosaic wedge shapes (U+1FB3C-U+1FB67) -------------------------
 //
 // 44 characters: 20 direct triangles (5 per corner), 20 complement shapes
 // (full cell minus a triangle from the opposite corner), and 4 diagonal-band
-// trapezoids. Reference grid uses the sextant 2×3 intersections:
+// trapezoids. Reference grid uses the sextant 2x3 intersections:
 //   x: 0, w/2, w    y: 0, h/3, 2h/3, h
 
 fn draw_wedge(
@@ -690,7 +690,7 @@ fn draw_wedge(
     let y2 = 2.0 * hf / 3.0;
 
     match cp {
-        // Lower-left triangles — diagonal from left edge to bottom edge,
+        // Lower-left triangles - diagonal from left edge to bottom edge,
         // filled below and left.
         0x1FB3C => fill_tri(alpha, w, h, (0.0, y2), (0.0, hf), (xm, hf)),
         0x1FB3D => fill_tri(alpha, w, h, (0.0, y2), (0.0, hf), (wf, hf)),
@@ -728,7 +728,7 @@ fn draw_wedge(
         0x1FB55 => complement_tri(alpha, w, h, (0.0, y1), (0.0, hf), (wf, hf)),
         0x1FB56 => complement_tri(alpha, w, h, (0.0, 0.0), (0.0, hf), (xm, hf)),
 
-        // Upper-left triangles — diagonal from left edge to top edge.
+        // Upper-left triangles - diagonal from left edge to top edge.
         0x1FB57 => fill_tri(alpha, w, h, (0.0, 0.0), (xm, 0.0), (0.0, y1)),
         0x1FB58 => fill_tri(alpha, w, h, (0.0, 0.0), (wf, 0.0), (0.0, y1)),
         0x1FB59 => fill_tri(alpha, w, h, (0.0, 0.0), (xm, 0.0), (0.0, y2)),
@@ -744,7 +744,7 @@ fn draw_wedge(
         0x1FB60 => complement_tri(alpha, w, h, (0.0, hf), (wf, y1), (wf, hf)),
         0x1FB61 => complement_tri(alpha, w, h, (xm, hf), (wf, 0.0), (wf, hf)),
 
-        // Upper-right triangles — diagonal from top edge to right edge.
+        // Upper-right triangles - diagonal from top edge to right edge.
         0x1FB62 => fill_tri(alpha, w, h, (xm, 0.0), (wf, 0.0), (wf, y1)),
         0x1FB63 => fill_tri(alpha, w, h, (0.0, 0.0), (wf, 0.0), (wf, y1)),
         0x1FB64 => fill_tri(alpha, w, h, (xm, 0.0), (wf, 0.0), (wf, y2)),
@@ -757,15 +757,15 @@ fn draw_wedge(
     }
 }
 
-// --- Block diagonal shapes (U+1FB68–U+1FB6F) ------------------------------
+// --- Block diagonal shapes (U+1FB68-U+1FB6F) ------------------------------
 //
 // The cell is divided into 4 triangles meeting at the centre point (w/2, h/2):
-//   LEFT  = top-left → centre → bottom-left
-//   UPPER = top-left → top-right → centre
-//   RIGHT = top-right → bottom-right → centre
-//   LOWER = bottom-left → bottom-right → centre
+//   LEFT  = top-left -> centre -> bottom-left
+//   UPPER = top-left -> top-right -> centre
+//   RIGHT = top-right -> bottom-right -> centre
+//   LOWER = bottom-left -> bottom-right -> centre
 //
-// 0x1FB6C–6F draw one quarter; 0x1FB68–6B draw the three-quarter complement.
+// 0x1FB6C-6F draw one quarter; 0x1FB68-6B draw the three-quarter complement.
 
 fn draw_block_diagonal(
     cp: u32,
@@ -793,7 +793,7 @@ fn draw_block_diagonal(
     }
 }
 
-// --- Shade patterns and diagonal splits (U+1FB90–U+1FB9F) -----------------
+// --- Shade patterns and diagonal splits (U+1FB90-U+1FB9F) -----------------
 
 fn draw_shade_pattern(
     cp: u32,
@@ -809,7 +809,7 @@ fn draw_shade_pattern(
     let ss = supersample.max(1);
 
     match cp {
-        // Inverse medium shade — same density as U+2592 but semantically
+        // Inverse medium shade - same density as U+2592 but semantically
         // inverted by the terminal's fg/bg swap. We emit the same alpha.
         0x1FB90 => fill_rect_with(alpha, w, h, 0, 0, w, h, 0x80),
         // Mixed shade halves: one half solid, the other half medium shade.
@@ -833,7 +833,7 @@ fn draw_shade_pattern(
             fill_rect_with(alpha, w, h, 0, 0, mid, h, 0x80);
             fill_rect(alpha, w, h, mid, 0, w, h);
         }
-        // Checkerboard fills — 1-pixel alternating pattern at full alpha.
+        // Checkerboard fills - 1-pixel alternating pattern at full alpha.
         0x1FB95 => {
             for py in 0..h {
                 for px in 0..w {
@@ -852,7 +852,7 @@ fn draw_shade_pattern(
                 }
             }
         }
-        // Heavy horizontal fill — 2-on / 2-off horizontal stripes.
+        // Heavy horizontal fill - 2-on / 2-off horizontal stripes.
         0x1FB97 => {
             for py in 0..h {
                 if ((py / ss) / 2) % 2 == 1 {
@@ -874,7 +874,7 @@ fn draw_shade_pattern(
             }
         }
         0x1FB99 => {
-            // UR-to-LL stripes: perpendicular coordinate is (x − y).
+            // UR-to-LL stripes: perpendicular coordinate is (x - y).
             for py in 0..h {
                 for px in 0..w {
                     if ((px / ss) as isize - (py / ss) as isize).rem_euclid(4) < 2 {
@@ -883,7 +883,7 @@ fn draw_shade_pattern(
                 }
             }
         }
-        // Diagonal half blocks — two opposite quarter-triangles meeting
+        // Diagonal half blocks - two opposite quarter-triangles meeting
         // at the cell centre, forming a bowtie / hourglass shape.
         0x1FB9A => {
             // Upper + lower.
@@ -895,7 +895,7 @@ fn draw_shade_pattern(
             fill_tri(alpha, w, h, (0.0, 0.0), (xm, ym), (0.0, hf));
             fill_tri(alpha, w, h, (wf, 0.0), (wf, hf), (xm, ym));
         }
-        // Triangular medium shade — half-cell triangle (corner-to-corner
+        // Triangular medium shade - half-cell triangle (corner-to-corner
         // diagonal) at 50% alpha.
         0x1FB9C => fill_tri_with(alpha, w, h, (0.0, 0.0), (wf, 0.0), (0.0, hf), 0x80),
         0x1FB9D => fill_tri_with(alpha, w, h, (0.0, 0.0), (wf, 0.0), (wf, hf), 0x80),
@@ -905,13 +905,13 @@ fn draw_shade_pattern(
     }
 }
 
-// --- Diagonal box-drawing lines (U+1FBA0–U+1FBAF) -------------------------
+// --- Diagonal box-drawing lines (U+1FBA0-U+1FBAF) -------------------------
 //
 // Four possible line segments connecting mid-edge points, encoded as a
-// bitmask:  bit 0 = UL (top-centre → left-centre),
-//           bit 1 = UR (top-centre → right-centre),
-//           bit 2 = LL (left-centre → bottom-centre),
-//           bit 3 = LR (right-centre → bottom-centre).
+// bitmask:  bit 0 = UL (top-centre -> left-centre),
+//           bit 1 = UR (top-centre -> right-centre),
+//           bit 2 = LL (left-centre -> bottom-centre),
+//           bit 3 = LR (right-centre -> bottom-centre).
 
 fn draw_diagonal_lines(
     cp: u32,
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn quadrants_split_the_cell() {
         // ▞ = UR + LL. The two diagonally-opposite quadrants each cover
-        // exactly w/2 × h/2 pixels, so fully-set coverage is half the cell.
+        // exactly w/2 x h/2 pixels, so fully-set coverage is half the cell.
         let w = 10u32;
         let h = 12u32;
         let g = rasterize(0x259E, w, h, 10.0, 1);
@@ -1044,7 +1044,7 @@ mod tests {
 
     #[test]
     fn shade_midlevel_alpha() {
-        // Medium shade fills every pixel at alpha 0x80 — a flat density
+        // Medium shade fills every pixel at alpha 0x80 - a flat density
         // level that tints uniformly via the fg colour.
         let g = rasterize(0x2592, 8, 12, 10.0, 1);
         for chunk in g.bitmap.as_chunks::<4>().0 {
@@ -1104,7 +1104,7 @@ mod tests {
         assert!(cov(&left, mx_top - 1, 0) && !cov(&left, mx_top, 0));
         assert!(cov(&right, mx_bot, 0) && !cov(&right, mx_bot - 1, 0));
 
-        // ▛ UL+UR+LL — right column isolates UR (top stripe).
+        // ▛ UL+UR+LL - right column isolates UR (top stripe).
         let tl = rasterize(0x259B, w, h, 10.0, 1);
         assert!(cov(&tl, w - 1, my_top - 1), "▛ UR fills through top_end");
         assert!(!cov(&tl, w - 1, my_top), "▛ UR stops at top_end");
@@ -1112,7 +1112,7 @@ mod tests {
         assert!(cov(&tl, mx_top - 1, h - 1), "▛ LL fills through left_end");
         assert!(!cov(&tl, mx_top, h - 1), "▛ LL stops at left_end");
 
-        // ▜ UL+UR+LR — left column isolates UL (top stripe).
+        // ▜ UL+UR+LR - left column isolates UL (top stripe).
         let tr = rasterize(0x259C, w, h, 10.0, 1);
         assert!(cov(&tr, 0, my_top - 1), "▜ UL fills through top_end");
         assert!(!cov(&tr, 0, my_top), "▜ UL stops at top_end");
@@ -1120,7 +1120,7 @@ mod tests {
         assert!(cov(&tr, mx_bot, h - 1), "▜ LR starts at right_start");
         assert!(!cov(&tr, mx_bot - 1, h - 1), "▜ LR gap before right_start");
 
-        // ▙ UL+LL+LR — top row isolates UL (left stripe).
+        // ▙ UL+LL+LR - top row isolates UL (left stripe).
         let bl = rasterize(0x2599, w, h, 10.0, 1);
         assert!(cov(&bl, mx_top - 1, 0), "▙ UL fills through left_end");
         assert!(!cov(&bl, mx_top, 0), "▙ UL stops at left_end");
@@ -1128,7 +1128,7 @@ mod tests {
         assert!(cov(&bl, w - 1, my_bot), "▙ LR starts at bot_start");
         assert!(!cov(&bl, w - 1, my_bot - 1), "▙ LR gap before bot_start");
 
-        // ▟ UR+LL+LR — top row isolates UR (right stripe).
+        // ▟ UR+LL+LR - top row isolates UR (right stripe).
         let br = rasterize(0x259F, w, h, 10.0, 1);
         assert!(cov(&br, mx_bot, 0), "▟ UR starts at right_start");
         assert!(!cov(&br, mx_bot - 1, 0), "▟ UR gap before right_start");
@@ -1226,25 +1226,25 @@ mod tests {
     fn all_wedge_complement_pairs_partition_cell() {
         // Every direct/complement pair must sum to 0xFF at every pixel.
         let pairs: [(u16, u16); 20] = [
-            // lower-left ↔ upper-right
+            // lower-left <-> upper-right
             (0xFB3C, 0xFB52),
             (0xFB3D, 0xFB53),
             (0xFB3E, 0xFB54),
             (0xFB3F, 0xFB55),
             (0xFB40, 0xFB56),
-            // lower-right ↔ upper-left (of lower-right)
+            // lower-right <-> upper-left (of lower-right)
             (0xFB47, 0xFB5D),
             (0xFB48, 0xFB5E),
             (0xFB49, 0xFB5F),
             (0xFB4A, 0xFB60),
             (0xFB4B, 0xFB61),
-            // upper-left ↔ lower-left complement
+            // upper-left <-> lower-left complement
             (0xFB57, 0xFB41),
             (0xFB58, 0xFB42),
             (0xFB59, 0xFB43),
             (0xFB5A, 0xFB44),
             (0xFB5B, 0xFB45),
-            // upper-right ↔ lower-right complement
+            // upper-right <-> lower-right complement
             (0xFB62, 0xFB4C),
             (0xFB63, 0xFB4D),
             (0xFB64, 0xFB4E),

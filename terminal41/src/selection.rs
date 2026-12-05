@@ -903,7 +903,7 @@ mod tests {
         assert!(!s.contains(pt(0, 4)));
         assert!(s.contains(pt(0, 5)));
         assert!(s.contains(pt(0, 79))); // anywhere in first row past start
-        assert!(s.contains(pt(1, 0))); // middle row — everything
+        assert!(s.contains(pt(1, 0))); // The entire middle row.
         assert!(s.contains(pt(2, 0))); // last row up to end_col
         assert!(s.contains(pt(2, 3)));
         assert!(!s.contains(pt(2, 4)));
@@ -924,7 +924,7 @@ mod tests {
         let row = row_from("hello world foo");
         // click on `l` in hello
         assert_eq!(expand_to_word(&row, 3), (0, 4));
-        // click on space — the whitespace run is the segment
+        // click on space - the whitespace run is the segment
         assert_eq!(expand_to_word(&row, 5), (5, 5));
         // click on `r` in world
         assert_eq!(expand_to_word(&row, 8), (6, 10));

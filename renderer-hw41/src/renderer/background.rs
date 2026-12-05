@@ -44,7 +44,7 @@ pub(crate) struct Background {
     width: u32,
     height: u32,
     playback: BackgroundPlayback,
-    /// `background_opacity` config — RGB multiplier in `[0.0, 1.0]`.
+    /// `background_opacity` config - RGB multiplier in `[0.0, 1.0]`.
     dim: f32,
 
     texture: wgpu::Texture,
@@ -176,8 +176,8 @@ impl Background {
         &self.path
     }
 
-    /// Update the dim multiplier. Cheap — just rewrites the vertex buffer
-    /// (4 vertices × one float each); no GPU resource needs reallocating.
+    /// Update the dim multiplier. Cheap - just rewrites the vertex buffer
+    /// (4 vertices x one float each); no GPU resource needs reallocating.
     pub(crate) fn set_dim(
         &mut self,
         queue: &wgpu::Queue,
@@ -466,7 +466,7 @@ fn fill_vertices(
 ) -> [BgImageVertex; 4] {
     let (ww, wh) = (window.0.max(1) as f32, window.1.max(1) as f32);
     let (iw, ih) = (img_w.max(1) as f32, img_h.max(1) as f32);
-    // For "fill", crop the dimension whose ratio is *smaller* — the image
+    // For "fill", crop the dimension whose ratio is *smaller* - the image
     // overshoots that axis when scaled to match the larger one. e.g. a
     // 16:9 image in a 4:3 window has window.w/img.w smaller, so width
     // wraps inside and height needs cropping.

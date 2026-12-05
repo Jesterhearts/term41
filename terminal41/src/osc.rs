@@ -143,7 +143,7 @@ fn is_metadata_character(ch: char) -> bool {
         && CodePointMapData::<GeneralCategory>::new().get(ch) != GeneralCategory::Format
 }
 
-fn bounded_metadata(
+pub(crate) fn bounded_metadata(
     text: &str,
     max_bytes: usize,
 ) -> String {
@@ -155,7 +155,7 @@ fn bounded_metadata(
 }
 
 /// Dispatch an OSC payload to the appropriate handler. Unrecognised commands
-/// are silently dropped — that's the standard behavior and avoids spurious
+/// are silently dropped - that's the standard behavior and avoids spurious
 /// noise from apps probing for terminal features.
 #[bon::builder]
 pub(super) fn handle_osc(
@@ -1028,7 +1028,7 @@ mod tests {
     fn osc_10_query_returns_default_fg() {
         let mut bag = Bag::new();
         bag.dispatch(b"10;?");
-        // default_fg() = (204,204,204) → 0xCCCC/0xCCCC/0xCCCC
+        // default_fg() = (204,204,204) -> 0xCCCC/0xCCCC/0xCCCC
         assert_eq!(bag.pending, b"\x1b]10;rgb:cccc/cccc/cccc\x1b\\");
     }
 
@@ -1036,7 +1036,7 @@ mod tests {
     fn osc_11_query_returns_default_bg() {
         let mut bag = Bag::new();
         bag.dispatch(b"11;?");
-        // default_bg() = (0,0,0) → 0x0000/0x0000/0x0000
+        // default_bg() = (0,0,0) -> 0x0000/0x0000/0x0000
         assert_eq!(bag.pending, b"\x1b]11;rgb:0000/0000/0000\x1b\\");
     }
 
@@ -1054,7 +1054,7 @@ mod tests {
     #[test]
     fn osc_4_query_returns_palette_color() {
         let mut bag = Bag::new();
-        // Palette color 1 = (205, 0, 0) → cd00/0000/0000
+        // Palette color 1 = (205, 0, 0) -> cd00/0000/0000
         bag.dispatch(b"4;1;?");
         assert_eq!(bag.pending, b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\");
     }
@@ -1069,7 +1069,7 @@ mod tests {
     #[test]
     fn osc_4_query_high_index() {
         let mut bag = Bag::new();
-        // Palette color 15 = (255,255,255) → ffff/ffff/ffff
+        // Palette color 15 = (255,255,255) -> ffff/ffff/ffff
         bag.dispatch(b"4;15;?");
         assert_eq!(bag.pending, b"\x1b]4;15;rgb:ffff/ffff/ffff\x1b\\");
     }
@@ -1121,7 +1121,7 @@ mod tests {
     fn osc_12_query_returns_fg_when_no_cursor_color() {
         let mut bag = Bag::new();
         bag.dispatch(b"12;?");
-        // No cursor color set → falls back to fg (204,204,204).
+        // No cursor color set -> falls back to fg (204,204,204).
         assert_eq!(bag.pending, b"\x1b]12;rgb:cccc/cccc/cccc\x1b\\");
     }
 
@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(term.stash.grid.rows[0].fg[0], color);
     }
 
-    // ---- OSC 1337 — iTerm2 non-image commands ----
+    // ---- OSC 1337 - iTerm2 non-image commands ----
 
     #[test]
     fn osc_1337_non_image_accepted_silently() {
@@ -1541,7 +1541,7 @@ mod tests {
         assert_eq!(id_first, id_again);
     }
 
-    // ---- OSC 133 — shell integration ----
+    // ---- OSC 133 - shell integration ----
 
     impl Bag {
         /// Move the test screen's cursor. The active row index is derived
@@ -1579,7 +1579,7 @@ mod tests {
         let mut bag = Bag::with_screen(10, 4);
         bag.move_cursor(0, 1);
         bag.dispatch(b"133;B");
-        // B is deliberately a no-op at the storage layer — it shouldn't
+        // B is deliberately a no-op at the storage layer - it shouldn't
         // mark prompt/output rows or record a prompt pointer.
         assert!(!bag.row_at(1).prompt_start);
         assert!(!bag.row_at(1).output_start);
@@ -1622,7 +1622,7 @@ mod tests {
         bag.move_cursor(0, 0);
         bag.dispatch(b"133;A");
         // A shell that omits the numeric status (e.g. emits D;aid=xyz)
-        // still marks "command finished" — we pick success by default
+        // still marks "command finished" - we pick success by default
         // rather than painting every prompt red.
         bag.dispatch(b"133;D;not-a-number");
         assert_eq!(bag.row_at(0).exit_status, Some(0));
@@ -1633,7 +1633,7 @@ mod tests {
         let mut bag = Bag::with_screen(10, 4);
         bag.move_cursor(5, 2);
         bag.dispatch(b"133;D;1");
-        // No A preceded → no row to stamp. Must not accidentally blow up
+        // No A preceded -> no row to stamp. Must not accidentally blow up
         // or mark the current-cursor row.
         for screen_row in 0..bag.viewport.rows {
             assert_eq!(bag.row_at(screen_row).exit_status, None);
@@ -1659,7 +1659,7 @@ mod tests {
 
     #[test]
     fn osc_133_ignores_extra_key_value_args() {
-        // iTerm2-style payloads include `aid=…`, `cl=…`, etc. We ignore
+        // iTerm2-style payloads include `aid=...`, `cl=...`, etc. We ignore
         // them rather than reject, matching how other terminals behave.
         let mut bag = Bag::with_screen(10, 4);
         bag.move_cursor(0, 1);
@@ -1689,7 +1689,7 @@ mod tests {
         assert_eq!(bag.row_at(0).exit_status, None);
     }
 
-    // ---- OSC 633 — VS Code shell integration ----
+    // ---- OSC 633 - VS Code shell integration ----
 
     #[test]
     fn osc_633_a_b_c_d_alias_osc_133_lifecycle() {

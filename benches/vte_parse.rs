@@ -2,9 +2,9 @@
 //!
 //! Two built-in corpora:
 //!
-//! * `parse_ascii_heavy` — mostly printable ASCII with newlines, approximating
+//! * `parse_ascii_heavy` - mostly printable ASCII with newlines, approximating
 //!   the output of `cat bigfile.txt`.
-//! * `parse_mixed` — ASCII plus CSI colour runs, occasional UTF-8, and an OSC
+//! * `parse_mixed` - ASCII plus CSI colour runs, occasional UTF-8, and an OSC
 //!   title to model an interactive shell session.
 //!
 //! Set `TERM41_BENCH_CORPUS=<path>` to benchmark against an arbitrary file

@@ -116,7 +116,7 @@ fn ind_at_scroll_bottom_scrolls_region() {
     t.process(b"\x1b[15;1H"); // bottom of region
     t.process(b"bottom");
     t.process(b"\x1b[15;1H"); // back to bottom
-    t.process(b"\x1bD"); // IND — should scroll region up
+    t.process(b"\x1bD"); // IND scrolls the region up.
     // cursor stays at row 14 (0-based), region scrolled
     assert_eq!(t.cursor_row(), 14);
 }
@@ -126,7 +126,7 @@ fn ri_at_scroll_top_scrolls_region_down() {
     let mut t = VtTerm::new_80x24();
     t.process(b"\x1b[10;15r"); // region rows 10-15
     t.process(b"\x1b[10;1H"); // top of region
-    t.process(b"\x1bM"); // RI — should scroll region down
+    t.process(b"\x1bM"); // RI scrolls the region down.
     assert_eq!(t.cursor_row(), 9);
 }
 
@@ -150,7 +150,7 @@ fn origin_mode_cud_clamps_to_region() {
     let mut t = VtTerm::new_80x24();
     t.process(b"\x1b[12;13r"); // tiny 2-line region
     t.process(b"\x1b[?6h"); // origin mode ON
-    t.process(b"\x1b[99B"); // CUD 99 — should clamp to scroll_bottom
+    t.process(b"\x1b[99B"); // CUD 99 clamps to scroll_bottom.
     assert_eq!(t.cursor_row(), 12); // row 13 (1-based) = 12 (0-based)
 }
 
@@ -598,7 +598,7 @@ fn bs_inside_csi_executes_and_sequence_completes() {
     let mut t = VtTerm::new_80x24();
     t.process(b"\x1b[10;10H"); // row 9, col 9
     // CUF with embedded BS: CSI 2 BS C
-    // BS executes (col 9→8), then CUF 2 fires (col 8→10)
+    // BS executes (col 9->8), then CUF 2 fires (col 8->10)
     t.process(b"\x1b[2\x08C");
     assert_eq!(t.cursor_col(), 10);
 }

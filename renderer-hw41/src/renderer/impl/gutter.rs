@@ -10,9 +10,9 @@ use super::push_rect;
 ///
 /// Colors:
 ///
-/// * **Green** — command finished with exit `0`.
-/// * **Red** — command finished with a non-zero exit code.
-/// * **Gray** — prompt seen but no `D` yet: either the command is still
+/// * **Green** - command finished with exit `0`.
+/// * **Red** - command finished with a non-zero exit code.
+/// * **Gray** - prompt seen but no `D` yet: either the command is still
 ///   running, the shell doesn't emit `D`, or the command was superseded by the
 ///   next prompt before D arrived. All three look the same at the terminal
 ///   layer, so we show one "unknown" colour for all of them.

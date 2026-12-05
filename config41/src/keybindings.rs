@@ -15,7 +15,7 @@ use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
-/// Things a keybinding can do. Renamed only with care — the names appear
+/// Things a keybinding can do. Renamed only with care - the names appear
 /// verbatim in `config.toml` (`action = "ScrollPageUp"`), so changing one
 /// silently breaks user configs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, strum::VariantArray)]
@@ -140,7 +140,7 @@ impl Action {
     }
 }
 
-/// One key, identified either by its winit `NamedKey` (Enter, F1, …) or by
+/// One key, identified either by its winit `NamedKey` (Enter, F1, ...) or by
 /// the printable character it produces. Character matching is
 /// case-insensitive so `Ctrl+V` and `Ctrl+v` resolve identically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +162,7 @@ pub struct Keybindings {
 }
 
 impl Keybindings {
-    /// The shortcuts the terminal ships with — kept in sync with the README
+    /// The shortcuts the terminal ships with - kept in sync with the README
     /// and the previously-hardcoded match arms in `App::keyboard_input`.
     pub fn defaults() -> Self {
         Self {
@@ -236,7 +236,7 @@ impl Keybindings {
                     mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
                     action: Action::PasteAsBackground,
                 },
-                // Backspace as the universal "remove" gesture — pairs with
+                // Backspace as the universal "remove" gesture - pairs with
                 // PasteAsBackground above. Avoids needing a second
                 // letter-mnemonic and won't collide with any default
                 // shell binding (Ctrl+Shift+Backspace isn't bound by
@@ -302,7 +302,7 @@ impl Keybinding {
         match (&self.key, key) {
             (KeySpec::Named(want), Key::Named(got)) => want == got,
             (KeySpec::Char(want), Key::Character(got)) => {
-                // Case-insensitive single-char compare — Shift is encoded in
+                // Case-insensitive single-char compare - Shift is encoded in
                 // the modifier set, not in the character casing.
                 let mut chars = got.chars();
                 let Some(first) = chars.next() else {

@@ -769,7 +769,7 @@ impl Renderer {
         );
     }
 
-    /// Acquire the next swapchain image. This is where vsync blocks — call
+    /// Acquire the next swapchain image. This is where vsync blocks - call
     /// it BEFORE locking the terminal so the lock isn't held during the wait.
     /// Returns `None` on surface errors (reconfigures automatically).
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {

@@ -115,6 +115,8 @@ pub(crate) fn kitty_image_layout(
 pub struct PlacedImage {
     /// Inline pixels or a reference to shared Kitty frame data.
     pub image: PlacedImageData,
+    /// Original filename supplied by an iTerm2 inline image sender.
+    pub name: Option<Arc<str>>,
     /// Terminal-local image id used for storage and renderer diffing.
     pub id: u64,
     /// Kitty protocol image id, when this placement came from kitty graphics.
@@ -222,6 +224,7 @@ pub(crate) fn kitty_placement_is_current(
 }
 
 const MAX_RELATIVE_PLACEMENT_DEPTH: usize = 16;
+pub(crate) const MAX_VIRTUAL_DESCENDANTS_PER_SCREEN: usize = 256;
 
 fn walk_parent_anchors(
     images: &BTreeMap<u64, PlacedImage>,
@@ -439,6 +442,10 @@ impl Drop for InlineImage {
 pub struct VisibleImage {
     /// Decoded image pixels and frames.
     pub image: DecodedImage,
+    /// Original filename supplied by an iTerm2 inline image sender.
+    pub name: Option<Arc<str>>,
+    /// Kitty source crop, when this snapshot still references the full frame.
+    pub source_rect: Option<[u32; 4]>,
     /// Terminal-local image id.
     pub id: u64,
     /// Kitty protocol image id, when available.
@@ -471,9 +478,15 @@ pub struct VisibleImage {
     pub z_index: i32,
 }
 
+impl VisibleImage {
+    pub fn source_bounds(&self) -> [u32; 4] {
+        image41::kitty::source_rect(&self.image, self.source_rect.unwrap_or_default())
+    }
+}
+
 /// Remove any existing image that would overlap a new image placed at
 /// `(top_row, col)` spanning `height_rows` grid rows. Column match is
-/// exact — sixel apps re-place images at the same column on redraw, and
+/// exact - sixel apps re-place images at the same column on redraw, and
 /// requiring an exact col keeps two images at the same row but different
 /// columns (tiled previews, side-by-side thumbnails) from clobbering each
 /// other without needing a cell-width value the terminal doesn't track.
@@ -620,7 +633,7 @@ pub(crate) fn advance_cursor_after_inline_image(
 }
 
 /// Translate images whose top row lies within `[abs_top, abs_bottom]` by
-/// `delta` rows — the visible effect of a DECSTBM region scroll. Images
+/// `delta` rows - the visible effect of a DECSTBM region scroll. Images
 /// whose new top falls outside the region are removed, matching xterm's
 /// "content scrolled out of the region is gone" behavior.
 pub(super) fn shift_in_region(
@@ -929,6 +942,7 @@ mod tests {
             id,
             PlacedImage {
                 image,
+                name: None,
                 id,
                 kitty_image_id: None,
                 is_kitty: false,

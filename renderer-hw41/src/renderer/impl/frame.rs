@@ -227,6 +227,11 @@ pub(super) fn build_image_geometry(
     for (draw_index, vis) in ordered_images.into_iter().enumerate() {
         let z = image_vertex_z(draw_index, draw_count);
         let clip = content_clip.for_image(vis, layout);
+        let bounds = vis.source_bounds();
+        let [_, _, width, height] = bounds;
+        if width == 0 || height == 0 {
+            continue;
+        }
         let entry = match renderer.image_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
@@ -234,6 +239,7 @@ pub(super) fn build_image_geometry(
             vis.id,
             vis.frame_index,
             &vis.image,
+            bounds,
         ) {
             Some(e) => e,
             None => continue,
@@ -245,16 +251,8 @@ pub(super) fn build_image_geometry(
             + layout.tab_bar_h
             + layout.block_y_offset
             + vis.cell_y_offset as f32;
-        let scale_x = if vis.image.width > 0 {
-            vis.display_width as f32 / vis.image.width as f32
-        } else {
-            1.0
-        };
-        let scale_y = if vis.image.height > 0 {
-            vis.display_height as f32 / vis.image.height as f32
-        } else {
-            1.0
-        };
+        let scale_x = vis.display_width as f32 / width as f32;
+        let scale_y = vis.display_height as f32 / height as f32;
 
         for tile in &entry.tiles {
             let a = &tile.alloc;

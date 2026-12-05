@@ -30,7 +30,7 @@ const Y_OFFSET: u32 = PADDING / 2;
 
 /// `(font_index, glyph_id, cells_wide, synthetic_bold, drcs_geometry)`. Cluster
 /// span is part of the key because colour rasterisers size their output to the
-/// cluster's visual footprint — the same `glyph_id` rendered at width 1
+/// cluster's visual footprint - the same `glyph_id` rendered at width 1
 /// versus width 2 yields different bitmaps. The trailing bool distinguishes
 /// the synthetic-bold variant of a colour glyph (dilated coverage) from
 /// the unmodified raster, so the same glyph can live twice in the atlas
@@ -44,7 +44,7 @@ pub struct GlyphSlot {
     pub page_index: usize,
     pub bearing_x: i32,
     pub bearing_y: i32,
-    /// True for color glyphs (COLR, emoji bitmaps, …) — the shader samples
+    /// True for color glyphs (COLR, emoji bitmaps, ...) - the shader samples
     /// the atlas RGBA directly instead of tinting by the fg color.
     pub is_color: bool,
     /// `None` for empty glyphs, which never consume atlas space.

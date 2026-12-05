@@ -112,7 +112,7 @@ mod tests {
         let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(terminal);
         terminal41::publish_terminal_snapshot(terminal, &mut publisher);
         output.update();
-        output.read().clone()
+        output.read().as_ref().clone()
     }
 
     fn terminal_with_completed_block() -> Terminal {

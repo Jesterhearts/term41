@@ -3,13 +3,13 @@
 //! Covers two OpenType bitmap tables:
 //!
 //! - `sbix` (Apple Color Emoji and anything else that follows the Apple
-//!   convention — one or more strikes, each keyed by pixels-per-em, with the
+//!   convention - one or more strikes, each keyed by pixels-per-em, with the
 //!   glyph payload stored as a standalone PNG).
-//! - `CBDT`/`CBLC` (Noto Color Emoji's older revisions, Windows emoji — a
+//! - `CBDT`/`CBLC` (Noto Color Emoji's older revisions, Windows emoji - a
 //!   location table points into a data table, with PNG payloads living in
 //!   `BitmapDataFormat::Png` records).
 //!
-//! Monochrome EBDT/EBLC is intentionally unsupported — legacy Windows-style
+//! Monochrome EBDT/EBLC is intentionally unsupported - legacy Windows-style
 //! embedded bitmaps almost never show up in fonts a terminal would load, and
 //! the outline fallback already renders those glyphs from `glyf`.
 
@@ -32,7 +32,7 @@ use super::RasterizedGlyph;
 
 /// Rasterise a glyph via the font's `sbix` table. Returns `None` when the
 /// font lacks `sbix`, the glyph has no entry, or the payload is not in a
-/// format we decode (we accept PNG only — JPEG/TIFF are spec-legal but vanish
+/// format we decode (we accept PNG only - JPEG/TIFF are spec-legal but vanish
 /// in practice, and no widely distributed emoji font ships them).
 pub fn rasterize_sbix(
     font: &FontRef<'_>,
@@ -54,7 +54,7 @@ pub fn rasterize_sbix(
 }
 
 /// Rasterise a glyph via the font's `CBDT`/`CBLC` tables. Falls through to
-/// `None` on any unsupported format — only PNG payloads are decoded, which
+/// `None` on any unsupported format - only PNG payloads are decoded, which
 /// covers every real-world color emoji font with CBDT.
 pub fn rasterize_cbdt(
     font: &FontRef<'_>,
@@ -75,7 +75,7 @@ pub fn rasterize_cbdt(
     let bytes = match &bitmap_data.content {
         BitmapContent::Data(BitmapDataFormat::Png, bytes) => *bytes,
         // Raw bitmap and composite formats are spec-legal for CBDT but
-        // Noto/Apple/Microsoft all ship PNG. Skip — the outline fallback
+        // Noto/Apple/Microsoft all ship PNG. Skip - the outline fallback
         // will produce something monochrome if anything.
         _ => return None,
     };
@@ -141,7 +141,7 @@ fn pick_cblc_size<'a>(
 
 /// Decode PNG bytes into a `tiny_skia::Pixmap`. We route through the `png`
 /// crate rather than tiny_skia's own `decode_png` because we want to drive
-/// the 8-bit + RGBA transformation explicitly — real-world emoji PNGs show up
+/// the 8-bit + RGBA transformation explicitly - real-world emoji PNGs show up
 /// in every flavor (RGB, palette, 16-bit) and `Transformations::ALPHA |
 /// EXPAND | STRIP_16` normalises them all into 8-bit RGBA in one pass.
 fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
@@ -163,8 +163,8 @@ fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
     rgba.truncate(frame.buffer_size());
 
     // png gives us straight (non-premultiplied) RGBA. The atlas (and shader)
-    // expect premultiplied RGBA on the color path — matches what raqote
-    // produces for the COLR path — so multiply the color channels by alpha
+    // expect premultiplied RGBA on the color path - matches what raqote
+    // produces for the COLR path - so multiply the color channels by alpha
     // before handing the buffer to tiny_skia.
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
@@ -178,7 +178,7 @@ fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
 
 /// Place the decoded emoji pixmap inside a cell-sized bitmap. Scale is
 /// derived from the emoji font's own `hhea` metrics so the bitmap lands at
-/// the same visual size as COLR-rasterised emoji — see the parallel block in
+/// the same visual size as COLR-rasterised emoji - see the parallel block in
 /// `colr::rasterize_colr_v1`.
 fn place_emoji(
     font: &FontRef<'_>,
@@ -193,11 +193,11 @@ fn place_emoji(
         return super::rasterize::empty_glyph();
     }
 
-    // Pick the source → pixel scale. Start from the font-metric ratio that
+    // Pick the source -> pixel scale. Start from the font-metric ratio that
     // fits the emoji's natural line height into `cell_height`, then cap it
     // by the width budget so a width=1 cluster doesn't overflow into the
     // neighbouring cell. The height fallback (no `hhea`) keeps the emoji at
-    // cell height — better than collapsing.
+    // cell height - better than collapsing.
     let mut scale = match font.hhea() {
         Ok(hhea) => {
             let ascent_units = hhea.ascender().to_i16() as f32;
@@ -228,7 +228,7 @@ fn place_emoji(
         Some(p) => p,
         None => {
             // Should only hit for zero-sized cells. Return a degenerate
-            // bitmap rather than panicking — the atlas handles width=0.
+            // bitmap rather than panicking - the atlas handles width=0.
             return RasterizedGlyph {
                 bitmap: vec![],
                 width: 0,

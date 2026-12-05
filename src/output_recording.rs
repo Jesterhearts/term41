@@ -1,7 +1,9 @@
 use std::fs::File;
+use std::fs::TryLockError;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -15,6 +17,8 @@ use time::macros::format_description;
 static RECORDING_FILENAME_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]-[minute]-[second].[subsecond digits:3]");
 const MAX_RECORDING_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RECORDINGS_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_RECORDINGS: usize = 64;
 static NEXT_RECORDING: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -68,8 +72,24 @@ impl RecorderControl {
         }
         #[cfg(not(unix))]
         directory.create(parent)?;
-        let file = file.create_new(true).write(true).open(&path)?;
-        self.state.lock().active = Some(ActiveRecorder {
+        let mut state = self.state.lock();
+        if state.active.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "already recording",
+            ));
+        }
+        let quota_lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(parent.join(".quota.lock"))?;
+        quota_lock.lock()?;
+        prune_recordings(parent)?;
+        let file = file.create_new(true).read(true).write(true).open(&path)?;
+        file.lock()?;
+        state.active = Some(ActiveRecorder {
             path,
             file: BufWriter::new(file),
             remaining: MAX_RECORDING_BYTES,
@@ -117,6 +137,49 @@ impl RecorderControl {
     }
 }
 
+fn prune_recordings(directory: &Path) -> io::Result<()> {
+    let mut total = MAX_RECORDING_BYTES as u64;
+    let mut count = 1;
+    let mut reserved = total;
+    let mut completed = Vec::new();
+    for entry in directory.read_dir()? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "rec") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file = File::options().read(true).write(true).open(&path)?;
+        let metadata = file.metadata()?;
+        count += 1;
+        match file.try_lock() {
+            Ok(()) => {
+                total = total.saturating_add(metadata.len());
+                completed.push((metadata.modified()?, path, metadata.len()));
+            }
+            Err(TryLockError::WouldBlock) => {
+                total = total.saturating_add(MAX_RECORDING_BYTES as u64);
+                reserved += MAX_RECORDING_BYTES as u64;
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    if reserved > MAX_RECORDINGS_BYTES || count - completed.len() > MAX_RECORDINGS {
+        return Err(io::Error::other(
+            "active recordings exhaust the recording quota",
+        ));
+    }
+    completed.sort_unstable();
+    for (_, path, size) in completed {
+        if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
+            break;
+        }
+        std::fs::remove_file(path)?;
+        total -= size;
+        count -= 1;
+    }
+    Ok(())
+}
+
 pub(crate) fn next_recording_path() -> Option<PathBuf> {
     let ts = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let stamp = ts
@@ -130,4 +193,39 @@ pub(crate) fn next_recording_path() -> Option<PathBuf> {
             .join("recordings")
             .join(format!("{stamp}-{pid}-{id}.rec")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_a_recording_prunes_completed_files_and_preserves_active_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-quota-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let active = directory.join("active.rec");
+        let recorder = RecorderControl::new();
+        recorder.start(active.clone()).unwrap();
+
+        let old = directory.join("old.rec");
+        let recent = directory.join("recent.rec");
+        let file = File::create_new(&old).unwrap();
+        file.set_len(MAX_RECORDINGS_BYTES - MAX_RECORDING_BYTES as u64 * 2)
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        drop(file);
+        std::fs::write(&recent, b"keep").unwrap();
+
+        let next = RecorderControl::new();
+        next.start(directory.join("next.rec")).unwrap();
+        let remaining = (old.exists(), recent.exists(), active.exists());
+        next.stop();
+        recorder.stop();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(remaining, (false, true, true));
+    }
 }

@@ -16,7 +16,7 @@ pub(super) enum CursorRenderState {
     },
 }
 
-/// Geometry of an underline / beam overlay. Not used for block — that path
+/// Geometry of an underline / beam overlay. Not used for block - that path
 /// inverts the cell instead and needs no separate quad.
 pub(super) struct BarOverlay {
     pub(super) x: f32,

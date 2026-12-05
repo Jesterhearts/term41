@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     fn put_char_folds_combining_mark_into_previous_cell() {
         let (mut screen, mut viewport) = setup();
-        // U+0301 COMBINING ACUTE ACCENT — feeding "e" then the combining mark
+        // U+0301 COMBINING ACUTE ACCENT - feeding "e" then the combining mark
         // should store the full grapheme "é" in one cell without advancing.
         feed("e\u{0301}".as_bytes(), &mut screen, &mut viewport);
 
@@ -1560,7 +1560,7 @@ mod tests {
 
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
         assert_eq!(screen.grid.rows[r].cells[0].as_str(), "x");
-        // The continuation at col 1 is now orphaned — must be blanked.
+        // The continuation at col 1 is now orphaned - must be blanked.
         assert_eq!(screen.grid.rows[r].cells[1].as_str(), " ");
         assert_eq!(screen.grid.rows[r].cells[2].as_str(), "b");
     }
@@ -1574,7 +1574,7 @@ mod tests {
         feed(b"x", &mut screen, &mut viewport);
 
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        // The anchor at col 0 is now orphaned — must be blanked.
+        // The anchor at col 0 is now orphaned - must be blanked.
         assert_eq!(screen.grid.rows[r].cells[0].as_str(), " ");
         assert_eq!(screen.grid.rows[r].cells[1].as_str(), "x");
         assert_eq!(screen.grid.rows[r].cells[2].as_str(), "b");
@@ -1591,7 +1591,7 @@ mod tests {
         feed("界".as_bytes(), &mut screen, &mut viewport);
 
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        // 好's anchor (col 0) is orphaned — blanked.
+        // 好's anchor (col 0) is orphaned - blanked.
         assert_eq!(screen.grid.rows[r].cells[0].as_str(), " ");
         // New wide glyph at cols 1-2.
         assert_eq!(screen.grid.rows[r].cells[1].as_str(), "界");

@@ -328,9 +328,9 @@ mod tests {
             height: 1,
             frames: vec![frame(100), frame(100)].into(),
         };
-        // Cycle = 200ms. Elapsed 450ms → phase 50ms → frame 0.
+        // Cycle = 200ms. Elapsed 450ms -> phase 50ms -> frame 0.
         assert_eq!(img.frame_at(Duration::from_millis(450)), 0);
-        // Elapsed 550ms → phase 150ms → frame 1.
+        // Elapsed 550ms -> phase 150ms -> frame 1.
         assert_eq!(img.frame_at(Duration::from_millis(550)), 1);
     }
 

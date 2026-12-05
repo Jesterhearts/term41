@@ -261,7 +261,7 @@ fn is_associated_text_codepoint(ch: char) -> bool {
 }
 
 /// Encode an IME commit as a synthetic key event under the kitty protocol.
-/// Key code 0 is the spec's sentinel for "this wasn't a physical key" —
+/// Key code 0 is the spec's sentinel for "this wasn't a physical key" -
 /// editors read that plus the text param and can treat the string as a
 /// single input block instead of N individual keystrokes. Callers should
 /// only route through here when `REPORT_ASSOCIATED_TEXT` is set; without it,

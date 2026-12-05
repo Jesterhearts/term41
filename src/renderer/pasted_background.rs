@@ -11,7 +11,7 @@ static PASTE_FILES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// Directory where `PasteAsBackground` persists images.
 /// `~/.local/share/term41/` on Linux, `~/Library/Application Support/term41/`
 /// on macOS, `%APPDATA%\term41\` on Windows. Returns `None` on platforms
-/// where `dirs` can't resolve a data dir (rare — usually broken environment).
+/// where `dirs` can't resolve a data dir (rare - usually broken environment).
 fn pasted_background_dir() -> Option<PathBuf> {
     config41::data_dir_path()
 }
@@ -68,7 +68,7 @@ fn remove_pasted_backgrounds_except(keep: Option<&Path>) {
 
 /// Resolve which background image to actually load: pasted-image-on-disk
 /// always wins over the config-supplied path. The "pasted always wins
-/// until cleared" rule keeps the precedence one-line debuggable —
+/// until cleared" rule keeps the precedence one-line debuggable -
 /// "does a pasted file exist?" is the whole question.
 pub(crate) fn effective_bg_path(config: &Config) -> Option<PathBuf> {
     find_pasted_background().or_else(|| config.background_image.clone())

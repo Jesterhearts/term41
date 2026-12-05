@@ -642,6 +642,7 @@ fn apply_hard_reset_state(
         // way back to a scrollable terminal after a stray DECSLPP/DECSNLS.
         screen::deactivate_page_memory(s, viewport);
         s.scrollback_blocks.clear();
+        *s.archived_kitty_anchors.get_mut() = None;
         s.active_command_block_started = false;
         s.cursor = grid::Cursor::default();
         s.fg = palette.fg;
@@ -739,7 +740,7 @@ fn prev_tab_stop(
 
 /// Fast path for a batched run of printable ASCII bytes (0x20..=0x7E).
 ///
-/// Skips the grapheme/width machinery `put_char` needs — every byte is
+/// Skips the grapheme/width machinery `put_char` needs - every byte is
 /// width-1 and can't fold into a neighbour. Breaks wide-anchor invariants at
 /// only the run's two edges (interior cells are entirely overwritten, so any
 /// anchors they held are destroyed outright).

@@ -322,6 +322,9 @@ impl WindowHost {
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
             }
+            WindowMessage::ShowCloseWindowConfirmation(tabs) => {
+                super::open_close_window_confirmation(self, tabs);
+            }
         }
         Ok(())
     }

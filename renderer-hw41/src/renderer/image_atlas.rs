@@ -1,4 +1,4 @@
-//! Image atlas: lazily-created 2048² texture pages packed with images
+//! Image atlas: lazily-created 2048^2 texture pages packed with images
 //! (potentially tiled), each backed by a [`ShelfPacker`] and a shared LRU
 //! cache.
 //!
@@ -146,6 +146,7 @@ impl ImageAtlas {
         image_id: u64,
         frame_index: usize,
         image: &DecodedImage,
+        [src_x, src_y, width, height]: [u32; 4],
     ) -> Option<&ImageEntry> {
         let frame = image.frames.get(frame_index)?;
         let key = atlas_key(tab_id, image_id, frame_index);
@@ -164,7 +165,7 @@ impl ImageAtlas {
             return None;
         }
 
-        let regions = tile_regions(image.width, image.height, IMAGE_ATLAS_SIZE);
+        let regions = tile_regions(width, height, IMAGE_ATLAS_SIZE);
         let mut tiles: Vec<ImageTile> = Vec::with_capacity(regions.len());
 
         for region in &regions {
@@ -188,6 +189,7 @@ impl ImageAtlas {
                 &self.pages[tile.page_index].texture,
                 &tile,
                 image.width,
+                (src_x, src_y),
                 &frame.pixels,
             );
             tiles.push(tile);
@@ -394,6 +396,7 @@ fn upload_tile(
     texture: &wgpu::Texture,
     tile: &ImageTile,
     image_width: u32,
+    (src_x, src_y): (u32, u32),
     pixels: &[u8],
 ) {
     // Point write_texture at the sub-rectangle by offsetting into the source
@@ -401,7 +404,8 @@ fn upload_tile(
     // the right distance between rows.
     let bytes_per_pixel = 4;
     let row_stride = image_width * bytes_per_pixel;
-    let offset = (tile.src_y * image_width + tile.src_x) as usize * bytes_per_pixel as usize;
+    let offset = ((src_y + tile.src_y) * image_width + src_x + tile.src_x) as usize
+        * bytes_per_pixel as usize;
 
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -540,6 +544,7 @@ mod tests {
                 image.id,
                 image.frame_index,
                 &image.image,
+                image.source_bounds(),
             )
             .expect("cached sixel image");
         assert_eq!(entry.tiles.len(), 1);

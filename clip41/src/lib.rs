@@ -222,7 +222,7 @@ impl Clipboard {
     }
 
     /// Read the system clipboard as raw RGBA pixel data. Returns `None`
-    /// when the clipboard doesn't hold an image (the common case — most
+    /// when the clipboard doesn't hold an image (the common case - most
     /// pastes are text), the in-memory test fallback is in use, or the
     /// platform backend reports an error. Errors get a `debug!` log
     /// rather than `warn!` because "no image on the clipboard" lands here
@@ -251,7 +251,7 @@ impl Clipboard {
 /// installed.
 ///
 /// On Linux this shells out to `wl-paste` (Wayland) or `xclip` (X11).
-/// Other platforms return `None` — the caller should fall back to
+/// Other platforms return `None` - the caller should fall back to
 /// `Clipboard::get_image()`.
 pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
@@ -357,7 +357,7 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u
 }
 
 /// Owned RGBA pixel data from the system clipboard. `width * height * 4`
-/// bytes, row-major, top-down — same layout as `DecodedImage` everywhere
+/// bytes, row-major, top-down - same layout as `DecodedImage` everywhere
 /// else in the codebase, so the bytes can be re-encoded or passed
 /// through to the renderer without conversion.
 pub struct ClipboardImage {

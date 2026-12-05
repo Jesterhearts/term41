@@ -676,6 +676,8 @@ mod geometry_tests {
         z_index: i32,
     ) -> terminal41::VisibleImage {
         terminal41::VisibleImage {
+            name: None,
+            source_rect: None,
             image: image41::DecodedImage::single_frame(1, 1, vec![0, 0, 0, 255]),
             id,
             kitty_image_id: None,

@@ -49,21 +49,6 @@ pub struct StoreCommandRequest {
     pub ignore_leading_space: bool,
 }
 
-impl StoreCommandRequest {
-    pub fn new(
-        command: impl Into<String>,
-        cwd: impl Into<PathBuf>,
-    ) -> Self {
-        Self {
-            command: command.into(),
-            cwd: cwd.into(),
-            submitted_at: SystemTime::now(),
-            retention: HistoryRetention::default(),
-            ignore_leading_space: true,
-        }
-    }
-}
-
 impl Default for StoreCommandRequest {
     fn default() -> Self {
         Self {

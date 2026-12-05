@@ -9,13 +9,13 @@
 /// DEC operating level selected by DECSCL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConformanceLevel {
-    /// Level 1 — VT100 family.
+    /// Level 1 - VT100 family.
     Level1,
-    /// Level 2 — VT200 family.
+    /// Level 2 - VT200 family.
     Level2,
-    /// Level 3 — VT300 family.
+    /// Level 3 - VT300 family.
     Level3,
-    /// Level 4 — VT400 family.
+    /// Level 4 - VT400 family.
     Level4,
 }
 

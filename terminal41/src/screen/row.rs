@@ -79,15 +79,15 @@ pub struct Row {
     pub wrapped: bool,
     /// End of the logical text when wrapping before a block that did not fit.
     pub(crate) wrap_end: Option<usize>,
-    /// OSC 133 `A` was emitted on this row — shell prompt starts here.
+    /// OSC 133 `A` was emitted on this row - shell prompt starts here.
     /// Only set on the head of a logical line (the non-continuation row), so
     /// reflow naturally keeps the mark with its prompt.
     pub prompt_start: bool,
-    /// Column where OSC 133 `B` was emitted on this row — command text starts
+    /// Column where OSC 133 `B` was emitted on this row - command text starts
     /// here. Kept on the row so completed command blocks can still select the
     /// command without including the prompt after active metadata rotates.
     pub command_start_col: Option<u32>,
-    /// OSC 133 `C` was emitted on this row — command output starts here.
+    /// OSC 133 `C` was emitted on this row - command output starts here.
     /// Reflow keeps this point with its rendered column when rows split or
     /// merge.
     pub output_start: bool,
@@ -356,7 +356,7 @@ impl Row {
         self.exit_status = None;
     }
 
-    /// Reset this row for reuse at the bottom of the grid — used when the
+    /// Reset this row for reuse at the bottom of the grid - used when the
     /// scrollback limit is hit and we'd otherwise drop+reallocate the
     /// row's four backing vectors. Resizes to `cols` if the viewport width
     /// changed, blanks every cell, and clears the soft-wrap marker.
@@ -527,7 +527,7 @@ impl Row {
     ) where
         R: RangeBounds<usize> + Clone,
     {
-        // SmolStr isn't Copy, so copy_within isn't available — use a manual
+        // SmolStr isn't Copy, so copy_within isn't available - use a manual
         // forward/backward clone loop to handle overlapping ranges.
         let (start, end) = range_bounds(src.clone(), self.cells.len());
         let count = end - start;
@@ -904,7 +904,7 @@ mod tests {
         for (i, ch) in "abcd".chars().enumerate() {
             set_cell(&mut src, i, ch);
         }
-        // Copy from src offset 2 to dst offset 0 → copies "cd" (length
+        // Copy from src offset 2 to dst offset 0 -> copies "cd" (length
         // min(2,5)=2)
         dst.copy_from(&src, 2..4, 0);
         assert_eq!(row_text(&dst), "cd   ");

@@ -22,8 +22,7 @@ const MAX_STACK: usize = 16;
 
 bitflags::bitflags! {
     /// Modifier bits carried by Kitty keyboard protocol reports.
-    /// The window host currently queries lock state on Windows.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct KittyKeys: u8 {
         /// Shift key.
         const SHIFT = 0b0000_0001;
@@ -46,14 +45,14 @@ bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct KittyFlags: u8 {
         /// Disambiguate keys whose legacy xterm encoding clashes (Ctrl+I vs
-        /// Tab, Ctrl+M vs Enter, Esc, Ctrl+letter outside a–z, …) by emitting
+        /// Tab, Ctrl+M vs Enter, Esc, Ctrl+letter outside a-z, ...) by emitting
         /// `CSI codepoint ; modifiers u` for the modified form.
         const DISAMBIGUATE_ESCAPE_CODES = 0b0000_0001;
         /// Report key release and repeat as well as press.
         const REPORT_EVENT_TYPES        = 0b0000_0010;
         /// Include the shifted/base layout key codes alongside the primary one.
         const REPORT_ALTERNATE_KEYS     = 0b0000_0100;
-        /// Report every key — including pure-text input — as a CSI sequence
+        /// Report every key - including pure-text input - as a CSI sequence
         /// instead of the bare codepoint.
         const REPORT_ALL_KEYS_AS_ESCAPE_CODES = 0b0000_1000;
         /// Echo the text the key would produce as extra params.
@@ -334,7 +333,7 @@ mod tests {
         for _ in 0..(MAX_STACK + 5) {
             s.push(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
         }
-        // Bottom entries trimmed away — depth never exceeds the cap.
+        // Bottom entries trimmed away - depth never exceeds the cap.
         s.pop(MAX_STACK as u32);
         assert!(s.current().is_empty());
     }

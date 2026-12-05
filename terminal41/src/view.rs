@@ -430,6 +430,55 @@ pub fn visible_images(
     palette: &crate::ColorPalette,
     now: Instant,
 ) -> impl Iterator<Item = VisibleImage> {
+    crop_visible_images(visible_image_sources(
+        screen,
+        viewport,
+        cell_height,
+        cell_width,
+        kitty_images,
+        palette,
+        now,
+    ))
+}
+
+/// Materialize source crops for consumers that require tightly packed pixels.
+/// Placeholder cells of the same placement share the resulting frame.
+pub fn crop_visible_images(
+    images: impl Iterator<Item = VisibleImage>
+) -> impl Iterator<Item = VisibleImage> {
+    let mut cropped = std::collections::HashMap::new();
+    images.map(move |mut visible| {
+        if let Some([src_x, src_y, src_w, src_h]) = visible.source_rect.take() {
+            visible.image = cropped
+                .entry(visible.id)
+                .or_insert_with(|| {
+                    image41::kitty::crop_source_rect(
+                        visible.image.clone(),
+                        &image41::kitty::KittyCommand {
+                            src_x,
+                            src_y,
+                            src_w,
+                            src_h,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .clone();
+        }
+        visible
+    })
+}
+
+/// Iterate visible image placements referencing shared frames and source crops.
+pub fn visible_image_sources(
+    screen: &Screen,
+    viewport: &Viewport,
+    cell_height: u32,
+    cell_width: u32,
+    kitty_images: &image41::kitty::KittyImageStore,
+    palette: &crate::ColorPalette,
+    now: Instant,
+) -> impl Iterator<Item = VisibleImage> {
     lifecycle_ops::visible_images(
         screen,
         viewport,

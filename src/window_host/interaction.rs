@@ -1,0 +1,228 @@
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use config41::keybindings::Keybindings;
+use terminal41::view;
+use winit::window::Window;
+
+use super::Confirmation;
+use super::HistoryConfirmationView;
+use super::InputEndpoint;
+use super::InputRuntime;
+use super::RenderRuntime;
+use super::StartupState;
+use super::TabId;
+use super::ToastView;
+use super::WindowHost;
+use super::submit_history_mutation;
+use crate::renderer;
+use crate::renderer::PreeditState;
+use crate::renderer::RenderEvent;
+use crate::renderer::TabContextMenu;
+use crate::unpark_thread_if_started;
+
+pub(crate) fn send(
+    render: &mut RenderRuntime,
+    ev: RenderEvent,
+) {
+    let _ = render.event_tx.send(ev);
+    if let Some(thread) = render.thread_handle.get() {
+        thread.unpark();
+    }
+}
+
+pub(crate) fn active_input_target(input: &mut InputRuntime) -> Option<&mut InputEndpoint> {
+    let tab_id = input.active_tab?;
+    input.endpoints.get_mut(&tab_id)
+}
+
+pub(crate) fn layout_snapshot(render: &RenderRuntime) -> (u32, u32, u32, usize) {
+    let state = render.input_state.lock();
+    (
+        state.cell_width,
+        state.cell_height,
+        state.gutter_width,
+        state.tab_count,
+    )
+}
+
+pub(crate) fn keybindings(render: &RenderRuntime) -> Keybindings {
+    render.input_state.lock().keybindings.clone()
+}
+
+pub(crate) fn history_confirmation_is_open(render: &RenderRuntime) -> bool {
+    render.input_state.lock().history_confirmation.is_some()
+}
+
+pub(crate) fn open_close_window_confirmation(
+    host: &mut WindowHost,
+    tabs: Vec<TabId>,
+) {
+    let count = tabs.len();
+    host.modals.confirmation = Some(Confirmation::CloseWindow(tabs));
+    update_history_confirmation_view(
+        host,
+        Some(HistoryConfirmationView {
+            title: format!("Close {count} terminal sessions?"),
+            message: "Enter closes this window and its sessions. Escape cancels.".to_owned(),
+        }),
+    );
+}
+
+pub(crate) fn confirm_dialog(host: &mut WindowHost) {
+    let Some(confirmation) = host.modals.confirmation.take() else {
+        return;
+    };
+    update_history_confirmation_view(host, None);
+    match confirmation {
+        Confirmation::CloseWindow(tabs) => {
+            send(&mut host.render, RenderEvent::CloseWindowConfirmed(tabs))
+        }
+        Confirmation::History(confirmation) => submit_history_mutation(host, confirmation),
+    }
+}
+
+pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
+    host.modals.confirmation = None;
+    update_history_confirmation_view(host, None);
+}
+
+pub(crate) fn request_window_grid_size(
+    host: &WindowHost,
+    cols: u32,
+    rows: u32,
+) {
+    let Some(window) = &host.window else {
+        return;
+    };
+    let (cell_width, cell_height, gutter_width, _) = layout_snapshot(&host.render);
+    let width = cols.saturating_mul(cell_width).saturating_add(gutter_width);
+    let height = rows
+        .saturating_mul(cell_height)
+        .saturating_add(renderer41::layout::tab_bar_height(cell_height));
+    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+}
+
+pub(crate) fn request_window_size_for_tab(
+    host: &WindowHost,
+    tab_id: TabId,
+) {
+    let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
+        return;
+    };
+    let terminal = endpoint.terminal.lock();
+    request_window_grid_size(
+        host,
+        terminal.viewport().cols,
+        view::total_rows(terminal.active(), terminal.viewport()),
+    );
+}
+
+pub(crate) fn update_preedit(
+    host: &mut WindowHost,
+    preedit: Option<PreeditState>,
+) {
+    host.render.input_state.lock().preedit = preedit;
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+}
+
+pub(crate) fn update_hovered_tab_bar_button(
+    render: &RenderRuntime,
+    hovered_button: Option<renderer::TabBarHover>,
+) -> bool {
+    let mut state = render.input_state.lock();
+    let changed = state.hovered_tab_bar_button != hovered_button;
+    state.hovered_tab_bar_button = hovered_button;
+    changed
+}
+
+pub(crate) fn update_tab_context_menu(
+    render: &RenderRuntime,
+    menu: Option<TabContextMenu>,
+) {
+    render.input_state.lock().tab_context_menu = menu;
+}
+
+pub(crate) fn update_gutter_popup(
+    render: &RenderRuntime,
+    popup: Option<renderer::GutterPopup>,
+) {
+    render.input_state.lock().gutter_popup = popup;
+}
+
+pub(crate) fn notify_interaction_changed(
+    input: &InputRuntime,
+    render: &mut RenderRuntime,
+    startup: &StartupState,
+    window: Option<&Arc<Window>>,
+) {
+    render
+        .input_state
+        .lock()
+        .command_editor_views
+        .retain(|tab_id, _| {
+            input
+                .endpoints
+                .get(tab_id)
+                .is_some_and(super::shell_editing_active)
+        });
+    publish_active_input_snapshot(input);
+    if let Some(thread) = render.thread_handle.get() {
+        thread.unpark();
+    }
+    if startup.presenter.is_some()
+        && let Some(window) = window
+    {
+        window.request_redraw();
+    }
+}
+
+pub(crate) fn publish_active_input_snapshot(input: &InputRuntime) {
+    let Some(tab_id) = input.active_tab else {
+        return;
+    };
+    let Some(target) = input.endpoints.get(&tab_id) else {
+        return;
+    };
+    unpark_thread_if_started(&target.terminal_thread);
+}
+
+pub(crate) fn update_history_confirmation_view(
+    host: &mut WindowHost,
+    modal: Option<HistoryConfirmationView>,
+) {
+    host.render.input_state.lock().history_confirmation = modal;
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+}
+
+pub(crate) fn update_toast_view(
+    host: &mut WindowHost,
+    toast: Option<ToastView>,
+) {
+    host.render.input_state.lock().toast = toast;
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+}
+
+pub(crate) fn show_toast(
+    host: &mut WindowHost,
+    text: impl Into<String>,
+) {
+    host.modals.toast_deadline = Some(Instant::now() + Duration::from_secs(2));
+    update_toast_view(host, Some(ToastView { text: text.into() }));
+}

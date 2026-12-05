@@ -16,7 +16,7 @@ impl SelectionPoint {
 /// How an in-progress selection expands around the anchor/head points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionMode {
-    /// Cell-granular — one cell per pointer move.
+    /// Cell-granular - one cell per pointer move.
     Char,
     /// Expanded to word boundaries at each endpoint (double-click).
     Word,
@@ -43,7 +43,7 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Normalize to (start, end) with start ≤ end in document order.
+    /// Normalize to (start, end) with start <= end in document order.
     pub fn ordered(&self) -> (SelectionPoint, SelectionPoint) {
         if self.anchor.as_tuple() <= self.head.as_tuple() {
             (self.anchor, self.head)
@@ -53,7 +53,7 @@ impl Selection {
     }
 
     /// A Char-mode selection that hasn't been dragged off the anchor is
-    /// considered empty — right-click paste treats it that way so a click
+    /// considered empty - right-click paste treats it that way so a click
     /// followed by a right-click yields a paste rather than a zero-width copy.
     pub fn is_empty(&self) -> bool {
         matches!(self.mode, SelectionMode::Char) && self.anchor == self.head

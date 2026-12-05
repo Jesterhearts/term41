@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use icu_properties::props::EmojiComponent;
 use icu_properties::props::EnumeratedProperty;
 use icu_properties::props::GeneralCategory;
 use icu_properties::props::Script as UnicodeScript;
+use icu_properties::props::UnifiedIdeograph;
 use log::trace;
 use log::warn;
 use smol_str::SmolStr;
@@ -237,6 +239,7 @@ fn shape_with_font_fallback(
 ) {
     let final_font_index = inputs.font_faces.len();
     let runs = script_runs(inputs.row_text, inputs.col_map);
+    let mut preferred_shapes = HashMap::new();
     for pass in 0..2 {
         for font_idx in 0..=final_font_index {
             if pass == 0
@@ -264,47 +267,63 @@ fn shape_with_font_fallback(
                 Ok(f) => f,
                 Err(_) => continue,
             };
+            let shaper = ShaperFont::new(&loaded.shaping_font);
 
-            for run in &runs {
+            for (run_index, run) in runs.iter().enumerate() {
                 let col_map = &inputs.col_map[run.clone()];
                 let Some((&first, &last)) = col_map.first().zip(col_map.last()) else {
                     continue;
                 };
-                if (usize::from(first)..=usize::from(last)).all(|col| {
-                    state.has_glyph[col] || inputs.cells[col].is_empty() || inputs.cells[col] == " "
+                if !(usize::from(first)..=usize::from(last)).any(|col| {
+                    let cell = &inputs.cells[col];
+                    !state.has_glyph[col]
+                        && !cell.is_empty()
+                        && cell != " "
+                        && (pass != 0
+                            || match inputs.preferred[col] {
+                                Some(preferred) => preferred == font_idx,
+                                None => loaded.is_color,
+                            })
+                        && may_supply_glyph(&shaper, cell)
                 }) {
                     continue;
                 }
-                let mut buffer = Buffer::new();
-                buffer.push_str(&inputs.row_text[run.clone()]);
-                buffer.guess_segment_properties();
+                let cache_key = (font_idx, run_index);
+                let buffer = if let Some(buffer) = preferred_shapes.remove(&cache_key) {
+                    buffer
+                } else {
+                    // Shape the entire script run for viable fonts so joining,
+                    // positioning and ligature context survive fallback.
+                    let mut buffer = Buffer::new();
+                    buffer.push_str(&inputs.row_text[run.clone()]);
+                    buffer.guess_segment_properties();
 
-                let direction = buffer.direction();
-                let script = buffer.script();
-                let key = PlanKey {
-                    font_index: font_idx,
-                    direction,
-                    script,
-                };
-
-                font_system.plan_cache.entry(key).or_insert_with(|| {
-                    harfrust::ShapePlan::new(
-                        &loaded.shaping_font,
+                    let direction = buffer.direction();
+                    let script = buffer.script();
+                    let key = PlanKey {
+                        font_index: font_idx,
                         direction,
                         script,
-                        buffer.language(),
-                        &[],
-                    )
-                });
-                let plan = &font_system.plan_cache[&key];
+                    };
 
-                let shaper = ShaperFont::new(&loaded.shaping_font);
-                if let Err(err) =
-                    harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().plan(Some(plan)))
-                {
-                    warn!("failed to shape row with font {font_idx}: {err}");
-                    continue;
-                }
+                    let plan = font_system.plan_cache.entry(key).or_insert_with(|| {
+                        harfrust::ShapePlan::new(
+                            &loaded.shaping_font,
+                            direction,
+                            script,
+                            buffer.language(),
+                            &[],
+                        )
+                    });
+
+                    if let Err(err) =
+                        harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().plan(Some(plan)))
+                    {
+                        warn!("failed to shape row with font {font_idx}: {err}");
+                        continue;
+                    }
+                    buffer
+                };
 
                 apply_shaped_output(
                     font_system,
@@ -324,6 +343,10 @@ fn shape_with_font_fallback(
                         result: state.result,
                     },
                 );
+                // The unrestricted pass uses the same shaping inputs.
+                if pass == 0 && preferred_shapes.len() < 16 {
+                    preferred_shapes.insert(cache_key, buffer);
+                }
             }
 
             if all_visible_cells_covered(inputs.cells, state.has_glyph) {
@@ -331,6 +354,23 @@ fn shape_with_font_fallback(
             }
         }
     }
+}
+
+fn may_supply_glyph(
+    shaper: &ShaperFont<'_, '_>,
+    cell: &str,
+) -> bool {
+    let mut chars = cell.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    // Do not rule out normalization, mirrored glyphs, or multi-scalar
+    // clusters by looking at their individual cmap entries.
+    let simple = chars.next().is_none()
+        && (ch.is_ascii_alphanumeric()
+            || UnifiedIdeograph::for_char(ch)
+            || GeneralCategory::for_char(ch) == GeneralCategory::PrivateUse);
+    !simple || shaper.nominal_glyph(ch.into()).is_some()
 }
 
 fn script_runs(

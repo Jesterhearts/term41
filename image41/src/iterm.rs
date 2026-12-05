@@ -7,7 +7,7 @@
 //! ```
 //!
 //! Where `<args>` is a `;`-separated list of `key=value` pairs
-//! (`name=…;width=10;inline=1`). Multi-part transmissions split the
+//! (`name=...;width=10;inline=1`). Multi-part transmissions split the
 //! payload across three sub-commands (iTerm 3.5+, for tmux pass-through):
 //!
 //! ```text
@@ -16,7 +16,7 @@
 //! OSC 1337 ; FileEnd                   BEL
 //! ```
 //!
-//! This module only parses and accumulates — placement onto the grid is
+//! This module only parses and accumulates - placement onto the grid is
 //! wired from `terminal.rs` alongside the other graphics protocols.
 
 use base64::Engine;
@@ -41,7 +41,7 @@ pub enum Dimension {
 }
 
 impl Dimension {
-    /// Resolve to pixels on one axis. `fallback` is used for `Auto` — the
+    /// Resolve to pixels on one axis. `fallback` is used for `Auto` - the
     /// caller passes the image's intrinsic pixel size there.
     pub fn to_pixels(
         self,
@@ -72,7 +72,7 @@ pub struct ItermCommand {
     pub preserve_aspect_ratio: bool,
     /// iTerm2 defaults `inline` to 0 ("download silently"). Terminals that
     /// can't offer a download UI use this flag to decide whether to render
-    /// — most senders explicitly set `inline=1`.
+    /// - most senders explicitly set `inline=1`.
     pub inline: bool,
     /// Leave the cursor in place after displaying the image.
     pub do_not_move_cursor: bool,
@@ -133,7 +133,7 @@ pub fn parse_file_part(rest: &[u8]) -> Option<&[u8]> {
     rest.strip_prefix(b"FilePart=")
 }
 
-/// True when `rest` is exactly `FileEnd` — the finalizer for a multi-part
+/// True when `rest` is exactly `FileEnd` - the finalizer for a multi-part
 /// transmission.
 pub fn is_file_end(rest: &[u8]) -> bool {
     rest == b"FileEnd"
@@ -178,7 +178,7 @@ fn apply_arg(
         b"preserveAspectRatio" => cmd.preserve_aspect_ratio = val == b"1",
         b"inline" => cmd.inline = val == b"1",
         b"doNotMoveCursor" => cmd.do_not_move_cursor = val == b"1",
-        // Silently ignore unknown / advisory keys (`size`, `type`, …).
+        // Silently ignore unknown / advisory keys (`size`, `type`, ...).
         _ => {}
     }
 }
@@ -211,7 +211,7 @@ fn parse_u32(s: &[u8]) -> Option<u32> {
 }
 
 fn decode_base64(s: &[u8]) -> Option<Vec<u8>> {
-    // Tolerate embedded whitespace — long payloads arriving under tmux
+    // Tolerate embedded whitespace - long payloads arriving under tmux
     // pass-through are sometimes wrapped.
     let filtered: Vec<u8> = s
         .iter()
@@ -221,7 +221,7 @@ fn decode_base64(s: &[u8]) -> Option<Vec<u8>> {
     BASE64.decode(&filtered).ok()
 }
 
-/// Accumulator for a `MultipartFile` → `FilePart*` → `FileEnd` sequence.
+/// Accumulator for a `MultipartFile` -> `FilePart*` -> `FileEnd` sequence.
 ///
 /// Base64 text is buffered as received and decoded once at `finish`: decoding
 /// per-chunk would require chunks to sit on 4-char boundaries, which the spec
@@ -239,7 +239,7 @@ impl ChunkedTransmission {
     }
 
     /// Start a new chunked transmission. Any in-progress state is discarded
-    /// — matches iTerm2's behaviour when a sender restarts mid-stream.
+    /// - matches iTerm2's behaviour when a sender restarts mid-stream.
     pub fn begin(
         &mut self,
         header: ItermCommand,
@@ -292,8 +292,8 @@ mod tests {
 
     const PAYLOAD_LIMIT: usize = 128;
 
-    /// 1×1 red PNG (8-bit RGBA), base64-encoded. Built by hand to keep the
-    /// test fixture self-contained — any corruption would make `decode_png`
+    /// 1x1 red PNG (8-bit RGBA), base64-encoded. Built by hand to keep the
+    /// test fixture self-contained - any corruption would make `decode_png`
     /// return `None`, which is exactly what we're checking against.
     const RED_PIXEL_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/\
@@ -407,7 +407,7 @@ mod tests {
         let cmd = chunks.finish(PAYLOAD_LIMIT).expect("finish ok");
         assert!(cmd.inline);
         assert_eq!(cmd.width, Dimension::Cells(10));
-        // The payload is the decoded PNG file — not empty and begins with
+        // The payload is the decoded PNG file - not empty and begins with
         // the PNG magic number so we know we reassembled the right bytes.
         assert_eq!(
             &cmd.payload[..8],

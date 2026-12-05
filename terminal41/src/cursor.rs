@@ -2,8 +2,8 @@
 //!
 //! Apps drive this through DECSCUSR (`CSI Ps SP q`); a config-supplied
 //! [`CursorStyle`] sets the initial value before any sequence arrives. The
-//! shape and blink axes are independent — DECSCUSR conflates them into a
-//! single 1–6 selector, but downstream code (renderer, config) reads them
+//! shape and blink axes are independent - DECSCUSR conflates them into a
+//! single 1-6 selector, but downstream code (renderer, config) reads them
 //! separately so adding new shapes or a "force-disable blink" preference is a
 //! one-line change.
 

@@ -41,8 +41,8 @@ use super::RasterizedGlyph;
 /// has no COLR table, no base-glyph record for this id, or the outline tables
 /// needed for layer/`PaintGlyph` resolution are missing.
 ///
-/// Scaling and baseline are derived from the **emoji font's own** metrics —
-/// not the primary text font's — so a Noto Color Emoji glyph with its 1024
+/// Scaling and baseline are derived from the **emoji font's own** metrics -
+/// not the primary text font's - so a Noto Color Emoji glyph with its 1024
 /// upem fits the cell regardless of the monospace font we're running. The
 /// bitmap's baseline still lands near the centre of the cell so emoji sit
 /// visually aligned with surrounding text.
@@ -84,9 +84,9 @@ fn colr_layout(
     // Emoji font's own horizontal metrics. We fit the emoji's natural line
     // height (ascent + |descent|) to `cell_height`, and additionally cap the
     // scale so the rendered ink fits `cell_width`. `ascent_units` is the
-    // closer proxy for visual ink extent than `line_height_units` — most
+    // closer proxy for visual ink extent than `line_height_units` - most
     // emoji occupy the above-baseline region and the descender area stays
-    // empty — so width/height centering uses the ascent box rather than the
+    // empty - so width/height centering uses the ascent box rather than the
     // em box.
     let hhea = font.hhea().ok()?;
     let ascent_units = hhea.ascender().to_i16() as f32;
@@ -95,7 +95,7 @@ fn colr_layout(
     let scale_h = cell_height as f32 / line_height_units;
     let scale_w = cell_width as f32 / ascent_units.max(1.0);
     let scale = scale_h.min(scale_w);
-    // Bitmap size — match the cell with small padding for ink that slightly
+    // Bitmap size - match the cell with small padding for ink that slightly
     // exceeds the advance/ascent.
     let pad = super::rasterize::COLOR_BITMAP_PAD as i32;
     let width = i32::try_from(cell_width).ok()?.checked_add(pad * 2)?;
@@ -104,7 +104,7 @@ fn colr_layout(
         return None;
     }
 
-    // Base transform: font units (y-up) → pixel coords (y-down). Center the
+    // Base transform: font units (y-up) -> pixel coords (y-down). Center the
     // approximate ink box (ascent-sized, square) inside the cell. The em
     // box would leave an unused descender strip that biases the glyph
     // upward; the ascent box is a better fit for where the ink actually is.
@@ -211,7 +211,7 @@ struct Painter<'a> {
     transforms: Vec<Transform>,
     /// Path set by a `PaintGlyph` so a subsequent fill knows what to draw.
     current_path: Option<Path>,
-    /// Paint ids we've already walked — cycle guard for `PaintColrGlyph`.
+    /// Paint ids we've already walked - cycle guard for `PaintColrGlyph`.
     visited: HashSet<usize>,
     paint_depth: usize,
     paints_left: usize,
@@ -229,7 +229,7 @@ impl<'a> Painter<'a> {
         let current = self.current_transform();
         // The new transform applies in the coordinate space the *child*
         // paints see; composing as `t.then(&current)` means child coords go
-        // through `t` first and then the outer transform — matches the COLR
+        // through `t` first and then the outer transform - matches the COLR
         // spec's inside-out composition order.
         self.transforms.push(t.then(&current));
     }
@@ -542,7 +542,7 @@ impl<'a> Painter<'a> {
                 self.pop_transform();
             }
             Paint::Rotate(p) => {
-                // COLR angles are fractions of 180° (so 1.0 == 180°).
+                // A COLR angle of 1.0 represents 180 degrees.
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
                 self.push_transform(rotation(radians));
                 if let Ok(sub) = p.paint() {

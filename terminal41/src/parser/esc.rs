@@ -799,7 +799,7 @@ mod tests {
             screen.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
-        // Restore cursor — should bring back DEC drawing.
+        // Restore cursor - should bring back DEC drawing.
         feed(b"\x1b8", &mut screen, &mut viewport);
         assert_eq!(
             screen.charset.designated(GraphicSetSlot::G0),
@@ -964,7 +964,7 @@ mod tests {
     #[test]
     fn vt52_enter_and_exit_via_esc_lt() {
         let (mut screen, mut viewport) = setup();
-        // `CSI ? 2 l` → VT52; `ESC <` → back to ANSI; DECRQM → set.
+        // `CSI ? 2 l` -> VT52; `ESC <` -> back to ANSI; DECRQM -> set.
         let out = feed_with_output(b"\x1b[?2l\x1b<\x1b[?2$p", &mut screen, &mut viewport);
         assert_eq!(out, b"\x1b[?2;1$y");
     }
@@ -1018,7 +1018,7 @@ mod tests {
         assert_eq!((screen.cursor.row, screen.cursor.col), (0, 0));
     }
 
-    /// VT52 ESC Y <row+0x20> <col+0x20> direct cursor address — bytes split.
+    /// VT52 ESC Y <row+0x20> <col+0x20> direct cursor address - bytes split.
     #[test]
     fn vt52_direct_cursor_address() {
         let (mut screen, mut viewport) = setup();

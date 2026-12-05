@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStrBuilder;
@@ -94,7 +96,7 @@ pub struct TermSnapshot {
     /// Cursor position (row, col) if visible and not scrolled off.
     pub cursor: Option<(u32, u32)>,
     pub cursor_style: crate::CursorStyle,
-    /// DECSCNM — screen-wide reverse video. When true, default fg/bg are
+    /// DECSCNM - screen-wide reverse video. When true, default fg/bg are
     /// swapped and per-cell REVERSE is XORed with this.
     pub screen_reverse: bool,
     pub on_alt_screen: bool,
@@ -108,8 +110,8 @@ pub struct TermSnapshot {
     pub reset_cached_rows: bool,
 }
 
-pub type TermSnapshotInput = triple_buffer::Input<TermSnapshot>;
-pub type TermSnapshotOutput = triple_buffer::Output<TermSnapshot>;
+pub type TermSnapshotInput = triple_buffer::Input<Arc<TermSnapshot>>;
+pub type TermSnapshotOutput = triple_buffer::Output<Arc<TermSnapshot>>;
 pub type TermSnapshotPublisher = TermSnapshotInput;
 
 /// Row-generation state for terminal snapshots.
@@ -179,7 +181,7 @@ struct SnapshotShape {
 pub fn terminal_snapshot_buffer(
     terminal: &mut Terminal
 ) -> (TermSnapshotPublisher, TermSnapshotOutput) {
-    let (input, output) = triple_buffer::triple_buffer(&snapshot_terminal(terminal));
+    let (input, output) = triple_buffer::triple_buffer(&Arc::new(snapshot_terminal(terminal)));
     (input, output)
 }
 
@@ -187,7 +189,7 @@ pub fn publish_terminal_snapshot(
     terminal: &mut Terminal,
     publisher: &mut TermSnapshotPublisher,
 ) {
-    publisher.write(snapshot_terminal(terminal));
+    publisher.write(Arc::new(snapshot_terminal(terminal)));
 }
 
 /// Snapshot the terminal's visible state under the lock.

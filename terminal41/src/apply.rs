@@ -321,6 +321,7 @@ pub fn place_sixel_image(
         id,
         PlacedImage {
             image,
+            name: None,
             id,
             kitty_image_id: None,
             is_kitty: false,
@@ -365,6 +366,7 @@ pub fn apply_prepared_kitty_file(
         file.image,
         &mut terminal.images.kitty_images,
         &mut terminal.active,
+        &mut terminal.stash,
         &terminal.viewport,
         &terminal.palette,
         &mut terminal.images.next_image_id,

@@ -236,7 +236,7 @@ fn csi_s_saves_and_csi_u_restores_cursor() {
 
 #[test]
 fn csi_u_without_prior_save_homes_cursor() {
-    // Matches DECRC semantics: no saved slot → cursor homes to 0,0.
+    // Matches DECRC semantics: no saved slot -> cursor homes to 0,0.
     // Live-updating scripts that call `CSI u` on the first paint
     // before any `CSI s` get predictable behaviour instead of a
     // surprise no-op that leaves the cursor mid-screen.
@@ -262,7 +262,7 @@ fn csi_s_shares_slot_with_esc_7() {
 #[test]
 fn csi_u_does_not_trip_kitty_keyboard_path() {
     // The kitty CSI-u path requires an intermediate (`>`, `<`, `=`,
-    // `?`). A plain `CSI u` must fall through to SCORC — this test
+    // `?`). A plain `CSI u` must fall through to SCORC - this test
     // guards against anyone re-ordering the kitty check in front of
     // the SCORC arm.
     let (mut screen, mut viewport) = setup();
@@ -347,7 +347,7 @@ fn csi_with_intermediate_is_ignored() {
     screen.cursor.row = 2;
     set_cursor_col(&mut screen, 3);
     // Intermediate ` ` before action `q` is a valid CSI shape but not one
-    // we handle — we must leave state untouched.
+    // we handle - we must leave state untouched.
     feed(b"\x1b[1 q", &mut screen, &mut viewport);
     assert_eq!(screen.cursor.row, 2);
     assert_eq!(screen.cursor.col, 3);
@@ -823,7 +823,7 @@ fn origin_mode_disable_returns_to_absolute() {
     let (mut screen, mut viewport) = setup();
     feed(b"\x1b[2;3r", &mut screen, &mut viewport);
     feed(b"\x1b[?6h", &mut screen, &mut viewport);
-    // Disable origin mode — cursor homes to absolute (0,0).
+    // Disable origin mode - cursor homes to absolute (0,0).
     feed(b"\x1b[?6l", &mut screen, &mut viewport);
     assert_eq!(screen.cursor.row, 0);
     assert_eq!(screen.cursor.col, 0);
@@ -856,10 +856,10 @@ fn decrqm_reports_origin_mode() {
 #[test]
 fn decrqm_irm_reports_insert_mode() {
     let (mut screen, mut viewport) = setup();
-    // Default is replace (off) → Pm=2.
+    // Default is replace (off) -> Pm=2.
     let out = feed_with_output(b"\x1b[4$p", &mut screen, &mut viewport);
     assert_eq!(out, b"\x1b[4;2$y");
-    // Enable and re-query → Pm=1.
+    // Enable and re-query -> Pm=1.
     let out = feed_with_output(b"\x1b[4h\x1b[4$p", &mut screen, &mut viewport);
     assert_eq!(out, b"\x1b[4;1$y");
 }
@@ -871,7 +871,7 @@ fn decawm_off_prevents_wrap() {
     let (mut screen, mut viewport) = setup();
     // Disable auto-wrap.
     feed(b"\x1b[?7l", &mut screen, &mut viewport);
-    // Write more chars than columns — should stay on last column.
+    // Write more chars than columns - should stay on last column.
     feed(b"abcdefghijXX", &mut screen, &mut viewport);
     assert_eq!(screen.cursor.row, 0);
     // Last column should have the last char written.
@@ -896,7 +896,7 @@ fn cub_from_pending_wrap_lands_on_second_to_last() {
     // Fill the row to put cursor into pending wrap (col == viewport.cols).
     feed(b"abcdefghij", &mut screen, &mut viewport);
     assert_eq!(screen.cursor.col, TEST_COLS);
-    // CUB 1 should cancel pending wrap (→ last col) then move back 1.
+    // CUB 1 should cancel pending wrap (-> last col) then move back 1.
     feed(b"\x1b[D", &mut screen, &mut viewport);
     assert_eq!(screen.cursor.col, TEST_COLS - 2);
 }
@@ -945,7 +945,7 @@ fn decrqm_reports_decanm_set_in_ansi_mode() {
 #[test]
 fn decrqm_reports_decanm_restored_after_exit() {
     let (mut screen, mut viewport) = setup();
-    // Enter VT52 then exit with ESC < — DECRQM should see ANSI mode.
+    // Enter VT52 then exit with ESC < - DECRQM should see ANSI mode.
     let out = feed_with_output(b"\x1b[?2l\x1b<\x1b[?2$p", &mut screen, &mut viewport);
     assert_eq!(out, b"\x1b[?2;1$y");
 }

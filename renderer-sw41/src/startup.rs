@@ -2079,6 +2079,8 @@ mod tests {
         sticky.sticky_prompt = true;
         sticky.cells[0] = SmolStr::new_inline("P");
         let image = VisibleImage {
+            name: None,
+            source_rect: None,
             image: image41::DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]),
             id: 7,
             kitty_image_id: None,

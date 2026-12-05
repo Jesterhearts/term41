@@ -1,7 +1,7 @@
 //! Kitty graphics protocol parser and image decoder.
 //!
 //! Handles APC payloads of the form `G key=val,...;base64_payload`. Parses the
-//! control keys, decodes the payload (base64 → optional zlib inflate → raw
+//! control keys, decodes the payload (base64 -> optional zlib inflate -> raw
 //! pixels or encoded images), and produces a [`DecodedImage`] ready for the
 //! atlas.
 
@@ -35,66 +35,66 @@ use animation::StoredImage;
 /// the action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyCommand {
-    /// `a` — action (default `t`).
+    /// `a` - action (default `t`).
     pub action: u8,
-    /// `f` — pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
+    /// `f` - pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
     /// term41 also accepts JPEG bytes as a compatibility extension).
     pub format: u32,
-    /// `t` — transmission medium: `d` direct, `f` file, `t` temp file.
+    /// `t` - transmission medium: `d` direct, `f` file, `t` temp file.
     /// The kitty protocol also defines `s` for shared memory; term41 parses
     /// the value but intentionally rejects it in the terminal layer.
     pub transmission: u8,
-    /// `o` — compression: 0 none, `z` zlib.
+    /// `o` - compression: 0 none, `z` zlib.
     pub compression: u8,
-    /// `i` — image id (1–4294967295, 0 = unset).
+    /// `i` - image id (1-4294967295, 0 = unset).
     pub image_id: u32,
-    /// `I` — image number (client-assigned, terminal maps to an id).
+    /// `I` - image number (client-assigned, terminal maps to an id).
     pub image_number: u32,
-    /// `p` — placement id.
+    /// `p` - placement id.
     pub placement_id: u32,
-    /// `s` — source image width in pixels (required for raw formats).
+    /// `s` - source image width in pixels (required for raw formats).
     pub width: u32,
-    /// `v` — source image height in pixels (required for raw formats).
+    /// `v` - source image height in pixels (required for raw formats).
     pub height: u32,
-    /// `S` — bytes to read from file payloads (0 = to end).
+    /// `S` - bytes to read from file payloads (0 = to end).
     pub data_size: u32,
-    /// `O` — byte offset to read from file payloads.
+    /// `O` - byte offset to read from file payloads.
     pub data_offset: u32,
-    /// `x` — left edge of the source rectangle (pixels).
+    /// `x` - left edge of the source rectangle (pixels).
     pub src_x: u32,
-    /// `y` — top edge of the source rectangle (pixels).
+    /// `y` - top edge of the source rectangle (pixels).
     pub src_y: u32,
-    /// `w` — width of the source rectangle (0 = full width).
+    /// `w` - width of the source rectangle (0 = full width).
     pub src_w: u32,
-    /// `h` — height of the source rectangle (0 = full height).
+    /// `h` - height of the source rectangle (0 = full height).
     pub src_h: u32,
-    /// `c` — display columns (0 = auto).
+    /// `c` - display columns (0 = auto).
     pub columns: u32,
-    /// `r` — display rows (0 = auto).
+    /// `r` - display rows (0 = auto).
     pub rows: u32,
-    /// `X` — pixel offset within the cell (horizontal).
+    /// `X` - pixel offset within the cell (horizontal).
     pub cell_x_offset: u32,
-    /// `Y` — pixel offset within the cell (vertical).
+    /// `Y` - pixel offset within the cell (vertical).
     pub cell_y_offset: u32,
-    /// `z` — z-index for stacking order.
+    /// `z` - z-index for stacking order.
     pub z_index: i32,
-    /// `m` — more data: 1 = more chunks follow, 0 = final chunk.
+    /// `m` - more data: 1 = more chunks follow, 0 = final chunk.
     pub more: u8,
-    /// `q` — suppress responses: 0 = normal, 1 = suppress OK, 2 = suppress all.
+    /// `q` - suppress responses: 0 = normal, 1 = suppress OK, 2 = suppress all.
     pub quiet: u8,
-    /// `C` — cursor movement: 0 = move cursor, 1 = don't move.
+    /// `C` - cursor movement: 0 = move cursor, 1 = don't move.
     pub no_move_cursor: bool,
-    /// `U` — create a virtual placement for Unicode placeholders.
+    /// `U` - create a virtual placement for Unicode placeholders.
     pub virtual_placement: bool,
-    /// `P` — parent image id for relative placement.
+    /// `P` - parent image id for relative placement.
     pub parent_image_id: u32,
-    /// `Q` — parent placement id for relative placement.
+    /// `Q` - parent placement id for relative placement.
     pub parent_placement_id: u32,
-    /// `H` — horizontal cell offset from the parent placement.
+    /// `H` - horizontal cell offset from the parent placement.
     pub relative_col_offset: i32,
-    /// `V` — vertical cell offset from the parent placement.
+    /// `V` - vertical cell offset from the parent placement.
     pub relative_row_offset: i32,
-    /// `d` — delete specifier character.
+    /// `d` - delete specifier character.
     pub delete: u8,
     /// Raw base64 payload (not yet decoded).
     pub payload: Vec<u8>,
@@ -564,6 +564,7 @@ pub struct KittyImageStore {
     /// `(image_id, placement_id)`.
     virtual_placements: BTreeMap<(u32, u32), KittyVirtualPlacement>,
     next_virtual_generation: u64,
+    virtual_placement_revision: u64,
     /// Maps client-assigned image numbers to terminal-assigned image ids.
     number_to_id: HashMap<u32, u32>,
     /// Next auto-assigned image id (when client sends `I=` without `i=`).
@@ -616,6 +617,7 @@ impl KittyImageStore {
             next_generation: 1,
             virtual_placements: BTreeMap::new(),
             next_virtual_generation: 1,
+            virtual_placement_revision: 0,
             number_to_id: HashMap::new(),
             next_id: 1,
             used_bytes: 0,
@@ -751,7 +753,20 @@ impl KittyImageStore {
         };
         self.next_virtual_generation = self.next_virtual_generation.wrapping_add(1).max(1);
         self.virtual_placements.insert(key, placement);
+        self.mark_virtual_placements_changed();
         Ok(())
+    }
+
+    /// Invalidates lookups that map placeholder text to virtual placements.
+    pub fn virtual_placement_revision(&self) -> u64 {
+        self.virtual_placement_revision
+    }
+
+    fn mark_virtual_placements_changed(&mut self) {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.virtual_placement_revision = NEXT.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn virtual_placement(
@@ -773,10 +788,14 @@ impl KittyImageStore {
         image_id: u32,
         placement_id: Option<u32>,
     ) {
+        let before = self.virtual_placements.len();
         if let Some(placement_id) = placement_id {
             self.virtual_placements.remove(&(image_id, placement_id));
         } else {
             self.virtual_placements.retain(|&(id, _), _| id != image_id);
+        }
+        if self.virtual_placements.len() != before {
+            self.mark_virtual_placements_changed();
         }
     }
 
@@ -785,8 +804,12 @@ impl KittyImageStore {
         lo: u32,
         hi: u32,
     ) {
+        let before = self.virtual_placements.len();
         self.virtual_placements
             .retain(|&(id, _), _| id < lo || id > hi);
+        if self.virtual_placements.len() != before {
+            self.mark_virtual_placements_changed();
+        }
     }
 
     /// Remove one image id and any image-number aliases that resolve to it.
@@ -807,6 +830,7 @@ impl KittyImageStore {
         self.images.clear();
         self.image_generations.clear();
         self.virtual_placements.clear();
+        self.virtual_placement_revision = 0;
         self.number_to_id.clear();
         self.used_bytes = 0;
     }

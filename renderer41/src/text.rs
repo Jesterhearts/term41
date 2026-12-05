@@ -15,7 +15,7 @@ use crate::paint::bold_glyph_enabled;
 use crate::paint::resolve_painted_cell;
 use crate::paint::row_paintable_cols;
 
-/// `t = 0` returns `a`, `t = 1` returns `b`. Kept byte-space on purpose —
+/// `t = 0` returns `a`, `t = 1` returns `b`. Kept byte-space on purpose -
 /// the renderer already treats the existing cell fg/bg as sRGB8 throughout,
 /// so a gamma-correct blend would be inconsistent with the rest of the
 /// pipeline and is overkill for the search-bar highlight use case.
@@ -41,14 +41,14 @@ pub(crate) fn resolve_cell_colors(
 ) -> (Srgb<u8>, Srgb<u8>) {
     let (mut fg, mut bg) = (*fg, *bg);
     // DECSCNM (screen reverse) XORs with per-cell SGR 7 (REVERSE):
-    // both off or both on → normal; one on → swap.
+    // both off or both on -> normal; one on -> swap.
     if attrs.contains(CellAttrs::REVERSE) != screen_reverse {
         std::mem::swap(&mut fg, &mut bg);
     }
     if attrs.contains(CellAttrs::DIM) {
         fg = Srgb::new(fg.red / 2, fg.green / 2, fg.blue / 2);
     }
-    // SGR 8 — concealed text. Foreground matches background so the text
+    // SGR 8 - concealed text. Foreground matches background so the text
     // is invisible but still selectable / copyable.
     if attrs.contains(CellAttrs::HIDDEN) {
         fg = bg;

@@ -15,6 +15,11 @@ fuzz_target!(|input: &[u8]| {
         return;
     }
 
+    if protocol & 8 != 0 {
+        parse_control_sequences(protocol, payload);
+        return;
+    }
+
     let image = match protocol & 3 {
         0 => image41::decode_image_bounded(payload, DECODED_LIMIT),
         1 => decode_sixel(payload, protocol & 4 != 0),
@@ -32,6 +37,36 @@ fuzz_target!(|input: &[u8]| {
         assert_decoded_image(image);
     }
 });
+
+fn parse_control_sequences(
+    selector: u8,
+    payload: &[u8],
+) {
+    let (prefix, suffix): (&[u8], &[u8]) = match selector & 7 {
+        0 => (b"\x1b[", b"m"),
+        1 => (b"\x1b]", b"\x07"),
+        2 => (b"\x1b_G", b"\x1b\\"),
+        3 => (b"\x1bP", b"q\x1b\\"),
+        _ => (b"", b""),
+    };
+    let sequence = [prefix, payload, suffix].concat();
+    let chunk_size = usize::from(selector >> 4) + 1;
+    let mut parser = vtepp::Parser::new();
+    for chunk in sequence.chunks(chunk_size) {
+        for action in parser.parse(chunk) {
+            match action {
+                vtepp::Action::CsiDispatch { params, .. } | vtepp::Action::Hook { params, .. } => {
+                    assert!(params.iter().all(|group| !group.is_empty()));
+                    assert!(params.iter().map(<[u16]>::len).sum::<usize>() <= 32);
+                }
+                vtepp::Action::OscDispatch(bytes) | vtepp::Action::ApcDispatch(bytes) => {
+                    assert!(bytes.len() <= sequence.len());
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 fn decode_sixel(
     payload: &[u8],

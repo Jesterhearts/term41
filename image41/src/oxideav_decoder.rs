@@ -444,7 +444,7 @@ mod tests {
             .decode(TWO_FRAME_GIF_B64)
             .unwrap();
         let mut reader = FrameReader::open(bytes).expect("open");
-        // Pull a full cycle plus a third frame — the third should be
+        // Pull a full cycle plus a third frame - the third should be
         // frame 1 of the next loop, not None.
         let f1 = reader.next_frame_looping().expect("frame 1");
         let f2 = reader.next_frame_looping().expect("frame 2");
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(f1.0.len(), 8, "2×1 RGBA");
         assert_eq!(f2.0.len(), 8);
         assert_eq!(f3.0.len(), 8);
-        // Loop restart should land on frame 1 again — same pixel data as f1.
+        // Loop restart should land on frame 1 again - same pixel data as f1.
         assert_eq!(f1.0, f3.0, "first-frame content matches across loops");
     }
 }

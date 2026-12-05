@@ -98,6 +98,7 @@ pub(crate) enum WindowMessage {
         new_tab_text: SmolStr,
     },
     DismissRecordingPopup(u64),
+    ShowCloseWindowConfirmation(Vec<TabId>),
     ShowToast(String),
 }
 
@@ -185,6 +186,11 @@ pub(crate) struct ToastView {
 pub(crate) struct HistoryConfirmationView {
     pub(crate) title: String,
     pub(crate) message: String,
+}
+
+pub(crate) enum Confirmation {
+    CloseWindow(Vec<TabId>),
+    History(HistoryConfirmation),
 }
 
 pub(crate) enum HistoryConfirmation {
@@ -367,6 +373,7 @@ pub(crate) struct RenderRuntime {
 #[derive(Default)]
 pub(crate) struct KeyboardRuntime {
     pub(crate) modifiers: ModifiersState,
+    pub(crate) lock_keys: terminal41::KittyKeys,
     pub(crate) physical_modifiers: PhysicalModifierState,
     /// Press ownership and normalized encoding data for keys sent to a PTY.
     /// Repeats and releases reuse these records so they stay paired with the
@@ -440,7 +447,7 @@ pub(crate) struct WindowMetrics {
 pub(crate) struct ModalRuntime {
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
-    pub(crate) history_confirmation: Option<HistoryConfirmation>,
+    pub(crate) confirmation: Option<Confirmation>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) next_recording_popup_token: u64,
     pub(crate) toast_deadline: Option<Instant>,

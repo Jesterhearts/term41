@@ -14,8 +14,8 @@ pub(crate) const MAX_ID_BYTES: usize = 256;
 pub struct HyperlinkId(NonZeroU32);
 
 /// Interns OSC 8 hyperlink targets so each cell only has to carry a 4-byte
-/// id. Two OSC 8 spans coalesce to the same id only when both their `id=…`
-/// parameter and their URI match — that's the rule apps use to indicate "this
+/// id. Two OSC 8 spans coalesce to the same id only when both their `id=...`
+/// parameter and their URI match - that's the rule apps use to indicate "this
 /// is the same link reflowed across cells", which avoids visually splitting a
 /// long URL into several adjacent-but-distinct underlines.
 ///

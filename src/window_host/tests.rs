@@ -20,7 +20,6 @@ use winit::event::ElementState;
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
-use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 
@@ -157,12 +156,7 @@ mod selection_autoscroll_tests {
 
     #[test]
     fn mouse_modifiers_include_keyboard_event_state_when_modifier_event_lags() {
-        let mut keyboard = KeyboardRuntime {
-            modifiers: ModifiersState::empty(),
-            physical_modifiers: PhysicalModifierState::default(),
-            forwarded_keys: std::collections::HashMap::new(),
-            ime_preedit_active: false,
-        };
+        let mut keyboard = KeyboardRuntime::default();
 
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,
@@ -177,12 +171,7 @@ mod selection_autoscroll_tests {
 
     #[test]
     fn physical_shift_state_tracks_left_and_right_keys_independently() {
-        let mut keyboard = KeyboardRuntime {
-            modifiers: ModifiersState::empty(),
-            physical_modifiers: PhysicalModifierState::default(),
-            forwarded_keys: std::collections::HashMap::new(),
-            ime_preedit_active: false,
-        };
+        let mut keyboard = KeyboardRuntime::default();
 
         sync_modifier_key_from_keyboard_event(
             &mut keyboard,

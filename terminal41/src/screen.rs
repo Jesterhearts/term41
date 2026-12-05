@@ -145,7 +145,7 @@ impl StatusLine {
 }
 
 /// State for a single screen buffer (primary or alt). The terminal holds
-/// two of these — an `active` and a `stash` — and swaps between them with
+/// two of these - an `active` and a `stash` - and swaps between them with
 /// a single [`std::mem::swap`] on the alt-screen mode transitions.
 #[derive(Debug)]
 pub struct Screen {
@@ -154,6 +154,8 @@ pub struct Screen {
     /// Completed primary-screen command blocks. The writable active block is
     /// `grid`; alternate screens keep this empty and behave as a single block.
     pub(crate) scrollback_blocks: Vec<CommandBlock>,
+    pub(crate) archived_kitty_anchors:
+        parking_lot::Mutex<Option<crate::lifecycle_ops::ArchivedKittyAnchors>>,
     /// Rendered-document row number of the first row of the first retained
     /// command block.
     ///
@@ -173,7 +175,7 @@ pub struct Screen {
     pub(crate) bg: Srgb<u8>,
     pub(crate) bg_index: ColorSource,
     /// Current text attributes (bold/italic/strikethrough) applied to new cell
-    /// writes. Managed via SGR — updated by `apply_sgr`, snapshotted into
+    /// writes. Managed via SGR - updated by `apply_sgr`, snapshotted into
     /// `SavedCursor` on DECSC.
     pub(crate) attrs: CellAttrs,
     /// Current underline color override. `None` = use foreground color.
@@ -217,7 +219,7 @@ pub struct Screen {
     /// Per-column tab stops. `tab_stops[c]` is `true` when column `c` is a
     /// tab stop. Defaults to every 8 columns (8, 16, 24, ...).
     pub(crate) tab_stops: Vec<bool>,
-    /// DECOM — when set, cursor addressing (CUP, VPA) is relative to the
+    /// DECOM - when set, cursor addressing (CUP, VPA) is relative to the
     /// scroll region rather than the full screen. Homes the cursor on toggle.
     pub(crate) origin_mode: bool,
     /// `true` when DECNRCM is active and NRC designations should replace
@@ -229,19 +231,19 @@ pub struct Screen {
     /// Designated sets plus GL/GR invocation state for DEC/ISO-2022-style
     /// character-set handling.
     pub(crate) charset: CharsetState,
-    /// DECAWM (`?7`) — when true (default), printing past the right margin
+    /// DECAWM (`?7`) - when true (default), printing past the right margin
     /// wraps to the next line. When false, the cursor stays at the right
     /// margin and overwrites the last column.
     pub(crate) autowrap: bool,
-    /// DECCKM (`?1`) — when true, unmodified arrow keys send SS3 form
+    /// DECCKM (`?1`) - when true, unmodified arrow keys send SS3 form
     /// (ESC O A/B/C/D) instead of CSI form (ESC [ A/B/C/D). Modified
     /// arrows still use the CSI modifier form. Default is false (normal
     /// cursor keys).
     pub(crate) app_cursor_keys: bool,
-    /// DECSACE — whether DECCARA/DECRARA operate on a stream of character
+    /// DECSACE - whether DECCARA/DECRARA operate on a stream of character
     /// positions or on the full rectangular area.
     pub(crate) attr_change_extent: AttrChangeExtent,
-    /// DECKPAM / DECKPNM — when true (application keypad mode), the
+    /// DECKPAM / DECKPNM - when true (application keypad mode), the
     /// numeric keypad sends SS3 sequences instead of their normal
     /// characters. Set by ESC = (DECKPAM) or DECNKM (`?66 h`); cleared
     /// by ESC > (DECKPNM) or DECNKM (`?66 l`).
@@ -250,9 +252,9 @@ pub struct Screen {
     /// the live tail of the grid" behavior. When present, the visible
     /// screen is an explicit slice of rows within page memory.
     pub(crate) page_memory: Option<PageMemory>,
-    /// `DECSASD` — which display surface receives host output.
+    /// `DECSASD` - which display surface receives host output.
     pub(crate) active_display: ActiveDisplay,
-    /// `DECSSDT` — whether the status line is absent, emulator-owned, or
+    /// `DECSSDT` - whether the status line is absent, emulator-owned, or
     /// host-writable.
     pub(crate) status_display: StatusDisplayKind,
     /// Dedicated one-row status-line storage. Present whenever
@@ -288,6 +290,7 @@ impl Screen {
                 default_bg_source: ColorSource::Default,
             },
             scrollback_blocks: Vec::new(),
+            archived_kitty_anchors: parking_lot::Mutex::new(None),
             rendered_row_base: 0,
             active_command_block_started: false,
             cursor: Cursor::default(),
@@ -502,6 +505,7 @@ pub(super) fn start_command_block(
         grid: completed,
         images,
     });
+    *screen.archived_kitty_anchors.get_mut() = None;
     trim_scrollback_blocks(screen, viewport);
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
@@ -580,6 +584,7 @@ pub(super) fn trim_scrollback_blocks(
         return;
     }
     screen.scrollback_blocks.drain(..evicted_blocks);
+    *screen.archived_kitty_anchors.get_mut() = None;
     screen.rendered_row_base += evicted_rows;
 }
 
@@ -639,6 +644,7 @@ pub(super) fn clear_command_history_blocks(
     }
     let removed = rendered_scrollback_len(screen, viewport) as u64;
     screen.scrollback_blocks.clear();
+    *screen.archived_kitty_anchors.get_mut() = None;
     screen.offset = 0;
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
     removed
@@ -1132,7 +1138,7 @@ pub(super) fn save_cursor_slot(screen: &mut Screen) {
 
 /// Restore the active screen's cursor and colors from its DECSC slot
 /// (ESC 8 / `?1048l`). If the slot is empty the cursor homes to (0, 0)
-/// without touching colors — DEC-terminal behavior for an un-saved state.
+/// without touching colors - DEC-terminal behavior for an un-saved state.
 pub(super) fn restore_cursor_slot(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1159,7 +1165,7 @@ pub(super) fn restore_cursor_slot(
 }
 
 /// Clear every cell of the visible area. Leaves any scrollback untouched.
-/// Also drops images anchored to visible rows — an alt-screen transition
+/// Also drops images anchored to visible rows - an alt-screen transition
 /// that left sixel images behind would render them on top of the fresh
 /// screen the app is about to draw.
 pub(super) fn clear_visible(
@@ -1283,7 +1289,7 @@ pub(super) fn set_private_mode(
         mode::PrivateMode::Decawm => active.autowrap = enable,
         mode::PrivateMode::Decnkm => active.app_keypad = enable,
         mode::PrivateMode::Dectcem => active.cursor_visible = enable,
-        // DECLRMM does not need action here — the `declrmm` bool lives
+        // DECLRMM does not need action here - the `declrmm` bool lives
         // on TerminalModes and is handled at the csi_dispatch level.
         mode::PrivateMode::AltScreen => switch_screen(enable, active, stash, viewport, on_alt),
         mode::PrivateMode::AltScreenClear => {
@@ -1346,6 +1352,7 @@ pub(super) fn resize_screen(
     for block in &mut screen.scrollback_blocks {
         grid::sized::erase_outside_size(&mut block.grid, usize::MAX, new_rows);
     }
+    *screen.archived_kitty_anchors.get_mut() = None;
 
     if new_cols != old_cols {
         reflow_command_blocks(&mut screen.scrollback_blocks, new_cols);
@@ -2424,6 +2431,7 @@ mod integration_tests {
             id,
             crate::PlacedImage {
                 image,
+                name: None,
                 id,
                 kitty_image_id: None,
                 is_kitty: false,

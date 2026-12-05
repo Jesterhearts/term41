@@ -140,7 +140,7 @@ pub(super) fn palette_color(
 
 /// Apply SGR (Select Graphic Rendition) parameters to the current fg/bg
 /// colors, underline state, and text attributes. `CSI m` with no params
-/// (or param 0) is a full reset — colors go back to defaults and every
+/// (or param 0) is a full reset - colors go back to defaults and every
 /// attribute flag clears.
 ///
 /// Sub-parameters (colon-separated, e.g. `4:3` for curly underline) are
@@ -1003,7 +1003,7 @@ mod tests {
 
     #[test]
     fn sgr_38_colon_2_with_colorspace_sets_truecolor_foreground() {
-        // 38:2:0:10:20:30 — the 0 is the color-space id, skipped.
+        // 38:2:0:10:20:30 - the 0 is the color-space id, skipped.
         let (fg, _) = apply(b"\x1b[38:2:0:10:20:30m");
         assert_eq!(fg, Srgb::new(10, 20, 30));
     }

@@ -128,7 +128,7 @@ fn render_tree(
     Some(finish(pixmap, out_w, out_h, pad))
 }
 
-/// Cap the scale so the rendered content fits within `cell_width ×
+/// Cap the scale so the rendered content fits within `cell_width x
 /// cell_height`, preserving aspect. SVG glyphs reach this code with a scale
 /// that just fit vertical line height; for a width=1 cluster (cell_width <
 /// cell_height) the content would otherwise overflow into the next cell.
@@ -191,7 +191,7 @@ fn finish(
 /// Derive the SVG-to-pixel scale from the emoji
 /// font's horizontal metrics. The OpenType SVG coord system is the font's
 /// unit-per-em box, so fitting `ascender + |descender|` units into the cell
-/// height lines the glyph up with surrounding text — same policy as the COLR
+/// height lines the glyph up with surrounding text - same policy as the COLR
 /// and bitmap paths.
 fn font_scale(
     font: &FontRef<'_>,

@@ -3,8 +3,8 @@
 //! Implements the standard VTE state machine as a pull parser. Feed bytes via
 //! [`Parser::parse`] and iterate over the resulting [`Action`] values.
 //!
-//! The hot path — scanning a contiguous run of printable ASCII bytes in the
-//! parser's ground state — is dispatched through [`pulp`] so runtime CPU
+//! The hot path - scanning a contiguous run of printable ASCII bytes in the
+//! parser's ground state - is dispatched through [`pulp`] so runtime CPU
 //! detection picks AVX2 / SSE2 / scalar as available.
 
 use pulp::Simd;
@@ -19,7 +19,7 @@ const MAX_INTERMEDIATES: usize = 4;
 ///
 /// Protects against unterminated OSC streams exhausting memory while leaving
 /// ample room for legitimate uses such as base64-encoded clipboard payloads in
-/// OSC 52 — generous enough to hold a raw image pasted to the system clipboard.
+/// OSC 52 - generous enough to hold a raw image pasted to the system clipboard.
 /// Maximum payload the parser delivers for one OSC string.
 pub const MAX_OSC_LEN: usize = 32 * 1024 * 1024;
 
@@ -161,7 +161,7 @@ pub enum Action<'d> {
     /// Used by the kitty graphics protocol (`ESC _ G ...`). Payload contains
     /// the raw bytes between the APC introducer and its terminator (ST).
     ApcDispatch(Vec<u8>),
-    /// Start of a DCS (Device Control String) — parameters and intermediates
+    /// Start of a DCS (Device Control String) - parameters and intermediates
     /// are available, mirroring CSI dispatch.
     Hook {
         /// Parsed DCS parameter groups.
@@ -187,7 +187,7 @@ pub enum Action<'d> {
 
 /// Scalar-path dispatch result. Kept separate from [`Action`] because the
 /// state handlers produce these before the surrounding iterator has the input
-/// slice lifetime in scope — the iterator attaches `'d` when it converts the
+/// slice lifetime in scope - the iterator attaches `'d` when it converts the
 /// raw result to a public action.
 enum RawAction {
     /// A multi-byte UTF-8 codepoint reassembled in `utf8_buf`.
@@ -210,7 +210,7 @@ enum RawAction {
         intermediates: Intermediates,
         action: char,
     },
-    /// Scalar dispatch of a single DCS passthrough byte (rare — C0 bytes kept
+    /// Scalar dispatch of a single DCS passthrough byte (rare - C0 bytes kept
     /// inside DCS). The iterator wraps this into a one-byte slice from the
     /// input buffer.
     PutByte,
@@ -231,7 +231,7 @@ enum RawAction {
 ///
 /// Reused in both [`State::Ground`] (where printable bytes emit
 /// [`Action::PrintAscii`]) and [`State::DcsPassthrough`] (where the same
-/// range forms the bulk of a sixel stream — individual kept-C0 bytes fall
+/// range forms the bulk of a sixel stream - individual kept-C0 bytes fall
 /// back to the scalar path).
 struct ScanPrintable<'a>(&'a [u8]);
 
@@ -280,8 +280,8 @@ impl pulp::WithSimd for ScanPrintable<'_> {
 /// Returns the length of the leading run of bytes that are NOT C0 controls
 /// (0x00..=0x1F) and NOT DEL (0x7F).
 ///
-/// Everything else — printable ASCII, UTF-8 lead and continuation bytes
-/// (including C1-range continuations 0x80..=0x9F), and high bytes — is
+/// Everything else - printable ASCII, UTF-8 lead and continuation bytes
+/// (including C1-range continuations 0x80..=0x9F), and high bytes - is
 /// treated as "candidate text." The caller validates UTF-8 structure on
 /// the returned region via [`std::str::from_utf8`], which disambiguates
 /// standalone C1 bytes (invalid UTF-8) from valid continuations.
@@ -396,11 +396,11 @@ pub struct Parser {
     utf8_len: u8,
     utf8_needed: u8,
 
-    // OSC string accumulator — the payload is taken out on dispatch, leaving
+    // OSC string accumulator - the payload is taken out on dispatch, leaving
     // an empty Vec ready to accept the next sequence without reallocating.
     osc_buf: Vec<u8>,
 
-    // APC string accumulator — same pattern as osc_buf. Used by the kitty
+    // APC string accumulator - same pattern as osc_buf. Used by the kitty
     // graphics protocol (ESC _ G ...).
     apc_buf: Vec<u8>,
     escaping_string: Option<State>,
@@ -673,7 +673,7 @@ impl Parser {
             if byte & 0xC0 == 0x80 {
                 return self.utf8(byte);
             }
-            // Not a continuation byte — abort the sequence and reprocess.
+            // Not a continuation byte - abort the sequence and reprocess.
             let lead = self.utf8_buf[0];
             self.pending_byte = Some(byte);
             self.utf8_len = 0;
@@ -683,7 +683,7 @@ impl Parser {
         }
 
         // 7-bit anywhere transitions. CAN/SUB/ESC are 7-bit controls that
-        // fire regardless of state — including string states, because
+        // fire regardless of state - including string states, because
         // that's how 7-bit hosts terminate an OSC/DCS (ESC \ sequence).
         match byte {
             0x18 | 0x1A => {
@@ -863,7 +863,7 @@ impl Parser {
         if self.utf8_len == self.utf8_needed {
             self.state = State::Ground;
             let s = std::str::from_utf8(&self.utf8_buf[..self.utf8_len as usize]);
-            // Up to 4 UTF-8 bytes → always fits inline in SmolStr (23-byte
+            // Up to 4 UTF-8 bytes -> always fits inline in SmolStr (23-byte
             // cap).
             match s.ok() {
                 Some(s) => {
@@ -1003,7 +1003,7 @@ impl Parser {
                 self.finish_param_group();
                 None
             }
-            // Second private marker — sequence is invalid.
+            // Second private marker - sequence is invalid.
             0x3C..=0x3F => {
                 self.state = State::CsiIgnore;
                 None
@@ -1559,7 +1559,7 @@ mod tests {
         // U+2733 ✳ encodes to \xe2\x9c\xb3. The \x9c byte is also the 8-bit
         // encoding of ST (String Terminator). A VT500-accurate parser with
         // anywhere-transitions on 0x9C would truncate the payload at the
-        // \x9c and dispatch a half-codepoint — which is exactly what Claude
+        // \x9c and dispatch a half-codepoint - which is exactly what Claude
         // Code, tmux status lines, and any shell with emoji in PS1 hit.
         // The payload must survive intact.
         let out = osc_payloads(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07");
@@ -1668,7 +1668,7 @@ mod tests {
         // the C1 anywhere-transition fires correctly.
         let out = collect(b"\xe4\xbd\xa0\x9b0J");
         // PrintText("你"), then the 8-bit CSI is processed as a state
-        // transition → CsiDispatch 'J' with param 0.
+        // transition -> CsiDispatch 'J' with param 0.
         assert!(
             out.iter().any(|a| matches!(a, Owned::PrintText(_))),
             "expected PrintText: {out:?}"

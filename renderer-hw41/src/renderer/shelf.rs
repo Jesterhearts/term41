@@ -40,7 +40,7 @@ impl ShelfPacker {
         }
     }
 
-    /// Try to allocate a `width × height` rectangle. Returns `None` if the
+    /// Try to allocate a `width x height` rectangle. Returns `None` if the
     /// rectangle is larger than the atlas, or if no shelf can fit it.
     pub fn allocate(
         &mut self,
@@ -60,7 +60,7 @@ impl ShelfPacker {
 
     /// Return an allocation's region to its shelf's free list. Safe to call
     /// on any `Allocation` produced by this packer; double-freeing is not
-    /// checked — callers must ensure each allocation is freed at most once.
+    /// checked - callers must ensure each allocation is freed at most once.
     pub fn free(
         &mut self,
         alloc: &Allocation,
@@ -213,7 +213,7 @@ mod tests {
         let a = packer.allocate(30, 20).unwrap();
         let _b = packer.allocate(10, 20).unwrap();
         packer.free(&a);
-        // Take a portion — the rest should stay on the free list.
+        // Take a portion - the rest should stay on the free list.
         let c = packer.allocate(10, 20).unwrap();
         assert_eq!((c.x, c.width), (a.x, 10));
         let d = packer.allocate(20, 20).unwrap();

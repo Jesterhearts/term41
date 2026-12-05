@@ -49,7 +49,7 @@ pub struct SearchState {
     pub query: String,
     /// All matches in document order.
     pub matches: Vec<MatchSpan>,
-    /// Index of the "focused" match — the one `next`/`prev` cycle from,
+    /// Index of the "focused" match - the one `next`/`prev` cycle from,
     /// and the one the viewport scrolls to. Ignored when `matches` is empty.
     pub active_idx: usize,
     on_alt_screen: bool,

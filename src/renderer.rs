@@ -112,12 +112,19 @@ pub enum RenderEvent {
     },
     CloseTab(TabId),
     CloseOtherTabs(TabId),
+    CloseWindowConfirmed(Vec<TabId>),
     /// The window's DPI scale factor changed (e.g. moved to a different
     /// monitor). The render thread rescales font metrics and re-rasterizes
     /// glyphs.
     ScaleFactorChanged {
         scale_factor: f64,
     },
+}
+
+#[derive(Default)]
+struct AppliedTitle {
+    title: Option<String>,
+    tab_position: Option<(usize, usize)>,
 }
 
 pub struct RenderHost {
@@ -139,7 +146,7 @@ pub struct RenderHost {
     config: Config,
     requested_dpi_scale: Option<f32>,
 
-    applied_title: Option<String>,
+    applied_title: AppliedTitle,
     scripts: ScriptRuntime,
     last_script_input: Option<ScriptInput>,
     last_script_status_text: Option<String>,
@@ -163,7 +170,7 @@ pub struct RenderHost {
     render_thread_handle: Arc<OnceLock<Thread>>,
 
     /// Last pixel position/size we handed to `set_ime_cursor_area`. Used to
-    /// skip redundant calls — winit queues each one to the main thread, so
+    /// skip redundant calls - winit queues each one to the main thread, so
     /// hammering it every frame would churn without value.
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
@@ -214,7 +221,7 @@ impl RenderHost {
             font_system,
             requested_dpi_scale: config.dpi_scale,
             config,
-            applied_title: None,
+            applied_title: AppliedTitle::default(),
             scripts,
             last_script_input: None,
             last_script_status_text: None,
@@ -327,7 +334,7 @@ impl RenderHost {
                 };
                 // Surface the precedence rule once at startup so the user
                 // isn't confused why their config edit appears to do
-                // nothing — the pasted bg overrides until cleared.
+                // nothing - the pasted bg overrides until cleared.
                 if let Some(pasted) = find_pasted_background()
                     && self.config.background_image.is_some()
                 {
@@ -508,7 +515,7 @@ impl RenderHost {
                 TabTransfer::Detach(id) => {
                     let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
                         self.pending_departures += 1;
-                        let tab = self.tabs.remove(idx);
+                        let tab = self.take_tab(idx, false);
                         self.sync_after_tab_removed(id, idx);
                         tab
                     });
@@ -642,6 +649,7 @@ impl RenderHost {
                 }
             }
             RenderEvent::CloseOtherTabs(tab_id) => self.close_other_tabs(*tab_id),
+            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(tabs),
             RenderEvent::CloseTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.close_tab(idx);
@@ -718,12 +726,7 @@ impl RenderHost {
             Action::CloseActiveTab => {
                 self.close_active_tab();
             }
-            Action::CloseWindow => {
-                for _ in 0..self.tabs.len() {
-                    self.close_tab(0);
-                }
-                self.should_exit = true;
-            }
+            Action::CloseWindow => self.request_close_window(&[]),
             Action::NextTab => {
                 self.switch_tab(1);
             }
@@ -1020,13 +1023,10 @@ impl RenderHost {
         &mut self,
         tab_id: TabId,
     ) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
-            return;
-        };
-        self.tabs.remove(idx);
-        self.proxy
-            .send_event(WindowMessage::RemoveInputEndpoint(tab_id));
-        self.sync_after_tab_removed(tab_id, idx);
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.take_tab(idx, true);
+            self.sync_after_tab_removed(tab_id, idx);
+        }
     }
 
     fn sync_after_tab_removed(
@@ -1081,7 +1081,7 @@ impl RenderHost {
         {
             self.last_rendered_tab_id = None;
         }
-        self.applied_title = None;
+        self.applied_title = AppliedTitle::default();
         self.config.script_permissions = cfg.script_permissions.clone();
         self.config.compatibility = cfg.compatibility;
         self.config.shell_integration = cfg.shell_integration;
@@ -1150,7 +1150,7 @@ impl RenderHost {
         }
 
         // Background hot-reload. Path: pasted-on-disk always wins
-        // (Ctrl+Shift+B sets it; Ctrl+Shift+Backspace clears) — config
+        // (Ctrl+Shift+B sets it; Ctrl+Shift+Backspace clears) - config
         // edits below show through only when no pasted image exists.
         // Opacity is unconditional because it's a UI dim factor, not
         // bound to a specific image.
@@ -1183,74 +1183,52 @@ impl RenderHost {
         self.sync_window_title(&script_output);
         self.update_script_status(&script_output);
 
-        let mut snap = self.tabs[active_idx].snapshot_output.lock().read().clone();
+        let Some(ref mut renderer) = self.renderer else {
+            return;
+        };
+        // Vsync can block here. Acquire before taking any snapshot or terminal
+        // locks.
+        let Some(acquired) = renderer.acquire_frame() else {
+            return;
+        };
+        let snapshots: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.snapshot_output.lock().read().clone())
+            .collect();
+        let mut snap = std::borrow::Cow::Borrowed(snapshots[active_idx].as_ref());
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
             snap.synchronized_update_active,
             snap.reset_cached_rows,
-            self.renderer
-                .as_ref()
-                .is_some_and(Renderer::terminal_layer_needs_repaint),
+            renderer.terminal_layer_needs_repaint(),
         );
 
         let (tab_drag, slot) = {
             let state = self.input_state.lock();
             (state.tab_drag, state.tab_drop_slot)
         };
-        let tab_titles: Vec<_> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(idx, t)| {
-                let mut output = t.snapshot_output.lock();
-                let snapshot = output.read();
-                let terminal_title = snapshot
-                    .current_title
-                    .clone()
-                    .unwrap_or_else(|| "Shell".to_owned());
-                let title = if idx == active_idx {
-                    script_output.title.clone().unwrap_or(terminal_title)
-                } else {
-                    terminal_title
-                };
-                let drag_left = tab_drag.and_then(|drag| drag.left_for(t.id));
-                (
-                    t.id,
-                    title,
-                    t.id == self.active_tab_id,
-                    snapshot.activity.clone(),
-                    drag_left,
-                )
-            })
-            .collect();
         let tab_infos = crate::window_host::tab_bar_entries(
-            tab_titles
-                .iter()
-                .map(|(id, title, active, activity, drag_left)| {
-                    (
-                        *id,
-                        TabInfo {
-                            label: title,
-                            active: *active,
-                            activity: activity.as_ref(),
-                            drag_left: *drag_left,
-                        },
-                    )
-                }),
+            self.tabs.iter().zip(&snapshots).map(|(tab, snapshot)| {
+                let active = tab.id == active_tab_id;
+                let title = active
+                    .then_some(script_output.title.as_deref())
+                    .flatten()
+                    .or(snapshot.current_title.as_deref())
+                    .unwrap_or("Shell");
+                (
+                    tab.id,
+                    TabInfo {
+                        label: title,
+                        active,
+                        activity: snapshot.activity.as_ref(),
+                        drag_left: tab_drag.and_then(|drag| drag.left_for(tab.id)),
+                    },
+                )
+            }),
             slot,
         );
-
-        let Some(ref mut renderer) = self.renderer else {
-            return;
-        };
-
-        // Acquire the swapchain image BEFORE locking the terminal. This is
-        // where vsync blocks — keeping the terminal unlocked here lets the
-        // terminal thread continue processing PTY data during the wait.
-        let Some(acquired) = renderer.acquire_frame() else {
-            return;
-        };
 
         let (hovered_button, tab_context_menu, gutter_popup, overlays, command_editor) = {
             let input_state = self.input_state.lock();
@@ -1275,7 +1253,7 @@ impl RenderHost {
                 debug_span!("reading terminal state").in_scope(|| {
                     let terminal = self.tabs[active_idx].terminal.lock();
                     let images = debug_span!("recording visible images").in_scope(|| {
-                        terminal41::view::visible_images(
+                        terminal41::view::visible_image_sources(
                             terminal.active(),
                             terminal.viewport(),
                             terminal.cell_height(),
@@ -1293,14 +1271,18 @@ impl RenderHost {
             sticky_prompt_row
         };
         if self.last_rendered_tab_id != Some(active_tab_id) {
-            snap.reset_cached_rows = true;
+            snap.to_mut().reset_cached_rows = true;
         }
-        sticky_prompt::apply_to_snapshot(&mut snap, sticky_prompt_row);
-        apply_script_status_line(
-            &mut snap,
-            script_output.status_text.as_deref(),
-            self.script_status_generation,
-        );
+        if sticky_prompt_row.is_some() {
+            sticky_prompt::apply_to_snapshot(snap.to_mut(), sticky_prompt_row);
+        }
+        if script_output.status_text.is_some() && snap.status_line_row.is_some() {
+            apply_script_status_line(
+                snap.to_mut(),
+                script_output.status_text.as_deref(),
+                self.script_status_generation,
+            );
+        }
         self.last_rendered_tab_id = Some(active_tab_id);
         renderer.render(
             acquired,
@@ -1341,31 +1323,37 @@ impl RenderHost {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let base = script_output
-            .title
-            .clone()
-            .or_else(|| tab.terminal.lock().metadata.current_title.clone());
-        let want = if self.tabs.len() > 1 {
-            let idx = self
+        let position = (self.tabs.len() > 1).then(|| {
+            let index = self
                 .tabs
                 .iter()
                 .position(|t| t.id == self.active_tab_id)
                 .unwrap_or(0);
-            Some(format!(
-                "[{}/{}] {}",
-                idx + 1,
-                self.tabs.len(),
-                base.as_deref().unwrap_or("term41")
-            ))
-        } else {
-            base
-        };
-        if self.applied_title.as_deref() == want.as_deref() {
+            (index + 1, self.tabs.len())
+        });
+        let terminal = script_output.title.is_none().then(|| tab.terminal.lock());
+        let base = script_output.title.as_deref().or_else(|| {
+            terminal
+                .as_ref()
+                .and_then(|terminal| terminal.metadata.current_title.as_deref())
+        });
+        if self.applied_title.title.as_deref() == base
+            && self.applied_title.tab_position == position
+        {
             return;
         }
-        let title = want.clone().unwrap_or_else(|| "term41".to_owned());
+        let current = AppliedTitle {
+            title: base.map(str::to_owned),
+            tab_position: position,
+        };
+        drop(terminal);
+        let label = current.title.as_deref().unwrap_or("term41");
+        let title = match position {
+            Some((index, count)) => format!("[{index}/{count}] {label}"),
+            None => label.to_owned(),
+        };
         self.proxy.send_event(WindowMessage::SetTitle(title));
-        self.applied_title = want;
+        self.applied_title = current;
     }
 
     fn sync_scripts(
@@ -1550,16 +1538,35 @@ impl RenderHost {
         self.sync_active_input_tab();
     }
 
+    fn request_close_window(
+        &mut self,
+        confirmed: &[TabId],
+    ) {
+        let live_tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.route.exited.load(Ordering::Acquire))
+            .map(|tab| tab.id)
+            .collect();
+        if live_tabs.len() > 1 && !live_tabs.iter().all(|id| confirmed.contains(id)) {
+            self.proxy
+                .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
+            return;
+        }
+        for idx in (0..self.tabs.len()).rev() {
+            self.take_tab(idx, true);
+        }
+        self.should_exit = true;
+    }
+
     fn close_tab(
         &mut self,
         tab_idx: usize,
     ) {
-        let Some(tab_id) = self.tabs.get(tab_idx).map(|t| t.id) else {
+        if tab_idx >= self.tabs.len() {
             return;
-        };
-        self.tabs.remove(tab_idx);
-        self.proxy
-            .send_event(WindowMessage::RemoveInputEndpoint(tab_id));
+        }
+        self.take_tab(tab_idx, true);
         if self.tabs.is_empty() {
             self.sync_input_state();
             self.sync_active_input_tab();
@@ -1567,5 +1574,18 @@ impl RenderHost {
             return;
         }
         self.activate_tab_idx(tab_idx.min(self.tabs.len() - 1));
+    }
+
+    fn take_tab(
+        &mut self,
+        idx: usize,
+        close_endpoint: bool,
+    ) -> Tab {
+        let tab = self.tabs.remove(idx);
+        if close_endpoint {
+            self.proxy
+                .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
+        }
+        tab
     }
 }

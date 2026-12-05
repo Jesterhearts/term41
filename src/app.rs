@@ -59,6 +59,7 @@ use crate::window_host::WindowMessage;
 use crate::window_host::WindowMetrics;
 use crate::window_host::create_window;
 
+mod lock_keys;
 mod tab_drop;
 mod tab_move;
 mod tab_preview;
@@ -132,6 +133,8 @@ struct AppHost {
     drop_slot_window: Option<WindowAddress>,
     #[cfg(target_os = "linux")]
     wayland_tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
+    #[cfg(target_os = "linux")]
+    wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
     initial_command: Option<Option<Vec<String>>>,
@@ -174,6 +177,8 @@ pub(crate) fn run(
         drop_slot_window: None,
         #[cfg(target_os = "linux")]
         wayland_tab_drag: None,
+        #[cfg(target_os = "linux")]
+        wayland_lock_keys: None,
         next_window_generation: 0,
         last_focused: None,
         initial_command: Some(command),
@@ -325,7 +330,7 @@ impl AppHost {
             modals: ModalRuntime {
                 recording_popup: None,
                 permission_modal: None,
-                history_confirmation: None,
+                confirmation: None,
                 queued_permission_requests: VecDeque::new(),
                 next_recording_popup_token: 1,
                 toast_deadline: None,
@@ -409,6 +414,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         #[cfg(target_os = "linux")]
         if self.initial_command.is_some() {
             self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
+            self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
         }
         if let Some(command) = self.initial_command.take()
             && let Err(error) = self.open_window(
@@ -459,10 +465,21 @@ impl ApplicationHandler<AppEvent> for AppHost {
             _ => {}
         }
         let moved = matches!(event, WindowEvent::CursorMoved { .. });
-        self.windows
-            .get_mut(&id)
-            .unwrap()
-            .handle_window_event(event, overlapping_bar.is_some());
+        let host = self.windows.get_mut(&id).unwrap();
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+        ) && let Some(window) = host.window.as_deref()
+        {
+            let keys = lock_keys::native(window);
+            #[cfg(target_os = "linux")]
+            let keys = self
+                .wayland_lock_keys
+                .as_mut()
+                .map_or(keys, |keyboard| keyboard.read(window));
+            host.keyboard.lock_keys = keys;
+        }
+        host.handle_window_event(event, overlapping_bar.is_some());
         #[cfg(target_os = "linux")]
         if moved {
             self.maybe_start_wayland_tab_drag(id);
@@ -632,6 +649,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
     ) {
         #[cfg(target_os = "linux")]
         self.dispatch_wayland_tab_drag();
+        #[cfg(target_os = "linux")]
+        if let Some(keyboard) = &mut self.wayland_lock_keys {
+            keyboard.dispatch();
+        }
         if self.initial_command.is_none()
             && self.running_renderers.is_empty()
             && self.server.close_if_idle()

@@ -129,6 +129,7 @@ fi
 "#;
 
 const ZSH_HOOK: &str = r#"
+'builtin' 'unset' TERM41_ZSH_HOOK __TERM41_ZDOTDIR_SET __TERM41_ZDOTDIR_VALUE
 if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __TERM41_SHELL_INTEGRATION_INSTALLED=1
   typeset -g __term41_prompt_seen=0
@@ -181,10 +182,20 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     __term41_command_running=1
   }
 
+  __term41_line_init() {
+    # ZLE calls this after drawing the prompt. A later precmd hook may
+    # have replaced PROMPT since our hook appended the command marker.
+    if [[ ${CONTEXT:-} == start && ${PROMPT:-} != *']133;B'* ]]; then
+      printf '\e]133;B\a' >&2
+    fi
+  }
+
   __term41_start_prompt_hooks() {
-    # Startup files may have added prompt hooks since .zshenv. Put ours last
-    # on subsequent prompts. Zsh is already iterating the first hook list,
-    # so a later hook can still replace the first prompt.
+    # Register after startup files have installed their own ZLE widgets.
+    if [[ -o zle ]] && zmodload zsh/zle; then
+      autoload -Uz add-zle-hook-widget
+      add-zle-hook-widget line-init __term41_line_init
+    fi
     precmd_functions=("${(@)precmd_functions:#__term41_start_prompt_hooks}" __term41_precmd)
     __term41_precmd || :
   }
@@ -407,6 +418,7 @@ pub struct HookedCommand {
 pub struct InstalledHooks {
     command: HookedCommand,
     temp_dir: Option<PathBuf>,
+    temp_lock: Option<fs::File>,
     prompt_token: Option<String>,
 }
 
@@ -422,6 +434,7 @@ impl InstalledHooks {
 
 impl Drop for InstalledHooks {
     fn drop(&mut self) {
+        drop(self.temp_lock.take());
         if let Some(temp_dir) = &self.temp_dir {
             let _ = fs::remove_dir_all(temp_dir);
         }
@@ -456,10 +469,6 @@ pub fn detect_current_shell() -> ShellDetection {
     detect_shell_path(current_shell_path().as_deref())
 }
 
-pub fn current_shell_escape_character() -> char {
-    detect_current_shell().escape_character()
-}
-
 pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
     let Some(path) = shell else {
         return ShellDetection::Unknown;
@@ -484,10 +493,6 @@ pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
         },
         (None, None) => ShellDetection::Unknown,
     }
-}
-
-pub fn install_current_shell_hooks() -> Result<Option<InstalledHooks>, HookInstallError> {
-    install_shell_hooks(detect_current_shell())
 }
 
 pub fn install_shell_hooks(
@@ -564,6 +569,7 @@ pub fn install_shell_hooks_with_environment(
                     env: Vec::new(),
                 },
                 temp_dir: None,
+                temp_lock: None,
                 prompt_token: None,
             }));
         }
@@ -576,8 +582,19 @@ pub fn install_shell_hooks_with_environment(
             env: Vec::new(),
         },
         temp_dir: Some(temp_dir),
+        temp_lock: None,
         prompt_token: None,
     };
+    let temp_dir = hooks.temp_dir.as_deref().unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(temp_dir.join(".owner.lock"))?;
+    lock.lock()?;
+    hooks.temp_lock = Some(lock);
+    static PRUNE: std::sync::Once = std::sync::Once::new();
+    PRUNE.call_once(|| prune_hook_directories(temp_dir));
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
     use std::fmt::Write;
@@ -628,12 +645,14 @@ fn create_temp_dir() -> io::Result<PathBuf> {
     for _ in 0..100 {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("term41-hooks-{pid}-{id}"));
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -644,6 +663,59 @@ fn create_temp_dir() -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "could not allocate a unique hook temp directory",
     ))
+}
+
+fn prune_hook_directories(current: &Path) {
+    let Some(parent) = current.parent() else {
+        return;
+    };
+    let Ok(entries) = parent.read_dir() else {
+        return;
+    };
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let Ok(owner) = current.metadata().map(|metadata| metadata.uid()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, id)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("term41-hooks-"))
+            .and_then(|suffix| suffix.split_once('-'))
+        else {
+            continue;
+        };
+        if pid.parse::<u32>().is_err() || id.parse::<u64>().is_err() {
+            continue;
+        }
+        let Ok(metadata) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            continue;
+        }
+        let lock_path = entry.path().join(".owner.lock");
+        // Give another process time to take its lock after creating the file.
+        let stale = lock_path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata
+                    .modified()
+                    .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age.as_secs() >= 60))
+        });
+        if stale
+            && let Ok(lock) = fs::File::options().read(true).write(true).open(lock_path)
+            && lock.try_lock().is_ok()
+        {
+            drop(lock);
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn install_bash_hooks(
@@ -717,27 +789,27 @@ fn install_zsh_hooks(
     let hook_path = write_hook(temp_dir, "term41.zsh", ZSH_HOOK, prompt_token)?;
     fs::write(
         temp_dir.join(".zshenv"),
-        format!(
-            r#"if [[ $__TERM41_ZDOTDIR_SET == 1 ]]; then
+        r#"if [[ $__TERM41_ZDOTDIR_SET == 1 ]]; then
   'builtin' 'export' ZDOTDIR="$__TERM41_ZDOTDIR_VALUE"
 else
   'builtin' 'unset' ZDOTDIR
 fi
 'builtin' 'unset' __TERM41_ZDOTDIR_SET __TERM41_ZDOTDIR_VALUE
-if [[ -r "${{ZDOTDIR-$HOME}}/.zshenv" ]]; then
-  'builtin' 'source' '--' "${{ZDOTDIR-$HOME}}/.zshenv"
+if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then
+  'builtin' 'source' '--' "${ZDOTDIR-$HOME}/.zshenv"
 fi
-if [[ -o interactive ]]; then
-  'builtin' 'source' '--' {}
+if [[ -o interactive && -n ${TERM41_ZSH_HOOK:-} ]]; then
+  'builtin' 'source' '--' "$TERM41_ZSH_HOOK"
 fi
 "#,
-            shell_quote(&hook_path)
-        ),
     )?;
     Ok(HookedCommand {
         program: shell_path,
         args: vec![OsString::from("-l")],
-        env: vec![(OsString::from("ZDOTDIR"), temp_dir.into())],
+        env: vec![
+            (OsString::from("ZDOTDIR"), temp_dir.into()),
+            (OsString::from("TERM41_ZSH_HOOK"), hook_path.into()),
+        ],
     })
 }
 
@@ -809,6 +881,39 @@ fn powershell_quote(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removes_unlocked_stale_hook_directories_and_preserves_active_ones() {
+        let root = create_temp_dir().unwrap();
+        let active = root.join("term41-hooks-1-0");
+        let stale = root.join("term41-hooks-2-0");
+        let current = root.join("current");
+        fs::create_dir(&current).unwrap();
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        let write_old_lock = |path: &Path| {
+            builder.create(path).unwrap();
+            let file = fs::File::create_new(path.join(".owner.lock")).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+                .unwrap();
+            file
+        };
+        let active_lock = write_old_lock(&active);
+        active_lock.lock().unwrap();
+        drop(write_old_lock(&stale));
+
+        prune_hook_directories(&current);
+        let remaining = (active.exists(), stale.exists());
+        drop(active_lock);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(remaining, (true, false));
+    }
 
     #[test]
     fn detects_supported_shells_from_paths() {

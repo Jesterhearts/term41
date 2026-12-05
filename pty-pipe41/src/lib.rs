@@ -48,7 +48,7 @@ pub struct PtyReader {
     pump_thread: Thread,
     stop_pump: Arc<AtomicBool>,
     /// Coalesce flag shared with the pty-reader thread. The reader
-    /// only unparks the consumer thread on the false→true transition, so
+    /// only unparks the consumer thread on the false->true transition, so
     /// a burst of reads produces a single wakeup instead of one per read.
     /// The consumer clears it at the top of its drain.
     pending_read: Arc<AtomicBool>,
@@ -56,7 +56,7 @@ pub struct PtyReader {
 
 impl PtyReader {
     /// Release the coalesce flag so the reader thread is free to unpark us
-    /// again. Call at the top of a drain — if the reader races us during the
+    /// again. Call at the top of a drain - if the reader races us during the
     /// drain, we see its data in the ring this pass, and its wakeup
     /// re-enters us cleanly next pass.
     pub fn clear_pending(&self) {
@@ -151,7 +151,7 @@ impl Pty {
         cmd.env("TERM", "xterm-256color");
         // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
         // output on a hardcoded allowlist (viu, chafa, rich, etc.) emit the
-        // iTerm2 OSC 1337 protocol — which we now implement. The app
+        // iTerm2 OSC 1337 protocol - which we now implement. The app
         // would otherwise fall back to half-blocks even though we could
         // render full images.
         cmd.env("TERM_PROGRAM", "iTerm.app");
@@ -469,8 +469,8 @@ impl PtyWriter {
         })
     }
 
-    /// Reserve the next position in the input stream. Later writes are held
-    /// against the same queue capacity until `finish_deferred_write`.
+    /// Reserve the next position among user inputs. Protocol replies can
+    /// still reach the child while the paste is pending.
     pub fn begin_deferred_write(&mut self) -> io::Result<()> {
         if self.tx.is_abandoned() {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -487,6 +487,25 @@ impl PtyWriter {
         &mut self,
         data: &[u8],
     ) -> io::Result<()> {
+        self.enqueue(data, false)
+    }
+
+    /// Queue a terminal-generated reply without waiting for a pending paste.
+    pub fn write_reply(
+        &mut self,
+        data: &[u8],
+    ) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.enqueue(data, true)
+    }
+
+    fn enqueue(
+        &mut self,
+        data: &[u8],
+        reply: bool,
+    ) -> io::Result<()> {
         if self.tx.is_abandoned() {
             debug!("Discarding PTY input: writer is closed");
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -500,7 +519,7 @@ impl PtyWriter {
             );
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if let Some(deferred) = &mut self.deferred {
+        if !reply && let Some(deferred) = &mut self.deferred {
             deferred.extend_from_slice(data);
             return Ok(());
         }
@@ -528,8 +547,7 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let chunk = self.tx.write_chunk();
-        // While a reservation is open only the reader can move, so capacity
-        // cannot shrink below what earlier writes already reserved.
+        // Replies also account for the bytes reserved by deferred writes.
         let accepted = data.len() <= chunk.len() - deferred.len();
         let prefix = if accepted { data } else { &[] };
         let count = prefix.len() + deferred.len();
@@ -720,9 +738,13 @@ mod tests {
         writer.write(b"abc").unwrap();
         writer.begin_deferred_write().unwrap();
         writer.write(b"def").unwrap();
+        writer.write_reply(b"reply").unwrap();
+        for expected in b"abcreply" {
+            assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
+        }
         writer.finish_deferred_write(b"paste").unwrap();
         writer.write(b"ghi").unwrap();
-        for expected in b"abcpastedefghi" {
+        for expected in b"pastedefghi" {
             assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
         }
     }

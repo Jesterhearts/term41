@@ -1,0 +1,154 @@
+use std::time::Instant;
+
+use super::PermissionDecision;
+use super::PermissionModalState;
+use super::PermissionRequest;
+use super::TabId;
+use super::WindowHost;
+use super::close_gutter_popup;
+use super::notify_interaction_changed;
+use super::resolve_permission_request;
+use super::stop_selection_drag;
+use super::update_tab_context_menu;
+use crate::renderer::PermissionChoice;
+use crate::renderer::PermissionModal;
+
+pub(crate) fn update_permission_modal_view(
+    host: &mut WindowHost,
+    modal: Option<PermissionModal>,
+) {
+    host.render.input_state.lock().permission_modal = modal;
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+}
+
+pub(crate) fn update_permission_hover(
+    host: &mut WindowHost,
+    hovered: Option<PermissionChoice>,
+) {
+    let mut state = host.render.input_state.lock();
+    let Some(modal) = state.permission_modal.as_mut() else {
+        return;
+    };
+    if modal.hovered != hovered {
+        modal.hovered = hovered;
+        drop(state);
+        notify_interaction_changed(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            host.window.as_ref(),
+        );
+    }
+}
+
+pub(crate) fn request_permission(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: PermissionRequest,
+) {
+    if host.input.active_tab != Some(tab_id) {
+        resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
+        return;
+    }
+    if let Some(modal) = &host.modals.permission_modal {
+        let pending = &mut host.modals.queued_permission_requests;
+        if (modal.tab_id == tab_id && modal.request.coalesces_with(&request))
+            || pending
+                .iter()
+                .any(|(tab, queued)| *tab == tab_id && queued.coalesces_with(&request))
+        {
+            return;
+        }
+        if pending.len() >= 3 {
+            resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
+        } else {
+            pending.push_back((tab_id, request));
+        }
+        return;
+    }
+    show_permission_modal(host, tab_id, request);
+}
+
+fn show_permission_modal(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: PermissionRequest,
+) {
+    let detail = match &request {
+        PermissionRequest::Clipboard(request) => request.permission_feature(),
+        PermissionRequest::KittyFile(request) => request.permission_feature(),
+        PermissionRequest::OpenLink(url) => {
+            let escaped: String = url.chars().flat_map(char::escape_default).collect();
+            format!("Open link in browser\n{escaped}")
+        }
+    };
+    let position = host
+        .render
+        .input_state
+        .lock()
+        .tab_order
+        .iter()
+        .position(|id| *id == tab_id);
+    let title = position.map_or_else(
+        || "Active tab".to_owned(),
+        |index| format!("Tab {}", index + 1),
+    );
+    close_gutter_popup(&host.render, &mut host.input);
+    update_tab_context_menu(&host.render, None);
+    stop_selection_drag(&mut host.mouse);
+    host.modals.permission_modal = Some(PermissionModalState {
+        tab_id,
+        request,
+        shown_at: Instant::now(),
+        pressed: None,
+    });
+    update_permission_modal_view(
+        host,
+        Some(PermissionModal {
+            feature: format!("{title}: {detail}"),
+            hovered: None,
+        }),
+    );
+}
+
+pub(crate) fn settle_permission_modal(
+    host: &mut WindowHost,
+    decision: PermissionDecision,
+) {
+    if let Some(modal) = host.modals.permission_modal.take() {
+        resolve_permission_request(host, modal.tab_id, modal.request, decision);
+    }
+    update_permission_modal_view(host, None);
+    if let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front() {
+        show_permission_modal(host, tab_id, next);
+    }
+}
+
+pub(crate) fn discard_tab_permissions(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    let mut queued = std::mem::take(&mut host.modals.queued_permission_requests);
+    while let Some((tab, request)) = queued.pop_front() {
+        if tab == tab_id {
+            resolve_permission_request(host, tab, request, PermissionDecision::Deny);
+        } else {
+            host.modals
+                .queued_permission_requests
+                .push_back((tab, request));
+        }
+    }
+    if host
+        .modals
+        .permission_modal
+        .as_ref()
+        .is_some_and(|modal| modal.tab_id == tab_id)
+    {
+        settle_permission_modal(host, PermissionDecision::Deny);
+    }
+}

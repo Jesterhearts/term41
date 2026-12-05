@@ -6,7 +6,7 @@ use crate::mode;
 
 /// DEC mouse-tracking mode currently requested by the foreground app.
 ///
-/// Layered in the order the spec describes — each higher variant is a
+/// Layered in the order the spec describes - each higher variant is a
 /// superset of the one above, though we model them as distinct states so the
 /// reporter can filter motion appropriately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,9 +32,9 @@ pub enum MouseEncoding {
     Default,
     /// Mode 1005. Same shape as Default but each field is UTF-8 encoded.
     Utf8,
-    /// Mode 1006. `CSI < Pb ; Px ; Py M|m` — trailing `m` signals release.
+    /// Mode 1006. `CSI < Pb ; Px ; Py M|m` - trailing `m` signals release.
     Sgr,
-    /// Mode 1015. `CSI Pb ; Px ; Py M` — decimal, no angle bracket, release
+    /// Mode 1015. `CSI Pb ; Px ; Py M` - decimal, no angle bracket, release
     /// encoded with button code 3.
     Urxvt,
     /// Mode 1016. Same wire shape as SGR, but coordinates are physical
@@ -207,7 +207,7 @@ fn push_legacy_coord(
 }
 
 /// Append one coordinate as a UTF-8 code point. Values above U+10FFFF fall
-/// back to `?` — realistically unreachable for terminal sizes.
+/// back to `?` - realistically unreachable for terminal sizes.
 fn push_utf8_coord(
     out: &mut Vec<u8>,
     value: u32,
@@ -244,7 +244,7 @@ pub fn encode_mouse_event(
             out.push(if release { b'm' } else { b'M' });
         }
         MouseEncoding::Urxvt => {
-            // URXVT adds 32 to Cb just like legacy — the `32` is the xterm
+            // URXVT adds 32 to Cb just like legacy - the `32` is the xterm
             // legacy bias, not the motion bit, so we apply it here.
             conformance::write_csi(
                 out,

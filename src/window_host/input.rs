@@ -51,7 +51,7 @@ use super::WindowMessage;
 use super::accept_command_palette_selection;
 use super::action_owner;
 use super::active_input_target;
-use super::cancel_history_confirmation;
+use super::cancel_confirmation;
 use super::clear_terminal_selection_for_tab;
 use super::close_command_palette;
 use super::close_history_deletion;
@@ -64,7 +64,7 @@ use super::command_editor_settings;
 use super::command_editor_view;
 use super::command_palette_is_open;
 use super::complete_host_command_palette_selection;
-use super::confirm_history_clear;
+use super::confirm_dialog;
 use super::copy_active_selection_to_clipboard;
 use super::dec_local_function_key_selector;
 use super::dec_udk_selector;
@@ -197,10 +197,10 @@ fn handle_history_confirmation_key(
     key: &Key,
 ) {
     match key {
-        Key::Named(NamedKey::Enter) => confirm_history_clear(host),
-        Key::Named(NamedKey::Escape) => cancel_history_confirmation(host),
-        Key::Character(text) if text.eq_ignore_ascii_case("y") => confirm_history_clear(host),
-        Key::Character(text) if text.eq_ignore_ascii_case("n") => cancel_history_confirmation(host),
+        Key::Named(NamedKey::Enter) => confirm_dialog(host),
+        Key::Named(NamedKey::Escape) => cancel_confirmation(host),
+        Key::Character(text) if text.eq_ignore_ascii_case("y") => confirm_dialog(host),
+        Key::Character(text) if text.eq_ignore_ascii_case("n") => cancel_confirmation(host),
         _ => {}
     }
 }
@@ -450,7 +450,7 @@ pub(crate) fn apply_terminal_effects(
         clipboard_requests,
         kitty_file_requests,
     } = effects;
-    write_host_bytes(target, host_bytes, false);
+    let _ = target.writer.write_reply(&host_bytes);
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)
     {
@@ -544,7 +544,7 @@ pub(crate) fn resolve_clipboard_request(
         )
     };
     unpark_thread_if_started(&target.terminal_thread);
-    write_host_bytes(target, host_bytes, false);
+    let _ = target.writer.write_reply(&host_bytes);
 }
 
 fn resolve_kitty_file_request(
@@ -575,7 +575,7 @@ fn resolve_kitty_file_request(
     }
     let effects = target.terminal.lock().deny_kitty_file_request(request);
     unpark_thread_if_started(&target.terminal_thread);
-    write_host_bytes(target, effects.host_bytes, false);
+    let _ = target.writer.write_reply(&effects.host_bytes);
 }
 
 fn queue_kitty_file_job(job: impl FnOnce() + Send + 'static) -> bool {
@@ -610,7 +610,7 @@ pub(crate) fn apply_approved_kitty_file(
     }
     let effects = target.terminal.lock().apply_prepared_kitty_file(file);
     unpark_thread_if_started(&target.terminal_thread);
-    write_host_bytes(target, effects.host_bytes, false);
+    let _ = target.writer.write_reply(&effects.host_bytes);
 }
 
 pub(crate) fn handle_focus_event(
@@ -1170,9 +1170,7 @@ pub(crate) fn handle_key_event(
         repeat,
         ..
     } = event;
-    if repeat
-        && (host.modals.permission_modal.is_some() || host.modals.history_confirmation.is_some())
-    {
+    if repeat && (host.modals.permission_modal.is_some() || host.modals.confirmation.is_some()) {
         return;
     }
     if repeat && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
@@ -1284,7 +1282,7 @@ pub(crate) fn handle_key_event(
             location,
             physical,
             modifiers: kitty_modifiers,
-            lock_keys: native_lock_keys(),
+            lock_keys: host.keyboard.lock_keys,
             event_type: KittyKeyEventType::Press,
         },
         kitty_flags,
@@ -1413,7 +1411,7 @@ pub(crate) fn handle_key_release(
             location,
             physical: event.physical_key,
             modifiers,
-            lock_keys: native_lock_keys(),
+            lock_keys: host.keyboard.lock_keys,
             event_type: KittyKeyEventType::Release,
         },
         flags,
@@ -1479,7 +1477,7 @@ fn forward_recorded_repeat(
                     location: *location,
                     physical,
                     modifiers,
-                    lock_keys: native_lock_keys(),
+                    lock_keys: host.keyboard.lock_keys,
                     event_type: KittyKeyEventType::Repeat,
                 },
                 flags,
@@ -1672,34 +1670,6 @@ pub(crate) fn sync_modifier_key_from_keyboard_event(
         }
         _ => {}
     }
-}
-
-#[cfg(windows)]
-fn native_lock_keys() -> terminal41::KittyKeys {
-    use terminal41::KittyKeys;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CAPITAL;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_NUMLOCK;
-
-    // The low bit is the toggle state associated with this message queue.
-    // SAFETY: These are valid virtual-key codes and the API takes no pointers.
-    unsafe {
-        let mut locks = KittyKeys::empty();
-        locks.set(
-            KittyKeys::CAPS_LOCK,
-            GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0,
-        );
-        locks.set(
-            KittyKeys::NUM_LOCK,
-            GetKeyState(i32::from(VK_NUMLOCK)) & 1 != 0,
-        );
-        locks
-    }
-}
-
-#[cfg(not(windows))]
-fn native_lock_keys() -> terminal41::KittyKeys {
-    terminal41::KittyKeys::empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

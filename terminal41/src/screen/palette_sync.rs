@@ -151,6 +151,7 @@ fn remap_screen_palette_colors(
     for row in &mut screen.grid.rows {
         remap_row_palette_colors(row, remap, false);
     }
+    *screen.archived_kitty_anchors.get_mut() = None;
     for block in &mut screen.scrollback_blocks {
         block.grid.default_fg = remap.text_fg(block.grid.default_fg, block.grid.default_fg_source);
         block.grid.default_bg = remap.text_bg(block.grid.default_bg, block.grid.default_bg_source);
