@@ -274,17 +274,6 @@ pub fn decode_payload_bounded(
     decode_data(cmd, decoded, max_bytes)
 }
 
-/// Load image data from a file path (base64-encoded in the payload).
-pub fn decode_file_payload(
-    cmd: &KittyCommand,
-    raw_b64: &[u8],
-    delete: bool,
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    let path = file_payload_path(raw_b64)?;
-    decode_file_payload_from_path(cmd, &path, delete, max_bytes)
-}
-
 pub fn file_payload_path(raw_b64: &[u8]) -> Option<PathBuf> {
     use base64::Engine;
     let engine = base64::engine::general_purpose::STANDARD;
@@ -943,30 +932,6 @@ impl ChunkedTransmission {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Response formatting
-// ---------------------------------------------------------------------------
-
-/// Format a kitty graphics protocol response.
-///
-/// Response format: `ESC _ G i=<id>;OK ESC \` or `ESC _ G i=<id>;error ESC \`
-pub fn format_response(
-    image_id: u32,
-    ok: bool,
-    message: &str,
-) -> Vec<u8> {
-    use std::fmt::Write;
-    let mut resp = String::new();
-    let _ = write!(resp, "\x1b_Gi={image_id};");
-    if ok {
-        resp.push_str("OK");
-    } else {
-        resp.push_str(message);
-    }
-    resp.push_str("\x1b\\");
-    resp.into_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,17 +1251,5 @@ mod tests {
         let cmd = KittyCommand::default();
         let cropped = crop_source_rect(image.clone(), &cmd);
         assert_eq!(cropped.frames[0].pixels, image.frames[0].pixels);
-    }
-
-    #[test]
-    fn response_ok() {
-        let resp = format_response(42, true, "");
-        assert_eq!(resp, b"\x1b_Gi=42;OK\x1b\\");
-    }
-
-    #[test]
-    fn response_error() {
-        let resp = format_response(1, false, "EINVAL");
-        assert_eq!(resp, b"\x1b_Gi=1;EINVAL\x1b\\");
     }
 }
