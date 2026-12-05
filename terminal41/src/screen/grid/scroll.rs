@@ -141,7 +141,7 @@ fn shift_images_after_insert(
     count: usize,
 ) {
     for image in images.values_mut() {
-        if image.row >= row {
+        if image.relative_to.is_none() && image.row >= row {
             image.row += count;
         }
     }

@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -368,7 +369,7 @@ fn visible_physical_images(
     if !command_blocks_rendered_for_images(screen) {
         append_visible_physical_images(
             &mut visible,
-            screen.images.values(),
+            &screen.images,
             0,
             cell_height,
             viewport_top,
@@ -383,7 +384,7 @@ fn visible_physical_images(
     for block in &screen.scrollback_blocks {
         append_visible_physical_images(
             &mut visible,
-            block.images.values(),
+            &block.images,
             rendered_base,
             cell_height,
             viewport_top,
@@ -395,7 +396,7 @@ fn visible_physical_images(
     }
     append_visible_physical_images(
         &mut visible,
-        screen.images.values(),
+        &screen.images,
         rendered_base,
         cell_height,
         viewport_top,
@@ -407,9 +408,9 @@ fn visible_physical_images(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_visible_physical_images<'a>(
+fn append_visible_physical_images(
     visible: &mut Vec<VisibleImage>,
-    images: impl Iterator<Item = &'a PlacedImage>,
+    images: &BTreeMap<u64, PlacedImage>,
     rendered_base: usize,
     cell_height: u32,
     viewport_top: usize,
@@ -417,10 +418,13 @@ fn append_visible_physical_images<'a>(
     kitty_images: &image41::kitty::KittyImageStore,
     now: Instant,
 ) {
-    for img in images {
-        let rendered_row = rendered_base + img.row;
-        let img_bottom = rendered_row + img.rows_from_anchor(cell_height);
-        if rendered_row >= viewport_bottom || img_bottom <= viewport_top {
+    for img in images.values() {
+        let Some((row, col)) = crate::image::positioned_anchor(img, images, kitty_images) else {
+            continue;
+        };
+        let rendered_row = rendered_base as i64 + row;
+        let img_bottom = rendered_row + img.rows_from_anchor(cell_height) as i64;
+        if rendered_row >= viewport_bottom as i64 || img_bottom <= viewport_top as i64 {
             continue;
         }
         let (image, id, frame_index, next_frame_in) = match &img.image {
@@ -469,8 +473,8 @@ fn append_visible_physical_images<'a>(
             image,
             id,
             kitty_image_id: img.kitty_image_id,
-            screen_row: rendered_row as i32 - viewport_top as i32,
-            screen_col: img.col as i32,
+            screen_row: (rendered_row - viewport_top as i64) as i32,
+            screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             clip_cell: None,
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
@@ -992,10 +996,7 @@ pub(crate) fn track_scroll(
 ) {
     let newly_popped = screen.grid.total_popped.saturating_sub(popped_before);
     if newly_popped > 0 {
-        screen.images.retain(|_, img| img.row >= newly_popped);
-        for img in screen.images.values_mut() {
-            img.row -= newly_popped;
-        }
+        crate::image::rebase_images_after_front_trim(&mut screen.images, newly_popped);
         let min_abs = screen.grid.total_popped as u64;
         command_metas.retain(|&abs, _| abs >= min_abs);
     }
@@ -1093,6 +1094,7 @@ mod tests {
                 kitty_image_id: None,
                 is_kitty: false,
                 kitty_placement_id: None,
+                relative_to: None,
                 row,
                 col: 0,
                 display_width: 1,

@@ -124,6 +124,8 @@ pub struct PlacedImage {
     pub is_kitty: bool,
     /// Kitty protocol placement id, unique only together with `kitty_image_id`.
     pub kitty_placement_id: Option<u32>,
+    /// A physical parent, identified by its terminal-local placement ID.
+    pub relative_to: Option<RelativePlacement>,
     /// Absolute row index in `grid.rows` where the image top-left is placed.
     pub row: usize,
     /// Column position of the image top-left.
@@ -145,6 +147,144 @@ pub struct PlacedImage {
     /// Placement time for inline GIF/video playback. Kitty placements use the
     /// shared image clock instead.
     pub placed_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RelativePlacement {
+    pub(crate) parent: u64,
+    pub(crate) row_offset: i32,
+    pub(crate) col_offset: i32,
+}
+
+pub(crate) fn resolve_placement_anchor(
+    images: &BTreeMap<u64, PlacedImage>,
+    store: &image41::kitty::KittyImageStore,
+    relative: RelativePlacement,
+    replacing: Option<u64>,
+) -> Result<(i64, i64), &'static str> {
+    walk_parent_anchors(images, relative, replacing, |parent| {
+        kitty_placement_is_current(parent, store)
+    })
+}
+
+pub(crate) fn kitty_placement_is_current(
+    image: &PlacedImage,
+    store: &image41::kitty::KittyImageStore,
+) -> bool {
+    match image.image {
+        PlacedImageData::Kitty { generation, .. } => image
+            .kitty_image_id
+            .is_some_and(|id| store.image_generation(id) == generation),
+        PlacedImageData::Inline(_) => true,
+    }
+}
+
+const MAX_RELATIVE_PLACEMENT_DEPTH: usize = 16;
+
+fn walk_parent_anchors(
+    images: &BTreeMap<u64, PlacedImage>,
+    relative: RelativePlacement,
+    replacing: Option<u64>,
+    valid_parent: impl Fn(&PlacedImage) -> bool,
+) -> Result<(i64, i64), &'static str> {
+    let mut parent_id = relative.parent;
+    let mut row_offset = i64::from(relative.row_offset);
+    let mut col_offset = i64::from(relative.col_offset);
+    for _ in 0..MAX_RELATIVE_PLACEMENT_DEPTH {
+        if Some(parent_id) == replacing {
+            return Err("ECYCLE");
+        }
+        let parent = images.get(&parent_id).ok_or("ENOPARENT")?;
+        if !valid_parent(parent) {
+            return Err("ENOPARENT");
+        }
+        let Some(relative) = parent.relative_to else {
+            return Ok((
+                parent.row as i64 + row_offset,
+                i64::from(parent.col) + col_offset,
+            ));
+        };
+        parent_id = relative.parent;
+        row_offset += i64::from(relative.row_offset);
+        col_offset += i64::from(relative.col_offset);
+    }
+    Err("ETOODEEP")
+}
+
+pub(super) fn prune_missing_parents(images: &mut BTreeMap<u64, PlacedImage>) {
+    let removed: Vec<_> = images
+        .values()
+        .filter_map(|image| {
+            let relative = image.relative_to?;
+            walk_parent_anchors(images, relative, None, |_| true)
+                .is_err()
+                .then_some(image.id)
+        })
+        .collect();
+    for id in removed {
+        images.remove(&id);
+    }
+}
+
+pub(super) fn move_relative_descendants(
+    source: &mut BTreeMap<u64, PlacedImage>,
+    destination: &mut BTreeMap<u64, PlacedImage>,
+    parent: u64,
+) {
+    let descendants: Vec<_> = source
+        .values()
+        .filter_map(|image| {
+            let first_parent = image.relative_to?.parent;
+            std::iter::successors(Some(first_parent), |id| {
+                Some(source.get(id)?.relative_to?.parent)
+            })
+            .take(MAX_RELATIVE_PLACEMENT_DEPTH)
+            .any(|id| id == parent)
+            .then_some(image.id)
+        })
+        .collect();
+    for id in descendants {
+        if let Some(image) = source.remove(&id) {
+            destination.insert(id, image);
+        }
+    }
+}
+
+pub(crate) fn rebase_images_after_front_trim(
+    images: &mut BTreeMap<u64, PlacedImage>,
+    popped: usize,
+) {
+    retain_image_roots(images, |image| {
+        let Some(row) = image.row.checked_sub(popped) else {
+            return false;
+        };
+        image.row = row;
+        true
+    });
+}
+
+/// Grid edits act on absolute anchors. A relative placement survives whenever
+/// its root survives, even if the child's projected cell leaves the grid.
+fn retain_image_roots(
+    images: &mut BTreeMap<u64, PlacedImage>,
+    mut keep: impl FnMut(&mut PlacedImage) -> bool,
+) {
+    let count = images.len();
+    images.retain(|_, image| image.relative_to.is_some() || keep(image));
+    if images.len() != count {
+        prune_missing_parents(images);
+    }
+}
+
+pub(crate) fn positioned_anchor(
+    image: &PlacedImage,
+    images: &BTreeMap<u64, PlacedImage>,
+    store: &image41::kitty::KittyImageStore,
+) -> Option<(i64, i64)> {
+    match image.relative_to {
+        Some(relative) => resolve_placement_anchor(images, store, relative, None).ok(),
+        None => Some((image.row as i64, i64::from(image.col))),
+    }
 }
 
 impl PlacedImage {
@@ -337,7 +477,7 @@ fn remove_overlapping(
     col: u32,
     cell_height: u32,
 ) {
-    images.retain(|_, img| !overlaps(img, top_row, height_rows, col, cell_height));
+    images.retain(|_, img| img.is_kitty || !overlaps(img, top_row, height_rows, col, cell_height));
 }
 
 fn overlaps(
@@ -409,7 +549,7 @@ pub(super) fn shift_in_region(
     abs_bottom: usize,
     delta: i64,
 ) {
-    images.retain(|_, img| {
+    retain_image_roots(images, |img| {
         if img.row < abs_top || img.row > abs_bottom {
             return true;
         }
@@ -429,7 +569,7 @@ pub(super) fn clear_in_range(
     start: usize,
     end: usize,
 ) {
-    images.retain(|_, img| img.row < start || img.row >= end);
+    retain_image_roots(images, |img| img.row < start || img.row >= end);
 }
 
 /// Remove images whose anchor cell lies inside a cleared cell range.
@@ -474,7 +614,7 @@ pub(super) fn shift_anchored_cells_left(
 
     let count = count.min(right_col - left_col);
     let removed_until = left_col + count;
-    images.retain(|_, img| {
+    retain_image_roots(images, |img| {
         if img.row < top_row || img.row >= bottom_row {
             return true;
         }
@@ -506,7 +646,7 @@ pub(super) fn shift_anchored_cells_right(
 
     let count = count.min(right_col - left_col);
     let kept_until = right_col - count;
-    images.retain(|_, img| {
+    retain_image_roots(images, |img| {
         if img.row < top_row || img.row >= bottom_row {
             return true;
         }
@@ -538,7 +678,7 @@ pub(super) fn shift_anchored_cells_up(
 
     let count = count.min(bottom_row - top_row);
     let removed_until = top_row + count;
-    images.retain(|_, img| {
+    retain_image_roots(images, |img| {
         if img.row < top_row || img.row >= bottom_row {
             return true;
         }
@@ -570,7 +710,7 @@ pub(super) fn shift_anchored_cells_down(
 
     let count = count.min(bottom_row - top_row);
     let kept_until = bottom_row - count;
-    images.retain(|_, img| {
+    retain_image_roots(images, |img| {
         if img.row < top_row || img.row >= bottom_row {
             return true;
         }
@@ -597,6 +737,7 @@ pub(super) fn anchor_images(
 ) -> Vec<(u64, usize, usize)> {
     images
         .values()
+        .filter(|img| img.relative_to.is_none())
         .map(|img| {
             let lines_below = (img.row + 1..rows.len())
                 .filter(|&r| !rows[r].wrapped)
@@ -604,7 +745,7 @@ pub(super) fn anchor_images(
 
             let mut row_offset = 0;
             let mut r = img.row;
-            while r > 0 && rows[r].wrapped {
+            while r > 0 && rows.get(r).is_some_and(|row| row.wrapped) {
                 row_offset += 1;
                 r -= 1;
             }
@@ -650,6 +791,7 @@ pub(super) fn restore_images(
             }
         }
     }
+    prune_missing_parents(images);
 }
 
 #[cfg(test)]
@@ -711,6 +853,7 @@ mod tests {
                 kitty_image_id: None,
                 is_kitty: false,
                 kitty_placement_id: None,
+                relative_to: None,
                 row,
                 col,
                 display_width: 1,

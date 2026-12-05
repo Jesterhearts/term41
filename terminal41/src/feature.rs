@@ -162,10 +162,7 @@ pub(crate) fn apply_scrollback_limit(
     }
     let popped = popped_before - grid.rows.len();
     if popped > 0 {
-        screen.images.retain(|_, img| img.row >= popped);
-        for img in screen.images.values_mut() {
-            img.row -= popped;
-        }
+        crate::image::rebase_images_after_front_trim(&mut screen.images, popped);
     }
     screen::trim_scrollback_blocks(screen, viewport);
 }

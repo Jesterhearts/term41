@@ -325,6 +325,7 @@ pub fn place_sixel_image(
             kitty_image_id: None,
             is_kitty: false,
             kitty_placement_id: None,
+            relative_to: None,
             row,
             col: terminal.active.cursor.col,
             display_width,

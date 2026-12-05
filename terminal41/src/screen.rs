@@ -860,10 +860,12 @@ fn completed_block_images(
     images: &mut BTreeMap<u64, PlacedImage>,
     completed_rows: usize,
 ) -> BTreeMap<u64, PlacedImage> {
-    std::mem::take(images)
-        .into_iter()
-        .filter(|(_, image)| image.row < completed_rows)
-        .collect()
+    let mut completed = std::mem::take(images);
+    // A relative image belongs to its parent's block even if its offset draws
+    // it over the separator or a later block.
+    completed.retain(|_, image| image.relative_to.is_some() || image.row < completed_rows);
+    crate::image::prune_missing_parents(&mut completed);
+    completed
 }
 
 fn grid_content_rows_len(grid: &Grid) -> usize {
@@ -1463,10 +1465,7 @@ fn resize_scrolling_grid(
         grid.total_popped += popped;
 
         if popped > 0 {
-            images.retain(|_, img| img.row >= popped);
-            for img in images.values_mut() {
-                img.row -= popped;
-            }
+            crate::image::rebase_images_after_front_trim(images, popped);
         }
 
         let new_abs = old_abs.saturating_sub(popped);
@@ -2428,6 +2427,7 @@ mod integration_tests {
                 kitty_image_id: None,
                 is_kitty: false,
                 kitty_placement_id: None,
+                relative_to: None,
                 row: 3,
                 col: 0,
                 display_width: 1,
