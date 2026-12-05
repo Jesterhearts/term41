@@ -58,15 +58,11 @@ pub(super) fn rendered_row_ref(
     screen.grid.rows.get(local)
 }
 
-fn rendered_selection_point_at_viewport_row<'a>(
-    screen: &'a Screen,
-    viewport: &Viewport,
-    on_alt_screen: bool,
-    viewport_row: u32,
+fn rendered_selection_point(
+    screen: &Screen,
+    rendered_row: u64,
     col: u32,
-) -> Option<(SelectionPoint, &'a Row)> {
-    let rendered_row =
-        rendered_document_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
+) -> Option<(SelectionPoint, &Row)> {
     let row = rendered_row_ref(screen, rendered_row)?;
     let (row_offset, col) = row.text_hit(col);
     let rendered_row = rendered_row.checked_sub(u64::from(row_offset))?;
@@ -96,13 +92,18 @@ pub fn start_rendered_selection(
     if on_alt_screen {
         return start_selection(screen, viewport, col, viewport_row, mode);
     }
-    let (origin, row) = rendered_selection_point_at_viewport_row(
-        screen,
-        viewport,
-        on_alt_screen,
-        viewport_row,
-        col,
-    )?;
+    let row = rendered_document_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
+    start_document_selection(screen, row, col, mode)
+}
+
+/// Start a selection on a document row, including one shown as a pinned prompt.
+pub fn start_document_selection(
+    screen: &Screen,
+    rendered_row: u64,
+    col: u32,
+    mode: SelectionMode,
+) -> Option<Selection> {
+    let (origin, row) = rendered_selection_point(screen, rendered_row, col)?;
     let col = origin.col;
     let (anchor, head) = match mode {
         SelectionMode::Char => (origin, origin),
@@ -157,13 +158,21 @@ pub fn extend_rendered_selection(
     if !selection.rendered {
         return extend_selection(selection, screen, viewport, col, viewport_row);
     }
-    let (new_point, head_row) = rendered_selection_point_at_viewport_row(
-        screen,
-        viewport,
-        on_alt_screen,
-        viewport_row,
-        col,
-    )?;
+    let row = rendered_document_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
+    extend_document_selection(selection, screen, row, col)
+}
+
+/// Extend a rendered selection to a document row.
+pub fn extend_document_selection(
+    selection: &Selection,
+    screen: &Screen,
+    rendered_row: u64,
+    col: u32,
+) -> Option<Selection> {
+    if !selection.rendered {
+        return None;
+    }
+    let (new_point, head_row) = rendered_selection_point(screen, rendered_row, col)?;
     let col = new_point.col;
     let origin_row = rendered_row_ref(screen, selection.origin.row)?;
     let forward = (new_point.row, new_point.col) >= (selection.origin.row, selection.origin.col);

@@ -282,6 +282,15 @@ pub fn hyperlink_at<'a>(
         return None;
     }
     let row = visible_row(screen, viewport, screen_row)?;
+    hyperlink_in_row(row, hyperlinks, screen_col)
+}
+
+/// Find the hyperlink under a displayed column in a known row.
+pub fn hyperlink_in_row<'a>(
+    row: &Row,
+    hyperlinks: &'a HyperlinkRegistry,
+    screen_col: u32,
+) -> Option<&'a str> {
     let (_, col) = row.text_hit(screen_col);
     let id = row.links.get(col as usize).copied().flatten()?;
     hyperlinks.get(id)
