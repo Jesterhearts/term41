@@ -21,7 +21,7 @@ use crate::selection::search_state;
 use crate::view;
 
 /// Per-row snapshot of terminal state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowSnapshot {
     /// Row index in the rendered terminal surface. Visible terminal rows start
     /// at 0; a visible status line uses `viewport_rows`.
@@ -230,14 +230,27 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
 
     let mut rows = Vec::new();
     debug_span!("copying visible rows").in_scope(|| {
+        let mut blocks = crate::screen::completed_document_blocks(&terminal.active).peekable();
+        let mut active_base = terminal.active.rendered_row_base;
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
-            rows.push(snapshot_rendered_row(
-                terminal,
-                row,
-                rendered_terminal_rows,
-                generation,
-            ));
+            if terminal.on_alt_screen {
+                rows.push(snapshot_alternate_row(terminal, row, generation));
+                continue;
+            }
+            let document_row =
+                terminal.active.rendered_row_base + u64::from(rendered_view_top) + u64::from(row);
+            while let Some(&(base, block)) = blocks.peek() {
+                let next = base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;
+                if document_row < next {
+                    break;
+                }
+                active_base = next;
+                blocks.next();
+            }
+            let rendered =
+                rendered_row(terminal, document_row, active_base, blocks.peek().copied());
+            rows.push(snapshot_rendered_row(terminal, row, generation, rendered));
         }
     });
 
@@ -324,31 +337,35 @@ fn row_generation(
     snapshot.row_generations[idx]
 }
 
+fn snapshot_alternate_row(
+    terminal: &Terminal,
+    row: u32,
+    generation: u64,
+) -> RowSnapshot {
+    match visible_grid_row(terminal, row) {
+        Some(grid_row) => {
+            let base = terminal.viewport.top_index(terminal.active.grid.rows.len());
+            let absolute_row = (terminal.active.grid.total_popped + base) as u64 + u64::from(row);
+            snapshot_grid_row(
+                terminal,
+                row,
+                grid_row,
+                generation,
+                Some(absolute_row),
+                None,
+            )
+        }
+        None => blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation),
+    }
+}
+
 fn snapshot_rendered_row(
     terminal: &Terminal,
     row: u32,
-    terminal_rows: u32,
     generation: u64,
+    rendered: RenderedRow<'_>,
 ) -> RowSnapshot {
-    if terminal.on_alt_screen {
-        return match visible_grid_row(terminal, row) {
-            Some(grid_row) => {
-                let base = terminal.viewport.top_index(terminal.active.grid.rows.len());
-                let absolute_row =
-                    (terminal.active.grid.total_popped + base) as u64 + u64::from(row);
-                snapshot_grid_row(
-                    terminal,
-                    row,
-                    grid_row,
-                    generation,
-                    Some(absolute_row),
-                    None,
-                )
-            }
-            None => blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation),
-        };
-    }
-    match rendered_row(terminal, row, terminal_rows) {
+    match rendered {
         RenderedRow::Separator => {
             separator_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation)
         }
@@ -485,29 +502,23 @@ enum RenderedRow<'a> {
 
 fn rendered_row<'a>(
     terminal: &'a Terminal,
-    screen_row: u32,
-    terminal_rows: u32,
+    document_row: u64,
+    active_base: u64,
+    block: Option<(u64, &'a crate::screen::CommandBlock)>,
 ) -> RenderedRow<'a> {
-    let top = rendered_view_top(terminal, terminal_rows);
-    let mut idx = top + screen_row;
-    let mut active_base = terminal.active.rendered_row_base;
-    for (base, block) in crate::screen::completed_document_blocks(&terminal.active) {
-        let block_rows = crate::screen::command_block_rendered_rows_len(block) as u32;
-        if idx < block_rows {
+    if let Some((base, block)) = block {
+        let local = (document_row - base) as usize;
+        if local < crate::screen::command_block_rendered_rows_len(block) {
             return RenderedRow::History {
-                rendered_row: base + idx as u64,
-                grid_row: &block.grid.rows[idx as usize],
+                rendered_row: document_row,
+                grid_row: &block.grid.rows[local],
             };
         }
-        idx -= block_rows;
-        if idx == 0 {
-            return RenderedRow::Separator;
-        }
-        idx -= 1;
-        active_base = base + u64::from(block_rows) + 1;
+        return RenderedRow::Separator;
     }
-    let local = idx.min(terminal.active.grid.rows.len().saturating_sub(1) as u32);
-    let absolute_row = terminal.active.grid.total_popped as u64 + u64::from(local);
+    let local =
+        (document_row - active_base).min(terminal.active.grid.rows.len().saturating_sub(1) as u64);
+    let absolute_row = terminal.active.grid.total_popped as u64 + local;
     let rendered_row = active_base + absolute_row;
     RenderedRow::Active {
         rendered_row,
@@ -917,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_to_end_of_wrapped_row_drops_stale_continuations() {
+    fn clear_to_end_of_wrapped_row_preserves_following_rows() {
         let mut terminal = terminal();
         let mut processor = TerminalProcessor::new();
 
@@ -927,13 +938,12 @@ mod tests {
         assert_eq!(snapshot_row_text(&first.rows[1]), "fghij");
         assert_eq!(snapshot_row_text(&first.rows[2]), "k    ");
 
-        processor.process_bytes(&mut terminal, b"\x1b[2A\rbcdefghijk\x1b[K");
+        processor.process_bytes(&mut terminal, b"\x1b[1;3H\x1b[K");
         let snap = snapshot_terminal(&mut terminal);
 
-        assert!(snap.reset_cached_rows);
-        assert_eq!(snapshot_row_text(&snap.rows[0]), "bcdef");
-        assert_eq!(snapshot_row_text(&snap.rows[1]), "ghij ");
-        assert_ne!(snap.rows[1].generation, first.rows[1].generation);
+        assert_eq!(snapshot_row_text(&snap.rows[0]), "ab   ");
+        assert_eq!(snapshot_row_text(&snap.rows[1]), "fghij");
+        assert_eq!(snapshot_row_text(&snap.rows[2]), "k    ");
     }
 
     #[test]

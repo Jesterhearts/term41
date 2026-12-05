@@ -73,25 +73,6 @@ fn clear_row_range_selective(
     );
 }
 
-fn clear_wrapped_continuation_rows(
-    grid: &mut Grid,
-    images: &mut BTreeMap<u64, PlacedImage>,
-    first: usize,
-    cols: usize,
-) {
-    let mut row = first;
-    while row < grid.rows.len() {
-        let continued = grid.rows[row].wrapped;
-        clear_row(grid, row);
-        reset_row_after_full_clear(&mut grid.rows[row]);
-        clear_anchored_cells(images, row, row + 1, 0, cols);
-        row += 1;
-        if !continued {
-            break;
-        }
-    }
-}
-
 pub(crate) fn erase_in_display(
     grid: &mut Grid,
     cursor: &Cursor,
@@ -229,7 +210,6 @@ pub(crate) fn erase_in_line(
             if grid.rows[active].wrapped {
                 grid.rows[active].wrapped = false;
                 grid.rows[active].wrap_end = None;
-                clear_wrapped_continuation_rows(grid, images, active + 1, cols);
             }
         }
         1 => {
@@ -239,17 +219,13 @@ pub(crate) fn erase_in_line(
             if end == cols && grid.rows[active].wrapped {
                 grid.rows[active].wrapped = false;
                 grid.rows[active].wrap_end = None;
-                clear_wrapped_continuation_rows(grid, images, active + 1, cols);
             }
         }
         2 => {
-            let had_wrapped_continuation = grid.rows[active].wrapped;
             clear_row(grid, active);
             grid.rows[active].wrapped = false;
+            grid.rows[active].wrap_end = None;
             clear_anchored_cells(images, active, active + 1, 0, cols);
-            if had_wrapped_continuation {
-                clear_wrapped_continuation_rows(grid, images, active + 1, cols);
-            }
         }
         _ => {}
     }

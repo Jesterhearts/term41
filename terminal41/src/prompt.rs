@@ -182,9 +182,17 @@ pub struct CommandBlockDocument {
 
 struct RenderedRowInfo<'a> {
     row: &'a crate::Row,
-    rendered_row: u64,
-    block_end: u64,
-    active_local: Option<usize>,
+    rows: &'a std::collections::VecDeque<crate::Row>,
+    local: usize,
+    len: usize,
+}
+
+impl<'a> RenderedRowInfo<'a> {
+    fn following_rows(
+        &self
+    ) -> impl DoubleEndedIterator<Item = &'a crate::Row> + ExactSizeIterator {
+        self.rows.range(self.local..self.len)
+    }
 }
 
 /// Find the nearest prompt marker at or above a viewport row in the rendered
@@ -196,31 +204,53 @@ pub fn find_prompt_ref_for_screen_row(
 ) -> Option<PromptRef> {
     let start =
         selection::rendered_document_row_at_viewport_row(screen, viewport, false, screen_row)?;
-    // Walk only rows the screen still holds. Document numbering leaves two
-    // gaps -- everything below `rendered_row_base` was evicted, and the active
-    // block's numbering skips the rows its grid has recycled -- and both grow
-    // without bound over a session, so scanning down from `start` one row at a
-    // time would spend most of its time on rows that cannot exist.
-    document_row_runs(screen)
-        .into_iter()
-        .flat_map(|run| run.start..run.end.min(start.saturating_add(1)))
-        .rev()
-        .find_map(|rendered_row| {
-            let info = rendered_row_info(screen, rendered_row)?;
-            info.row
-                .prompt_start
-                .then(|| prompt_ref_for_rendered_row(screen, info))
-        })
+    let active_base = screen::active_block_document_base(screen);
+    if let Some(prompt) = prompts_in_rows(
+        active_base,
+        &screen.grid.rows,
+        screen::active_block_rendered_rows_len(screen),
+        Some(screen.grid.total_popped as u64),
+        start,
+    )
+    .next_back()
+    {
+        return Some(prompt);
+    }
+    let blocks: Vec<_> = screen::completed_document_blocks(screen)
+        .take_while(|(base, _)| *base <= start)
+        .collect();
+    blocks.into_iter().rev().find_map(|(base, block)| {
+        prompts_in_rows(
+            base,
+            &block.grid.rows,
+            screen::command_block_rendered_rows_len(block),
+            None,
+            start,
+        )
+        .next_back()
+    })
 }
 
-/// The two disjoint runs of document rows a screen currently holds: the
-/// retained completed blocks, then the active block.
-fn document_row_runs(screen: &Screen) -> [std::ops::Range<u64>; 2] {
-    let completed_base = screen.rendered_row_base;
-    let completed_end = completed_base + screen::completed_block_rendered_rows_len(screen);
-    let active_base = screen::active_block_document_base(screen);
-    let active_end = active_base + screen::active_block_rendered_rows_len(screen) as u64;
-    [completed_base..completed_end, active_base..active_end]
+fn prompts_in_rows(
+    base: u64,
+    rows: &std::collections::VecDeque<crate::Row>,
+    len: usize,
+    active_abs_base: Option<u64>,
+    through: u64,
+) -> impl DoubleEndedIterator<Item = PromptRef> + '_ {
+    let visible = through
+        .checked_sub(base)
+        .map_or(0, |offset| offset.saturating_add(1));
+    let len = visible.min(len as u64) as usize;
+    rows.iter()
+        .take(len)
+        .enumerate()
+        .filter_map(move |(local, row)| {
+            row.prompt_start.then(|| PromptRef {
+                rendered_row: base + local as u64,
+                active_abs_row: active_abs_base.map(|abs| abs + local as u64),
+            })
+        })
 }
 
 /// Return the absolute row where the command block ends.
@@ -400,9 +430,9 @@ fn rendered_row_info(
             let local = rendered_row.checked_sub(base)?;
             return Some(RenderedRowInfo {
                 row: &block.grid.rows[local as usize],
-                rendered_row,
-                block_end: base + block_rows,
-                active_local: None,
+                rows: &block.grid.rows,
+                local: local as usize,
+                len: block_rows as usize,
             });
         }
         base += block_rows;
@@ -412,7 +442,7 @@ fn rendered_row_info(
         base += 1;
     }
 
-    let active_base = screen::active_block_document_base(screen);
+    let active_base = base + screen.grid.total_popped as u64;
     let local = rendered_row.checked_sub(active_base)? as usize;
     let active_rows = screen::active_block_rendered_rows_len(screen);
     if local >= active_rows {
@@ -420,9 +450,9 @@ fn rendered_row_info(
     }
     Some(RenderedRowInfo {
         row: &screen.grid.rows[local],
-        rendered_row,
-        block_end: active_base + active_rows as u64,
-        active_local: Some(local),
+        rows: &screen.grid.rows,
+        local,
+        len: active_rows,
     })
 }
 
@@ -442,28 +472,15 @@ fn prompt_ref_for_active_abs(
     })
 }
 
-fn prompt_ref_for_rendered_row(
-    screen: &Screen,
-    info: RenderedRowInfo<'_>,
-) -> PromptRef {
-    PromptRef {
-        rendered_row: info.rendered_row,
-        active_abs_row: info
-            .active_local
-            .map(|local| (screen.grid.total_popped + local) as u64),
-    }
-}
-
 fn rendered_output_start_point(
     prompt: PromptRef,
     screen: &Screen,
 ) -> Option<TextPoint> {
     let info = rendered_row_info(screen, prompt.rendered_row)?;
-    for rendered_row in prompt.rendered_row..info.block_end {
-        let row = rendered_row_info(screen, rendered_row)?.row;
+    for (offset, row) in info.following_rows().enumerate() {
         if row.output_start {
             return Some(TextPoint {
-                row: rendered_row,
+                row: prompt.rendered_row + offset as u64,
                 col: row
                     .output_start_col
                     .unwrap_or_else(|| first_content_col(row)),
@@ -478,11 +495,10 @@ fn rendered_command_start_point(
     screen: &Screen,
 ) -> Option<TextPoint> {
     let info = rendered_row_info(screen, prompt.rendered_row)?;
-    for rendered_row in prompt.rendered_row..info.block_end {
-        let row = rendered_row_info(screen, rendered_row)?.row;
+    for (offset, row) in info.following_rows().enumerate() {
         if let Some(col) = valid_command_start_col(row) {
             return Some(TextPoint {
-                row: rendered_row,
+                row: prompt.rendered_row + offset as u64,
                 col,
             });
         }
@@ -516,17 +532,13 @@ fn rendered_block_text_end(
     screen: &Screen,
 ) -> Option<u64> {
     let info = rendered_row_info(screen, prompt.rendered_row)?;
-    let mut end = info.block_end;
-    while end > prompt.rendered_row + 1 {
-        let Some(row) = rendered_row_info(screen, end - 1).map(|info| info.row) else {
-            break;
-        };
-        if row.content_len() > 0 {
-            break;
-        }
-        end -= 1;
-    }
-    Some(end)
+    let trailing_empty = info
+        .following_rows()
+        .skip(1)
+        .rev()
+        .take_while(|row| row.content_len() == 0)
+        .count();
+    Some(prompt.rendered_row + (info.len - info.local - trailing_empty) as u64)
 }
 
 fn rendered_command_text_range(
@@ -888,18 +900,23 @@ pub fn next_command_block_after(
 }
 
 fn command_block_prompts(screen: &Screen) -> Vec<PromptRef> {
-    // The completed blocks and the active block are two disjoint runs of
-    // document rows: the active block's numbering skips ahead by the rows its
-    // grid has recycled, so walking a single 0..len range would miss it.
-    document_row_runs(screen)
-        .into_iter()
-        .flatten()
-        .filter_map(|rendered_row| {
-            let info = rendered_row_info(screen, rendered_row)?;
-            info.row
-                .prompt_start
-                .then(|| prompt_ref_for_rendered_row(screen, info))
+    screen::completed_document_blocks(screen)
+        .flat_map(|(base, block)| {
+            prompts_in_rows(
+                base,
+                &block.grid.rows,
+                screen::command_block_rendered_rows_len(block),
+                None,
+                u64::MAX,
+            )
         })
+        .chain(prompts_in_rows(
+            screen::active_block_document_base(screen),
+            &screen.grid.rows,
+            screen::active_block_rendered_rows_len(screen),
+            Some(screen.grid.total_popped as u64),
+            u64::MAX,
+        ))
         .collect()
 }
 
