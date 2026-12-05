@@ -264,6 +264,14 @@ impl Pty {
             .as_ref()
             .and_then(hooks41::InstalledHooks::prompt_token)
     }
+
+    pub fn hooked_shell(&self) -> Option<hooks41::Shell> {
+        let hooks = self._hooks.as_ref()?;
+        match hooks41::detect_shell_path(Some(&hooks.command().program)) {
+            hooks41::ShellDetection::Supported { shell, .. } => Some(shell),
+            _ => None,
+        }
+    }
 }
 
 fn pty_size(
