@@ -1,0 +1,23 @@
+[package]
+name    = "image41-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[[bin]]
+bench = false
+doc   = false
+name  = "image_protocols"
+path  = "fuzz_targets/image_protocols.rs"
+test  = false
+
+[dependencies]
+image41       = { path = ".." }
+libfuzzer-sys = "0.4.12"
+vtepp         = { path = "../../vtepp" }
