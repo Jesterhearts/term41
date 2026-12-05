@@ -320,3 +320,22 @@ pub fn drcs_geometry_class(snap: &TermSnapshot) -> Option<font41::DrcsGeometryCl
         (81.., 37..) => Some(font41::DrcsGeometryClass::Col132Line48),
     }
 }
+pub fn chrome_cells(
+    text: &str,
+    limit: usize,
+) -> Vec<SmolStr> {
+    let mut cells = Vec::new();
+    for grapheme in text.graphemes(true) {
+        let width = chrome_grapheme_width(grapheme);
+        if width > limit - cells.len() {
+            break;
+        }
+        cells.push(SmolStr::new(grapheme));
+        cells.resize(cells.len() + width - 1, SmolStr::default());
+    }
+    cells
+}
+
+pub(crate) fn chrome_grapheme_width(grapheme: &str) -> usize {
+    terminal41::sized_grapheme_width(grapheme).max(1)
+}

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use config41::ColorPalette;
 use font41::FontSystem;
@@ -21,7 +22,7 @@ use super::paint_card_spans;
 
 pub(super) struct OverlayPainter<'a> {
     pub font_system: &'a mut FontSystem,
-    pub glyph_cache: &'a mut HashMap<StartupGlyphKey, RasterizedGlyph>,
+    pub glyph_cache: &'a mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     pub buffer: &'a mut [u32],
     pub width: usize,
     pub height: usize,

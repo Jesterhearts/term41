@@ -646,23 +646,26 @@ impl RenderHost {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let cursor = tab.snapshot_output.lock().read().cursor;
-        let Some(cursor) = cursor else {
-            return;
-        };
-
         let gutter_px = if self.config.gutter {
             compute_gutter_width(self.font_system.cell_width)
         } else {
             0
         };
-        let new_area = ime_cursor_rect(
-            &self.font_system,
-            gutter_px,
-            self.tab_bar_visible(),
-            self.window_size.1,
-            cursor,
-        );
+        let new_area = {
+            let mut output = tab.snapshot_output.lock();
+            let snap = output.read();
+            let Some(cursor) = snap.cursor else {
+                return;
+            };
+            ime_cursor_rect(
+                &self.font_system,
+                gutter_px,
+                self.tab_bar_visible(),
+                self.window_size.1,
+                cursor,
+                snap,
+            )
+        };
         if self.ime_cursor_area == Some(new_area) {
             return;
         }

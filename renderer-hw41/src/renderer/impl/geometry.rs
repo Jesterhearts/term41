@@ -61,6 +61,7 @@ pub(super) fn push_fg_quad(
 pub(super) struct RowGeometry {
     pub(super) bg: BgGeometry,
     pub(super) fg: FgGeometry,
+    pub(super) incomplete_glyphs: bool,
 }
 
 pub(super) struct LayerRect {

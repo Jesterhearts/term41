@@ -122,7 +122,7 @@ pub struct StartupPresenter {
     surface: Surface<Arc<Window>, Arc<Window>>,
     font_system: FontSystem,
     app_started: Instant,
-    glyph_cache: HashMap<StartupGlyphKey, RasterizedGlyph>,
+    glyph_cache: HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     drcs_glyphs: Option<font41::DrcsGlyphMap>,
     gutter_enabled: bool,
     background: Option<CachedBackground>,
@@ -697,6 +697,15 @@ impl TerminalFrameCache {
             self.row_generations = vec![u64::MAX; total_rows];
         }
 
+        for (idx, row) in self.rows.iter_mut().enumerate() {
+            if self.row_generations[idx] == u64::MAX
+                && (row.fg.first() != Some(&snap.palette.fg)
+                    || row.bg.first() != Some(&snap.palette.bg))
+            {
+                *row = blank_startup_row(idx as u32, snap.viewport_cols, &snap.palette);
+            }
+        }
+
         for row in &snap.rows {
             let idx = row.screen_row as usize;
             if idx >= self.rows.len() {
@@ -710,6 +719,8 @@ impl TerminalFrameCache {
                 .row_generations
                 .get(idx)
                 .is_some_and(|generation| *generation == row.generation)
+                && self.rows[idx].sticky_prompt == row.sticky_prompt
+                && (!row.sticky_prompt || self.rows[idx] == *row)
             {
                 continue;
             }
@@ -1583,14 +1594,15 @@ fn paint_gutter_markers(
 }
 
 fn cached_glyph(
-    cache: &mut HashMap<StartupGlyphKey, RasterizedGlyph>,
+    cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     font_system: &FontSystem,
     font_index: usize,
     glyph_id: u16,
     cells_wide: u8,
     synthetic_bold: bool,
     drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
-) -> RasterizedGlyph {
+) -> Arc<RasterizedGlyph> {
+    let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
     let synthetic_bold = synthetic_bold && font_system.font_is_color(font_index);
     let key = (
         font_index,
@@ -1612,7 +1624,13 @@ fn cached_glyph(
     if synthetic_bold {
         dilate_alpha(&mut glyph);
     }
-    cache.insert(key, glyph.clone());
+    let glyph = Arc::new(glyph);
+    if glyph.bitmap.len() <= 64 * 1024 {
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, glyph.clone());
+    }
     glyph
 }
 

@@ -29,14 +29,13 @@ pub(super) struct RowRenderKey {
     pub(super) total_rows: u32,
     pub(super) drcs_generation: usize,
     pub(super) font_generation: u64,
-    pub(super) glyph_atlas_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RowLayoutKey {
     pub(super) cell_w: u32,
     pub(super) cell_h: u32,
-    pub(super) baseline: u32,
+    pub(super) baseline_bits: u32,
     pub(super) gutter_px: u32,
     pub(super) tab_bar_h: u32,
     pub(super) terminal_y_offset: u32,

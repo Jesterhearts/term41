@@ -122,12 +122,14 @@ pub fn ime_cursor_rect(
     tab_bar_visible: bool,
     window_height: u32,
     cursor: (u32, u32),
+    snap: &TermSnapshot,
 ) -> (f32, f32, f32, f32) {
-    let layout = FrameLayout::new(fonts, gutter, tab_bar_visible, window_height);
+    let mut layout = FrameLayout::new(fonts, gutter, tab_bar_visible, window_height);
+    apply_terminal_layout_offsets(&mut layout, snap);
     let (row, col) = cursor;
     (
         col as f32 * layout.cell_w + layout.gutter_px,
-        row as f32 * layout.cell_h + layout.tab_bar_h,
+        snapshot_row_y(row, snap, &layout),
         layout.cell_w,
         layout.cell_h,
     )
@@ -205,34 +207,8 @@ pub fn terminal_block_y_offset_rows(
         .filter(|row| snap.status_line_row != Some(row.screen_row))
         .filter(|row| row.screen_row < snap.viewport_rows)
         .count();
-    if terminal_row_count >= snap.viewport_rows as usize {
-        return 0;
-    }
-    let row_content = rows
-        .iter()
-        .filter(|row| snap.status_line_row != Some(row.screen_row))
-        .filter(|row| row.screen_row < snap.viewport_rows)
-        .filter(|row| row_has_rendered_content(row))
-        .map(|row| row.screen_row + 1)
-        .max()
-        .unwrap_or(0);
-    let cursor_content = snap.cursor.map_or(
-        0,
-        |(row, _)| {
-            if row < snap.viewport_rows { row + 1 } else { 0 }
-        },
-    );
-    let content_rows = row_content.max(cursor_content);
-    if content_rows == 0 {
-        return 0;
-    }
-    snap.viewport_rows.saturating_sub(content_rows)
-}
-
-fn row_has_rendered_content(row: &RowSnapshot) -> bool {
-    row.block_separator
-        || row.cells.iter().any(|cell| cell != " ")
-        || row.has_link.iter().any(|&v| v)
+    snap.viewport_rows
+        .saturating_sub(terminal_row_count.max(1) as u32)
 }
 
 pub fn visible_command_editor<'a>(
@@ -319,17 +295,23 @@ pub fn truncate_command_label(
     text: &str,
     max_cells: usize,
 ) -> String {
-    let mut output = String::new();
     let mut cells = 0;
-    for grapheme in text.graphemes(true) {
-        let width = unicode_width::UnicodeWidthStr::width(grapheme);
+    let mut ellipsis_at = 0;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let width = crate::text::chrome_grapheme_width(grapheme);
         if grapheme.contains(['\n', '\r']) || cells + width > max_cells {
-            break;
+            return if max_cells == 0 {
+                String::new()
+            } else {
+                format!("{}\u{2026}", &text[..ellipsis_at])
+            };
         }
-        output.push_str(grapheme);
         cells += width;
+        if cells < max_cells {
+            ellipsis_at = offset + grapheme.len();
+        }
     }
-    output
+    text.to_owned()
 }
 
 pub fn command_cursor_shape(

@@ -1,9 +1,21 @@
-use unicode_segmentation::UnicodeSegmentation;
-
 use super::Overlay;
 use crate::HistoryDeletionView;
 use crate::card::CardStyle;
 use crate::layout::FrameLayout;
+use crate::layout::truncate_command_label;
+
+pub fn history_deletion_visible_rows(
+    surface_h: f32,
+    tab_bar_h: f32,
+    cell_h: f32,
+) -> usize {
+    let panel_y = tab_bar_h + 3.0 * cell_h;
+    if panel_y >= surface_h {
+        return 0;
+    }
+    let available_rows = ((surface_h - panel_y) / cell_h).floor() as usize;
+    available_rows.saturating_sub(6).max(1)
+}
 
 pub fn history_deletion(
     history_view: &HistoryDeletionView,
@@ -18,15 +30,12 @@ pub fn history_deletion(
     let panel_w = width_cells as f32 * layout.cell_w;
     let panel_x = ((surface_w - panel_w) * 0.5).floor().max(0.0);
     let panel_y = layout.tab_bar_h + 3.0 * layout.cell_h;
-    if panel_y >= surface_h {
+    let row_capacity = history_deletion_visible_rows(surface_h, layout.tab_bar_h, layout.cell_h);
+    if row_capacity == 0 {
         return overlay;
     }
 
-    let available_rows = ((surface_h - panel_y) / layout.cell_h).floor().max(1.0) as usize;
-    let visible_rows = history_view
-        .rows
-        .len()
-        .min(available_rows.saturating_sub(6).max(1));
+    let visible_rows = history_view.rows.len().min(row_capacity);
     let first_row = history_view
         .scroll
         .min(history_view.rows.len().saturating_sub(visible_rows));
@@ -58,18 +67,14 @@ pub fn history_deletion(
         panel_y,
         hint_fg,
     );
-    let query: String = history_view
-        .query
-        .graphemes(true)
-        .take(text_cells)
-        .collect();
+    let query = truncate_command_label(&history_view.query, text_cells);
     overlay.label(
         &query,
         panel_x + layout.cell_w,
         panel_y + layout.cell_h,
         text_fg,
     );
-    let query_cells = history_view.query.graphemes(true).count().min(text_cells);
+    let query_cells = crate::text::chrome_cells(&query, text_cells).len();
     overlay.rect(
         (
             panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
@@ -79,11 +84,10 @@ pub fn history_deletion(
         ),
         text_fg,
     );
-    let instructions: String = "Type to filter. Enter deletes displayed entries. Empty input or \
-                                Escape cancels."
-        .graphemes(true)
-        .take(text_cells)
-        .collect();
+    let instructions = truncate_command_label(
+        "Type to filter. Enter reviews deletion. Escape cancels.",
+        text_cells,
+    );
     overlay.label(
         &instructions,
         panel_x + layout.cell_w,
@@ -115,8 +119,8 @@ pub fn history_deletion(
         );
         let command_cells = text_cells.saturating_mul(2) / 3;
         let cwd_cells = text_cells.saturating_sub(command_cells + 1);
-        let command: String = entry.command.graphemes(true).take(command_cells).collect();
-        let cwd: String = entry.cwd.graphemes(true).take(cwd_cells).collect();
+        let command = truncate_command_label(&entry.command, command_cells);
+        let cwd = truncate_command_label(&entry.cwd, cwd_cells);
         overlay.label(&command, panel_x + layout.cell_w, row_y, text_fg);
         overlay.label(
             &cwd,

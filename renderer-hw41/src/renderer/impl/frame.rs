@@ -118,6 +118,16 @@ pub(super) fn apply_terminal_snapshot_rows(
         renderer.terminal_layer.needs_full_repaint = true;
     }
 
+    for (idx, row) in renderer.terminal_rows.iter_mut().enumerate() {
+        if renderer.terminal_row_generations[idx] == u64::MAX
+            && (row.fg.first() != Some(&snap.palette.fg)
+                || row.bg.first() != Some(&snap.palette.bg))
+        {
+            *row = blank_cached_row(idx as u32, snap.viewport_cols, &snap.palette);
+            invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, idx);
+        }
+    }
+
     for row in &snap.rows {
         let idx = row.screen_row as usize;
         if idx >= renderer.terminal_rows.len() {
@@ -132,6 +142,8 @@ pub(super) fn apply_terminal_snapshot_rows(
             .terminal_row_generations
             .get(idx)
             .is_some_and(|generation| *generation == row.generation)
+            && renderer.terminal_rows[idx].sticky_prompt == row.sticky_prompt
+            && (!row.sticky_prompt || renderer.terminal_rows[idx] == *row)
         {
             continue;
         }
@@ -497,7 +509,8 @@ pub(super) fn build_render_geometry(
                 .row_geometry_cache
                 .resize_with(row as usize + 1, || None);
         }
-        renderer.row_geometry_cache[row as usize] = Some(CachedRowKey { key: cache_key });
+        renderer.row_geometry_cache[row as usize] =
+            (!row_geometry.incomplete_glyphs).then_some(CachedRowKey { key: cache_key });
     }
     renderer.text_blink_deadline =
         next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
@@ -706,7 +719,7 @@ pub(super) fn row_render_key(
         layout: RowLayoutKey {
             cell_w: layout.cell_w.to_bits(),
             cell_h: layout.cell_h.to_bits(),
-            baseline: layout.baseline.to_bits(),
+            baseline_bits: layout.baseline.to_bits(),
             gutter_px: layout.gutter_px.to_bits(),
             tab_bar_h: layout.tab_bar_h.to_bits(),
             terminal_y_offset: layout.terminal_y_offset.to_bits(),
@@ -726,7 +739,6 @@ pub(super) fn row_render_key(
         total_rows: snap.total_rows,
         drcs_generation: Arc::as_ptr(&snap.drcs_glyphs) as usize,
         font_generation,
-        glyph_atlas_generation: renderer.glyph_atlas.generation(),
     }
 }
 
@@ -954,7 +966,10 @@ pub(super) fn append_row_glyphs(
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
         ) {
             Some(e) => e,
-            None => continue,
+            None => {
+                geometry.incomplete_glyphs = true;
+                continue;
+            }
         };
         if slot.is_empty() {
             continue;

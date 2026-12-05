@@ -97,7 +97,6 @@ pub fn apply_sticky_prompt(
         snap.rows.push(row);
         snap.rows.sort_by_key(|row| row.screen_row);
     }
-    snap.reset_cached_rows = true;
 }
 
 #[cfg(test)]

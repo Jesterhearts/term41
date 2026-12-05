@@ -9,6 +9,7 @@ pub use command_palette::command_palette;
 pub use command_palette::command_palette_row_at;
 pub use history_confirmation::history_confirmation_modal;
 pub use history_deletion::history_deletion;
+pub use history_deletion::history_deletion_visible_rows;
 use palette::Srgb;
 pub use permission_modal::permission_modal;
 pub use recording_popup::recording_popup;
@@ -74,10 +75,7 @@ impl Overlay {
         y: f32,
         color: Srgb<u8>,
     ) {
-        let cells = text
-            .chars()
-            .map(|c| SmolStr::new_inline(c.encode_utf8(&mut [0; 4])))
-            .collect();
+        let cells = crate::text::chrome_cells(text, usize::MAX);
         self.labels.push(Label {
             cells,
             x,
@@ -95,7 +93,11 @@ impl Overlay {
         layout: &FrameLayout,
         color: Srgb<u8>,
     ) {
-        let text_width = text.chars().count() as f32 * layout.cell_w;
+        let text_width: usize = text
+            .graphemes(true)
+            .map(crate::text::chrome_grapheme_width)
+            .sum();
+        let text_width = text_width as f32 * layout.cell_w;
         let x = panel.0 + (panel.2 - text_width) * 0.5;
         self.label(text, x, y, color);
     }
@@ -122,12 +124,13 @@ pub fn search_bar(
         count => format!("  ({}/{count})", search.active_idx + 1),
     };
     let text = format!("Find: {}{counter}", search.query);
-    let cells = text
+    let cells = crate::text::chrome_cells(&text, cols as usize);
+    let query_width: usize = search
+        .query
         .graphemes(true)
-        .take(cols as usize)
-        .map(SmolStr::new)
-        .collect();
-    let caret_col = (6 + search.query.chars().count() as u32).min(cols - 1);
+        .map(crate::text::chrome_grapheme_width)
+        .sum();
+    let caret_col = (6 + query_width as u32).min(cols - 1);
     let y = (rows - 1) as f32 * layout.cell_h + layout.tab_bar_h;
     let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
@@ -159,18 +162,16 @@ pub fn preedit(
     let Some((row, col)) = snap.cursor else {
         return overlay;
     };
-    let cells: Vec<_> = preedit
-        .text
-        .graphemes(true)
-        .take(snap.viewport_cols.saturating_sub(col) as usize)
-        .map(SmolStr::new)
-        .collect();
+    let cells = crate::text::chrome_cells(
+        &preedit.text,
+        snap.viewport_cols.saturating_sub(col) as usize,
+    );
     if cells.is_empty() {
         return overlay;
     }
 
     let x = col as f32 * layout.cell_w + layout.gutter_px;
-    let y = row as f32 * layout.cell_h + layout.tab_bar_h;
+    let y = crate::layout::snapshot_row_y(row, snap, layout);
     let width = cells.len() as f32 * layout.cell_w;
     let bottom = y + layout.cell_h;
     let underline = Srgb::new(180, 180, 220);
@@ -210,10 +211,12 @@ fn preedit_grapheme_range(
     visible: usize,
 ) -> (usize, usize) {
     let grapheme_at = |byte| {
-        text.grapheme_indices(true)
-            .take(visible)
+        let width: usize = text
+            .grapheme_indices(true)
             .take_while(|(index, _)| *index < byte)
-            .count()
+            .map(|(_, grapheme)| crate::text::chrome_grapheme_width(grapheme))
+            .sum();
+        width.min(visible)
     };
     let start = grapheme_at(start);
     (start, grapheme_at(end).max(start))
@@ -228,7 +231,7 @@ mod tests {
         assert_eq!(preedit_grapheme_range("hello", 1, 4, 5), (1, 4));
         assert_eq!(preedit_grapheme_range("hi", 0, 2, 2), (0, 2));
         assert_eq!(preedit_grapheme_range("abcde", 0, 5, 3), (0, 3));
-        assert_eq!(preedit_grapheme_range("あいう", 3, 6, 2), (1, 2));
+        assert_eq!(preedit_grapheme_range("あいう", 3, 6, 4), (2, 4));
         assert_eq!(preedit_grapheme_range("e\u{301}x", 3, 4, 2), (1, 2));
     }
 }

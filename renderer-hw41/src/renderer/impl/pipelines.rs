@@ -4,8 +4,6 @@ use super::BgVertex;
 use super::FgVertex;
 use super::IMAGE_DEPTH_FORMAT;
 use super::ImageVertex;
-#[cfg(feature = "vulkan")]
-use super::pipeline_cache_path;
 use crate::renderer::background::BgImageVertex;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::image_atlas::ImageAtlas;
@@ -22,7 +20,7 @@ pub(super) struct LayerPipeline(pub(super) wgpu::RenderPipeline);
 pub(super) fn build_pipeline_for_format(
     format: TextureFormat,
     device: &wgpu::Device,
-    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache: Option<(wgpu::PipelineCache, std::path::PathBuf)>,
     screen_size_layout: &wgpu::BindGroupLayout,
     bg_image_layout: &wgpu::BindGroupLayout,
     glyph_atlas: &GlyphAtlas,
@@ -36,6 +34,7 @@ pub(super) fn build_pipeline_for_format(
 ) {
     // ---- Shaders ----
     let create_pipelines = tracing::debug_span!("create_pipelines").entered();
+    let cache = pipeline_cache.as_ref().map(|(cache, _)| cache);
     let bg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("bg_shader"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/bg.wgsl").into()),
@@ -95,7 +94,7 @@ pub(super) fn build_pipeline_for_format(
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
+            cache,
         })
     };
     // Terminal cells replace the layer's pixels, including window opacity.
@@ -153,7 +152,7 @@ pub(super) fn build_pipeline_for_format(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
+        cache,
     });
 
     // ---- Image pipeline ----
@@ -206,7 +205,7 @@ pub(super) fn build_pipeline_for_format(
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
+        cache,
     });
 
     // ---- Layer composite pipeline ----
@@ -253,7 +252,7 @@ pub(super) fn build_pipeline_for_format(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
+        cache,
     });
 
     // ---- Background image pipeline ----
@@ -304,16 +303,15 @@ pub(super) fn build_pipeline_for_format(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
+        cache,
     });
 
     drop(create_pipelines);
 
     #[cfg(feature = "vulkan")]
     std::thread::spawn(move || {
-        if let Some(cache) = pipeline_cache
+        if let Some((cache, path)) = pipeline_cache
             && let Some(data) = cache.get_data()
-            && let Some(path) = pipeline_cache_path(format)
         {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);

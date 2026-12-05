@@ -170,15 +170,26 @@ impl GlyphAtlas {
             self.frame_pins.is_empty(),
             "previous glyph frame was not submitted"
         );
-        if self.font_generation != font_generation
-            || self.drcs_glyphs.as_ref().is_none_or(|previous| {
-                !Arc::ptr_eq(previous, glyphs) && !(previous.is_empty() && glyphs.is_empty())
-            })
-        {
+        if self.font_generation != font_generation {
             self.clear();
             self.font_generation = font_generation;
-            self.drcs_glyphs = Some(glyphs.clone());
+        } else if self.drcs_glyphs.as_ref().is_none_or(|previous| {
+            !(Arc::ptr_eq(previous, glyphs) || previous.is_empty() && glyphs.is_empty())
+        }) {
+            let outdated: Vec<_> = self
+                .cache
+                .keys()
+                .filter(|key| key.0 == font41::DRCS_FONT_INDEX)
+                .copied()
+                .collect();
+            for key in outdated {
+                if let Some(slot) = self.cache.remove(&key) {
+                    free_slot(&mut self.pages, &slot);
+                    self.generation = self.generation.wrapping_add(1);
+                }
+            }
         }
+        self.drcs_glyphs = Some(glyphs.clone());
         self.overflow_reported = false;
     }
 
@@ -208,6 +219,7 @@ impl GlyphAtlas {
         }
     }
 
+    #[cfg(test)]
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -241,6 +253,7 @@ impl GlyphAtlas {
         synthetic_bold: bool,
         drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
     ) -> Option<GlyphSlot> {
+        let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
         let key = (
             font_index,
             glyph_id,
@@ -269,7 +282,14 @@ impl GlyphAtlas {
             dilate_alpha(&mut glyph);
         }
 
-        if glyph.width == 0 || glyph.height == 0 {
+        let too_large = glyph.width + PADDING > ATLAS_SIZE || glyph.height + PADDING > ATLAS_SIZE;
+        if too_large {
+            warn!(
+                "glyph {glyph_id} too large for atlas page ({}x{})",
+                glyph.width, glyph.height
+            );
+        }
+        if too_large || glyph.width == 0 || glyph.height == 0 {
             let slot = GlyphSlot {
                 page_index: 0,
                 bearing_x: glyph.bearing_x,
@@ -282,14 +302,6 @@ impl GlyphAtlas {
             }
             self.frame_pins.insert(key);
             return Some(slot);
-        }
-
-        if glyph.width + PADDING > ATLAS_SIZE || glyph.height + PADDING > ATLAS_SIZE {
-            warn!(
-                "glyph {glyph_id} too large for atlas page ({}x{})",
-                glyph.width, glyph.height
-            );
-            return None;
         }
 
         let tile = loop {

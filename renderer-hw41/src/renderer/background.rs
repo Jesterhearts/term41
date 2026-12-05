@@ -79,6 +79,17 @@ impl Background {
         .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
         .ok()?;
         let first = playback.first_frame()?;
+        let max_dimension = device.limits().max_texture_dimension_2d;
+        if first.width == 0 || first.height == 0 || first.width.max(first.height) > max_dimension {
+            warn!(
+                "Skipping background {}: {}x{} exceeds the supported texture size of \
+                 {max_dimension}",
+                path.display(),
+                first.width,
+                first.height
+            );
+            return None;
+        }
         Some(Self::build(
             device,
             queue,

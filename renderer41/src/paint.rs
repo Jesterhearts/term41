@@ -4,6 +4,7 @@ use config41::ColorPalette;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
+#[cfg(test)]
 use smol_str::SmolStrBuilder;
 use terminal41::ActivityState;
 use terminal41::ColorSource;
@@ -527,7 +528,8 @@ pub fn status_line_label_row(
     text: &str,
     palette: &ColorPalette,
 ) -> RowSnapshot {
-    let len = text.graphemes(true).count();
+    let cells = crate::text::chrome_cells(text, usize::MAX);
+    let len = cells.len();
     RowSnapshot {
         screen_row: 0,
         generation: 0,
@@ -541,14 +543,7 @@ pub fn status_line_label_row(
         selected: vec![false; len],
         matched: vec![false; len],
         active_match: vec![false; len],
-        cells: text
-            .graphemes(true)
-            .map(|g| {
-                let mut builder = SmolStrBuilder::new();
-                builder.push_str(g);
-                builder.finish()
-            })
-            .collect(),
+        cells,
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
@@ -566,7 +561,7 @@ pub fn local_status_line_row(
     palette: &ColorPalette,
 ) -> RowSnapshot {
     let cols = cols as usize;
-    let mut row = RowSnapshot {
+    RowSnapshot {
         screen_row,
         generation,
         line_attr: LineAttr::Normal,
@@ -579,20 +574,18 @@ pub fn local_status_line_row(
         selected: vec![false; cols],
         matched: vec![false; cols],
         active_match: vec![false; cols],
-        cells: vec![smol_str::SmolStr::new_inline(" "); cols],
+        cells: {
+            let mut cells = crate::text::chrome_cells(text, cols);
+            cells.resize(cols, SmolStr::new_inline(" "));
+            cells
+        },
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
         has_link: vec![false; cols],
         underline_color: vec![None; cols],
         prompt_start: false,
-    };
-    for (idx, grapheme) in text.graphemes(true).take(cols).enumerate() {
-        let mut builder = SmolStrBuilder::new();
-        builder.push_str(grapheme);
-        row.cells[idx] = builder.finish();
     }
-    row
 }
 
 #[cfg(test)]
@@ -772,7 +765,7 @@ pub fn build_tab_bar_plan(
                 ((region.width - label_inset - margin) / cell_w).max(0.0) as usize;
             let label = truncate_label(tab.label, max_label_chars);
             if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
-                let title_truncated = tab.label.graphemes(true).count() > max_label_chars;
+                let title_truncated = label != tab.label;
                 if title_truncated || tab.activity.is_some() {
                     tooltip = Some(build_tab_tooltip(
                         tab.label,
@@ -886,7 +879,7 @@ fn build_tab_tooltip(
         .min(((surface_w - 2.0 * cell_w) * 0.5).max(0.0));
     let available_w = surface_w - 2.0 * edge;
     let max_chars = ((available_w - cell_w) / cell_w).max(1.0) as usize;
-    let mut text = vec![label.to_owned()];
+    let mut text = vec![truncate_label(label, max_chars.saturating_mul(8))];
     if let Some(activity) = activity {
         let state = match activity.state {
             ActivityState::Working => "Working",
@@ -911,9 +904,26 @@ fn build_tab_tooltip(
         activity.state == ActivityState::Working || activity.progress.is_some()
     });
     for (index, text) in text.into_iter().enumerate() {
-        let graphemes: Vec<_> = text.graphemes(true).collect();
-        width_chars = width_chars.max(graphemes.len().min(max_chars));
-        lines.extend(graphemes.chunks(max_chars).map(|line| line.concat()));
+        let mut line = String::new();
+        let mut line_width = 0;
+        for grapheme in text.graphemes(true) {
+            let width = crate::text::chrome_grapheme_width(grapheme);
+            if line_width + width > max_chars && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+            }
+            if width <= max_chars {
+                line.push_str(grapheme);
+                line_width += width;
+            } else {
+                line.push('\u{2026}');
+                line_width += 1;
+            }
+            width_chars = width_chars.max(line_width);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
         if index == 0 && emphasize_title {
             bold_title_lines = lines.len();
         }
@@ -1010,7 +1020,7 @@ pub fn shape_chrome_label(
     text: &str,
     attrs: CellAttrs,
 ) -> Vec<font41::ShapedGlyph> {
-    let cells: Vec<_> = text.graphemes(true).map(SmolStr::new).collect();
+    let cells = crate::text::chrome_cells(text, usize::MAX);
     font_system.shape_row(&cells, &vec![attrs; cells.len()])
 }
 
@@ -1281,20 +1291,26 @@ fn truncate_label(
     label: &str,
     max_chars: usize,
 ) -> String {
-    let label_chars = label.graphemes(true).count();
-    if label_chars <= max_chars {
+    let mut width = 0;
+    let mut truncated_end = 0;
+    let mut complete = true;
+    for (start, grapheme) in label.grapheme_indices(true) {
+        width += crate::text::chrome_grapheme_width(grapheme);
+        if width > max_chars {
+            complete = false;
+            break;
+        }
+        if width <= max_chars.saturating_sub(2) {
+            truncated_end = start + grapheme.len();
+        }
+    }
+    if complete {
         return label.to_string();
     }
     if max_chars <= 1 {
         return "\u{2026}".repeat(max_chars);
     }
-    let ellipsis = "… ";
-    let truncated_len = max_chars.saturating_sub(2);
-    label
-        .graphemes(true)
-        .take(truncated_len)
-        .chain(std::iter::once(ellipsis))
-        .collect()
+    format!("{}\u{2026} ", &label[..truncated_end])
 }
 
 #[cfg(test)]
@@ -1793,7 +1809,7 @@ mod tests {
         );
         let tooltip = plan.tooltip.unwrap();
         assert_eq!(tooltip.lines.concat(), title);
-        assert_eq!(tooltip.lines.len(), 3);
+        assert_eq!(tooltip.lines.len(), 4);
         assert_eq!(tooltip.width, 390.0);
         let original: Vec<_> = title.graphemes(true).collect();
         let wrapped: Vec<_> = tooltip
@@ -1806,7 +1822,7 @@ mod tests {
             tooltip
                 .lines
                 .iter()
-                .all(|line| line.graphemes(true).count() <= 38)
+                .all(|line| crate::text::chrome_cells(line, usize::MAX).len() <= 38)
         );
     }
 

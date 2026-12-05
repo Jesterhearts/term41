@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -148,6 +150,7 @@ pub struct WindowControls {
 pub struct Renderer {
     app_started: Instant,
     device: wgpu::Device,
+    device_lost: Arc<AtomicBool>,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -227,16 +230,20 @@ pub struct PreparedRenderer {
 }
 
 #[cfg(feature = "vulkan")]
-fn pipeline_cache_path(format: TextureFormat) -> Option<PathBuf> {
+fn pipeline_cache_path(
+    adapter: &wgpu::AdapterInfo,
+    format: TextureFormat,
+) -> Option<PathBuf> {
     let format = match format {
         TextureFormat::Bgra8Unorm => "bgra8unorm",
         TextureFormat::Rgba8Unorm => "rgba8unorm",
         _ => return None,
     };
 
+    let key = wgpu::util::pipeline_cache_key(adapter)?;
     dirs::cache_dir().map(|d| {
         d.join("term41")
-            .join(format!("pipeline_cache_{}.bin", format))
+            .join(format!("pipeline_cache_{key}_{format}.bin"))
     })
 }
 
@@ -245,30 +252,35 @@ fn pipeline_cache_path(format: TextureFormat) -> Option<PathBuf> {
 /// an effect on backends that support it (Vulkan); on GL the driver ignores
 /// the data and `get_data()` returns `None`.
 #[cfg(feature = "vulkan")]
-fn load_pipeline_cache(
+async fn load_pipeline_cache(
     device: &wgpu::Device,
+    adapter: &wgpu::AdapterInfo,
     format: TextureFormat,
-) -> wgpu::PipelineCache {
-    let data = pipeline_cache_path(format).and_then(|p| std::fs::read(p).ok());
-    if data.is_none() {
-        info!("no pipeline cache found");
-    }
+) -> Option<(wgpu::PipelineCache, PathBuf)> {
+    let path = pipeline_cache_path(adapter, format)?;
+    let data = std::fs::read(&path).ok();
 
-    // SAFETY: this cache path is written only from `PipelineCache::get_data`
-    // below, and read back as an optional `data` payload for the same wgpu
-    // API. Persisted cache files can be stale, corrupted, or from an
-    // incompatible adapter after filesystem tampering, driver changes, or
-    // upgrades; wgpu validates the payload against the adapter's pipeline
-    // cache key before handing it to the backend, and `fallback: true` tells
-    // wgpu to create an empty cache when validation rejects unavoidable stale
-    // data. This matches wgpu's documented on-disk cache usage pattern.
-    unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some("pipeline_cache"),
-            data: data.as_deref(),
-            fallback: true,
-        })
+    for data in [data.as_deref(), None] {
+        let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // SAFETY: Files in this adapter-specific namespace are written
+        // only from PipelineCache::get_data, the source required by wgpu.
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("pipeline_cache"),
+                data,
+                fallback: true,
+            })
+        };
+        if let Some(error) = errors.pop().await {
+            warn!(
+                "Ignoring rejected pipeline cache {}: {error}",
+                path.display()
+            );
+        } else {
+            return Some((cache, path));
+        }
     }
+    None
 }
 
 /// How long the visual bell stays on screen, fading out linearly.
@@ -371,9 +383,10 @@ impl Renderer {
 
         let mut pipelines = HashMap::new();
         for format in [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm] {
-            let pipeline_cache: Option<wgpu::PipelineCache> = cfg_select! {
-                feature = "vulkan" => tracing::debug_span!("load_pipeline_cache")
-                    .in_scope(|| Some(load_pipeline_cache(&device, format))),
+            let pipeline_cache = cfg_select! {
+                feature = "vulkan" => {
+                    load_pipeline_cache(&device, &adapter.get_info(), format).await
+                }
                 _ => None,
             };
 
@@ -494,7 +507,14 @@ impl Renderer {
             height: size.height.max(1),
             present_mode: match vsync {
                 VSync::Auto => wgpu::PresentMode::AutoVsync,
-                VSync::Fast => wgpu::PresentMode::Mailbox,
+                VSync::Fast
+                    if surface_caps
+                        .present_modes
+                        .contains(&wgpu::PresentMode::Mailbox) =>
+                {
+                    wgpu::PresentMode::Mailbox
+                }
+                VSync::Fast => wgpu::PresentMode::AutoNoVsync,
                 VSync::On => wgpu::PresentMode::AutoVsync,
                 VSync::Off => wgpu::PresentMode::AutoNoVsync,
             },
@@ -517,16 +537,10 @@ impl Renderer {
                 "surface format {:?} wasn't in the prepared pipelines; this should be rare.",
                 surface_format
             );
-            let pipeline_cache: Option<wgpu::PipelineCache> = cfg_select! {
-                feature = "vulkan" => tracing::debug_span!("load_pipeline_cache")
-                    .in_scope(|| Some(load_pipeline_cache(&device, surface_format))),
-                _ => None,
-            };
-
             build_pipeline_for_format(
                 surface_format,
                 &device,
-                pipeline_cache,
+                None,
                 &screen_size_layout,
                 &bg_image_layout,
                 &glyph_atlas,
@@ -545,6 +559,7 @@ impl Renderer {
 
         let mut renderer = Self {
             app_started,
+            device_lost: Arc::new(AtomicBool::new(false)),
             device,
             queue,
             surface,
@@ -572,6 +587,23 @@ impl Renderer {
             image_depth,
             uploads: RendererUploads::default(),
         };
+        let lost = renderer.device_lost.clone();
+        let render_thread = std::thread::current();
+        renderer
+            .device
+            .set_device_lost_callback(move |reason, message| {
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    error!("GPU device lost: {message}");
+                    lost.store(true, Ordering::Release);
+                    render_thread.unpark();
+                }
+            });
+        let logged = AtomicBool::new(false);
+        renderer.device.on_uncaptured_error(Arc::new(move |error| {
+            if !logged.swap(true, Ordering::Relaxed) {
+                error!("GPU rendering error: {error}");
+            }
+        }));
 
         renderer.update_screen_size(size);
         if let Some(background) = renderer.background.as_mut() {
@@ -745,10 +777,16 @@ impl Renderer {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.surface_config);
                 None
             }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.device_lost.store(true, Ordering::Release);
+                std::thread::current().unpark();
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
             other => {
                 error!("surface error: {other:?}");
                 None
@@ -765,6 +803,10 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         Some(AcquiredFrame(frame, view))
+    }
+
+    pub fn lost_device_or_surface(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
     }
 
     pub fn render(
