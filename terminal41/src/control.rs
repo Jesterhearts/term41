@@ -97,9 +97,6 @@ pub(crate) fn apply_csi(
             .pending_output(&mut effects.host_bytes)
             .c1_mode(state.modes.c1_mode)
             .feature_permissions(&state.protocol.feature_permissions)
-            .limits(state.protocol.limits)
-            .macros(&state.protocol.macros)
-            .macro_invocation_depth(state.protocol.macro_invocation_depth)
             .call(),
         crate::CsiAction::Parsed(action) => {
             crate::parser::csi_apply(state, action, effects);

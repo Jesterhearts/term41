@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use clip41::Clipboard;
 use config41::ColorPalette;
-use config41::PermissionPolicy;
 use smol_str::SmolStr;
 use vtepp::Action;
 use vtepp::Intermediates;
@@ -19,7 +18,6 @@ use crate::DecColorState;
 use crate::FeaturePermissions;
 use crate::KittyKeyboardState;
 use crate::ShellIntegrationPhase;
-use crate::TerminalLimits;
 use crate::TerminalModes;
 use crate::Vt52CursorAddr;
 use crate::conformance;
@@ -125,7 +123,7 @@ pub(super) enum ApcAction {
 
 pub(crate) enum PendingApplication {
     None,
-    Bytes(Vec<u8>),
+    Macro(u16),
 }
 
 pub(super) fn classify_action<'action, 'data>(
@@ -133,7 +131,7 @@ pub(super) fn classify_action<'action, 'data>(
     modes: &TerminalModes,
     drcs: &crate::drcs::DrcsStore,
     vt52_cursor_addr: &mut Vt52CursorAddr,
-    action: &'action Action<'data>,
+    action: &'action mut Action<'data>,
 ) -> TerminalAction<'action>
 where
     'data: 'action,
@@ -151,6 +149,9 @@ where
         Action::PrintText(run) => TerminalAction::Basic(BasicAction::PrintText(run)),
         Action::Print(text) => TerminalAction::Basic(BasicAction::Print(text.clone())),
         Action::Print8Bit(byte) => TerminalAction::Basic(BasicAction::Print8Bit(*byte)),
+        Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D)) if !modes.vt52_mode => {
+            TerminalAction::Esc(EscAction::Parsed(esc_parse(modes, drcs, &[], *byte - 0x40)))
+        }
         Action::Execute(byte) => TerminalAction::Basic(BasicAction::Execute(*byte)),
         Action::CsiDispatch {
             params,
@@ -172,9 +173,13 @@ where
             intermediates.as_slice(),
             *byte,
         ))),
-        Action::OscDispatch(data) => TerminalAction::Osc(classify_osc_action(data.clone())),
-        Action::ApcDispatch(data) => TerminalAction::Apc(ApcAction::KittyGraphics(data.clone())),
-        Action::Hook { .. } | Action::Put(_) | Action::Unhook => TerminalAction::Ignore,
+        Action::OscDispatch(data) => TerminalAction::Osc(classify_osc_action(std::mem::take(data))),
+        Action::ApcDispatch(data) => {
+            TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))
+        }
+        Action::Hook { .. } | Action::Put(_) | Action::Unhook | Action::CancelDcs => {
+            TerminalAction::Ignore
+        }
     }
 }
 
@@ -344,6 +349,7 @@ pub(super) fn apply_esc_action(
 pub(super) fn apply_osc_action(
     action: OscAction,
     clipboard: &mut Clipboard,
+    pending_clipboard_read: &mut Option<crate::io::clipboard::PendingClipboardRead>,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<crate::ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -367,9 +373,6 @@ pub(super) fn apply_osc_action(
     runtime_colors: &mut RuntimeColorOverrides,
     cell_width: u32,
     cell_height: u32,
-    iterm_chunked: &mut image41::iterm::ChunkedTransmission,
-    limits: config41::TerminalLimits,
-    next_image_id: &mut u64,
     insert_mode: bool,
 ) {
     match action {
@@ -388,6 +391,7 @@ pub(super) fn apply_osc_action(
             handle_osc()
                 .payload(&data)
                 .clipboard(clipboard)
+                .pending_clipboard_read(pending_clipboard_read)
                 .pending_output(pending_output)
                 .clipboard_requests(clipboard_requests)
                 .feature_permissions(feature_permissions)
@@ -413,60 +417,9 @@ pub(super) fn apply_osc_action(
                 .cell_height(cell_height)
                 .call();
         }
-        OscAction::ItermGraphics(data) => {
-            // A full parser buffer may be a truncated OSC. Never append a
-            // partial chunk to an otherwise valid multipart transfer.
-            if data.len() == vtepp::MAX_OSC_LEN {
-                iterm_chunked.cancel();
-            } else {
-                graphics::handle_iterm_graphics(
-                    data.strip_prefix(b"1337;").expect("OSC 1337 prefix"),
-                    iterm_chunked,
-                    active,
-                    viewport,
-                    next_image_id,
-                    cell_height,
-                    cell_width,
-                    limits,
-                );
-            }
+        OscAction::ItermGraphics(_) => {
+            unreachable!("image actions are dispatched before OSC application")
         }
-    }
-}
-
-pub(super) fn apply_apc_action(
-    action: ApcAction,
-    kitty_images: &mut image41::kitty::KittyImageStore,
-    kitty_chunked: &mut image41::kitty::ChunkedTransmission,
-    kitty_file_requests: &mut Vec<crate::KittyFileRequest>,
-    kitty_file_permission: PermissionPolicy,
-    limits: TerminalLimits,
-    active: &mut Screen,
-    viewport: &Viewport,
-    palette: &ColorPalette,
-    next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
-    c1_mode: C1Mode,
-    pending_output: &mut Vec<u8>,
-) {
-    match action {
-        ApcAction::KittyGraphics(data) => apply_kitty_graphics(
-            kitty_images,
-            kitty_chunked,
-            kitty_file_requests,
-            kitty_file_permission,
-            limits,
-            active,
-            viewport,
-            palette,
-            next_image_id,
-            cell_height,
-            cell_width,
-            c1_mode,
-            pending_output,
-            &data,
-        ),
     }
 }
 
@@ -626,18 +579,14 @@ pub(super) fn apply_special_csi(
     pending_output: &mut Vec<u8>,
     c1_mode: C1Mode,
     feature_permissions: &FeaturePermissions,
-    limits: TerminalLimits,
-    macros: &crate::dec::r#macro::MacroStore,
-    macro_invocation_depth: usize,
 ) -> PendingApplication {
     match special {
-        SpecialCsi::InvokeMacro(id) => invoke_macro(
-            feature_permissions,
-            macros,
-            macro_invocation_depth,
-            id,
-            limits,
-        ),
+        SpecialCsi::InvokeMacro(id)
+            if crate::feature::macro_feature_enabled(feature_permissions) =>
+        {
+            PendingApplication::Macro(id)
+        }
+        SpecialCsi::InvokeMacro(_) => PendingApplication::None,
         SpecialCsi::AssignDecColor { item, fg, bg } => {
             assign_dec_color(
                 active,
@@ -669,40 +618,6 @@ pub(super) fn apply_special_csi(
             PendingApplication::None
         }
     }
-}
-
-pub(super) fn apply_kitty_graphics(
-    kitty_images: &mut image41::kitty::KittyImageStore,
-    kitty_chunked: &mut image41::kitty::ChunkedTransmission,
-    kitty_file_requests: &mut Vec<crate::KittyFileRequest>,
-    kitty_file_permission: PermissionPolicy,
-    limits: TerminalLimits,
-    active: &mut Screen,
-    viewport: &Viewport,
-    palette: &ColorPalette,
-    next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
-    c1_mode: C1Mode,
-    pending_output: &mut Vec<u8>,
-    data: &[u8],
-) {
-    graphics::handle_kitty_graphics(
-        data,
-        kitty_images,
-        kitty_chunked,
-        kitty_file_requests,
-        kitty_file_permission,
-        limits,
-        active,
-        viewport,
-        palette,
-        next_image_id,
-        cell_height,
-        cell_width,
-        c1_mode,
-        pending_output,
-    );
 }
 
 fn classify_vt52_cursor_action<'a>(
@@ -878,22 +793,6 @@ fn apply_dec_color_defaults(
     }
 }
 
-fn invoke_macro(
-    feature_permissions: &FeaturePermissions,
-    macros: &crate::dec::r#macro::MacroStore,
-    macro_invocation_depth: usize,
-    id: u16,
-    limits: TerminalLimits,
-) -> PendingApplication {
-    let enabled = crate::feature::macro_feature_enabled(feature_permissions);
-    let Some(bytes) =
-        crate::feature::invoke_macro(enabled, macros, macro_invocation_depth, id, limits)
-    else {
-        return PendingApplication::None;
-    };
-    PendingApplication::Bytes(bytes)
-}
-
 fn first_param(params: &Params) -> u16 {
     params
         .iter()
@@ -934,12 +833,17 @@ mod tests {
     #[test]
     fn classify_standard_csi_as_csi_dispatch() {
         let mut parser = vtepp::Parser::new();
-        let action = parser.parse(b"\x1b[31m").next().expect("parsed action");
+        let mut action = parser.parse(b"\x1b[31m").next().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
         let screen = screen();
-        let classified =
-            classify_action(&screen, &modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
+        let classified = classify_action(
+            &screen,
+            &modes,
+            &drcs,
+            &mut Vt52CursorAddr::Idle,
+            &mut action,
+        );
         assert!(matches!(
             classified,
             TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
@@ -951,12 +855,17 @@ mod tests {
     #[test]
     fn classify_special_csi_as_special_variant() {
         let mut parser = vtepp::Parser::new();
-        let action = parser.parse(b"\x1b[1$u").next().expect("parsed action");
+        let mut action = parser.parse(b"\x1b[1$u").next().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
         let screen = screen();
-        let classified =
-            classify_action(&screen, &modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
+        let classified = classify_action(
+            &screen,
+            &modes,
+            &drcs,
+            &mut Vt52CursorAddr::Idle,
+            &mut action,
+        );
         assert!(matches!(
             classified,
             TerminalAction::Csi(CsiAction::Special(SpecialCsi::ReportTerminalState))
@@ -966,15 +875,20 @@ mod tests {
     #[test]
     fn classify_iterm_osc_as_iterm_graphics() {
         let mut parser = vtepp::Parser::new();
-        let action = parser
+        let mut action = parser
             .parse(b"\x1b]1337;File=name=test:aGVsbG8=\x07")
             .next()
             .expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
         let screen = screen();
-        let classified =
-            classify_action(&screen, &modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
+        let classified = classify_action(
+            &screen,
+            &modes,
+            &drcs,
+            &mut Vt52CursorAddr::Idle,
+            &mut action,
+        );
         assert!(matches!(
             classified,
             TerminalAction::Osc(OscAction::ItermGraphics(_))
@@ -987,8 +901,8 @@ mod tests {
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
         let screen = screen();
-        let action = Action::PrintAscii(b"!\"rest");
-        let classified = classify_action(&screen, &modes, &drcs, &mut state, &action);
+        let mut action = Action::PrintAscii(b"!\"rest");
+        let classified = classify_action(&screen, &modes, &drcs, &mut state, &mut action);
         match classified {
             TerminalAction::Vt52(Vt52Action::CursorPosition {
                 row,
@@ -1007,12 +921,17 @@ mod tests {
     #[test]
     fn classify_standard_esc_as_parsed_esc_action() {
         let mut parser = vtepp::Parser::new();
-        let action = parser.parse(b"\x1bc").next().expect("parsed action");
+        let mut action = parser.parse(b"\x1bc").next().expect("parsed action");
         let modes = TerminalModes::new();
         let drcs = crate::drcs::DrcsStore::default();
         let screen = screen();
-        let classified =
-            classify_action(&screen, &modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
+        let classified = classify_action(
+            &screen,
+            &modes,
+            &drcs,
+            &mut Vt52CursorAddr::Idle,
+            &mut action,
+        );
         assert!(matches!(
             classified,
             TerminalAction::Esc(EscAction::Parsed(ParsedEscAction::HardReset))

@@ -13,6 +13,7 @@ use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::TerminalProcessor;
+use crate::processing::TerminalAccess;
 use crate::processing::drain_host_reports;
 use crate::publish_terminal_snapshot;
 
@@ -46,7 +47,13 @@ pub(crate) fn run_terminal_thread(
 
             let effects = {
                 let mut terminal = terminal.lock();
-                processor.process_bytes(&mut terminal, &buf[..n])
+                processor.process(
+                    TerminalAccess::Shared {
+                        guard: &mut terminal,
+                        host_popped_rows: 0,
+                    },
+                    &buf[..n],
+                )
             };
             batch_effects.extend(effects);
             if terminal_batch_budget_exhausted(batch_start) {

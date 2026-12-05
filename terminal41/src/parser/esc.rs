@@ -151,6 +151,8 @@ fn apply_vt52_esc(
     pending_output: &mut Vec<u8>,
     vt52_cursor_addr: &mut crate::Vt52CursorAddr,
 ) {
+    let view = screen::screen_viewport(screen, viewport);
+    let viewport = &view;
     clamp_cursor_to_row_width(screen, viewport);
     match action {
         Vt52EscAction::CursorUp => {

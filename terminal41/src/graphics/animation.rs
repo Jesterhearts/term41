@@ -18,18 +18,13 @@ pub(super) fn existing_image_id(
 
 pub(super) fn handle_frame(
     cmd: &image41::kitty::KittyCommand,
+    decoded: Option<image41::DecodedImage>,
     store: &mut image41::kitty::KittyImageStore,
-    screen: &mut Screen,
-    viewport: &Viewport,
-    next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
     file_requests: &mut Vec<KittyFileRequest>,
     file_permission: PermissionPolicy,
-    palette: &ColorPalette,
 ) {
     let id = match existing_image_id(cmd, store) {
         Ok(id) => id,
@@ -79,22 +74,9 @@ pub(super) fn handle_frame(
             if target.is_none() {
                 request.cmd.rows = 0;
             }
-            handle_file_request(
-                request,
-                file_permission,
-                store,
-                screen,
-                viewport,
-                next_image_id,
-                cell_height,
-                cell_width,
-                pending_output,
-                file_requests,
-                palette,
-            );
+            handle_file_request(request, file_permission, pending_output, file_requests);
         }
         Ok(None) => {
-            let decoded = decode_kitty_image(cmd, limits);
             finish_frame(cmd, id, decoded, store, limits, c1_mode, pending_output);
         }
         Err(message) => send_kitty_response(cmd, id, false, message, c1_mode, pending_output),

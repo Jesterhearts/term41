@@ -16,7 +16,7 @@ use crate::drcs::DrcsStore;
 /// Safety deadline for mode 2026 synchronized updates. If an app sends BSU
 /// (`CSI ? 2026 h`) but never sends ESU (because it crashed, was killed,
 /// forgot the terminator, etc.) rendering resumes after this window so the
-/// UI doesn't appear frozen. 150ms matches the contour-terminal spec.
+/// UI doesn't appear frozen.
 pub(crate) const SYNCHRONIZED_UPDATE_TIMEOUT: Duration = Duration::from_millis(16);
 
 /// Security-sensitive protocol state and VT extension storage.
@@ -28,8 +28,6 @@ pub struct TerminalProtocolState {
     pub limits: TerminalLimits,
     /// VT420 macro definitions accumulated from DECDMAC / related controls.
     pub macros: MacroStore,
-    /// Tracks nested macro expansion depth to prevent runaway recursion.
-    pub macro_invocation_depth: usize,
     /// DEC user-defined keys and related keyboard-control state.
     pub udks: UdkState,
     /// Soft character-set storage for DRCS loads and reports.

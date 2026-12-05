@@ -61,6 +61,10 @@ impl TestTerm {
         Self::new(80, 24, 1000, 16, 8)
     }
 
+    pub fn allow_host_resize(&mut self) {
+        self.inner.protocol.feature_permissions.host_resize = true;
+    }
+
     pub fn process(
         &mut self,
         data: &[u8],

@@ -73,7 +73,11 @@ impl PageMemory {
     }
 
     pub fn active_page_start(&self) -> usize {
-        self.page_starts[self.active_page as usize]
+        self.page_starts
+            .get(self.active_page as usize)
+            .or_else(|| self.page_starts.last())
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -191,6 +195,9 @@ pub struct Screen {
     pub(crate) offset: u32,
     /// Images placed on this screen, keyed by terminal-local image id.
     pub(crate) images: BTreeMap<u64, PlacedImage>,
+    pub(crate) inline_image_budget: crate::image::InlineImageBudget,
+    pub(crate) defer_palette_rows: bool,
+    pub(crate) palette_rows_dirty: bool,
     /// Saved cursor slot for DECSC/DECRC and related private modes.
     pub(crate) saved_cursor: Option<SavedCursor>,
     /// Hyperlink id currently associated with new cell writes (set by OSC 8).
@@ -265,7 +272,7 @@ impl Screen {
         _status_fg: Srgb<u8>,
         _status_bg: Srgb<u8>,
     ) -> Self {
-        let mut grid_rows = VecDeque::with_capacity(rows as usize + scrollback_limit as usize);
+        let mut grid_rows = VecDeque::with_capacity(rows as usize);
         for _ in 0..rows {
             grid_rows.push_back(Row::new(cols, fg, bg));
         }
@@ -297,6 +304,9 @@ impl Screen {
             right_margin: cols.saturating_sub(1),
             offset: 0,
             images: BTreeMap::new(),
+            inline_image_budget: crate::image::InlineImageBudget::default(),
+            defer_palette_rows: false,
+            palette_rows_dirty: false,
             saved_cursor: None,
             current_hyperlink: None,
             cursor_visible: true,
@@ -634,13 +644,6 @@ pub(super) fn clear_command_history_blocks(
     removed
 }
 
-pub(super) fn clear_images(screen: &mut Screen) {
-    for block in &mut screen.scrollback_blocks {
-        block.images.clear();
-    }
-    screen.images.clear();
-}
-
 pub(super) fn retain_images(
     screen: &mut Screen,
     mut keep: impl FnMut(&PlacedImage) -> bool,
@@ -889,7 +892,7 @@ fn row_has_visible_content(row: &Row) -> bool {
 }
 
 pub(super) fn page_count_for_lines(lines_per_page: u32) -> u32 {
-    144 / lines_per_page.max(1)
+    (144 / lines_per_page.max(1)).max(1)
 }
 
 pub(super) fn page_memory_active(screen: &Screen) -> bool {
@@ -1352,6 +1355,8 @@ pub(super) fn resize_screen(
 
     screen.scroll_top = 0;
     screen.scroll_bottom = new_rows.saturating_sub(1);
+    screen.left_margin = 0;
+    screen.right_margin = new_cols.saturating_sub(1);
     screen.tab_stops = init_tab_stops(new_cols);
     ResizeScreenOutcome::default()
 }
@@ -1427,6 +1432,7 @@ fn resize_scrolling_grid(
             self::grid::sized::erase_split_at(grid, 1);
             grid.rows.pop_front();
         }
+        grid.total_popped += popped;
 
         restore_images(&grid.rows, &anchors, images);
 
@@ -1454,6 +1460,7 @@ fn resize_scrolling_grid(
         }
 
         let popped = old_len - grid.rows.len();
+        grid.total_popped += popped;
 
         if popped > 0 {
             images.retain(|_, img| img.row >= popped);
@@ -1871,6 +1878,7 @@ mod integration_tests {
         assert_eq!(term.viewport.rows, 1);
         assert!(visible_text(&term).contains("main"));
 
+        term.allow_host_resize();
         term.process(b"\x1b[24*|");
 
         assert!(term.status_line_visible());
@@ -2404,16 +2412,21 @@ mod integration_tests {
         assert!(term.on_alt_screen);
         let id = term.images.next_image_id;
         term.images.next_image_id += 1;
+        let image = term
+            .active
+            .inline_image_budget
+            .retain(
+                image41::DecodedImage::single_frame(1, 16, vec![]),
+                usize::MAX,
+            )
+            .unwrap();
         term.active.images.insert(
             id,
             crate::PlacedImage {
-                image: crate::PlacedImageData::Inline(image41::DecodedImage::single_frame(
-                    1,
-                    16,
-                    vec![],
-                )),
+                image,
                 id,
                 kitty_image_id: None,
+                is_kitty: false,
                 kitty_placement_id: None,
                 row: 3,
                 col: 0,

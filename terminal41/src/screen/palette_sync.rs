@@ -91,7 +91,11 @@ pub(crate) fn apply_screen_palette(
     dec_color: &DecColorState,
 ) {
     let remap = PaletteColorRemap::new(new_palette, dec_color);
-    remap_screen_palette_colors(screen, &remap);
+    if screen.defer_palette_rows {
+        screen.palette_rows_dirty = true;
+    } else {
+        remap_screen_palette_colors(screen, &remap);
+    }
     screen.grid.default_fg = new_palette.fg;
     screen.grid.default_fg_source = ColorSource::Default;
     screen.grid.default_bg = new_palette.bg;
@@ -114,7 +118,17 @@ pub(crate) fn apply_screen_palette(
         status.underline_color = status
             .underline_color
             .map(|color| remap.status_fg(color, status.underline_index));
-        remap_row_palette_colors(&mut status.row, &remap, true);
+    }
+}
+
+pub(crate) fn flush_palette_rows(
+    screen: &mut Screen,
+    palette: &ColorPalette,
+    dec_color: &DecColorState,
+) {
+    screen.defer_palette_rows = false;
+    if std::mem::take(&mut screen.palette_rows_dirty) {
+        remap_screen_palette_colors(screen, &PaletteColorRemap::new(palette, dec_color));
     }
 }
 
@@ -143,6 +157,9 @@ fn remap_screen_palette_colors(
         for row in &mut block.grid.rows {
             remap_row_palette_colors(row, remap, false);
         }
+    }
+    if let Some(status) = screen.status_line.as_mut() {
+        remap_row_palette_colors(&mut status.row, remap, true);
     }
 }
 

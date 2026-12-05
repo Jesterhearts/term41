@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -116,6 +119,9 @@ pub struct PlacedImage {
     pub id: u64,
     /// Kitty protocol image id, when this placement came from kitty graphics.
     pub kitty_image_id: Option<u32>,
+    /// Whether Kitty commands control this placement, including images without
+    /// an id.
+    pub is_kitty: bool,
     /// Kitty protocol placement id, unique only together with `kitty_image_id`.
     pub kitty_placement_id: Option<u32>,
     /// Absolute row index in `grid.rows` where the image top-left is placed.
@@ -154,7 +160,7 @@ impl PlacedImage {
 
 #[derive(Debug, Clone)]
 pub enum PlacedImageData {
-    Inline(DecodedImage),
+    Inline(Arc<InlineImage>),
     Kitty {
         /// Store identity prevents a stale placement from binding to a reused
         /// image id.
@@ -163,6 +169,50 @@ pub enum PlacedImageData {
         /// area.
         source_rect: [u32; 4],
     },
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InlineImageBudget(Arc<AtomicUsize>);
+
+impl InlineImageBudget {
+    pub(crate) fn retain(
+        &self,
+        image: DecodedImage,
+        limit: usize,
+    ) -> Option<PlacedImageData> {
+        let bytes = decoded_bytes(&image)?;
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= limit)
+            })
+            .ok()?;
+        Some(PlacedImageData::Inline(Arc::new(InlineImage {
+            image,
+            bytes,
+            budget: self.clone(),
+        })))
+    }
+}
+
+fn decoded_bytes(image: &DecodedImage) -> Option<usize> {
+    image
+        .frames
+        .iter()
+        .try_fold(0usize, |total, frame| total.checked_add(frame.pixels.len()))
+}
+
+/// An inline image charged to the session until its last placement is dropped.
+#[derive(Debug)]
+pub struct InlineImage {
+    pub(crate) image: DecodedImage,
+    bytes: usize,
+    budget: InlineImageBudget,
+}
+
+impl Drop for InlineImage {
+    fn drop(&mut self) {
+        self.budget.0.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// A snapshot of an image visible in the current viewport.
@@ -208,22 +258,64 @@ pub struct VisibleImage {
 /// requiring an exact col keeps two images at the same row but different
 /// columns (tiled previews, side-by-side thumbnails) from clobbering each
 /// other without needing a cell-width value the terminal doesn't track.
-pub(super) fn remove_overlapping(
+pub(super) fn retain_inline_replacement(
+    screen: &mut Screen,
+    image: DecodedImage,
+    limit: usize,
+    row: usize,
+    rows: usize,
+    cell_height: u32,
+) -> Option<PlacedImageData> {
+    let budget = &screen.inline_image_budget;
+    let col = screen.cursor.col;
+    let bytes = decoded_bytes(&image)?;
+    let used = budget.0.load(Ordering::Relaxed);
+    if used.saturating_add(bytes) > limit {
+        let reclaimable: usize = screen
+            .images
+            .values()
+            .filter_map(|placed| {
+                if overlaps(placed, row, rows, col, cell_height)
+                    && let PlacedImageData::Inline(image) = &placed.image
+                    && Arc::strong_count(image) == 1
+                {
+                    Some(image.bytes)
+                } else {
+                    None
+                }
+            })
+            .sum();
+        if used.saturating_sub(reclaimable).saturating_add(bytes) > limit {
+            return None;
+        }
+    }
+    remove_overlapping(&mut screen.images, row, rows, col, cell_height);
+    budget.retain(image, limit)
+}
+
+fn remove_overlapping(
     images: &mut BTreeMap<u64, PlacedImage>,
     top_row: usize,
     height_rows: usize,
     col: u32,
     cell_height: u32,
 ) {
-    let new_bottom = top_row + height_rows;
-    images.retain(|_, img| {
-        if img.col != col {
-            return true;
-        }
-        let old_bottom = img.row + img.rows_from_anchor(cell_height);
-        // Keep only if disjoint on rows (half-open intervals).
-        old_bottom <= top_row || img.row >= new_bottom
-    });
+    images.retain(|_, img| !overlaps(img, top_row, height_rows, col, cell_height));
+}
+
+fn overlaps(
+    image: &PlacedImage,
+    row: usize,
+    rows: usize,
+    col: u32,
+    cell_height: u32,
+) -> bool {
+    image.col == col
+        && row
+            < image
+                .row
+                .saturating_add(image.rows_from_anchor(cell_height))
+        && image.row < row.saturating_add(rows)
 }
 
 /// Advance the cursor after an inline image that occupies terminal rows.
@@ -307,7 +399,8 @@ pub(super) fn clear_in_range(
 ///
 /// Rows are absolute indices in `grid.rows`; columns are half-open terminal
 /// cell coordinates. Images are stored as independent placements, but their
-/// lifetime follows the cell where the escape sequence placed them.
+/// lifetime follows the cell where the escape sequence placed them. Kitty
+/// placements are independent of the text in those cells.
 pub(super) fn clear_anchored_cells(
     images: &mut BTreeMap<u64, PlacedImage>,
     top_row: usize,
@@ -320,7 +413,8 @@ pub(super) fn clear_anchored_cells(
     }
 
     images.retain(|_, img| {
-        img.row < top_row
+        img.is_kitty
+            || img.row < top_row
             || img.row >= bottom_row
             || img.col < left_col as u32
             || img.col >= right_col as u32
@@ -526,6 +620,39 @@ mod tests {
     use super::*;
     use crate::test_support::TestTerm;
 
+    #[test]
+    fn sixel_can_replace_an_image_at_the_inline_budget_limit() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.inline_graphics_decoded_bytes = 4;
+        term.inner
+            .place_sixel_image(DecodedImage::single_frame(1, 1, vec![0; 4]));
+        let old = *term.active.images.keys().next().unwrap();
+        term.process(b"\x1b[H");
+        term.inner
+            .place_sixel_image(DecodedImage::single_frame(2, 1, vec![0; 8]));
+        assert!(term.active.images.contains_key(&old));
+        term.inner
+            .place_sixel_image(DecodedImage::single_frame(1, 1, vec![255; 4]));
+        assert_eq!(term.active.images.len(), 1);
+        assert!(!term.active.images.contains_key(&old));
+    }
+
+    #[test]
+    fn inline_pixels_share_a_budget_between_screens() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.inline_graphics_decoded_bytes = 8;
+        let make_image = || DecodedImage::single_frame(1, 1, vec![255; 4]);
+        term.inner.place_sixel_image(make_image());
+        term.process(b"\x1b[?1049h");
+        term.inner.place_sixel_image(make_image());
+        term.process(b"\x1b[1;2H");
+        term.inner.place_sixel_image(make_image());
+        assert_eq!(term.active.images.len(), 1);
+        term.process(b"\x1b[?1049l\x1b[1;2H");
+        term.inner.place_sixel_image(make_image());
+        assert_eq!(term.active.images.len(), 2);
+    }
+
     fn place_image(
         term: &mut TestTerm,
         row: usize,
@@ -534,12 +661,18 @@ mod tests {
     ) -> u64 {
         let id = term.images.next_image_id;
         term.images.next_image_id += 1;
+        let image = term
+            .active
+            .inline_image_budget
+            .retain(DecodedImage::single_frame(1, height_px, vec![]), usize::MAX)
+            .unwrap();
         term.active.images.insert(
             id,
             PlacedImage {
-                image: PlacedImageData::Inline(DecodedImage::single_frame(1, height_px, vec![])),
+                image,
                 id,
                 kitty_image_id: None,
+                is_kitty: false,
                 kitty_placement_id: None,
                 row,
                 col,

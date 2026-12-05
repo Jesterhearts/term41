@@ -64,6 +64,7 @@ pub struct Terminal {
     /// System clipboard gateway. Shared between OSC 52 and mouse-driven
     /// copy/paste paths.
     pub clipboard: Clipboard,
+    pub(crate) pending_clipboard_read: Option<crate::io::clipboard::PendingClipboardRead>,
 
     /// Terminal-level modes toggled by escape sequences (DECSET/DECRST,
     /// mode 2004, mode 2026, etc.) and reset together by RIS.
@@ -120,6 +121,7 @@ pub struct Terminal {
 
     /// Shell/app metadata surfaced to the host and prompt-selection tools.
     pub metadata: TerminalMetadata,
+    pub(crate) shell_prompt_trust: crate::osc::ShellPromptTrust,
 
     /// Application activity reported via OSC 7501 and OSC 9;4.
     pub(crate) activity: TerminalActivity,
@@ -228,9 +230,7 @@ impl Terminal {
                 palette.status_line_fg,
                 palette.status_line_bg,
             ),
-            // Stash starts as a blank alt screen. By default it inherits the
-            // normal scrollback budget; `strict_altscreen_scrollback`
-            // forces the legacy zero-scrollback xterm-style policy.
+            // The alternate screen does not retain scrollback.
             stash: Screen::new(
                 cols,
                 rows,
@@ -244,6 +244,7 @@ impl Terminal {
             on_alt_screen: false,
             cell_height,
             clipboard: Clipboard::new(),
+            pending_clipboard_read: None,
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
             pending_color_scheme_reports: Vec::new(),
@@ -259,6 +260,7 @@ impl Terminal {
             saved_alt_cursor_style: None,
             saved_private_modes: HashMap::new(),
             metadata: TerminalMetadata::default(),
+            shell_prompt_trust: crate::osc::ShellPromptTrust::default(),
             activity: TerminalActivity::default(),
             images: TerminalImageState::default(),
             cell_width,
@@ -285,6 +287,7 @@ impl Terminal {
             default_status_display: current_default_status_display,
             ..
         } = &mut terminal;
+        stash.inline_image_budget = active.inline_image_budget.clone();
         settings::set_default_status_display(
             active,
             stash,
@@ -294,6 +297,23 @@ impl Terminal {
             default_status_display,
         );
         terminal
+    }
+
+    /// Accept authenticated command prompts from hooks installed for this
+    /// session.
+    pub fn set_shell_prompt_token(
+        &mut self,
+        token: Option<&str>,
+    ) {
+        self.shell_prompt_trust.token = token.map(str::to_owned);
+        self.shell_prompt_trust.authenticated = false;
+    }
+
+    /// Whether the current command prompt came from the local shell hooks.
+    pub fn trusted_shell_prompt(&self) -> bool {
+        self.shell_prompt_trust.authenticated
+            && !self.on_alt_screen
+            && self.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Command
     }
 
     /// Borrow the DEC color state currently affecting rendering.

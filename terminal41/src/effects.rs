@@ -1,6 +1,17 @@
 use crate::graphics::KittyFileRequest;
 use crate::io::clipboard::ClipboardRequest;
 
+pub(crate) const MAX_PERMISSION_REQUESTS: usize = 4;
+
+pub(crate) fn push_permission<T: PartialEq>(
+    pending: &mut Vec<T>,
+    request: T,
+) {
+    if pending.len() < MAX_PERMISSION_REQUESTS && !pending.contains(&request) {
+        pending.push(request);
+    }
+}
+
 /// Host-facing side effects produced while applying terminal input.
 #[derive(Debug, Default)]
 pub struct TerminalEffects {
@@ -43,7 +54,18 @@ impl TerminalEffects {
             self.resize_request = other.resize_request;
         }
         self.bell |= other.bell;
-        self.clipboard_requests.extend(other.clipboard_requests);
-        self.kitty_file_requests.extend(other.kitty_file_requests);
+        for request in other.clipboard_requests {
+            push_permission(&mut self.clipboard_requests, request);
+        }
+        for request in other.kitty_file_requests {
+            if self.kitty_file_requests.len() < MAX_PERMISSION_REQUESTS
+                && !self
+                    .kitty_file_requests
+                    .iter()
+                    .any(|pending| pending.coalesces_with(&request))
+            {
+                self.kitty_file_requests.push(request);
+            }
+        }
     }
 }

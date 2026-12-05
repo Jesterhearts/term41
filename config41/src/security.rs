@@ -25,6 +25,8 @@ pub struct FeaturePermissions {
     pub clipboard: ClipboardPermissions,
     /// Permission gate for host-driven kitty graphics file reads.
     pub kitty_graphics_files: PermissionPolicy,
+    /// Let terminal output request a change to the window grid size.
+    pub host_resize: bool,
 }
 
 /// Runtime resource limits for terminal-owned protocol state.
@@ -54,7 +56,7 @@ pub struct TerminalLimits {
     pub kitty_graphics_storage_bytes: usize,
     /// Maximum wire payload bytes for a Sixel or iTerm2 image transfer.
     pub inline_graphics_payload_bytes: usize,
-    /// Maximum decoded RGBA bytes per Sixel or iTerm2 image, across all frames.
+    /// Maximum decoded RGBA bytes retained by inline placements per terminal.
     pub inline_graphics_decoded_bytes: usize,
 }
 
@@ -158,6 +160,8 @@ pub(crate) struct BuiltSecurity {
 
 #[derive(Deserialize, Default)]
 struct AllowFeaturesConfig {
+    #[serde(default)]
+    host_resize: bool,
     #[serde(deserialize_with = "program_allowlist_opt")]
     #[serde(default)]
     macros: Option<ProgramAllowlist>,
@@ -240,6 +244,7 @@ pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
                 write: clipboard.write.unwrap_or_default(),
             },
             kitty_graphics_files: kitty_graphics.files.unwrap_or_default(),
+            host_resize: features.host_resize,
         },
         limits: build_limits(limits),
         script_permissions: scripts.unwrap_or_default(),

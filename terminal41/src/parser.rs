@@ -870,6 +870,7 @@ pub(super) mod test_support {
         );
         std::mem::swap(&mut term.inner.active, screen);
         term.inner.viewport = *viewport;
+        term.allow_host_resize();
 
         for chunk in chunks {
             term.process(chunk);
@@ -1016,6 +1017,16 @@ mod integration_tests {
         assert_eq!(term.modes.conformance_level, ConformanceLevel::Level4);
         assert_eq!(term.modes.c1_mode, crate::C1Mode::EightBit);
         assert_eq!(term.take_pending_output(), b"\x9b>41;0;0c");
+    }
+
+    #[test]
+    fn raw_c1_input_requires_eight_bit_control_mode() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.process(b"\x84");
+        assert_eq!(term.active.cursor.row, 0);
+
+        term.process(b"\x1b[64;2\"p\x84");
+        assert_eq!(term.active.cursor.row, 1);
     }
 
     #[test]
@@ -1362,6 +1373,7 @@ mod integration_tests {
         term.process(b"");
         assert!(term.take_pending_output().is_empty());
 
+        term.allow_host_resize();
         term.process(b"\x1b[132$|");
         assert_eq!(term.take_pending_output(), b"\x1b[48;30;132;540;1188t");
         assert_eq!(term.take_pending_host_resize(), Some((132, 31)));
@@ -1389,10 +1401,24 @@ mod integration_tests {
     #[test]
     fn page_geometry_commands_queue_host_resize() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1b[36*|\x1b[132$|");
+        assert_eq!(term.take_pending_host_resize(), None);
+        assert_eq!((term.viewport.cols, term.viewport.rows), (80, 24));
+        term.allow_host_resize();
         term.process(b"\x1b[36*|");
         assert_eq!(term.take_pending_host_resize(), Some((80, 36)));
         term.process(b"\x1b[132$|");
         assert_eq!(term.take_pending_host_resize(), Some((132, 36)));
+    }
+
+    #[test]
+    fn page_memory_keeps_one_page_in_a_tall_viewport() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1b[U");
+        term.resize(80, 150);
+        term.process(b"\x1b[Vx");
+        assert_eq!(term.active.page_memory.as_ref().unwrap().page_count(), 1);
+        assert_eq!(term.cell_char(0, 0), 'x');
     }
 
     #[test]
@@ -1428,6 +1454,7 @@ mod integration_tests {
     #[test]
     fn deccolm_ignored_without_mode_40() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
         term.process(b"\x1b[?3h");
         assert_eq!(term.viewport.cols, 80);
     }
@@ -1435,6 +1462,7 @@ mod integration_tests {
     #[test]
     fn deccolm_set_resizes_to_132_and_clears() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
         term.process(b"hello");
         assert_eq!(term.viewport.cols, 80);
         term.process(b"\x1b[?40h\x1b[?3h");
@@ -1449,6 +1477,7 @@ mod integration_tests {
     #[test]
     fn deccolm_reset_restores_original_width() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
         term.process(b"\x1b[?40h");
         term.process(b"\x1b[?3h");
         assert_eq!(term.viewport.cols, 132);

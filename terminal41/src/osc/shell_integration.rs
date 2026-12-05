@@ -12,6 +12,53 @@ use crate::ShellIntegrationPhase;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
 
+#[derive(Default)]
+pub(crate) struct ShellPromptTrust {
+    pub(crate) token: Option<String>,
+    pub(crate) authenticated: bool,
+}
+
+impl std::fmt::Debug for ShellPromptTrust {
+    fn fmt(
+        &self,
+        fmt: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        fmt.debug_struct("ShellPromptTrust")
+            .field("authenticated", &self.authenticated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShellPromptTrust {
+    /// Observe lifecycle markers separately from ordinary prompt decoration.
+    pub(crate) fn observe(
+        &mut self,
+        bytes: &[u8],
+        phase: ShellIntegrationPhase,
+        on_alt_screen: bool,
+    ) {
+        let (protocol, rest) = split_osc(bytes);
+        if !matches!(protocol, b"133" | b"633") {
+            return;
+        }
+        let (kind, args) = split_osc(rest);
+        match kind {
+            b"A" | b"C" | b"D" => self.authenticated = false,
+            b"B" => {
+                self.authenticated = protocol == b"133"
+                    && !on_alt_screen
+                    && phase == ShellIntegrationPhase::Prompt
+                    && args.strip_prefix(b"term41=").is_some_and(|token| {
+                        self.token
+                            .as_ref()
+                            .is_some_and(|expected| token == expected.as_bytes())
+                    });
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ShellIntegrationAction {
     PromptStart,
@@ -244,6 +291,10 @@ fn parse_shell_integration_exit(args: &[u8]) -> i32 {
 }
 
 fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
+    const MAX_COMMAND_LINE_BYTES: usize = 4096;
+    if command_line.len() > 4 * MAX_COMMAND_LINE_BYTES {
+        return None;
+    }
     let mut decoded = Vec::with_capacity(command_line.len());
     let mut i = 0;
     while i < command_line.len() {
@@ -268,7 +319,14 @@ fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
             _ => return None,
         }
     }
-    String::from_utf8(decoded).ok()
+    let text = String::from_utf8(decoded).ok()?;
+    // Keep literal line breaks and tabs for review and copy. Dropping those
+    // bytes or truncating a command would change what a rerun executes.
+    (text.len() <= MAX_COMMAND_LINE_BYTES
+        && text
+            .chars()
+            .all(|ch| matches!(ch, '\n' | '\t') || super::is_metadata_character(ch)))
+    .then_some(text)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {

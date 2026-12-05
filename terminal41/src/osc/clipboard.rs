@@ -7,6 +7,7 @@ use config41::PermissionPolicy;
 
 use crate::C1Mode;
 use crate::io::clipboard::ClipboardRequest;
+use crate::io::clipboard::PendingClipboardRead;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardAction {
@@ -20,11 +21,25 @@ pub(super) enum ClipboardAction {
     },
 }
 
-pub(super) fn parse(rest: &[u8]) -> Option<ClipboardAction> {
+pub(super) fn parse(
+    rest: &[u8],
+    permissions: &ClipboardPermissions,
+    queue_full: bool,
+) -> Option<ClipboardAction> {
     let (pc, pd) = super::split_osc(rest);
+    if pc.len() > 16
+        || !pc
+            .iter()
+            .all(|b| matches!(b, b'c' | b'p' | b's' | b'q' | b'0'..=b'7'))
+    {
+        return None;
+    }
     let kinds = resolve_selectors(pc);
 
     if pd == b"?" {
+        if permissions.read == PermissionPolicy::Deny {
+            return None;
+        }
         let kind = *kinds.first()?;
         let response_selector = if pc.is_empty() {
             b"c".to_vec()
@@ -37,20 +52,24 @@ pub(super) fn parse(rest: &[u8]) -> Option<ClipboardAction> {
         });
     }
 
+    if permissions.write == PermissionPolicy::Deny {
+        return None;
+    }
+    if permissions.write == PermissionPolicy::Ask && (queue_full || pd.len() > 1024 * 1024) {
+        return None;
+    }
     let decoded = decode_osc52(pd)?;
-    let text = std::str::from_utf8(&decoded).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
     if kinds.is_empty() {
         return None;
     }
-    Some(ClipboardAction::Write {
-        kinds,
-        text: text.to_owned(),
-    })
+    Some(ClipboardAction::Write { kinds, text })
 }
 
 pub(super) fn apply(
     action: ClipboardAction,
     clipboard: &mut Clipboard,
+    pending_read: &mut Option<PendingClipboardRead>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
@@ -62,18 +81,23 @@ pub(super) fn apply(
             response_selector,
         } => match clipboard_permissions.read {
             PermissionPolicy::Allow => {
-                pending_output.extend(crate::io::clipboard::osc52_read_response(
+                crate::io::clipboard::begin_clipboard_read(
                     clipboard,
                     kind,
-                    &response_selector,
+                    response_selector,
                     c1_mode,
-                ));
+                    pending_read,
+                    pending_output,
+                );
             }
-            PermissionPolicy::Ask => clipboard_requests.push(ClipboardRequest::Read {
-                kind,
-                response_selector,
-                c1_mode,
-            }),
+            PermissionPolicy::Ask => crate::effects::push_permission(
+                clipboard_requests,
+                ClipboardRequest::Read {
+                    kind,
+                    response_selector,
+                    c1_mode,
+                },
+            ),
             PermissionPolicy::Deny => {}
         },
         ClipboardAction::Write { kinds, text } => match clipboard_permissions.write {
@@ -83,7 +107,10 @@ pub(super) fn apply(
                 }
             }
             PermissionPolicy::Ask => {
-                clipboard_requests.push(ClipboardRequest::Write { kinds, text })
+                crate::effects::push_permission(
+                    clipboard_requests,
+                    ClipboardRequest::Write { kinds, text },
+                );
             }
             PermissionPolicy::Deny => {}
         },

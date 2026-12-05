@@ -39,13 +39,15 @@ pub(crate) fn define_macro(
     else {
         return;
     };
-    let delete_existing = matches!(
-        params
-            .iter()
-            .nth(1)
-            .and_then(|group| group.first().copied()),
-        Some(0 | 1)
-    );
+    let delete_existing = match params
+        .iter()
+        .nth(1)
+        .and_then(|group| group.first().copied())
+    {
+        Some(1) => true,
+        Some(0) | None => false,
+        _ => return,
+    };
     let Some(encoding) = params
         .iter()
         .nth(2)
@@ -61,19 +63,6 @@ pub(crate) fn define_macro(
         payload,
         limits.macro_storage_bytes,
     );
-}
-
-pub(crate) fn invoke_macro(
-    enabled: bool,
-    macros: &MacroStore,
-    macro_invocation_depth: usize,
-    id: u16,
-    limits: TerminalLimits,
-) -> Option<Vec<u8>> {
-    if !enabled || macro_invocation_depth >= limits.macro_invocation_depth {
-        return None;
-    }
-    macros.get(id).map(ToOwned::to_owned)
 }
 
 pub(crate) fn drcs_render_glyphs(drcs: &DrcsStore) -> font41::DrcsGlyphMap {

@@ -805,11 +805,10 @@ mod integration_tests {
     use crate::test_support::TestTerm;
 
     #[test]
-    fn xtversion_replies_with_name_and_version() {
+    fn xtversion_replies_without_the_installed_release_number() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[>0q");
-        let expected = format!("\x1bP>|term41 {}\x1b\\", env!("CARGO_PKG_VERSION"));
-        assert_eq!(term.take_pending_output(), expected.as_bytes());
+        assert_eq!(term.take_pending_output(), b"\x1bP>|term41\x1b\\");
     }
 
     #[test]
@@ -872,6 +871,7 @@ mod integration_tests {
     #[test]
     fn decrqss_reports_page_geometry_settings() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
         term.process(b"\x1b[36*|\x1b[72t\x1b[132$|");
         super::handle_decrqss(b"t", &mut term.inner, &mut term.effects.host_bytes);
         assert_eq!(term.take_pending_output(), b"\x1bP1$r72t\x1b\\");

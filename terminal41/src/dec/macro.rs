@@ -25,21 +25,23 @@ impl MacroStore {
         if id > MAX_MACRO_ID {
             return;
         }
+        let previous_len = self.definitions.get(&id).map_or(0, Vec::len);
+        let retained = if delete_existing {
+            0
+        } else {
+            self.used_bytes - previous_len
+        };
+        let Some(bytes) = decode_macro_payload(
+            encoding,
+            payload,
+            max_storage_bytes.saturating_sub(retained),
+        ) else {
+            return;
+        };
         if delete_existing {
             self.clear();
         }
-        let Some(bytes) = decode_macro_payload(encoding, payload) else {
-            return;
-        };
-        let previous_len = self.definitions.get(&id).map_or(0, Vec::len);
-        let projected = self
-            .used_bytes
-            .saturating_sub(previous_len)
-            .saturating_add(bytes.len());
-        if projected > max_storage_bytes {
-            return;
-        }
-        self.used_bytes = projected;
+        self.used_bytes = retained + bytes.len();
         if bytes.is_empty() {
             self.definitions.remove(&id);
         } else {
@@ -74,11 +76,12 @@ impl MacroEncoding {
 fn decode_macro_payload(
     encoding: MacroEncoding,
     payload: &[u8],
+    limit: usize,
 ) -> Option<Vec<u8>> {
     let payload = strip_dcs_formatting_controls(payload);
     match encoding {
-        MacroEncoding::Ascii => Some(payload.to_vec()),
-        MacroEncoding::Hex => decode_hex_macro(payload),
+        MacroEncoding::Ascii => (payload.len() <= limit).then(|| payload.to_vec()),
+        MacroEncoding::Hex => decode_hex_macro(payload, limit),
     }
 }
 
@@ -95,16 +98,21 @@ fn strip_dcs_formatting_controls(payload: &[u8]) -> &[u8] {
     &payload[start..end]
 }
 
-fn decode_hex_macro(payload: &[u8]) -> Option<Vec<u8>> {
+fn decode_hex_macro(
+    payload: &[u8],
+    limit: usize,
+) -> Option<Vec<u8>> {
     let mut output = Vec::new();
     let mut i = 0;
     while i < payload.len() {
         if payload[i] == b'!' {
-            let (repeated, consumed) = decode_repeat_sequence(&payload[i + 1..])?;
-            output.extend_from_slice(&repeated);
+            let consumed = append_repeat_sequence(&payload[i + 1..], &mut output, limit)?;
             i += consumed + 1;
         } else {
             let byte = decode_hex_byte(payload.get(i..i + 2)?)?;
+            if output.len() == limit {
+                return None;
+            }
             output.push(byte);
             i += 2;
         }
@@ -112,7 +120,11 @@ fn decode_hex_macro(payload: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
-fn decode_repeat_sequence(payload: &[u8]) -> Option<(Vec<u8>, usize)> {
+fn append_repeat_sequence(
+    payload: &[u8],
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Option<usize> {
     let count_end = payload.iter().position(|&b| b == b';')?;
     let count = if count_end == 0 {
         1
@@ -131,12 +143,26 @@ fn decode_repeat_sequence(payload: &[u8]) -> Option<(Vec<u8>, usize)> {
     if !body.len().is_multiple_of(2) {
         return None;
     }
-    let mut decoded = Vec::with_capacity(body.len() / 2 * count);
-    for chunk in body.as_chunks::<2>().0 {
-        decoded.push(decode_hex_byte(chunk)?);
+    let length = body.len() / 2;
+    let expanded = length.checked_mul(count)?;
+    if expanded > limit - output.len() {
+        return None;
     }
-    let repeated = decoded.repeat(count);
-    Some((repeated, body_end + 1))
+    if expanded == 0 {
+        for chunk in body.as_chunks::<2>().0 {
+            decode_hex_byte(chunk)?;
+        }
+        return Some(body_end + 1);
+    }
+    output.try_reserve(expanded).ok()?;
+    let start = output.len();
+    for chunk in body.as_chunks::<2>().0 {
+        output.push(decode_hex_byte(chunk)?);
+    }
+    for _ in 1..count {
+        output.extend_from_within(start..start + length);
+    }
+    Some(body_end + 1)
 }
 
 fn decode_hex_byte(bytes: &[u8]) -> Option<u8> {

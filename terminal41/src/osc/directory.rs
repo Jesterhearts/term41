@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use percent_encoding::percent_decode;
 
+const MAX_DIRECTORY_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DirectoryAction {
     Clear,
@@ -12,13 +14,16 @@ pub(super) fn parse_file_uri(rest: &[u8]) -> Option<DirectoryAction> {
     if rest.is_empty() {
         return Some(DirectoryAction::Clear);
     }
+    if rest.len() > 3 * MAX_DIRECTORY_BYTES + 256 {
+        return None;
+    }
 
     let uri = std::str::from_utf8(rest).ok()?;
     let rest = uri.strip_prefix("file://")?;
     let path_start = rest.find('/').unwrap_or(rest.len());
     let authority = &rest[..path_start];
     let encoded_path = &rest[path_start..];
-    if encoded_path.is_empty() {
+    if encoded_path.is_empty() || !authority.chars().all(super::is_metadata_character) {
         return None;
     }
 
@@ -36,6 +41,9 @@ pub(super) fn parse_absolute_or_file(value: &[u8]) -> Option<DirectoryAction> {
     if path.starts_with("file://") {
         return parse_file_uri(value);
     }
+    if path.len() > MAX_DIRECTORY_BYTES {
+        return None;
+    }
     absolute_directory_action(PathBuf::from(path))
 }
 
@@ -50,10 +58,11 @@ pub(super) fn apply(
 }
 
 fn absolute_directory_action(path: PathBuf) -> Option<DirectoryAction> {
-    // A NUL makes the path unusable when a directory consumer passes it to the
-    // OS.
-    (path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0))
-        .then_some(DirectoryAction::Set(path))
+    let text = path.to_str()?;
+    (path.is_absolute()
+        && text.len() <= MAX_DIRECTORY_BYTES
+        && text.chars().all(super::is_metadata_character))
+    .then_some(DirectoryAction::Set(path))
 }
 
 fn normalize_file_uri_path(

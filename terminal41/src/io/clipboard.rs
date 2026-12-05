@@ -1,12 +1,64 @@
 //! Clipboard-to-host byte conversion helpers.
 
+use std::task::Poll;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clip41::Clipboard;
 use clip41::ClipboardKind;
+use clip41::ClipboardRead;
+use clip41::PendingText;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
+
+#[derive(Debug)]
+pub(crate) struct PendingClipboardRead {
+    text: PendingText,
+    selector: Vec<u8>,
+    c1_mode: C1Mode,
+}
+
+pub(crate) fn begin_clipboard_read(
+    clipboard: &mut Clipboard,
+    kind: ClipboardKind,
+    selector: Vec<u8>,
+    c1_mode: C1Mode,
+    pending: &mut Option<PendingClipboardRead>,
+    output: &mut Vec<u8>,
+) {
+    if pending.is_some() {
+        return;
+    }
+    match clipboard.begin_read(kind) {
+        Some(ClipboardRead::Pending(text)) => {
+            *pending = Some(PendingClipboardRead {
+                text,
+                selector,
+                c1_mode,
+            });
+        }
+        Some(ClipboardRead::Ready(text)) => {
+            output.extend(encode_osc52_response(&text, &selector, c1_mode))
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn drain_clipboard_read(
+    pending: &mut Option<PendingClipboardRead>,
+    output: &mut Vec<u8>,
+) {
+    let Some(read) = pending.as_ref() else {
+        return;
+    };
+    if let Poll::Ready(text) = read.text.poll() {
+        if let Some(text) = text {
+            output.extend(encode_osc52_response(&text, &read.selector, read.c1_mode));
+        }
+        *pending = None;
+    }
+}
 
 /// Host-driven OSC 52 clipboard operation that needs app-level approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,15 +82,39 @@ pub enum ClipboardRequest {
 }
 
 impl ClipboardRequest {
-    /// Short human-readable feature name for permission UI.
-    pub fn permission_feature(&self) -> &'static str {
+    /// Describe the selection and show a bounded preview of a write.
+    pub fn permission_feature(&self) -> String {
         match self {
-            Self::Read { .. } => "clipboard read",
-            Self::Write { .. } => "clipboard write",
+            Self::Read { kind, .. } => format!("Read {}", selection_name(*kind)),
+            Self::Write { kinds, text } => {
+                let targets = kinds
+                    .iter()
+                    .map(|&kind| selection_name(kind))
+                    .collect::<Vec<_>>();
+                let mut preview: String = text
+                    .chars()
+                    .take(80)
+                    .flat_map(char::escape_default)
+                    .collect();
+                if text.chars().nth(80).is_some() {
+                    preview.push_str("...");
+                }
+                format!(
+                    "Write {} ({} bytes)\n\"{preview}\"",
+                    targets.join(" and "),
+                    text.len()
+                )
+            }
         }
     }
 }
 
+fn selection_name(kind: ClipboardKind) -> &'static str {
+    match kind {
+        ClipboardKind::Clipboard => "clipboard",
+        ClipboardKind::Primary => "primary selection",
+    }
+}
 /// Append pasted text to `pending_output`, wrapping it in bracketed-paste
 /// markers when mode 2004 is active.
 pub fn paste(
@@ -48,16 +124,18 @@ pub fn paste(
     text: &str,
 ) {
     const PASTE_END: &str = "\x1b[201~";
+    const PASTE_END_C1: &str = "\u{009b}201~";
     if bracketed_paste {
         conformance::write_csi(pending_output, c1_mode, format_args!("200~"));
-        for chunk in text.split(PASTE_END) {
-            pending_output.extend_from_slice(chunk.as_bytes());
-        }
+    }
+    for chunk in text
+        .split(PASTE_END)
+        .flat_map(|chunk| chunk.split(PASTE_END_C1))
+    {
+        pending_output.extend_from_slice(chunk.as_bytes());
+    }
+    if bracketed_paste {
         conformance::write_csi(pending_output, c1_mode, format_args!("201~"));
-    } else {
-        for chunk in text.split(PASTE_END) {
-            pending_output.extend_from_slice(chunk.as_bytes());
-        }
     }
 }
 
@@ -115,6 +193,14 @@ pub(crate) fn osc52_read_response(
     let Some(text) = clipboard.get(kind) else {
         return Vec::new();
     };
+    encode_osc52_response(&text, response_selector, c1_mode)
+}
+
+fn encode_osc52_response(
+    text: &str,
+    response_selector: &[u8],
+    c1_mode: C1Mode,
+) -> Vec<u8> {
     let encoded = BASE64.encode(text.as_bytes());
     let mut pending_output = Vec::new();
     conformance::push_osc_prefix(&mut pending_output, c1_mode);

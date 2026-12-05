@@ -425,6 +425,7 @@ fn append_visible_physical_images<'a>(
         }
         let (image, id, frame_index, next_frame_in) = match &img.image {
             crate::PlacedImageData::Inline(image) => {
+                let image = &image.image;
                 let elapsed = now.saturating_duration_since(img.placed_at);
                 let next_frame_in = image
                     .is_animated()
@@ -1076,16 +1077,21 @@ mod tests {
     ) -> u64 {
         let id = term.images.next_image_id;
         term.images.next_image_id += 1;
+        let image = term
+            .active
+            .inline_image_budget
+            .retain(
+                image41::DecodedImage::single_frame(1, 16, vec![0, 0, 0, 255]),
+                usize::MAX,
+            )
+            .unwrap();
         term.active.images.insert(
             id,
             PlacedImage {
-                image: crate::PlacedImageData::Inline(image41::DecodedImage::single_frame(
-                    1,
-                    16,
-                    vec![0, 0, 0, 255],
-                )),
+                image,
                 id,
                 kitty_image_id: None,
+                is_kitty: false,
                 kitty_placement_id: None,
                 row,
                 col: 0,

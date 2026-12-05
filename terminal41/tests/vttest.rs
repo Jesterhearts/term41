@@ -198,6 +198,7 @@ fn decaln_resets_scroll_region() {
 #[test]
 fn deccolm_set_resizes_to_132() {
     let mut t = VtTerm::new_80x24();
+    t.allow_host_resize();
     // Mode 40 must be enabled before DECCOLM is honoured.
     t.process(b"\x1b[?40h\x1b[?3h");
     assert_eq!(t.inner.viewport().cols, 132);
@@ -207,6 +208,7 @@ fn deccolm_set_resizes_to_132() {
 #[test]
 fn deccolm_reset_restores_80() {
     let mut t = VtTerm::new_80x24();
+    t.allow_host_resize();
     t.process(b"\x1b[?40h");
     t.process(b"\x1b[?3h");
     t.process(b"\x1b[?3l");

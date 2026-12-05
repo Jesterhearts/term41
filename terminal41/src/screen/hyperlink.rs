@@ -1,5 +1,11 @@
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
+use std::sync::Arc;
+
+const MAX_LINKS: usize = 4096;
+pub(crate) const MAX_URI_BYTES: usize = 4096;
+pub(crate) const MAX_ID_BYTES: usize = 256;
 
 /// Identifier for a hyperlink interned in [`HyperlinkRegistry`]. Stored
 /// per-cell in [`Row`](super::Row); `NonZeroU32` lets `Option<HyperlinkId>`
@@ -13,22 +19,19 @@ pub struct HyperlinkId(NonZeroU32);
 /// is the same link reflowed across cells", which avoids visually splitting a
 /// long URL into several adjacent-but-distinct underlines.
 ///
-/// Entries are never freed. Cells in scrollback can keep an id alive
-/// indefinitely, and there is no callback when those cells fall out of
-/// history. In practice the registry stays tiny (a session typically emits a
-/// few dozen unique URLs); a long-running shell that prints millions of
-/// distinct hyperlinks would need GC, which can be added later without
-/// touching the per-cell representation.
+/// Evict the oldest entries when the registry fills. IDs are never reused,
+/// so a forgotten link in scrollback can never open a different target.
 #[derive(Debug, Default)]
 pub struct HyperlinkRegistry {
-    entries: Vec<String>,
+    entries: VecDeque<HyperlinkKey>,
     by_key: HashMap<HyperlinkKey, HyperlinkId>,
+    last_id: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HyperlinkKey {
-    id_param: Option<String>,
-    uri: String,
+    id_param: Option<Arc<str>>,
+    uri: Arc<str>,
 }
 
 impl HyperlinkRegistry {
@@ -44,20 +47,27 @@ impl HyperlinkRegistry {
         &mut self,
         id_param: Option<&str>,
         uri: &str,
-    ) -> HyperlinkId {
+    ) -> Option<HyperlinkId> {
+        if uri.len() > MAX_URI_BYTES || id_param.is_some_and(|id| id.len() > MAX_ID_BYTES) {
+            return None;
+        }
         let key = HyperlinkKey {
-            id_param: id_param.map(str::to_owned),
-            uri: uri.to_owned(),
+            id_param: id_param.map(Arc::from),
+            uri: Arc::from(uri),
         };
         if let Some(&existing) = self.by_key.get(&key) {
-            return existing;
+            return Some(existing);
         }
-        // Indices are 1-based so 0 stays available as the niche for `Option`.
-        let raw = u32::try_from(self.entries.len() + 1).expect("hyperlink id overflow");
-        let id = HyperlinkId(NonZeroU32::new(raw).expect("non-zero by construction"));
-        self.entries.push(uri.to_owned());
+        let id = HyperlinkId(NonZeroU32::new(self.last_id.checked_add(1)?)?);
+        self.last_id = id.0.get();
+        if self.entries.len() == MAX_LINKS
+            && let Some(oldest) = self.entries.pop_front()
+        {
+            self.by_key.remove(&oldest);
+        }
+        self.entries.push_back(key.clone());
         self.by_key.insert(key, id);
-        id
+        Some(id)
     }
 
     /// Resolve a hyperlink id to its URI.
@@ -65,8 +75,9 @@ impl HyperlinkRegistry {
         &self,
         id: HyperlinkId,
     ) -> Option<&str> {
-        let idx = id.0.get() as usize - 1;
-        self.entries.get(idx).map(String::as_str)
+        let from_end = self.last_id.checked_sub(id.0.get())? as usize;
+        let idx = self.entries.len().checked_sub(1 + from_end)?;
+        self.entries.get(idx).map(|entry| entry.uri.as_ref())
     }
 }
 
@@ -101,7 +112,7 @@ mod tests {
     #[test]
     fn get_returns_uri() {
         let mut r = HyperlinkRegistry::new();
-        let id = r.intern(None, "https://example.com");
+        let id = r.intern(None, "https://example.com").unwrap();
         assert_eq!(r.get(id), Some("https://example.com"));
     }
 }

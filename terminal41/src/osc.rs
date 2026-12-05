@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use clip41::Clipboard;
 #[cfg(test)]
 use clip41::ClipboardKind;
-#[cfg(test)]
 use config41::ClipboardPermissions;
 use config41::ColorPalette;
 use config41::FeaturePermissions;
 #[cfg(test)]
 use config41::PermissionPolicy;
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
 
 use self::clipboard::ClipboardAction;
 use self::color_query::ColorControlAction;
@@ -37,6 +38,7 @@ use crate::activity::{
 use crate::dynamic_color::DynamicColorTarget;
 use crate::dynamic_color::RuntimeColorOverrides;
 use crate::io::clipboard::ClipboardRequest;
+use crate::io::clipboard::PendingClipboardRead;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
 #[cfg(test)]
@@ -49,6 +51,7 @@ mod directory;
 mod hyperlink;
 mod iterm;
 mod shell_integration;
+pub(crate) use shell_integration::ShellPromptTrust;
 mod title;
 
 // -- OSC command numbers ------------------------------------------------------
@@ -135,6 +138,22 @@ fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+fn is_metadata_character(ch: char) -> bool {
+    !ch.is_control()
+        && CodePointMapData::<GeneralCategory>::new().get(ch) != GeneralCategory::Format
+}
+
+fn bounded_metadata(
+    text: &str,
+    max_bytes: usize,
+) -> String {
+    let end = text.floor_char_boundary(max_bytes.min(text.len()));
+    text[..end]
+        .chars()
+        .filter(|&ch| is_metadata_character(ch))
+        .collect()
+}
+
 /// Dispatch an OSC payload to the appropriate handler. Unrecognised commands
 /// are silently dropped — that's the standard behavior and avoids spurious
 /// noise from apps probing for terminal features.
@@ -142,6 +161,7 @@ fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
 pub(super) fn handle_osc(
     payload: &[u8],
     clipboard: &mut Clipboard,
+    pending_clipboard_read: &mut Option<PendingClipboardRead>,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -174,10 +194,15 @@ pub(super) fn handle_osc(
     cell_width: u32,
     cell_height: u32,
 ) {
-    let action = parse_osc(payload);
+    let action = parse_osc_with_permissions(
+        payload,
+        &feature_permissions.clipboard,
+        clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS,
+    );
     apply_parsed_osc()
         .action(action)
         .clipboard(clipboard)
+        .pending_clipboard_read(pending_clipboard_read)
         .pending_output(pending_output)
         .clipboard_requests(clipboard_requests)
         .feature_permissions(feature_permissions)
@@ -204,7 +229,16 @@ pub(super) fn handle_osc(
         .call();
 }
 
+#[cfg(test)]
 fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
+    parse_osc_with_permissions(payload, &config41::ClipboardPermissions::default(), false)
+}
+
+fn parse_osc_with_permissions<'a>(
+    payload: &'a [u8],
+    clipboard_permissions: &ClipboardPermissions,
+    queue_full: bool,
+) -> ParsedOscAction<'a> {
     let (cmd_bytes, rest) = split_osc(payload);
     let Some(cmd): Option<u16> = std::str::from_utf8(cmd_bytes)
         .ok()
@@ -233,7 +267,7 @@ fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
         OscCommand::FgColor => parse_dynamic_color(rest, DynamicColorTarget::Foreground),
         OscCommand::BgColor => parse_dynamic_color(rest, DynamicColorTarget::Background),
         OscCommand::CursorColor => parse_dynamic_color(rest, DynamicColorTarget::Cursor),
-        OscCommand::Clipboard => clipboard::parse(rest)
+        OscCommand::Clipboard => clipboard::parse(rest, clipboard_permissions, queue_full)
             .map(ParsedOscAction::Clipboard)
             .unwrap_or(ParsedOscAction::Unsupported),
         OscCommand::ResetPalette => color_query::parse_palette_reset(rest)
@@ -285,6 +319,7 @@ fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
     clipboard: &mut Clipboard,
+    pending_clipboard_read: &mut Option<PendingClipboardRead>,
     pending_output: &mut Vec<u8>,
     clipboard_requests: &mut Vec<ClipboardRequest>,
     feature_permissions: &FeaturePermissions,
@@ -339,6 +374,7 @@ fn apply_parsed_osc(
         ParsedOscAction::Clipboard(action) => clipboard::apply(
             action,
             clipboard,
+            pending_clipboard_read,
             c1_mode,
             pending_output,
             clipboard_requests,
@@ -540,6 +576,7 @@ mod tests {
         dec_color: DecColorState,
         runtime_colors: RuntimeColorOverrides,
         clipboard_requests: Vec<ClipboardRequest>,
+        pending_clipboard_read: Option<PendingClipboardRead>,
         feature_permissions: FeaturePermissions,
     }
 
@@ -590,6 +627,7 @@ mod tests {
                 dec_color,
                 runtime_colors: RuntimeColorOverrides::default(),
                 clipboard_requests: Vec::new(),
+                pending_clipboard_read: None,
                 feature_permissions: FeaturePermissions {
                     clipboard: ClipboardPermissions {
                         read: PermissionPolicy::Allow,
@@ -619,6 +657,7 @@ mod tests {
             handle_osc()
                 .payload(payload)
                 .clipboard(&mut self.clipboard)
+                .pending_clipboard_read(&mut self.pending_clipboard_read)
                 .pending_output(&mut self.pending)
                 .clipboard_requests(&mut self.clipboard_requests)
                 .feature_permissions(&self.feature_permissions)

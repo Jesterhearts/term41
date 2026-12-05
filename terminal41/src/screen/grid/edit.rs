@@ -5,7 +5,6 @@ use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
 use crate::image::clear_anchored_cells;
-use crate::image::clear_in_range;
 use crate::image::shift_anchored_cells_left;
 use crate::image::shift_anchored_cells_right;
 use crate::screen::grid::Cursor;
@@ -111,7 +110,6 @@ pub(crate) fn erase_in_display(
                 clear_row(grid, r);
                 reset_row_after_full_clear(&mut grid.rows[r]);
             }
-            clear_in_range(images, first_visible, grid.rows.len());
             clear_anchored_cells(images, first_visible, grid.rows.len(), 0, cols);
         }
         3 => {
@@ -157,7 +155,6 @@ pub(crate) fn erase_in_display_selective(
             for r in first_visible..grid.rows.len() {
                 clear_row_selective(grid, r);
             }
-            clear_in_range(images, first_visible, grid.rows.len());
             clear_anchored_cells(images, first_visible, grid.rows.len(), 0, cols);
         }
         _ => {}

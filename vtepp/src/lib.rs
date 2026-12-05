@@ -151,7 +151,7 @@ pub enum Action<'d> {
     /// A complete OSC (Operating System Command) string.
     ///
     /// The payload contains the raw bytes between the OSC introducer and its
-    /// terminator (BEL, ST, or a cancelling control), with the terminator
+    /// terminator (BEL or ST), with the terminator
     /// itself excluded. Stays owned because OSCs typically span multiple
     /// `parse()` calls (clipboard/image payloads are large) and are reassembled
     /// inside the parser.
@@ -177,6 +177,8 @@ pub enum Action<'d> {
     Put(&'d [u8]),
     /// End of a DCS string.
     Unhook,
+    /// Drop a DCS payload without dispatching it.
+    CancelDcs,
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +215,7 @@ enum RawAction {
     /// input buffer.
     PutByte,
     Unhook,
+    CancelDcs,
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +389,7 @@ pub struct Parser {
     pending_byte: Option<u8>,
     string_utf8_continuations: u8,
     string_utf8_lead: Option<u8>,
+    accept_c1: bool,
 
     // UTF-8 decoder.
     utf8_buf: [u8; 4],
@@ -399,6 +403,8 @@ pub struct Parser {
     // APC string accumulator — same pattern as osc_buf. Used by the kitty
     // graphics protocol (ESC _ G ...).
     apc_buf: Vec<u8>,
+    escaping_string: Option<State>,
+    string_overflow: bool,
 }
 
 impl Default for Parser {
@@ -426,11 +432,14 @@ impl Parser {
             pending_byte: None,
             string_utf8_continuations: 0,
             string_utf8_lead: None,
+            accept_c1: true,
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_needed: 0,
             osc_buf: Vec::new(),
             apc_buf: Vec::new(),
+            escaping_string: None,
+            string_overflow: false,
         }
     }
 
@@ -585,11 +594,27 @@ impl Parser {
     // -- exit actions -------------------------------------------------------
 
     fn exit_action(&mut self) -> Option<RawAction> {
+        self.finish_string(self.state, true)
+    }
+
+    fn finish_string(
+        &mut self,
+        state: State,
+        complete: bool,
+    ) -> Option<RawAction> {
         self.reset_string_utf8();
-        match self.state {
-            State::DcsPassthrough => Some(RawAction::Unhook),
-            State::OscString => Some(RawAction::OscDispatch(std::mem::take(&mut self.osc_buf))),
-            State::ApcString => Some(RawAction::ApcDispatch(std::mem::take(&mut self.apc_buf))),
+        let overflow = std::mem::take(&mut self.string_overflow);
+        match state {
+            State::DcsPassthrough if complete => Some(RawAction::Unhook),
+            State::DcsPassthrough => Some(RawAction::CancelDcs),
+            State::OscString => {
+                let data = std::mem::take(&mut self.osc_buf);
+                (complete && !overflow).then_some(RawAction::OscDispatch(data))
+            }
+            State::ApcString => {
+                let data = std::mem::take(&mut self.apc_buf);
+                (complete && !overflow).then_some(RawAction::ApcDispatch(data))
+            }
             _ => None,
         }
     }
@@ -633,6 +658,16 @@ impl Parser {
         &mut self,
         byte: u8,
     ) -> Option<RawAction> {
+        if let Some(state) = self.escaping_string.take() {
+            if byte == b'\\' {
+                self.state = State::Ground;
+                return self.finish_string(state, true);
+            }
+            if let Some(cancel) = self.finish_string(state, false) {
+                self.pending_byte = Some(byte);
+                return Some(cancel);
+            }
+        }
         // Handle UTF-8 continuation bytes before anywhere transitions.
         if self.state == State::Utf8 {
             if byte & 0xC0 == 0x80 {
@@ -652,7 +687,7 @@ impl Parser {
         // that's how 7-bit hosts terminate an OSC/DCS (ESC \ sequence).
         match byte {
             0x18 | 0x1A => {
-                let exit = self.exit_action();
+                let exit = self.finish_string(self.state, false);
                 self.state = State::Ground;
                 if let Some(exit) = exit {
                     self.pending_execute = Some(byte);
@@ -661,10 +696,19 @@ impl Parser {
                 return Some(RawAction::Execute(byte));
             }
             0x1B => {
-                let exit = self.exit_action();
+                if matches!(
+                    self.state,
+                    State::OscString
+                        | State::ApcString
+                        | State::DcsPassthrough
+                        | State::DcsIgnore
+                        | State::SosPmApcString
+                ) {
+                    self.escaping_string = Some(self.state);
+                }
                 self.clear_params();
                 self.state = State::Escape;
-                return exit;
+                return None;
             }
             _ => {}
         }
@@ -681,12 +725,12 @@ impl Parser {
         );
         if in_string_state {
             let continuation = self.string_utf8_continuation(byte);
-            if byte == 0x9C && !continuation {
+            if self.accept_c1 && byte == 0x9C && !continuation {
                 let exit = self.exit_action();
                 self.state = State::Ground;
                 return exit;
             }
-        } else {
+        } else if self.accept_c1 {
             match byte {
                 0x90 => {
                     let exit = self.exit_action();
@@ -1132,7 +1176,9 @@ impl Parser {
             // the scalar boundary case where ParseIter calls into here with a
             // non-printable-but-kept byte. Emit PutByte so the iterator can
             // wrap it in a one-byte slice of the input buffer.
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F | 0x20..=0x7E => Some(RawAction::PutByte),
+            0x00..=0x17 | 0x19 | 0x1C..=0x1F | 0x20..=0x7E | 0x80..=0xFF => {
+                Some(RawAction::PutByte)
+            }
             _ => None,
         }
     }
@@ -1157,9 +1203,7 @@ impl Parser {
                 exit
             }
             _ => {
-                if self.osc_buf.len() < MAX_OSC_LEN {
-                    self.osc_buf.push(byte);
-                }
+                append_string(&mut self.osc_buf, &mut self.string_overflow, &[byte]);
                 None
             }
         }
@@ -1177,9 +1221,7 @@ impl Parser {
                 exit
             }
             _ => {
-                if self.apc_buf.len() < MAX_OSC_LEN {
-                    self.apc_buf.push(byte);
-                }
+                append_string(&mut self.apc_buf, &mut self.string_overflow, &[byte]);
                 None
             }
         }
@@ -1190,6 +1232,22 @@ impl Parser {
         _byte: u8,
     ) -> Option<RawAction> {
         None
+    }
+}
+
+fn append_string(
+    buffer: &mut Vec<u8>,
+    overflow: &mut bool,
+    bytes: &[u8],
+) {
+    if *overflow {
+        return;
+    }
+    if bytes.len() > MAX_OSC_LEN - buffer.len() {
+        *buffer = Vec::new();
+        *overflow = true;
+    } else {
+        buffer.extend_from_slice(bytes);
     }
 }
 
@@ -1290,10 +1348,11 @@ impl<'a> Iterator for ParseIter<'a> {
                 if n > 0 {
                     let buf = &self.data[start..start + n];
                     self.parser.reset_string_utf8();
-                    let remaining = MAX_OSC_LEN.saturating_sub(self.parser.apc_buf.len());
-                    self.parser
-                        .apc_buf
-                        .extend_from_slice(&buf[..buf.len().min(remaining)]);
+                    append_string(
+                        &mut self.parser.apc_buf,
+                        &mut self.parser.string_overflow,
+                        buf,
+                    );
                     self.pos += n;
                     continue;
                 }
@@ -1325,6 +1384,15 @@ impl<'a> Iterator for ParseIter<'a> {
 }
 
 impl<'a> ParseIter<'a> {
+    /// Choose whether raw C1 bytes are controls on subsequent iterations.
+    /// Valid UTF-8 continuation bytes are text regardless of this setting.
+    pub fn set_accept_c1(
+        &mut self,
+        accept: bool,
+    ) {
+        self.parser.accept_c1 = accept;
+    }
+
     /// Number of input bytes consumed so far.
     pub fn tell(&self) -> usize {
         self.pos
@@ -1368,6 +1436,7 @@ impl<'a> ParseIter<'a> {
             // The byte that produced this was at self.pos - 1.
             RawAction::PutByte => Action::Put(&self.data[self.pos - 1..self.pos]),
             RawAction::Unhook => Action::Unhook,
+            RawAction::CancelDcs => Action::CancelDcs,
         }
     }
 }
@@ -1413,6 +1482,7 @@ mod tests {
         Hook(char),
         Put(Vec<u8>),
         Unhook,
+        CancelDcs,
     }
 
     fn collect(input: &[u8]) -> Vec<Owned> {
@@ -1439,6 +1509,7 @@ mod tests {
                 Action::Hook { action, .. } => Owned::Hook(action),
                 Action::Put(b) => Owned::Put(b.to_vec()),
                 Action::Unhook => Owned::Unhook,
+                Action::CancelDcs => Owned::CancelDcs,
             })
             .collect()
     }
@@ -1473,15 +1544,14 @@ mod tests {
     }
 
     #[test]
-    fn osc_payload_truncates_at_max_len() {
+    fn oversized_osc_is_discarded() {
         // Sequence is well over MAX_OSC_LEN when we include the terminator.
         let mut input = Vec::with_capacity(MAX_OSC_LEN + 16);
         input.extend_from_slice(b"\x1b]");
         input.resize(input.len() + MAX_OSC_LEN + 8, b'a');
         input.push(0x07);
         let out = osc_payloads(&input);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].len(), MAX_OSC_LEN);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -1787,12 +1857,9 @@ mod tests {
     }
 
     #[test]
-    fn execute_byte_after_osc_dispatched_in_order() {
-        // SUB (0x1A) inside an OSC string should first emit the dispatched
-        // OSC payload, then the Execute for SUB.
+    fn sub_discards_an_unterminated_osc() {
         let out = collect(b"\x1b]0;title\x1a");
-        assert_eq!(out[0], Owned::Osc(b"0;title".to_vec()));
-        assert_eq!(out[1], Owned::Execute(0x1A));
+        assert_eq!(out, [Owned::Execute(0x1A)]);
     }
 
     #[test]

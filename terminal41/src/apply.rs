@@ -83,26 +83,37 @@ fn legacy_emoji_compatibility_active(terminal: &Terminal) -> bool {
     }
 }
 
-/// Apply a single parsed VTE action to the terminal state. The runtime holds
-/// the terminal lock while parsing and applying a byte chunk, then delivers
-/// the collected effects after releasing the lock.
+/// Apply a single parsed VTE action to the terminal state.
 ///
 /// Hook/Put/Unhook (DCS accumulation) are handled by the terminal thread
 /// directly and should not be passed here.
 #[must_use]
 pub(crate) fn apply(
-    terminal: &mut Terminal,
-    action: Action<'_>,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    mut action: Action<'_>,
     effects: &mut TerminalEffects,
 ) -> dispatch::PendingApplication {
+    let terminal = access.terminal();
+    let trusted_prompt_before = terminal.trusted_shell_prompt();
+    if let Action::OscDispatch(bytes) = &action {
+        terminal.shell_prompt_trust.observe(
+            bytes,
+            terminal.metadata.shell_integration_phase,
+            terminal.on_alt_screen,
+        );
+    }
+    let private_prompt_marker =
+        matches!(&action, Action::OscDispatch(bytes) if bytes.starts_with(b"133;B;term41="));
     let action = dispatch::classify_action(
         &terminal.active,
         &terminal.modes,
         &terminal.protocol.drcs,
         &mut terminal.vt52_cursor_addr,
-        &action,
+        &mut action,
     );
-    trace!("Classified action: {:?}", action);
+    if !private_prompt_marker {
+        trace!("Classified action: {:?}", action);
+    }
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
     let input_context_before = snapshot_dirty::input_context_state(terminal);
@@ -158,6 +169,7 @@ pub(crate) fn apply(
                 dispatch::EscAction::Parsed(crate::parser::ParsedEscAction::HardReset)
             ) {
                 terminal.activity = Default::default();
+                terminal.shell_prompt_trust.authenticated = false;
             }
             dispatch::apply_esc_action(
                 action,
@@ -189,10 +201,18 @@ pub(crate) fn apply(
             );
             dispatch::PendingApplication::None
         }
+        dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(data)) => {
+            graphics::handle_iterm_graphics(
+                data.strip_prefix(b"1337;").expect("OSC 1337 prefix"),
+                access,
+            );
+            dispatch::PendingApplication::None
+        }
         dispatch::TerminalAction::Osc(action) => {
             dispatch::apply_osc_action(
                 action,
                 &mut terminal.clipboard,
+                &mut terminal.pending_clipboard_read,
                 &mut effects.host_bytes,
                 &mut effects.clipboard_requests,
                 &terminal.protocol.feature_permissions,
@@ -216,40 +236,26 @@ pub(crate) fn apply(
                 &mut terminal.runtime_colors,
                 terminal.cell_width,
                 terminal.cell_height,
-                &mut terminal.images.iterm_chunked,
-                terminal.protocol.limits,
-                &mut terminal.images.next_image_id,
                 terminal.modes.insert_mode,
             );
             dispatch::PendingApplication::None
         }
-        dispatch::TerminalAction::Apc(action) => {
-            dispatch::apply_apc_action(
-                action,
-                &mut terminal.images.kitty_images,
-                &mut terminal.images.kitty_chunked,
-                &mut effects.kitty_file_requests,
-                terminal.protocol.feature_permissions.kitty_graphics_files,
-                terminal.protocol.limits,
-                &mut terminal.active,
-                &terminal.viewport,
-                &terminal.palette,
-                &mut terminal.images.next_image_id,
-                terminal.cell_height,
-                terminal.cell_width,
-                terminal.modes.c1_mode,
-                &mut effects.host_bytes,
-            );
+        dispatch::TerminalAction::Apc(dispatch::ApcAction::KittyGraphics(data)) => {
+            graphics::handle_kitty_graphics(&data, access, effects);
             dispatch::PendingApplication::None
         }
     };
+    let terminal = access.terminal();
     if terminal.on_alt_screen != was_on_alt_screen {
         terminal.selection = None;
+        terminal.shell_prompt_trust.authenticated = false;
     }
     terminal
         .kitty_keyboard
         .set_alternate_screen(terminal.on_alt_screen);
-    if snapshot_dirty::input_context_state(terminal) != input_context_before {
+    if snapshot_dirty::input_context_state(terminal) != input_context_before
+        || terminal.trusted_shell_prompt() != trusted_prompt_before
+    {
         effects.input_context_changed = true;
     }
     snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope);
@@ -279,8 +285,6 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
 }
 
 /// Place a fully-decoded sixel image at the current cursor position.
-/// Called by the terminal thread *after* parsing the sixel data outside
-/// the lock, so the CPU-intensive decode doesn't block rendering.
 pub fn place_sixel_image(
     terminal: &mut Terminal,
     image: image41::DecodedImage,
@@ -294,28 +298,32 @@ pub fn place_sixel_image(
     ) else {
         return;
     };
+    let display_width = image.width;
+    let display_height = image.height;
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let popped_before: usize = terminal.active.grid.total_popped;
+    let row = screen::active_row_index(&terminal.active, &terminal.viewport);
+    let image_rows = layout.rows;
+    let Some(image) = crate::image::retain_inline_replacement(
+        &mut terminal.active,
+        image,
+        terminal.protocol.limits.inline_graphics_decoded_bytes,
+        row,
+        image_rows.max(1) as usize,
+        terminal.cell_height,
+    ) else {
+        return;
+    };
 
     let id = terminal.images.next_image_id;
     terminal.images.next_image_id += 1;
-    let row = screen::active_row_index(&terminal.active, &terminal.viewport);
-    let image_rows = layout.rows;
-    crate::image::remove_overlapping(
-        &mut terminal.active.images,
-        row,
-        image_rows.max(1) as usize,
-        terminal.active.cursor.col,
-        terminal.cell_height,
-    );
-    let display_width = image.width;
-    let display_height = image.height;
     terminal.active.images.insert(
         id,
         PlacedImage {
-            image: crate::PlacedImageData::Inline(image),
+            image,
             id,
             kitty_image_id: None,
+            is_kitty: false,
             kitty_placement_id: None,
             row,
             col: terminal.active.cursor.col,

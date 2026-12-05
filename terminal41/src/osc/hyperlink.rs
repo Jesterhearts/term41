@@ -12,13 +12,17 @@ pub(super) enum HyperlinkAction<'a> {
 pub(super) fn parse(rest: &[u8]) -> HyperlinkAction<'_> {
     let (params, uri) = split_osc(rest);
 
-    if uri.is_empty() {
+    if uri.is_empty() || uri.len() > crate::screen::hyperlink::MAX_URI_BYTES || params.len() > 1024
+    {
         return HyperlinkAction::Clear;
     }
 
     let Ok(uri) = std::str::from_utf8(uri) else {
         return HyperlinkAction::Clear;
     };
+    if !uri.chars().all(super::is_metadata_character) {
+        return HyperlinkAction::Clear;
+    }
 
     let id = params.split(|&b| b == b':').find_map(|kv| {
         let (key, value) = split_key_value(kv)?;
@@ -35,6 +39,6 @@ pub(super) fn apply(
 ) {
     match action {
         HyperlinkAction::Clear => *current = None,
-        HyperlinkAction::Open { id, uri } => *current = Some(registry.intern(id, uri)),
+        HyperlinkAction::Open { id, uri } => *current = registry.intern(id, uri),
     }
 }

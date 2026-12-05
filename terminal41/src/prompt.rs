@@ -245,11 +245,10 @@ fn prompts_in_rows(
     rows.iter()
         .take(len)
         .enumerate()
-        .filter_map(move |(local, row)| {
-            row.prompt_start.then(|| PromptRef {
-                rendered_row: base + local as u64,
-                active_abs_row: active_abs_base.map(|abs| abs + local as u64),
-            })
+        .filter(|(_, row)| row.prompt_start)
+        .map(move |(local, _)| PromptRef {
+            rendered_row: base + local as u64,
+            active_abs_row: active_abs_base.map(|abs| abs + local as u64),
         })
 }
 

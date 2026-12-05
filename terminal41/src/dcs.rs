@@ -1,6 +1,5 @@
 use config41::TerminalLimits;
 
-use crate::Terminal;
 use crate::TerminalEffects;
 use crate::apply;
 use crate::charset;
@@ -55,6 +54,10 @@ impl HookAccumulator {
                 .complete()
                 .map(HookAccumulation::Complete)
                 .unwrap_or(HookAccumulation::Pending),
+            vtepp::Action::CancelDcs => {
+                self.complete();
+                HookAccumulation::Pending
+            }
             action => HookAccumulation::NotDcs(action),
         }
     }
@@ -151,21 +154,29 @@ fn hook_payload_limit(
         ('{', []) => limits.drcs_payload_bytes,
         ('|', []) => limits.decudk_payload_bytes,
         ('q', b"+") => limits.xtgettcap_payload_bytes,
-        ('z', b"!") => limits.macro_storage_bytes,
+        ('z', b"!") if limits.macro_storage_bytes != 0 => {
+            // Hex-encoded definitions need two wire bytes per stored byte.
+            limits
+                .macro_storage_bytes
+                .saturating_mul(2)
+                .saturating_add(256)
+        }
         ('q', b"$") | ('u', b"!") => 256,
+        // Each of the 65535 addressable tab stops needs at most six bytes.
+        ('t', b"$") => 384 * 1024,
         // Color table reports can contain 256 entries.
-        ('t' | 'p', b"$") => 8 * 1024,
+        ('p', b"$") => 8 * 1024,
         _ => 0,
     }
 }
 
 pub(crate) fn dispatch_hook(
     hook: HookState,
-    terminal: &mut Terminal,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
     let action = parse_dcs_hook(hook);
-    apply_dcs_action(action, terminal, effects);
+    apply_dcs_action(action, access, effects);
 }
 
 fn parse_dcs_hook(hook: HookState) -> ParsedDcsAction {
@@ -232,9 +243,10 @@ fn flat_params(params: &vtepp::Params) -> Vec<u16> {
 
 fn apply_dcs_action(
     action: ParsedDcsAction,
-    terminal: &mut Terminal,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
+    let terminal = access.terminal();
     match action {
         ParsedDcsAction::Ignore => {}
         ParsedDcsAction::XtGetTCaps { payload } => {
@@ -250,12 +262,11 @@ fn apply_dcs_action(
             report::handle_decrqss(&payload, terminal, &mut effects.host_bytes);
         }
         ParsedDcsAction::Sixel { params, payload } => {
-            if let Some(image) = image41::sixel::parse_sixel(
-                params,
-                &payload,
-                terminal.protocol.limits.inline_graphics_decoded_bytes,
-            ) {
-                apply::place_sixel_image(terminal, image);
+            let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
+            if let Some(image) =
+                access.without_lock(|| image41::sixel::parse_sixel(params, &payload, limit))
+            {
+                apply::place_sixel_image(access.terminal(), image);
             }
         }
         ParsedDcsAction::AssignUserPreferredSupplementalSet { ps, payload } => {

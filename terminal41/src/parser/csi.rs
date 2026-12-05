@@ -847,7 +847,7 @@ fn apply_main_csi(
             );
         }
         MainCsiAction::ScrollUp { count } => {
-            let n = count.max(1) as u32;
+            let n = u32::from(count.max(1)).min(screen.scroll_bottom - screen.scroll_top + 1);
             if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
                 screen::scroll_full_viewport_up(screen, &viewport, n);
             } else if screen::page_can_scroll_down(screen, &viewport) {
@@ -1053,7 +1053,7 @@ pub(crate) fn csi_apply(
                 };
                 match mode {
                     mode::PrivateMode::Deccolm => {
-                        if !modes.allow_deccolm {
+                        if !modes.allow_deccolm || !feature_permissions.host_resize {
                             continue;
                         }
                         let new_cols = if enable {
@@ -1260,7 +1260,10 @@ pub(crate) fn csi_apply(
             conformance::write_csi(pending_output, modes.c1_mode, format_args!("{ps};{pm}$y"));
         }
         ParsedCsiAction::ResizeColumns { cols } => {
-            let Some(cols) = matches!(cols, 80 | 132).then_some(cols as u32) else {
+            let Some(cols) = (feature_permissions.host_resize && matches!(cols, 80 | 132))
+                .then_some(u32::from(cols))
+                .filter(|&cols| cols != viewport.cols)
+            else {
                 return;
             };
             let old_cols = viewport.cols;
@@ -1447,7 +1450,10 @@ pub(crate) fn csi_apply(
             }
         }
         ParsedCsiAction::SetScreenLines { lines } => {
-            if let Some(rows) = valid_screen_lines(lines) {
+            if feature_permissions.host_resize
+                && let Some(rows) = valid_screen_lines(lines)
+                && rows != viewport.rows
+            {
                 let page_rows = screen::page_rows(screen).unwrap_or(rows.max(viewport.rows));
                 for screen in [&mut *screen, &mut *stash] {
                     screen::activate_page_memory(
@@ -1668,11 +1674,7 @@ pub(crate) fn csi_apply(
             }
         }
         ParsedCsiAction::ReportXtVersion => {
-            conformance::write_dcs(
-                pending_output,
-                modes.c1_mode,
-                format_args!(">|term41 {}", env!("CARGO_PKG_VERSION")),
-            );
+            conformance::write_dcs(pending_output, modes.c1_mode, format_args!(">|term41"));
         }
         ParsedCsiAction::ReportSecondaryDeviceAttrs => {
             conformance::write_csi(pending_output, modes.c1_mode, format_args!(">41;0;0c"));
