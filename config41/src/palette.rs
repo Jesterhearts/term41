@@ -192,10 +192,7 @@ fn parse_color_or_default(
     label: &str,
 ) -> Srgb<u8> {
     match s {
-        Some(string) => match Srgb::from_str(string)
-            .ok()
-            .or_else(|| crate::palette_crate::named::from_str(string))
-        {
+        Some(string) => match parse_ascii_color(string) {
             Some(c) => c,
             None => {
                 warn!("invalid color for {label}: {string:?}; using default");
@@ -210,13 +207,19 @@ fn parse_color_optional(
     s: &str,
     label: &str,
 ) -> Option<Srgb<u8>> {
+    parse_ascii_color(s).or_else(|| {
+        warn!("invalid color for {label}: {s:?}; ignoring");
+        None
+    })
+}
+
+fn parse_ascii_color(s: &str) -> Option<Srgb<u8>> {
+    if !s.is_ascii() {
+        return None;
+    }
     Srgb::from_str(s)
         .ok()
         .or_else(|| crate::palette_crate::named::from_str(s))
-        .or_else(|| {
-            warn!("invalid color for {label}: {s:?}; ignoring");
-            None
-        })
 }
 
 /// Build a [`ColorPalette`] from the deserialized `[colors]` config,

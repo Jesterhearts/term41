@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
 
 use notify::Event;
 use notify::EventKind;
@@ -161,14 +163,14 @@ fn config_path() -> Option<PathBuf> {
 
 fn watch_config_dir(
     dir: &Path,
-    sender: mpsc::Sender<notify::Result<Event>>,
+    handler: impl notify::EventHandler,
 ) -> Option<RecommendedWatcher> {
     if let Err(e) = std::fs::create_dir_all(dir) {
         warn!("failed to create config dir {}: {e}", dir.display());
         return None;
     }
 
-    let mut watcher = match notify::recommended_watcher(sender) {
+    let mut watcher = match notify::recommended_watcher(handler) {
         Ok(watcher) => watcher,
         Err(e) => {
             warn!("failed to create config watcher: {e}");
@@ -191,47 +193,143 @@ fn spawn_config_watcher(
     std::thread::Builder::new()
         .name("config-watcher".into())
         .spawn(move || {
-            // Keep the watch registered until the event loop exits.
-            let _watcher = watcher;
-            watch_config_events(events, &config_path, &CONFIG, on_change);
+            watch_config_events(watcher, events, &config_path, &CONFIG, on_change);
         })
         .expect("spawn config watcher");
 }
 
 fn watch_config_events(
+    mut watcher: RecommendedWatcher,
     events: mpsc::Receiver<notify::Result<Event>>,
     config_path: &Path,
     current: &Mutex<Option<Config>>,
     on_change: impl Fn(),
 ) {
+    const DEBOUNCE: Duration = Duration::from_millis(100);
     let scripts_dir = config_path.with_file_name("scripts");
-    for result in events {
+    let mut target = None;
+    update_target_watch(&mut watcher, config_path, &mut target);
+    let mut pending_config = false;
+    let mut pending_scripts = false;
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let result = match deadline {
+            Some(at) => events.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => events
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
         let event = match result {
-            Ok(e) => e,
-            Err(e) => {
+            Ok(Ok(event)) => event,
+            Ok(Err(e)) => {
                 warn!("config watcher error: {e}");
                 continue;
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let changed = match std::mem::take(&mut pending_config) {
+                    true => match reload_from(current, config_path) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            warn!("{error}; keeping the last valid configuration");
+                            false
+                        }
+                    },
+                    false => false,
+                };
+                if std::mem::take(&mut pending_scripts) || changed {
+                    on_change();
+                }
+                deadline = None;
+                continue;
+            }
         };
-        if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
-            continue;
+        let touches_link = event.paths.iter().any(|path| path == config_path);
+        if touches_link {
+            update_target_watch(&mut watcher, config_path, &mut target);
         }
-        let touches_config = event.paths.iter().any(|path| path == config_path);
+        let touches_config = touches_link
+            || target
+                .as_ref()
+                .is_some_and(|path| event.paths.contains(path));
         let touches_script = event
             .paths
             .iter()
             .any(|path| path.starts_with(&scripts_dir));
-        if !touches_config && !touches_script {
-            continue;
+        let link = touches_link
+            && config_path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_symlink());
+        if touches_config {
+            if write_complete(event.kind, link) {
+                pending_config = true;
+                deadline = Some(Instant::now() + DEBOUNCE);
+            } else if cfg!(target_os = "linux")
+                && matches!(
+                    event.kind,
+                    EventKind::Modify(notify::event::ModifyKind::Data(_))
+                )
+            {
+                // Another in-place save began before the debounce expired.
+                pending_config = false;
+            }
         }
-
-        if touches_config && let Err(error) = reload_from(current, config_path) {
-            warn!("{error}; keeping the last valid configuration");
-            continue;
+        if touches_script
+            && (write_complete(event.kind, false) || matches!(event.kind, EventKind::Remove(_)))
+        {
+            pending_scripts = true;
+            deadline = Some(Instant::now() + DEBOUNCE);
         }
-
-        on_change();
     }
+}
+
+fn write_complete(
+    kind: EventKind,
+    symlink: bool,
+) -> bool {
+    use notify::event::AccessKind;
+    use notify::event::AccessMode;
+    use notify::event::ModifyKind;
+    use notify::event::RenameMode;
+
+    match kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write))
+        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both)) => true,
+        EventKind::Create(_) if symlink => true,
+        EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
+        _ => false,
+    }
+}
+
+fn update_target_watch(
+    watcher: &mut RecommendedWatcher,
+    path: &Path,
+    target: &mut Option<PathBuf>,
+) {
+    // Watch the target's directory so an editor can replace the file by
+    // renaming a new inode over it.
+    let base = path.parent().and_then(|dir| dir.canonicalize().ok());
+    let replacement = path
+        .canonicalize()
+        .ok()
+        .filter(|path| path.parent() != base.as_deref());
+    let old_dir = target.as_deref().and_then(Path::parent);
+    let new_dir = replacement.as_deref().and_then(Path::parent);
+    if old_dir != new_dir {
+        if let Some(dir) = new_dir
+            && let Err(error) = watcher.watch(dir, RecursiveMode::NonRecursive)
+        {
+            warn!(
+                "failed to watch config target directory {}: {error}",
+                dir.display()
+            );
+            return;
+        }
+        if let Some(dir) = old_dir {
+            let _ = watcher.unwatch(dir);
+        }
+    }
+    *target = replacement;
 }
 
 #[cfg(test)]
@@ -256,12 +354,19 @@ mod tests {
 
         thread::scope(|scope| {
             let (sender, events) = mpsc::channel();
-            let _watcher = watch_config_dir(&dir, sender).expect("watch missing config directory");
+            let sender = std::sync::Arc::new(Mutex::new(Some(sender)));
+            let event_sender = sender.clone();
+            let watcher = watch_config_dir(&dir, move |event| {
+                if let Some(sender) = event_sender.lock().as_ref() {
+                    let _ = sender.send(event);
+                }
+            })
+            .expect("watch missing config directory");
             let (changed, changes) = mpsc::channel();
             let changed_path = &path;
             let changed_config = &current;
             scope.spawn(move || {
-                watch_config_events(events, changed_path, changed_config, || {
+                watch_config_events(watcher, events, changed_path, changed_config, || {
                     let _ = changed.send(());
                 });
             });
@@ -278,6 +383,7 @@ mod tests {
                     break;
                 }
             }
+            sender.lock().take();
         });
         std::fs::remove_dir_all(root).unwrap();
     }

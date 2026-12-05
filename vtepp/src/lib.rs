@@ -115,7 +115,7 @@ pub enum Action<'d> {
     /// contains C0 controls, DEL, or standalone C1 controls (0x80..=0x9F).
     ///
     /// Emitted by the SIMD text scanner when the current byte in
-    /// the parser's ground state is a valid UTF-8 lead (0xC2..=0xFF). The
+    /// the parser's ground state is a valid UTF-8 lead (0xC2..=0xF4). The
     /// scanner finds the extent of the text region using SIMD (stopping at
     /// C0/DEL), then validates UTF-8 structure via `std::str::from_utf8`
     /// (which is itself SIMD-optimized). The validated `&str` is zero-copy

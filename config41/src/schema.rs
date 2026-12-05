@@ -138,6 +138,23 @@ pub(crate) struct ConfigFile {
     command_editor: Option<CommandEditorSettings>,
 }
 
+fn bounded_setting(
+    value: Option<f32>,
+    name: &str,
+    default: f32,
+    min: f32,
+    max: f32,
+) -> f32 {
+    let Some(value) = value else {
+        return default;
+    };
+    if !value.is_finite() {
+        warn!("invalid {name}: {value}; using {default}");
+        return default;
+    }
+    value.clamp(min, max)
+}
+
 /// Parse a config TOML string into a [`Config`]. Split out from runtime file
 /// loading so tests can exercise the mapping logic without touching the
 /// filesystem.
@@ -160,10 +177,13 @@ pub(crate) fn parse_config(
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
     Ok(Config {
-        opacity: file.opacity.unwrap_or(1.0),
+        opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         fonts: file.fonts,
-        font_size: file.font_size.unwrap_or(24.0).max(1.0),
-        scrollback_lines: file.scrollback_lines.unwrap_or(DEFAULT_SCROLLBACK),
+        font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),
+        scrollback_lines: file
+            .scrollback_lines
+            .unwrap_or(DEFAULT_SCROLLBACK)
+            .min(1_000_000),
         status_line: file.status_line.unwrap_or_default(),
         cursor_style,
         keybindings,
@@ -171,10 +191,18 @@ pub(crate) fn parse_config(
         gutter: file.gutter.unwrap_or(true),
         power_preference: file.power_preference.unwrap_or_default(),
         vsync: file.vsync.unwrap_or(VSync::Auto),
-        dpi_scale: file.dpi_scale.map(|v| v.max(0.25)),
+        dpi_scale: file
+            .dpi_scale
+            .map(|value| bounded_setting(Some(value), "dpi_scale", 1.0, 0.25, 4.0)),
         background_image: file.background_image.map(expand_path),
-        background_opacity: file.background_opacity.unwrap_or(1.0),
-        font_supersampling: file.font_supersampling.unwrap_or(4),
+        background_opacity: bounded_setting(
+            file.background_opacity,
+            "background_opacity",
+            1.0,
+            0.0,
+            1.0,
+        ),
+        font_supersampling: file.font_supersampling.unwrap_or(4).clamp(1, 8),
         palette,
         feature_permissions: security.feature_permissions,
         limits: security.limits,

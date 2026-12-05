@@ -270,10 +270,7 @@ impl Keybindings {
         }
     }
 
-    /// Build from a config-supplied vec, falling back to [`Self::defaults`]
-    /// if empty. We deliberately do *not* merge with defaults — if the user
-    /// writes `keybindings = []` they get an empty set, which is a useful
-    /// way to disable everything while debugging.
+    /// Use exactly the configured bindings. An empty list disables shortcuts.
     pub fn from_config(parsed: Vec<Keybinding>) -> Self {
         Self { bindings: parsed }
     }
@@ -432,6 +429,29 @@ fn f_named(n: u32) -> Option<NamedKey> {
         10 => NamedKey::F10,
         11 => NamedKey::F11,
         12 => NamedKey::F12,
+        13 => NamedKey::F13,
+        14 => NamedKey::F14,
+        15 => NamedKey::F15,
+        16 => NamedKey::F16,
+        17 => NamedKey::F17,
+        18 => NamedKey::F18,
+        19 => NamedKey::F19,
+        20 => NamedKey::F20,
+        21 => NamedKey::F21,
+        22 => NamedKey::F22,
+        23 => NamedKey::F23,
+        24 => NamedKey::F24,
+        25 => NamedKey::F25,
+        26 => NamedKey::F26,
+        27 => NamedKey::F27,
+        28 => NamedKey::F28,
+        29 => NamedKey::F29,
+        30 => NamedKey::F30,
+        31 => NamedKey::F31,
+        32 => NamedKey::F32,
+        33 => NamedKey::F33,
+        34 => NamedKey::F34,
+        35 => NamedKey::F35,
         _ => return None,
     })
 }
