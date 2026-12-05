@@ -168,6 +168,9 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     fi
     __term41_command_running=0
     __term41_prompt_seen=1
+    if [[ ${PROMPT:-} != *']133;B'* ]]; then
+      PROMPT="${PROMPT-%m%# }%{"$'\e]133;B\a'"%}"
+    fi
     __term41_emit_cwd
     printf '\e]133;A\a'
     return "$__term41_status"
@@ -178,13 +181,17 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     __term41_command_running=1
   }
 
-  autoload -Uz add-zsh-hook
-  add-zsh-hook precmd __term41_precmd
-  add-zsh-hook preexec __term41_preexec
+  __term41_start_prompt_hooks() {
+    # Startup files may have added prompt hooks since .zshenv. Put ours last
+    # on subsequent prompts. Zsh is already iterating the first hook list,
+    # so a later hook can still replace the first prompt.
+    precmd_functions=("${(@)precmd_functions:#__term41_start_prompt_hooks}" __term41_precmd)
+    __term41_precmd || :
+  }
 
-  if [[ ${PROMPT:-} != *']133;B'* ]]; then
-    PROMPT="${PROMPT-%m%# }%{\e]133;B\a%}"
-  fi
+  typeset -ga precmd_functions preexec_functions
+  precmd_functions+=(__term41_start_prompt_hooks)
+  preexec_functions+=(__term41_preexec)
 fi
 "#;
 
@@ -583,13 +590,14 @@ pub fn install_shell_hooks_with_environment(
         hooks.command.program.clone(),
         &token,
     )?;
-    if shell == Shell::Zsh
-        && let Some(original) = environment.zdotdir
-    {
-        hooks.command.env.push((
-            OsString::from("__TERM41_ORIGINAL_ZDOTDIR"),
-            original.to_owned(),
-        ));
+    if shell == Shell::Zsh {
+        let (present, value) = environment
+            .zdotdir
+            .map_or(("0", OsStr::new("")), |value| ("1", value));
+        hooks.command.env.extend([
+            ("__TERM41_ZDOTDIR_SET".into(), present.into()),
+            ("__TERM41_ZDOTDIR_VALUE".into(), value.to_owned()),
+        ]);
     }
     if cfg!(unix) && shell == Shell::Bash {
         let (present, value) = environment
@@ -709,48 +717,19 @@ fn install_zsh_hooks(
     let hook_path = write_hook(temp_dir, "term41.zsh", ZSH_HOOK, prompt_token)?;
     fs::write(
         temp_dir.join(".zshenv"),
-        r#"__term41_zdot_wrapper=$ZDOTDIR
-__term41_user_zdot_set=${+__TERM41_ORIGINAL_ZDOTDIR}
-__term41_user_zdot=${__TERM41_ORIGINAL_ZDOTDIR-}
-unset __TERM41_ORIGINAL_ZDOTDIR
-
-__term41_restore_zdotdir() {
-  if (( __term41_user_zdot_set )); then
-    ZDOTDIR=$__term41_user_zdot
-  else
-    unset ZDOTDIR
-  fi
-}
-
-__term41_source_zdotfile() {
-  local rc=$1
-  __term41_restore_zdotdir
-  if [[ -r "${ZDOTDIR:-$HOME}/$rc" ]]; then
-    source "${ZDOTDIR:-$HOME}/$rc"
-  fi
-  __term41_user_zdot_set=${+ZDOTDIR}
-  __term41_user_zdot=${ZDOTDIR-}
-  ZDOTDIR=$__term41_zdot_wrapper
-}
-
-__term41_source_zdotfile .zshenv
-"#,
-    )?;
-    fs::write(
-        temp_dir.join(".zprofile"),
-        "__term41_source_zdotfile .zprofile\n",
-    )?;
-    fs::write(
-        temp_dir.join(".zshrc"),
         format!(
-            r#"if [[ $HISTFILE == "$__term41_zdot_wrapper/"* ]]; then
-  HISTFILE="${{__term41_user_zdot:-$HOME}}/${{HISTFILE#"$__term41_zdot_wrapper/"}}"
+            r#"if [[ $__TERM41_ZDOTDIR_SET == 1 ]]; then
+  'builtin' 'export' ZDOTDIR="$__TERM41_ZDOTDIR_VALUE"
+else
+  'builtin' 'unset' ZDOTDIR
 fi
-__term41_source_zdotfile .zshrc
-__term41_restore_zdotdir
-source {}
-unfunction __term41_restore_zdotdir __term41_source_zdotfile
-unset __term41_zdot_wrapper __term41_user_zdot_set __term41_user_zdot
+'builtin' 'unset' __TERM41_ZDOTDIR_SET __TERM41_ZDOTDIR_VALUE
+if [[ -r "${{ZDOTDIR-$HOME}}/.zshenv" ]]; then
+  'builtin' 'source' '--' "${{ZDOTDIR-$HOME}}/.zshenv"
+fi
+if [[ -o interactive ]]; then
+  'builtin' 'source' '--' {}
+fi
 "#,
             shell_quote(&hook_path)
         ),
@@ -976,6 +955,99 @@ mod tests {
             )
             .unwrap();
             assert!(hooks.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooked_zsh_restores_startup_directory_before_native_login_files() {
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let detection = ShellDetection::Supported {
+            shell: Shell::Zsh,
+            path: program,
+        };
+        let installed = install_shell_hooks_with_environment(detection, HookEnvironment::default())
+            .unwrap()
+            .unwrap();
+        let fixtures = installed.temp_dir.as_ref().unwrap();
+        let home = fixtures.join("home");
+        let original = fixtures.join("original");
+        let config = fixtures.join("config directory");
+        for directory in [&home, &original, &config] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::write(
+            home.join(".zshenv"),
+            "[[ ! -v ZDOTDIR ]] || exit 90\nZDOTDIR=$TERM41_TEST_CONFIG\n",
+        )
+        .unwrap();
+        fs::write(
+            original.join(".zshenv"),
+            "[[ $ZDOTDIR == $TERM41_TEST_ORIGINAL ]] || exit 91\nZDOTDIR=$TERM41_TEST_CONFIG\n",
+        )
+        .unwrap();
+        fs::write(
+            config.join(".zprofile"),
+            "HISTFILE=$ZDOTDIR/history\nTERM41_TEST_ORDER=p\n",
+        )
+        .unwrap();
+        fs::write(
+            config.join(".zshrc"),
+            "PROMPT='custom prompt> \
+             '\nTERM41_TEST_ORDER+=r\nprecmd_functions+=(user_prompt_hook)\n",
+        )
+        .unwrap();
+        fs::write(config.join(".zlogin"), "TERM41_TEST_ORDER+=l\n").unwrap();
+
+        for zdotdir in [None, Some(original.as_os_str())] {
+            let installed = install_shell_hooks_with_environment(
+                ShellDetection::Supported {
+                    shell: Shell::Zsh,
+                    path: installed.command().program.clone(),
+                },
+                HookEnvironment {
+                    zdotdir,
+                    ..HookEnvironment::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let command = installed.command();
+            let output = std::process::Command::new(&command.program)
+                .args(&command.args)
+                .args([
+                    "-i",
+                    "-c",
+                    r#"print -r -- "$TERM41_TEST_ORDER" "$ZDOTDIR" "$HISTFILE"
+__term41_start_prompt_hooks
+print -r -- "${precmd_functions[@]}"
+print -rP -- "$PROMPT""#,
+                ])
+                .env("HOME", &home)
+                .env("TERM41_TEST_CONFIG", &config)
+                .env("TERM41_TEST_ORIGINAL", &original)
+                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+                .envs(command.env.iter().map(|(key, value)| (key, value)))
+                .output();
+            if output
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                return;
+            }
+            let output = output.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains(&format!(
+                "prl {} {}/history",
+                config.display(),
+                config.display()
+            )));
+            assert!(stdout.contains("user_prompt_hook __term41_precmd"));
+            assert!(stdout.contains(&format!(
+                "custom prompt> \x1b]133;B;term41={}\x07",
+                installed.prompt_token().unwrap()
+            )));
         }
     }
 
