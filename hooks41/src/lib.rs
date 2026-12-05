@@ -486,12 +486,38 @@ pub fn install_current_shell_hooks() -> Result<Option<InstalledHooks>, HookInsta
 pub fn install_shell_hooks(
     detection: ShellDetection
 ) -> Result<Option<InstalledHooks>, HookInstallError> {
-    install_shell_hooks_with_zdotdir(detection, std::env::var_os("ZDOTDIR").as_deref())
+    install_shell_hooks_with_environment(
+        detection,
+        HookEnvironment {
+            zdotdir: std::env::var_os("ZDOTDIR").as_deref(),
+            bash_env: std::env::var_os("ENV").as_deref(),
+            posixly_correct: std::env::var_os("POSIXLY_CORRECT").as_deref(),
+            shellopts: std::env::var_os("SHELLOPTS").as_deref(),
+        },
+    )
 }
 
-pub fn install_shell_hooks_with_zdotdir(
+#[derive(Default)]
+pub struct HookEnvironment<'a> {
+    pub zdotdir: Option<&'a OsStr>,
+    pub bash_env: Option<&'a OsStr>,
+    pub posixly_correct: Option<&'a OsStr>,
+    pub shellopts: Option<&'a OsStr>,
+}
+
+fn bash_posix_requested(
+    posixly_correct: Option<&OsStr>,
+    shellopts: Option<&OsStr>,
+) -> bool {
+    posixly_correct.is_some()
+        || shellopts
+            .and_then(OsStr::to_str)
+            .is_some_and(|options| options.split(':').any(|option| option == "posix"))
+}
+
+pub fn install_shell_hooks_with_environment(
     detection: ShellDetection,
-    original_zdotdir: Option<&OsStr>,
+    environment: HookEnvironment<'_>,
 ) -> Result<Option<InstalledHooks>, HookInstallError> {
     let (shell, path) = match detection {
         ShellDetection::Supported { shell, path } => (shell, path),
@@ -504,6 +530,13 @@ pub fn install_shell_hooks_with_zdotdir(
             return Ok(None);
         }
     };
+    if shell == Shell::Bash
+        && bash_posix_requested(environment.posixly_correct, environment.shellopts)
+    {
+        // An explicitly POSIX shell already uses ENV as its startup file.
+        // Let Bash run that startup natively.
+        return Ok(None);
+    }
 
     let installer = match shell {
         Shell::Bash => install_bash_hooks,
@@ -551,12 +584,21 @@ pub fn install_shell_hooks_with_zdotdir(
         &token,
     )?;
     if shell == Shell::Zsh
-        && let Some(original) = original_zdotdir
+        && let Some(original) = environment.zdotdir
     {
         hooks.command.env.push((
             OsString::from("__TERM41_ORIGINAL_ZDOTDIR"),
             original.to_owned(),
         ));
+    }
+    if cfg!(unix) && shell == Shell::Bash {
+        let (present, value) = environment
+            .bash_env
+            .map_or(("0", OsStr::new("")), |value| ("1", value));
+        hooks.command.env.extend([
+            ("__TERM41_BASH_ENV_SET".into(), present.into()),
+            ("__TERM41_BASH_ENV_VALUE".into(), value.to_owned()),
+        ]);
     }
     hooks.prompt_token = Some(token);
     Ok(Some(hooks))
@@ -603,10 +645,24 @@ fn install_bash_hooks(
 ) -> io::Result<HookedCommand> {
     let hook_path = write_hook(temp_dir, "term41.bash", BASH_HOOK, prompt_token)?;
     let rc_path = temp_dir.join("bashrc");
+    let bootstrap = if cfg!(unix) {
+        // Bash ignores --rcfile in login shells, but POSIX startup reads ENV.
+        // Switch back before running the normal Bash login profiles.
+        r#"set +o posix
+if [ "$__TERM41_BASH_ENV_SET" = 1 ]; then
+  export ENV="$__TERM41_BASH_ENV_VALUE"
+else
+  unset ENV
+fi
+unset __TERM41_BASH_INIT __TERM41_BASH_ENV_SET __TERM41_BASH_ENV_VALUE
+"#
+    } else {
+        ""
+    };
     fs::write(
         &rc_path,
         format!(
-            r#"if [ -r /etc/profile ]; then
+            r#"{bootstrap}if [ -r /etc/profile ]; then
   . /etc/profile
 fi
 for __term41_profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
@@ -621,6 +677,19 @@ unset __term41_profile
             shell_quote(&hook_path)
         ),
     )?;
+    if cfg!(unix) {
+        return Ok(HookedCommand {
+            program: shell_path,
+            args: ["--login", "--noprofile", "--posix", "-i"]
+                .map(OsString::from)
+                .into(),
+            env: vec![
+                // Let Bash expand the variable once, keeping the path literal.
+                ("ENV".into(), "${__TERM41_BASH_INIT}".into()),
+                ("__TERM41_BASH_INIT".into(), rc_path.into()),
+            ],
+        });
+    }
     Ok(HookedCommand {
         program: shell_path,
         args: vec![
@@ -814,20 +883,100 @@ mod tests {
     }
 
     #[test]
-    fn installs_bash_with_temp_rcfile() {
-        let installed = install_shell_hooks(ShellDetection::Supported {
-            shell: Shell::Bash,
-            path: OsString::from("/bin/bash"),
-        })
+    fn installs_bash_with_temp_startup_file() {
+        let installed = install_shell_hooks_with_environment(
+            detect_shell_path(Some(OsStr::new("/bin/bash"))),
+            HookEnvironment::default(),
+        )
         .unwrap()
         .unwrap();
 
         assert_eq!(installed.command.program, OsString::from("/bin/bash"));
+        #[cfg(unix)]
+        assert_eq!(
+            installed.command.args,
+            ["--login", "--noprofile", "--posix", "-i"]
+        );
+        #[cfg(not(unix))]
         assert_eq!(installed.command.args[0], OsString::from("--rcfile"));
-        let rc = fs::read_to_string(&installed.command.args[1]).unwrap();
+        let rc = fs::read_to_string(installed.temp_dir.as_ref().unwrap().join("bashrc")).unwrap();
         assert!(rc.contains("/etc/profile"));
         assert!(rc.contains(".bash_profile"));
         assert!(rc.contains("term41.bash"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooked_bash_loads_login_profile_in_native_bash_mode() {
+        let installed = install_shell_hooks_with_environment(
+            detect_shell_path(Some(OsStr::new("bash"))),
+            HookEnvironment {
+                bash_env: Some(OsStr::new("original $ENV")),
+                ..HookEnvironment::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let home = installed.temp_dir.as_ref().unwrap();
+        fs::write(
+            home.join(".bash_profile"),
+            r#"shopt -q login_shell && [[ ! -o posix ]] && export TERM41_PROFILE_RAN=1
+"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".profile"),
+            "export TERM41_PROFILE_RAN=unexpected\n",
+        )
+        .unwrap();
+        let literal_init_path = home.join("$literal-init");
+        fs::rename(home.join("bashrc"), &literal_init_path).unwrap();
+
+        let command = installed.command();
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .args([
+                "-c",
+                r#"printf '%s\n' "$TERM41_PROFILE_RAN" "$ENV"; type -t __term41_prompt_command"#,
+            ])
+            .env("HOME", home)
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("TERM41_PROFILE_RAN")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .env("__TERM41_BASH_INIT", literal_init_path)
+            .output();
+        if output
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return;
+        }
+        let output = output.unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert!(output.stdout.ends_with(b"1\noriginal $ENV\nfunction\n"));
+    }
+
+    #[test]
+    fn explicitly_posix_bash_keeps_its_native_env_startup() {
+        for environment in [
+            HookEnvironment {
+                posixly_correct: Some(OsStr::new("")),
+                ..HookEnvironment::default()
+            },
+            HookEnvironment {
+                shellopts: Some(OsStr::new("braceexpand:posix:vi")),
+                ..HookEnvironment::default()
+            },
+        ] {
+            let hooks = install_shell_hooks_with_environment(
+                detect_shell_path(Some(OsStr::new("bash"))),
+                environment,
+            )
+            .unwrap();
+            assert!(hooks.is_none());
+        }
     }
 
     #[test]

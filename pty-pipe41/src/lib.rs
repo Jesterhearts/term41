@@ -321,7 +321,13 @@ fn shell_command(
             ),
             None => hooks41::detect_current_shell(),
         };
-        match hooks41::install_shell_hooks_with_zdotdir(detection, builder.get_env("ZDOTDIR")) {
+        let hook_environment = hooks41::HookEnvironment {
+            zdotdir: builder.get_env("ZDOTDIR"),
+            bash_env: builder.get_env("ENV"),
+            posixly_correct: builder.get_env("POSIXLY_CORRECT"),
+            shellopts: builder.get_env("SHELLOPTS"),
+        };
+        match hooks41::install_shell_hooks_with_environment(detection, hook_environment) {
             Ok(hooks) => hooks,
             Err(error) => {
                 warn!("{error}; starting the shell without hooks");
@@ -796,6 +802,34 @@ mod tests {
 
         assert!(builder.is_default_prog());
         assert!(hooks.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_hooks_use_the_forwarded_environment() {
+        let mut environment = vec![
+            ("SHELL".into(), "/bin/bash".into()),
+            ("ENV".into(), "forwarded startup".into()),
+        ];
+        let (builder, hooks) = shell_command(None, true, Some(&environment)).unwrap();
+        assert!(hooks.is_some());
+        assert_eq!(
+            builder.get_env("ENV"),
+            Some(OsStr::new("${__TERM41_BASH_INIT}"))
+        );
+        assert_eq!(
+            builder.get_env("__TERM41_BASH_ENV_VALUE"),
+            Some(OsStr::new("forwarded startup"))
+        );
+
+        environment.push(("POSIXLY_CORRECT".into(), "".into()));
+        let (builder, hooks) = shell_command(None, true, Some(&environment)).unwrap();
+        assert!(hooks.is_none());
+        assert!(builder.is_default_prog());
+        assert_eq!(
+            builder.get_env("ENV"),
+            Some(OsStr::new("forwarded startup"))
+        );
     }
 
     #[test]
