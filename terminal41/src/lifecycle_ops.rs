@@ -17,6 +17,9 @@ use crate::VisibleImage;
 use crate::color::palette_color;
 use crate::feature;
 use crate::image::KITTY_UNICODE_PLACEHOLDER;
+use crate::image::PlacementParent;
+use crate::image::VirtualAnchors;
+use crate::image::VirtualParent;
 use crate::prompt;
 use crate::resize_screen;
 use crate::screen;
@@ -300,6 +303,7 @@ pub(crate) fn visible_images(
 ) -> impl Iterator<Item = VisibleImage> {
     let view = selection::active_viewport(screen, viewport);
     let (viewport_top, viewport_bottom) = image_viewport_bounds(screen, view);
+    let virtual_anchors = virtual_placement_anchors(screen, view.cols, kitty_images, palette);
 
     let mut visible = visible_physical_images(
         screen,
@@ -307,6 +311,7 @@ pub(crate) fn visible_images(
         viewport_top,
         viewport_bottom,
         kitty_images,
+        &virtual_anchors,
         now,
     );
     append_unicode_placeholder_images(
@@ -340,6 +345,11 @@ pub(crate) fn referenced_kitty_image_ids(
         if let Some(image_id) = img.kitty_image_id {
             referenced.insert(image_id);
         }
+        if let Some(relative) = img.relative_to
+            && let PlacementParent::Virtual(parent) = relative.parent
+        {
+            referenced.insert(parent.image_id);
+        }
     }
     append_placeholder_references(&mut referenced, screen, kitty_images, palette);
     referenced
@@ -363,6 +373,7 @@ fn visible_physical_images(
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
+    virtual_anchors: &VirtualAnchors,
     now: Instant,
 ) -> Vec<VisibleImage> {
     let mut visible = Vec::new();
@@ -375,6 +386,7 @@ fn visible_physical_images(
             viewport_top,
             viewport_bottom,
             kitty_images,
+            virtual_anchors,
             now,
         );
         return visible;
@@ -390,6 +402,7 @@ fn visible_physical_images(
             viewport_top,
             viewport_bottom,
             kitty_images,
+            virtual_anchors,
             now,
         );
         rendered_base += screen::command_block_rendered_rows_len(block) + 1;
@@ -402,6 +415,7 @@ fn visible_physical_images(
         viewport_top,
         viewport_bottom,
         kitty_images,
+        virtual_anchors,
         now,
     );
     visible
@@ -416,10 +430,17 @@ fn append_visible_physical_images(
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
+    virtual_anchors: &VirtualAnchors,
     now: Instant,
 ) {
     for img in images.values() {
-        let Some((row, col)) = crate::image::positioned_anchor(img, images, kitty_images) else {
+        let Some((row, col)) = crate::image::positioned_anchor(
+            img,
+            images,
+            kitty_images,
+            virtual_anchors,
+            rendered_base,
+        ) else {
             continue;
         };
         let rendered_row = rendered_base as i64 + row;
@@ -509,19 +530,20 @@ fn append_placeholder_references(
     kitty_images: &image41::kitty::KittyImageStore,
     palette: &ColorPalette,
 ) {
+    let mut colors = PlaceholderColors::new(palette);
     for block in &screen.scrollback_blocks {
         append_placeholder_references_from_rows(
             referenced,
             block.grid.rows.iter(),
             kitty_images,
-            palette,
+            &mut colors,
         );
     }
     append_placeholder_references_from_rows(
         referenced,
         screen.grid.rows.iter(),
         kitty_images,
-        palette,
+        &mut colors,
     );
 }
 
@@ -529,20 +551,19 @@ fn append_placeholder_references_from_rows<'a>(
     referenced: &mut HashSet<u32>,
     rows: impl Iterator<Item = &'a Row>,
     kitty_images: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
+    colors: &mut PlaceholderColors<'_>,
 ) {
     for row in rows {
         let mut previous: Option<PlaceholderCell> = None;
         for col in 0..row.cells.len() {
-            let Some(cell) = decode_placeholder_cell(row, col, previous, palette) else {
+            let Some(cell) = decode_placeholder_cell(row, col, previous.as_ref()) else {
                 previous = None;
                 continue;
             };
-            previous = Some(cell);
-
-            if let Some((image_id, _, _)) = resolve_placeholder_image(kitty_images, cell) {
-                referenced.insert(image_id);
+            if let Some(placement) = resolve_placeholder_image(kitty_images, &cell, colors) {
+                referenced.insert(placement.image_id);
             }
+            previous = Some(cell);
         }
     }
 }
@@ -623,6 +644,73 @@ fn command_blocks_rendered_for_images(screen: &Screen) -> bool {
     !screen.scrollback_blocks.is_empty() && !screen::page_memory_active(screen)
 }
 
+pub(super) fn image_active_rendered_base(screen: &Screen) -> usize {
+    if !command_blocks_rendered_for_images(screen) {
+        return 0;
+    }
+    screen
+        .scrollback_blocks
+        .iter()
+        .map(|block| screen::command_block_rendered_rows_len(block) + 1)
+        .sum()
+}
+
+pub(super) fn virtual_placement_anchors(
+    screen: &Screen,
+    cols: u32,
+    store: &image41::kitty::KittyImageStore,
+    palette: &ColorPalette,
+) -> VirtualAnchors {
+    let blocks = command_blocks_rendered_for_images(screen)
+        .then_some(&screen.scrollback_blocks)
+        .into_iter()
+        .flatten();
+    let wanted: HashSet<_> = screen
+        .images
+        .values()
+        .filter_map(|image| match image.relative_to?.parent {
+            PlacementParent::Virtual(parent) => Some(parent),
+            PlacementParent::Physical(_) => None,
+        })
+        .collect();
+    let mut anchors = VirtualAnchors::new();
+    if wanted.is_empty() {
+        return anchors;
+    }
+
+    // A placeholder outside the viewport can still anchor a visible child.
+    // Limit the lookup to placements with children and decode no image pixels.
+    let mut colors = PlaceholderColors::new(palette);
+    let mut collect_rows = |base: usize, rows: &VecDeque<Row>| {
+        for (row, cells) in rows.iter().enumerate() {
+            if !cells.may_have_kitty_placeholder {
+                continue;
+            }
+            visit_resolved_placeholders(cells, cols, store, &mut colors, |col, cell, placement| {
+                let parent = VirtualParent::from(placement);
+                if wanted.contains(&parent) {
+                    let row = (base + row) as i64 - i64::from(cell.row);
+                    let col = col as i64 - i64::from(cell.col);
+                    anchors
+                        .entry(parent)
+                        .and_modify(|(top, left)| {
+                            *top = (*top).min(row);
+                            *left = (*left).min(col);
+                        })
+                        .or_insert((row, col));
+                }
+            });
+        }
+    };
+    let mut base = 0;
+    for block in blocks {
+        collect_rows(base, &block.grid.rows);
+        base += screen::command_block_rendered_rows_len(block) + 1;
+    }
+    collect_rows(base, &screen.grid.rows);
+    anchors
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_unicode_placeholder_images_from_rows<'a>(
     visible: &mut Vec<VisibleImage>,
@@ -637,59 +725,73 @@ fn append_unicode_placeholder_images_from_rows<'a>(
     palette: &ColorPalette,
     now: Instant,
 ) {
+    let mut colors = PlaceholderColors::new(palette);
     for (row_index, row) in rows {
         if row_index < viewport_top || row_index >= viewport_bottom {
             continue;
         }
-        let mut previous: Option<PlaceholderCell> = None;
-        for col in 0..row.cells.len().min(viewport_cols as usize) {
-            let Some(cell) = decode_placeholder_cell(row, col, previous, palette) else {
-                previous = None;
-                continue;
-            };
-            previous = Some(cell);
-
-            let Some((image_id, placement, _)) = resolve_placeholder_image(kitty_images, cell)
-            else {
-                continue;
-            };
-            if placement.columns != 0 && cell.col >= placement.columns {
-                continue;
-            }
-            if placement.rows != 0 && cell.row >= placement.rows {
-                continue;
-            }
-            let entry = placements
-                .entry((image_id, placement.placement_id))
-                .or_insert_with(|| {
-                    virtual_image(
-                        kitty_images,
-                        image_id,
-                        placement,
-                        (cell_width, cell_height),
-                        now,
-                    )
+        visit_resolved_placeholders(
+            row,
+            viewport_cols,
+            kitty_images,
+            &mut colors,
+            |col, cell, placement| {
+                let image_id = placement.image_id;
+                let entry = placements
+                    .entry((image_id, placement.placement_id))
+                    .or_insert_with(|| {
+                        virtual_image(
+                            kitty_images,
+                            image_id,
+                            placement,
+                            (cell_width, cell_height),
+                            now,
+                        )
+                    });
+                let Some(image) = entry else {
+                    return;
+                };
+                let screen_row = (row_index - viewport_top) as i32;
+                visible.push(VisibleImage {
+                    image: image.source.clone(),
+                    id: image.id,
+                    kitty_image_id: Some(image_id),
+                    screen_row: screen_row - cell.row as i32,
+                    screen_col: col as i32 - cell.col as i32,
+                    clip_cell: Some((screen_row as u32, col as u32)),
+                    cell_x_offset: image.layout.x,
+                    cell_y_offset: image.layout.y,
+                    display_width: image.layout.width,
+                    display_height: image.layout.height,
+                    frame_index: 0,
+                    next_frame_in: image.next_frame_in,
+                    z_index: placement.z_index,
                 });
-            let Some(image) = entry else {
-                continue;
-            };
-            let screen_row = (row_index - viewport_top) as i32;
-            visible.push(VisibleImage {
-                image: image.source.clone(),
-                id: image.id,
-                kitty_image_id: Some(image_id),
-                screen_row: screen_row - cell.row as i32,
-                screen_col: col as i32 - cell.col as i32,
-                clip_cell: Some((screen_row as u32, col as u32)),
-                cell_x_offset: image.layout.x,
-                cell_y_offset: image.layout.y,
-                display_width: image.layout.width,
-                display_height: image.layout.height,
-                frame_index: 0,
-                next_frame_in: image.next_frame_in,
-                z_index: placement.z_index,
-            });
+            },
+        );
+    }
+}
+
+fn visit_resolved_placeholders(
+    row: &Row,
+    cols: u32,
+    store: &image41::kitty::KittyImageStore,
+    colors: &mut PlaceholderColors<'_>,
+    mut visit: impl FnMut(usize, &PlaceholderCell, &image41::kitty::KittyVirtualPlacement),
+) {
+    let mut previous = None;
+    for col in 0..row.cells.len().min(cols as usize) {
+        let Some(cell) = decode_placeholder_cell(row, col, previous.as_ref()) else {
+            previous = None;
+            continue;
+        };
+        if let Some(placement) = resolve_placeholder_image(store, &cell, colors)
+            && (placement.columns == 0 || cell.col < placement.columns)
+            && (placement.rows == 0 || cell.row < placement.rows)
+        {
+            visit(col, &cell, placement);
         }
+        previous = Some(cell);
     }
 }
 
@@ -697,30 +799,43 @@ fn append_unicode_placeholder_images_from_rows<'a>(
 struct PlaceholderCell {
     row: u32,
     col: u32,
-    image_id_low_candidates: [u32; 257],
-    image_id_low_count: usize,
-    placement_id_candidates: [u32; 257],
-    placement_id_count: usize,
     image_id_msb: u32,
     fg: palette::Srgb<u8>,
     underline: Option<palette::Srgb<u8>>,
 }
 
-fn resolve_placeholder_image(
-    kitty_images: &image41::kitty::KittyImageStore,
-    cell: PlaceholderCell,
-) -> Option<(
-    u32,
-    &image41::kitty::KittyVirtualPlacement,
-    &image41::DecodedImage,
-)> {
-    for image_low in &cell.image_id_low_candidates[..cell.image_id_low_count] {
+fn resolve_placeholder_image<'a>(
+    kitty_images: &'a image41::kitty::KittyImageStore,
+    cell: &PlaceholderCell,
+    colors: &mut PlaceholderColors<'_>,
+) -> Option<&'a image41::kitty::KittyVirtualPlacement> {
+    let indices = colors.indices.get_or_insert_with(|| {
+        let mut indices = HashMap::<_, Vec<_>>::new();
+        for index in 0..=u8::MAX {
+            indices
+                .entry(rgb_id(palette_color(colors.palette, index)))
+                .or_default()
+                .push(u32::from(index));
+        }
+        indices
+    });
+    let image_rgb = rgb_id(cell.fg);
+    let placement_rgb = cell.underline.map_or(0, rgb_id);
+    let placement_indices = cell
+        .underline
+        .and_then(|_| indices.get(&placement_rgb))
+        .into_iter()
+        .flatten()
+        .copied();
+    for image_low in
+        std::iter::once(image_rgb).chain(indices.get(&image_rgb).into_iter().flatten().copied())
+    {
         let image_id = image_low.saturating_add(cell.image_id_msb << 24);
-        for placement_id in &cell.placement_id_candidates[..cell.placement_id_count] {
-            if let Some(placement) = kitty_images.virtual_placement(image_id, *placement_id)
-                && let Some(image) = kitty_images.get(image_id)
+        for placement_id in std::iter::once(placement_rgb).chain(placement_indices.clone()) {
+            if let Some(placement) = kitty_images.virtual_placement(image_id, placement_id)
+                && kitty_images.get(image_id).is_some()
             {
-                return Some((image_id, placement, image));
+                return Some(placement);
             }
         }
     }
@@ -730,8 +845,7 @@ fn resolve_placeholder_image(
 fn decode_placeholder_cell(
     row: &Row,
     col: usize,
-    previous: Option<PlaceholderCell>,
-    palette: &ColorPalette,
+    previous: Option<&PlaceholderCell>,
 ) -> Option<PlaceholderCell> {
     let cell = row.cells.get(col)?;
     let mut chars = cell.chars();
@@ -747,23 +861,9 @@ fn decode_placeholder_cell(
     let fg = row.fg[col];
     let underline = row.underline_color[col];
     let same_style = previous.is_some_and(|prev| prev.fg == fg && prev.underline == underline);
-    let mut image_id_low_candidates = [0; 257];
-    let image_id_low_count = color_id_candidates(fg, palette, &mut image_id_low_candidates);
-    let mut placement_id_candidates = [0; 257];
-    let placement_id_count = if let Some(color) = underline {
-        color_id_candidates(color, palette, &mut placement_id_candidates)
-    } else {
-        placement_id_candidates[0] = 0;
-        1
-    };
-
     let mut decoded = PlaceholderCell {
         row: marks[0].unwrap_or(0),
         col: marks[1].unwrap_or(0),
-        image_id_low_candidates,
-        image_id_low_count,
-        placement_id_candidates,
-        placement_id_count,
         image_id_msb: marks[2].unwrap_or(0),
         fg,
         underline,
@@ -790,22 +890,22 @@ fn decode_placeholder_cell(
     Some(decoded)
 }
 
-fn color_id_candidates(
-    color: palette::Srgb<u8>,
-    palette: &ColorPalette,
-    out: &mut [u32; 257],
-) -> usize {
-    let mut len = 0;
-    let rgb_id = ((color.red as u32) << 16) | ((color.green as u32) << 8) | color.blue as u32;
-    out[len] = rgb_id;
-    len += 1;
-    for index in 0..=u8::MAX {
-        if palette_color(palette, index) == color {
-            out[len] = index as u32;
-            len += 1;
+struct PlaceholderColors<'a> {
+    palette: &'a ColorPalette,
+    indices: Option<HashMap<u32, Vec<u32>>>,
+}
+
+impl<'a> PlaceholderColors<'a> {
+    fn new(palette: &'a ColorPalette) -> Self {
+        Self {
+            palette,
+            indices: None,
         }
     }
-    len
+}
+
+fn rgb_id(color: palette::Srgb<u8>) -> u32 {
+    (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue)
 }
 
 struct VirtualImage {

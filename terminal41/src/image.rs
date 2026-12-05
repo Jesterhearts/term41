@@ -151,9 +151,43 @@ pub struct PlacedImage {
 
 #[derive(Debug, Clone, Copy)]
 pub struct RelativePlacement {
-    pub(crate) parent: u64,
+    pub(crate) parent: PlacementParent,
     pub(crate) row_offset: i32,
     pub(crate) col_offset: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlacementParent {
+    Physical(u64),
+    /// Without matching cells the child is hidden, but the parent still
+    /// exists and can acquire new placeholder cells later.
+    Virtual(VirtualParent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct VirtualParent {
+    pub(crate) image_id: u32,
+    pub(crate) placement_id: u32,
+    pub(crate) identity: u64,
+}
+
+impl From<&image41::kitty::KittyVirtualPlacement> for VirtualParent {
+    fn from(placement: &image41::kitty::KittyVirtualPlacement) -> Self {
+        Self {
+            image_id: placement.image_id,
+            placement_id: placement.placement_id,
+            identity: placement.identity,
+        }
+    }
+}
+
+pub(crate) type VirtualAnchors = std::collections::HashMap<VirtualParent, (i64, i64)>;
+
+pub(crate) enum PlacementAnchor {
+    Grid(i64, i64),
+    /// Virtual descendants stay in the live placement map. Their origin is
+    /// computed in rendered-document coordinates before applying offsets.
+    Virtual(VirtualParent, i64, i64),
 }
 
 pub(crate) fn resolve_placement_anchor(
@@ -161,10 +195,18 @@ pub(crate) fn resolve_placement_anchor(
     store: &image41::kitty::KittyImageStore,
     relative: RelativePlacement,
     replacing: Option<u64>,
-) -> Result<(i64, i64), &'static str> {
-    walk_parent_anchors(images, relative, replacing, |parent| {
+) -> Result<PlacementAnchor, &'static str> {
+    let anchor = walk_parent_anchors(images, relative, replacing, |parent| {
         kitty_placement_is_current(parent, store)
-    })
+    })?;
+    if let PlacementAnchor::Virtual(parent, ..) = anchor
+        && store
+            .virtual_placement(parent.image_id, parent.placement_id)
+            .is_none_or(|placement| VirtualParent::from(placement) != parent)
+    {
+        return Err("ENOPARENT");
+    }
+    Ok(anchor)
 }
 
 pub(crate) fn kitty_placement_is_current(
@@ -186,11 +228,17 @@ fn walk_parent_anchors(
     relative: RelativePlacement,
     replacing: Option<u64>,
     valid_parent: impl Fn(&PlacedImage) -> bool,
-) -> Result<(i64, i64), &'static str> {
-    let mut parent_id = relative.parent;
+) -> Result<PlacementAnchor, &'static str> {
+    let mut next_parent = relative.parent;
     let mut row_offset = i64::from(relative.row_offset);
     let mut col_offset = i64::from(relative.col_offset);
     for _ in 0..MAX_RELATIVE_PLACEMENT_DEPTH {
+        let parent_id = match next_parent {
+            PlacementParent::Physical(id) => id,
+            PlacementParent::Virtual(parent) => {
+                return Ok(PlacementAnchor::Virtual(parent, row_offset, col_offset));
+            }
+        };
         if Some(parent_id) == replacing {
             return Err("ECYCLE");
         }
@@ -199,12 +247,12 @@ fn walk_parent_anchors(
             return Err("ENOPARENT");
         }
         let Some(relative) = parent.relative_to else {
-            return Ok((
+            return Ok(PlacementAnchor::Grid(
                 parent.row as i64 + row_offset,
                 i64::from(parent.col) + col_offset,
             ));
         };
-        parent_id = relative.parent;
+        next_parent = relative.parent;
         row_offset += i64::from(relative.row_offset);
         col_offset += i64::from(relative.col_offset);
     }
@@ -226,6 +274,27 @@ pub(super) fn prune_missing_parents(images: &mut BTreeMap<u64, PlacedImage>) {
     }
 }
 
+/// These placements track text across the screen, rather than owning a row
+/// in the command block where their placement command arrived.
+pub(super) fn keep_virtual_descendants(
+    images: &mut BTreeMap<u64, PlacedImage>
+) -> BTreeMap<u64, PlacedImage> {
+    let ids: Vec<_> = images
+        .values()
+        .filter_map(|image| {
+            let relative = image.relative_to?;
+            matches!(
+                walk_parent_anchors(images, relative, None, |_| true),
+                Ok(PlacementAnchor::Virtual(..))
+            )
+            .then_some(image.id)
+        })
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| images.remove_entry(&id))
+        .collect()
+}
+
 pub(super) fn move_relative_descendants(
     source: &mut BTreeMap<u64, PlacedImage>,
     destination: &mut BTreeMap<u64, PlacedImage>,
@@ -234,13 +303,15 @@ pub(super) fn move_relative_descendants(
     let descendants: Vec<_> = source
         .values()
         .filter_map(|image| {
-            let first_parent = image.relative_to?.parent;
-            std::iter::successors(Some(first_parent), |id| {
-                Some(source.get(id)?.relative_to?.parent)
-            })
-            .take(MAX_RELATIVE_PLACEMENT_DEPTH)
-            .any(|id| id == parent)
-            .then_some(image.id)
+            let physical_parent = |image: &PlacedImage| match image.relative_to?.parent {
+                PlacementParent::Physical(id) => Some(id),
+                PlacementParent::Virtual(_) => None,
+            };
+            let first_parent = physical_parent(image)?;
+            std::iter::successors(Some(first_parent), |id| physical_parent(source.get(id)?))
+                .take(MAX_RELATIVE_PLACEMENT_DEPTH)
+                .any(|id| id == parent)
+                .then_some(image.id)
         })
         .collect();
     for id in descendants {
@@ -280,9 +351,17 @@ pub(crate) fn positioned_anchor(
     image: &PlacedImage,
     images: &BTreeMap<u64, PlacedImage>,
     store: &image41::kitty::KittyImageStore,
+    virtual_anchors: &VirtualAnchors,
+    rendered_base: usize,
 ) -> Option<(i64, i64)> {
     match image.relative_to {
-        Some(relative) => resolve_placement_anchor(images, store, relative, None).ok(),
+        Some(relative) => match resolve_placement_anchor(images, store, relative, None).ok()? {
+            PlacementAnchor::Grid(row, col) => Some((row, col)),
+            PlacementAnchor::Virtual(parent, row_offset, col_offset) => {
+                let &(row, col) = virtual_anchors.get(&parent)?;
+                Some((row - rendered_base as i64 + row_offset, col + col_offset))
+            }
+        },
         None => Some((image.row as i64, i64::from(image.col))),
     }
 }
@@ -415,7 +494,8 @@ pub(super) fn retain_inline_replacement(
             .images
             .values()
             .filter_map(|placed| {
-                if overlaps(placed, row, rows, col, cell_height)
+                if !placed.is_kitty
+                    && overlaps(placed, row, rows, col, cell_height)
                     && let PlacedImageData::Inline(image) = &placed.image
                     && Arc::strong_count(image) == 1
                 {

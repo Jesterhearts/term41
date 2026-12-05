@@ -860,7 +860,8 @@ fn completed_block_images(
     images: &mut BTreeMap<u64, PlacedImage>,
     completed_rows: usize,
 ) -> BTreeMap<u64, PlacedImage> {
-    let mut completed = std::mem::take(images);
+    let virtual_descendants = crate::image::keep_virtual_descendants(images);
+    let mut completed = std::mem::replace(images, virtual_descendants);
     // A relative image belongs to its parent's block even if its offset draws
     // it over the separator or a later block.
     completed.retain(|_, image| image.relative_to.is_some() || image.row < completed_rows);

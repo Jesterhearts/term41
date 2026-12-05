@@ -187,6 +187,8 @@ pub(crate) fn scroll_up_in_rect(
 
     for row in abs_top..end - n {
         let src = row + n;
+        let has_wide_cells = grid.rows[src].has_wide_cells;
+        let may_have_kitty_placeholder = grid.rows[src].may_have_kitty_placeholder;
         let cells = grid.rows[src].cells[l..r].to_vec();
         let fg = grid.rows[src].fg[l..r].to_vec();
         let fg_index = grid.rows[src].fg_index[l..r].to_vec();
@@ -198,6 +200,8 @@ pub(crate) fn scroll_up_in_rect(
         let links = grid.rows[src].links[l..r].to_vec();
 
         grid.rows[row].cells[l..r].clone_from_slice(&cells);
+        grid.rows[row].has_wide_cells |= has_wide_cells;
+        grid.rows[row].may_have_kitty_placeholder |= may_have_kitty_placeholder;
         grid.rows[row].fg[l..r].copy_from_slice(&fg);
         grid.rows[row].fg_index[l..r].copy_from_slice(&fg_index);
         grid.rows[row].bg[l..r].copy_from_slice(&bg);
@@ -242,6 +246,8 @@ pub(crate) fn scroll_down_in_rect(
 
     for row in ((abs_top + n)..=abs_bottom).rev() {
         let src = row - n;
+        let has_wide_cells = grid.rows[src].has_wide_cells;
+        let may_have_kitty_placeholder = grid.rows[src].may_have_kitty_placeholder;
         let cells = grid.rows[src].cells[l..r].to_vec();
         let fg = grid.rows[src].fg[l..r].to_vec();
         let fg_index = grid.rows[src].fg_index[l..r].to_vec();
@@ -253,6 +259,8 @@ pub(crate) fn scroll_down_in_rect(
         let links = grid.rows[src].links[l..r].to_vec();
 
         grid.rows[row].cells[l..r].clone_from_slice(&cells);
+        grid.rows[row].has_wide_cells |= has_wide_cells;
+        grid.rows[row].may_have_kitty_placeholder |= may_have_kitty_placeholder;
         grid.rows[row].fg[l..r].copy_from_slice(&fg);
         grid.rows[row].fg_index[l..r].copy_from_slice(&fg_index);
         grid.rows[row].bg[l..r].copy_from_slice(&bg);

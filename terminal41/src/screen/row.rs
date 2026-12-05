@@ -107,6 +107,9 @@ pub struct Row {
     /// Whether this row may contain wide-cell continuation markers. ASCII-only
     /// rows keep this false so overwrites can skip per-cell grapheme cleanup.
     pub(crate) has_wide_cells: bool,
+    /// Conservative hint for locating Kitty placeholders in retained rows.
+    /// Partial edits may remove the last placeholder without clearing this.
+    pub(crate) may_have_kitty_placeholder: bool,
     /// Sorted, non-overlapping block slices. Only the anchor row stores
     /// the block's text in `cells`, so text extraction emits it once.
     pub(crate) sized_text: Vec<TextSlice>,
@@ -229,6 +232,7 @@ impl Row {
             sized_text: Vec::new(),
             wrap_end: None,
             has_wide_cells: false,
+            may_have_kitty_placeholder: false,
         }
     }
 
@@ -341,6 +345,7 @@ impl Row {
         self.sized_text.clear();
         self.wrap_end = None;
         self.clear_expanded_range(0..self.cells.len(), fg, fg_source, bg, bg_source);
+        self.may_have_kitty_placeholder = false;
         // A full-row wipe drops the row's semantic (OSC 133) marks. Partial
         // clears via `clear_range` leave them alone, so apps that use SGR to
         // redraw a prompt line in place don't lose the mark mid-update.
@@ -577,6 +582,7 @@ impl Row {
         self.underline_index[dest.clone()].copy_from_slice(&other.underline_index[src.clone()]);
         self.links[dest].copy_from_slice(&other.links[src.clone()]);
         self.has_wide_cells |= cells_contain_wide(&other.cells[src.clone()]);
+        self.may_have_kitty_placeholder |= other.may_have_kitty_placeholder;
         let first = other
             .sized_text
             .partition_point(|slice| slice.col < src.start);
@@ -619,6 +625,7 @@ impl Row {
             sized_text: Vec::new(),
             wrap_end: None,
             has_wide_cells: cells_contain_wide(&self.cells[left..right_excl]),
+            may_have_kitty_placeholder: self.may_have_kitty_placeholder,
         }
     }
 
@@ -647,6 +654,7 @@ impl Row {
             .copy_from_slice(&snap.underline_index[..copy_len]);
         self.links[dst_start..dst_start + copy_len].copy_from_slice(&snap.links[..copy_len]);
         self.has_wide_cells |= snap.has_wide_cells;
+        self.may_have_kitty_placeholder |= snap.may_have_kitty_placeholder;
     }
 
     pub(crate) fn has_drawn_cell_at(

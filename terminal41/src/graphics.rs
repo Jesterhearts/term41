@@ -13,7 +13,10 @@ use crate::Screen;
 use crate::TerminalLimits;
 use crate::Viewport;
 use crate::conformance;
+use crate::image::PlacementAnchor;
+use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
+use crate::image::VirtualAnchors;
 use crate::image::kitty_placement_is_current;
 use crate::image::positioned_anchor;
 use crate::image::resolve_placement_anchor;
@@ -178,6 +181,7 @@ pub(crate) fn handle_kitty_graphics(
             chunked,
             cell_height,
             cell_width,
+            palette,
         ),
         b'f' => animation::handle_frame(
             &cmd,
@@ -618,8 +622,14 @@ fn place_kitty_image_at(
         None
     };
     let relative_to = relative_placement(cmd, screen, store)?;
-    if let Some(relative) = relative_to {
-        resolve_placement_anchor(&screen.images, store, relative, existing)?;
+    if let Some(relative) = relative_to
+        && let PlacementAnchor::Virtual(parent, ..) =
+            resolve_placement_anchor(&screen.images, store, relative, existing)?
+        && parent.image_id == kitty_image_id
+        && parent.placement_id == cmd.placement_id
+        && cmd.placement_id != 0
+    {
+        return Err("ECYCLE");
     }
 
     let source_rect = [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h];
@@ -657,7 +667,13 @@ fn place_kitty_image_at(
             crate::image::move_relative_descendants(&mut block.images, &mut screen.images, parent);
         }
         remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
-        store.remove_virtual_placements(kitty_image_id, Some(cmd.placement_id));
+        if store
+            .virtual_placement(kitty_image_id, cmd.placement_id)
+            .is_some()
+        {
+            store.remove_virtual_placements(kitty_image_id, Some(cmd.placement_id));
+            remove_detached_screen_placements(screen, store);
+        }
     }
 
     let id = existing.unwrap_or_else(|| {
@@ -751,7 +767,12 @@ fn placement_anchor(
             true,
         ));
     };
-    let (row, col) = resolve_placement_anchor(&screen.images, store, relative, None)?;
+    let PlacementAnchor::Grid(row, col) =
+        resolve_placement_anchor(&screen.images, store, relative, None)?
+    else {
+        // A virtual parent can exist without any placeholder cells yet.
+        return Ok((0, 0, false));
+    };
     let row = usize::try_from(row).map_err(|_| "EINVAL")?;
     let col = u32::try_from(col).map_err(|_| "EINVAL")?;
     if row >= screen.grid.rows.len() || col >= viewport.cols {
@@ -777,10 +798,16 @@ fn relative_placement(
         cmd.parent_image_id,
         cmd.parent_placement_id,
     )
+    .map(|image| PlacementParent::Physical(image.id))
+    .or_else(|| {
+        store
+            .virtual_placement(cmd.parent_image_id, cmd.parent_placement_id)
+            .map(|placement| PlacementParent::Virtual(placement.into()))
+    })
     .ok_or("ENOPARENT")?;
 
     Ok(Some(RelativePlacement {
-        parent: parent.id,
+        parent,
         row_offset: cmd.relative_row_offset,
         col_offset: cmd.relative_col_offset,
     }))
@@ -1141,10 +1168,18 @@ fn handle_kitty_delete(
     chunked: &mut image41::kitty::ChunkedTransmission,
     cell_height: u32,
     cell_width: u32,
+    palette: &ColorPalette,
 ) {
     chunked.clear();
     let uppercase = cmd.delete.is_ascii_uppercase();
-    match cmd.delete.to_ascii_lowercase() {
+    let selector = cmd.delete.to_ascii_lowercase();
+    let virtual_anchors = if matches!(selector, 0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y') {
+        lifecycle_ops::virtual_placement_anchors(screen, viewport.cols, store, palette)
+    } else {
+        VirtualAnchors::new()
+    };
+    let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
+    match selector {
         b'f' => {
             if let Ok(id) = animation::existing_image_id(cmd, store) {
                 let _ = store.delete_frame(id, cmd.rows, uppercase, Instant::now());
@@ -1154,7 +1189,16 @@ fn handle_kitty_delete(
             }
         }
         b'a' | 0 => {
-            delete_visible_kitty_placements(screen, stash, viewport, store, cell_height, uppercase);
+            delete_visible_kitty_placements(
+                screen,
+                stash,
+                viewport,
+                store,
+                cell_height,
+                uppercase,
+                &virtual_anchors,
+                rendered_base,
+            );
         }
         b'i' => {
             let id = cmd.image_id;
@@ -1193,21 +1237,33 @@ fn handle_kitty_delete(
         b'c' => {
             let cursor_row = screen::active_row_index(screen, viewport);
             let cursor_col = screen.cursor.col;
-            remove_positioned_kitty(&mut screen.images, store, |img, (row, col)| {
-                placement_intersects_row(img, row, cursor_row, cell_height)
-                    && placement_intersects_col(img, col, cursor_col, cell_width)
-            });
+            remove_positioned_kitty(
+                &mut screen.images,
+                store,
+                &virtual_anchors,
+                rendered_base,
+                |img, (row, col)| {
+                    placement_intersects_row(img, row, cursor_row, cell_height)
+                        && placement_intersects_col(img, col, cursor_col, cell_width)
+                },
+            );
         }
         b'p' | b'q' => {
             let view = screen::screen_viewport(screen, viewport);
             let target_row =
                 view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
             let target_col = cmd.src_x.saturating_sub(1);
-            remove_positioned_kitty(&mut screen.images, store, |img, (row, col)| {
-                (cmd.delete.eq_ignore_ascii_case(&b'p') || img.z_index == cmd.z_index)
-                    && placement_intersects_row(img, row, target_row, cell_height)
-                    && placement_intersects_col(img, col, target_col, cell_width)
-            });
+            remove_positioned_kitty(
+                &mut screen.images,
+                store,
+                &virtual_anchors,
+                rendered_base,
+                |img, (row, col)| {
+                    (cmd.delete.eq_ignore_ascii_case(&b'p') || img.z_index == cmd.z_index)
+                        && placement_intersects_row(img, row, target_row, cell_height)
+                        && placement_intersects_col(img, col, target_col, cell_width)
+                },
+            );
         }
         b'r' => {
             let lo = cmd.src_x;
@@ -1224,17 +1280,25 @@ fn handle_kitty_delete(
         }
         b'x' => {
             let target_col = cmd.src_x.saturating_sub(1);
-            remove_positioned_kitty(&mut screen.images, store, |img, (_, col)| {
-                placement_intersects_col(img, col, target_col, cell_width)
-            });
+            remove_positioned_kitty(
+                &mut screen.images,
+                store,
+                &virtual_anchors,
+                rendered_base,
+                |img, (_, col)| placement_intersects_col(img, col, target_col, cell_width),
+            );
         }
         b'y' => {
             let view = screen::screen_viewport(screen, viewport);
             let target_row =
                 view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
-            remove_positioned_kitty(&mut screen.images, store, |img, (row, _)| {
-                placement_intersects_row(img, row, target_row, cell_height)
-            });
+            remove_positioned_kitty(
+                &mut screen.images,
+                store,
+                &virtual_anchors,
+                rendered_base,
+                |img, (row, _)| placement_intersects_row(img, row, target_row, cell_height),
+            );
         }
         b'z' => {
             crate::screen::retain_images(screen, |img| !img.is_kitty || img.z_index != cmd.z_index);
@@ -1262,7 +1326,9 @@ fn remove_detached_placements(
     let removed: Vec<_> = images
         .values()
         .filter_map(|image| {
-            (image.relative_to.is_some() && positioned_anchor(image, images, store).is_none())
+            let relative = image.relative_to?;
+            resolve_placement_anchor(images, store, relative, None)
+                .is_err()
                 .then_some(image.id)
         })
         .collect();
@@ -1274,12 +1340,14 @@ fn remove_detached_placements(
 fn remove_positioned_kitty(
     images: &mut BTreeMap<u64, PlacedImage>,
     store: &image41::kitty::KittyImageStore,
+    virtual_anchors: &VirtualAnchors,
+    rendered_base: usize,
     mut matches: impl FnMut(&PlacedImage, (i64, i64)) -> bool,
 ) -> Vec<u32> {
     let removed: Vec<_> = images
         .values()
         .filter_map(|image| {
-            let anchor = positioned_anchor(image, images, store)?;
+            let anchor = positioned_anchor(image, images, store, virtual_anchors, rendered_base)?;
             (image.is_kitty && matches(image, anchor)).then_some((image.id, image.kitty_image_id))
         })
         .collect();
@@ -1299,13 +1367,19 @@ fn delete_visible_kitty_placements(
     store: &mut image41::kitty::KittyImageStore,
     cell_height: u32,
     remove_data: bool,
+    virtual_anchors: &VirtualAnchors,
+    rendered_base: usize,
 ) {
     let view = screen::screen_viewport(screen, viewport);
     let top = view.top_index(screen.grid.rows.len()) as i64;
     let bottom = top + i64::from(view.rows);
-    let removed = remove_positioned_kitty(&mut screen.images, store, |image, (row, _)| {
-        row < bottom && top < row + image.rows_from_anchor(cell_height) as i64
-    });
+    let removed = remove_positioned_kitty(
+        &mut screen.images,
+        store,
+        virtual_anchors,
+        rendered_base,
+        |image, (row, _)| row < bottom && top < row + image.rows_from_anchor(cell_height) as i64,
+    );
     if !remove_data || removed.is_empty() {
         return;
     }
@@ -1776,6 +1850,105 @@ mod tests {
 
         term.process(b"\x1b_Ga=p,i=7,p=11,U=1,c=1,r=1,q=2\x1b\\");
         assert!(term.active.images.is_empty());
+    }
+
+    #[test]
+    fn relative_kitty_images_follow_virtual_placeholder_coordinates() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=42,Q=11,H=2,V=1;AP8A/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=9,p=13,P=8,Q=12,H=1,q=2;AP8A/w==\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=12;OK\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        assert_eq!((term.active.cursor.row, term.active.cursor.col), (0, 0));
+
+        let placeholder = "\x1b[38;5;42;58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m";
+        term.process(format!("\x1b[2;8H{placeholder}\x1b[4;3H{placeholder}").as_bytes());
+        let position = |term: &TestTerm, id| {
+            visible_images(term)
+                .into_iter()
+                .find(|image| image.kitty_image_id == Some(id))
+                .map(|image| (image.screen_row, image.screen_col))
+        };
+        assert_eq!(position(&term, 8), Some((2, 4)));
+        assert_eq!(position(&term, 9), Some((2, 5)));
+
+        term.process(b"\x1b[2;8H\x1b[X");
+        assert_eq!(position(&term, 8), Some((4, 4)));
+        assert_eq!(position(&term, 9), Some((4, 5)));
+
+        term.process(b"\x1b_Ga=p,i=42,p=11,U=1,c=1,r=1,q=2\x1b\\");
+        assert_eq!(position(&term, 8), Some((4, 4)));
+
+        term.process(b"\x1b_Ga=d,d=p,x=5,y=5,q=2\x1b\\");
+        assert_eq!(position(&term, 8), None);
+        assert_eq!(position(&term, 9), None);
+        assert!(term.active.images.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_virtual_kitty_parent_does_not_rebind_its_child() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,Q=11,H=2,q=2;AP8A/w==\x1b\\");
+        assert_eq!(term.active.images.len(), 1);
+
+        term.process(b"\x1b_Ga=d,d=i,i=42,p=11,q=2\x1b\\");
+        term.process(b"\x1b_Ga=p,i=42,p=11,U=1,c=1,r=1,q=2\x1b\\");
+        assert!(term.active.images.is_empty());
+    }
+
+    #[test]
+    fn virtual_kitty_children_remain_attached_across_completed_command_blocks() {
+        let mut term = TestTerm::new(15, 6, 100, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=42,H=2,q=2;AP8A/w==\x1b\\");
+        term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        term.process(b"\x1b]133;A\x07new");
+        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.images.len(), 1);
+
+        let child = visible_images(&term)
+            .into_iter()
+            .find(|image| image.kitty_image_id == Some(8))
+            .unwrap();
+        assert_eq!((child.screen_row, child.screen_col), (0, 2));
+    }
+
+    #[test]
+    fn virtual_kitty_children_follow_a_placeholder_copied_to_another_row() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,H=2,q=2;AP8A/w==\x1b\\");
+        term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        term.process(b"\x1b[1;1;1;1;1;3;4;1$v\x1b[1;1H\x1b[2K");
+
+        let child = visible_images(&term)
+            .into_iter()
+            .find(|image| image.kitty_image_id == Some(8))
+            .unwrap();
+        assert_eq!((child.screen_row, child.screen_col), (2, 5));
+    }
+
+    #[test]
+    fn virtual_kitty_children_follow_placeholders_scrolled_inside_left_and_right_margins() {
+        for (row, edit, expected) in [(4, 'M', 1), (2, 'L', 3)] {
+            let mut term = TestTerm::new(15, 6, 10, 16, 8);
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,H=2,q=2;AP8A/w==\x1b\\");
+            term.process(b"\x1b[?69h\x1b[2;10s");
+            term.process(format!("\x1b[{row};4H").as_bytes());
+            term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+            assert_eq!(term.active.left_margin, 1);
+            assert_eq!(term.active.right_margin, 9);
+            term.process(format!("\x1b[1;2H\x1b[2{edit}").as_bytes());
+
+            let child = visible_images(&term)
+                .into_iter()
+                .find(|image| image.kitty_image_id == Some(8))
+                .unwrap();
+            assert_eq!((child.screen_row, child.screen_col), (expected, 5));
+        }
     }
 
     #[test]

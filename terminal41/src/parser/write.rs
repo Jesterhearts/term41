@@ -956,6 +956,7 @@ fn write_styled_glyph(
         clear_overlapping_cells(row, col, col + width);
     }
     row.cells[col] = s.clone();
+    row.may_have_kitty_placeholder |= s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
     if width > 1 {
         row.cells[col + 1..col + width].fill(continuation_cell());
         row.has_wide_cells = true;

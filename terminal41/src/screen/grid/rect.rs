@@ -38,6 +38,7 @@ pub(crate) fn fill_rect(
         let abs = first_visible + r as usize;
         sized::erase_intersecting(grid, abs, left..right_excl, false);
         let row = &mut grid.rows[abs];
+        row.may_have_kitty_placeholder |= ch.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
         for c in left..right_excl {
             row.cells[c] = ch.clone();
             row.fg[c] = fg;

@@ -590,6 +590,8 @@ pub struct KittyVirtualPlacement {
     pub cell_x_offset: u32,
     pub cell_y_offset: u32,
     pub z_index: i32,
+    /// Stable across edits to this placement, until it is deleted.
+    pub identity: u64,
     pub generation: u64,
 }
 
@@ -741,6 +743,10 @@ impl KittyImageStore {
             cell_x_offset: cmd.cell_x_offset,
             cell_y_offset: cmd.cell_y_offset,
             z_index: cmd.z_index,
+            identity: self
+                .virtual_placements
+                .get(&key)
+                .map_or(self.next_virtual_generation, |placement| placement.identity),
             generation: self.next_virtual_generation,
         };
         self.next_virtual_generation = self.next_virtual_generation.wrapping_add(1).max(1);
