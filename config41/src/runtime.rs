@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -207,8 +208,8 @@ fn watch_config_events(
 ) {
     const DEBOUNCE: Duration = Duration::from_millis(100);
     let scripts_dir = config_path.with_file_name("scripts");
-    let mut target = None;
-    update_target_watch(&mut watcher, config_path, &mut target);
+    let mut paths = WatchPaths::default();
+    paths.refresh(&mut watcher, config_path, current);
     let mut pending_config = false;
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
@@ -229,7 +230,10 @@ fn watch_config_events(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let changed = match std::mem::take(&mut pending_config) {
                     true => match reload_from(current, config_path) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            paths.refresh(&mut watcher, config_path, current);
+                            true
+                        }
                         Err(error) => {
                             warn!("{error}; keeping the last valid configuration");
                             false
@@ -246,12 +250,17 @@ fn watch_config_events(
         };
         let touches_link = event.paths.iter().any(|path| path == config_path);
         if touches_link {
-            update_target_watch(&mut watcher, config_path, &mut target);
+            paths.refresh(&mut watcher, config_path, current);
         }
         let touches_config = touches_link
-            || target
+            || paths
+                .config_target
                 .as_ref()
                 .is_some_and(|path| event.paths.contains(path));
+        let touches_completion = event
+            .paths
+            .iter()
+            .any(|path| paths.completions.contains(path));
         let touches_script = event
             .paths
             .iter()
@@ -260,8 +269,10 @@ fn watch_config_events(
             && config_path
                 .symlink_metadata()
                 .is_ok_and(|meta| meta.is_symlink());
-        if touches_config {
-            if write_complete(event.kind, link) {
+        if touches_config || touches_completion {
+            if write_complete(event.kind, link)
+                || (touches_completion && matches!(event.kind, EventKind::Remove(_)))
+            {
                 pending_config = true;
                 deadline = Some(Instant::now() + DEBOUNCE);
             } else if cfg!(target_os = "linux")
@@ -301,35 +312,69 @@ fn write_complete(
     }
 }
 
-fn update_target_watch(
-    watcher: &mut RecommendedWatcher,
-    path: &Path,
-    target: &mut Option<PathBuf>,
-) {
-    // Watch the target's directory so an editor can replace the file by
-    // renaming a new inode over it.
-    let base = path.parent().and_then(|dir| dir.canonicalize().ok());
-    let replacement = path
-        .canonicalize()
-        .ok()
-        .filter(|path| path.parent() != base.as_deref());
-    let old_dir = target.as_deref().and_then(Path::parent);
-    let new_dir = replacement.as_deref().and_then(Path::parent);
-    if old_dir != new_dir {
-        if let Some(dir) = new_dir
-            && let Err(error) = watcher.watch(dir, RecursiveMode::NonRecursive)
-        {
-            warn!(
-                "failed to watch config target directory {}: {error}",
-                dir.display()
-            );
-            return;
-        }
-        if let Some(dir) = old_dir {
+#[derive(Default)]
+struct WatchPaths {
+    config_target: Option<PathBuf>,
+    completions: BTreeSet<PathBuf>,
+    external_dirs: BTreeSet<PathBuf>,
+}
+
+impl WatchPaths {
+    fn refresh(
+        &mut self,
+        watcher: &mut RecommendedWatcher,
+        config_path: &Path,
+        current: &Mutex<Option<Config>>,
+    ) {
+        self.config_target = config_path.canonicalize().ok();
+        let files = current
+            .lock()
+            .as_ref()
+            .map(|config| config.command_editor.completion_files.clone())
+            .unwrap_or_default();
+        self.completions = files
+            .iter()
+            .flat_map(|path| {
+                let normalized = path
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .zip(path.file_name())
+                    .map(|(parent, name)| parent.join(name));
+                normalized.into_iter().chain(path.canonicalize().ok())
+            })
+            .collect();
+
+        // Watch directories so atomic replacements still produce events after
+        // the original inode is gone. The config directory is already watched
+        // recursively.
+        let base = config_path.parent().and_then(|dir| dir.canonicalize().ok());
+        let dirs: BTreeSet<_> = self
+            .completions
+            .iter()
+            .chain(self.config_target.iter())
+            .filter_map(|path| path.parent())
+            .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
+            .map(Path::to_path_buf)
+            .collect();
+        for dir in self.external_dirs.difference(&dirs) {
             let _ = watcher.unwatch(dir);
         }
+        self.external_dirs.retain(|dir| dirs.contains(dir));
+        for dir in dirs {
+            if self.external_dirs.contains(&dir) {
+                continue;
+            }
+            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.external_dirs.insert(dir);
+                }
+                Err(error) => warn!(
+                    "failed to watch configuration files in {}: {error}",
+                    dir.display()
+                ),
+            }
+        }
     }
-    *target = replacement;
 }
 
 #[cfg(test)]

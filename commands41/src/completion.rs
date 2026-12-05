@@ -428,7 +428,7 @@ fn word_completion_candidates(
     history: &history::EditorHistory,
     settings: &EditorSettings,
 ) -> Vec<String> {
-    let mut out = history::word_candidates(history, &settings.history_entries);
+    let mut out = history::command_candidates(history, &settings.history_entries);
     for word in &settings.completion_words {
         push_unique(&mut out, word);
     }

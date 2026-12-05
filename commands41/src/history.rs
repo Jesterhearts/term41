@@ -107,17 +107,6 @@ pub(super) fn command_word_candidates(
     out
 }
 
-pub(super) fn word_candidates(
-    history: &EditorHistory,
-    external: &[HistoryEntry],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for command in commands(history, external).iter().rev() {
-        push_unique(&mut out, command);
-    }
-    out
-}
-
 fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
