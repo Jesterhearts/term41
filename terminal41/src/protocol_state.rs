@@ -8,7 +8,6 @@ use crate::C1Mode;
 use crate::ConformanceLevel;
 use crate::MouseEncoding;
 use crate::MouseTracking;
-use crate::TextMode;
 use crate::dec::r#macro::MacroStore;
 use crate::dec::udk::UdkState;
 use crate::drcs::DrcsStore;
@@ -127,7 +126,6 @@ pub struct TerminalModes {
     /// How terminal-generated C1 controls are transmitted to the host.
     pub c1_mode: C1Mode,
     /// How high bytes in ground-state text are interpreted.
-    pub text_mode: TextMode,
     /// DECANM (`?2`) - when `true` the terminal operates in VT52 compatibility
     /// mode. Set via `CSI ? 2 l`, cleared by `CSI ? 2 h` or RIS. VT52 mode
     /// uses a completely different (non-CSI) escape sequence vocabulary.
@@ -157,7 +155,6 @@ impl TerminalModes {
             deccolm_saved_cols: None,
             conformance_level: ConformanceLevel::Level4,
             c1_mode: C1Mode::SevenBit,
-            text_mode: TextMode::Utf8,
             vt52_mode: false,
         }
     }

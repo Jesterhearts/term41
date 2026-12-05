@@ -635,6 +635,13 @@ fn decrqm_ansi_mode_reports_zero_for_unknown() {
     assert_eq!(out, b"\x1b[99;0$y");
 }
 
+#[test]
+fn fixed_ansi_modes_report_permanently_reset_after_set() {
+    let (mut screen, mut viewport) = setup();
+    let out = feed_with_output(b"\x1b[5;19h\x1b[5$p\x1b[19$p", &mut screen, &mut viewport);
+    assert_eq!(out, b"\x1b[5;4$y\x1b[19;4$y");
+}
+
 // -- Tab stops -----------------------------------------------------------
 
 #[test]

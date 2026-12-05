@@ -2,7 +2,6 @@ use config41::ColorPalette;
 use smol_str::SmolStr;
 use vte_mode41::C1Mode;
 use vte_mode41::ConformanceLevel;
-use vte_mode41::TextMode;
 
 use crate::CursorStyle;
 use crate::DecColorState;
@@ -57,14 +56,6 @@ fn parse_space_esc(
         b'F' if can_negotiate_c1(modes) => ParsedEscAction::UseSevenBitC1Controls,
         b'G' if can_negotiate_c1(modes) => ParsedEscAction::UseEightBitC1Controls,
         _ => ParsedEscAction::Unsupported,
-    }
-}
-
-fn parse_percent_esc(byte: u8) -> ParsedEscAction {
-    match TextMode::from_docs_final(byte) {
-        Some(TextMode::EightBit) => ParsedEscAction::UseEightBitText,
-        Some(TextMode::Utf8) => ParsedEscAction::UseUtf8Text,
-        None => ParsedEscAction::Unsupported,
     }
 }
 
@@ -136,7 +127,6 @@ pub(crate) fn esc_parse(
 
     match intermediates {
         b" " => parse_space_esc(modes, byte),
-        b"%" => parse_percent_esc(byte),
         b"#" => parse_hash_esc(byte),
         b"" => parse_plain_esc(byte),
         _ => parse_charset_esc(drcs, intermediates, byte),
@@ -439,12 +429,6 @@ pub(crate) fn esc_apply(
         }
         ParsedEscAction::UseEightBitC1Controls => {
             modes.c1_mode = C1Mode::EightBit;
-        }
-        ParsedEscAction::UseEightBitText => {
-            modes.text_mode = TextMode::EightBit;
-        }
-        ParsedEscAction::UseUtf8Text => {
-            modes.text_mode = TextMode::Utf8;
         }
         ParsedEscAction::DesignateCharset { slot, charset } => {
             screen.charset.designate(slot, charset);

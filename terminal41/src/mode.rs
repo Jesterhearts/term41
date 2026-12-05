@@ -97,7 +97,6 @@ impl TryFrom<u16> for PrivateMode {
 pub enum AnsiMode {
     Irm = 4,
     Lnm = 20,
-    Mode4 = 1,
 }
 
 impl TryFrom<u16> for AnsiMode {
@@ -105,7 +104,6 @@ impl TryFrom<u16> for AnsiMode {
 
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         match value {
-            1 | 5 | 7 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => Ok(Self::Mode4),
             4 => Ok(Self::Irm),
             20 => Ok(Self::Lnm),
             _ => Err(()),

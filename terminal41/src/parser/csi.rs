@@ -955,7 +955,6 @@ fn apply_main_csi(
                 match m {
                     mode::AnsiMode::Irm => modes.insert_mode = enable,
                     mode::AnsiMode::Lnm => modes.newline_mode = enable,
-                    mode::AnsiMode::Mode4 => {}
                 }
             }
         }

@@ -412,7 +412,6 @@ fn query_ansi_mode(
     mode: mode::AnsiMode,
 ) -> u8 {
     match mode {
-        mode::AnsiMode::Mode4 => 4,
         mode::AnsiMode::Irm => {
             if modes.insert_mode {
                 1
@@ -434,6 +433,10 @@ pub(super) fn query_ansi_mode_by_id(
     modes: &TerminalModes,
     ps: u16,
 ) -> u8 {
+    // These recognized modes are permanently reset.
+    if matches!(ps, 1 | 5 | 7 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 19) {
+        return 4;
+    }
     let Ok(mode) = mode::AnsiMode::try_from(ps) else {
         return 0;
     };

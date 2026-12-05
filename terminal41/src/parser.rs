@@ -438,8 +438,6 @@ pub(super) enum ParsedEscAction {
     Vt52(Vt52EscAction),
     UseSevenBitC1Controls,
     UseEightBitC1Controls,
-    UseEightBitText,
-    UseUtf8Text,
     DesignateCharset {
         slot: GraphicSetSlot,
         charset: CharacterSet,
