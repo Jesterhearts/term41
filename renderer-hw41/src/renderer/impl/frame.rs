@@ -69,7 +69,6 @@ use super::invalidate_row_cache_with_neighbors;
 use super::pack_color;
 use super::push_fg_quad;
 use super::push_rect;
-use super::push_terminal_area_dirty_rect;
 use super::push_terminal_dirty_rect;
 use super::resolve_painted_cell;
 use super::row_blink_key;
@@ -244,7 +243,6 @@ pub(super) fn build_image_geometry(
             vis.screen_col as f32 * layout.cell_w + layout.gutter_px + vis.cell_x_offset as f32;
         let base_y = vis.screen_row as f32 * layout.cell_h
             + layout.tab_bar_h
-            + layout.terminal_y_offset
             + layout.block_y_offset
             + vis.cell_y_offset as f32;
         let scale_x = if vis.image.width > 0 {
@@ -378,9 +376,7 @@ pub(super) fn build_render_geometry(
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let mut visible_blink_attrs = CellAttrs::empty();
     let font_generation = font_system.font_generation();
-    let force_terminal_layer_repaint = layout.terminal_y_offset != 0.0;
-    let force_row_repaint_by_area = force_terminal_layer_repaint && !suspend_terminal_area;
-    if renderer.terminal_layer.needs_full_repaint || force_row_repaint_by_area {
+    if renderer.terminal_layer.needs_full_repaint {
         renderer.terminal_layer.cell_background_rects.clear();
     }
     renderer
@@ -388,14 +384,6 @@ pub(super) fn build_render_geometry(
         .cell_background_rects
         .resize_with(rows.len(), || None);
 
-    if force_row_repaint_by_area {
-        push_terminal_area_dirty_rect(
-            &mut geometry,
-            layout,
-            renderer.surface_config.width,
-            renderer.surface_config.height,
-        );
-    }
     for snap_row in rows {
         if row_suspended_by_terminal_area(snap_row, snap, suspend_terminal_area) {
             continue;
@@ -416,16 +404,14 @@ pub(super) fn build_render_geometry(
         };
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
             renderer.terminal_layer.cell_background_rects[row as usize] = None;
-            if !force_row_repaint_by_area {
-                push_terminal_dirty_rect(
-                    &mut geometry,
-                    snap,
-                    row,
-                    layout,
-                    renderer.surface_config.width,
-                    renderer.surface_config.height,
-                );
-            }
+            push_terminal_dirty_rect(
+                &mut geometry,
+                snap,
+                row,
+                layout,
+                renderer.surface_config.width,
+                renderer.surface_config.height,
+            );
             if let Some(cache) = renderer.row_geometry_cache.get_mut(row as usize) {
                 *cache = None;
             }
@@ -464,21 +450,18 @@ pub(super) fn build_render_geometry(
             .get(row as usize)
             .and_then(Option::as_ref)
             && cached.key == cache_key
-            && !force_row_repaint_by_area
         {
             continue;
         }
 
-        if !force_row_repaint_by_area {
-            push_terminal_dirty_rect(
-                &mut geometry,
-                snap,
-                row,
-                layout,
-                renderer.surface_config.width,
-                renderer.surface_config.height,
-            );
-        }
+        push_terminal_dirty_rect(
+            &mut geometry,
+            snap,
+            row,
+            layout,
+            renderer.surface_config.width,
+            renderer.surface_config.height,
+        );
         let mut row_geometry = RowGeometry::default();
         let cell_background_rect = append_row_geometry(
             renderer,
@@ -722,7 +705,6 @@ pub(super) fn row_render_key(
             baseline_bits: layout.baseline.to_bits(),
             gutter_px: layout.gutter_px.to_bits(),
             tab_bar_h: layout.tab_bar_h.to_bits(),
-            terminal_y_offset: layout.terminal_y_offset.to_bits(),
             block_y_offset: layout.block_y_offset.to_bits(),
         },
         cursor: row_cursor_key(cursor_state, row),

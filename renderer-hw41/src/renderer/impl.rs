@@ -91,7 +91,6 @@ use geometry::dirty_rect_clear_geometry;
 #[cfg(test)]
 use geometry::fg_batch_for_page;
 use geometry::push_fg_quad;
-use geometry::push_terminal_area_dirty_rect;
 use geometry::push_terminal_dirty_rect;
 use gutter::append_gutter_marker;
 #[cfg(test)]

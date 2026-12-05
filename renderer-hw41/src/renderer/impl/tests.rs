@@ -156,7 +156,6 @@ mod geometry_tests {
             baseline: 15.0,
             gutter_px: 10.0,
             tab_bar_h: 0.0,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         };
 
@@ -370,7 +369,6 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 0.0,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         };
         let mut images = [
@@ -387,18 +385,17 @@ mod geometry_tests {
     }
 
     #[test]
-    fn terminal_row_y_includes_editor_offset_for_chrome_alignment() {
+    fn terminal_row_y_includes_block_offset_for_chrome_alignment() {
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 20.0,
-            terminal_y_offset: -60.0,
-            block_y_offset: 0.0,
+            block_y_offset: 60.0,
         };
 
-        assert_eq!(terminal_row_y(5, &layout), 60.0);
+        assert_eq!(terminal_row_y(5, &layout), 180.0);
     }
 
     #[test]
@@ -411,7 +408,6 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 8.0,
             tab_bar_h: 0.0,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         };
 
@@ -422,7 +418,7 @@ mod geometry_tests {
     }
 
     #[test]
-    fn status_row_y_ignores_editor_offset() {
+    fn status_row_y_ignores_block_offset() {
         let mut snap = snapshot(80, 24);
         snap.status_line_row = Some(24);
         let layout = FrameLayout {
@@ -431,11 +427,10 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 20.0,
-            terminal_y_offset: -60.0,
-            block_y_offset: 0.0,
+            block_y_offset: 60.0,
         };
 
-        assert_eq!(snapshot_row_y(23, &snap, &layout), 420.0);
+        assert_eq!(snapshot_row_y(23, &snap, &layout), 540.0);
         assert_eq!(snapshot_row_y(24, &snap, &layout), 500.0);
     }
 
@@ -449,7 +444,6 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 20.0,
-            terminal_y_offset: -60.0,
             block_y_offset: 80.0,
         };
         let mut geometry = RenderGeometry::default();
@@ -470,7 +464,6 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 0.0,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         };
         let mut geometry = RenderGeometry::default();
@@ -596,7 +589,7 @@ mod geometry_tests {
     }
 
     #[test]
-    fn sticky_prompt_row_ignores_editor_offset() {
+    fn sticky_prompt_row_ignores_block_offset() {
         let mut snap = snapshot(80, 24);
         snap.rows[0].prompt_start = true;
         snap.rows[0].sticky_prompt = true;
@@ -606,16 +599,15 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 20.0,
-            terminal_y_offset: -60.0,
-            block_y_offset: 0.0,
+            block_y_offset: 60.0,
         };
 
         assert_eq!(snapshot_row_y(0, &snap, &layout), 20.0);
-        assert_eq!(snapshot_row_y(1, &snap, &layout), -20.0);
+        assert_eq!(snapshot_row_y(1, &snap, &layout), 100.0);
     }
 
     #[test]
-    fn natural_prompt_row_uses_editor_offset() {
+    fn natural_prompt_row_uses_block_offset() {
         let mut snap = snapshot(80, 24);
         snap.rows[0].prompt_start = true;
         let layout = FrameLayout {
@@ -624,15 +616,14 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 20.0,
-            terminal_y_offset: -60.0,
-            block_y_offset: 0.0,
+            block_y_offset: 60.0,
         };
 
-        assert_eq!(snapshot_row_y(0, &snap, &layout), -40.0);
+        assert_eq!(snapshot_row_y(0, &snap, &layout), 80.0);
     }
 
     #[test]
-    fn row_shifted_under_sticky_prompt_is_hidden() {
+    fn sticky_prompt_only_hides_a_row_that_overlaps_it() {
         let mut snap = snapshot(80, 24);
         snap.rows[0].prompt_start = true;
         snap.rows[0].sticky_prompt = true;
@@ -642,13 +633,14 @@ mod geometry_tests {
             baseline: 14.0,
             gutter_px: 0.0,
             tab_bar_h: 20.0,
-            terminal_y_offset: -60.0,
             block_y_offset: 0.0,
         };
 
-        assert!(row_hidden_by_sticky_prompt(&snap.rows[3], &snap, &layout));
+        let mut covered_row = snap.rows[0].clone();
+        covered_row.sticky_prompt = false;
+        assert!(row_hidden_by_sticky_prompt(&covered_row, &snap, &layout));
         assert!(!row_hidden_by_sticky_prompt(&snap.rows[0], &snap, &layout));
-        assert!(!row_hidden_by_sticky_prompt(&snap.rows[4], &snap, &layout));
+        assert!(!row_hidden_by_sticky_prompt(&snap.rows[1], &snap, &layout));
     }
 
     #[test]

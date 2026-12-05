@@ -32,7 +32,6 @@ pub struct FrameLayout {
     pub baseline: f32,
     pub gutter_px: f32,
     pub tab_bar_h: f32,
-    pub terminal_y_offset: f32,
     pub block_y_offset: f32,
 }
 
@@ -52,10 +51,7 @@ pub fn image_render_order(
     let page_x =
         |image: &VisibleImage| image.screen_col as f32 * layout.cell_w + image.cell_x_offset as f32;
     let page_y = |image: &VisibleImage| {
-        image.screen_row as f32 * layout.cell_h
-            + layout.terminal_y_offset
-            + layout.block_y_offset
-            + image.cell_y_offset as f32
+        image.screen_row as f32 * layout.cell_h + layout.block_y_offset + image.cell_y_offset as f32
     };
     left.z_index
         .cmp(&right.z_index)
@@ -109,7 +105,6 @@ impl FrameLayout {
             baseline: fonts.baseline_offset(),
             gutter_px: gutter as f32,
             tab_bar_h: tab_bar as f32,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         }
     }
@@ -147,7 +142,7 @@ pub fn terminal_row_y(
     row: u32,
     layout: &FrameLayout,
 ) -> f32 {
-    row as f32 * layout.cell_h + layout.tab_bar_h + layout.terminal_y_offset + layout.block_y_offset
+    row as f32 * layout.cell_h + layout.tab_bar_h + layout.block_y_offset
 }
 
 pub fn snapshot_row_y(
@@ -159,7 +154,7 @@ pub fn snapshot_row_y(
         if snap.status_line_row == Some(row) || sticky_prompt_row_at_top(row, snap) {
             0.0
         } else {
-            layout.terminal_y_offset + layout.block_y_offset
+            layout.block_y_offset
         };
     row as f32 * layout.cell_h + layout.tab_bar_h + terminal_offset
 }
@@ -229,7 +224,6 @@ pub fn apply_terminal_layout_offsets(
 ) -> u32 {
     let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, snap);
     layout.block_y_offset = block_y_offset_rows as f32 * layout.cell_h;
-    layout.terminal_y_offset = 0.0;
     block_y_offset_rows
 }
 

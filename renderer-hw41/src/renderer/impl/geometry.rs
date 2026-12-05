@@ -132,25 +132,6 @@ pub(super) fn push_terminal_dirty_rect(
     });
 }
 
-pub(super) fn push_terminal_area_dirty_rect(
-    geometry: &mut RenderGeometry,
-    layout: &FrameLayout,
-    surface_width: u32,
-    surface_height: u32,
-) {
-    let y = layout.tab_bar_h.max(0.0);
-    let h = (surface_height as f32 - y).max(0.0);
-    if h <= 0.0 {
-        return;
-    }
-    geometry.terminal_dirty_rects.push(LayerRect {
-        x: 0.0,
-        y,
-        w: surface_width as f32,
-        h,
-    });
-}
-
 pub(super) fn dirty_rect_clear_geometry<'a>(
     rects: impl Iterator<Item = &'a LayerRect>
 ) -> (Vec<BgVertex>, Vec<u32>) {

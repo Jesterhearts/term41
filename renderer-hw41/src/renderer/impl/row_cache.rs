@@ -38,7 +38,6 @@ pub(super) struct RowLayoutKey {
     pub(super) baseline_bits: u32,
     pub(super) gutter_px: u32,
     pub(super) tab_bar_h: u32,
-    pub(super) terminal_y_offset: u32,
     pub(super) block_y_offset: u32,
 }
 

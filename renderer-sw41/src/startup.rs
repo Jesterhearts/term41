@@ -1368,7 +1368,6 @@ fn paint_visible_images(
             + (image.screen_col as f32 * layout.cell_w + image.cell_x_offset as f32).round() as i32;
         let dst_y = (image.screen_row as f32 * layout.cell_h
             + layout.tab_bar_h
-            + layout.terminal_y_offset
             + layout.block_y_offset
             + image.cell_y_offset as f32)
             .round() as i32;
@@ -1976,7 +1975,6 @@ mod tests {
             baseline: 0.0,
             gutter_px: 0.0,
             tab_bar_h: 0.0,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         };
         for (time, expected, animating) in [
@@ -2017,7 +2015,6 @@ mod tests {
             baseline: 0.0,
             gutter_px: 0.0,
             tab_bar_h: 0.0,
-            terminal_y_offset: 0.0,
             block_y_offset: 0.0,
         };
         let images: Vec<_> = terminal41::view::visible_images(
