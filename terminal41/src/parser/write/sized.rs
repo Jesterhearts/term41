@@ -137,6 +137,9 @@ impl SizedWriter<'_> {
         text: &str,
         base_width: usize,
     ) {
+        if text.len() > super::MAX_SIZED_TEXT_BYTES {
+            return;
+        }
         let viewport = &screen::screen_viewport(screen, self.viewport);
         let width = base_width * usize::from(self.size.columns_per_cell());
         if width > viewport.cols as usize {

@@ -473,6 +473,9 @@ fn extend_grapheme(
     if col + old_width != end {
         return false;
     }
+    if row.cells[col].len().saturating_add(scalar.len()) > MAX_CELL_TEXT_BYTES {
+        return crate::sized_grapheme_width(scalar) == 0;
+    }
     let mut builder = SmolStrBuilder::new();
     builder.push_str(&row.cells[col]);
     builder.push_str(scalar);
@@ -1301,6 +1304,9 @@ fn extend_sized_predecessor(
         previous.cells.len().checked_sub(1)?
     };
     let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
+    if slice.text.len().saturating_add(suffix.len()) > MAX_SIZED_TEXT_BYTES {
+        return None;
+    }
     if crate::sized_grapheme_width(suffix) != 0 {
         let previous = slice.text.graphemes(true).next_back()?;
         let extended = format!("{previous}{suffix}");
@@ -1332,6 +1338,9 @@ fn try_extend_row_cell(
     legacy_emoji_compatibility: bool,
 ) -> Option<(SmolStr, usize)> {
     let prev = row.cells.get(col)?;
+    if prev.len().saturating_add(s.len()) > MAX_CELL_TEXT_BYTES {
+        return None;
+    }
     if prev.as_str() == " " || prev.is_empty() {
         trace!(
             "Previous cell is {}, cannot combine",
@@ -1364,6 +1373,9 @@ fn try_extend_row_cell(
     }
     Some((combined, cell_width_at(&row.cells, col)))
 }
+
+const MAX_CELL_TEXT_BYTES: usize = 128;
+const MAX_SIZED_TEXT_BYTES: usize = 4096;
 
 fn is_legacy_emoji_cluster(s: &str) -> bool {
     s.chars().any(|ch| {
