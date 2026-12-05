@@ -84,6 +84,15 @@ pub(crate) fn command_editor_mouse_paste_kind(
     }
 }
 
+pub(super) fn editor_paste_input(text: String) -> EditorInput {
+    let text = if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    };
+    EditorInput::Insert(text)
+}
+
 pub(crate) fn dec_udk_selector(
     key: &Key,
     mods: ModifiersState,

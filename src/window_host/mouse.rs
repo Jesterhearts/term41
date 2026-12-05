@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
-use commands41::EditorInput;
 use commands41::EditorSettings;
 use commands41::apply_input;
 use config41::keybindings::Action;
@@ -305,17 +304,15 @@ pub(crate) fn insert_command_editor_text(
     host: &mut WindowHost,
     tab_id: TabId,
     text: String,
-) -> bool {
-    let Some((settings, vim_mode)) = command_editor_settings_for_mouse(host, tab_id) else {
-        return false;
-    };
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-        return false;
-    };
+) -> Result<(), &'static str> {
+    let unavailable = "Paste canceled because the command editor closed";
+    let (settings, vim_mode) =
+        command_editor_settings_for_mouse(host, tab_id).ok_or(unavailable)?;
+    let target = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
 
     apply_input(
         &mut target.command_editor,
-        EditorInput::Insert(text),
+        super::command_editor::editor_paste_input(text),
         &settings,
     );
     let view = command_editor_view(&mut target.command_editor, &settings, vim_mode);
@@ -324,8 +321,7 @@ pub(crate) fn insert_command_editor_text(
         reset_viewport_and_invalidate(&mut terminal);
         terminal.clear_selection();
     }
-    set_command_editor_view(host, tab_id, view);
-    true
+    set_command_editor_view(host, tab_id, view)
 }
 
 pub(crate) fn permission_choice_at(
@@ -1291,9 +1287,11 @@ pub(crate) fn execute_popup_action(
             {
                 match target {
                     PopupRerunPasteTarget::Editor => {
-                        if insert_command_editor_text(host, tab_id, text) {
-                            show_toast(host, "Pasted command into editor; review before Enter");
-                        }
+                        let message = match insert_command_editor_text(host, tab_id, text) {
+                            Ok(()) => "Pasted command into editor; review before Enter",
+                            Err(error) => error,
+                        };
+                        show_toast(host, message);
                     }
                     PopupRerunPasteTarget::Terminal(mode) => {
                         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {

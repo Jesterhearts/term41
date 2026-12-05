@@ -739,7 +739,9 @@ fn handle_command_editor_input(
         }
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
-        set_command_editor_view(host, tab_id, view);
+        if let Err(error) = set_command_editor_view(host, tab_id, view) {
+            show_toast(host, error);
+        }
     }
     handled
 }
@@ -885,8 +887,8 @@ pub(crate) fn finish_local_paste(
         LocalPasteDestination::Editor => {
             if local_paste_target(&endpoint.terminal.lock(), target.destination) != target {
                 show_toast(host, "Paste canceled because the terminal state changed");
-            } else if !super::insert_command_editor_text(host, tab_id, text) {
-                show_toast(host, "Paste canceled because the command editor closed");
+            } else if let Err(error) = super::insert_command_editor_text(host, tab_id, text) {
+                show_toast(host, error);
             }
         }
         LocalPasteDestination::Terminal => {

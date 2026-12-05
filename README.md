@@ -614,12 +614,13 @@ Notes:
   It supports common readline-style editing keys: `Ctrl+A/E`, `Ctrl+D`, `Alt+B/F`, `Ctrl+W`,
   `Alt+Backspace`, `Alt+D`, `Ctrl+K/U`, and `Ctrl+Y`; `Ctrl+Left/Right` and `Ctrl+Backspace/Delete`
   are also accepted. In the default editing mode, `Ctrl+_` undoes, `Ctrl+Shift+Z` redoes, and
-  `Ctrl+R` goes to the shell's history search. Escape clears the current input. The command editor
-  accepts single-line text without literal tabs. Plain Enter accepts the command already in the
-  shell, without sending a second copy. `Ctrl+C` cancels the shell input, and `Ctrl+D` at an empty
-  non-Vim prompt sends EOF. Set `vim_mode = true` to start in normal mode with mostly-vim emulation.
-  I've probably missed just enough commands you use to annoy you, but it's everything I use so I
-  don't know it. File a bug if you want more emulation!
+  `Ctrl+R` goes to the shell's history search. Escape clears the current input. Multiline paste,
+  `Shift+Enter` to insert a newline, and literal tabs require the shell to enable bracketed paste.
+  Without it, the editor rejects these edits because the shell can treat a newline as Enter. Plain
+  Enter submits the command already in the shell. `Ctrl+C` cancels the shell input, and `Ctrl+D` at
+  an empty non-Vim prompt sends EOF. Set `vim_mode = true` to start in normal mode with mostly-vim
+  emulation. I've probably missed just enough commands you use to annoy you, but it's everything I
+  use so I don't know it. File a bug if you want more emulation!
 
 - Example scripts are available under `examples/`, including `examples/sys_info.lua` for Linux CPU
   and memory status text.

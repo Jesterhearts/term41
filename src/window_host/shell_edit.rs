@@ -38,8 +38,10 @@ pub(super) fn shell_edit_bytes(
         .sum::<usize>();
     let removed = &before[prefix..before.len() - suffix];
     let inserted = &after[prefix..after.len() - suffix];
-    if inserted.contains(['\n', '\t']) {
-        return Err("the command editor accepts single-line text without literal tabs");
+    // Without bracketed paste, the shell can treat a newline as Enter
+    // and a tab as completion rather than inserting them into the buffer.
+    if !bracketed_paste && inserted.contains(['\n', '\t']) {
+        return Err("Multiline input and literal tabs require shell bracketed paste");
     }
     let mut bytes = Vec::new();
     move_cursor(&mut bytes, before, before_cursor, prefix, app_cursor);
@@ -94,7 +96,12 @@ fn shell_character_count(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use commands41::CommandEditor;
+    use commands41::EditorSettings;
+    use commands41::apply_input;
+
     use super::*;
+    use crate::window_host::command_editor::editor_paste_input;
 
     #[test]
     fn motion_deletion_and_paste_use_shell_keys() {
@@ -113,9 +120,35 @@ mod tests {
     }
 
     #[test]
-    fn multiline_paste_is_never_submitted_by_an_edit() {
-        assert!(shell_edit_bytes("", 0, "echo one\necho two", 17, true, false).is_err());
-        assert!(shell_edit_bytes("", 0, "a\nb", 3, false, false).is_err());
-        assert!(shell_edit_bytes("", 0, "\x1b[201~oops", 10, true, false).is_err());
+    fn multiline_edits_require_bracketed_paste() {
+        let text = "echo one\n\techo two\n";
+        assert_eq!(
+            shell_edit_bytes("", 0, text, text.len(), true, false).unwrap(),
+            b"\x1b[200~echo one\n\techo two\n\x1b[201~"
+        );
+        for text in ["a\nb", "a\tb"] {
+            assert!(shell_edit_bytes("", 0, text, text.len(), false, false).is_err());
+        }
+    }
+
+    #[test]
+    fn pasted_crlf_reaches_the_shell_as_literal_newlines() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        let input = editor_paste_input("echo one\r\necho two\r\n".into());
+        apply_input(&mut editor, input, &settings);
+        let view = editor.view(&settings);
+
+        assert_eq!(
+            shell_edit_bytes("", 0, &view.text, view.cursor, true, false).unwrap(),
+            b"\x1b[200~echo one\necho two\n\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn controls_cannot_break_out_of_bracketed_paste() {
+        for text in ["\x1b[201~\n", "\u{009b}201~\n", "a\rb"] {
+            assert!(shell_edit_bytes("", 0, text, text.len(), true, false).is_err());
+        }
     }
 }

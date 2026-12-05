@@ -145,14 +145,15 @@ pub(crate) fn set_command_editor_view(
     host: &mut WindowHost,
     tab_id: TabId,
     mut view: Option<CommandLineView>,
-) {
-    let mut sync_error = None;
-    if let Some(view) = &view
+) -> Result<(), &'static str> {
+    let sync_result = if let Some(view) = &view
         && let Some(target) = host.input.endpoints.get_mut(&tab_id)
     {
-        sync_error = super::sync_shell_input(target, view).err();
-    }
-    if sync_error.is_some() {
+        super::sync_shell_input(target, view)
+    } else {
+        Ok(())
+    };
+    if sync_result.is_err() {
         view = command_editor_view_for_tab(host, tab_id);
     }
     {
@@ -169,9 +170,7 @@ pub(crate) fn set_command_editor_view(
         &host.startup,
         host.window.as_ref(),
     );
-    if let Some(error) = sync_error {
-        show_toast(host, error);
-    }
+    sync_result
 }
 
 pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
@@ -193,7 +192,9 @@ pub(crate) fn refresh_command_editor_view_for_tab(
     tab_id: TabId,
 ) {
     let view = command_editor_view_for_tab(host, tab_id);
-    set_command_editor_view(host, tab_id, view);
+    if let Err(error) = set_command_editor_view(host, tab_id, view) {
+        show_toast(host, error);
+    }
 }
 
 pub(crate) fn command_editor_view_for_tab(
