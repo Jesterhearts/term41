@@ -1,50 +1,63 @@
 use renderer41::local_status_line_row;
 use terminal41::TermSnapshot;
 
+use crate::scripting::StatusText;
+
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SoftwareScriptOutput {
     pub tab_id: renderer41::TabId,
     pub title: Option<String>,
-    pub status: Option<String>,
+    pub status: Option<StatusText>,
     pub generation: u64,
 }
 
 pub(crate) fn apply_script_status_line(
     snap: &mut TermSnapshot,
-    status_text: Option<&str>,
+    status_text: Option<&StatusText>,
     generation: u64,
 ) {
-    let Some(text) = status_text else {
+    let Some(status_text) = status_text else {
         return;
     };
     let Some(screen_row) = snap.status_line_row else {
         return;
     };
-    if let Some(existing) = snap
+    let existing = snap
         .rows
         .iter_mut()
-        .find(|row| row.screen_row == screen_row)
-    {
-        if !existing.sized_text.is_empty() {
-            return;
+        .find(|row| row.screen_row == screen_row);
+    match (existing, status_text) {
+        (Some(row), StatusText::Append(text)) => {
+            if !row.sized_text.is_empty() {
+                return;
+            }
+            let gap = largest_status_gap(&row.cells);
+            let cells = renderer41::text::chrome_cells(text, gap.len());
+            if !cells.is_empty() {
+                let start = gap.start;
+                row.cells[start..start + cells.len()].clone_from_slice(&cells);
+                row.generation = script_status_row_generation(generation, row.generation);
+            }
         }
-        let gap = largest_status_gap(&existing.cells);
-        let cells = renderer41::text::chrome_cells(text, gap.len());
-        if !cells.is_empty() {
-            let start = gap.start;
-            existing.cells[start..start + cells.len()].clone_from_slice(&cells);
-            existing.generation = script_status_row_generation(generation, existing.generation);
+        (existing, StatusText::Replace(text) | StatusText::Append(text)) => {
+            let base_generation = existing
+                .as_ref()
+                .map_or(snap.generation, |row| row.generation);
+            let row = local_status_line_row(
+                text,
+                snap.viewport_cols,
+                screen_row,
+                script_status_row_generation(generation, base_generation),
+                &snap.palette,
+            );
+            if let Some(existing) = existing {
+                *existing = row;
+            } else {
+                snap.rows.push(row);
+            }
         }
-    } else {
-        snap.rows.push(local_status_line_row(
-            text,
-            snap.viewport_cols,
-            screen_row,
-            script_status_row_generation(generation, snap.generation),
-            &snap.palette,
-        ));
     }
 }
 
@@ -88,7 +101,7 @@ mod tests {
         let palette = ColorPalette::default();
         TermSnapshot {
             generation,
-            rows: vec![local_status_line_row("", 8, 2, generation, &palette)],
+            rows: vec![local_status_line_row("/dir", 8, 2, generation, &palette)],
             total_rows: 3,
             viewport_rows: 2,
             viewport_cols: 8,
@@ -115,10 +128,10 @@ mod tests {
     fn script_status_generation_cannot_collide_with_terminal_status_row_generation() {
         let mut snap = snapshot_with_status_row(1);
 
-        apply_script_status_line(&mut snap, Some("ok"), 1);
+        apply_script_status_line(&mut snap, Some(&StatusText::Replace("ok".to_owned())), 1);
 
         let status_row = snap.rows.last().expect("status row");
-        assert_eq!(&status_row.cells.concat()[..2], "ok");
+        assert_eq!(status_row.cells.concat(), "ok      ");
         assert_ne!(status_row.generation, 1);
         assert_eq!(status_row.generation, script_status_row_generation(1, 1));
     }
@@ -128,9 +141,14 @@ mod tests {
         let mut before = snapshot_with_status_row(1);
         let mut after = snapshot_with_status_row(2);
 
-        apply_script_status_line(&mut before, Some("ok"), 1);
-        apply_script_status_line(&mut after, Some("ok"), 1);
+        let status = StatusText::Append("ok".to_owned());
+        apply_script_status_line(&mut before, Some(&status), 1);
+        apply_script_status_line(&mut after, Some(&status), 1);
 
+        assert_eq!(
+            before.rows.last().expect("status row").cells.concat(),
+            "/dir ok "
+        );
         assert_ne!(
             before.rows.last().expect("before status row").generation,
             after.rows.last().expect("after status row").generation

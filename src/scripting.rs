@@ -46,8 +46,14 @@ pub(crate) struct ScriptInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ScriptOutput {
     pub title: Option<String>,
-    pub status_text: Option<String>,
+    pub status_text: Option<StatusText>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StatusText {
+    Replace(String),
+    Append(String),
 }
 
 struct ScriptHandle {
@@ -469,7 +475,14 @@ fn install_terminal_module(
         "set_current_tab_title",
         set_current_tab_title_fn(lua, context.clone())?,
     )?;
-    terminal.set("set_status_text", set_status_text_fn(lua, context)?)?;
+    terminal.set(
+        "set_status_text",
+        status_text_fn(lua, context.clone(), StatusText::Replace)?,
+    )?;
+    terminal.set(
+        "append_status_text",
+        status_text_fn(lua, context, StatusText::Append)?,
+    )?;
 
     let terminal_key = lua.create_registry_value(terminal)?;
     let require = lua.create_function(move |lua, name: String| {
@@ -538,12 +551,13 @@ fn set_current_tab_title_fn(
     })
 }
 
-fn set_status_text_fn(
+fn status_text_fn(
     lua: &Lua,
     context: Arc<Mutex<ScriptContext>>,
+    mode: fn(String) -> StatusText,
 ) -> mlua::Result<Function> {
     lua.create_function(move |_, value: Value| {
-        context.lock().output.status_text = lua_optional_text(value)?;
+        context.lock().output.status_text = lua_optional_text(value)?.map(mode);
         Ok(())
     })
 }
@@ -701,7 +715,9 @@ mod tests {
         call_update(&lua).unwrap();
 
         let context = context.lock();
-        let status = context.output.status_text.as_deref().unwrap();
+        let Some(StatusText::Append(status)) = &context.output.status_text else {
+            panic!("sys_info should append its status text");
+        };
         assert!(status.contains("CPU"));
         assert!(status.contains("MEM"));
     }
@@ -753,14 +769,17 @@ terminal.set_status_text(terminal.current_cwd())
 
         let output = &context.lock().output;
         assert_eq!(output.title.as_deref(), Some("build ok"));
-        assert_eq!(output.status_text.as_deref(), Some("/tmp/project"));
+        assert_eq!(
+            output.status_text,
+            Some(StatusText::Replace("/tmp/project".to_owned()))
+        );
     }
 
     #[test]
     fn publishing_unchanged_output_does_not_store_again() {
         let output = ArcSwap::from_pointee(ScriptOutput {
             title: Some("build".to_owned()),
-            status_text: Some("ok".to_owned()),
+            status_text: Some(StatusText::Replace("ok".to_owned())),
             error: None,
         });
 
@@ -768,7 +787,7 @@ terminal.set_status_text(terminal.current_cwd())
             &output,
             ScriptOutput {
                 title: Some("build".to_owned()),
-                status_text: Some("ok".to_owned()),
+                status_text: Some(StatusText::Replace("ok".to_owned())),
                 error: None,
             }
         ));
@@ -776,11 +795,14 @@ terminal.set_status_text(terminal.current_cwd())
             &output,
             ScriptOutput {
                 title: Some("build".to_owned()),
-                status_text: Some("done".to_owned()),
+                status_text: Some(StatusText::Append("ok".to_owned())),
                 error: None,
             }
         ));
-        assert_eq!(output.load().status_text.as_deref(), Some("done"));
+        assert_eq!(
+            output.load().status_text,
+            Some(StatusText::Append("ok".to_owned()))
+        );
     }
 
     #[test]

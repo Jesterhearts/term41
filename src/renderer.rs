@@ -63,6 +63,7 @@ use crate::renderer::tab_ui::window_close_needs_confirmation;
 use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
+use crate::scripting::StatusText;
 use crate::session;
 use crate::session::LaunchEnvironment;
 use crate::window_host::ActionOwner;
@@ -150,7 +151,7 @@ pub struct RenderHost {
     applied_title: AppliedTitle,
     scripts: ScriptRuntime,
     last_script_input: Option<ScriptInput>,
-    last_script_status_text: Option<String>,
+    last_script_status_text: Option<StatusText>,
     script_status_generation: u64,
     last_script_error: Option<String>,
     last_software_script: Option<SoftwareScriptOutput>,
@@ -1281,7 +1282,7 @@ impl RenderHost {
         if script_output.status_text.is_some() && snap.status_line_row.is_some() {
             apply_script_status_line(
                 snap.to_mut(),
-                script_output.status_text.as_deref(),
+                script_output.status_text.as_ref(),
                 self.script_status_generation,
             );
         }

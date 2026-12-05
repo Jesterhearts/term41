@@ -622,8 +622,10 @@ Notes:
   emulation. I've probably missed just enough commands you use to annoy you, but it's everything I
   use so I don't know it. File a bug if you want more emulation!
 
-- Example scripts are available under `examples/`, including `examples/sys_info.lua` for Linux CPU
-  and memory status text.
+- In Lua scripts, `terminal.set_status_text(text)` replaces the status line text.
+  `terminal.append_status_text(text)` adds text in the available space without removing built-in
+  information. Pass `nil` to either function to clear that script's status text. See
+  `examples/sys_info.lua` for an example that appends Linux CPU and memory usage.
 
 </details>
 

@@ -143,7 +143,7 @@ pub(crate) fn present_startup_frame(
     if let Some(script) = script {
         renderer::script_status::apply_script_status_line(
             &mut snap,
-            script.status.as_deref(),
+            script.status.as_ref(),
             script.generation,
         );
     }
