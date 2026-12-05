@@ -14,7 +14,6 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crate::DecodedImage;
 
@@ -34,7 +33,7 @@ use animation::StoredImage;
 /// `r/c` are frame numbers, `z` is the frame gap, and `X/Y/C` select
 /// composition coordinates, background color, or overwrite mode as defined by
 /// the action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyCommand {
     /// `a` — action (default `t`).
     pub action: u8,
@@ -290,26 +289,45 @@ pub fn file_payload_path(raw_b64: &[u8]) -> Option<PathBuf> {
     use base64::Engine;
     let engine = base64::engine::general_purpose::STANDARD;
 
+    // A file request needs only a path, not the full inline payload budget.
+    if raw_b64.len() > 4 * 4096usize.div_ceil(3) {
+        return None;
+    }
     let path_bytes = engine.decode(raw_b64).ok()?;
     let path_str = std::str::from_utf8(&path_bytes).ok()?;
     Some(PathBuf::from(path_str))
 }
 
-pub fn file_payload_path_allowed(
+/// Resolve the path that will be used and shown in the approval dialog.
+pub fn resolve_file_payload_path(
     path: &Path,
     delete: bool,
-) -> bool {
+) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
     if !delete {
-        return true;
+        return Some(path.to_owned());
+    }
+    let name = path.file_name()?;
+    if !name.to_str()?.contains("tty-graphics-protocol") {
+        return None;
+    }
+    let parent = path.parent()?.canonicalize().ok()?;
+    let roots = [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/dev/shm"),
+        std::env::temp_dir(),
+    ];
+    if !roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| root.parent().is_some() && parent.starts_with(root))
+    {
+        return None;
     }
 
-    // Security: for temp files, only allow paths containing the marker and
-    // residing under known temp directories.
-    let canonical = path.to_str().unwrap_or("");
-    let is_temp = canonical.starts_with("/tmp/")
-        || canonical.starts_with("/dev/shm/")
-        || canonical.starts_with(std::env::temp_dir().to_str().unwrap_or("/tmp/"));
-    is_temp && canonical.contains("tty-graphics-protocol")
+    Some(parent.join(name))
 }
 
 pub fn decode_file_payload_from_path(
@@ -318,17 +336,68 @@ pub fn decode_file_payload_from_path(
     delete: bool,
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    if !file_payload_path_allowed(path, delete) {
-        return None;
-    }
-
-    let file_data = read_ranged_file(path, cmd, max_bytes)?;
-
-    if delete {
-        let _ = std::fs::remove_file(path);
-    }
+    let path = resolve_file_payload_path(path, delete)?;
+    let file_data = read_file_payload(&path, delete, cmd, max_bytes)?;
 
     decode_data(cmd, file_data, max_bytes)
+}
+
+#[cfg(unix)]
+fn read_file_payload(
+    path: &Path,
+    delete: bool,
+    cmd: &KittyCommand,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use rustix::fs::AtFlags;
+    use rustix::fs::Mode;
+    use rustix::fs::OFlags;
+    use rustix::fs::{
+        self,
+    };
+
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    if !delete {
+        let file = fs::open(path, flags, Mode::empty()).ok()?;
+        return read_ranged_file(File::from(file), cmd, max_bytes);
+    }
+
+    // Walk the canonical path from a directory descriptor. A concurrent
+    // symlink change must not redirect the read or unlink outside that path.
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = fs::open("/", directory_flags, Mode::empty()).ok()?;
+    for component in path.parent()?.strip_prefix("/").ok()?.components() {
+        parent = fs::openat(
+            &parent,
+            component.as_os_str(),
+            directory_flags,
+            Mode::empty(),
+        )
+        .ok()?;
+    }
+    let name = path.file_name()?;
+    let file = fs::openat(&parent, name, flags | OFlags::NOFOLLOW, Mode::empty()).ok()?;
+    let opened = fs::fstat(&file).ok()?;
+    let bytes = read_ranged_file(File::from(file), cmd, max_bytes)?;
+    let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if current.st_dev != opened.st_dev || current.st_ino != opened.st_ino {
+        return None;
+    }
+    fs::unlinkat(&parent, name, AtFlags::empty()).ok()?;
+    Some(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_file_payload(
+    path: &Path,
+    delete: bool,
+    cmd: &KittyCommand,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if delete || !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    read_ranged_file(File::open(path).ok()?, cmd, max_bytes)
 }
 
 fn decode_data(
@@ -357,16 +426,16 @@ fn decode_data(
     match cmd.format {
         100 => crate::decode_png_or_jpeg_bounded(&pixels, max_bytes),
         24 => decode_rgb(&pixels, cmd.width, cmd.height),
-        _ => decode_rgba(&pixels, cmd.width, cmd.height),
+        32 => decode_rgba(&pixels, cmd.width, cmd.height),
+        _ => None,
     }
 }
 
 fn read_ranged_file(
-    path: &Path,
+    mut file: File,
     cmd: &KittyCommand,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
@@ -514,6 +583,9 @@ pub struct KittyImageStore {
     used_bytes: usize,
 }
 
+const MAX_STORED_IMAGES: usize = 8192;
+const MAX_VIRTUAL_PLACEMENTS: usize = 8192;
+
 /// Metadata for a kitty virtual placement (`U=1`). The placement has no fixed
 /// screen location; text cells containing `U+10EEEE` decide where it appears.
 #[derive(Debug, Clone)]
@@ -530,7 +602,6 @@ pub struct KittyVirtualPlacement {
     pub cell_y_offset: u32,
     pub z_index: i32,
     pub generation: u64,
-    pub created_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,6 +660,10 @@ impl KittyImageStore {
                 break candidate;
             }
         };
+        if self.number_to_id.len() >= 2 * MAX_STORED_IMAGES {
+            self.number_to_id
+                .retain(|_, id| self.images.contains_key(id));
+        }
         self.number_to_id.insert(cmd.image_number, id);
         id
     }
@@ -623,7 +698,8 @@ impl KittyImageStore {
         image: &DecodedImage,
         max_storage_bytes: usize,
     ) -> bool {
-        self.projected_storage_bytes(id, image) <= max_storage_bytes
+        (self.images.len() < MAX_STORED_IMAGES || self.images.contains_key(&id))
+            && self.projected_storage_bytes(id, image) <= max_storage_bytes
     }
 
     fn projected_storage_bytes(
@@ -657,8 +733,13 @@ impl KittyImageStore {
         &mut self,
         image_id: u32,
         cmd: &KittyCommand,
-        created_at: Instant,
-    ) {
+    ) -> Result<(), KittyStoreError> {
+        let key = (image_id, cmd.placement_id);
+        if self.virtual_placements.len() >= MAX_VIRTUAL_PLACEMENTS
+            && !self.virtual_placements.contains_key(&key)
+        {
+            return Err(KittyStoreError::StorageLimitExceeded);
+        }
         let placement = KittyVirtualPlacement {
             image_id,
             placement_id: cmd.placement_id,
@@ -672,11 +753,10 @@ impl KittyImageStore {
             cell_y_offset: cmd.cell_y_offset,
             z_index: cmd.z_index,
             generation: self.next_virtual_generation,
-            created_at,
         };
         self.next_virtual_generation = self.next_virtual_generation.wrapping_add(1).max(1);
-        self.virtual_placements
-            .insert((image_id, cmd.placement_id), placement);
+        self.virtual_placements.insert(key, placement);
+        Ok(())
     }
 
     pub fn virtual_placement(
@@ -823,7 +903,7 @@ impl ChunkedTransmission {
     /// Abort any in-progress multi-part upload.
     pub fn clear(&mut self) {
         self.cmd = None;
-        self.payload.clear();
+        self.payload = Vec::new();
     }
 
     /// Feed a command. Returns `Some(merged_command)` when the final chunk
