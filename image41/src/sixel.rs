@@ -116,7 +116,7 @@ fn process_data(
                 let Some(&byte @ 0x3F..=0x7E) = string.get(1 + digits) else {
                     return Some(1 + digits);
                 };
-                (byte, count?, 2 + digits)
+                (byte, if digits == 0 { 1 } else { count? }, 2 + digits)
             } else {
                 (string[0], 1, 1)
             };

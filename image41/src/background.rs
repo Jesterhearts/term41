@@ -223,15 +223,25 @@ fn publish_frame(
 
 fn decode_background(
     worker: PlaybackLease,
-    mut file: File,
+    file: File,
     path: &Path,
 ) {
+    const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
     let mut bytes = Vec::new();
-    if let Err(error) = file.read_to_end(&mut bytes) {
+    if let Err(error) = file
+        .take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
         log::warn!("background image: cannot read {}: {error}", path.display());
         return;
     }
-    drop(file);
+    if bytes.len() > MAX_SOURCE_BYTES {
+        log::warn!(
+            "background image: {} exceeds the source size limit",
+            path.display()
+        );
+        return;
+    }
 
     #[cfg(feature = "oxideav")]
     if is_animated_format(&bytes) {
@@ -257,7 +267,7 @@ fn decode_background(
         return;
     }
 
-    let Some(image) = crate::decode_image(&bytes) else {
+    let Some(image) = crate::decode_image_bounded(&bytes, 128 * 1024 * 1024) else {
         log::warn!("background image: could not decode {}", path.display());
         return;
     };

@@ -151,9 +151,7 @@ pub(crate) fn decode_png_or_jpeg_bounded(
     }
 }
 
-/// Decode an 8-bit PNG into an RGBA [`DecodedImage`]. Returns `None` on any
-/// decode failure — unsupported bit depth (16-bit), indexed colour, or
-/// malformed data.
+/// Decode a PNG into eight-bit RGBA, including palette and tRNS transparency.
 pub fn decode_png(data: &[u8]) -> Option<DecodedImage> {
     decode_png_bounded(data, usize::MAX)
 }
@@ -163,29 +161,26 @@ fn decode_png_bounded(
     max_bytes: usize,
 ) -> Option<DecodedImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let info = decoder.read_header_info().ok()?;
     let width = info.width;
     let height = info.height;
     if kitty::rgba_bytes(width, height)? > max_bytes {
         return None;
     }
-    let color_type = info.color_type;
-    let bit_depth = info.bit_depth;
-
-    if bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let frame = reader.next_frame(&mut buf).ok()?;
-    let raw = &buf[..frame.buffer_size()];
+    let frame_size = frame.buffer_size();
 
-    let pixels = match color_type {
-        png::ColorType::Rgba => raw.to_vec(),
+    let pixels = match frame.color_type {
+        png::ColorType::Rgba => {
+            buf.truncate(frame_size);
+            buf
+        }
         png::ColorType::Rgb => {
             let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for chunk in raw.as_chunks::<3>().0 {
+            for chunk in buf[..frame_size].as_chunks::<3>().0 {
                 rgba.extend_from_slice(chunk);
                 rgba.push(255);
             }
@@ -193,7 +188,7 @@ fn decode_png_bounded(
         }
         png::ColorType::GrayscaleAlpha => {
             let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for chunk in raw.as_chunks::<2>().0 {
+            for chunk in buf[..frame_size].as_chunks::<2>().0 {
                 let g = chunk[0];
                 let a = chunk[1];
                 rgba.extend_from_slice(&[g, g, g, a]);
@@ -202,15 +197,12 @@ fn decode_png_bounded(
         }
         png::ColorType::Grayscale => {
             let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for &g in raw {
+            for &g in &buf[..frame_size] {
                 rgba.extend_from_slice(&[g, g, g, 255]);
             }
             rgba
         }
-        png::ColorType::Indexed => {
-            // Indexed PNG needs palette expansion — rare for in-band graphics.
-            return None;
-        }
+        png::ColorType::Indexed => return None,
     };
 
     Some(DecodedImage::single_frame(width, height, pixels))
@@ -276,6 +268,25 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
 
     use super::*;
+
+    #[test]
+    fn indexed_png_expands_palette_and_transparency() {
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 2, 1);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_palette(vec![12, 34, 56, 78, 90, 123]);
+            encoder.set_trns(vec![0, 127]);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[0, 1])
+                .unwrap();
+        }
+        assert!(decode_png_bounded(&encoded, 7).is_none());
+        let image = decode_png_bounded(&encoded, 8).unwrap();
+        assert_eq!(image.frames[0].pixels, [12, 34, 56, 0, 78, 90, 123, 127]);
+    }
 
     fn frame(delay_ms: u64) -> Frame {
         Frame {

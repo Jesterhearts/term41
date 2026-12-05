@@ -22,6 +22,8 @@ use oxideav_image::Image;
 use crate::DecodedImage;
 use crate::Frame;
 
+const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
 static CONTEXT: LazyLock<RuntimeContext> = LazyLock::new(|| {
     let mut ctx = RuntimeContext::new();
     oxideav_meta::register_all(&mut ctx);
@@ -84,17 +86,18 @@ impl FrameReader {
             .filter(|s| s.params.media_type == MediaType::Video)
             .find_map(|s| {
                 let mut stream = s.clone();
-                if let Some(budget) = &budget {
-                    if let Some((w, h)) = stream.params.width.zip(stream.params.height)
-                        && crate::kitty::rgba_bytes(w, h)? > budget.bytes_left
-                    {
-                        return None;
-                    }
-                    let limits = DecoderLimits::default()
-                        .with_max_pixels_per_frame((budget.bytes_left / 4) as u64)
-                        .with_max_alloc_bytes_per_frame(budget.bytes_left as u64);
-                    stream.params = stream.params.with_limits(limits);
+                let limit = budget
+                    .as_ref()
+                    .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
+                if let Some((w, h)) = stream.params.width.zip(stream.params.height)
+                    && crate::kitty::rgba_bytes(w, h)? > limit
+                {
+                    return None;
                 }
+                let limits = DecoderLimits::default()
+                    .with_max_pixels_per_frame((limit / 4) as u64)
+                    .with_max_alloc_bytes_per_frame(limit as u64);
+                stream.params = stream.params.with_limits(limits);
                 CONTEXT
                     .codecs
                     .first_decoder(&stream.params)
