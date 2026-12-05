@@ -23,7 +23,7 @@ use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::PromptRef;
 use terminal41::prompt::command_block_document;
 use terminal41::prompt::command_block_for_prompt;
-use terminal41::prompt::command_block_for_screen_row;
+use terminal41::prompt::command_block_view_for_screen_row;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_document_selection;
 use terminal41::selection::extend_rendered_selection;
@@ -1259,12 +1259,11 @@ pub(crate) fn open_gutter_popup(
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
-    let document = command_block_document(terminal.active(), &terminal.metadata.command_metas);
-    let Some(block) = command_block_for_screen_row(
-        &document,
+    let Some(block) = command_block_view_for_screen_row(
         terminal.active(),
         terminal.viewport(),
         screen_row,
+        &terminal.metadata.command_metas,
     ) else {
         return;
     };
