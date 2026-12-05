@@ -206,6 +206,7 @@ pub(super) fn upload_image_geometry(
 
 #[derive(Default)]
 pub(super) struct RendererUploads {
+    pub(super) surface_clear: GeometryUpload,
     pub(super) terminal_clear: GeometryUpload,
     pub(super) terminal_bg: GeometryUpload,
     pub(super) bg: GeometryUpload,

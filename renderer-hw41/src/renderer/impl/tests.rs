@@ -28,9 +28,13 @@ mod geometry_tests {
     use super::clip_image_quad;
     use super::collect_row_glyphs;
     use super::command_completion_layout;
+    use super::dirty_rect_clear_geometry;
     use super::drcs_geometry_class;
     use super::fg_batch_for_page;
     use super::fitted_ink_origin_y;
+    use super::frame::append_block_separator_row;
+    use super::frame::cell_background_cutout;
+    use super::frame::surface_clear_color;
     use super::glyph_x;
     use super::glyph_y;
     use super::gutter_fill_bg_for_col0;
@@ -102,6 +106,76 @@ mod geometry_tests {
             current_title: None,
             activity: None,
             reset_cached_rows: true,
+        }
+    }
+
+    #[test]
+    fn surface_base_uses_the_palette_and_window_opacity() {
+        let mut snap = snapshot(4, 1);
+        snap.palette.bg = Srgb::new(30, 60, 90);
+        snap.palette.fg = Srgb::new(90, 60, 30);
+
+        for (reverse, expected) in [(false, [10, 20, 30, 85]), (true, [30, 20, 10, 85])] {
+            snap.screen_reverse = reverse;
+            let clear = surface_clear_color(&snap, 85, false);
+            assert_eq!(
+                [clear.r, clear.g, clear.b, clear.a].map(|channel| (channel * 255.0).round() as u8),
+                expected
+            );
+            assert_eq!(
+                surface_clear_color(&snap, 85, true),
+                wgpu::Color::TRANSPARENT
+            );
+        }
+    }
+
+    #[test]
+    fn surface_cutout_clears_only_translucent_cell_backgrounds() {
+        let cutout = cell_background_cutout(false, 128, Some(48.0), 20.0, 16.0)
+            .expect("translucent cell background");
+        let (vertices, indices) = dirty_rect_clear_geometry(std::iter::once(&cutout));
+        assert_eq!(vertices[0].pos, [0.0, 20.0]);
+        assert_eq!(vertices[3].pos, [48.0, 36.0]);
+        assert!(vertices.iter().all(|vertex| vertex.color == 0));
+        assert_eq!(indices.len(), 6);
+
+        assert!(cell_background_cutout(false, 128, None, 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(true, 128, Some(48.0), 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(false, 255, Some(48.0), 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(false, 0, Some(48.0), 20.0, 16.0).is_none());
+    }
+
+    #[test]
+    fn block_separator_leaves_the_surface_base_visible() {
+        let mut snap = snapshot(4, 1);
+        snap.palette.bg = Srgb::new(32, 64, 96);
+        snap.palette.fg = Srgb::new(255, 255, 255);
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            baseline: 15.0,
+            gutter_px: 10.0,
+            tab_bar_h: 0.0,
+            terminal_y_offset: 0.0,
+            block_y_offset: 0.0,
+        };
+
+        for (reverse, has_image, expected) in [
+            (false, false, [255, 255, 255, 72]),
+            (true, false, [32, 64, 96, 72]),
+            (true, true, [255, 255, 255, 72]),
+        ] {
+            snap.screen_reverse = reverse;
+            let mut geometry = RowGeometry::default();
+            append_block_separator_row(&snap, 0.0, &layout, has_image, &mut geometry);
+            assert_eq!(geometry.bg.vertices.len(), 4);
+            assert!(
+                geometry
+                    .bg
+                    .vertices
+                    .iter()
+                    .all(|vertex| vertex.color.to_be_bytes() == expected)
+            );
         }
     }
 

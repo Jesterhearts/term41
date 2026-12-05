@@ -2,6 +2,7 @@ use wgpu::TextureFormat;
 use wgpu::util::DeviceExt;
 
 use super::ImageVertex;
+use super::geometry::LayerRect;
 
 pub(super) const IMAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -14,6 +15,9 @@ pub(super) struct TerminalLayer {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: TextureFormat,
+    // Keep the painted bounds while synchronized updates freeze rows.
+    pub(super) cell_background_rects: Vec<Option<LayerRect>>,
+    pub(super) surface_clear_color: wgpu::Color,
     pub(super) needs_full_repaint: bool,
 }
 
@@ -57,6 +61,8 @@ impl TerminalLayer {
             width,
             height,
             format,
+            cell_background_rects: Vec::new(),
+            surface_clear_color: wgpu::Color::TRANSPARENT,
             needs_full_repaint: true,
         }
     }
