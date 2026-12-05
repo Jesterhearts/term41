@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -6,6 +7,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,6 +21,7 @@ use std::time::Instant;
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellHistorySource {
@@ -73,7 +77,7 @@ impl fmt::Display for ShellHistoryError {
                 write!(f, "shell history command timed out: {command}")
             }
             Self::CommandFailed(command) => write!(f, "shell history command failed: {command}"),
-            Self::HistoryFileMissing => write!(f, "shell did not report a history file"),
+            Self::HistoryFileMissing => write!(f, "no shell history file could be located"),
             Self::HistoryFileRead { path, error } => {
                 write!(f, "failed to read history file {}: {error}", path.display())
             }
@@ -131,7 +135,7 @@ fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or_default();
-    match name {
+    match name.to_ascii_lowercase().as_str() {
         "bash" => Some(ShellHistorySource::Bash),
         "zsh" => Some(ShellHistorySource::Zsh),
         "fish" => Some(ShellHistorySource::Fish),
@@ -153,40 +157,74 @@ fn load_provider_history(
         ShellHistorySource::PowerShell => load_powershell_history(options)?,
         ShellHistorySource::Atuin => load_atuin_history(options)?,
     };
-    Ok(limit_entries(entries, options.max_entries))
+    Ok(entries)
 }
 
 fn load_file_history(
     provider: ShellHistorySource,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let shell = env::var_os("SHELL").ok_or(ShellHistoryError::UnsupportedShell(None))?;
-    let history_file = ask_shell_for_history_file(&shell, options.timeout)?;
-    let raw =
-        fs::read_to_string(&history_file).map_err(|error| ShellHistoryError::HistoryFileRead {
-            path: history_file,
-            error,
-        })?;
+    let history_file = history_file_path(provider).ok_or(ShellHistoryError::HistoryFileMissing)?;
+    let raw = read_history_tail(&history_file)?;
     let commands = match provider {
-        ShellHistorySource::Bash => parse_bash_history(&raw),
-        ShellHistorySource::Zsh => parse_zsh_history(&raw),
+        ShellHistorySource::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
+        ShellHistorySource::Zsh => parse_zsh_history(&decode_zsh_metafied(&raw)),
         _ => Vec::new(),
     };
-    Ok(entries(provider, commands))
+    Ok(entries(provider, commands, options.max_entries))
 }
 
-fn ask_shell_for_history_file(
-    shell: &OsStr,
-    timeout: Duration,
-) -> Result<PathBuf, ShellHistoryError> {
-    let output = run_command(shell, ["-i", "-c", "printf '%s\\n' \"$HISTFILE\""], timeout)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .ok_or(ShellHistoryError::HistoryFileMissing)
+fn history_file_path(provider: ShellHistorySource) -> Option<PathBuf> {
+    if let Some(path) = env::var_os("HISTFILE") {
+        return (!path.is_empty()).then(|| PathBuf::from(path));
+    }
+    match provider {
+        ShellHistorySource::Bash => Some(PathBuf::from(env::var_os("HOME")?).join(".bash_history")),
+        ShellHistorySource::Zsh => {
+            let directory = env::var_os("ZDOTDIR").or_else(|| env::var_os("HOME"))?;
+            Some(PathBuf::from(directory).join(".zsh_history"))
+        }
+        _ => None,
+    }
+}
+
+fn read_history_tail(path: &Path) -> Result<Vec<u8>, ShellHistoryError> {
+    fn read(path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = fs::File::open(path)?;
+        let start = file.metadata()?.len().saturating_sub(MAX_HISTORY_BYTES - 1);
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_HISTORY_BYTES).read_to_end(&mut bytes)?;
+        if start != 0 {
+            let first_complete = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |end| end + 1);
+            bytes.drain(..first_complete);
+        }
+        Ok(bytes)
+    }
+    read(path).map_err(|error| ShellHistoryError::HistoryFileRead {
+        path: path.to_owned(),
+        error,
+    })
+}
+
+fn decode_zsh_metafied(raw: &[u8]) -> String {
+    let mut raw = raw.iter().copied();
+    let mut decoded = Vec::new();
+    while let Some(byte) = raw.next() {
+        let byte = if byte == 0x83 {
+            let Some(next) = raw.next() else {
+                break;
+            };
+            next ^ 0x20
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn load_fish_history(
@@ -195,10 +233,15 @@ fn load_fish_history(
     let max = options.max_entries.max(1).to_string();
     let script = format!("history search --reverse --null --max {max}");
     let shell = env::var_os("SHELL").unwrap_or_else(|| OsString::from("fish"));
-    let output = run_command(shell, ["-c", script.as_str()], options.timeout)?;
+    let output = run_command(
+        shell,
+        ["--no-config", "-c", script.as_str()],
+        options.timeout,
+    )?;
     Ok(entries(
         ShellHistorySource::Fish,
         parse_null_or_line_separated_history(&output.stdout),
+        options.max_entries,
     ))
 }
 
@@ -224,14 +267,11 @@ fn load_powershell_history(
         .rfind(|line| !line.is_empty())
         .map(PathBuf::from)
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    let raw =
-        fs::read_to_string(&history_file).map_err(|error| ShellHistoryError::HistoryFileRead {
-            path: history_file,
-            error,
-        })?;
+    let raw = read_history_tail(&history_file)?;
     Ok(entries(
         ShellHistorySource::PowerShell,
-        parse_powershell_history(&raw),
+        parse_powershell_history(&String::from_utf8_lossy(&raw)),
+        options.max_entries,
     ))
 }
 
@@ -253,17 +293,27 @@ fn load_atuin_history(
     Ok(entries(
         ShellHistorySource::Atuin,
         parse_null_or_line_separated_history(&output.stdout),
+        options.max_entries,
     ))
 }
 
 fn entries(
     source: ShellHistorySource,
     commands: Vec<String>,
+    max_entries: usize,
 ) -> Vec<ShellHistoryEntry> {
-    let mut out = Vec::new();
-    for command in commands {
-        push_latest(&mut out, ShellHistoryEntry { command, source });
-    }
+    let mut seen = HashSet::new();
+    let mut out: Vec<_> = commands
+        .iter()
+        .rev()
+        .filter(|command| seen.insert(command.as_str()))
+        .take(max_entries.max(1))
+        .map(|command| ShellHistoryEntry {
+            command: command.clone(),
+            source,
+        })
+        .collect();
+    out.reverse();
     out
 }
 
@@ -333,28 +383,6 @@ fn push_history_command(
     }
 }
 
-fn limit_entries(
-    entries: Vec<ShellHistoryEntry>,
-    max_entries: usize,
-) -> Vec<ShellHistoryEntry> {
-    let max_entries = max_entries.max(1);
-    let start = entries.len().saturating_sub(max_entries);
-    entries.into_iter().skip(start).collect()
-}
-
-fn push_latest(
-    out: &mut Vec<ShellHistoryEntry>,
-    entry: ShellHistoryEntry,
-) {
-    if let Some(idx) = out
-        .iter()
-        .position(|existing| existing.command == entry.command)
-    {
-        out.remove(idx);
-    }
-    out.push(entry);
-}
-
 fn atuin_env_present() -> bool {
     env::var_os("ATUIN_SESSION").is_some() || env::var_os("ATUIN_HISTORY_ID").is_some()
 }
@@ -390,13 +418,23 @@ where
         .map_err(ShellHistoryError::Command)?;
 
     let started = Instant::now();
-    let mut stdout = child.stdout.take().expect("child stdout is piped");
+    let stdout = child.stdout.take().expect("child stdout is piped");
     let (send, received) = mpsc::channel();
     let reader = thread::Builder::new()
         .name("shell-history-stdout".into())
         .spawn(move || {
             let mut bytes = Vec::new();
-            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let result = stdout
+                .take(MAX_HISTORY_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .and_then(|_| {
+                    if bytes.len() as u64 > MAX_HISTORY_BYTES {
+                        return Err(io::Error::other(
+                            "shell history output exceeds the size limit",
+                        ));
+                    }
+                    Ok(bytes)
+                });
             let _ = send.send(result);
         });
     let result = reader
@@ -520,9 +558,10 @@ mod tests {
         let entries = entries(
             ShellHistorySource::Bash,
             vec!["one".to_owned(), "two".to_owned(), "three".to_owned()],
+            2,
         );
         assert_eq!(
-            limit_entries(entries, 2)
+            entries
                 .into_iter()
                 .map(|entry| entry.command)
                 .collect::<Vec<_>>(),
@@ -535,6 +574,7 @@ mod tests {
         let entries = entries(
             ShellHistorySource::Bash,
             vec!["one".to_owned(), "two".to_owned(), "one".to_owned()],
+            100,
         );
         assert_eq!(
             entries

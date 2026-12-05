@@ -4,8 +4,9 @@ version = "0.2.2"
 edition = "2024"
 
 [dependencies]
-rusqlite.workspace   = true
-tether-map.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace    = true
+tether-map.workspace  = true
 
 [lints]
 workspace = true

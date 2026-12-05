@@ -14,6 +14,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use parking_lot::Mutex;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::OpenFlags;
@@ -23,7 +24,6 @@ use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use tether_map::LinkedHashMap;
 
-const SCHEMA_VERSION: u64 = 1;
 const MILLIS_PER_SEC: u64 = 1_000;
 const DEFAULT_MAX_ENTRIES_PER_CWD: usize = 200;
 const DEFAULT_MAX_GLOBAL_ENTRIES: usize = 4_000;
@@ -34,7 +34,8 @@ type HistoryEntryMap = LinkedHashMap<String, HistoryEntry>;
 
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
-    path: Arc<PathBuf>,
+    reader: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,15 +174,44 @@ impl From<rusqlite::Error> for HistoryError {
 }
 
 pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
     }
-    let store = HistoryStore {
-        path: Arc::new(path.to_owned()),
-    };
-    let conn = open_connection(path)?;
-    initialize_schema(&conn)?;
-    Ok(store)
+    #[cfg(unix)]
+    create_private_database(path)?;
+    let writer = open_connection(path)?;
+    initialize_schema(&writer)?;
+    let reader = open_connection(path)?;
+    Ok(HistoryStore {
+        reader: Arc::new(Mutex::new(reader)),
+        writer: Arc::new(Mutex::new(writer)),
+    })
+}
+
+#[cfg(unix)]
+fn create_private_database(path: &Path) -> Result<(), HistoryError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn store_command(
@@ -214,7 +244,7 @@ fn store_command_once(
     cwd: &ResolvedCwd,
     submitted_at_sql: i64,
 ) -> Result<(), HistoryError> {
-    let mut conn = open_store_connection(store)?;
+    let mut conn = store.writer.lock();
     // A deferred read transaction can get SQLITE_BUSY when promoted to a
     // write transaction even when a busy timeout is set.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -237,7 +267,7 @@ pub fn recent_commands(
     }
 
     let cwd = resolve_cwd(&query.cwd);
-    let conn = open_store_connection(store)?;
+    let conn = store.reader.lock();
     let mut entries = recent_cwd_entries(&conn, &cwd.key, query.limit)?;
     if query.include_global_fallback && entries.len() < query.limit {
         append_global_fallback(&conn, &cwd.key, query.limit, &mut entries)?;
@@ -246,7 +276,7 @@ pub fn recent_commands(
 }
 
 pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, HistoryError> {
-    let conn = open_store_connection(store)?;
+    let conn = store.reader.lock();
     let mut stmt = conn.prepare(
         "\
         SELECT cwd_key, display_cwd, command, submitted_millis, id, 0 AS source_order
@@ -270,11 +300,12 @@ pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, His
 }
 
 pub fn clear_all(store: &HistoryStore) -> Result<usize, HistoryError> {
-    let mut conn = open_store_connection(store)?;
+    let mut conn = store.writer.lock();
     let tx = conn.transaction()?;
     let deleted = tx.execute("DELETE FROM commands_by_cwd", [])?
         + tx.execute("DELETE FROM commands_global", [])?;
     tx.commit()?;
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(deleted)
 }
 
@@ -298,7 +329,7 @@ pub fn delete_entries(
     keys.sort();
     keys.dedup();
 
-    let mut conn = open_store_connection(store)?;
+    let mut conn = store.writer.lock();
     let tx = conn.transaction()?;
     let mut deleted = 0;
     for key in keys {
@@ -306,11 +337,8 @@ pub fn delete_entries(
         deleted += delete_global_command_rows(&tx, &key.cwd_key, &key.command)?;
     }
     tx.commit()?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(deleted)
-}
-
-fn open_store_connection(store: &HistoryStore) -> Result<Connection, HistoryError> {
-    open_connection(&store.path)
 }
 
 fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
@@ -325,6 +353,7 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
         "\
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA secure_delete = ON;
         ",
     )?;
     Ok(conn)
@@ -334,11 +363,6 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     conn.execute_batch(
         "\
         PRAGMA journal_mode = WAL;
-
-        CREATE TABLE IF NOT EXISTS metadata (
-            key TEXT PRIMARY KEY NOT NULL,
-            value INTEGER NOT NULL
-        );
 
         CREATE TABLE IF NOT EXISTS commands_by_cwd (
             id INTEGER PRIMARY KEY,
@@ -362,14 +386,6 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
         CREATE INDEX IF NOT EXISTS commands_global_recent
             ON commands_global (submitted_millis DESC, id DESC);
         ",
-    )?;
-    conn.execute(
-        "\
-        INSERT INTO metadata (key, value)
-        VALUES ('schema_version', ?1)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        ",
-        params![millis_to_sql(SCHEMA_VERSION)?],
     )?;
     Ok(())
 }
@@ -588,7 +604,7 @@ fn clear_cwd_key(
     store: &HistoryStore,
     cwd_key: &str,
 ) -> Result<usize, HistoryError> {
-    let mut conn = open_store_connection(store)?;
+    let mut conn = store.writer.lock();
     let tx = conn.transaction()?;
     let deleted = tx.execute(
         "DELETE FROM commands_by_cwd WHERE cwd_key = ?1",
@@ -598,6 +614,7 @@ fn clear_cwd_key(
         params![cwd_key],
     )?;
     tx.commit()?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(deleted)
 }
 
