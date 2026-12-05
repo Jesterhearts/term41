@@ -22,28 +22,47 @@ pub(crate) fn apply_script_status_line(
     let Some(screen_row) = snap.status_line_row else {
         return;
     };
-    let base_generation = snap
-        .rows
-        .iter()
-        .find(|row| row.screen_row == screen_row)
-        .map(|row| row.generation)
-        .unwrap_or(snap.generation);
-    let row = local_status_line_row(
-        text,
-        snap.viewport_cols,
-        screen_row,
-        script_status_row_generation(generation, base_generation),
-        &snap.palette,
-    );
     if let Some(existing) = snap
         .rows
         .iter_mut()
         .find(|row| row.screen_row == screen_row)
     {
-        *existing = row;
+        if !existing.sized_text.is_empty() {
+            return;
+        }
+        let gap = largest_status_gap(&existing.cells);
+        let cells = renderer41::text::chrome_cells(text, gap.len());
+        if !cells.is_empty() {
+            let start = gap.start;
+            existing.cells[start..start + cells.len()].clone_from_slice(&cells);
+            existing.generation = script_status_row_generation(generation, existing.generation);
+        }
     } else {
-        snap.rows.push(row);
+        snap.rows.push(local_status_line_row(
+            text,
+            snap.viewport_cols,
+            screen_row,
+            script_status_row_generation(generation, snap.generation),
+            &snap.palette,
+        ));
     }
+}
+
+fn largest_status_gap(cells: &[smol_str::SmolStr]) -> std::ops::Range<usize> {
+    let mut best = 0..0;
+    let mut start = 0;
+    for group in cells.chunk_by(|left, right| (left == " ") == (right == " ")) {
+        let end = start + group.len();
+        if group[0] == " " {
+            let left = start + usize::from(start != 0);
+            let right = end - usize::from(end != cells.len());
+            if right.saturating_sub(left) > best.len() {
+                best = left..right;
+            }
+        }
+        start = end;
+    }
+    best
 }
 
 fn script_status_row_generation(
