@@ -820,14 +820,19 @@ pub(crate) fn request_local_paste(
         })
     };
     if started {
+        if destination == LocalPasteDestination::Terminal
+            && endpoint.writer.begin_deferred_write().is_err()
+        {
+            show_toast(host, "Could not paste: terminal input is unavailable");
+            return;
+        }
         endpoint.pending_local_paste = Some(requested_at);
     } else {
         show_toast(host, "Could not paste: clipboard is busy or unavailable");
     }
 }
 
-// The deadline covers reading and delivering the result. Keystrokes can
-// reach the PTY while a platform clipboard read is still in progress.
+// Bound how long later terminal writes can wait for the clipboard.
 const LOCAL_PASTE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) fn expire_local_pastes(
@@ -843,6 +848,7 @@ pub(crate) fn expire_local_pastes(
         let deadline = start + LOCAL_PASTE_TIMEOUT;
         if now >= deadline {
             endpoint.pending_local_paste = None;
+            let _ = endpoint.writer.finish_deferred_write(&[]);
             active_timed_out |= host.input.active_tab == Some(tab_id);
         } else {
             next_deadline =
@@ -883,17 +889,21 @@ pub(crate) fn finish_local_paste(
     }
     endpoint.pending_local_paste = None;
     if endpoint.route.exited.load(Ordering::Acquire) {
+        let _ = endpoint.writer.finish_deferred_write(&[]);
         return;
     }
     if host.input.active_tab != Some(tab_id) {
+        let _ = endpoint.writer.finish_deferred_write(&[]);
         show_toast(host, "Paste canceled because the tab is no longer active");
         return;
     }
     if requested_at.elapsed() >= LOCAL_PASTE_TIMEOUT {
+        let _ = endpoint.writer.finish_deferred_write(&[]);
         show_toast(host, "Clipboard paste request expired");
         return;
     }
     let Some(text) = text.filter(|text| !text.is_empty()) else {
+        let _ = endpoint.writer.finish_deferred_write(&[]);
         return;
     };
     match target.destination {
@@ -909,6 +919,7 @@ pub(crate) fn finish_local_paste(
                 let mut terminal = endpoint.terminal.lock();
                 if local_paste_target(&terminal, target.destination) != target {
                     drop(terminal);
+                    let _ = endpoint.writer.finish_deferred_write(&[]);
                     show_toast(host, "Paste canceled because the terminal state changed");
                     return;
                 }
@@ -922,8 +933,11 @@ pub(crate) fn finish_local_paste(
                 .host_bytes
             };
             super::suspend_shell_editing(endpoint);
-            if !write_host_bytes(endpoint, bytes, true) {
+            if endpoint.writer.finish_deferred_write(&bytes).is_err() {
                 show_toast(host, "Could not paste: terminal input is full or closed");
+            } else if !bytes.is_empty() {
+                reset_viewport_and_invalidate(&mut endpoint.terminal.lock());
+                unpark_thread_if_started(&endpoint.terminal_thread);
             }
             notify_interaction_changed(
                 &host.input,

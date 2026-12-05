@@ -105,6 +105,7 @@ pub struct PtyWriter {
     tx: cueue::Writer<u8>,
     pump: Thread,
     stop: Arc<AtomicBool>,
+    deferred: Option<Vec<u8>>,
 }
 
 impl Pty {
@@ -458,7 +459,21 @@ impl PtyWriter {
             tx,
             stop,
             pump: worker.thread().clone(),
+            deferred: None,
         })
+    }
+
+    /// Reserve the next position in the input stream. Later writes are held
+    /// against the same queue capacity until `finish_deferred_write`.
+    pub fn begin_deferred_write(&mut self) -> io::Result<()> {
+        if self.tx.is_abandoned() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.deferred.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.deferred = Some(Vec::new());
+        Ok(())
     }
 
     /// Queue one complete input message without waiting for the child to read.
@@ -471,17 +486,56 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let chunk = self.tx.write_chunk();
-        let Some(destination) = chunk.get_mut(..data.len()) else {
+        let held = self.deferred.as_ref().map_or(0, Vec::len);
+        if data.len() > chunk.len() - held {
             debug!(
                 "Discarding {} bytes of PTY input: queue is full",
                 data.len()
             );
             return Err(io::ErrorKind::WouldBlock.into());
-        };
-        destination.copy_from_slice(data);
+        }
+        if let Some(deferred) = &mut self.deferred {
+            deferred.extend_from_slice(data);
+            return Ok(());
+        }
+        chunk[..data.len()].copy_from_slice(data);
         self.tx.commit(data.len());
         self.pump.unpark();
         Ok(())
+    }
+
+    /// Release a reservation, sending `data` before held writes. Pass an
+    /// empty slice to cancel. Held writes still go through if `data` does
+    /// not fit; in that case only `data` is rejected with `WouldBlock`.
+    pub fn finish_deferred_write(
+        &mut self,
+        data: &[u8],
+    ) -> io::Result<()> {
+        let Some(deferred) = self.deferred.take() else {
+            return if data.is_empty() {
+                Ok(())
+            } else {
+                self.write(data)
+            };
+        };
+        if self.tx.is_abandoned() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let chunk = self.tx.write_chunk();
+        // While a reservation is open only the reader can move, so capacity
+        // cannot shrink below what earlier writes already reserved.
+        let accepted = data.len() <= chunk.len() - deferred.len();
+        let prefix = if accepted { data } else { &[] };
+        let count = prefix.len() + deferred.len();
+        chunk[..prefix.len()].copy_from_slice(prefix);
+        chunk[prefix.len()..count].copy_from_slice(&deferred);
+        self.tx.commit(count);
+        self.pump.unpark();
+        if accepted {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
     }
 }
 
@@ -658,9 +712,50 @@ mod tests {
         let (send, received) = mpsc::channel();
         let mut writer = PtyWriter::spawn(PartialWriter(send)).unwrap();
         writer.write(b"abc").unwrap();
+        writer.begin_deferred_write().unwrap();
         writer.write(b"def").unwrap();
-        for expected in b"abcdef" {
+        writer.finish_deferred_write(b"paste").unwrap();
+        writer.write(b"ghi").unwrap();
+        for expected in b"abcpastedefghi" {
             assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn rejected_or_canceled_deferred_write_releases_later_input() {
+        let (send, received) = mpsc::channel();
+        let mut writer = PtyWriter::spawn(SendBytes(send)).unwrap();
+
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"first").unwrap();
+        assert_eq!(
+            writer
+                .finish_deferred_write(&vec![0; MAX_QUEUED_INPUT])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"first");
+
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"second").unwrap();
+        writer.finish_deferred_write(&[]).unwrap();
+        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"second");
+    }
+
+    struct SendBytes(mpsc::Sender<Vec<u8>>);
+
+    impl Write for SendBytes {
+        fn write(
+            &mut self,
+            data: &[u8],
+        ) -> io::Result<usize> {
+            self.0.send(data.to_vec()).unwrap();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -687,6 +782,12 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         writer.write(b"c").unwrap();
+        writer.begin_deferred_write().unwrap();
+        assert_eq!(
+            writer.write(b"d").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.finish_deferred_write(&[]).unwrap();
     }
 
     #[test]
