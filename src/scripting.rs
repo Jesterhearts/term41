@@ -19,6 +19,7 @@ use mlua::LuaOptions;
 use mlua::StdLib;
 use mlua::Table;
 use mlua::Value;
+use mlua::chunk::ChunkMode;
 use parking_lot::Mutex;
 
 const MAX_SCRIPT_TEXT_BYTES: usize = 4096;
@@ -221,7 +222,12 @@ fn run_script(
         );
         return;
     }
-    if let Err(e) = lua.load(&source).set_name(&script.name).exec() {
+    if let Err(e) = lua
+        .load(&source)
+        .set_mode(ChunkMode::Text)
+        .set_name(&script.name)
+        .exec()
+    {
         publish_script_output(
             &output,
             ScriptOutput {
@@ -291,6 +297,8 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
     }
     let lua = Lua::new_with(libs, LuaOptions::default())?;
     let globals = lua.globals();
+    globals.get::<Table>("string")?.set("dump", Value::Nil)?;
+    restrict_chunk_loaders(&lua, permissions.filesystem)?;
     if !permissions.resource_usage {
         globals.set("collectgarbage", Value::Nil)?;
     }
@@ -322,6 +330,41 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
         }
     }
     Ok(lua)
+}
+
+fn restrict_chunk_loaders(
+    lua: &Lua,
+    filesystem: bool,
+) -> mlua::Result<()> {
+    // Keep the original loaders private and preserve the difference between an
+    // omitted environment and an explicit nil environment.
+    lua.load(
+        r#"
+        local filesystem = ...
+        local original_load, original_loadfile = load, loadfile
+        local find, raise = string.find, error
+        local function text_mode(mode)
+            if mode == nil or find(mode, 't', 1, true) then return 't' end
+            return ''
+        end
+
+        load = function(chunk, name, mode, ...)
+            return original_load(chunk, name, text_mode(mode), ...)
+        end
+        if filesystem then
+            local function load_text_file(filename, mode, ...)
+                return original_loadfile(filename, text_mode(mode), ...)
+            end
+            loadfile = load_text_file
+            dofile = function(filename)
+                local fn, err = load_text_file(filename)
+                if not fn then raise(err, 2) end
+                return fn()
+            end
+        end
+        "#,
+    )
+    .call(filesystem)
 }
 
 fn install_terminal_module(
@@ -493,6 +536,21 @@ fn publish_script_output_if_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_only_loads_text_chunks() {
+        let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
+        lua.load(
+            r#"
+            assert(string.dump == nil)
+            assert(load("return x", nil, "bt", { x = 42 })() == 42)
+            local fn, err = load("\27Lua", nil, "b")
+            assert(fn == nil and err:find("binary"))
+            "#,
+        )
+        .exec()
+        .unwrap();
+    }
 
     #[test]
     fn default_sandbox_does_not_expose_filesystem_helpers() {

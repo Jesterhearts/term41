@@ -62,10 +62,14 @@ pub(crate) fn run_terminal_thread(
         let mut host_effects = TerminalEffects::default();
         let synchronize_start = {
             let mut terminal = terminal.lock();
+            let synchronize_start = terminal
+                .modes
+                .synchronized_update_since
+                .filter(|start| start.elapsed() < SYNCHRONIZED_UPDATE_TIMEOUT);
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
             // Host changes can wake the thread without any new PTY output.
             drain_host_reports(&mut terminal, &mut host_effects.host_bytes);
-            terminal.modes.synchronized_update_since
+            synchronize_start
         };
         if !host_effects.is_empty() {
             deliver_effects(host_effects);
@@ -85,11 +89,7 @@ pub(crate) fn run_terminal_thread(
         if let Some(synch_start) = synchronize_start {
             let time_until_sync =
                 synch_start + SYNCHRONIZED_UPDATE_TIMEOUT - std::time::Instant::now();
-            if time_until_sync > std::time::Duration::from_millis(0) {
-                std::thread::park_timeout(time_until_sync);
-            } else {
-                std::thread::yield_now();
-            }
+            std::thread::park_timeout(time_until_sync);
         } else {
             std::thread::park();
         }

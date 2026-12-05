@@ -225,7 +225,9 @@ fn apply_sgr_group_refs(
     let mut i = 0;
     while i < groups.len() {
         let g = &groups[i];
-        if let Ok(action) = SgrAction::try_from(g[0]) {
+        if let Some(&code) = g.first()
+            && let Ok(action) = SgrAction::try_from(code)
+        {
             match action {
                 SgrAction::Reset => reset_all(
                     fg,
@@ -371,7 +373,7 @@ fn parse_extended_color(
         return None;
     }
 
-    let Ok(ext) = SrgExt::try_from(groups[*i + 1][0]) else {
+    let Ok(ext) = SrgExt::try_from(*groups[*i + 1].first()?) else {
         return None;
     };
 
@@ -379,7 +381,7 @@ fn parse_extended_color(
         SrgExt::Indexed => {
             if *i + 2 < groups.len() {
                 *i += 2;
-                let index = u8::try_from(groups[*i][0]).ok()?;
+                let index = u8::try_from(*groups[*i].first()?).ok()?;
                 Some(ParsedColor {
                     value: palette_color(palette, index),
                     index: ColorSource::Indexed(index),
@@ -391,9 +393,9 @@ fn parse_extended_color(
         SrgExt::Rgb => {
             if *i + 4 < groups.len() {
                 *i += 4;
-                let red = u8::try_from(groups[*i - 2][0]).ok()?;
-                let green = u8::try_from(groups[*i - 1][0]).ok()?;
-                let blue = u8::try_from(groups[*i][0]).ok()?;
+                let red = u8::try_from(*groups[*i - 2].first()?).ok()?;
+                let green = u8::try_from(*groups[*i - 1].first()?).ok()?;
+                let blue = u8::try_from(*groups[*i].first()?).ok()?;
                 Some(ParsedColor {
                     value: Srgb::new(red, green, blue),
                     index: ColorSource::Direct,

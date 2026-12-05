@@ -84,15 +84,10 @@ impl HookAccumulator {
         if last.truncated {
             return;
         }
-        if let Some(limit) =
-            hook_payload_limit(last.action, last.intermediates.as_slice(), self.limits)
-        {
-            let remaining = limit.saturating_sub(last.bytes.len());
-            let take = remaining.min(chunk.len());
-            last.bytes.extend_from_slice(&chunk[..take]);
-            if take < chunk.len() {
-                last.truncated = true;
-            }
+        let limit = hook_payload_limit(last.action, last.intermediates.as_slice(), self.limits);
+        if chunk.len() > limit.saturating_sub(last.bytes.len()) || last.bytes.len() > limit {
+            last.truncated = true;
+            last.bytes = Vec::new();
         } else {
             last.bytes.extend_from_slice(chunk);
         }
@@ -150,13 +145,17 @@ fn hook_payload_limit(
     action: char,
     intermediates: &[u8],
     limits: TerminalLimits,
-) -> Option<usize> {
+) -> usize {
     match (action, intermediates) {
-        ('q', []) => Some(limits.inline_graphics_payload_bytes),
-        ('{', []) => Some(limits.drcs_payload_bytes),
-        ('|', []) => Some(limits.decudk_payload_bytes),
-        ('q', b"+") => Some(limits.xtgettcap_payload_bytes),
-        _ => None,
+        ('q', []) => limits.inline_graphics_payload_bytes,
+        ('{', []) => limits.drcs_payload_bytes,
+        ('|', []) => limits.decudk_payload_bytes,
+        ('q', b"+") => limits.xtgettcap_payload_bytes,
+        ('z', b"!") => limits.macro_storage_bytes,
+        ('q', b"$") | ('u', b"!") => 256,
+        // Color table reports can contain 256 entries.
+        ('t' | 'p', b"$") => 8 * 1024,
+        _ => 0,
     }
 }
 
@@ -349,10 +348,27 @@ mod tests {
 
         let hook = completed.expect("completed DCS hook");
         assert_eq!(hook.action, '{');
-        assert_eq!(
-            hook.bytes.len(),
-            TerminalLimits::default().drcs_payload_bytes
-        );
+        assert!(hook.bytes.is_empty());
         assert!(hook.truncated);
+    }
+
+    #[test]
+    fn accumulator_discards_oversized_status_requests_across_chunks() {
+        let mut accumulator = HookAccumulator::default();
+        let mut parser = vtepp::Parser::new();
+        for chunk in [b"\x1bP$q".as_slice(), &[b'x'; 256], b"y"] {
+            for action in parser.parse(chunk) {
+                assert!(matches!(
+                    accumulator.consume(action),
+                    HookAccumulation::Pending
+                ));
+            }
+        }
+        let mut actions = parser.parse(b"\x1b\\");
+        let HookAccumulation::Complete(hook) = accumulator.consume(actions.next().unwrap()) else {
+            panic!("expected a completed DCS hook");
+        };
+        assert!(hook.truncated);
+        assert!(hook.bytes.is_empty());
     }
 }

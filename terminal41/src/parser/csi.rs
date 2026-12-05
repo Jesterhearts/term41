@@ -1045,7 +1045,10 @@ pub(crate) fn csi_apply(
             modes: params,
         } => {
             for p in params.iter() {
-                let Ok(mode) = mode::PrivateMode::try_from(p[0]) else {
+                let Some(mode) = p
+                    .first()
+                    .and_then(|&value| mode::PrivateMode::try_from(value).ok())
+                else {
                     continue;
                 };
                 match mode {
@@ -1095,7 +1098,10 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::SavePrivateModes { modes: params } => {
             for p in params.iter() {
-                let Ok(mode) = mode::PrivateMode::try_from(p[0]) else {
+                let Some(mode) = p
+                    .first()
+                    .and_then(|&value| mode::PrivateMode::try_from(value).ok())
+                else {
                     continue;
                 };
                 let state = query_private_mode(
@@ -1111,7 +1117,10 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::RestorePrivateModes { modes: params } => {
             for p in params.iter() {
-                let Ok(mode) = mode::PrivateMode::try_from(p[0]) else {
+                let Some(mode) = p
+                    .first()
+                    .and_then(|&value| mode::PrivateMode::try_from(value).ok())
+                else {
                     continue;
                 };
                 if let Some(&saved) = saved_modes.get(&mode) {
@@ -1278,7 +1287,10 @@ pub(crate) fn csi_apply(
             let view = screen::screen_viewport(screen, viewport);
             let rows = view.rows;
             let cols = view.cols;
-            let p: Vec<u16> = params.iter().map(|group| group[0]).collect();
+            let p: Vec<u16> = params
+                .iter()
+                .filter_map(|group| group.first().copied())
+                .collect();
 
             if matches!(
                 action,

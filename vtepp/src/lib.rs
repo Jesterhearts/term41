@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 use smol_str::SmolStrBuilder;
 use vte_mode41::TextMode;
 
-const MAX_PARAMS: usize = 16;
+const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 4;
 
 /// Maximum OSC string payload retained before further bytes are dropped.
@@ -446,6 +446,7 @@ impl Parser {
             parser: self,
             data,
             pos: 0,
+            text_scan_end: 0,
         }
     }
 
@@ -551,7 +552,7 @@ impl Parser {
         self.param_values[self.param_len as usize] = self.param_current;
         self.param_len += 1;
         self.param_current = 0;
-        if (self.param_num_groups as usize) < MAX_PARAMS {
+        if (self.param_len as usize) < MAX_PARAMS {
             self.param_group_starts[self.param_num_groups as usize] = self.param_len;
             self.param_num_groups += 1;
         }
@@ -1201,6 +1202,7 @@ pub struct ParseIter<'a> {
     parser: &'a mut Parser,
     data: &'a [u8],
     pos: usize,
+    text_scan_end: usize,
 }
 
 impl<'a> Iterator for ParseIter<'a> {
@@ -1234,7 +1236,7 @@ impl<'a> Iterator for ParseIter<'a> {
             }
 
             // SIMD text fast path: when the current byte in Ground state is a
-            // valid UTF-8 lead (0xC2..=0xFF), use ScanText to find the
+            // valid UTF-8 lead (0xC2..=0xF4), use ScanText to find the
             // extent of the candidate region (everything up to the first
             // C0 control or DEL), then validate UTF-8 structure with
             // std::str::from_utf8 (itself SIMD-optimized).  This
@@ -1243,18 +1245,24 @@ impl<'a> Iterator for ParseIter<'a> {
             if self.parser.state == State::Ground
                 && self.pos < self.data.len()
                 && self.parser.text_mode == TextMode::Utf8
-                && matches!(self.data[self.pos], 0xC2..=0xFF)
+                && matches!(self.data[self.pos], 0xC2..=0xF4)
             {
-                let candidate_len = self.parser.arch.dispatch(ScanText(&self.data[self.pos..]));
-                if candidate_len > 0 {
-                    let candidate = &self.data[self.pos..self.pos + candidate_len];
+                // Reuse the scan across validation errors. UTF-8 validation
+                // stops at the first error, so invalid input cannot force
+                // repeated scans of the rest of the chunk.
+                if self.pos >= self.text_scan_end {
+                    self.text_scan_end =
+                        self.pos + self.parser.arch.dispatch(ScanText(&self.data[self.pos..]));
+                }
+                if self.pos < self.text_scan_end {
+                    let candidate = &self.data[self.pos..self.text_scan_end];
                     let valid_len = match std::str::from_utf8(candidate) {
                         Ok(s) => s.len(),
                         Err(e) => e.valid_up_to(),
                     };
                     if valid_len > 0 {
                         // SAFETY: `candidate` is exactly
-                        // `data[pos..pos + candidate_len]`, and
+                        // `data[pos..text_scan_end]`, and
                         // `str::from_utf8(candidate)` reported
                         // `valid_len > 0` valid bytes at the start of that
                         // slice. Therefore `data[pos..pos + valid_len]` is
@@ -1367,6 +1375,16 @@ impl<'a> ParseIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_csi_parameter_list_does_not_end_with_an_empty_group() {
+        let input = format!("\x1b[{};m", vec!["1"; MAX_PARAMS].join(":"));
+        let mut parser = Parser::new();
+        let Some(Action::CsiDispatch { params, .. }) = parser.parse(input.as_bytes()).next() else {
+            panic!("expected CSI dispatch");
+        };
+        assert_eq!(params.iter().collect::<Vec<_>>(), [&[1; MAX_PARAMS][..]]);
+    }
 
     fn osc_payloads(input: &[u8]) -> Vec<Vec<u8>> {
         let mut parser = Parser::new();

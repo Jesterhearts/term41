@@ -853,20 +853,20 @@ mod tests {
     }
 
     #[test]
-    fn scs_ls1r_maps_g1_into_gr_for_utf8_text() {
+    fn scs_ls1r_leaves_utf8_text_unchanged() {
         let (mut screen, mut viewport) = setup();
         feed(b"\x1b)>\x1b~", &mut screen, &mut viewport); // G1 = DEC Technical, GR = G1
-        feed("á".as_bytes(), &mut screen, &mut viewport); // U+00E1 -> 0x61 in GR
+        feed("á".as_bytes(), &mut screen, &mut viewport);
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{03B1}");
+        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00E1}");
         assert_eq!(screen.charset.gr_slot(), GraphicSetSlot::G1);
     }
 
     #[test]
-    fn scs_ls2r_maps_g2_into_gr_for_utf8_text() {
+    fn scs_ls2r_maps_g2_into_gr_for_raw_text() {
         let (mut screen, mut viewport) = setup();
         feed(b"\x1b.%5\x1b}", &mut screen, &mut viewport); // G2 = DEC Supplemental, GR = G2
-        feed("¨".as_bytes(), &mut screen, &mut viewport); // U+00A8 -> DEC MCS currency sign
+        feed(b"\x1b%@\xa8", &mut screen, &mut viewport); // 0xA8 -> DEC MCS currency sign
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
         assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00A4}");
         assert_eq!(screen.charset.gr_slot(), GraphicSetSlot::G2);
@@ -882,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn scs_gr_translation_applies_to_split_utf8_codepoint() {
+    fn scs_gr_translation_leaves_split_utf8_codepoint_unchanged() {
         let (mut screen, mut viewport) = setup();
 
         // Two chunks so the UTF-8 codepoint is split across a PTY read
@@ -894,7 +894,7 @@ mod tests {
         );
 
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{03B1}");
+        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00E1}");
     }
 
     #[test]

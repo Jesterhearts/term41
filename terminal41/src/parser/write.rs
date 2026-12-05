@@ -232,16 +232,7 @@ pub(crate) fn translated_codepoint(
         return None;
     }
 
-    if (0xA0..=0xFF).contains(&cp)
-        && charset::gr_charset_requires_translation(&screen.charset, screen.nrc_mode)
-    {
-        let charset = screen.charset.gr_charset();
-        return Some(
-            charset::translate_gr_codepoint(ch, charset, screen.nrc_mode, screen.upss)
-                .unwrap_or_else(|| SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))),
-        );
-    }
-
+    screen.charset.single_shift = None;
     None
 }
 

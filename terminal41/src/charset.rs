@@ -331,19 +331,6 @@ pub fn translate_ascii_byte(
     }
 }
 
-pub fn translate_gr_codepoint(
-    ch: char,
-    charset: CharacterSet,
-    nrc_mode: bool,
-    upss: UserPreferredSupplementalSet,
-) -> Option<SmolStr> {
-    let cp = ch as u32;
-    if !(0xA0..=0xFF).contains(&cp) {
-        return None;
-    }
-    translate_gr_byte(cp as u8, charset, nrc_mode, upss)
-}
-
 pub fn translate_gr_byte(
     byte: u8,
     charset: CharacterSet,
