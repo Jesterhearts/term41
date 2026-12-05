@@ -575,7 +575,7 @@ pub(crate) fn cell_centering_y_offset(
 }
 
 #[cfg(test)]
-mod emoji_component_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -590,5 +590,49 @@ mod emoji_component_tests {
         assert!(is_orphaned_emoji_component('\u{1F3FB}'));
         assert!(!is_orphaned_emoji_component('7'));
         assert!(!is_orphaned_emoji_component('A'));
+    }
+
+    #[test]
+    fn unrestricted_fallback_preserves_the_glyphs_of_the_preferred_shape() {
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let cells = [
+            SmolStr::new("A"),
+            SmolStr::new("e\u{0301}"),
+            SmolStr::new("V"),
+        ];
+        let (row_text, col_map) = row_text_and_col_map(&cells);
+        let mut shape = |preferred: [Option<usize>; 3]| {
+            let mut result = Vec::new();
+            let mut covered = [false; 3];
+            shape_with_font_fallback(
+                &mut fonts,
+                ShapeFallbackInputs {
+                    cells: &cells,
+                    row_text: &row_text,
+                    col_map: &col_map,
+                    font_faces: &[],
+                    preferred: &preferred,
+                    wants_color: &[false; 3],
+                    wants_nerd_symbol: &[false; 3],
+                },
+                ShapeFallbackState {
+                    has_glyph: &mut covered,
+                    result: &mut result,
+                },
+            );
+            result.sort_by_key(|glyph| glyph.col);
+            (
+                covered,
+                result
+                    .into_iter()
+                    .map(|glyph| (glyph.col, glyph.glyph_id, glyph.x_offset, glyph.x_advance))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let preferred = shape([Some(0); 3]);
+        assert_eq!(preferred.0, [true; 3]);
+        // The middle cell's preferred face is unavailable, so only the
+        // unrestricted pass can claim it.
+        assert_eq!(shape([Some(0), Some(1), Some(0)]), preferred);
     }
 }

@@ -92,7 +92,6 @@ use super::send;
 use super::set_command_editor_view;
 use super::settle_permission_modal;
 use super::show_recording_completed_popup;
-use super::show_recording_error_popup;
 use super::show_recording_start_popup;
 use super::show_toast;
 use super::stop_selection_drag;
@@ -124,31 +123,7 @@ pub(crate) fn handle_recording_popup_key(
     match popup {
         RecordingPopupState::PendingStart { path } => match key {
             Key::Named(NamedKey::Enter) => {
-                let path = path.clone();
-                let Some(target) = active_input_target(&mut host.input) else {
-                    dismiss_recording_popup(
-                        &mut host.modals,
-                        &host.input,
-                        &mut host.render,
-                        &host.startup,
-                        host.window.as_ref(),
-                    );
-                    return true;
-                };
-                match target.recorder.start(path.clone()) {
-                    Ok(()) => {
-                        dismiss_recording_popup(
-                            &mut host.modals,
-                            &host.input,
-                            &mut host.render,
-                            &host.startup,
-                            host.window.as_ref(),
-                        );
-                    }
-                    Err(e) => {
-                        show_recording_error_popup(host, e);
-                    }
-                }
+                super::prepare_recording_start(host, path.clone());
                 true
             }
             Key::Named(NamedKey::Escape) => {
@@ -1077,7 +1052,9 @@ pub(crate) fn run_local_action(
             true
         }
         Action::ToggleOutputRecording => {
-            if target.recorder.is_active() {
+            if target.recording_start_pending {
+                show_toast(host, "Preparing output recording");
+            } else if target.recorder.is_active() {
                 if let Some(path) = target.recorder.stop() {
                     show_recording_completed_popup(host, path);
                 }

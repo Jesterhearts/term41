@@ -331,6 +331,7 @@ impl AppHost {
                 recording_popup: None,
                 permission_modal: None,
                 confirmation: None,
+                pending_close_confirmation: None,
                 queued_permission_requests: VecDeque::new(),
                 next_recording_popup_token: 1,
                 toast_deadline: None,
@@ -468,7 +469,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let host = self.windows.get_mut(&id).unwrap();
         if matches!(
             event,
-            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+            WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
         ) && let Some(window) = host.window.as_deref()
         {
             let keys = lock_keys::native(window);

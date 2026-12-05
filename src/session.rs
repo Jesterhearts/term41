@@ -213,6 +213,7 @@ pub(crate) fn spawn_session(
             terminal_thread: terminal_thread_handle,
             writer,
             recorder,
+            recording_start_pending: false,
             command_editor: CommandEditor::new(),
             hooked_shell: pty.hooked_shell(),
             shell_editing: Default::default(),

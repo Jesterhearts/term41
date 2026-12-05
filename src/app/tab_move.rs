@@ -213,14 +213,7 @@ impl AppHost {
             .windows
             .get_mut(&source.id)
             .filter(|host| host.render.event_proxy.address == source)?;
-        host.render
-            .input_state
-            .lock()
-            .command_editor_views
-            .remove(&id);
-        let endpoint = host.input.endpoints.remove(&id);
-        crate::window_host::discard_tab_permissions(host, id);
-        endpoint
+        host.take_input_endpoint(id)
     }
 
     pub(super) fn finish_tab_attach(

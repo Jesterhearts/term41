@@ -59,6 +59,12 @@ pub(crate) fn open_close_window_confirmation(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
 ) {
+    if host.modals.permission_modal.is_some()
+        || matches!(host.modals.confirmation, Some(Confirmation::History(_)))
+    {
+        host.modals.pending_close_confirmation = Some(tabs);
+        return;
+    }
     let count = tabs.len();
     host.modals.confirmation = Some(Confirmation::CloseWindow(tabs));
     update_history_confirmation_view(
@@ -83,13 +89,24 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
         Confirmation::CloseWindow(tabs) => {
             send(&mut host.render, RenderEvent::CloseWindowConfirmed(tabs))
         }
-        Confirmation::History(confirmation) => submit_history_mutation(host, confirmation),
+        Confirmation::History(confirmation) => {
+            submit_history_mutation(host, confirmation);
+            show_pending_close_confirmation(host);
+        }
     }
 }
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
     host.modals.confirmation = None;
     update_history_confirmation_view(host, None);
+    show_pending_close_confirmation(host);
+    super::show_next_permission(host);
+}
+
+pub(crate) fn show_pending_close_confirmation(host: &mut WindowHost) {
+    if let Some(tabs) = host.modals.pending_close_confirmation.take() {
+        open_close_window_confirmation(host, tabs);
+    }
 }
 
 pub(crate) fn request_window_grid_size(

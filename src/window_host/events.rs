@@ -90,6 +90,7 @@ impl WindowHost {
             TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
             TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
+            TabMessage::RecordingReady(result) => super::finish_recording_start(self, id, result),
             TabMessage::LocalPasteReady {
                 requested_at,
                 target,
@@ -251,14 +252,7 @@ impl WindowHost {
                 start_terminal();
             }
             WindowMessage::RemoveInputEndpoint(tab_id) => {
-                self.input.endpoints.remove(&tab_id);
-                discard_tab_permissions(self, tab_id);
-                self.render
-                    .input_state
-                    .lock()
-                    .command_editor_views
-                    .remove(&tab_id);
-                self.startup.tabs.retain(|tab| tab.id != tab_id);
+                self.take_input_endpoint(tab_id);
             }
             WindowMessage::ShellHistoryLoaded { limit, entries } => {
                 self.command.shell_history_loading = false;
@@ -327,6 +321,21 @@ impl WindowHost {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn take_input_endpoint(
+        &mut self,
+        tab_id: TabId,
+    ) -> Option<super::InputEndpoint> {
+        let endpoint = self.input.endpoints.remove(&tab_id);
+        discard_tab_permissions(self, tab_id);
+        self.render
+            .input_state
+            .lock()
+            .command_editor_views
+            .remove(&tab_id);
+        self.startup.tabs.retain(|tab| tab.id != tab_id);
+        endpoint
     }
 
     pub(crate) fn start_presenting(

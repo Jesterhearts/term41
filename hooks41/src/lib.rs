@@ -194,7 +194,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     # Register after startup files have installed their own ZLE widgets.
     if [[ -o zle ]] && zmodload zsh/zle; then
       autoload -Uz add-zle-hook-widget
-      add-zle-hook-widget line-init __term41_line_init
+      add-zle-hook-widget line-init __term41_line_init 2>/dev/null || :
     fi
     precmd_functions=("${(@)precmd_functions:#__term41_start_prompt_hooks}" __term41_precmd)
     __term41_precmd || :

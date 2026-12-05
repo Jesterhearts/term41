@@ -32,7 +32,6 @@ pub(crate) use mouse::finish_tab_drag;
 pub(crate) use mouse::tab_drop_before;
 pub(crate) use mouse::tab_drop_in_bar;
 use mouse::*;
-pub(crate) use permissions::discard_tab_permissions;
 use permissions::*;
 use recording::*;
 use selection::*;

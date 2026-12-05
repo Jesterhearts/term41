@@ -39,28 +39,27 @@ pub(super) fn native(_: &Window) -> KittyKeys {
 #[cfg(target_os = "linux")]
 pub(super) fn native(window: &Window) -> KittyKeys {
     use std::cell::OnceCell;
+    use std::cell::RefCell;
 
     use winit::raw_window_handle::HasWindowHandle;
     use winit::raw_window_handle::RawWindowHandle;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
     use x11rb::protocol::xkb;
     use x11rb::protocol::xproto;
     use xkb::ConnectionExt as _;
     use xproto::ConnectionExt as _;
 
-    type XkbIndicators = (x11rb::rust_connection::RustConnection, u32, u32);
-    thread_local! {
-        static INDICATORS: OnceCell<Option<XkbIndicators>> = const { OnceCell::new() };
+    struct XkbIndicators {
+        connection: x11rb::rust_connection::RustConnection,
+        caps_mask: u32,
+        num_mask: u32,
+        state: u32,
+        initial_sequence: u16,
     }
-    if !window.window_handle().is_ok_and(|handle| {
-        matches!(
-            handle.as_raw(),
-            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
-        )
-    }) {
-        return KittyKeys::empty();
-    }
-    INDICATORS.with(|connection| {
-        let Some((connection, caps, num)) = connection.get_or_init(|| {
+
+    impl XkbIndicators {
+        fn connect() -> Option<Self> {
             let (connection, _) = x11rb::connect(None).ok()?;
             if !connection
                 .xkb_use_extension(1, 0)
@@ -71,40 +70,80 @@ pub(super) fn native(window: &Window) -> KittyKeys {
             {
                 return None;
             }
-            let caps = connection
-                .intern_atom(false, b"Caps Lock")
-                .ok()?
-                .reply()
-                .ok()?
-                .atom;
-            let num = connection
-                .intern_atom(false, b"Num Lock")
-                .ok()?
-                .reply()
-                .ok()?
-                .atom;
-            Some((connection, caps, num))
-        }) else {
-            return KittyKeys::empty();
-        };
-        let request = |indicator| {
-            connection.xkb_get_named_indicator(
-                xkb::ID::USE_CORE_KBD.into(),
-                xkb::LedClass::KBD_FEEDBACK_CLASS,
-                xkb::ID::DFLT_XI_ID,
-                indicator,
+            let device = xkb::ID::USE_CORE_KBD.into();
+            connection
+                .xkb_select_events(
+                    device,
+                    xkb::EventType::default(),
+                    xkb::EventType::INDICATOR_STATE_NOTIFY,
+                    xkb::MapPart::default(),
+                    xkb::MapPart::default(),
+                    &xkb::SelectEventsAux::default(),
+                )
+                .ok()?;
+            let caps = connection.intern_atom(false, b"Caps Lock").ok()?;
+            let num = connection.intern_atom(false, b"Num Lock").ok()?;
+            let request = |atom| {
+                connection.xkb_get_named_indicator(
+                    device,
+                    xkb::LedClass::KBD_FEEDBACK_CLASS,
+                    xkb::ID::DFLT_XI_ID,
+                    atom,
+                )
+            };
+            let caps = request(caps.reply().ok()?.atom).ok()?;
+            let num = request(num.reply().ok()?.atom).ok()?;
+            let indicator_mask = |indicator: xkb::GetNamedIndicatorReply| {
+                u32::from(indicator.found)
+                    .checked_shl(indicator.ndx.into())
+                    .unwrap_or(0)
+            };
+            let initial = connection.xkb_get_indicator_state(device).ok()?;
+            let caps_mask = indicator_mask(caps.reply().ok()?);
+            let num_mask = indicator_mask(num.reply().ok()?);
+            let initial = initial.reply().ok()?;
+            Some(Self {
+                connection,
+                caps_mask,
+                num_mask,
+                state: initial.state,
+                initial_sequence: initial.sequence,
+            })
+        }
+
+        fn keys(&mut self) -> KittyKeys {
+            while let Ok(Some(event)) = self.connection.poll_for_event() {
+                // Ignore notifications queued before the initial state reply.
+                if let Event::XkbIndicatorStateNotify(event) = event
+                    && (event.sequence.wrapping_sub(self.initial_sequence) as i16) >= 0
+                {
+                    self.state = event.state;
+                }
+            }
+            from_states(
+                self.state & self.caps_mask != 0,
+                self.state & self.num_mask != 0,
             )
-        };
-        let caps = request(*caps);
-        let num = request(*num);
-        from_states(
-            caps.ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .is_some_and(|r| r.found && r.on),
-            num.ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .is_some_and(|r| r.found && r.on),
+        }
+    }
+
+    thread_local! {
+        static INDICATORS: OnceCell<Option<RefCell<XkbIndicators>>> = const { OnceCell::new() };
+    }
+    if !window.window_handle().is_ok_and(|handle| {
+        matches!(
+            handle.as_raw(),
+            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
         )
+    }) {
+        return KittyKeys::empty();
+    }
+    INDICATORS.with(|slot| {
+        slot.get_or_init(|| XkbIndicators::connect().map(RefCell::new))
+            .as_ref()
+            .map_or_else(KittyKeys::empty, |indicators| {
+                indicators.borrow_mut().keys()
+            })
     })
 }
 

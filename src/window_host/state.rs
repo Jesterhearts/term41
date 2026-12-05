@@ -107,6 +107,7 @@ pub(crate) enum TabMessage {
     TerminalEffects(TerminalEffects),
     PermissionRequestsReady,
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
+    RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
     LocalPasteReady {
         requested_at: Instant,
         target: LocalPasteTarget,
@@ -165,6 +166,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) terminal_thread: Arc<OnceLock<Thread>>,
     pub(crate) writer: PtyWriter,
     pub(crate) recorder: RecorderControl,
+    pub(crate) recording_start_pending: bool,
     pub(crate) command_editor: CommandEditor,
     pub(crate) hooked_shell: Option<hooks41::Shell>,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
@@ -448,6 +450,7 @@ pub(crate) struct ModalRuntime {
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
     pub(crate) confirmation: Option<Confirmation>,
+    pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) next_recording_popup_token: u64,
     pub(crate) toast_deadline: Option<Instant>,

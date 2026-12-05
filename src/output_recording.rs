@@ -36,6 +36,17 @@ struct ActiveRecorder {
     remaining: usize,
 }
 
+pub(crate) struct PreparedRecording(Option<ActiveRecorder>);
+
+impl Drop for PreparedRecording {
+    fn drop(&mut self) {
+        if let Some(recording) = self.0.take() {
+            drop(recording.file);
+            let _ = std::fs::remove_file(recording.path);
+        }
+    }
+}
+
 impl RecorderControl {
     pub(crate) fn new() -> Self {
         Self {
@@ -47,10 +58,7 @@ impl RecorderControl {
         self.state.lock().active.is_some()
     }
 
-    pub(crate) fn start(
-        &self,
-        path: PathBuf,
-    ) -> io::Result<()> {
+    pub(crate) fn prepare(path: PathBuf) -> io::Result<PreparedRecording> {
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("recording path has no parent"))?;
@@ -72,13 +80,6 @@ impl RecorderControl {
         }
         #[cfg(not(unix))]
         directory.create(parent)?;
-        let mut state = self.state.lock();
-        if state.active.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "already recording",
-            ));
-        }
         let quota_lock = File::options()
             .create(true)
             .truncate(false)
@@ -88,12 +89,30 @@ impl RecorderControl {
         quota_lock.lock()?;
         prune_recordings(parent)?;
         let file = file.create_new(true).read(true).write(true).open(&path)?;
-        file.lock()?;
-        state.active = Some(ActiveRecorder {
+        if let Err(error) = file.lock() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(PreparedRecording(Some(ActiveRecorder {
             path,
             file: BufWriter::new(file),
             remaining: MAX_RECORDING_BYTES,
-        });
+        })))
+    }
+
+    pub(crate) fn start(
+        &self,
+        mut prepared: PreparedRecording,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock();
+        if state.active.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "already recording",
+            ));
+        }
+        state.active = prepared.0.take();
         Ok(())
     }
 
@@ -148,20 +167,22 @@ fn prune_recordings(directory: &Path) -> io::Result<()> {
         if path.extension().is_none_or(|ext| ext != "rec") || !entry.file_type()?.is_file() {
             continue;
         }
-        let file = File::options().read(true).write(true).open(&path)?;
-        let metadata = file.metadata()?;
         count += 1;
-        match file.try_lock() {
-            Ok(()) => {
-                total = total.saturating_add(metadata.len());
-                completed.push((metadata.modified()?, path, metadata.len()));
+        match completed_recording(&path) {
+            Ok(Some((modified, size))) => {
+                total = total.saturating_add(size);
+                completed.push((modified, path, size));
+                continue;
             }
-            Err(TryLockError::WouldBlock) => {
-                total = total.saturating_add(MAX_RECORDING_BYTES as u64);
-                reserved += MAX_RECORDING_BYTES as u64;
-            }
-            Err(TryLockError::Error(error)) => return Err(error),
+            Ok(None) => {}
+            Err(error) => warn!("could not inspect recording {}: {error}", path.display()),
         }
+        let bytes = entry
+            .metadata()
+            .map_or(0, |metadata| metadata.len())
+            .max(MAX_RECORDING_BYTES as u64);
+        total = total.saturating_add(bytes);
+        reserved = reserved.saturating_add(bytes);
     }
     if reserved > MAX_RECORDINGS_BYTES || count - completed.len() > MAX_RECORDINGS {
         return Err(io::Error::other(
@@ -173,11 +194,41 @@ fn prune_recordings(directory: &Path) -> io::Result<()> {
         if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
             break;
         }
-        std::fs::remove_file(path)?;
-        total -= size;
-        count -= 1;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                total -= size;
+                count -= 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                total -= size;
+                count -= 1;
+            }
+            Err(error) => warn!("could not remove recording {}: {error}", path.display()),
+        }
+    }
+    if total > MAX_RECORDINGS_BYTES || count > MAX_RECORDINGS {
+        return Err(io::Error::other(
+            "could not free enough space for a new recording",
+        ));
     }
     Ok(())
+}
+
+fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
+    let file = File::options().read(true).write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            let metadata = file.metadata()?;
+            Ok(Some((
+                metadata
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                metadata.len(),
+            )))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 pub(crate) fn next_recording_path() -> Option<PathBuf> {
@@ -208,7 +259,9 @@ mod tests {
         ));
         let active = directory.join("active.rec");
         let recorder = RecorderControl::new();
-        recorder.start(active.clone()).unwrap();
+        recorder
+            .start(RecorderControl::prepare(active.clone()).unwrap())
+            .unwrap();
 
         let old = directory.join("old.rec");
         let recent = directory.join("recent.rec");
@@ -221,10 +274,16 @@ mod tests {
         std::fs::write(&recent, b"keep").unwrap();
 
         let next = RecorderControl::new();
-        next.start(directory.join("next.rec")).unwrap();
+        next.start(RecorderControl::prepare(directory.join("next.rec")).unwrap())
+            .unwrap();
         let remaining = (old.exists(), recent.exists(), active.exists());
         next.stop();
         recorder.stop();
+        let canceled = directory.join("canceled.rec");
+        let prepared = RecorderControl::prepare(canceled.clone()).unwrap();
+        assert!(canceled.exists());
+        drop(prepared);
+        assert!(!canceled.exists());
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(remaining, (false, true, true));
     }

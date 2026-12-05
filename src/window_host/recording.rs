@@ -11,9 +11,13 @@ use super::RecordingPopupState;
 use super::RecordingPopupView;
 use super::RenderRuntime;
 use super::StartupState;
+use super::TabId;
+use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::notify_interaction_changed;
+use crate::output_recording::PreparedRecording;
+use crate::output_recording::RecorderControl;
 
 pub(crate) fn update_recording_popup_view(
     host: &mut WindowHost,
@@ -33,13 +37,67 @@ pub(crate) fn show_recording_start_popup(
     path: PathBuf,
 ) {
     let lines = vec![
-        "Output recording started.".to_string(),
+        "Record terminal output?".to_string(),
         format!("Recording to {}.", path.display()),
         "Press enter to start recording.".to_string(),
         "Escape to cancel.".to_string(),
     ];
     host.modals.recording_popup = Some(RecordingPopupState::PendingStart { path });
     update_recording_popup_view(host, Some(RecordingPopupView { lines }));
+}
+
+pub(crate) fn prepare_recording_start(
+    host: &mut WindowHost,
+    path: PathBuf,
+) {
+    dismiss_recording_popup(
+        &mut host.modals,
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+    let Some(id) = host.input.active_tab else {
+        return;
+    };
+    let Some(target) = host.input.endpoints.get_mut(&id) else {
+        return;
+    };
+    if target.recording_start_pending {
+        return;
+    }
+    target.recording_start_pending = true;
+    let proxy = host.render.event_proxy.clone();
+    let spawn = thread::Builder::new()
+        .name("recording-start".to_owned())
+        .spawn(move || {
+            let prepared = RecorderControl::prepare(path);
+            proxy.send_tab_event(id, TabMessage::RecordingReady(prepared));
+        });
+    if let Err(error) = spawn {
+        finish_recording_start(host, id, Err(error));
+    }
+}
+
+pub(crate) fn finish_recording_start(
+    host: &mut WindowHost,
+    id: TabId,
+    prepared: std::io::Result<PreparedRecording>,
+) {
+    let Some(target) = host.input.endpoints.get_mut(&id) else {
+        return;
+    };
+    target.recording_start_pending = false;
+    if target
+        .route
+        .exited
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    if let Err(error) = prepared.and_then(|prepared| target.recorder.start(prepared)) {
+        super::show_toast(host, format!("Could not start output recording: {error}"));
+    }
 }
 
 pub(crate) fn show_recording_completed_popup(
@@ -53,29 +111,6 @@ pub(crate) fn show_recording_completed_popup(
         host,
         Some(RecordingPopupView {
             lines: vec![format!("Recorded to {}.", path.display())],
-        }),
-    );
-    let proxy = host.render.event_proxy.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(3));
-        proxy.send_event(WindowMessage::DismissRecordingPopup(token));
-    });
-}
-
-pub(crate) fn show_recording_error_popup(
-    host: &mut WindowHost,
-    error: std::io::Error,
-) {
-    let token = host.modals.next_recording_popup_token;
-    host.modals.next_recording_popup_token += 1;
-    host.modals.recording_popup = Some(RecordingPopupState::Completed { token });
-    update_recording_popup_view(
-        host,
-        Some(RecordingPopupView {
-            lines: vec![
-                "Failed to start output recording.".to_string(),
-                error.to_string(),
-            ],
         }),
     );
     let proxy = host.render.event_proxy.clone();

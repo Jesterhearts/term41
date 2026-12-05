@@ -55,9 +55,16 @@ pub(crate) fn request_permission(
         resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
         return;
     }
-    if let Some(modal) = &host.modals.permission_modal {
+    let modal = host.modals.permission_modal.as_ref();
+    if modal.is_some()
+        || matches!(
+            host.modals.confirmation,
+            Some(super::Confirmation::CloseWindow(_))
+        )
+    {
         let pending = &mut host.modals.queued_permission_requests;
-        if (modal.tab_id == tab_id && modal.request.coalesces_with(&request))
+        if modal
+            .is_some_and(|modal| modal.tab_id == tab_id && modal.request.coalesces_with(&request))
             || pending
                 .iter()
                 .any(|(tab, queued)| *tab == tab_id && queued.coalesces_with(&request))
@@ -124,7 +131,18 @@ pub(crate) fn settle_permission_modal(
         resolve_permission_request(host, modal.tab_id, modal.request, decision);
     }
     update_permission_modal_view(host, None);
-    if let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front() {
+    super::show_pending_close_confirmation(host);
+    show_next_permission(host);
+}
+
+pub(crate) fn show_next_permission(host: &mut WindowHost) {
+    if host.modals.permission_modal.is_none()
+        && !matches!(
+            host.modals.confirmation,
+            Some(super::Confirmation::CloseWindow(_))
+        )
+        && let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front()
+    {
         show_permission_modal(host, tab_id, next);
     }
 }
