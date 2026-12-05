@@ -19,7 +19,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 
 enum Request {
-    GetText(ClipboardKind, Reply<String>),
+    GetText(ClipboardKind, Reply<String>, Option<thread::Thread>),
     SetText(ClipboardKind, String, Reply<()>),
     GetImage(Reply<ClipboardImage>),
 }
@@ -68,9 +68,12 @@ fn run(
 ) {
     while let Ok(request) = requests.recv() {
         match request {
-            Request::GetText(kind, reply) => {
+            Request::GetText(kind, reply, wake) => {
                 let result = get_real(&mut clipboard, kind);
                 complete(&idle, reply, result);
+                if let Some(thread) = wake {
+                    thread.unpark();
+                }
             }
             Request::SetText(kind, text, reply) => {
                 let result = set_real(&mut clipboard, kind, &text);
@@ -131,9 +134,18 @@ pub(super) fn get_text(
     worker: &mut ClipboardWorker,
     kind: ClipboardKind,
 ) -> Result<String, String> {
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    send(worker, Request::GetText(kind, reply_tx))?;
+    let reply_rx = begin_get_text(worker, kind, None)?;
     receive(reply_rx, REQUEST_TIMEOUT)
+}
+
+pub(super) fn begin_get_text(
+    worker: &mut ClipboardWorker,
+    kind: ClipboardKind,
+    wake: Option<thread::Thread>,
+) -> Result<Receiver<Result<String, arboard::Error>>, String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    send(worker, Request::GetText(kind, reply_tx, wake))?;
+    Ok(reply_rx)
 }
 
 pub(super) fn set_text(
@@ -163,10 +175,10 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         send(
             &mut worker,
-            Request::GetText(ClipboardKind::Clipboard, reply_tx),
+            Request::GetText(ClipboardKind::Clipboard, reply_tx, None),
         )
         .unwrap();
-        let Request::GetText(_, stalled_reply) = requests.recv().unwrap() else {
+        let Request::GetText(_, stalled_reply, _) = requests.recv().unwrap() else {
             panic!("expected text request");
         };
 
@@ -190,7 +202,7 @@ mod tests {
         // A late reply must neither block the worker nor become the next paste.
         complete(&idle, stalled_reply, Ok("stale text".into()));
         let server = thread::spawn(move || {
-            let Request::GetText(kind, reply) = requests.recv().unwrap() else {
+            let Request::GetText(kind, reply, _) = requests.recv().unwrap() else {
                 panic!("expected text request");
             };
             assert_eq!(kind, ClipboardKind::Primary);
@@ -214,7 +226,7 @@ mod tests {
             assert_eq!(kind, ClipboardKind::Clipboard);
             assert_eq!(text, "copied text");
             complete(&idle, reply, Ok(()));
-            let Request::GetText(kind, reply) = requests.recv().unwrap() else {
+            let Request::GetText(kind, reply, _) = requests.recv().unwrap() else {
                 panic!("expected text request");
             };
             assert_eq!(kind, ClipboardKind::Clipboard);
@@ -237,7 +249,7 @@ mod tests {
                 panic!("expected image request");
             };
             complete(&idle, reply, Err(arboard::Error::ContentNotAvailable));
-            let Request::GetText(_, reply) = requests.recv().unwrap() else {
+            let Request::GetText(_, reply, _) = requests.recv().unwrap() else {
                 panic!("expected text request");
             };
             complete(&idle, reply, Ok("text only".into()));

@@ -7,6 +7,9 @@
 //! prevents further requests on that clipboard until it finishes, without
 //! keeping the terminal locked for the platform's full timeout.
 
+use std::sync::mpsc;
+use std::task::Poll;
+
 use arboard::Clipboard as ArboardClipboard;
 
 mod worker;
@@ -21,6 +24,24 @@ pub enum ClipboardKind {
     Clipboard,
     /// The X11/Wayland primary selection, usually pasted with middle click.
     Primary,
+}
+
+pub enum ClipboardRead {
+    Ready(String),
+    Pending(PendingText),
+}
+
+#[derive(Debug)]
+pub struct PendingText(mpsc::Receiver<Result<String, arboard::Error>>);
+
+impl PendingText {
+    pub fn poll(&self) -> Poll<Option<String>> {
+        match self.0.try_recv() {
+            Ok(Ok(text)) => Poll::Ready(Some(text)),
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+            Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+        }
+    }
 }
 
 /// Clipboard facade with a real system backend when available and an
@@ -124,6 +145,28 @@ impl Clipboard {
         }
     }
 
+    /// Begin reading without waiting for the platform. A real backend wakes
+    /// the calling thread when the result is ready.
+    pub fn begin_read(
+        &mut self,
+        kind: ClipboardKind,
+    ) -> Option<ClipboardRead> {
+        match &mut self.backend {
+            Backend::Real(worker) => {
+                let receiver =
+                    worker::begin_get_text(worker, kind, Some(std::thread::current())).ok()?;
+                Some(ClipboardRead::Pending(PendingText(receiver)))
+            }
+            Backend::InMemory { clipboard, primary } => {
+                let text = match kind {
+                    ClipboardKind::Clipboard => clipboard,
+                    ClipboardKind::Primary => primary,
+                };
+                Some(ClipboardRead::Ready(text.clone()))
+            }
+        }
+    }
+
     /// Read the system clipboard as raw RGBA pixel data. Returns `None`
     /// when the clipboard doesn't hold an image (the common case — most
     /// pastes are text), the in-memory test fallback is in use, or the
@@ -171,33 +214,92 @@ pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
 #[cfg(target_os = "linux")]
 fn raw_clipboard_bytes(mime: &str) -> Option<Vec<u8>> {
     use std::process::Command;
-    use std::process::Stdio;
-
-    // Wayland — wl-paste from the wl-clipboard package.
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Ok(output) = Command::new("wl-paste")
-            .args(["--no-newline", "--type", mime])
-            .stderr(Stdio::null())
-            .output()
-        && output.status.success()
-        && !output.stdout.is_empty()
+        && let Some(bytes) = bounded_clipboard_output(Command::new("wl-paste").args([
+            "--no-newline",
+            "--type",
+            mime,
+        ]))
     {
-        return Some(output.stdout);
+        return Some(bytes);
     }
-
-    // X11 — xclip.
     if std::env::var_os("DISPLAY").is_some()
-        && let Ok(output) = Command::new("xclip")
-            .args(["-selection", "clipboard", "-t", mime, "-o"])
-            .stderr(Stdio::null())
-            .output()
-        && output.status.success()
-        && !output.stdout.is_empty()
+        && let Some(bytes) = bounded_clipboard_output(Command::new("xclip").args([
+            "-selection",
+            "clipboard",
+            "-t",
+            mime,
+            "-o",
+        ]))
     {
-        return Some(output.stdout);
+        return Some(bytes);
     }
-
     None
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u8>> {
+    use std::io::ErrorKind;
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use rustix::event::PollFd;
+    use rustix::event::PollFlags;
+    use rustix::event::Timespec;
+    use rustix::event::poll;
+    use rustix::fs::OFlags;
+    use rustix::fs::fcntl_getfl;
+    use rustix::fs::fcntl_setfl;
+
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let mut stdout = child.stdout.take()?;
+        fcntl_setfl(&stdout, fcntl_getfl(&stdout).ok()? | OFlags::NONBLOCK).ok()?;
+        let mut bytes = Vec::new();
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let timeout = Timespec {
+                tv_sec: remaining.as_secs() as i64,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => return None,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+                Ok(_) => {}
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(len) if len <= MAX_BYTES - bytes.len() => bytes.extend_from_slice(&buf[..len]),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                _ => return None,
+            }
+        }
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().ok()? {
+                return (status.success() && !bytes.is_empty()).then_some(bytes);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    })();
+    if result.is_none() && matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 /// Owned RGBA pixel data from the system clipboard. `width * height * 4`

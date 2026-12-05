@@ -595,6 +595,7 @@ version = "0.2.2"
 dependencies = [
  "arboard",
  "log",
+ "rustix 1.1.6",
 ]
 
 [[package]]
