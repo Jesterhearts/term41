@@ -17,9 +17,11 @@ use super::set_real;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
+type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
 
 enum Request {
     GetText(ClipboardKind, Reply<String>, Option<thread::Thread>),
+    ReadText(ClipboardKind, TextCallback),
     SetText(ClipboardKind, String, Reply<()>),
     SetSelections(Vec<ClipboardKind>, String),
     GetImage(Reply<ClipboardImage>),
@@ -75,6 +77,11 @@ fn run(
                 if let Some(thread) = wake {
                     thread.unpark();
                 }
+            }
+            Request::ReadText(kind, callback) => {
+                let text = get_real(&mut clipboard, kind).ok();
+                let _ = idle.send(());
+                callback(text);
             }
             Request::SetText(kind, text, reply) => {
                 let result = set_real(&mut clipboard, kind, &text);
@@ -155,6 +162,14 @@ pub(super) fn begin_get_text(
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     send(worker, Request::GetText(kind, reply_tx, wake))?;
     Ok(reply_rx)
+}
+
+pub(super) fn read_text_async(
+    worker: &mut ClipboardWorker,
+    kind: ClipboardKind,
+    callback: TextCallback,
+) -> bool {
+    send(worker, Request::ReadText(kind, callback)).is_ok()
 }
 
 pub(super) fn set_text(

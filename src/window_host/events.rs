@@ -90,6 +90,13 @@ impl WindowHost {
             TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
             TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
+            TabMessage::LocalPasteReady {
+                requested_at,
+                target,
+                text,
+            } => {
+                super::finish_local_paste(self, id, requested_at, target, text);
+            }
         }
     }
 
@@ -116,6 +123,7 @@ impl WindowHost {
     pub(crate) fn tick(&mut self) -> Option<Instant> {
         request_due_startup_redraw(&mut self.startup, self.window.as_ref());
         run_selection_autoscroll(self);
+        let clipboard_deadline = super::expire_local_pastes(self, Instant::now());
         if self
             .modals
             .toast_deadline
@@ -129,6 +137,7 @@ impl WindowHost {
             .into_iter()
             .chain(self.mouse.selection_autoscroll_next)
             .chain(self.modals.toast_deadline)
+            .chain(clipboard_deadline)
             .min()
     }
 

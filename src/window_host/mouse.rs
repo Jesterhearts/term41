@@ -37,6 +37,7 @@ use winit::window::Window;
 use super::InputEndpoint;
 use super::InputRuntime;
 use super::KeyboardRuntime;
+use super::LocalPasteDestination;
 use super::MouseReportPosition;
 use super::MouseRuntime;
 use super::PermissionDecision;
@@ -50,7 +51,6 @@ use super::WindowHost;
 use super::WindowMetrics;
 use super::active_input_target;
 use super::clear_command_editor_selection_for_tab;
-use super::clear_terminal_selection_for_tab;
 use super::command_editor_config;
 use super::command_editor_history_entries;
 use super::command_editor_mouse_paste_kind;
@@ -274,28 +274,7 @@ pub(crate) fn right_click_command_editor(host: &mut WindowHost) -> bool {
     {
         return true;
     }
-    let Some((settings, vim_mode)) = command_editor_settings_for_mouse(host, tab_id) else {
-        return false;
-    };
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-        return false;
-    };
-    let text = {
-        let mut terminal = target.terminal.lock();
-        terminal.clipboard.get(ClipboardKind::Clipboard)
-    };
-    if let Some(text) = text {
-        apply_input(
-            &mut target.command_editor,
-            EditorInput::Insert(text),
-            &settings,
-        );
-    }
-    let view = command_editor_view(&target.command_editor, &settings, vim_mode);
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
-    clear_terminal_selection_for_tab(host, tab_id);
-    set_command_editor_view(host, tab_id, view);
-    true
+    super::request_editor_paste(host, tab_id, ClipboardKind::Clipboard)
 }
 
 pub(crate) fn paste_command_editor_selection(
@@ -305,28 +284,7 @@ pub(crate) fn paste_command_editor_selection(
     let Some(tab_id) = host.input.active_tab else {
         return false;
     };
-    let Some((settings, vim_mode)) = command_editor_settings_for_mouse(host, tab_id) else {
-        return false;
-    };
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-        return false;
-    };
-    let text = {
-        let mut terminal = target.terminal.lock();
-        terminal.clipboard.get(kind)
-    };
-    if let Some(text) = text {
-        apply_input(
-            &mut target.command_editor,
-            EditorInput::Insert(text),
-            &settings,
-        );
-    }
-    let view = command_editor_view(&target.command_editor, &settings, vim_mode);
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
-    clear_terminal_selection_for_tab(host, tab_id);
-    set_command_editor_view(host, tab_id, view);
-    true
+    super::request_editor_paste(host, tab_id, kind)
 }
 
 pub(crate) fn insert_command_editor_text(
@@ -932,32 +890,22 @@ fn handle_terminal_mouse_input(
         }
         (MouseButton::Left, false) => {}
         (MouseButton::Right, true) => {
-            if let Some(target) = active_input_target(&mut host.input) {
-                let mut guard = target.terminal.lock();
-                let terminal = &mut *guard;
-                if terminal.has_selection() {
-                    terminal.copy_selection(ClipboardKind::Clipboard);
-                    terminal.clear_selection();
-                } else {
-                    drop(guard);
-                    if !emit_host_input(
-                        target,
-                        HostInput::PasteFromClipboard {
-                            kind: ClipboardKind::Clipboard,
-                        },
-                        true,
-                    ) {
-                        show_toast(host, "Could not paste: terminal input is full or closed");
-                    }
-                    notify_interaction_changed(
-                        &host.input,
-                        &mut host.render,
-                        &host.startup,
-                        host.window.as_ref(),
-                    );
-                    return;
-                }
-                drop(guard);
+            if let Some(tab_id) = host.input.active_tab
+                && copy_active_selection_to_clipboard(
+                    host,
+                    tab_id,
+                    ClipboardKind::Clipboard,
+                    true,
+                    false,
+                )
+                .is_none()
+            {
+                super::request_local_paste(
+                    host,
+                    tab_id,
+                    ClipboardKind::Clipboard,
+                    LocalPasteDestination::Terminal,
+                );
             }
             notify_interaction_changed(
                 &host.input,

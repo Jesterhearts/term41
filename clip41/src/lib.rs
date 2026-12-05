@@ -177,16 +177,39 @@ impl Clipboard {
         }
     }
 
-    /// Start an ordered write to one or more selections without waiting.
+    /// Request text without waiting for the platform. The callback runs once
+    /// with the result, possibly inline for the in-memory backend. A busy or
+    /// closed worker returns `false` without calling it.
+    pub fn read_text_async(
+        &mut self,
+        kind: ClipboardKind,
+        callback: impl FnOnce(Option<String>) + Send + 'static,
+    ) -> bool {
+        match &mut self.backend {
+            Backend::Real(worker) => worker::read_text_async(worker, kind, Box::new(callback)),
+            Backend::InMemory { clipboard, primary } => {
+                let text = match kind {
+                    ClipboardKind::Clipboard => clipboard,
+                    ClipboardKind::Primary => primary,
+                };
+                callback(Some(text.clone()));
+                true
+            }
+        }
+    }
+
+    /// Start an ordered write without waiting. Returns whether the worker
+    /// accepted the request, or the in-memory selections were updated.
     pub fn begin_write(
         &mut self,
         kinds: Vec<ClipboardKind>,
         text: String,
-    ) {
+    ) -> bool {
         match &mut self.backend {
             Backend::Real(worker) => {
                 if let Err(error) = worker::begin_set_selections(worker, kinds, text) {
                     warn!("clipboard set failed: {error}");
+                    return false;
                 }
             }
             Backend::InMemory { .. } => {
@@ -195,6 +218,7 @@ impl Clipboard {
                 }
             }
         }
+        true
     }
 
     /// Read the system clipboard as raw RGBA pixel data. Returns `None`
@@ -405,4 +429,24 @@ fn get_real(
     _kind: ClipboardKind,
 ) -> Result<String, arboard::Error> {
     cb.get_text()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Clipboard;
+    use super::ClipboardKind;
+
+    #[test]
+    fn async_reads_return_the_requested_in_memory_selection() {
+        let mut clipboard = Clipboard::in_memory();
+        assert!(clipboard.begin_write(vec![ClipboardKind::Primary], "selection".to_owned()));
+        for (kind, expected) in [
+            (ClipboardKind::Clipboard, ""),
+            (ClipboardKind::Primary, "selection"),
+        ] {
+            let (send, receive) = std::sync::mpsc::channel();
+            assert!(clipboard.read_text_async(kind, move |text| send.send(text).unwrap()));
+            assert_eq!(receive.try_recv().unwrap().as_deref(), Some(expected));
+        }
+    }
 }

@@ -216,6 +216,7 @@ pub(crate) fn spawn_session(
             command_editor: CommandEditor::new(),
             hooked_shell: pty.hooked_shell(),
             shell_editing: Default::default(),
+            pending_local_paste: None,
             route: route.clone(),
         },
         tab: Tab {

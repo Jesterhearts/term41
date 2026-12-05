@@ -462,29 +462,32 @@ pub(crate) fn copy_active_selection_to_clipboard(
         editor_open,
     )?;
 
-    match source {
+    let started = match source {
         SelectionCopySource::Terminal => {
             let mut terminal = target.terminal.lock();
-            if let Some(text) = selection_text(terminal.selection(), terminal.active()) {
-                terminal.clipboard.set(kind, &text);
-            }
-            if clear_after_copy {
+            let started = selection_text(terminal.selection(), terminal.active())
+                .is_some_and(|text| terminal.clipboard.begin_write(vec![kind], text));
+            if started && clear_after_copy {
                 terminal.clear_selection();
             }
+            started
         }
         SelectionCopySource::Editor => {
             let text = editor_selection.expect("source requires editor selection");
-            {
+            let started = {
                 let mut terminal = target.terminal.lock();
-                terminal.clipboard.set(kind, &text);
-            }
-            if clear_after_copy {
+                terminal.clipboard.begin_write(vec![kind], text)
+            };
+            if started && clear_after_copy {
                 clear_editor_selection(&mut target.command_editor);
             }
+            started
         }
-    }
+    };
 
-    if clear_after_copy && source == SelectionCopySource::Editor {
+    if !started {
+        show_toast(host, "Could not copy the selection");
+    } else if clear_after_copy && source == SelectionCopySource::Editor {
         refresh_command_editor_view(host);
     }
     Some(source)

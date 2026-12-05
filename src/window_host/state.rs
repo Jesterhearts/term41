@@ -106,6 +106,26 @@ pub(crate) enum TabMessage {
     TerminalEffects(TerminalEffects),
     PermissionRequestsReady,
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
+    LocalPasteReady {
+        requested_at: Instant,
+        target: LocalPasteTarget,
+        text: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalPasteDestination {
+    Terminal,
+    Editor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalPasteTarget {
+    pub(crate) destination: LocalPasteDestination,
+    pub(crate) alternate: bool,
+    pub(crate) bracketed: bool,
+    pub(crate) phase: terminal41::ShellIntegrationPhase,
+    pub(crate) prompt: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +167,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) command_editor: CommandEditor,
     pub(crate) hooked_shell: Option<hooks41::Shell>,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
+    pub(crate) pending_local_paste: Option<Instant>,
     pub(crate) route: Arc<SessionRoute>,
 }
 
