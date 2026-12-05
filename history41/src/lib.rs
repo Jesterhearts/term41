@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Durable command-history storage for term41.
 //!
 //! This crate owns the database schema and synchronous store/query operations.

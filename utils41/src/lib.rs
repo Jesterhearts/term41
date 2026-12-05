@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! The epnonymous "utils" module. This is a grab-bag for small helper functions
 //! and types that don't fit anywhere else. Is any project really complete
 //! without one of these?

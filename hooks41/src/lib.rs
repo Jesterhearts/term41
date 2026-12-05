@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt;

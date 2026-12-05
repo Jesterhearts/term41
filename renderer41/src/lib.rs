@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Layout, text shaping, and UI state shared by both rendering backends.
 
 use std::path::PathBuf;

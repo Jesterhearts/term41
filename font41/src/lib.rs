@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Font discovery, shaping, fallback, and glyph rasterization for `term41`.
 //!
 //! The renderer asks this crate to shape terminal rows into positioned glyphs

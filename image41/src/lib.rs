@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Image decoders for in-band graphics protocols (sixel, kitty, iterm).
 
 pub mod background;

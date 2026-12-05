@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! System clipboard access with a graceful in-memory fallback.
 //!
 //! Wraps [`arboard`] and, when initialization fails (headless systems, CI,

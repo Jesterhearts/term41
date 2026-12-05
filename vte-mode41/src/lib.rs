@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared terminal mode enums used by the parser and emulator.
 //!
 //! This crate keeps DEC conformance level, C1 encoding mode, and high-byte

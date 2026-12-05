@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Command editor state and shell-oriented text transforms.
 //!
 //! The crate deliberately knows nothing about terminals, windows, or PTYs.
