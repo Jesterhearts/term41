@@ -817,6 +817,90 @@ fn right_arrow_accepts_full_visible_history_completion() {
 }
 
 #[test]
+fn right_and_tab_use_the_history_offer_that_was_displayed() {
+    let original = EditorSettings {
+        history_entries: vec![HistoryEntry::external("cat src/main.rs")],
+        ..EditorSettings::default()
+    };
+    let updated = EditorSettings {
+        history_entries: vec![HistoryEntry::external("cat secret.log")],
+        ..EditorSettings::default()
+    };
+    for (input, expected) in [
+        (EditorInput::MoveRight, "cat src/main.rs"),
+        (EditorInput::Complete, "cat src/"),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cat s".to_owned()),
+            &original,
+        );
+        assert_eq!(
+            editor.displayed_view(&original).completion.as_deref(),
+            Some("rc/main.rs")
+        );
+        assert_eq!(
+            apply_input(&mut editor, input, &updated),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&updated).text, expected);
+    }
+}
+
+#[test]
+fn tab_does_not_accept_an_offer_that_has_not_been_displayed() {
+    let mut editor = CommandEditor::new();
+    let original = EditorSettings::default();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat s".to_owned()),
+        &original,
+    );
+    assert!(editor.displayed_view(&original).completion.is_none());
+
+    let updated = EditorSettings {
+        history_entries: vec![HistoryEntry::external("cat secret.log")],
+        ..EditorSettings::default()
+    };
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &updated),
+        EditOutcome::Ignored
+    );
+    assert_eq!(editor.view(&updated).text, "cat s");
+}
+
+#[test]
+fn tab_accepts_the_displayed_history_match_instead_of_cycling_paths() {
+    let root = unique_test_dir("history-and-path-offers");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("food.txt"), "").unwrap();
+    fs::write(root.join("foot.txt"), "").unwrap();
+    let settings = EditorSettings {
+        history_entries: vec![HistoryEntry::external("cat food.txt")],
+        ..path_settings(root.clone())
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat foo".to_owned()),
+        &settings,
+    );
+
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("d.txt")
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.view(&settings).text, "cat food.txt");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn typing_accepts_history_navigation_before_editing() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings {
@@ -1009,6 +1093,30 @@ fn command_words_complete_initial_command() {
     );
 
     assert_eq!(editor.view(&settings).completion.as_deref(), Some("go"));
+}
+
+#[test]
+fn right_arrow_accepts_a_command_word_offer() {
+    let settings = command_settings(&["cargo"]);
+    for publish_view in [false, true] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("car".to_owned()),
+            &settings,
+        );
+        if publish_view {
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                Some("go")
+            );
+        }
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo");
+    }
 }
 
 #[test]
@@ -1825,6 +1933,67 @@ fn tab_cycles_multiple_path_matches_without_inserting() {
 
     apply_input(&mut editor, EditorInput::Complete, &settings);
     assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tab_cycles_the_paths_that_were_displayed_before_directory_changes() {
+    let root = unique_test_dir("displayed-cycle");
+    fs::create_dir_all(&root).expect("create temp dir");
+    fs::write(root.join("food.txt"), "").expect("write temp file");
+    fs::write(root.join("foot.txt"), "").expect("write temp file");
+    let settings = path_settings(root.clone());
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat foo".to_owned()),
+        &settings,
+    );
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("d.txt")
+    );
+    fs::remove_file(root.join("foot.txt")).expect("remove changed completion candidate");
+
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("t.txt")
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::MoveRight, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.view(&settings).text, "cat foot.txt");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn path_candidate_list_keeps_the_active_choice_visible() {
+    let root = unique_test_dir("displayed-path-list");
+    fs::create_dir_all(&root).unwrap();
+    for number in 0..7 {
+        fs::write(root.join(format!("file{number}")), "").unwrap();
+    }
+    let settings = path_settings(root.clone());
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat file".to_owned()),
+        &settings,
+    );
+    editor.displayed_view(&settings);
+    for _ in 0..6 {
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+    }
+    let view = editor.displayed_view(&settings);
+    assert_eq!(view.completion.as_deref(), Some("6"));
+    assert_eq!(view.candidates[view.candidate_index], "file6");
 
     let _ = fs::remove_dir_all(root);
 }

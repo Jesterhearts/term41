@@ -743,21 +743,39 @@ mod command_editor_input_tests {
 
     #[test]
     fn non_vim_command_editor_view_forces_beam_cursor() {
-        let editor = CommandEditor::new();
+        let mut editor = CommandEditor::new();
         let settings = EditorSettings::default();
 
         assert_eq!(
-            command_editor_view(&editor, &settings, false)
+            command_editor_view(&mut editor, &settings, false)
                 .expect("view")
                 .cursor_style,
             CommandEditorCursorStyle::Beam
         );
         assert_eq!(
-            command_editor_view(&editor, &settings, true)
+            command_editor_view(&mut editor, &settings, true)
                 .expect("view")
                 .cursor_style,
             CommandEditorCursorStyle::Block
         );
+    }
+
+    #[test]
+    fn command_editor_view_publishes_the_offer_consumed_by_right_arrow() {
+        let mut editor = CommandEditor::new();
+        let before = EditorSettings {
+            command_words: vec!["cargo".to_owned()].into(),
+            ..EditorSettings::default()
+        };
+        let after = EditorSettings {
+            command_words: vec!["cart".to_owned()].into(),
+            ..EditorSettings::default()
+        };
+        commands41::apply_input(&mut editor, EditorInput::Insert("car".to_owned()), &before);
+        let view = command_editor_view(&mut editor, &before, false).unwrap();
+        assert_eq!(view.completion.as_deref(), Some("go"));
+        commands41::apply_input(&mut editor, EditorInput::MoveRight, &after);
+        assert_eq!(editor.view(&after).text, "cargo");
     }
 }
 

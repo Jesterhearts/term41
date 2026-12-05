@@ -21,20 +21,53 @@ use crate::shell_words::shell_segment_words_before;
 
 const MAX_COMPLETION_CANDIDATES: usize = 5;
 
+#[derive(Debug, Clone)]
+pub(crate) enum CompletionOffer {
+    History(String),
+    Path(path::PathCompletionCycle),
+    Word(String),
+}
+
+impl CompletionOffer {
+    fn suffix(&self) -> Option<&str> {
+        match self {
+            Self::History(suffix) | Self::Word(suffix) => Some(suffix),
+            Self::Path(cycle) => cycle.current_suffix(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DisplayedCompletion {
+    pub(crate) buffer: String,
+    pub(crate) cursor: usize,
+    pub(crate) offer: Option<CompletionOffer>,
+}
+
 pub(crate) fn completion_preview(
     editor: &CommandEditor,
-    settings: &EditorSettings,
+    offer: Option<&CompletionOffer>,
 ) -> Option<String> {
     if let Some(selection) = valid_completion_selection(editor) {
         selection.current_suffix()
+    } else if let Some(cycle) = valid_path_cycle(editor) {
+        cycle.current_suffix().map(str::to_owned)
     } else {
-        path::path_cycle_suffix(editor).or_else(|| completion_suffix(editor, settings))
+        offer.and_then(CompletionOffer::suffix).map(str::to_owned)
     }
+}
+
+fn valid_path_cycle(editor: &CommandEditor) -> Option<&path::PathCompletionCycle> {
+    editor
+        .path_cycle
+        .as_ref()
+        .filter(|cycle| cycle.cursor == editor.cursor && cycle.base == editor.buffer)
 }
 
 pub(crate) fn completion_candidate_view(
     editor: &CommandEditor,
     settings: &EditorSettings,
+    offer: Option<&CompletionOffer>,
 ) -> (Vec<String>, usize) {
     if let Some(selection) = valid_completion_selection(editor) {
         let candidates = selection
@@ -46,19 +79,21 @@ pub(crate) fn completion_candidate_view(
         return (candidates, index);
     }
 
-    if let Some(cycle) = editor.path_cycle.as_ref()
-        && cycle.cursor == editor.cursor
-        && cycle.base == editor.buffer
-    {
-        let candidates = top_ambiguous_candidates(
-            cycle
-                .candidates
-                .iter()
-                .map(|candidate| candidate.completed_word.clone())
-                .collect(),
-        );
-        let index = cycle.index.min(candidates.len().saturating_sub(1));
-        return (candidates, index);
+    let path_offer = match offer {
+        Some(CompletionOffer::Path(cycle)) => Some(cycle),
+        _ => None,
+    };
+    if let Some(cycle) = valid_path_cycle(editor).or(path_offer) {
+        if cycle.candidates.len() <= 1 {
+            return (Vec::new(), 0);
+        }
+        let start = cycle.index.saturating_sub(MAX_COMPLETION_CANDIDATES - 1);
+        let candidates = cycle.candidates[start..]
+            .iter()
+            .take(MAX_COMPLETION_CANDIDATES)
+            .map(|candidate| candidate.completed_word.clone())
+            .collect();
+        return (candidates, cycle.index - start);
     }
 
     let matches = completion_matches(editor, settings);
@@ -76,6 +111,7 @@ pub(crate) fn completion_candidate_view(
 pub(crate) fn clear_completion_state(editor: &mut CommandEditor) {
     editor.path_cycle = None;
     editor.completion_selection = None;
+    editor.displayed_completion = None;
 }
 
 pub(crate) fn complete_current_prefix(
@@ -86,39 +122,74 @@ pub(crate) fn complete_current_prefix(
         return EditOutcome::Updated;
     }
 
-    if path::cycle_path_completion(editor, settings) {
+    if let Some(cycle) = editor.path_cycle.as_mut()
+        && cycle.cursor == editor.cursor
+        && cycle.base == editor.buffer
+        && cycle.advance()
+    {
         crate::editing::replace_history_edit_with_draft(editor);
         return EditOutcome::Updated;
     }
 
-    if let Some(suffix) = history_completion_step_suffix(editor, settings) {
-        begin_text_edit(editor);
-        replace_selection_or_insert(editor, &suffix);
-        return EditOutcome::Updated;
-    }
-
-    let Some(suffix) = completion_suffix(editor, settings) else {
+    let Some(offer) = take_completion_offer(editor, settings) else {
         return EditOutcome::Ignored;
     };
+    let offer = match offer {
+        CompletionOffer::Path(mut cycle) => {
+            if cycle.advance() {
+                editor.path_cycle = Some(cycle);
+                crate::editing::replace_history_edit_with_draft(editor);
+                return EditOutcome::Updated;
+            }
+            CompletionOffer::Path(cycle)
+        }
+        offer => offer,
+    };
+    let Some(suffix) = offer.suffix() else {
+        return EditOutcome::Ignored;
+    };
+    let suffix = if matches!(offer, CompletionOffer::History(_)) {
+        &suffix[..next_completion_step_end(suffix).unwrap_or(suffix.len())]
+    } else {
+        suffix
+    };
     begin_text_edit(editor);
-    replace_selection_or_insert(editor, &suffix);
+    replace_selection_or_insert(editor, suffix);
     EditOutcome::Updated
 }
 
-fn completion_suffix(
+pub(crate) fn completion_offer(
+    editor: &CommandEditor,
+    settings: &EditorSettings,
+) -> Option<CompletionOffer> {
+    if valid_completion_selection(editor).is_some() || valid_path_cycle(editor).is_some() {
+        return None;
+    }
+    history_completion_suffix(editor, settings)
+        .map(CompletionOffer::History)
+        .or_else(|| path::path_completion_offer(editor, settings).map(CompletionOffer::Path))
+        .or_else(|| word_completion_suffix(editor, settings).map(CompletionOffer::Word))
+}
+
+fn take_completion_offer(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) -> Option<CompletionOffer> {
+    if let Some(displayed) = editor.displayed_completion.take()
+        && displayed.cursor == editor.cursor
+        && displayed.buffer == editor.buffer
+    {
+        return displayed.offer;
+    }
+    completion_offer(editor, settings)
+}
+
+fn word_completion_suffix(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Option<String> {
     let buffer = &editor.buffer;
     let cursor = editor.cursor;
-    if let Some(suffix) = history_completion_suffix(editor, settings) {
-        return Some(suffix);
-    }
-
-    if let Some(suffix) = path::path_completion_suffix(buffer, cursor, settings) {
-        return Some(suffix);
-    }
-
     let (word_start, prefix) = current_completion_word(buffer, cursor, settings.escape_character)?;
     if prefix.is_empty() {
         return None;
@@ -152,15 +223,6 @@ fn history_completion_suffix(
         .into_iter()
         .find(|candidate| candidate != buffer && candidate.starts_with(buffer))
         .map(|candidate| candidate[buffer.len()..].to_owned())
-}
-
-fn history_completion_step_suffix(
-    editor: &CommandEditor,
-    settings: &EditorSettings,
-) -> Option<String> {
-    let suffix = history_completion_suffix(editor, settings)?;
-    let end = next_completion_step_end(&suffix)?;
-    Some(suffix[..end].to_owned())
 }
 
 fn next_completion_step_end(text: &str) -> Option<usize> {
@@ -340,25 +402,6 @@ fn visible_completion_candidates(matches: CompletionMatches) -> Vec<CompletionCa
         .into_iter()
         .take(MAX_COMPLETION_CANDIDATES)
         .collect()
-}
-
-fn top_ambiguous_candidates(candidates: Vec<String>) -> Vec<String> {
-    let candidates = dedupe_candidates(candidates);
-    if candidates.len() <= 1 {
-        return Vec::new();
-    }
-    candidates
-        .into_iter()
-        .take(MAX_COMPLETION_CANDIDATES)
-        .collect()
-}
-
-fn dedupe_candidates(candidates: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for candidate in candidates {
-        push_unique(&mut out, &candidate);
-    }
-    out
 }
 
 fn dedupe_completion_candidates(candidates: Vec<CompletionCandidate>) -> Vec<CompletionCandidate> {
@@ -631,21 +674,15 @@ pub(crate) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
     path::accept_path_cycle(editor)
 }
 
-pub(crate) fn accept_visible_history_completion(
+pub(crate) fn accept_displayed_completion(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> bool {
-    let Some(suffix) = history_completion_suffix(editor, settings) else {
+    let offer = take_completion_offer(editor, settings);
+    let Some(suffix) = offer.as_ref().and_then(CompletionOffer::suffix) else {
         return false;
     };
     begin_text_edit(editor);
-    replace_selection_or_insert(editor, &suffix);
+    replace_selection_or_insert(editor, suffix);
     true
-}
-
-pub(crate) fn accept_visible_path_completion(
-    editor: &mut CommandEditor,
-    settings: &EditorSettings,
-) -> bool {
-    path::accept_visible_path_completion(editor, settings)
 }

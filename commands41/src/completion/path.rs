@@ -49,30 +49,39 @@ pub(crate) struct PathCompletionCycle {
 }
 
 impl PathCompletionCycle {
-    fn current_suffix(&self) -> Option<String> {
+    pub(super) fn current_suffix(&self) -> Option<&str> {
         let candidate = self.candidates.get(self.index)?;
-        Some(candidate.completed_word[self.word.len()..].to_owned())
+        Some(&candidate.completed_word[self.word.len()..])
+    }
+
+    pub(super) fn advance(&mut self) -> bool {
+        if self.candidates.len() <= 1 {
+            return false;
+        }
+        self.index = (self.index + 1) % self.candidates.len();
+        true
     }
 }
 
-pub(crate) fn path_cycle_suffix(editor: &CommandEditor) -> Option<String> {
-    let cycle = editor.path_cycle.as_ref()?;
-    if cycle.cursor != editor.cursor || cycle.base != editor.buffer {
+pub(super) fn path_completion_offer(
+    editor: &CommandEditor,
+    settings: &EditorSettings,
+) -> Option<PathCompletionCycle> {
+    let (word, mut candidates) =
+        path_completion_word_and_candidates(&editor.buffer, editor.cursor, settings)?;
+    candidates.retain(|candidate| {
+        candidate.completed_word != word && candidate.completed_word.starts_with(&word)
+    });
+    if candidates.is_empty() {
         return None;
     }
-    cycle.current_suffix()
-}
-
-pub(super) fn path_completion_suffix(
-    buffer: &str,
-    cursor: usize,
-    settings: &EditorSettings,
-) -> Option<String> {
-    let (word, candidates) = path_completion_word_and_candidates(buffer, cursor, settings)?;
-    let candidate = candidates.into_iter().find(|candidate| {
-        candidate.completed_word != word && candidate.completed_word.starts_with(&word)
-    })?;
-    Some(path_completion_candidate_suffix(&word, &candidate).to_owned())
+    Some(PathCompletionCycle {
+        base: editor.buffer.clone(),
+        cursor: editor.cursor,
+        word,
+        candidates,
+        index: 0,
+    })
 }
 
 pub(super) fn path_completion_matches(
@@ -211,56 +220,6 @@ fn escape_character_escapes_path_char(
     escape_character != '\\' || unquoted_path_char_needs_escape(ch, escape_character)
 }
 
-pub(super) fn cycle_path_completion(
-    editor: &mut CommandEditor,
-    settings: &EditorSettings,
-) -> bool {
-    editor.completion_selection = None;
-    if let Some(cycle) = editor.path_cycle.as_mut()
-        && cycle.cursor == editor.cursor
-        && cycle.base == editor.buffer
-        && !cycle.candidates.is_empty()
-    {
-        cycle.index = (cycle.index + 1) % cycle.candidates.len();
-        return true;
-    }
-
-    let Some((word, candidates)) =
-        path_completion_word_and_candidates(&editor.buffer, editor.cursor, settings)
-    else {
-        super::clear_completion_state(editor);
-        return false;
-    };
-    let candidates = candidates
-        .into_iter()
-        .filter(|candidate| {
-            candidate.completed_word != word && candidate.completed_word.starts_with(&word)
-        })
-        .collect::<Vec<_>>();
-
-    if candidates.len() <= 1 {
-        super::clear_completion_state(editor);
-        return false;
-    }
-
-    let active_suffix = path_completion_suffix(&editor.buffer, editor.cursor, settings);
-    let first_visible = candidates
-        .iter()
-        .position(|candidate| {
-            Some(path_completion_candidate_suffix(&word, candidate)) == active_suffix.as_deref()
-        })
-        .unwrap_or(0);
-    let index = (first_visible + 1) % candidates.len();
-    editor.path_cycle = Some(PathCompletionCycle {
-        base: editor.buffer.clone(),
-        cursor: editor.cursor,
-        word,
-        candidates,
-        index,
-    });
-    true
-}
-
 pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
     let Some(cycle) = editor.path_cycle.take() else {
         return false;
@@ -273,27 +232,8 @@ pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
         return false;
     };
     begin_text_edit(editor);
-    replace_selection_or_insert(editor, &suffix);
+    replace_selection_or_insert(editor, suffix);
     true
-}
-
-pub(super) fn accept_visible_path_completion(
-    editor: &mut CommandEditor,
-    settings: &EditorSettings,
-) -> bool {
-    let Some(suffix) = path_completion_suffix(&editor.buffer, editor.cursor, settings) else {
-        return false;
-    };
-    begin_text_edit(editor);
-    replace_selection_or_insert(editor, &suffix);
-    true
-}
-
-fn path_completion_candidate_suffix<'a>(
-    word: &str,
-    candidate: &'a PathCompletionCandidate,
-) -> &'a str {
-    &candidate.completed_word[word.len()..]
 }
 
 fn path_completion_allowed(

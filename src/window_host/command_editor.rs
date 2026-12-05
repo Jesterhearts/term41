@@ -270,11 +270,11 @@ fn alt_command_editor_input(text: &str) -> Option<EditorInput> {
 }
 
 pub(crate) fn command_editor_view(
-    editor: &CommandEditor,
+    editor: &mut CommandEditor,
     settings: &EditorSettings,
     vim_mode: bool,
 ) -> Option<CommandLineView> {
-    let mut view = editor.view(settings);
+    let mut view = editor.displayed_view(settings);
     if !vim_mode {
         view.cursor_style = CommandEditorCursorStyle::Beam;
     }

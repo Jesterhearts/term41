@@ -569,7 +569,7 @@ pub(crate) fn command_editor_view_for_tab(
     }?;
     let history_entries =
         command_editor_history_entries(host, &config, context.current_dir.as_deref());
-    let target = host.input.endpoints.get(&tab_id)?;
+    let target = host.input.endpoints.get_mut(&tab_id)?;
     let settings = command_editor_settings(
         &config,
         target.hooked_shell,
@@ -577,7 +577,7 @@ pub(crate) fn command_editor_view_for_tab(
         command_words,
         history_entries,
     );
-    command_editor_view(&target.command_editor, &settings, config.vim_mode)
+    command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
 }
 
 pub(crate) fn editor_command_words(

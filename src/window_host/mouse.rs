@@ -304,7 +304,7 @@ pub(crate) fn insert_command_editor_text(
         EditorInput::Insert(text),
         &settings,
     );
-    let view = command_editor_view(&target.command_editor, &settings, vim_mode);
+    let view = command_editor_view(&mut target.command_editor, &settings, vim_mode);
     {
         let mut terminal = target.terminal.lock();
         reset_viewport_and_invalidate(&mut terminal);

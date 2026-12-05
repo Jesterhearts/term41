@@ -713,12 +713,13 @@ fn handle_command_editor_input(
                 } else {
                     super::restore_shell_editor(target);
                     let view =
-                        command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
                     (true, view, None)
                 }
             }
             EditOutcome::Updated => {
-                let view = command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                let view =
+                    command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
                 (true, view, None)
             }
             EditOutcome::Canceled => {
@@ -728,13 +729,16 @@ fn handle_command_editor_input(
                         (true, None, None)
                     } else {
                         super::restore_shell_editor(target);
-                        let view =
-                            command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                        let view = command_editor_view(
+                            &mut target.command_editor,
+                            &settings,
+                            config.vim_mode,
+                        );
                         (true, view, None)
                     }
                 } else {
                     let view =
-                        command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
                     (true, view, None)
                 }
             }
@@ -748,7 +752,7 @@ fn handle_command_editor_input(
                     (false, None, None)
                 } else {
                     let view =
-                        command_editor_view(&target.command_editor, &settings, config.vim_mode);
+                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
                     (true, view, None)
                 }
             }

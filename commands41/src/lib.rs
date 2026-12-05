@@ -167,6 +167,7 @@ pub struct CommandEditor {
     vim_pending: Option<vim::VimPending>,
     path_cycle: Option<completion::path::PathCompletionCycle>,
     completion_selection: Option<completion::CompletionSelection>,
+    displayed_completion: Option<completion::DisplayedCompletion>,
 }
 
 impl Default for CommandEditor {
@@ -182,6 +183,7 @@ impl Default for CommandEditor {
             vim_pending: None,
             path_cycle: None,
             completion_selection: None,
+            displayed_completion: None,
         }
     }
 }
@@ -199,8 +201,34 @@ impl CommandEditor {
         &self,
         settings: &EditorSettings,
     ) -> CommandLineView {
-        let completion = completion::completion_preview(self, settings);
-        let (candidates, candidate_index) = completion::completion_candidate_view(self, settings);
+        let offer = completion::completion_offer(self, settings);
+        self.view_with_offer(settings, offer.as_ref())
+    }
+
+    /// Build the view to publish to the UI and retain the offer it shows.
+    /// Subsequent completion input uses this offer while the line is unchanged.
+    pub fn displayed_view(
+        &mut self,
+        settings: &EditorSettings,
+    ) -> CommandLineView {
+        let offer = completion::completion_offer(self, settings);
+        let view = self.view_with_offer(settings, offer.as_ref());
+        self.displayed_completion = Some(completion::DisplayedCompletion {
+            buffer: self.buffer.clone(),
+            cursor: self.cursor,
+            offer,
+        });
+        view
+    }
+
+    fn view_with_offer(
+        &self,
+        settings: &EditorSettings,
+        offer: Option<&completion::CompletionOffer>,
+    ) -> CommandLineView {
+        let completion = completion::completion_preview(self, offer);
+        let (candidates, candidate_index) =
+            completion::completion_candidate_view(self, settings, offer);
         CommandLineView {
             text: self.buffer.clone(),
             cursor: self.cursor,
@@ -224,8 +252,7 @@ impl CommandEditor {
         self.selection = None;
         self.vim_mode = VimMode::Normal;
         self.vim_pending = None;
-        self.path_cycle = None;
-        self.completion_selection = None;
+        completion::clear_completion_state(self);
     }
 }
 

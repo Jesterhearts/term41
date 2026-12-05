@@ -119,8 +119,7 @@ pub fn apply_input(
         EditorInput::MoveRight => {
             if completion::accept_selected_completion(editor)
                 || completion::accept_path_cycle(editor)
-                || completion::accept_visible_history_completion(editor, settings)
-                || completion::accept_visible_path_completion(editor, settings)
+                || completion::accept_displayed_completion(editor, settings)
             {
                 return EditOutcome::Updated;
             }
