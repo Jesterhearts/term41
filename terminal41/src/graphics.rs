@@ -107,7 +107,7 @@ pub(crate) fn handle_kitty_graphics(
     let chunked = &mut terminal.images.kitty_chunked;
     let next_image_id = &mut terminal.images.next_image_id;
     let screen = &mut terminal.active;
-    let stash = &terminal.stash;
+    let stash = &mut terminal.stash;
     let viewport = &terminal.viewport;
     let palette = &terminal.palette;
     let (cell_width, cell_height) = (terminal.cell_width, terminal.cell_height);
@@ -350,13 +350,15 @@ fn store_kitty_image(
     id: u32,
     image: image41::DecodedImage,
     limits: TerminalLimits,
-    screen: &Screen,
+    screen: &mut Screen,
     palette: &ColorPalette,
 ) -> Result<(), &'static str> {
     if id == 0 {
         return Ok(());
     }
-    if !store.can_store(id, &image, limits.kitty_graphics_storage_bytes) {
+    let replaces_image = store.image_generation(id) != 0;
+    let needs_space = !store.can_store(id, &image, limits.kitty_graphics_storage_bytes);
+    if needs_space {
         let mut referenced = lifecycle_ops::referenced_kitty_image_ids(screen, store, palette);
         referenced.insert(id);
         store.remove_unreferenced(&referenced);
@@ -366,12 +368,16 @@ fn store_kitty_image(
             && store.remove_oldest_except(&retained)
         {}
     }
-    store
+    let result = store
         .store(id, image, limits.kitty_graphics_storage_bytes)
         .map_err(|error| match error {
             image41::kitty::KittyStoreError::StorageLimitExceeded => "ENOSPC",
             image41::kitty::KittyStoreError::InvalidImage => "EINVAL",
-        })
+        });
+    if needs_space || (replaces_image && result.is_ok()) {
+        remove_detached_screen_placements(screen, store);
+    }
+    result
 }
 
 fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::DecodedImage> {
@@ -713,6 +719,7 @@ fn store_kitty_virtual_placement(
         .map_err(|_| "ENOSPC")?;
     if cmd.placement_id != 0 {
         remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
+        remove_detached_screen_placements(screen, store);
     }
     Ok(())
 }
@@ -1128,7 +1135,7 @@ fn handle_kitty_place(
 fn handle_kitty_delete(
     cmd: &image41::kitty::KittyCommand,
     screen: &mut Screen,
-    stash: &Screen,
+    stash: &mut Screen,
     viewport: &Viewport,
     store: &mut image41::kitty::KittyImageStore,
     chunked: &mut image41::kitty::ChunkedTransmission,
@@ -1234,6 +1241,14 @@ fn handle_kitty_delete(
         }
         _ => return,
     }
+    remove_detached_screen_placements(screen, store);
+    remove_detached_screen_placements(stash, store);
+}
+
+fn remove_detached_screen_placements(
+    screen: &mut Screen,
+    store: &image41::kitty::KittyImageStore,
+) {
     remove_detached_placements(&mut screen.images, store);
     for block in &mut screen.scrollback_blocks {
         remove_detached_placements(&mut block.images, store);
@@ -1737,6 +1752,12 @@ mod tests {
 
         term.process(b"\x1b[3;5H\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;AAD//w==\x1b\\");
         assert_eq!(visible_images(&term).len(), 1);
+        assert!(
+            term.active
+                .images
+                .values()
+                .all(|image| image.kitty_image_id != Some(8))
+        );
 
         term.process(b"\x1b_Ga=p,i=8,P=7,H=2,q=2\x1b\\");
         let child = visible_images(&term)
@@ -1744,6 +1765,17 @@ mod tests {
             .find(|image| image.kitty_image_id == Some(8))
             .unwrap();
         assert_eq!((child.screen_row, child.screen_col), (2, 6));
+    }
+
+    #[test]
+    fn replacing_a_physical_kitty_parent_with_a_virtual_placement_releases_its_children() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=7,Q=11,H=2,q=2;AP8A/w==\x1b\\");
+        assert_eq!(term.active.images.len(), 2);
+
+        term.process(b"\x1b_Ga=p,i=7,p=11,U=1,c=1,r=1,q=2\x1b\\");
+        assert!(term.active.images.is_empty());
     }
 
     #[test]
