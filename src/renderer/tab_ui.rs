@@ -27,6 +27,17 @@ pub(super) fn other_tab_ids(
         .then(|| tabs.filter(|&tab| tab != keep).collect())
 }
 
+pub(super) fn window_close_needs_confirmation(
+    live: &[TabId],
+    confirmed: &[TabId],
+) -> bool {
+    if confirmed.is_empty() {
+        live.len() > 1
+    } else {
+        live.iter().any(|id| !confirmed.contains(id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +74,15 @@ mod tests {
             other_tab_ids(reordered.into_iter(), target),
             Some(vec![right, left])
         );
+    }
+
+    #[test]
+    fn close_window_confirmation_applies_only_to_sessions_in_the_prompt() {
+        let [a, b, new] = [TabId(1), TabId(2), TabId(3)];
+        assert!(!window_close_needs_confirmation(&[a], &[]));
+        assert!(window_close_needs_confirmation(&[a, b], &[]));
+        assert!(!window_close_needs_confirmation(&[b, a], &[a, b]));
+        assert!(!window_close_needs_confirmation(&[b], &[a, b]));
+        assert!(window_close_needs_confirmation(&[new], &[a, b]));
     }
 }

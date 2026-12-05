@@ -59,6 +59,7 @@ use crate::renderer::pasted_background::read_wallpaper_paste;
 use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 use crate::renderer::tab_ui::other_tab_ids;
+use crate::renderer::tab_ui::window_close_needs_confirmation;
 use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
@@ -1548,7 +1549,7 @@ impl RenderHost {
             .filter(|tab| !tab.route.exited.load(Ordering::Acquire))
             .map(|tab| tab.id)
             .collect();
-        if live_tabs.len() > 1 && !live_tabs.iter().all(|id| confirmed.contains(id)) {
+        if window_close_needs_confirmation(&live_tabs, confirmed) {
             self.proxy
                 .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
             return;

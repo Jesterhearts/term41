@@ -64,7 +64,11 @@ pub(crate) fn open_close_window_confirmation(
     update_history_confirmation_view(
         host,
         Some(HistoryConfirmationView {
-            title: format!("Close {count} terminal sessions?"),
+            title: if count == 1 {
+                "Close the new terminal session?".to_owned()
+            } else {
+                format!("Close {count} terminal sessions?")
+            },
             message: "Enter closes this window and its sessions. Escape cancels.".to_owned(),
         }),
     );
