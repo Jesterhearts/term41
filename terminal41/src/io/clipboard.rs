@@ -263,12 +263,12 @@ pub fn paste_from_clipboard(
     }
 }
 
-/// Copy text into the ordinary system clipboard.
+/// Queue a write to the ordinary system clipboard.
 pub fn copy_to_clipboard(
     clipboard: &mut Clipboard,
-    text: &str,
-) {
-    clipboard.set(ClipboardKind::Clipboard, text);
+    text: String,
+) -> bool {
+    clipboard.begin_write(vec![ClipboardKind::Clipboard], text)
 }
 
 /// Apply one approved OSC 52 clipboard request. Write requests mutate the

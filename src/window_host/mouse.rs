@@ -1300,47 +1300,37 @@ pub(crate) fn execute_popup_action(
                 );
             }
         }
-        1 => {
+        1..=3 => {
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                 return;
             };
-            let mut guard = target.terminal.lock();
-            let terminal = &mut *guard;
-            let document =
-                command_block_document(terminal.active(), &terminal.metadata.command_metas);
-            if let Some(command) = popup_command_text(&document, popup.prompt) {
-                let text = popup_rerun_command_text(command);
-                copy_to_clipboard(&mut terminal.clipboard, &text);
-            }
-            terminal.clear_selection();
-        }
-        2 => {
-            let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-                return;
+            let accepted = {
+                let mut terminal = target.terminal.lock();
+                let document =
+                    command_block_document(terminal.active(), &terminal.metadata.command_metas);
+                let text = if item_idx == 1 {
+                    popup_command_text(&document, popup.prompt).map(popup_rerun_command_text)
+                } else {
+                    command_block_for_prompt(&document, popup.prompt)
+                        .and_then(|block| {
+                            if item_idx == 2 {
+                                block.command_and_output.as_deref()
+                            } else {
+                                block.output.as_deref()
+                            }
+                        })
+                        .map(|text| text.trim().to_owned())
+                };
+                let accepted =
+                    text.is_none_or(|text| copy_to_clipboard(&mut terminal.clipboard, text));
+                if accepted {
+                    terminal.clear_selection();
+                }
+                accepted
             };
-            let mut terminal = target.terminal.lock();
-            let document =
-                command_block_document(terminal.active(), &terminal.metadata.command_metas);
-            if let Some(text) = command_block_for_prompt(&document, popup.prompt)
-                .and_then(|block| block.command_and_output.as_deref())
-            {
-                copy_to_clipboard(&mut terminal.clipboard, text.trim());
+            if !accepted {
+                show_toast(host, "Could not copy the command block");
             }
-            terminal.clear_selection();
-        }
-        3 => {
-            let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-                return;
-            };
-            let mut terminal = target.terminal.lock();
-            let document =
-                command_block_document(terminal.active(), &terminal.metadata.command_metas);
-            if let Some(text) = command_block_for_prompt(&document, popup.prompt)
-                .and_then(|block| block.output.as_deref())
-            {
-                copy_to_clipboard(&mut terminal.clipboard, text.trim());
-            }
-            terminal.clear_selection();
         }
         _ => return,
     }
