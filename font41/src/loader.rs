@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::thread;
 
@@ -57,7 +56,7 @@ pub(crate) struct LazyFontFace {
     pub(crate) is_nerd_symbol_hint: bool,
     pub(crate) is_bold: bool,
     pub(crate) is_italic: bool,
-    loaded: Mutex<Option<Arc<LoadedFont>>>,
+    loaded: OnceLock<Option<Arc<LoadedFont>>>,
 }
 
 impl LazyFontFace {
@@ -76,28 +75,23 @@ impl LazyFontFace {
             is_nerd_symbol_hint,
             is_bold,
             is_italic,
-            loaded: Mutex::new(None),
+            loaded: OnceLock::new(),
         }
     }
 
     pub(crate) fn load(&self) -> Option<Arc<LoadedFont>> {
-        let mut loaded = self.loaded.lock().unwrap();
-        if let Some(font) = loaded.as_ref() {
-            return Some(font.clone());
-        }
-
-        let data = shared_font_data_from_source(&self.source)?;
-        let font = load_font(data, self.face_index, self.is_bold, self.is_italic)?;
-        let font = Arc::new(font);
-        *loaded = Some(font.clone());
-        Some(font)
+        self.loaded
+            .get_or_init(|| {
+                let data = shared_font_data_from_source(&self.source)?;
+                load_font(data, self.face_index, self.is_bold, self.is_italic).map(Arc::new)
+            })
+            .clone()
     }
 
     pub(crate) fn is_color(&self) -> bool {
         self.loaded
-            .lock()
-            .unwrap()
-            .as_ref()
+            .get()
+            .and_then(Option::as_ref)
             .map(|font| font.is_color)
             .unwrap_or(self.is_color_hint)
     }
@@ -262,8 +256,12 @@ pub(crate) fn load_font(
     let rf = read_fonts::FontRef::from_index(bytes, face_index).ok()?;
     let head = rf.head().ok()?;
     let units_per_em = head.units_per_em() as f32;
-    let metrics = font_em_metrics(&rf, head);
     let is_color = color_tables(&rf).any();
+    if units_per_em == 0.0 || (!is_color && (rf.glyf().is_err() || rf.loca(None).is_err())) {
+        warn!("Skipping font face {face_index}: unsupported outline tables or invalid scale");
+        return None;
+    }
+    let metrics = font_em_metrics(&rf, head);
 
     Some(LoadedFont {
         data,
@@ -315,6 +313,25 @@ pub(crate) fn lazy_font_face(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_font_file_is_not_reloaded_until_rediscovery() {
+        let path =
+            std::env::temp_dir().join(format!("term41-invalid-font-{}.ttf", std::process::id()));
+        std::fs::write(&path, []).unwrap();
+        let face = LazyFontFace::new(
+            fontdb::Source::File(path.clone()),
+            0,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(face.load().is_none());
+        std::fs::write(&path, crate::FAIRFAX_HD).unwrap();
+        assert!(face.load().is_none());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn loaded_font_bytes_survive_file_truncation_and_removal() {

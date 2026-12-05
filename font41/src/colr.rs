@@ -32,8 +32,6 @@ use read_fonts::tables::colr::Extend;
 use read_fonts::tables::colr::Paint;
 use read_fonts::tables::colr::VarColorLine;
 use read_fonts::tables::cpal::ColorRecord;
-use read_fonts::tables::glyf::Glyph;
-use read_fonts::tables::glyf::SimpleGlyph;
 use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
 
@@ -75,7 +73,6 @@ struct ColrLayout {
     width: i32,
     height: i32,
     pad: i32,
-    ascent_px_for_bearing: f32,
     base_transform: Transform,
 }
 
@@ -98,17 +95,14 @@ fn colr_layout(
     let scale_h = cell_height as f32 / line_height_units;
     let scale_w = cell_width as f32 / ascent_units.max(1.0);
     let scale = scale_h.min(scale_w);
-    // `bearing_y` describes where the **bitmap** sits relative to the line
-    // baseline — the renderer doesn't know we shrank the artwork. Use the
-    // un-shrunk ascent so the bitmap rectangle still aligns with the cell
-    // box; the in-bitmap centering below moves only the artwork inside it.
-    let ascent_px_for_bearing = ascent_units * scale_h;
-
     // Bitmap size — match the cell with small padding for ink that slightly
     // exceeds the advance/ascent.
-    let pad = 2;
-    let width = cell_width as i32 + pad * 2;
-    let height = cell_height as i32 + pad * 2;
+    let pad = super::rasterize::COLOR_BITMAP_PAD as i32;
+    let width = i32::try_from(cell_width).ok()?.checked_add(pad * 2)?;
+    let height = i32::try_from(cell_height).ok()?.checked_add(pad * 2)?;
+    if width <= 0 || height <= 0 || width.checked_mul(height)? > 1024 * 1024 {
+        return None;
+    }
 
     // Base transform: font units (y-up) → pixel coords (y-down). Center the
     // approximate ink box (ascent-sized, square) inside the cell. The em
@@ -123,7 +117,6 @@ fn colr_layout(
         width,
         height,
         pad,
-        ascent_px_for_bearing,
         base_transform,
     })
 }
@@ -149,6 +142,8 @@ fn rasterize_colr_v1<'a>(
         transforms: vec![layout.base_transform],
         current_path: None,
         visited: HashSet::new(),
+        paint_depth: 0,
+        paints_left: 1024,
     };
     painter.visited.insert(root_id);
     painter.paint(&root_paint);
@@ -159,7 +154,7 @@ fn rasterize_colr_v1<'a>(
         width: layout.width as u32,
         height: layout.height as u32,
         bearing_x: -layout.pad,
-        bearing_y: (layout.pad as f32 + layout.ascent_px_for_bearing) as i32,
+        bearing_y: 0,
         is_color: true,
     })
 }
@@ -184,6 +179,8 @@ fn rasterize_colr_v0<'a>(
         transforms: vec![layout.base_transform],
         current_path: None,
         visited: HashSet::new(),
+        paint_depth: 0,
+        paints_left: 1024,
     };
     for layer_index in layers {
         let Some((layer_glyph, palette_index)) = colr.v0_layer(layer_index) else {
@@ -198,7 +195,7 @@ fn rasterize_colr_v0<'a>(
         width: layout.width as u32,
         height: layout.height as u32,
         bearing_x: -layout.pad,
-        bearing_y: (layout.pad as f32 + layout.ascent_px_for_bearing) as i32,
+        bearing_y: 0,
         is_color: true,
     })
 }
@@ -216,6 +213,8 @@ struct Painter<'a> {
     current_path: Option<Path>,
     /// Paint ids we've already walked — cycle guard for `PaintColrGlyph`.
     visited: HashSet<usize>,
+    paint_depth: usize,
+    paints_left: usize,
 }
 
 impl<'a> Painter<'a> {
@@ -240,6 +239,19 @@ impl<'a> Painter<'a> {
     }
 
     fn paint(
+        &mut self,
+        paint: &Paint<'_>,
+    ) {
+        if self.paint_depth >= 32 || self.paints_left == 0 {
+            return;
+        }
+        self.paint_depth += 1;
+        self.paints_left -= 1;
+        self.paint_inner(paint);
+        self.paint_depth -= 1;
+    }
+
+    fn paint_inner(
         &mut self,
         paint: &Paint<'_>,
     ) {
@@ -761,8 +773,8 @@ impl<'a> Painter<'a> {
 
         let tfm = self.current_transform();
         let center = tfm.transform_point(raqote::Point::new(center_x, center_y));
-        let start = start_angle * std::f32::consts::PI;
-        let end = end_angle * std::f32::consts::PI;
+        let start = (start_angle + 1.0) * std::f32::consts::PI;
+        let end = (end_angle + 1.0) * std::f32::consts::PI;
         let mask_pixels = mask.get_data();
         let dst = self.dt.get_data_mut();
         for y in 0..self.height {
@@ -774,7 +786,7 @@ impl<'a> Painter<'a> {
                 }
                 let px = x as f32 + 0.5 - center.x;
                 let py = center.y - (y as f32 + 0.5);
-                let angle = py.atan2(px);
+                let angle = py.atan2(px).rem_euclid(std::f32::consts::TAU);
                 let t = sweep_offset(angle, start, end, extend);
                 let rgba = sample_color_line(&stops, t);
                 let src = premul_rgba_to_argb(apply_alpha(rgba, coverage as f32 / 255.0));
@@ -813,8 +825,14 @@ impl<'a> Painter<'a> {
             height: self.height,
             data: &composed_data,
         };
+        if let Some(path) = &self.current_path {
+            self.dt.push_clip(path);
+        }
         self.dt
             .draw_image_at(0.0, 0.0, &image, &DrawOptions::default());
+        if self.current_path.is_some() {
+            self.dt.pop_clip();
+        }
     }
 
     fn paint_to_layer(
@@ -833,155 +851,19 @@ impl<'a> Painter<'a> {
         let gid = GlyphId::new(glyph_id as u32);
         let glyph = self.loca.get_glyf(gid, &self.glyf).ok().flatten()?;
         let mut pb = PathBuilder::new();
-        add_glyph_outline(
-            &mut pb,
-            &glyph,
-            &self.loca,
-            &self.glyf,
-            Transform::identity(),
-            0,
-        );
+        let outline = crate::outline::collect_outline(glyph, &self.loca, &self.glyf)?;
+        for contour in outline.contours() {
+            let points = contour
+                .iter()
+                .map(|p| (p.position.x, p.position.y, p.on_curve));
+            crate::rasterize::append_contour(&mut pb, points, 0.0);
+        }
         let raw = pb.finish();
         // Transform the raw outline (in font units, y-up) into the current
         // pixel-space coordinate system. raqote fills with the DrawTarget's
         // identity transform, so we bake our transform into the geometry.
         Some(raw.transform(&self.current_transform()))
     }
-}
-
-#[derive(Clone, Copy)]
-struct OutlinePoint {
-    x: f32,
-    y: f32,
-    on_curve: bool,
-}
-
-fn add_glyph_outline(
-    pb: &mut PathBuilder,
-    glyph: &Glyph<'_>,
-    loca: &Loca,
-    glyf: &read_fonts::tables::glyf::Glyf,
-    transform: Transform,
-    depth: usize,
-) {
-    if depth > 16 {
-        return;
-    }
-    match glyph {
-        Glyph::Simple(simple) => add_simple_outline(pb, simple, transform),
-        Glyph::Composite(composite) => {
-            for comp in composite.components() {
-                let gid = GlyphId::new(comp.glyph.to_u32());
-                let Ok(Some(glyph)) = loca.get_glyf(gid, glyf) else {
-                    continue;
-                };
-                let component = component_transform(&comp);
-                add_glyph_outline(
-                    pb,
-                    &glyph,
-                    loca,
-                    glyf,
-                    component.then(&transform),
-                    depth + 1,
-                );
-            }
-        }
-    }
-}
-
-fn add_simple_outline(
-    pb: &mut PathBuilder,
-    simple: &SimpleGlyph,
-    transform: Transform,
-) {
-    let points: Vec<OutlinePoint> = simple
-        .points()
-        .map(|p| {
-            let point = transform.transform_point(raqote::Point::new(p.x as f32, p.y as f32));
-            OutlinePoint {
-                x: point.x,
-                y: point.y,
-                on_curve: p.on_curve,
-            }
-        })
-        .collect();
-    let contour_ends: Vec<usize> = simple
-        .end_pts_of_contours()
-        .iter()
-        .map(|e| e.get() as usize)
-        .collect();
-
-    let mut start = 0;
-    for &end in &contour_ends {
-        add_contour(pb, &points[start..=end]);
-        start = end + 1;
-    }
-}
-
-fn add_contour(
-    pb: &mut PathBuilder,
-    contour: &[OutlinePoint],
-) {
-    if contour.is_empty() {
-        return;
-    }
-    // Expand implicit on-curve points between consecutive off-curve points.
-    let mut expanded: Vec<(f32, f32, bool)> = Vec::with_capacity(contour.len());
-    for p in contour {
-        let px = p.x;
-        let py = p.y;
-        if !expanded.is_empty() && !p.on_curve {
-            let last = expanded.last().copied().unwrap();
-            if !last.2 {
-                expanded.push(((last.0 + px) * 0.5, (last.1 + py) * 0.5, true));
-            }
-        }
-        expanded.push((px, py, p.on_curve));
-    }
-    if expanded.is_empty() {
-        return;
-    }
-    let first = expanded[0];
-    let last = *expanded.last().unwrap();
-    if !last.2 && !first.2 {
-        expanded.push(((last.0 + first.0) * 0.5, (last.1 + first.1) * 0.5, true));
-    }
-
-    let start_idx = expanded.iter().position(|p| p.2).unwrap_or(0);
-    let n = expanded.len();
-    let (sx, sy, _) = expanded[start_idx];
-    pb.move_to(sx, sy);
-
-    let mut i = 1;
-    while i < n {
-        let idx = (start_idx + i) % n;
-        let (px, py, on) = expanded[idx];
-        if on {
-            pb.line_to(px, py);
-            i += 1;
-        } else {
-            let nidx = (start_idx + i + 1) % n;
-            let (nx, ny, _) = expanded[nidx];
-            pb.quad_to(px, py, nx, ny);
-            i += 2;
-        }
-    }
-    pb.close();
-}
-
-fn component_transform(comp: &read_fonts::tables::glyf::Component) -> Transform {
-    let (dx, dy) = match comp.anchor {
-        read_fonts::tables::glyf::Anchor::Offset { x, y } => (x as f32, y as f32),
-        read_fonts::tables::glyf::Anchor::Point { .. } => (0.0, 0.0),
-    };
-    Transform::new(
-        comp.transform.xx.to_f32(),
-        comp.transform.yx.to_f32(),
-        comp.transform.xy.to_f32(),
-        comp.transform.yy.to_f32(),
-        dx,
-        dy,
-    )
 }
 
 fn load_palette(font: &FontRef) -> Option<Vec<[u8; 4]>> {
@@ -997,7 +879,8 @@ fn load_palette(font: &FontRef) -> Option<Vec<[u8; 4]>> {
         .map(|idx| idx.get() as usize)
         .unwrap_or(0);
     let end = (palette_start + num_entries).min(records.len());
-    let entries: Vec<[u8; 4]> = records[palette_start..end]
+    let entries: Vec<[u8; 4]> = records
+        .get(palette_start..end)?
         .iter()
         .map(|r: &ColorRecord| [r.red(), r.green(), r.blue(), r.alpha()])
         .collect();

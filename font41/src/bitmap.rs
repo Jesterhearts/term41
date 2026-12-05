@@ -147,6 +147,10 @@ fn pick_cblc_size<'a>(
 fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
     // png::Decoder wants Read + Seek; a slice is only Read, so we wrap it.
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let header = decoder.read_header_info().ok()?;
+    if header.width.checked_mul(header.height)? > super::rasterize::MAX_GLYPH_PIXELS {
+        return None;
+    }
     decoder.set_transformations(
         Transformations::ALPHA | Transformations::EXPAND | Transformations::STRIP_16,
     );
@@ -182,16 +186,19 @@ fn place_emoji(
     cell_width: u32,
     cell_height: u32,
 ) -> RasterizedGlyph {
-    let pad = 2u32;
-    let out_w = cell_width + 2 * pad;
-    let out_h = cell_height + 2 * pad;
+    let pad = super::rasterize::COLOR_BITMAP_PAD;
+    let out_w = cell_width.saturating_add(2 * pad);
+    let out_h = cell_height.saturating_add(2 * pad);
+    if out_w.saturating_mul(out_h) > super::rasterize::MAX_GLYPH_PIXELS {
+        return super::rasterize::empty_glyph();
+    }
 
     // Pick the source → pixel scale. Start from the font-metric ratio that
     // fits the emoji's natural line height into `cell_height`, then cap it
     // by the width budget so a width=1 cluster doesn't overflow into the
     // neighbouring cell. The height fallback (no `hhea`) keeps the emoji at
     // cell height — better than collapsing.
-    let (mut scale, ascent_px) = match font.hhea() {
+    let mut scale = match font.hhea() {
         Ok(hhea) => {
             let ascent_units = hhea.ascender().to_i16() as f32;
             let descent_units = -hhea.descender().to_i16() as f32;
@@ -202,14 +209,9 @@ fn place_emoji(
                 .map(|head| head.units_per_em())
                 .unwrap_or(cell_width as u16) as f32;
             let font_scale = (cell_height as f32 / line_h).min(cell_width as f32 / upem);
-            let src_to_pixel =
-                font_scale * (upem / src.width() as f32).max(line_h / src.height() as f32);
-            (src_to_pixel, ascent_units * font_scale)
+            font_scale * (upem / src.width() as f32).max(line_h / src.height() as f32)
         }
-        Err(_) => {
-            let scale = cell_height as f32 / src.height() as f32;
-            (scale, cell_height as f32)
-        }
+        Err(_) => cell_height as f32 / src.height() as f32,
     };
     let natural_w = src.width() as f32 * scale;
     if natural_w > cell_width as f32 {
@@ -255,7 +257,7 @@ fn place_emoji(
         width: out_w,
         height: out_h,
         bearing_x: -(pad as i32),
-        bearing_y: ascent_px as i32,
+        bearing_y: 0,
         is_color: true,
     }
 }

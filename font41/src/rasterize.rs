@@ -7,12 +7,6 @@ use raqote::PathBuilder;
 use raqote::SolidSource;
 use raqote::Source;
 use read_fonts::TableProvider;
-use read_fonts::tables::glyf::Anchor;
-use read_fonts::tables::glyf::CompositeGlyph;
-use read_fonts::tables::glyf::CurvePoint;
-use read_fonts::tables::glyf::Glyph;
-use read_fonts::tables::glyf::SimpleGlyph;
-use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
 
 use crate::FontSystem;
@@ -23,7 +17,12 @@ use crate::drcs;
 use crate::legacy;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
+use crate::outline::Outline;
+use crate::outline::collect_outline;
 use crate::svg;
+
+pub(crate) const MAX_GLYPH_PIXELS: u32 = 4 * 1024 * 1024;
+pub(crate) const COLOR_BITMAP_PAD: u32 = 2;
 
 pub(crate) fn rasterize_glyph(
     font_system: &FontSystem,
@@ -52,6 +51,7 @@ pub(crate) fn rasterize_glyph(
             glyph_index,
             font_system.cell_width,
             font_system.cell_height,
+            font_system.ascent,
             drcs,
         );
     }
@@ -73,28 +73,28 @@ pub(crate) fn rasterize_glyph(
     // positioning derives entirely from the glyph's own bounding box and
     // `font_size` -- so it sees no behavioural change when a cluster covers
     // more than one cell.
-    let target_w = font_system.cell_width * cells_wide.max(1);
+    let target_w = font_system.cell_width.saturating_mul(cells_wide.max(1));
 
     if let Some(glyph) = colr::rasterize_colr(&font, glyph_index, target_w, font_system.cell_height)
     {
         debug!("rasterized COLR glyph {glyph_index} for cell span {cells_wide}");
-        return glyph;
+        return position_color_bitmap(glyph, font_system.ascent);
     }
     if let Some(glyph) = svg::rasterize_svg(&font, glyph_index, target_w, font_system.cell_height) {
         debug!("rasterized SVG glyph {glyph_index} for cell span {cells_wide}");
-        return glyph;
+        return position_color_bitmap(glyph, font_system.ascent);
     }
     if let Some(glyph) =
         bitmap::rasterize_sbix(&font, glyph_index, target_w, font_system.cell_height)
     {
         debug!("rasterized sbix glyph {glyph_index} for cell span {cells_wide}");
-        return glyph;
+        return position_color_bitmap(glyph, font_system.ascent);
     }
     if let Some(glyph) =
         bitmap::rasterize_cbdt(&font, glyph_index, target_w, font_system.cell_height)
     {
         debug!("rasterized CBDT glyph {glyph_index} for cell span {cells_wide}");
-        return glyph;
+        return position_color_bitmap(glyph, font_system.ascent);
     }
 
     let loca = match font.loca(None) {
@@ -107,17 +107,26 @@ pub(crate) fn rasterize_glyph(
     };
 
     let gid = GlyphId::new(glyph_index as u32);
-    match loca.get_glyf(gid, &glyf) {
-        Ok(Some(Glyph::Simple(simple))) => {
-            debug!("rasterizing outline glyph {glyph_index} for cell span {cells_wide}");
-            rasterize_simple_glyph(&simple, scale, font_system.supersample)
-        }
-        Ok(Some(Glyph::Composite(composite))) => {
-            debug!("rasterizing composite glyph {glyph_index} for cell span {cells_wide}");
-            rasterize_composite_glyph(&composite, &loca, &glyf, scale, font_system.supersample)
-        }
-        _ => empty_glyph(),
-    }
+    let Some(outline) = loca
+        .get_glyf(gid, &glyf)
+        .ok()
+        .flatten()
+        .and_then(|glyph| collect_outline(glyph, &loca, &glyf))
+    else {
+        return empty_glyph();
+    };
+    rasterize_outline(&outline, scale, font_system.supersample)
+}
+
+fn position_color_bitmap(
+    mut glyph: RasterizedGlyph,
+    ascent: f32,
+) -> RasterizedGlyph {
+    // The color glyph paths draw within a cell box with equal padding on
+    // each edge. Align that box to the terminal baseline, which can differ
+    // from the emoji font's own ascent.
+    glyph.bearing_y = ascent.floor() as i32 + COLOR_BITMAP_PAD as i32;
+    glyph
 }
 
 pub(crate) fn outline_glyph_bounds(
@@ -129,19 +138,7 @@ pub(crate) fn outline_glyph_bounds(
     let glyf = font.glyf().ok()?;
     let glyph = loca.get_glyf(GlyphId::new(glyph_id as u32), &glyf).ok()??;
 
-    match glyph {
-        Glyph::Simple(simple) => Some([
-            simple.x_min() as f32 * scale,
-            simple.y_min() as f32 * scale,
-            simple.x_max() as f32 * scale,
-            simple.y_max() as f32 * scale,
-        ]),
-        Glyph::Composite(composite) => {
-            let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-            composite_bounds(&composite, &loca, &glyf, scale, 0.0, 0.0, &mut bounds);
-            (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
-        }
-    }
+    collect_outline(glyph, &loca, &glyf)?.bounds(scale)
 }
 
 pub(crate) fn outline_raster_x_bounds(
@@ -172,34 +169,37 @@ pub(crate) fn empty_glyph() -> RasterizedGlyph {
     }
 }
 
-fn rasterize_simple_glyph(
-    simple: &SimpleGlyph,
+fn rasterize_outline(
+    outline: &Outline,
     scale: f32,
     supersample: u32,
 ) -> RasterizedGlyph {
     // 1x bounds -- these define the output size and bearing so the glyph
     // lands at the same position it would without supersampling.
-    let x_min = (simple.x_min() as f32 * scale).floor();
-    let y_max = (simple.y_max() as f32 * scale).ceil();
-    let width = ((simple.x_max() as f32 * scale).ceil() - x_min) as i32 + 2;
-    let height = (y_max - (simple.y_min() as f32 * scale).floor()) as i32 + 2;
-
-    if width <= 0 || height <= 0 {
+    let Some([left, bottom, right, top]) = outline.bounds(scale) else {
         return empty_glyph();
-    }
+    };
+    let x_min = left.floor();
+    let y_max = top.ceil();
+    let width = ((right.ceil() - x_min) as i32).saturating_add(2);
+    let height = ((y_max - bottom.floor()) as i32).saturating_add(2);
+
+    let Some((ss_w, ss_h, ss)) = supersampled_dimensions(width, height, supersample) else {
+        return empty_glyph();
+    };
 
     // Rasterize at supersampled resolution then downsample.
-    let ss = supersample as i32;
     let ss_scale = scale * ss as f32;
-    let ss_w = width * ss;
-    let ss_h = height * ss;
-    let path = build_path(
-        simple,
-        ss_scale,
-        x_min * ss as f32,
-        y_max * ss as f32,
-        STEM_DARKEN_SS_PX,
-    );
+    let mut builder = PathBuilder::new();
+    for contour in outline.contours() {
+        let points = contour.iter().map(|point| {
+            let x = point.position.x * ss_scale - x_min * ss as f32 + OUTLINE_INSET_SS_PX;
+            let y = y_max * ss as f32 - point.position.y * ss_scale + OUTLINE_INSET_SS_PX;
+            (x, y, point.on_curve)
+        });
+        append_contour(&mut builder, points, STEM_DARKEN_SS_PX);
+    }
+    let path = builder.finish();
     let mut dt = DrawTarget::new(ss_w, ss_h);
     dt.fill(
         &path,
@@ -215,6 +215,21 @@ fn rasterize_simple_glyph(
         bearing_y: y_max as i32,
         is_color: false,
     }
+}
+
+fn supersampled_dimensions(
+    width: i32,
+    height: i32,
+    supersample: u32,
+) -> Option<(i32, i32, i32)> {
+    let cell_pixels = width.checked_mul(height)?;
+    if width <= 0 || height <= 0 || cell_pixels > MAX_GLYPH_PIXELS as i32 {
+        return None;
+    }
+    // Reduce supersampling before dropping a glyph that fits at native size.
+    let sample_budget = MAX_GLYPH_PIXELS as i32 / cell_pixels;
+    let ss = (supersample.clamp(1, 8) as i32).min(sample_budget.isqrt());
+    Some((width * ss, height * ss, ss))
 }
 
 /// Box-filter downsample a supersampled raqote alpha buffer into an RGBA8
@@ -266,182 +281,6 @@ pub(crate) fn downsample_alpha_u8(
         }
     }
     bitmap
-}
-
-/// Recursively collect the bounding box of a composite glyph, flattening
-/// nested composites so that leaf simple-glyph components at any depth are
-/// included.
-fn composite_bounds(
-    composite: &CompositeGlyph,
-    loca: &Loca,
-    glyf: &read_fonts::tables::glyf::Glyf,
-    scale: f32,
-    parent_dx: f32,
-    parent_dy: f32,
-    bounds: &mut [f32; 4],
-) {
-    for comp in composite.components() {
-        let gid = GlyphId::new(comp.glyph.to_u32());
-        let glyph = match loca.get_glyf(gid, glyf) {
-            Ok(Some(g)) => g,
-            _ => continue,
-        };
-
-        let (dx, dy) = match comp.anchor {
-            Anchor::Offset { x, y } => (x as f32 * scale + parent_dx, y as f32 * scale + parent_dy),
-            _ => (parent_dx, parent_dy),
-        };
-
-        match glyph {
-            Glyph::Simple(simple) => {
-                bounds[0] = bounds[0].min(simple.x_min() as f32 * scale + dx);
-                bounds[1] = bounds[1].min(simple.y_min() as f32 * scale + dy);
-                bounds[2] = bounds[2].max(simple.x_max() as f32 * scale + dx);
-                bounds[3] = bounds[3].max(simple.y_max() as f32 * scale + dy);
-            }
-            Glyph::Composite(inner) => {
-                composite_bounds(&inner, loca, glyf, scale, dx, dy, bounds);
-            }
-        }
-    }
-}
-
-/// Recursively add all simple-glyph leaf components of a composite to a path,
-/// accumulating offsets through any nesting depth.
-fn composite_to_path(
-    pb: &mut PathBuilder,
-    composite: &CompositeGlyph,
-    loca: &Loca,
-    glyf: &read_fonts::tables::glyf::Glyf,
-    scale: f32,
-    x_min: f32,
-    y_max: f32,
-    parent_dx: f32,
-    parent_dy: f32,
-    embolden: f32,
-) {
-    for comp in composite.components() {
-        let gid = GlyphId::new(comp.glyph.to_u32());
-        let glyph = match loca.get_glyf(gid, glyf) {
-            Ok(Some(g)) => g,
-            _ => continue,
-        };
-
-        let (dx, dy) = match comp.anchor {
-            Anchor::Offset { x, y } => (x as f32 * scale + parent_dx, y as f32 * scale + parent_dy),
-            _ => (parent_dx, parent_dy),
-        };
-
-        match glyph {
-            Glyph::Simple(simple) => {
-                add_simple_glyph_to_path(pb, &simple, scale, x_min, y_max, dx, dy, embolden);
-            }
-            Glyph::Composite(inner) => {
-                composite_to_path(
-                    pb, &inner, loca, glyf, scale, x_min, y_max, dx, dy, embolden,
-                );
-            }
-        }
-    }
-}
-
-fn rasterize_composite_glyph(
-    composite: &CompositeGlyph,
-    loca: &Loca,
-    glyf: &read_fonts::tables::glyf::Glyf,
-    scale: f32,
-    supersample: u32,
-) -> RasterizedGlyph {
-    let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    composite_bounds(composite, loca, glyf, scale, 0.0, 0.0, &mut bounds);
-    let [x_min_all, y_min_all, x_max_all, y_max_all] = bounds;
-
-    if x_min_all >= x_max_all || y_min_all >= y_max_all {
-        return empty_glyph();
-    }
-
-    let x_min = x_min_all.floor();
-    let y_max = y_max_all.ceil();
-    let width = (x_max_all.ceil() - x_min) as i32 + 2;
-    let height = (y_max - y_min_all.floor()) as i32 + 2;
-
-    if width <= 0 || height <= 0 {
-        return empty_glyph();
-    }
-
-    // Rasterize at supersampled resolution then downsample.
-    let ss = supersample as i32;
-    let ss_scale = scale * ss as f32;
-    let ss_w = width * ss;
-    let ss_h = height * ss;
-
-    let mut pb = PathBuilder::new();
-    composite_to_path(
-        &mut pb,
-        composite,
-        loca,
-        glyf,
-        ss_scale,
-        x_min * ss as f32,
-        y_max * ss as f32,
-        0.0,
-        0.0,
-        STEM_DARKEN_SS_PX,
-    );
-
-    let path = pb.finish();
-    let mut dt = DrawTarget::new(ss_w, ss_h);
-    dt.fill(
-        &path,
-        &Source::Solid(SolidSource::from_unpremultiplied_argb(255, 255, 255, 255)),
-        &DrawOptions::default(),
-    );
-
-    RasterizedGlyph {
-        bitmap: downsample_alpha(dt.get_data(), ss_w, ss_h, width, height, ss),
-        width: width as u32,
-        height: height as u32,
-        bearing_x: x_min as i32,
-        bearing_y: y_max as i32,
-        is_color: false,
-    }
-}
-
-fn add_simple_glyph_to_path(
-    pb: &mut PathBuilder,
-    simple: &SimpleGlyph,
-    scale: f32,
-    x_min: f32,
-    y_max: f32,
-    dx: f32,
-    dy: f32,
-    embolden: f32,
-) {
-    let points: Vec<CurvePoint> = simple.points().collect();
-    let contour_ends: Vec<usize> = simple
-        .end_pts_of_contours()
-        .iter()
-        .map(|e| e.get() as usize)
-        .collect();
-
-    let mut contour_start = 0;
-    for &contour_end in &contour_ends {
-        let contour = &points[contour_start..=contour_end];
-        add_contour_to_path_with_offset(pb, contour, scale, x_min, y_max, dx, dy, embolden);
-        contour_start = contour_end + 1;
-    }
-}
-
-fn build_path(
-    simple: &SimpleGlyph,
-    scale: f32,
-    x_min: f32,
-    y_max: f32,
-    embolden: f32,
-) -> raqote::Path {
-    let mut pb = PathBuilder::new();
-    add_simple_glyph_to_path(&mut pb, simple, scale, x_min, y_max, 0.0, 0.0, embolden);
-    pb.finish()
 }
 
 /// Stem darkening amount in supersample pixels. Each contour point is moved
@@ -508,37 +347,17 @@ fn embolden_contour(
     }
 }
 
-fn add_contour_to_path_with_offset(
+pub(crate) fn append_contour(
     pb: &mut PathBuilder,
-    contour: &[CurvePoint],
-    scale: f32,
-    x_min: f32,
-    y_max: f32,
-    dx: f32,
-    dy: f32,
+    points: impl IntoIterator<Item = (f32, f32, bool)>,
     embolden: f32,
 ) {
-    if contour.is_empty() {
-        return;
-    }
-
-    let tx = |p: &CurvePoint| -> (f32, f32) {
-        let x = p.x as f32 * scale + dx - x_min + OUTLINE_INSET_SS_PX;
-        let y = y_max - (p.y as f32 * scale + dy) + OUTLINE_INSET_SS_PX;
-        (x, y)
-    };
-
     let mut expanded: Vec<(f32, f32, bool)> = Vec::new();
-    for p in contour {
-        let (px, py) = tx(p);
-        if !expanded.is_empty() && !p.on_curve {
-            let (_, _, prev_on) = *expanded.last().unwrap();
-            if !prev_on {
-                let (lx, ly, _) = *expanded.last().unwrap();
-                expanded.push(((lx + px) / 2.0, (ly + py) / 2.0, true));
-            }
+    for (px, py, on_curve) in points {
+        if !on_curve && let Some(&(lx, ly, false)) = expanded.last() {
+            expanded.push(((lx + px) / 2.0, (ly + py) / 2.0, true));
         }
-        expanded.push((px, py, p.on_curve));
+        expanded.push((px, py, on_curve));
     }
 
     if expanded.is_empty() {

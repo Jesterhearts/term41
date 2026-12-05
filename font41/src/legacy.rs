@@ -135,7 +135,7 @@ pub fn rasterize(
         width: cell_width,
         height: cell_height,
         bearing_x: 0,
-        bearing_y: ascent_px.round() as i32,
+        bearing_y: ascent_px.floor() as i32,
         is_color: false,
     }
 }

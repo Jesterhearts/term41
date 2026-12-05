@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use harfrust::Buffer;
@@ -9,6 +10,7 @@ use icu_properties::props::BinaryProperty;
 use icu_properties::props::EmojiComponent;
 use icu_properties::props::EnumeratedProperty;
 use icu_properties::props::GeneralCategory;
+use icu_properties::props::Script as UnicodeScript;
 use log::trace;
 use log::warn;
 use smol_str::SmolStr;
@@ -234,6 +236,7 @@ fn shape_with_font_fallback(
     state: ShapeFallbackState<'_>,
 ) {
     let final_font_index = inputs.font_faces.len();
+    let runs = script_runs(inputs.row_text, inputs.col_map);
     for pass in 0..2 {
         for font_idx in 0..=final_font_index {
             if pass == 0
@@ -262,61 +265,101 @@ fn shape_with_font_fallback(
                 Err(_) => continue,
             };
 
-            let mut buffer = Buffer::new();
-            buffer.push_str(inputs.row_text);
-            buffer.guess_segment_properties();
+            for run in &runs {
+                let col_map = &inputs.col_map[run.clone()];
+                let Some((&first, &last)) = col_map.first().zip(col_map.last()) else {
+                    continue;
+                };
+                if (usize::from(first)..=usize::from(last)).all(|col| {
+                    state.has_glyph[col] || inputs.cells[col].is_empty() || inputs.cells[col] == " "
+                }) {
+                    continue;
+                }
+                let mut buffer = Buffer::new();
+                buffer.push_str(&inputs.row_text[run.clone()]);
+                buffer.guess_segment_properties();
 
-            let direction = buffer.direction();
-            let script = buffer.script();
-            let key = PlanKey {
-                font_index: font_idx,
-                direction,
-                script,
-            };
-
-            font_system.plan_cache.entry(key).or_insert_with(|| {
-                harfrust::ShapePlan::new(
-                    &loaded.shaping_font,
+                let direction = buffer.direction();
+                let script = buffer.script();
+                let key = PlanKey {
+                    font_index: font_idx,
                     direction,
                     script,
-                    buffer.language(),
-                    &[],
-                )
-            });
-            let plan = &font_system.plan_cache[&key];
+                };
 
-            let shaper = ShaperFont::new(&loaded.shaping_font);
-            if let Err(err) =
-                harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().plan(Some(plan)))
-            {
-                warn!("failed to shape row with font {font_idx}: {err}");
-                continue;
+                font_system.plan_cache.entry(key).or_insert_with(|| {
+                    harfrust::ShapePlan::new(
+                        &loaded.shaping_font,
+                        direction,
+                        script,
+                        buffer.language(),
+                        &[],
+                    )
+                });
+                let plan = &font_system.plan_cache[&key];
+
+                let shaper = ShaperFont::new(&loaded.shaping_font);
+                if let Err(err) =
+                    harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().plan(Some(plan)))
+                {
+                    warn!("failed to shape row with font {font_idx}: {err}");
+                    continue;
+                }
+
+                apply_shaped_output(
+                    font_system,
+                    ApplyShapedInputs {
+                        cells: inputs.cells,
+                        col_map,
+                        font_idx,
+                        loaded,
+                        font_ref: &font_ref,
+                        output: &buffer,
+                        preferred: inputs.preferred,
+                        wants_nerd_symbol: inputs.wants_nerd_symbol,
+                        pass,
+                    },
+                    ApplyShapedState {
+                        has_glyph: state.has_glyph,
+                        result: state.result,
+                    },
+                );
             }
-
-            apply_shaped_output(
-                font_system,
-                ApplyShapedInputs {
-                    cells: inputs.cells,
-                    col_map: inputs.col_map,
-                    font_idx,
-                    loaded,
-                    font_ref: &font_ref,
-                    output: &buffer,
-                    preferred: inputs.preferred,
-                    wants_nerd_symbol: inputs.wants_nerd_symbol,
-                    pass,
-                },
-                ApplyShapedState {
-                    has_glyph: state.has_glyph,
-                    result: state.result,
-                },
-            );
 
             if all_visible_cells_covered(inputs.cells, state.has_glyph) {
                 return;
             }
         }
     }
+}
+
+fn script_runs(
+    text: &str,
+    col_map: &[u16],
+) -> Vec<Range<usize>> {
+    let scripts = icu_properties::CodePointMapData::<UnicodeScript>::new();
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut current = None;
+    for (offset, ch) in text.char_indices() {
+        if offset != 0 && col_map[offset] == col_map[offset - 1] {
+            continue;
+        }
+        let script = scripts.get(ch);
+        if matches!(
+            script,
+            UnicodeScript::Common | UnicodeScript::Inherited | UnicodeScript::Unknown
+        ) {
+            continue;
+        }
+        if current.is_some_and(|current| current != script) {
+            ranges.push(start..offset);
+            start = offset;
+        }
+        current = Some(script);
+    }
+    ranges.push(start..text.len());
+    ranges
 }
 
 fn apply_shaped_output(
@@ -328,19 +371,26 @@ fn apply_shaped_output(
     let positions = inputs.output.glyph_positions();
     let scale = font_system.font_size / inputs.loaded.units_per_em;
 
-    for (i, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
-        let cluster = info.cluster as usize;
-        if cluster >= inputs.col_map.len() {
+    let mut starts: Vec<_> = infos.iter().map(|info| info.cluster as usize).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut next = 0;
+    for group in infos.chunk_by(|a, b| a.cluster == b.cluster) {
+        let first = next;
+        next += group.len();
+        let cluster = group[0].cluster as usize;
+        let Some(&col) = inputs.col_map.get(cluster) else {
             continue;
-        }
-        let col = inputs.col_map[cluster];
-
-        if state.has_glyph[col as usize] {
-            continue;
-        }
-
-        let glyph_id = info.glyph_id as u16;
-        if glyph_id == 0 {
+        };
+        let following = starts.partition_point(|&start| start <= cluster);
+        let end = starts
+            .get(following)
+            .copied()
+            .unwrap_or(inputs.col_map.len())
+            .min(inputs.col_map.len());
+        let max_col = inputs.col_map[end - 1];
+        let covered = &mut state.has_glyph[usize::from(col)..=usize::from(max_col)];
+        if covered.iter().any(|&has| has) {
             continue;
         }
 
@@ -359,52 +409,36 @@ fn apply_shaped_output(
             }
         }
 
-        let max_col =
-            mark_consumed_columns(cluster, i, infos, inputs.col_map, state.has_glyph, col);
-        let y_offset = pos.y_offset as f32 * scale
-            + symbol_cell_y_offset(
-                inputs.wants_nerd_symbol[col as usize],
-                inputs.font_ref,
+        let output_before = state.result.len();
+        for (info, pos) in group.iter().zip(&positions[first..next]) {
+            let glyph_id = info.glyph_id as u16;
+            if glyph_id == 0 {
+                continue;
+            }
+            let y_offset = pos.y_offset as f32 * scale
+                + symbol_cell_y_offset(
+                    inputs.wants_nerd_symbol[col as usize],
+                    inputs.font_ref,
+                    glyph_id,
+                    scale,
+                    font_system.cell_height,
+                    font_system.ascent,
+                );
+
+            state.result.push(ShapedGlyph {
                 glyph_id,
-                scale,
-                font_system.cell_height,
-                font_system.ascent,
-            );
-
-        state.result.push(ShapedGlyph {
-            glyph_id,
-            font_index: inputs.font_idx,
-            col,
-            cells_wide: glyph_cells_wide(inputs.cells, col, max_col),
-            x_offset: pos.x_offset as f32 * scale,
-            x_advance: pos.x_advance as f32 * scale,
-            y_offset,
-        });
-    }
-}
-
-fn mark_consumed_columns(
-    cluster: usize,
-    glyph_index: usize,
-    infos: &[harfrust::GlyphInfo],
-    col_map: &[u16],
-    has_glyph: &mut [bool],
-    col: u16,
-) -> u16 {
-    let end_byte = if glyph_index + 1 < infos.len() {
-        (infos[glyph_index + 1].cluster as usize).min(col_map.len())
-    } else {
-        col_map.len()
-    };
-    let mut max_col = col;
-    for byte in cluster..end_byte {
-        if byte < col_map.len() {
-            let consumed_col = col_map[byte];
-            has_glyph[consumed_col as usize] = true;
-            max_col = max_col.max(consumed_col);
+                font_index: inputs.font_idx,
+                col,
+                cells_wide: glyph_cells_wide(inputs.cells, col, max_col),
+                x_offset: pos.x_offset as f32 * scale,
+                x_advance: pos.x_advance as f32 * scale,
+                y_offset,
+            });
+        }
+        if state.result.len() != output_before {
+            covered.fill(true);
         }
     }
-    max_col
 }
 
 fn all_visible_cells_covered(
@@ -503,6 +537,13 @@ pub(crate) fn cell_centering_y_offset(
 #[cfg(test)]
 mod emoji_component_tests {
     use super::*;
+
+    #[test]
+    fn shaping_runs_split_at_a_script_change_between_cells() {
+        let row = "a \u{05D0}\u{05B0}\u{05D1}";
+        let columns = [0, 1, 2, 2, 2, 2, 3, 3];
+        assert_eq!(script_runs(row, &columns), [0..2, 2..row.len()]);
+    }
 
     #[test]
     fn orphaned_emoji_component_requires_component_and_modifier_category() {

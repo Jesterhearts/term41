@@ -26,6 +26,7 @@ mod families;
 mod legacy;
 mod loader;
 mod metrics;
+mod outline;
 mod rasterize;
 mod shape;
 mod svg;
@@ -55,6 +56,7 @@ pub struct RasterizedGlyph {
 }
 
 pub use self::drcs::Context as DrcsContext;
+pub use self::drcs::FONT_INDEX as DRCS_FONT_INDEX;
 pub use self::drcs::GLYPHS_PER_SET as DRCS_GLYPHS_PER_SET;
 pub use self::drcs::GeometryClass as DrcsGeometryClass;
 pub use self::drcs::GlyphDef as DrcsGlyphDef;

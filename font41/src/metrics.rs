@@ -29,7 +29,7 @@ pub(crate) fn font_em_metrics(
 ) -> FontEmMetrics {
     let Ok(hhea) = rf.hhea() else {
         return FontEmMetrics {
-            ascender: head.x_max() as f32,
+            ascender: head.y_max() as f32,
             descender: head.y_min() as f32,
             line_gap: 0.0,
             cell_width: head.units_per_em() as f32,

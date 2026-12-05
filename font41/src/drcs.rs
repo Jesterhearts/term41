@@ -86,6 +86,7 @@ pub fn rasterize(
     glyph_id: u16,
     cell_width: u32,
     cell_height: u32,
+    ascent: f32,
     context: Option<Context<'_>>,
 ) -> RasterizedGlyph {
     let Some(context) = context else {
@@ -132,7 +133,7 @@ pub fn rasterize(
         width: draw_w,
         height: draw_h,
         bearing_x: offset_x,
-        bearing_y: cell_height as i32 - offset_y,
+        bearing_y: ascent.floor() as i32 - offset_y,
         is_color: false,
     }
 }
@@ -154,28 +155,27 @@ fn fallback_glyph(
 ) -> Option<&GlyphDef> {
     let requested_cols = geometry_cols(requested);
     let requested_lines = geometry_lines(requested);
-    glyphs
-        .iter()
-        .filter(|((geometry, id), _)| *id == glyph_id && geometry_cols(*geometry) == requested_cols)
-        .min_by_key(|((geometry, _), _)| {
-            let candidate_lines = geometry_lines(*geometry);
-            requested_lines.abs_diff(candidate_lines)
-        })
-        .map(|(_, glyph)| glyph)
-        .or_else(|| {
-            glyphs
-                .iter()
-                .filter(|((_, id), _)| *id == glyph_id)
-                .min_by_key(|((geometry, _), _)| {
-                    let col_penalty = if geometry_cols(*geometry) == requested_cols {
-                        0
-                    } else {
-                        1000
-                    };
-                    col_penalty + requested_lines.abs_diff(geometry_lines(*geometry))
-                })
-                .map(|(_, glyph)| glyph)
-        })
+    [
+        GeometryClass::Col80Line24,
+        GeometryClass::Col80Line36,
+        GeometryClass::Col80Line48,
+        GeometryClass::Col132Line24,
+        GeometryClass::Col132Line36,
+        GeometryClass::Col132Line48,
+    ]
+    .into_iter()
+    .filter_map(|geometry| {
+        glyphs
+            .get(&(geometry, glyph_id))
+            .map(|glyph| (geometry, glyph))
+    })
+    .min_by_key(|(geometry, _)| {
+        (
+            geometry_cols(*geometry) != requested_cols,
+            requested_lines.abs_diff(geometry_lines(*geometry)),
+        )
+    })
+    .map(|(_, glyph)| glyph)
 }
 
 fn geometry_cols(geometry: GeometryClass) -> u32 {
@@ -259,7 +259,7 @@ mod tests {
             geometry: GeometryClass::Col80Line48,
             glyphs: &glyphs,
         };
-        let raster = rasterize(glyph_id, 10, 8, Some(context));
+        let raster = rasterize(glyph_id, 10, 8, 6.0, Some(context));
         assert!(raster.width > 0);
         assert!(raster.height > 0);
         assert!(raster.bitmap.iter().any(|&b| b != 0));
@@ -288,7 +288,7 @@ mod tests {
             geometry: GeometryClass::Col80Line48,
             glyphs: &glyphs,
         };
-        let raster = rasterize(glyph_id, 10, 8, Some(context));
+        let raster = rasterize(glyph_id, 10, 8, 6.0, Some(context));
         assert!(raster.bitmap.iter().any(|&b| b != 0));
     }
 }

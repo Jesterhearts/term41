@@ -19,6 +19,8 @@ use resvg::usvg;
 
 use super::RasterizedGlyph;
 
+const MAX_SVG_BYTES: usize = 1024 * 1024;
+
 /// Rasterise a glyph via the font's SVG table.
 pub fn rasterize_svg(
     font: &FontRef<'_>,
@@ -32,35 +34,45 @@ pub fn rasterize_svg(
     let decompressed = maybe_decompress(raw)?;
     let svg_bytes: &[u8] = decompressed.as_deref().unwrap_or(raw);
 
-    let opts = usvg::Options::default();
+    let opts = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            // Font SVGs are self-contained. Disallow external references and
+            // embedded image decoders, which have their own allocation rules.
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(|_, _, _| None),
+        },
+        ..usvg::Options::default()
+    };
     let tree = usvg::Tree::from_data(svg_bytes, &opts).ok()?;
 
-    let (scale, ascent_px) = font_scale(font, cell_height);
-    let pad = 2u32;
+    let scale = font_scale(font, cell_height);
+    let pad = super::rasterize::COLOR_BITMAP_PAD;
     let id = format!("glyph{}", glyph_id);
     match tree.node_by_id(&id) {
-        Some(node) => render_node(node, scale, ascent_px, cell_width, cell_height, pad),
-        None => render_tree(&tree, scale, ascent_px, cell_width, cell_height, pad),
+        Some(node) => render_node(node, scale, cell_width, cell_height, pad),
+        None => render_tree(&tree, scale, cell_width, cell_height, pad),
     }
 }
 
 /// Returns the decompressed bytes when the input is gzip, `Some(None)` when
 /// the input is a plain SVG (caller uses the original slice), and `None` on
-/// a gzip decode failure.
+/// a gzip decode failure or a document over the size limit in either form.
 fn maybe_decompress(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
     if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
         let mut out = Vec::new();
-        GzDecoder::new(bytes).read_to_end(&mut out).ok()?;
-        Some(Some(out))
+        GzDecoder::new(bytes)
+            .take((MAX_SVG_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .ok()?;
+        (out.len() <= MAX_SVG_BYTES).then_some(Some(out))
     } else {
-        Some(None)
+        (bytes.len() <= MAX_SVG_BYTES).then_some(None)
     }
 }
 
 fn render_node(
     node: &usvg::Node,
     scale: f32,
-    ascent_px: f32,
     cell_width: u32,
     cell_height: u32,
     pad: u32,
@@ -78,17 +90,19 @@ fn render_node(
         pad,
     );
 
+    if out_w.checked_mul(out_h)? > super::rasterize::MAX_GLYPH_PIXELS {
+        return None;
+    }
     let mut pixmap = Pixmap::new(out_w, out_h)?;
     let transform = Transform::from_translate(x_off, y_off).pre_scale(scale, scale);
     resvg::render_node(node, transform, &mut pixmap.as_mut());
 
-    Some(finish(pixmap, out_w, out_h, ascent_px, pad))
+    Some(finish(pixmap, out_w, out_h, pad))
 }
 
 fn render_tree(
     tree: &usvg::Tree,
     scale: f32,
-    ascent_px: f32,
     cell_width: u32,
     cell_height: u32,
     pad: u32,
@@ -104,11 +118,14 @@ fn render_tree(
         pad,
     );
 
+    if out_w.checked_mul(out_h)? > super::rasterize::MAX_GLYPH_PIXELS {
+        return None;
+    }
     let mut pixmap = Pixmap::new(out_w, out_h)?;
     let transform = Transform::from_translate(x_off, y_off).pre_scale(scale, scale);
     resvg::render(tree, transform, &mut pixmap.as_mut());
 
-    Some(finish(pixmap, out_w, out_h, ascent_px, pad))
+    Some(finish(pixmap, out_w, out_h, pad))
 }
 
 /// Cap the scale so the rendered content fits within `cell_width ×
@@ -148,8 +165,8 @@ fn layout(
 ) -> (u32, u32, f32, f32) {
     let scaled_w = (src_w * scale).round() as u32;
     let scaled_h = (src_h * scale).round() as u32;
-    let out_w = cell_width + 2 * pad;
-    let out_h = cell_height + 2 * pad;
+    let out_w = cell_width.saturating_add(2 * pad);
+    let out_h = cell_height.saturating_add(2 * pad);
     let x_off = pad as f32 + ((cell_width as f32 - scaled_w as f32) * 0.5).max(0.0);
     let y_off = pad as f32 + ((cell_height as f32 - scaled_h as f32) * 0.5).max(0.0);
     (out_w, out_h, x_off, y_off)
@@ -159,7 +176,6 @@ fn finish(
     pixmap: Pixmap,
     out_w: u32,
     out_h: u32,
-    ascent_px: f32,
     pad: u32,
 ) -> RasterizedGlyph {
     RasterizedGlyph {
@@ -167,15 +183,12 @@ fn finish(
         width: out_w,
         height: out_h,
         bearing_x: -(pad as i32),
-        // Baseline sits at pad+ascent_px below the pixmap top, so the top of
-        // the bitmap is pad+ascent_px above the baseline — matches COLR and
-        // sbix/CBDT.
-        bearing_y: (pad as f32 + ascent_px) as i32,
+        bearing_y: 0,
         is_color: true,
     }
 }
 
-/// Derive the SVG → pixel scale and the ascent (in pixels) from the emoji
+/// Derive the SVG-to-pixel scale from the emoji
 /// font's horizontal metrics. The OpenType SVG coord system is the font's
 /// unit-per-em box, so fitting `ascender + |descender|` units into the cell
 /// height lines the glyph up with surrounding text — same policy as the COLR
@@ -183,13 +196,12 @@ fn finish(
 fn font_scale(
     font: &FontRef<'_>,
     cell_height: u32,
-) -> (f32, f32) {
+) -> f32 {
     let Ok(hhea) = font.hhea() else {
-        return (1.0, cell_height as f32);
+        return 1.0;
     };
     let ascent_units = hhea.ascender().to_i16() as f32;
     let descent_units = -hhea.descender().to_i16() as f32;
     let line_h = (ascent_units + descent_units).max(1.0);
-    let scale = cell_height as f32 / line_h;
-    (scale, ascent_units * scale)
+    cell_height as f32 / line_h
 }
