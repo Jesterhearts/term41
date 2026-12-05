@@ -181,7 +181,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   add-zsh-hook preexec __term41_preexec
 
   if [[ ${PROMPT:-} != *']133;B'* ]]; then
-    PROMPT="${PROMPT:-}%{\e]133;B\a%}"
+    PROMPT="${PROMPT-%m%# }%{\e]133;B\a%}"
   fi
 fi
 "#;
@@ -345,15 +345,6 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         "$term41PromptText`e]133;B`a"
     }
 
-    if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
-        Set-PSReadLineOption -AddToHistoryHandler {
-            param([string] $line)
-            if (-not [string]::IsNullOrWhiteSpace($line)) {
-                __term41EmitCommandStart
-            }
-            return $true
-        }
-    }
 }
 "#;
 
@@ -407,11 +398,16 @@ pub struct HookedCommand {
 pub struct InstalledHooks {
     command: HookedCommand,
     temp_dir: Option<PathBuf>,
+    prompt_token: Option<String>,
 }
 
 impl InstalledHooks {
     pub fn command(&self) -> &HookedCommand {
         &self.command
+    }
+
+    pub fn prompt_token(&self) -> Option<&str> {
+        self.prompt_token.as_deref()
     }
 }
 
@@ -488,6 +484,13 @@ pub fn install_current_shell_hooks() -> Result<Option<InstalledHooks>, HookInsta
 pub fn install_shell_hooks(
     detection: ShellDetection
 ) -> Result<Option<InstalledHooks>, HookInstallError> {
+    install_shell_hooks_with_zdotdir(detection, std::env::var_os("ZDOTDIR").as_deref())
+}
+
+pub fn install_shell_hooks_with_zdotdir(
+    detection: ShellDetection,
+    original_zdotdir: Option<&OsStr>,
+) -> Result<Option<InstalledHooks>, HookInstallError> {
     let (shell, path) = match detection {
         ShellDetection::Supported { shell, path } => (shell, path),
         ShellDetection::Unsupported { name, .. } => {
@@ -519,15 +522,42 @@ pub fn install_shell_hooks(
                     env: Vec::new(),
                 },
                 temp_dir: None,
+                prompt_token: None,
             }));
         }
     };
     let temp_dir = create_temp_dir()?;
-    let command = installer(&temp_dir, path)?;
-    Ok(Some(InstalledHooks {
-        command,
+    let mut hooks = InstalledHooks {
+        command: HookedCommand {
+            program: path,
+            args: Vec::new(),
+            env: Vec::new(),
+        },
         temp_dir: Some(temp_dir),
-    }))
+        prompt_token: None,
+    };
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
+    use std::fmt::Write;
+    let mut token = String::with_capacity(secret.len() * 2);
+    for byte in secret {
+        write!(&mut token, "{byte:02x}").expect("writing to a String");
+    }
+    hooks.command = installer(
+        hooks.temp_dir.as_deref().unwrap(),
+        hooks.command.program.clone(),
+        &token,
+    )?;
+    if shell == Shell::Zsh
+        && let Some(original) = original_zdotdir
+    {
+        hooks.command.env.push((
+            OsString::from("__TERM41_ORIGINAL_ZDOTDIR"),
+            original.to_owned(),
+        ));
+    }
+    hooks.prompt_token = Some(token);
+    Ok(Some(hooks))
 }
 
 fn current_shell_path() -> Option<OsString> {
@@ -546,7 +576,13 @@ fn create_temp_dir() -> io::Result<PathBuf> {
     for _ in 0..100 {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("term41-hooks-{pid}-{id}"));
-        match fs::create_dir(&path) {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -561,16 +597,24 @@ fn create_temp_dir() -> io::Result<PathBuf> {
 fn install_bash_hooks(
     temp_dir: &Path,
     shell_path: OsString,
+    prompt_token: &str,
 ) -> io::Result<HookedCommand> {
-    let hook_path = write_hook(temp_dir, "term41.bash", BASH_HOOK)?;
+    let hook_path = write_hook(temp_dir, "term41.bash", BASH_HOOK, prompt_token)?;
     let rc_path = temp_dir.join("bashrc");
     fs::write(
         &rc_path,
         format!(
-            r#"if [ -r "$HOME/.bashrc" ]; then
-  . "$HOME/.bashrc"
+            r#"if [ -r /etc/profile ]; then
+  . /etc/profile
 fi
-. "{}"
+for __term41_profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+  if [ -r "$__term41_profile" ]; then
+    . "$__term41_profile"
+    break
+  fi
+done
+unset __term41_profile
+. {}
 "#,
             shell_quote(&hook_path)
         ),
@@ -589,30 +633,53 @@ fi
 fn install_zsh_hooks(
     temp_dir: &Path,
     shell_path: OsString,
+    prompt_token: &str,
 ) -> io::Result<HookedCommand> {
-    let hook_path = write_hook(temp_dir, "term41.zsh", ZSH_HOOK)?;
+    let hook_path = write_hook(temp_dir, "term41.zsh", ZSH_HOOK, prompt_token)?;
     fs::write(
         temp_dir.join(".zshenv"),
-        r#"if [[ -r "$HOME/.zshenv" ]]; then
-  source "$HOME/.zshenv"
-fi
+        r#"__term41_zdot_wrapper=$ZDOTDIR
+__term41_user_zdot_set=${+__TERM41_ORIGINAL_ZDOTDIR}
+__term41_user_zdot=${__TERM41_ORIGINAL_ZDOTDIR-}
+unset __TERM41_ORIGINAL_ZDOTDIR
+
+__term41_restore_zdotdir() {
+  if (( __term41_user_zdot_set )); then
+    ZDOTDIR=$__term41_user_zdot
+  else
+    unset ZDOTDIR
+  fi
+}
+
+__term41_source_zdotfile() {
+  local rc=$1
+  __term41_restore_zdotdir
+  if [[ -r "${ZDOTDIR:-$HOME}/$rc" ]]; then
+    source "${ZDOTDIR:-$HOME}/$rc"
+  fi
+  __term41_user_zdot_set=${+ZDOTDIR}
+  __term41_user_zdot=${ZDOTDIR-}
+  ZDOTDIR=$__term41_zdot_wrapper
+}
+
+__term41_source_zdotfile .zshenv
 "#,
     )?;
     fs::write(
         temp_dir.join(".zprofile"),
-        r#"if [[ -r "$HOME/.zprofile" ]]; then
-  source "$HOME/.zprofile"
-fi
-"#,
+        "__term41_source_zdotfile .zprofile\n",
     )?;
     fs::write(
         temp_dir.join(".zshrc"),
         format!(
-            r#"if [[ -r "$HOME/.zshrc" ]]; then
-  source "$HOME/.zshrc"
+            r#"if [[ $HISTFILE == "$__term41_zdot_wrapper/"* ]]; then
+  HISTFILE="${{__term41_user_zdot:-$HOME}}/${{HISTFILE#"$__term41_zdot_wrapper/"}}"
 fi
-source "{}"
-unset ZDOTDIR
+__term41_source_zdotfile .zshrc
+__term41_restore_zdotdir
+source {}
+unfunction __term41_restore_zdotdir __term41_source_zdotfile
+unset __term41_zdot_wrapper __term41_user_zdot_set __term41_user_zdot
 "#,
             shell_quote(&hook_path)
         ),
@@ -627,8 +694,9 @@ unset ZDOTDIR
 fn install_fish_hooks(
     temp_dir: &Path,
     shell_path: OsString,
+    prompt_token: &str,
 ) -> io::Result<HookedCommand> {
-    let hook_path = write_hook(temp_dir, "term41.fish", FISH_HOOK)?;
+    let hook_path = write_hook(temp_dir, "term41.fish", FISH_HOOK, prompt_token)?;
     Ok(HookedCommand {
         program: shell_path,
         args: vec![
@@ -642,8 +710,9 @@ fn install_fish_hooks(
 fn install_powershell_hooks(
     temp_dir: &Path,
     shell_path: OsString,
+    prompt_token: &str,
 ) -> io::Result<HookedCommand> {
-    let hook_path = write_hook(temp_dir, "term41.ps1", POWERSHELL_HOOK)?;
+    let hook_path = write_hook(temp_dir, "term41.ps1", POWERSHELL_HOOK, prompt_token)?;
     Ok(HookedCommand {
         program: shell_path,
         args: vec![
@@ -660,14 +729,18 @@ fn write_hook(
     temp_dir: &Path,
     name: &str,
     contents: &str,
+    prompt_token: &str,
 ) -> io::Result<PathBuf> {
     let path = temp_dir.join(name);
-    fs::write(&path, contents.trim_start())?;
+    let contents = contents
+        .trim_start()
+        .replace("133;B", &format!("133;B;term41={prompt_token}"));
+    fs::write(&path, contents)?;
     Ok(path)
 }
 
 fn shell_quote(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', r#"'\''"#)
+    format!("'{}'", path.to_string_lossy().replace('\'', r#"'\''"#))
 }
 
 fn fish_quote(path: &Path) -> String {
@@ -750,7 +823,8 @@ mod tests {
         assert_eq!(installed.command.program, OsString::from("/bin/bash"));
         assert_eq!(installed.command.args[0], OsString::from("--rcfile"));
         let rc = fs::read_to_string(&installed.command.args[1]).unwrap();
-        assert!(rc.contains(".bashrc"));
+        assert!(rc.contains("/etc/profile"));
+        assert!(rc.contains(".bash_profile"));
         assert!(rc.contains("term41.bash"));
     }
 
@@ -861,8 +935,8 @@ mod tests {
     }
 
     #[test]
-    fn powershell_history_handler_uses_guarded_command_start() {
-        assert!(POWERSHELL_HOOK.contains("Set-PSReadLineOption -AddToHistoryHandler"));
+    fn powershell_preserves_the_users_history_handler() {
+        assert!(!POWERSHELL_HOOK.contains("-AddToHistoryHandler"));
         assert!(POWERSHELL_HOOK.contains("__term41EmitCommandStart"));
         assert!(!POWERSHELL_HOOK.contains(
             r#"[Console]::Write("`e]133;C`a")

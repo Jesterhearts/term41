@@ -18,9 +18,10 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
+use std::time::Duration;
 
 use cueue::cueue;
-use portable_pty::ChildKiller;
+use portable_pty::Child;
 use portable_pty::CommandBuilder;
 use portable_pty::MasterPty;
 use portable_pty::PtySize;
@@ -36,6 +37,8 @@ pub const MAX_READ_CHUNK: usize = 64 * 1024;
 // output during huge bursts like `cat bigfile`.
 /// Maximum bytes buffered between the PTY pump thread and terminal thread.
 pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
+const MAX_QUEUED_INPUT: usize = 1024 * 1024;
+const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Read half of a PTY connection. Owns the cueue ring-buffer consumer and the
 /// coalesce flag shared with the pump thread. Lives on the terminal thread so
@@ -92,14 +95,16 @@ impl Drop for PtyReader {
 /// child killer (for cleanup). Lives on the render thread.
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
-    child_killer: Box<dyn ChildKiller>,
+    stop_child: Arc<AtomicBool>,
+    child_watcher: Thread,
     _hooks: Option<hooks41::InstalledHooks>,
 }
 
-/// Input half of a PTY connection. Lives on the window thread so user input
-/// can be forwarded to the child process without cross-thread locking.
+/// Producer for the bounded PTY input queue.
 pub struct PtyWriter {
-    writer: Box<dyn Write + Send>,
+    tx: cueue::Writer<u8>,
+    pump: Thread,
+    stop: Arc<AtomicBool>,
 }
 
 impl Pty {
@@ -162,24 +167,34 @@ impl Pty {
             cmd.cwd(dir);
         }
 
-        let mut child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
+        #[cfg(unix)]
+        let (reader, writer) = unix_master_io(pair.master.as_ref())?;
+        #[cfg(not(unix))]
+        let (reader, writer) = (
+            pair.master.try_clone_reader().map_err(io::Error::other)?,
+            pair.master.take_writer().map_err(io::Error::other)?,
+        );
+        let (read_tx, rx) = cueue(MAX_BUFFER)?;
+        let pty_writer = PtyWriter::spawn(writer)?;
+
+        let child = ChildGuard {
+            child: pair.slave.spawn_command(cmd).map_err(io::Error::other)?,
+            reaped: false,
+        };
         // Drop our handle on the slave so the child is the only side keeping
         // it open; that way closing the master at shutdown delivers SIGHUP
         // (or the ConPTY equivalent) cleanly.
         drop(pair.slave);
 
-        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(io::Error::other)?;
         #[cfg(unix)]
         debug!(
             "Spawned child with PID {:?}, PTY master fd {:?}.",
-            child.process_id(),
+            child.child.process_id(),
             pair.master.as_raw_fd(),
         );
         #[cfg(not(unix))]
-        debug!("Spawned child with PID {:?}.", child.process_id());
+        debug!("Spawned child with PID {:?}.", child.child.process_id());
 
-        let (read_tx, rx) = cueue(MAX_BUFFER)?;
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
         let pump_pending_read = pending_read.clone();
@@ -207,22 +222,26 @@ impl Pty {
             pending_read,
         };
 
-        let child_killer = child.clone_killer();
-        thread::Builder::new()
+        let stop_child = Arc::new(AtomicBool::new(false));
+        let stop = stop_child.clone();
+        let child_watcher = thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
-                let _ = child.wait();
+                watch_child(child, &stop);
                 child_exited(tab_id);
             })
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+            .thread()
+            .clone();
 
         Ok((
             Self {
                 master: pair.master,
-                child_killer,
+                stop_child,
+                child_watcher,
                 _hooks: hooks,
             },
-            PtyWriter { writer },
+            pty_writer,
             pty_reader,
         ))
     }
@@ -238,6 +257,12 @@ impl Pty {
         let _ = self
             .master
             .resize(pty_size(cols, rows, cell_width, cell_height));
+    }
+
+    pub fn shell_prompt_token(&self) -> Option<&str> {
+        self._hooks
+            .as_ref()
+            .and_then(hooks41::InstalledHooks::prompt_token)
     }
 }
 
@@ -287,8 +312,13 @@ fn shell_command(
             ),
             None => hooks41::detect_current_shell(),
         };
-        hooks41::install_shell_hooks(detection)
-            .map_err(|error| io::Error::other(error.to_string()))?
+        match hooks41::install_shell_hooks_with_zdotdir(detection, builder.get_env("ZDOTDIR")) {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                warn!("{error}; starting the shell without hooks");
+                None
+            }
+        }
     } else {
         None
     };
@@ -314,26 +344,229 @@ fn command_builder(argv: Vec<String>) -> CommandBuilder {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        let e = self.child_killer.kill();
-        if e.is_err() {
-            error!("Failed to kill child process: {:?}", e);
+        self.stop_child.store(true, Ordering::Release);
+        self.child_watcher.unpark();
+    }
+}
+
+struct ChildGuard {
+    child: Box<dyn Child + Send + Sync>,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn try_wait(&mut self) -> io::Result<bool> {
+        self.reaped = self.child.try_wait()?.is_some();
+        Ok(self.reaped)
+    }
+
+    #[cfg(unix)]
+    fn signal(
+        &self,
+        signal: i32,
+    ) {
+        let Some(pid) = self
+            .child
+            .process_id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1)
+        else {
+            return;
+        };
+        // SAFETY: portable-pty starts the child as a session leader. This
+        // guard still owns the right to wait, so the PID cannot be reused.
+        // If the original group does not exist, signal the leader directly.
+        unsafe {
+            if libc::kill(-pid, signal) == -1 {
+                libc::kill(pid, signal);
+            }
         }
     }
 }
 
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        self.signal(libc::SIGKILL);
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn watch_child(
+    mut child: ChildGuard,
+    stop: &AtomicBool,
+) {
+    let poll_interval = Duration::from_millis(50);
+    loop {
+        match child.try_wait() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                // An external SIGCHLD handler can already have reaped the
+                // child. Do not signal after losing ownership of its PID.
+                child.reaped = true;
+                debug!("Could not wait for PTY child: {error}");
+                return;
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            #[cfg(unix)]
+            child.signal(libc::SIGHUP);
+            #[cfg(not(unix))]
+            let _ = child.child.kill();
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(true) => return,
+                    Ok(false) => thread::park_timeout(poll_interval),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        child.reaped = true;
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        thread::park_timeout(poll_interval);
+    }
+}
+
 impl PtyWriter {
-    /// Write bytes to the PTY (sends input to the shell).
+    fn spawn(writer: impl Write + Send + 'static) -> io::Result<Self> {
+        let (tx, rx) = cueue(MAX_QUEUED_INPUT)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker = thread::Builder::new()
+            .name("pty-writer".into())
+            .spawn(move || pump_writer(writer, rx, worker_stop))?;
+        Ok(Self {
+            tx,
+            stop,
+            pump: worker.thread().clone(),
+        })
+    }
+
+    /// Queue one complete input message without waiting for the child to read.
     pub fn write(
         &mut self,
         data: &[u8],
     ) -> io::Result<()> {
-        self.writer.write_all(data)
+        if self.tx.is_abandoned() {
+            debug!("Discarding PTY input: writer is closed");
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let chunk = self.tx.write_chunk();
+        let Some(destination) = chunk.get_mut(..data.len()) else {
+            debug!(
+                "Discarding {} bytes of PTY input: queue is full",
+                data.len()
+            );
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        destination.copy_from_slice(data);
+        self.tx.commit(data.len());
+        self.pump.unpark();
+        Ok(())
+    }
+}
+
+impl Drop for PtyWriter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.pump.unpark();
+    }
+}
+
+fn pump_writer(
+    mut writer: impl Write,
+    mut rx: cueue::Reader<u8>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let chunk = rx.limited_read_chunk(MAX_READ_CHUNK as u64);
+        if chunk.is_empty() {
+            thread::park();
+            continue;
+        }
+        match writer.write(chunk) {
+            Ok(0) => break,
+            Ok(written) => {
+                rx.limited_read_chunk(written as u64);
+                rx.commit();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::park_timeout(IO_RETRY_INTERVAL);
+            }
+            Err(error) => {
+                debug!("PTY write failed: {error}");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_master_io(
+    master: &dyn MasterPty
+) -> io::Result<(impl Read + Send + 'static, std::fs::File)> {
+    use std::os::fd::BorrowedFd;
+
+    let fd = master.as_raw_fd().ok_or(io::ErrorKind::Unsupported)?;
+    // SAFETY: master owns the descriptor for the duration of this borrow.
+    let reader = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+    let writer = reader.try_clone()?;
+    // SAFETY: fd is a live descriptor and both fcntl commands take integer
+    // arguments.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is live and F_SETFL accepts the integer file status flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((PolledReader(reader), writer))
+}
+
+#[cfg(unix)]
+struct PolledReader(std::fs::File);
+
+#[cfg(unix)]
+impl Read for PolledReader {
+    fn read(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        let mut ready = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Bound the wait so dropping the reader stops the worker even when the
+        // peer keeps the slave open.
+        // SAFETY: The poll array contains one entry and its descriptor is live.
+        let result = unsafe { libc::poll(&mut ready, 1, 100) };
+        match result {
+            0 => Err(io::ErrorKind::WouldBlock.into()),
+            -1 => Err(io::Error::last_os_error()),
+            _ => self.0.read(buf),
+        }
     }
 }
 
 fn pump_reader(
     start_time: std::time::Instant,
-    mut reader: Box<dyn Read + Send>,
+    mut reader: impl Read,
     mut tx: cueue::Writer<u8>,
     consumer_thread: Arc<OnceLock<Thread>>,
     pending_read: Arc<AtomicBool>,
@@ -346,7 +579,14 @@ fn pump_reader(
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
         let mut remaining = &buf[..n];
@@ -389,6 +629,57 @@ mod tests {
     use super::*;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn writer_keeps_messages_in_order_across_partial_writes() {
+        struct PartialWriter(mpsc::Sender<u8>);
+        impl Write for PartialWriter {
+            fn write(
+                &mut self,
+                data: &[u8],
+            ) -> io::Result<usize> {
+                self.0.send(data[0]).unwrap();
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (send, received) = mpsc::channel();
+        let mut writer = PtyWriter::spawn(PartialWriter(send)).unwrap();
+        writer.write(b"abc").unwrap();
+        writer.write(b"def").unwrap();
+        for expected in b"abcdef" {
+            assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn full_writer_queue_rejects_whole_messages() {
+        struct BackpressuredWriter;
+        impl Write for BackpressuredWriter {
+            fn write(
+                &mut self,
+                _: &[u8],
+            ) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = PtyWriter::spawn(BackpressuredWriter).unwrap();
+        writer.write(&vec![0; MAX_QUEUED_INPUT - 1]).unwrap();
+        assert_eq!(
+            writer.write(b"ab").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.write(b"c").unwrap();
+    }
 
     #[test]
     fn default_shell_without_hooks_uses_portable_default_program() {
