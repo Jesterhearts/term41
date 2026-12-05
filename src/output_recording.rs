@@ -4,6 +4,8 @@ use std::io::BufWriter;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use time::OffsetDateTime;
@@ -12,6 +14,8 @@ use time::macros::format_description;
 
 static RECORDING_FILENAME_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]-[minute]-[second].[subsecond digits:3]");
+const MAX_RECORDING_BYTES: usize = 128 * 1024 * 1024;
+static NEXT_RECORDING: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
@@ -25,6 +29,7 @@ struct RecorderState {
 struct ActiveRecorder {
     path: PathBuf,
     file: BufWriter<File>,
+    remaining: usize,
 }
 
 impl RecorderControl {
@@ -45,11 +50,29 @@ impl RecorderControl {
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("recording path has no parent"))?;
-        std::fs::create_dir_all(parent)?;
-        let file = File::options().create_new(true).write(true).open(&path)?;
+        let mut directory = std::fs::DirBuilder::new();
+        directory.recursive(true);
+        let mut file = File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::PermissionsExt;
+            directory.mode(0o700);
+            file.mode(0o600);
+            directory.create(parent)?;
+            let mode = parent.symlink_metadata()?.permissions().mode();
+            if mode & 0o077 != 0 || !parent.symlink_metadata()?.is_dir() {
+                return Err(io::Error::other("recordings directory must be private"));
+            }
+        }
+        #[cfg(not(unix))]
+        directory.create(parent)?;
+        let file = file.create_new(true).write(true).open(&path)?;
         self.state.lock().active = Some(ActiveRecorder {
             path,
             file: BufWriter::new(file),
+            remaining: MAX_RECORDING_BYTES,
         });
         Ok(())
     }
@@ -71,17 +94,40 @@ impl RecorderControl {
         let Some(active) = state.active.as_mut() else {
             return;
         };
-        if let Err(e) = active.file.write_all(bytes) {
+        let len = bytes.len().min(active.remaining);
+        if let Err(e) = active.file.write_all(&bytes[..len]) {
             warn!("failed to write recording {}: {e}", active.path.display());
+            state.active = None;
+            return;
+        }
+        active.remaining -= len;
+        if active.remaining == 0 {
+            if let Err(error) = active.file.flush() {
+                warn!(
+                    "failed to flush recording {}: {error}",
+                    active.path.display()
+                );
+            }
+            warn!(
+                "recording {} stopped at its size limit",
+                active.path.display()
+            );
             state.active = None;
         }
     }
 }
 
-pub(crate) fn next_recording_path() -> PathBuf {
+pub(crate) fn next_recording_path() -> Option<PathBuf> {
     let ts = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let stamp = ts
         .format(RECORDING_FILENAME_FORMAT)
         .expect("static recording timestamp format must be valid");
-    PathBuf::from("/tmp/term41").join(format!("{stamp}.rec"))
+    let id = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    Some(
+        dirs::cache_dir()?
+            .join("term41")
+            .join("recordings")
+            .join(format!("{stamp}-{pid}-{id}.rec")),
+    )
 }

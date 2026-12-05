@@ -874,8 +874,10 @@ pub(crate) fn run_local_action(
                 if let Some(path) = target.recorder.stop() {
                     show_recording_completed_popup(host, path);
                 }
+            } else if let Some(path) = next_recording_path() {
+                show_recording_start_popup(host, path);
             } else {
-                show_recording_start_popup(host, next_recording_path());
+                show_toast(host, "No cache directory is available for the recording");
             }
             true
         }
