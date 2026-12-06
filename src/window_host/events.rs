@@ -568,7 +568,11 @@ pub(crate) fn activate_input_tab(
     }
     if let Some(tab_id) = tab_id {
         sync_tab_visibility(&host.input, tab_id);
-        request_window_size_for_tab(host, tab_id);
+        // The renderer reaffirms the active tab at startup. Fitting its grid
+        // again would drop any pixels left over after fitting whole cells.
+        if previous != Some(tab_id) {
+            request_window_size_for_tab(host, tab_id);
+        }
     }
     refresh_command_editor_view(host);
 }
