@@ -1244,7 +1244,8 @@ fn append_string(
         return;
     }
     if bytes.len() > MAX_OSC_LEN - buffer.len() {
-        *buffer = Vec::new();
+        // An oversized payload can leave tens of MiB allocated in the parser.
+        drop(std::mem::take(buffer));
         *overflow = true;
     } else {
         buffer.extend_from_slice(bytes);
