@@ -91,6 +91,9 @@ impl WindowHost {
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
             TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
             TabMessage::RecordingReady(result) => super::finish_recording_start(self, id, result),
+            TabMessage::RecordingFinished(result) => {
+                super::recording::finish_recording(self, result)
+            }
             TabMessage::LocalPasteReady {
                 requested_at,
                 target,
@@ -316,6 +319,13 @@ impl WindowHost {
                 self.command.catalog_updated = Some(Instant::now());
                 self.command.catalog_loading = false;
                 refresh_command_editor_view(self);
+            }
+            WindowMessage::PathCompletionLoaded {
+                tab_id,
+                generation,
+                result,
+            } => {
+                super::finish_path_completion(self, tab_id, generation, result);
             }
             WindowMessage::SetActiveInputTab(tab_id) => {
                 activate_input_tab(self, tab_id);

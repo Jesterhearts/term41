@@ -515,6 +515,8 @@ impl RenderHost {
     fn drain_child_exit_notifications(&mut self) {
         while let Some(tab) = self.tabs.iter().find(|tab| {
             tab.route.exited.load(Ordering::Acquire)
+                && (tab.route.output_drained.load(Ordering::Acquire)
+                    || tab.terminal_thread.has_failed())
                 && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
         }) {
             self.handle_child_exited(tab.id);
@@ -984,7 +986,8 @@ impl RenderHost {
         ) {
             Ok(session) => session,
             Err(e) => {
-                warn!("failed to spawn new tab: {e}");
+                self.proxy
+                    .send_event(WindowMessage::ShowToast(format!("Could not open tab: {e}")));
                 return;
             }
         };
@@ -1075,15 +1078,12 @@ impl RenderHost {
         let cfg = config();
 
         for tab in &mut self.tabs {
-            let mut terminal = tab.terminal.lock();
-            terminal.apply_settings(settings::RuntimeSettings::from(&cfg));
-            crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+            grid::apply_tab_settings(tab, settings::RuntimeSettings::from(&cfg));
         }
         self.config.keybindings = cfg.keybindings;
         self.sync_input_state();
         self.config.bell = cfg.bell;
         self.config.scrollback_lines = cfg.scrollback_lines;
-        let status_line_changed = cfg.status_line != self.config.status_line;
         self.config.status_line = cfg.status_line;
         self.config.palette = cfg.palette.clone();
         self.config.feature_permissions = cfg.feature_permissions.clone();
@@ -1142,9 +1142,6 @@ impl RenderHost {
         }
         if new_tab_text_changed {
             self.config.new_tab_text = cfg.new_tab_text;
-        }
-        if status_line_changed {
-            self.recalculate_grid_size();
         }
         self.sync_software_layout();
         if (cfg.opacity - self.config.opacity).abs() > f32::EPSILON {

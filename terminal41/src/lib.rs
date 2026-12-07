@@ -177,6 +177,22 @@ mod terminal_effects_tests {
         );
         assert!(term.effects.input_context_changed);
     }
+
+    #[test]
+    fn working_directory_marks_input_context_changed_without_a_new_prompt() {
+        let mut term = TestTerm::new_80x24();
+        #[cfg(unix)]
+        let report = b"\x1b]1337;CurrentDir=/tmp/completion\x07";
+        #[cfg(windows)]
+        let report = b"\x1b]1337;CurrentDir=C:\\completion\x07";
+
+        term.process(report);
+        assert!(term.effects.input_context_changed);
+        assert!(term.metadata.current_directory.is_some());
+        term.effects.input_context_changed = false;
+        term.process(report);
+        assert!(!term.effects.input_context_changed);
+    }
 }
 
 #[cfg(test)]

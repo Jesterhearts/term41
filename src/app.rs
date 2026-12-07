@@ -138,14 +138,14 @@ struct AppHost {
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
-    initial_command: Option<Option<Vec<OsString>>>,
+    initial_launch: Option<Launch>,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     exit_status: ExitCode,
 }
 
 pub(crate) fn run(
-    command: Option<Vec<OsString>>,
+    launch: Launch,
     start_time: Instant,
     master: &Master,
 ) -> io::Result<ExitCode> {
@@ -182,7 +182,7 @@ pub(crate) fn run(
         wayland_lock_keys: None,
         next_window_generation: 0,
         last_focused: None,
-        initial_command: Some(command),
+        initial_launch: Some(launch),
         start_time,
         history_writer: Rc::new(RefCell::new(None)),
         exit_status: ExitCode::SUCCESS,
@@ -200,6 +200,16 @@ impl AppHost {
         environment: Option<LaunchEnvironment>,
         start_time: Instant,
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
+        if matches!(&start, WindowStart::Session(_))
+            && let Some(dir) = &cwd
+            && !dir.is_dir()
+        {
+            return Err(io::Error::other(format!(
+                "Working directory is unavailable: {}",
+                dir.display()
+            ))
+            .into());
+        }
         let config = config41::config();
         let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
             FontSystem::new(
@@ -306,6 +316,7 @@ impl AppHost {
                 launch_environment: environment.clone(),
             },
             command: CommandRuntime {
+                path_completions: Default::default(),
                 catalog: CommandCatalog::default(),
                 catalog_updated: None,
                 catalog_loading: false,
@@ -417,15 +428,15 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event_loop: &ActiveEventLoop,
     ) {
         #[cfg(target_os = "linux")]
-        if self.initial_command.is_some() {
+        if self.initial_launch.is_some() {
             self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
             self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
         }
-        if let Some(command) = self.initial_command.take()
+        if let Some(launch) = self.initial_launch.take()
             && let Err(error) = self.open_window(
                 event_loop,
-                None,
-                WindowStart::Session(command),
+                launch.cwd.map(PathBuf::from),
+                WindowStart::Session(launch.command),
                 None,
                 self.start_time,
             )
@@ -514,18 +525,6 @@ impl ApplicationHandler<AppEvent> for AppHost {
         match event {
             AppEvent::Launch(id, launch) => {
                 let cwd = launch.cwd.map(PathBuf::from);
-                if let Some(dir) = &cwd
-                    && !dir.is_dir()
-                {
-                    self.server.complete(
-                        id,
-                        LaunchReply::Failed(format!(
-                            "Working directory is unavailable: {}",
-                            dir.display()
-                        )),
-                    );
-                    return;
-                }
                 #[cfg(windows)]
                 let cwd = cwd.or_else(|| {
                     launch
@@ -573,8 +572,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 };
                 match message {
                     WindowMessage::OpenWindow(cwd) => {
-                        let cwd = cwd.filter(|dir| dir.is_dir());
                         let environment = host.input.launch_environment.clone();
+                        let proxy = host.render.event_proxy.clone();
                         if let Err(error) = self.open_window(
                             event_loop,
                             cwd,
@@ -582,7 +581,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                             environment,
                             Instant::now(),
                         ) {
-                            warn!("failed to open new window: {error}");
+                            proxy.send_event(WindowMessage::ShowToast(format!(
+                                "Could not open window: {error}"
+                            )));
                         }
                     }
                     WindowMessage::MoveTab(tab, destination) => {
@@ -614,6 +615,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     .find(|host| host.input.endpoints.contains_key(&id))
                 {
                     host.handle_tab_message(id, message);
+                } else if let TabMessage::RecordingFinished(result) = message {
+                    let message = crate::window_host::recording_result_message(&result);
+                    if matches!(result.end, crate::output_recording::RecordingEnd::Complete) {
+                        info!("{message}");
+                    } else {
+                        warn!(target: "term41::user_notification", "{message}");
+                    }
                 }
             }
             AppEvent::ConfigChanged => {
@@ -652,8 +660,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(keyboard) = &mut self.wayland_lock_keys {
             keyboard.dispatch();
         }
-        if self.initial_command.is_none()
+        if self.initial_launch.is_none()
             && self.running_renderers.is_empty()
+            && !crate::output_recording::recordings_in_progress()
             && self.server.close_if_idle()
         {
             event_loop.exit();

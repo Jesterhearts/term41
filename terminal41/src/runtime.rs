@@ -29,15 +29,20 @@ pub(crate) fn run_terminal_thread(
     snapshot_ready: &(dyn Fn() + Send + Sync),
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
+    output_drained: Box<dyn FnOnce(bool) + Send>,
 ) {
+    let consumer_started = std::time::Instant::now();
     let mut processor = TerminalProcessor::new();
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = 0;
     let mut offset = 0;
+    let mut output_drained = Some(output_drained);
+    let mut drain_timed_out = false;
 
     loop {
         pty_reader.clear_pending();
         let mut hit_budget = false;
+        let mut drained = false;
         let mut batch_effects = TerminalEffects::default();
         let mut budget = BatchBudget {
             start: std::time::Instant::now(),
@@ -45,9 +50,20 @@ pub(crate) fn run_terminal_thread(
         };
         loop {
             if offset == read && !processor.has_pending_work() {
+                let ended = pty_reader.output_ended();
+                if output_drained.is_some()
+                    && !ended
+                    && pty_reader
+                        .drain_deadline(consumer_started)
+                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    pty_reader.stop_reading();
+                    drain_timed_out = true;
+                }
                 read = pty_reader.read(&mut buf);
                 offset = 0;
                 if read == 0 {
+                    drained = ended || drain_timed_out;
                     break;
                 }
                 trace!("Read {read} bytes from PTY");
@@ -78,7 +94,7 @@ pub(crate) fn run_terminal_thread(
         }
 
         let mut host_effects = TerminalEffects::default();
-        let wake_deadline = {
+        let (wake_deadline, search_pending) = {
             let mut terminal = terminal.lock();
             let synchronize_start = terminal
                 .modes
@@ -87,28 +103,35 @@ pub(crate) fn run_terminal_thread(
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
             // Host changes can wake the thread without any new PTY output.
             drain_host_reports(&mut terminal, &mut host_effects.host_bytes);
-            synchronize_start
+            let deadline = synchronize_start
                 .map(|start| start + SYNCHRONIZED_UPDATE_TIMEOUT)
                 .into_iter()
                 .chain(terminal.pending_clipboard_read.deadline())
-                .min()
+                .min();
+            (deadline, terminal.search.scan_pending())
         };
         if !host_effects.is_empty() {
             deliver_effects(host_effects);
         }
 
         snapshot_ready();
+        if drained && let Some(notify) = output_drained.take() {
+            notify(drain_timed_out);
+        }
 
         if stop.load(Ordering::Acquire) {
             break;
         }
 
-        if hit_budget {
+        if hit_budget || search_pending {
             std::thread::yield_now();
             continue;
         }
 
-        if let Some(deadline) = wake_deadline {
+        let drain_deadline = output_drained
+            .as_ref()
+            .and_then(|_| pty_reader.drain_deadline(consumer_started));
+        if let Some(deadline) = wake_deadline.into_iter().chain(drain_deadline).min() {
             std::thread::park_timeout(
                 deadline.saturating_duration_since(std::time::Instant::now()),
             );
@@ -188,5 +211,55 @@ mod tests {
     fn terminal_batch_budget_trips_on_time_limit() {
         let start = std::time::Instant::now() - super::TERMINAL_BATCH_TIME_BUDGET;
         assert!(super::terminal_batch_budget_exhausted(start));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_exit_drains_with_a_deadline_when_a_descendant_keeps_the_pty_open() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let worker = crate::TerminalThread::new();
+        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "trap '' HUP; /bin/sleep 8 & printf 'before exit'",
+                ]
+                .map(Into::into)
+                .into(),
+            ),
+            None,
+            false,
+            None,
+            worker.thread_handle.clone(),
+            |_, _| {},
+        )
+        .unwrap();
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (done, drained) = mpsc::channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let tee = bytes.clone();
+        worker.spawn_with_drain(
+            "pty-drain-timeout-test".into(),
+            Arc::new(Mutex::new(terminal)),
+            reader,
+            publisher,
+            Box::new(|| {}),
+            Box::new(move |chunk| tee.lock().extend_from_slice(chunk)),
+            Box::new(|_| {}),
+            Box::new(move |timed_out| done.send(timed_out).unwrap()),
+        );
+        assert!(drained.recv_timeout(Duration::from_secs(6)).unwrap());
+        assert_eq!(*bytes.lock(), b"before exit");
     }
 }

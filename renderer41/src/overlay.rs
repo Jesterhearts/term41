@@ -121,6 +121,7 @@ pub fn search_bar(
     }
 
     let counter = match search.match_count {
+        _ if search.pending => "  (searching...)".to_owned(),
         0 if search.query.is_empty() => String::new(),
         0 => "  (no match)".to_owned(),
         count => format!("  ({}/{count})", search.active_idx + 1),

@@ -87,6 +87,20 @@ fn finish_tab_resize(
     crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
 }
 
+pub(super) fn apply_tab_settings(
+    tab: &Tab,
+    settings: terminal41::settings::RuntimeSettings<'_>,
+) {
+    let mut terminal = tab.terminal.lock();
+    let before = (terminal.viewport().cols, terminal.viewport().rows);
+    terminal.apply_settings(settings);
+    if before != (terminal.viewport().cols, terminal.viewport().rows) {
+        finish_tab_resize(tab, &mut terminal);
+    } else {
+        crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::sync::Arc;
@@ -109,7 +123,7 @@ mod tests {
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
         let id = TabId(0);
-        let (pty, _writer, reader) = Pty::spawn(
+        let (pty, mut writer, reader) = Pty::spawn(
             id,
             80,
             24,
@@ -117,9 +131,13 @@ mod tests {
             16,
             None,
             Some(
-                ["/bin/sh", "-c", r"printf '\033[?2048h'; read -r line"]
-                    .map(std::ffi::OsString::from)
-                    .into(),
+                [
+                    "/bin/sh",
+                    "-c",
+                    r"printf '\033[?2048h'; read -r line; stty size",
+                ]
+                .map(std::ffi::OsString::from)
+                .into(),
             ),
             None,
             false,
@@ -143,6 +161,7 @@ mod tests {
                     startup_redraw: None,
                 }),
                 exited: Default::default(),
+                output_drained: Default::default(),
                 retain_on_exit: false,
                 exit_status: Mutex::default(),
                 reported_exit: Default::default(),
@@ -150,13 +169,16 @@ mod tests {
             }),
         };
         let (effects_tx, effects_rx) = mpsc::channel();
+        let (output_tx, output_rx) = mpsc::channel();
         tab.terminal_thread.spawn(
             "resize-test".into(),
             tab.terminal.clone(),
             reader,
             publisher,
             Box::new(|| {}),
-            Box::new(|_| {}),
+            Box::new(move |bytes| {
+                let _ = output_tx.send(bytes.to_vec());
+            }),
             Box::new(move |effects| {
                 let _ = effects_tx.send(effects.host_bytes);
             }),
@@ -189,5 +211,24 @@ mod tests {
         );
         let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
         assert_eq!(effects.host_bytes, b"\x1b[30;9R");
+
+        // A settings reload also runs for tabs that have not been activated.
+        let config = config41::Config {
+            status_line: config41::StatusLineMode::Indicator,
+            ..config41::Config::default()
+        };
+        super::apply_tab_settings(&tab, (&config).into());
+        assert_eq!(
+            effects_rx.recv_timeout(timeout).unwrap(),
+            b"\x1b[48;29;100;522;900t"
+        );
+        writer.write(b"\n").unwrap();
+        let mut output = Vec::new();
+        while !output
+            .windows(b"29 100\r\n".len())
+            .any(|bytes| bytes == b"29 100\r\n")
+        {
+            output.extend(output_rx.recv_timeout(timeout).unwrap());
+        }
     }
 }

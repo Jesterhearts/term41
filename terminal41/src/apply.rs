@@ -119,6 +119,8 @@ pub(crate) fn apply(
         snapshot_dirty::capture_cursor_row(terminal, &mut dirty_before);
     }
     let input_context_before = snapshot_dirty::input_context_state(terminal);
+    let directory_before = matches!(&action, dispatch::TerminalAction::Osc(_))
+        .then(|| terminal.metadata.current_directory.clone());
     if !terminal.on_alt_screen && action_clears_history_blocks(&action) {
         rebase_selection_before_clearing_blocks(terminal);
         screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
@@ -222,6 +224,7 @@ pub(crate) fn apply(
         .set_alternate_screen(terminal.on_alt_screen);
     if snapshot_dirty::input_context_state(terminal) != input_context_before
         || terminal.trusted_shell_prompt() != trusted_prompt_before
+        || directory_before.is_some_and(|cwd| cwd != terminal.metadata.current_directory)
     {
         effects.input_context_changed = true;
     }

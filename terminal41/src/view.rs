@@ -104,7 +104,7 @@ impl crate::Terminal {
         &mut self,
         action: SearchAction<'_>,
     ) {
-        self.refresh_search_matches();
+        self.refresh_search_matches(Some(selection::search::scan_deadline()));
         let offset = match action {
             SearchAction::Open => {
                 if self.search_selection_cells.is_some() {
@@ -145,11 +145,24 @@ impl crate::Terminal {
         self.invalidate_snapshot_rows();
     }
 
-    pub(crate) fn refresh_search_matches(&mut self) {
-        if self
-            .search
-            .refresh_if_dirty(&self.active, &self.viewport, self.on_alt_screen)
-        {
+    pub(crate) fn refresh_search_matches(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) {
+        let changed = self.search.refresh_if_dirty(
+            &self.active,
+            &self.viewport,
+            self.on_alt_screen,
+            deadline,
+        );
+        if let Some(offset) = selection::search::apply_pending_navigation(
+            &mut self.search,
+            &self.active,
+            &self.viewport,
+        ) {
+            self.set_viewport_offset(offset);
+            self.invalidate_snapshot_rows();
+        } else if changed {
             self.invalidate_snapshot_rows();
         }
     }

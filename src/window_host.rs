@@ -33,6 +33,7 @@ pub(crate) use mouse::tab_drop_before;
 pub(crate) use mouse::tab_drop_in_bar;
 use mouse::*;
 use permissions::*;
+pub(crate) use recording::recording_result_message;
 use recording::*;
 use selection::*;
 use shell_editing::*;

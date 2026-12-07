@@ -10,6 +10,7 @@ fn settings(words: &[&str]) -> EditorSettings {
         max_history: 20,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
+        path_completion: PathCompletionSource::Inline,
     }
 }
 
@@ -23,6 +24,7 @@ fn command_settings(words: &[&str]) -> EditorSettings {
         max_history: 20,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
+        path_completion: PathCompletionSource::Inline,
     }
 }
 
@@ -36,6 +38,7 @@ fn path_settings(current_dir: PathBuf) -> EditorSettings {
         max_history: 20,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
+        path_completion: PathCompletionSource::Inline,
     }
 }
 
@@ -44,6 +47,30 @@ fn powershell_path_settings(current_dir: PathBuf) -> EditorSettings {
         escape_character: '`',
         ..path_settings(current_dir)
     }
+}
+
+#[test]
+fn background_path_scan_keeps_the_best_candidates_when_full() {
+    let dir = unique_test_dir("bounded-path-results");
+    std::fs::create_dir_all(dir.join("a-dir")).unwrap();
+    for index in (0..300).rev() {
+        std::fs::write(dir.join(format!("a-{index:03}")), []).unwrap();
+    }
+    let mut editor = CommandEditor::new();
+    let mut settings = path_settings(dir.clone());
+    settings.path_completion = PathCompletionSource::Background(None);
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat ./a-".into()),
+        &settings,
+    );
+    let scan = editor.path_completion_request(&settings).unwrap().scan();
+    settings.path_completion = PathCompletionSource::Background(Some(scan.into()));
+    assert_eq!(
+        editor.view(&settings).candidates,
+        ["./a-dir/", "./a-000", "./a-001", "./a-002", "./a-003"],
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

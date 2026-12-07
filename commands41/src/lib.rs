@@ -53,6 +53,17 @@ pub struct EditorSettings {
     pub max_history: usize,
     pub escape_character: char,
     pub path_completion_syntax: PathCompletionSyntax,
+    pub path_completion: PathCompletionSource,
+}
+
+pub use completion::path::PathCompletionRequest;
+pub use completion::path::PathCompletionResult;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PathCompletionSource {
+    #[default]
+    Inline,
+    Background(Option<std::sync::Arc<PathCompletionResult>>),
 }
 
 impl Default for EditorSettings {
@@ -66,6 +77,7 @@ impl Default for EditorSettings {
             max_history: DEFAULT_MAX_HISTORY,
             escape_character: '\\',
             path_completion_syntax: PathCompletionSyntax::default(),
+            path_completion: PathCompletionSource::Inline,
         }
     }
 }
@@ -193,6 +205,14 @@ impl Default for CommandEditor {
 }
 
 impl CommandEditor {
+    /// Describe the directory lookup without touching the filesystem.
+    pub fn path_completion_request(
+        &self,
+        settings: &EditorSettings,
+    ) -> Option<PathCompletionRequest> {
+        completion::path::editor_path_completion_request(&self.buffer, self.cursor, settings)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -215,11 +235,13 @@ impl CommandEditor {
         &mut self,
         settings: &EditorSettings,
     ) -> CommandLineView {
+        completion::discard_paths_for_other_directory(self, settings);
         let offer = completion::completion_offer(self, settings);
         let view = self.view_with_offer(offer.as_ref());
         self.displayed_completion = Some(completion::DisplayedCompletion {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
+            current_dir: settings.current_dir.clone(),
             offer,
         });
         view

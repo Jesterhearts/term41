@@ -6,6 +6,9 @@ use std::time::Duration;
 use commands41::CommandLineView;
 use commands41::EditorSettings;
 use commands41::HistoryEntry;
+use commands41::PathCompletionRequest;
+use commands41::PathCompletionResult;
+use commands41::PathCompletionSource;
 use config41::CommandEditorConfig;
 use winit::window::Window;
 
@@ -28,6 +31,7 @@ use super::move_command_palette_selection;
 use super::notify_interaction_changed;
 use super::set_command_palette_query;
 use super::show_toast;
+use crate::command_catalog::CatalogKey;
 
 pub(crate) fn command_editor_config(render: &RenderRuntime) -> CommandEditorConfig {
     render.input_state.lock().command_editor_config.clone()
@@ -156,6 +160,13 @@ pub(crate) fn set_command_editor_view(
     if sync_result.is_err() {
         view = command_editor_view_for_tab(host, tab_id);
     }
+    if host.input.active_tab == Some(tab_id) {
+        let request = view
+            .as_ref()
+            .and_then(|_| path_completion_request(host, tab_id));
+        host.command.path_completions.update(tab_id, request);
+        start_path_completion(host);
+    }
     {
         let mut state = host.render.input_state.lock();
         if let Some(view) = view {
@@ -175,6 +186,7 @@ pub(crate) fn set_command_editor_view(
 
 pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
     let Some(tab_id) = host.input.active_tab else {
+        host.command.path_completions.clear();
         host.render.input_state.lock().command_editor_views.clear();
         notify_interaction_changed(
             &host.input,
@@ -225,6 +237,7 @@ pub(crate) fn command_editor_view_for_tab(
         context.current_dir,
         command_words,
         history_entries,
+        host.command.path_completions.source(tab_id),
     );
     command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
 }
@@ -237,18 +250,27 @@ pub(crate) fn editor_command_words(
         .command
         .catalog_updated
         .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(5));
-    if !host.command.catalog_loading && (stale || !host.command.catalog.matches_config(config)) {
-        let config = config.clone();
+    let key = CatalogKey::new(
+        config,
+        host.input.launch_environment.as_deref(),
+        host.input.launch_directory.as_deref(),
+    );
+    let matches = host.command.catalog.matches(&key);
+    if !host.command.catalog_loading && (stale || !matches) {
         let proxy = host.render.event_proxy.clone();
         let worker = thread::Builder::new()
             .name("command-catalog".into())
             .spawn(move || {
-                let catalog = crate::command_catalog::CommandCatalog::from_config(&config);
+                let catalog = crate::command_catalog::CommandCatalog::load(key);
                 proxy.send_event(WindowMessage::CommandCatalogLoaded(catalog));
             });
         host.command.catalog_loading = worker.is_ok();
     }
-    host.command.catalog.names()
+    if matches {
+        host.command.catalog.names()
+    } else {
+        Arc::default()
+    }
 }
 
 pub(crate) fn command_editor_settings(
@@ -257,6 +279,7 @@ pub(crate) fn command_editor_settings(
     current_dir: Option<PathBuf>,
     command_words: Arc<[String]>,
     history_entries: Vec<HistoryEntry>,
+    path_completion: PathCompletionSource,
 ) -> EditorSettings {
     EditorSettings {
         completion_words: config.completions.clone(),
@@ -266,11 +289,133 @@ pub(crate) fn command_editor_settings(
         current_dir,
         max_history: config.max_history,
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
-        path_completion_syntax: match shell {
-            Some(hooks41::Shell::Nushell) => commands41::PathCompletionSyntax::Nushell,
-            _ => commands41::PathCompletionSyntax::ShellEscapes,
-        },
+        path_completion_syntax: path_completion_syntax(shell),
+        path_completion,
     }
+}
+
+fn path_completion_syntax(shell: Option<hooks41::Shell>) -> commands41::PathCompletionSyntax {
+    match shell {
+        Some(hooks41::Shell::Nushell) => commands41::PathCompletionSyntax::Nushell,
+        _ => commands41::PathCompletionSyntax::ShellEscapes,
+    }
+}
+
+fn path_completion_request(
+    host: &WindowHost,
+    id: TabId,
+) -> Option<PathCompletionRequest> {
+    let target = host.input.endpoints.get(&id)?;
+    let context = command_editor_view_context(&target.terminal.lock())?;
+    let settings = EditorSettings {
+        current_dir: context.current_dir,
+        escape_character: target
+            .hooked_shell
+            .map_or('\\', hooks41::Shell::escape_character),
+        path_completion_syntax: path_completion_syntax(target.hooked_shell),
+        ..EditorSettings::default()
+    };
+    target.command_editor.path_completion_request(&settings)
+}
+
+#[derive(Default)]
+pub(crate) struct PathCompletions {
+    // Keep one scan in flight and only remember the latest request while
+    // it runs. A slow filesystem never creates an input-sized backlog.
+    desired: Option<(TabId, PathCompletionRequest)>,
+    generation: u64,
+    loading: bool,
+    result: Option<Arc<PathCompletionResult>>,
+}
+
+impl PathCompletions {
+    fn update(
+        &mut self,
+        id: TabId,
+        request: Option<PathCompletionRequest>,
+    ) {
+        let desired = request.map(|request| (id, request));
+        if self.desired != desired {
+            self.clear();
+            self.desired = desired;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.desired = None;
+        self.result = None;
+    }
+
+    pub(crate) fn source(
+        &self,
+        id: TabId,
+    ) -> PathCompletionSource {
+        PathCompletionSource::Background(
+            self.desired
+                .as_ref()
+                .filter(|(tab, _)| *tab == id)
+                .and(self.result.clone()),
+        )
+    }
+
+    fn start(
+        &mut self,
+        scan: impl FnOnce(PathCompletionRequest) -> PathCompletionResult + Send + 'static,
+        deliver: impl FnOnce(TabId, u64, PathCompletionResult) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let Some((id, request)) = &self.desired else {
+            return Ok(());
+        };
+        if self.loading || self.result.is_some() {
+            return Ok(());
+        }
+        let (id, generation, request) = (*id, self.generation, request.clone());
+        thread::Builder::new()
+            .name("path-completion".into())
+            .spawn(move || deliver(id, generation, scan(request)))?;
+        self.loading = true;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        id: TabId,
+        generation: u64,
+        result: PathCompletionResult,
+    ) {
+        self.loading = false;
+        if self.generation == generation && self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
+        {
+            self.result = Some(Arc::new(result));
+        }
+    }
+}
+
+fn start_path_completion(host: &mut WindowHost) {
+    let proxy = host.render.event_proxy.clone();
+    if let Err(error) = host.command.path_completions.start(
+        PathCompletionRequest::scan,
+        move |tab_id, generation, result| {
+            proxy.send_event(WindowMessage::PathCompletionLoaded {
+                tab_id,
+                generation,
+                result,
+            });
+        },
+    ) {
+        warn!("could not start path completion: {error}");
+    }
+}
+
+pub(crate) fn finish_path_completion(
+    host: &mut WindowHost,
+    id: TabId,
+    generation: u64,
+    result: PathCompletionResult,
+) {
+    host.command.path_completions.finish(id, generation, result);
+    refresh_command_editor_view(host);
 }
 
 fn command_completion_settings(config: &CommandEditorConfig) -> Vec<commands41::CommandCompletion> {
@@ -310,4 +455,111 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
         host,
         format!("Command editor: {}", if enabled { "on" } else { "off" }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use commands41::CommandEditor;
+    use commands41::apply_input;
+    use winit::keyboard::Key;
+    use winit::keyboard::ModifiersState;
+    use winit::keyboard::NamedKey;
+
+    use super::*;
+
+    fn editor_key(
+        editor: &mut CommandEditor,
+        settings: &EditorSettings,
+        key: Key,
+    ) {
+        let input =
+            super::super::command_editor_input(&key, ModifiersState::empty(), false).unwrap();
+        apply_input(editor, input, settings);
+    }
+
+    #[test]
+    fn slow_directory_scan_does_not_delay_typing_or_replace_another_tabs_offers() {
+        let timeout = Duration::from_secs(5);
+        let root =
+            std::env::temp_dir().join(format!("term41-completion-worker-{}", std::process::id()));
+        let first_dir = root.join("one");
+        let second_dir = root.join("two");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        std::fs::write(first_dir.join("alpha.txt"), []).unwrap();
+        std::fs::write(second_dir.join("beta.txt"), []).unwrap();
+        std::fs::write(second_dir.join("bravo.txt"), []).unwrap();
+        let config = CommandEditorConfig::default();
+        let settings = |cwd, source| {
+            command_editor_settings(&config, None, Some(cwd), Arc::default(), Vec::new(), source)
+        };
+        let mut paths = PathCompletions::default();
+        let mut first = CommandEditor::new();
+        let mut second = CommandEditor::new();
+        let first_tab = TabId(1);
+        let second_tab = TabId(2);
+        let settings_one = settings(first_dir, paths.source(first_tab));
+        let mut settings_two = settings(second_dir, paths.source(second_tab));
+        editor_key(&mut first, &settings_one, Key::Character("cat ./a".into()));
+        paths.update(first_tab, first.path_completion_request(&settings_one));
+        let (reading, started) = mpsc::sync_channel(0);
+        let (release, waiting) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let old_send = send.clone();
+        paths
+            .start(
+                move |request| {
+                    reading.send(()).unwrap();
+                    waiting.recv_timeout(timeout).unwrap();
+                    request.scan()
+                },
+                move |id, generation, result| old_send.send((id, generation, result)).unwrap(),
+            )
+            .unwrap();
+        started.recv_timeout(timeout).unwrap();
+
+        editor_key(&mut second, &settings_two, Key::Character("cat ./b".into()));
+        paths.update(second_tab, second.path_completion_request(&settings_two));
+        editor_key(&mut second, &settings_two, Key::Character("e".into()));
+        paths.update(second_tab, second.path_completion_request(&settings_two));
+        assert_eq!(
+            command_editor_view(&mut second, &settings_two, false)
+                .unwrap()
+                .text,
+            "cat ./be"
+        );
+        paths
+            .start(
+                |_| panic!("second scan must wait for the first"),
+                |_, _, _| {},
+            )
+            .unwrap();
+        release.send(()).unwrap();
+
+        let (id, generation, result) = receive.recv_timeout(timeout).unwrap();
+        paths.finish(id, generation, result);
+        assert!(matches!(
+            paths.source(second_tab),
+            PathCompletionSource::Background(None)
+        ));
+        paths
+            .start(
+                PathCompletionRequest::scan,
+                move |id, generation, result| {
+                    send.send((id, generation, result)).unwrap();
+                },
+            )
+            .unwrap();
+        let (id, generation, result) = receive.recv_timeout(timeout).unwrap();
+        assert_eq!(id, second_tab);
+        paths.finish(id, generation, result);
+        settings_two.path_completion = paths.source(second_tab);
+        let view = command_editor_view(&mut second, &settings_two, false).unwrap();
+        assert_eq!(view.completion.as_deref(), Some("ta.txt"));
+        editor_key(&mut second, &settings_two, Key::Named(NamedKey::ArrowRight));
+        assert_eq!(second.view(&settings_two).text, "cat ./beta.txt");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

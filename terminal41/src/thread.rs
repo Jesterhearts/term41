@@ -59,6 +59,31 @@ impl TerminalThread {
         tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
     ) {
+        self.spawn_with_drain(
+            name,
+            terminal,
+            pty_reader,
+            snapshot_publisher,
+            snapshot_ready,
+            tee_read,
+            deliver_effects,
+            Box::new(|_| {}),
+        );
+    }
+
+    /// Also report once when PTY output has been processed, with a flag
+    /// indicating whether the post-exit drain timed out.
+    pub fn spawn_with_drain(
+        &self,
+        name: String,
+        terminal: Arc<Mutex<Terminal>>,
+        pty_reader: PtyReader,
+        snapshot_publisher: TermSnapshotPublisher,
+        snapshot_ready: Box<dyn Fn() + Send + Sync>,
+        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
+        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
+        output_drained: Box<dyn FnOnce(bool) + Send>,
+    ) {
         if self.thread_handle.get().is_some() {
             error!("terminal thread already running");
             return;
@@ -83,6 +108,7 @@ impl TerminalThread {
                         &*snapshot_ready,
                         tee_read,
                         deliver_effects,
+                        output_drained,
                     );
                 }));
                 if result.is_err() {

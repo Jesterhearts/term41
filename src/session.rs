@@ -27,6 +27,7 @@ use terminal41::settings;
 
 use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
+use crate::output_recording::RecordingEnd;
 use crate::unpark_thread_if_started;
 use crate::window_host::InputEndpoint;
 use crate::window_host::Tab;
@@ -63,6 +64,7 @@ pub(crate) struct SessionRequest<'a> {
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
     pub(crate) exited: AtomicBool,
+    pub(crate) output_drained: AtomicBool,
     pub(crate) retain_on_exit: bool,
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
@@ -133,6 +135,7 @@ pub(crate) fn spawn_session(
             startup_redraw: startup_redraw.then(|| proxy.clone()),
         }),
         exited: AtomicBool::new(false),
+        output_drained: AtomicBool::new(false),
         retain_on_exit: command.is_some(),
         exit_status: Mutex::default(),
         reported_exit: AtomicBool::default(),
@@ -172,17 +175,19 @@ pub(crate) fn spawn_session(
     let recorder = RecorderControl::new();
 
     let record_output = recorder.clone();
+    let finish_recording = recorder.clone();
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
     let snapshot_route = route.clone();
     let effects_route = route.clone();
+    let drain_route = route.clone();
     let foreground = pty.foreground();
     let worker_foreground = foreground.clone();
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
             return;
         };
-        worker.spawn(
+        worker.spawn_with_drain(
             format!("terminal-{}", id.0),
             worker_terminal,
             pty_reader,
@@ -221,6 +226,15 @@ pub(crate) fn spawn_session(
                 if !effects.is_empty() {
                     proxy.send_tab_event(id, TabMessage::TerminalEffects(effects));
                 }
+            }),
+            Box::new(move |timed_out| {
+                finish_recording.finish_session(if timed_out {
+                    RecordingEnd::DrainTimeout
+                } else {
+                    RecordingEnd::Complete
+                });
+                drain_route.output_drained.store(true, Ordering::Release);
+                unpark_thread_if_started(&drain_route.view.lock().renderer);
             }),
         );
     });

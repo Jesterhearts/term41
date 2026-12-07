@@ -7,7 +7,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
 
 use parking_lot::Mutex;
 use time::OffsetDateTime;
@@ -20,41 +23,127 @@ const MAX_RECORDING_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RECORDINGS_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_RECORDINGS: usize = 64;
 static NEXT_RECORDING: AtomicU64 = AtomicU64::new(0);
+static PENDING_RECORDINGS: AtomicUsize = AtomicUsize::new(0);
+const RECORDING_QUEUE_CHUNKS: usize = 16;
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
     state: Arc<Mutex<RecorderState>>,
 }
 
+#[derive(Default)]
 struct RecorderState {
-    active: Option<ActiveRecorder>,
+    active: Option<RecordingQueue>,
+    closed: bool,
 }
 
-struct ActiveRecorder {
-    path: PathBuf,
-    file: BufWriter<File>,
+struct RecordingQueue {
+    sender: Option<mpsc::SyncSender<Box<[u8]>>>,
+    end: Arc<Mutex<RecordingEnd>>,
     remaining: usize,
 }
 
-pub(crate) struct PreparedRecording(Option<ActiveRecorder>);
+struct RecordingJob {
+    receiver: mpsc::Receiver<Box<[u8]>>,
+    end: Arc<Mutex<RecordingEnd>>,
+    finished: Box<dyn FnOnce(RecordingResult) + Send>,
+    activity: RecordingActivity,
+}
 
-impl Drop for PreparedRecording {
+pub(crate) struct PreparedRecording {
+    activate: mpsc::Sender<RecordingJob>,
+    #[cfg(test)]
+    worker: thread::JoinHandle<()>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RecordingEnd {
+    Complete,
+    SizeLimit,
+    WriterBehind,
+    DrainTimeout,
+    Io(io::Error),
+}
+
+pub(crate) struct RecordingResult {
+    pub(crate) path: PathBuf,
+    pub(crate) end: RecordingEnd,
+    _activity: RecordingActivity,
+}
+
+struct RecordingActivity;
+
+impl RecordingActivity {
+    fn new() -> Self {
+        PENDING_RECORDINGS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for RecordingActivity {
     fn drop(&mut self) {
-        if let Some(recording) = self.0.take() {
-            drop(recording.file);
-            let _ = std::fs::remove_file(recording.path);
+        PENDING_RECORDINGS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn recordings_in_progress() -> bool {
+    PENDING_RECORDINGS.load(Ordering::Acquire) != 0
+}
+
+impl PreparedRecording {
+    fn new(
+        path: PathBuf,
+        writer: impl Write + Send + 'static,
+    ) -> io::Result<Self> {
+        let (activate, ready) = mpsc::channel::<RecordingJob>();
+        let worker_path = path.clone();
+        let worker = thread::Builder::new()
+            .name("recording-writer".into())
+            .spawn(move || {
+                let Ok(job) = ready.recv() else {
+                    // A tab can close before the window receives the prepared
+                    // recording. The worker owns both the file and cleanup.
+                    drop(writer);
+                    let _ = std::fs::remove_file(worker_path);
+                    return;
+                };
+                let end = write_recording(writer, job.receiver, &job.end);
+                (job.finished)(RecordingResult {
+                    path: worker_path,
+                    end,
+                    // Keep the event loop alive until it receives the result,
+                    // even when the window closed during the final flush.
+                    _activity: job.activity,
+                });
+            });
+        match worker {
+            Ok(_worker) => Ok(Self {
+                activate,
+                #[cfg(test)]
+                worker: _worker,
+            }),
+            Err(error) => {
+                let _ = std::fs::remove_file(path);
+                Err(error)
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn cancel_and_wait(self) {
+        drop(self.activate);
+        self.worker.join().unwrap();
     }
 }
 
 impl RecorderControl {
     pub(crate) fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(RecorderState { active: None })),
+            state: Arc::default(),
         }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         self.state.lock().active.is_some()
     }
 
@@ -94,35 +183,67 @@ impl RecorderControl {
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
-        Ok(PreparedRecording(Some(ActiveRecorder {
-            path,
-            file: BufWriter::new(file),
-            remaining: MAX_RECORDING_BYTES,
-        })))
+        PreparedRecording::new(path, BufWriter::new(file))
     }
 
     pub(crate) fn start(
         &self,
-        mut prepared: PreparedRecording,
+        prepared: PreparedRecording,
+        finished: impl FnOnce(RecordingResult) + Send + 'static,
     ) -> io::Result<()> {
         let mut state = self.state.lock();
+        if state.closed {
+            return Err(io::Error::other("terminal output has closed"));
+        }
         if state.active.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "already recording",
             ));
         }
-        state.active = prepared.0.take();
+        let (sender, receiver) = mpsc::sync_channel(RECORDING_QUEUE_CHUNKS);
+        let end = Arc::new(Mutex::new(RecordingEnd::Complete));
+        let control = Arc::downgrade(&self.state);
+        let job = RecordingJob {
+            receiver,
+            end: end.clone(),
+            activity: RecordingActivity::new(),
+            finished: Box::new(move |result| {
+                if let Some(control) = control.upgrade() {
+                    control.lock().active.take();
+                }
+                finished(result);
+            }),
+        };
+        if prepared.activate.send(job).is_err() {
+            return Err(io::Error::other(
+                "recording worker stopped before activation",
+            ));
+        }
+        state.active = Some(RecordingQueue {
+            sender: Some(sender),
+            end,
+            remaining: MAX_RECORDING_BYTES,
+        });
         Ok(())
     }
 
-    pub(crate) fn stop(&self) -> Option<PathBuf> {
-        let mut state = self.state.lock();
-        let mut active = state.active.take()?;
-        if let Err(e) = active.file.flush() {
-            warn!("failed to flush recording {}: {e}", active.path.display());
+    /// Close the queue. The worker writes the accepted prefix and flushes it.
+    pub(crate) fn stop(&self) {
+        if let Some(active) = self.state.lock().active.as_mut() {
+            close_queue(active, RecordingEnd::Complete);
         }
-        Some(active.path)
+    }
+
+    pub(crate) fn finish_session(
+        &self,
+        end: RecordingEnd,
+    ) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        if let Some(active) = state.active.as_mut() {
+            close_queue(active, end);
+        }
     }
 
     pub(crate) fn write_chunk(
@@ -133,26 +254,47 @@ impl RecorderControl {
         let Some(active) = state.active.as_mut() else {
             return;
         };
-        let len = bytes.len().min(active.remaining);
-        if let Err(e) = active.file.write_all(&bytes[..len]) {
-            warn!("failed to write recording {}: {e}", active.path.display());
-            state.active = None;
-            return;
-        }
-        active.remaining -= len;
-        if active.remaining == 0 {
-            if let Err(error) = active.file.flush() {
-                warn!(
-                    "failed to flush recording {}: {error}",
-                    active.path.display()
-                );
+        for chunk in bytes.chunks(pty_pipe41::MAX_READ_CHUNK) {
+            let Some(sender) = &active.sender else {
+                break;
+            };
+            let len = chunk.len().min(active.remaining);
+            if sender.try_send(chunk[..len].into()).is_err() {
+                close_queue(active, RecordingEnd::WriterBehind);
+                break;
             }
-            warn!(
-                "recording {} stopped at its size limit",
-                active.path.display()
-            );
-            state.active = None;
+            active.remaining -= len;
+            if active.remaining == 0 {
+                close_queue(active, RecordingEnd::SizeLimit);
+                break;
+            }
         }
+    }
+}
+
+fn close_queue(
+    queue: &mut RecordingQueue,
+    end: RecordingEnd,
+) {
+    if let Some(sender) = queue.sender.take() {
+        *queue.end.lock() = end;
+        drop(sender);
+    }
+}
+
+fn write_recording(
+    mut writer: impl Write,
+    receiver: mpsc::Receiver<Box<[u8]>>,
+    end: &Mutex<RecordingEnd>,
+) -> RecordingEnd {
+    for chunk in receiver {
+        if let Err(error) = writer.write_all(&chunk) {
+            return RecordingEnd::Io(error);
+        }
+    }
+    match writer.flush() {
+        Ok(()) => std::mem::replace(&mut *end.lock(), RecordingEnd::Complete),
+        Err(error) => RecordingEnd::Io(error),
     }
 }
 
@@ -252,6 +394,208 @@ pub(crate) fn next_recording_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn recording_with_writer(
+        writer: impl Write + Send + 'static
+    ) -> (RecorderControl, mpsc::Receiver<RecordingResult>) {
+        let recorder = RecorderControl::new();
+        let (finished, completed) = mpsc::channel();
+        recorder
+            .start(
+                PreparedRecording::new(PathBuf::new(), writer).unwrap(),
+                move |result| finished.send(result).unwrap(),
+            )
+            .unwrap();
+        (recorder, completed)
+    }
+
+    struct BlockedWriter {
+        started: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for BlockedWriter {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> io::Result<usize> {
+            if self.bytes.lock().is_empty() {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(TIMEOUT).unwrap();
+            }
+            self.bytes.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_writer_never_blocks_output_or_stop() {
+        for full in [false, true] {
+            let (started, writing) = mpsc::sync_channel(0);
+            let (release, wait) = mpsc::channel();
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let (recorder, completed) = recording_with_writer(BlockedWriter {
+                started,
+                release: wait,
+                bytes: bytes.clone(),
+            });
+            recorder.write_chunk(b"first");
+            writing.recv_timeout(TIMEOUT).unwrap();
+            if full {
+                for _ in 0..=RECORDING_QUEUE_CHUNKS {
+                    recorder.write_chunk(b"+");
+                }
+            } else {
+                recorder.write_chunk(b"last");
+            }
+            recorder.stop();
+            assert!(completed.try_recv().is_err());
+            release.send(()).unwrap();
+            let end = completed.recv_timeout(TIMEOUT).unwrap().end;
+            if full {
+                assert!(matches!(end, RecordingEnd::WriterBehind));
+                assert_eq!(
+                    *bytes.lock(),
+                    format!("first{}", "+".repeat(RECORDING_QUEUE_CHUNKS)).as_bytes()
+                );
+            } else {
+                assert!(matches!(end, RecordingEnd::Complete));
+                assert_eq!(*bytes.lock(), b"firstlast");
+            }
+        }
+    }
+
+    #[test]
+    fn flush_failure_reports_partial_recording() {
+        struct FailingFlush;
+        impl Write for FailingFlush {
+            fn write(
+                &mut self,
+                bytes: &[u8],
+            ) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("test flush failure"))
+            }
+        }
+        let (recorder, completed) = recording_with_writer(FailingFlush);
+        recorder.write_chunk(b"recorded");
+        recorder.stop();
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Io(error) if error.to_string() == "test flush failure"
+        ));
+    }
+
+    #[test]
+    fn size_limit_is_reported_separately_from_manual_stop() {
+        let (recorder, completed) = recording_with_writer(io::sink());
+        recorder.state.lock().active.as_mut().unwrap().remaining = 3;
+        recorder.write_chunk(b"limited");
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::SizeLimit
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_child_drains_all_recorded_output_before_finishing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use terminal41::test_support::TestTerm;
+
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-drain-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let path = directory.join("shell.rec");
+        let recorder = RecorderControl::new();
+        let (finished, completed) = mpsc::channel();
+        recorder
+            .start(
+                RecorderControl::prepare(path.clone()).unwrap(),
+                move |result| {
+                    finished.send(result).unwrap();
+                },
+            )
+            .unwrap();
+        let worker = terminal41::TerminalThread::new();
+        // Start an interactive shell without reading the test machine's login
+        // profiles.
+        let shell = directory.join("test-shell");
+        std::fs::write(&shell, b"#!/bin/sh\nexec /bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = [
+            ("SHELL".into(), shell.into_os_string()),
+            ("HOME".into(), directory.clone().into_os_string()),
+            ("TERM".into(), "dumb".into()),
+        ];
+        let (exited, status) = mpsc::channel();
+        let (_pty, mut writer, reader) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            None,
+            Some(&env),
+            false,
+            Some(directory.clone()),
+            worker.thread_handle.clone(),
+            move |_, status| exited.send(status.unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let tee = recorder.clone();
+        worker.spawn_with_drain(
+            "recording-drain-test".into(),
+            Arc::new(Mutex::new(terminal)),
+            reader,
+            publisher,
+            Box::new(|| {}),
+            Box::new(move |bytes| tee.write_chunk(bytes)),
+            Box::new(|_| {}),
+            Box::new(move |timed_out| {
+                recorder.finish_session(if timed_out {
+                    RecordingEnd::DrainTimeout
+                } else {
+                    RecordingEnd::Complete
+                })
+            }),
+        );
+        writer.write(
+            b"printf '\\n%s\\n' 'recording-start'; i=0; while [ \"$i\" -lt 4 ]; do /usr/bin/yes line | /usr/bin/head -c 45000; i=$((i+1)); done; printf '%s\\n' 'recording-end'; exit\n",
+        ).unwrap();
+        assert!(status.recv_timeout(TIMEOUT).unwrap().success());
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
+        ));
+        let recorded = std::fs::read(path).unwrap();
+        let expected = format!(
+            "\r\nrecording-start\r\n{}recording-end\r\n",
+            "line\r\n".repeat(36_000)
+        );
+        let start = recorded
+            .windows(b"\r\nrecording-start\r\n".len())
+            .position(|bytes| bytes == b"\r\nrecording-start\r\n")
+            .expect("recorded start marker");
+        assert!(recorded[start..].starts_with(expected.as_bytes()));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn starting_a_recording_prunes_completed_files_and_preserves_active_files() {
         let directory = std::env::temp_dir().join(format!(
@@ -261,8 +605,13 @@ mod tests {
         ));
         let active = directory.join("active.rec");
         let recorder = RecorderControl::new();
+        let (finished, completed) = mpsc::channel();
+        let first_finished = finished.clone();
         recorder
-            .start(RecorderControl::prepare(active.clone()).unwrap())
+            .start(
+                RecorderControl::prepare(active.clone()).unwrap(),
+                move |result| first_finished.send(result).unwrap(),
+            )
             .unwrap();
 
         let old = directory.join("old.rec");
@@ -276,15 +625,27 @@ mod tests {
         std::fs::write(&recent, b"keep").unwrap();
 
         let next = RecorderControl::new();
-        next.start(RecorderControl::prepare(directory.join("next.rec")).unwrap())
-            .unwrap();
+        next.start(
+            RecorderControl::prepare(directory.join("next.rec")).unwrap(),
+            move |result| finished.send(result).unwrap(),
+        )
+        .unwrap();
         let remaining = (old.exists(), recent.exists(), active.exists());
         next.stop();
         recorder.stop();
+        for _ in 0..2 {
+            assert!(matches!(
+                completed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .end,
+                RecordingEnd::Complete
+            ));
+        }
         let canceled = directory.join("canceled.rec");
         let prepared = RecorderControl::prepare(canceled.clone()).unwrap();
         assert!(canceled.exists());
-        drop(prepared);
+        prepared.cancel_and_wait();
         assert!(!canceled.exists());
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(remaining, (false, true, true));
@@ -313,8 +674,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        drop(RecorderControl::prepare(directory.join("next.rec")).unwrap());
-        drop(active);
+        RecorderControl::prepare(directory.join("next.rec"))
+            .unwrap()
+            .cancel_and_wait();
+        active.cancel_and_wait();
         for (path, permissions) in read_only {
             std::fs::set_permissions(path, permissions).unwrap();
         }

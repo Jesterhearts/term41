@@ -359,9 +359,10 @@ in a tooltip. term41 does not use the name as a local path.
 - closing a window with multiple live sessions requires confirmation
 
 term41 shows a notification when output recording starts. Saved recordings use the term41 cache
-directory. Each recording is limited to 128 MiB. Starting a recording removes the oldest completed
-recordings as needed to stay within 1 GiB and 64 files. Active recordings reserve up to 128 MiB each
-and are never removed by this cleanup.
+directory. A recording stops at 128 MiB or when the storage cannot keep up with terminal output.
+term41 indicates whether the recording finished, reached the limit, or contains only partial output.
+Starting a recording removes the oldest completed recordings as needed to stay within 1 GiB and 64
+files. Active recordings reserve up to 128 MiB each and are never removed by this cleanup.
 
 </details>
 
@@ -587,9 +588,10 @@ Notes:
 
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands
-  discovered from `PATH` plus `[command_editor]` `binary_dirs`, JSON command completion files, and
-  paths relative to the shell's OSC-reported current directory. JSON completion files are configured
-  with `completion_files = ["~/.config/term41/completions/cargo.json"]` and may contain one command
+  discovered from the window's launch `PATH` plus `[command_editor]` `binary_dirs`, JSON command
+  completion files, and paths relative to the shell's OSC-reported current directory. JSON
+  completion files are configured with
+  `completion_files = ["~/.config/term41/completions/cargo.json"]` and may contain one command
   object, a list of command objects, or `{ "commands": [...] }`. Each command object uses `command`
   and `subcommands`; subcommands may be an array like
   `{ "name": "build", "arguments": ["--release"] }` or a map like `{ "build": ["--release"] }`. The

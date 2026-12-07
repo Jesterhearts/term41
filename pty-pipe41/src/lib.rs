@@ -20,6 +20,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use cueue::cueue;
 use portable_pty::Child;
@@ -42,6 +43,7 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 // Allocate this space only when there is input to queue.
 const MAX_QUEUED_INPUT: usize = 128 * 1024 * 1024;
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Read half of a PTY connection. Owns the cueue ring-buffer consumer and the
 /// coalesce flag shared with the pump thread. Lives on the terminal thread so
@@ -55,9 +57,34 @@ pub struct PtyReader {
     /// a burst of reads produces a single wakeup instead of one per read.
     /// The consumer clears it at the top of its drain.
     pending_read: Arc<AtomicBool>,
+    output_ended: Arc<AtomicBool>,
+    child_exited_at: Arc<OnceLock<Instant>>,
 }
 
 impl PtyReader {
+    /// True once the pump has committed its last bytes. Check before the
+    /// final ring read so an empty read cannot race the pump's last commit.
+    pub fn output_ended(&self) -> bool {
+        self.output_ended.load(Ordering::Acquire)
+    }
+
+    /// Bound the drain if a descendant still holds the slave PTY open.
+    pub fn drain_deadline(
+        &self,
+        consumer_started: Instant,
+    ) -> Option<Instant> {
+        // Startup can hold the terminal worker while the child has already
+        // exited and the pump is waiting for space in the ring.
+        self.child_exited_at
+            .get()
+            .map(|exited| (*exited).max(consumer_started) + EXIT_DRAIN_TIMEOUT)
+    }
+
+    pub fn stop_reading(&self) {
+        self.stop_pump.store(true, Ordering::Release);
+        self.pump_thread.unpark();
+    }
+
     /// Release the coalesce flag so the reader thread is free to unpark us
     /// again. Call at the top of a drain - if the reader races us during the
     /// drain, we see its data in the ring this pass, and its wakeup
@@ -89,8 +116,7 @@ impl Drop for PtyReader {
     fn drop(&mut self) {
         // This wakes a full-buffer wait. A native read already in progress
         // returns when the PTY yields data or closes during child teardown.
-        self.stop_pump.store(true, Ordering::Release);
-        self.pump_thread.unpark();
+        self.stop_reading();
     }
 }
 
@@ -239,7 +265,7 @@ impl Pty {
             cmd.env("TERM_FEATURES", features);
         }
         // A forwarded launch with no cwd must not pick up the master's cwd.
-        if let Some(dir) = cwd {
+        if let Some(dir) = &cwd {
             cmd.cwd(dir);
         } else if environment.is_none()
             && let Ok(dir) = std::env::current_dir()
@@ -257,8 +283,31 @@ impl Pty {
         let (read_tx, rx) = cueue(MAX_BUFFER)?;
         let pty_writer = PtyWriter::spawn(writer)?;
 
+        if let Some(dir) = &cwd {
+            let metadata = std::fs::metadata(dir).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Working directory is unavailable: {}: {error}",
+                        dir.display()
+                    ),
+                )
+            })?;
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("Not a working directory: {}", dir.display()),
+                ));
+            }
+        }
         let child = ChildGuard {
-            child: pair.slave.spawn_command(cmd).map_err(io::Error::other)?,
+            child: pair.slave.spawn_command(cmd).map_err(|error| match cwd {
+                Some(dir) => io::Error::other(format!(
+                    "Could not start session in {}: {error:#}",
+                    dir.display()
+                )),
+                None => io::Error::other(error),
+            })?,
             reaped: false,
         };
         // Drop our handle on the slave so the child is the only side keeping
@@ -279,6 +328,11 @@ impl Pty {
         let stop_pump = Arc::new(AtomicBool::new(false));
         let pump_pending_read = pending_read.clone();
         let pump_stop = stop_pump.clone();
+        let output_ended = Arc::new(AtomicBool::new(false));
+        let pump_ended = output_ended.clone();
+        let child_exited_at = Arc::new(OnceLock::new());
+        let watcher_exited_at = child_exited_at.clone();
+        let child_consumer = data_thread.clone();
 
         // The pump thread unparks the data consumer (terminal thread) when
         // new bytes arrive.
@@ -289,10 +343,14 @@ impl Pty {
                     start_time,
                     reader,
                     read_tx,
-                    data_thread,
+                    data_thread.clone(),
                     pump_pending_read,
                     pump_stop,
                 );
+                pump_ended.store(true, Ordering::Release);
+                if let Some(consumer) = data_thread.get() {
+                    consumer.unpark();
+                }
             })
             .map_err(io::Error::other)?;
         let pty_reader = PtyReader {
@@ -300,6 +358,8 @@ impl Pty {
             pump_thread: pump.thread().clone(),
             stop_pump,
             pending_read,
+            output_ended,
+            child_exited_at,
         };
 
         let stop_child = Arc::new(AtomicBool::new(false));
@@ -309,6 +369,10 @@ impl Pty {
             .spawn(move || {
                 let status = watch_child(child, &stop);
                 child_exited(tab_id, status);
+                let _ = watcher_exited_at.set(Instant::now());
+                if let Some(consumer) = child_consumer.get() {
+                    consumer.unpark();
+                }
             })
             .map_err(io::Error::other)?
             .thread()
@@ -841,6 +905,60 @@ mod tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn child_that_exits_during_startup_gets_a_full_drain_window() {
+        let (_, rx) = cueue(MAX_BUFFER).unwrap();
+        let reader = PtyReader {
+            rx,
+            pump_thread: thread::current(),
+            stop_pump: Arc::default(),
+            pending_read: Arc::default(),
+            output_ended: Arc::default(),
+            child_exited_at: Arc::default(),
+        };
+        let started = Instant::now();
+        assert_eq!(reader.drain_deadline(started), None);
+        reader
+            .child_exited_at
+            .set(started - Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            reader.drain_deadline(started),
+            Some(started + EXIT_DRAIN_TIMEOUT)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_working_directory_is_rejected_before_spawn() {
+        let cwd =
+            std::env::temp_dir().join(format!("term41-removed-pty-cwd-{}", std::process::id()));
+        std::fs::create_dir(&cwd).unwrap();
+        assert!(cwd.is_dir());
+        std::fs::remove_dir(&cwd).unwrap();
+        let environment = [
+            ("HOME".into(), std::env::temp_dir().into_os_string()),
+            ("SHELL".into(), "/bin/sh".into()),
+        ];
+        for command in [None, Some(vec!["/bin/pwd".into()])] {
+            let result = Pty::spawn(
+                1_u64,
+                80,
+                24,
+                8,
+                16,
+                None,
+                command,
+                Some(&environment),
+                false,
+                Some(cwd.clone()),
+                Arc::default(),
+                |_, _| {},
+            );
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
+        }
+    }
+
+    #[test]
     fn writer_keeps_messages_in_order_across_partial_writes() {
         struct PartialWriter(mpsc::Sender<u8>);
         impl Write for PartialWriter {
@@ -1074,6 +1192,8 @@ mod tests {
             done_tx.send(()).unwrap();
         });
         let mut reader = PtyReader {
+            output_ended: Arc::default(),
+            child_exited_at: Arc::default(),
             rx,
             pump_thread: pump.thread().clone(),
             stop_pump,

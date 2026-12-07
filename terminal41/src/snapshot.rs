@@ -70,6 +70,7 @@ impl RowSnapshot {
 #[derive(Debug, Clone)]
 pub struct SearchSnapshot {
     pub query: String,
+    pub pending: bool,
     pub match_count: usize,
     pub active_idx: usize,
 }
@@ -203,7 +204,7 @@ pub fn publish_terminal_snapshot(
 
 /// Snapshot the terminal's visible state under the lock.
 pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
-    terminal.refresh_search_matches();
+    terminal.refresh_search_matches(Some(crate::selection::search::scan_deadline()));
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
@@ -281,8 +282,13 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
 
     let search = search_state(&terminal.search).map(|s| SearchSnapshot {
         query: s.query.clone(),
-        match_count: s.matches.len(),
-        active_idx: s.active_idx,
+        pending: s.results_pending(),
+        match_count: if s.results_pending() {
+            0
+        } else {
+            s.matches.len()
+        },
+        active_idx: if s.results_pending() { 0 } else { s.active_idx },
     });
 
     let cursor = if terminal.active.offset == 0 && terminal.active.cursor_visible {

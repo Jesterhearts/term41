@@ -434,7 +434,7 @@ fn run_launch(
         });
     }
 
-    app::run(launch.command, start_time, &master)
+    app::run(launch, start_time, &master)
 }
 
 fn resolve_command_palette_working_directory(

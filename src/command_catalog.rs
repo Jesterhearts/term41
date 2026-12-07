@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -9,16 +10,73 @@ use config41::CommandEditorConfig;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
-    binary_dirs: Vec<PathBuf>,
+    key: CatalogKey,
     names: Arc<[String]>,
 }
 
-impl CommandCatalog {
-    pub(crate) fn from_config(config: &CommandEditorConfig) -> Self {
-        let binary_dirs = config.binary_dirs.clone();
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CatalogKey {
+    binary_dirs: Vec<PathBuf>,
+    path: Option<OsString>,
+    launch_directory: Option<PathBuf>,
+    #[cfg(windows)]
+    extensions: Option<OsString>,
+}
+
+impl CatalogKey {
+    pub(crate) fn new(
+        config: &CommandEditorConfig,
+        environment: Option<&[(OsString, OsString)]>,
+        launch_directory: Option<&Path>,
+    ) -> Self {
+        let var = |name| launch_var(environment, name);
         Self {
-            names: command_names_in_dirs(command_dirs_from_environment(&binary_dirs)).into(),
-            binary_dirs,
+            binary_dirs: config.binary_dirs.clone(),
+            path: var("PATH"),
+            launch_directory: launch_directory.map(Path::to_owned).or_else(|| {
+                if environment.is_none() {
+                    return std::env::current_dir().ok();
+                }
+                var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+            }),
+            #[cfg(windows)]
+            extensions: var("PATHEXT").or_else(|| Some(".EXE".into())),
+        }
+    }
+}
+
+fn launch_var(
+    environment: Option<&[(OsString, OsString)]>,
+    name: &str,
+) -> Option<OsString> {
+    let Some(environment) = environment else {
+        return std::env::var_os(name);
+    };
+    environment.iter().rev().find_map(|(key, value)| {
+        let matches = if cfg!(windows) {
+            key.to_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case(name))
+        } else {
+            key == name
+        };
+        matches.then(|| value.clone())
+    })
+}
+
+impl CommandCatalog {
+    pub(crate) fn load(key: CatalogKey) -> Self {
+        let dirs = command_dirs(
+            key.path.as_deref(),
+            &key.binary_dirs,
+            key.launch_directory.as_deref(),
+        );
+        #[cfg(windows)]
+        let extensions = key.extensions.as_deref();
+        #[cfg(not(windows))]
+        let extensions = None;
+        Self {
+            names: command_names_in_dirs(dirs, extensions).into(),
+            key,
         }
     }
 
@@ -26,48 +84,52 @@ impl CommandCatalog {
         self.names.clone()
     }
 
-    pub(crate) fn matches_config(
+    pub(crate) fn matches(
         &self,
-        config: &CommandEditorConfig,
+        key: &CatalogKey,
     ) -> bool {
-        self.binary_dirs == config.binary_dirs
+        &self.key == key
     }
-}
-
-fn command_dirs_from_environment(binary_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    command_dirs(std::env::var_os("PATH").as_deref(), binary_dirs)
 }
 
 fn command_dirs(
     path: Option<&OsStr>,
     binary_dirs: &[PathBuf],
+    launch_directory: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(path) = path {
-        for dir in std::env::split_paths(path) {
+    for dir in path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(binary_dirs.iter().cloned())
+    {
+        if dir.is_absolute() {
             push_unique_path(&mut out, dir);
+        } else if let Some(base) = launch_directory {
+            push_unique_path(&mut out, base.join(dir));
         }
-    }
-    for dir in binary_dirs {
-        push_unique_path(&mut out, dir.clone());
     }
     out
 }
 
-fn command_names_in_dirs<I, P>(dirs: I) -> Vec<String>
+fn command_names_in_dirs<I, P>(
+    dirs: I,
+    extensions: Option<&OsStr>,
+) -> Vec<String>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
     let mut names = BTreeSet::new();
     for dir in dirs {
-        collect_command_names(dir.as_ref(), &mut names);
+        collect_command_names(dir.as_ref(), extensions, &mut names);
     }
     names.into_iter().collect()
 }
 
 fn collect_command_names(
     dir: &Path,
+    extensions: Option<&OsStr>,
     names: &mut BTreeSet<String>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -80,7 +142,7 @@ fn collect_command_names(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if let Some(command) = command_name(&name) {
+        if let Some(command) = command_name(&name, extensions) {
             names.insert(command.to_owned());
         }
     }
@@ -114,13 +176,19 @@ fn is_executable_file(entry: &fs::DirEntry) -> bool {
 }
 
 #[cfg(unix)]
-fn command_name(name: &str) -> Option<&str> {
+fn command_name<'a>(
+    name: &'a str,
+    _: Option<&OsStr>,
+) -> Option<&'a str> {
     Some(name)
 }
 
 #[cfg(windows)]
-fn command_name(name: &str) -> Option<&str> {
-    let pathext = std::env::var("PATHEXT").ok()?;
+fn command_name<'a>(
+    name: &'a str,
+    extensions: Option<&OsStr>,
+) -> Option<&'a str> {
+    let pathext = extensions?.to_str()?;
     let extension = Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -160,7 +228,7 @@ mod tests {
         symlink(".", root.join("bin/directory-link")).expect("link to directory");
 
         assert_eq!(
-            command_names_in_dirs([root.join("bin")]),
+            command_names_in_dirs([root.join("bin")], None),
             vec!["rg", "ripgrep"]
         );
 
@@ -177,7 +245,7 @@ mod tests {
         write_executable(root.join("b/git"));
 
         assert_eq!(
-            command_names_in_dirs([root.join("a"), root.join("b")]),
+            command_names_in_dirs([root.join("a"), root.join("b")], Some(OsStr::new(".EXE"))),
             vec!["cargo", "git"]
         );
 
@@ -194,7 +262,8 @@ mod tests {
         assert_eq!(
             command_dirs(
                 Some(path.as_os_str()),
-                &[path_dir.clone(), config_dir.clone()]
+                &[path_dir.clone(), config_dir.clone()],
+                None,
             ),
             vec![path_dir, config_dir]
         );
@@ -209,9 +278,12 @@ mod tests {
         fs::create_dir_all(&binary_dir).expect("create binary dir");
         write_executable(binary_dir.join("cargo"));
 
-        let dirs = command_dirs(None, &[binary_dir]);
+        let dirs = command_dirs(None, &[binary_dir], None);
 
-        assert_eq!(command_names_in_dirs(dirs), vec!["cargo"]);
+        assert_eq!(
+            command_names_in_dirs(dirs, Some(OsStr::new(".EXE"))),
+            vec!["cargo"]
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -234,16 +306,61 @@ mod tests {
             binary_dirs: vec![second_dir],
             ..CommandEditorConfig::default()
         };
-        let catalog = CommandCatalog::from_config(&first);
+        let first_key = CatalogKey::new(&first, Some(&[]), Some(&root));
+        let second_key = CatalogKey::new(&second, Some(&[]), Some(&root));
+        let catalog = CommandCatalog::load(first_key);
 
         assert!(catalog.names().contains(&"first-tool".to_owned()));
         assert!(!catalog.names().contains(&"second-tool".to_owned()));
-        assert!(!catalog.matches_config(&second));
-        let catalog = CommandCatalog::from_config(&second);
+        assert!(!catalog.matches(&second_key));
+        let catalog = CommandCatalog::load(second_key);
         assert!(!catalog.names().contains(&"first-tool".to_owned()));
         assert!(catalog.names().contains(&"second-tool".to_owned()));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn forwarded_catalogs_use_their_own_path_and_launch_directory() {
+        let root = unique_test_dir("forwarded-catalog");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(first.join("bin")).unwrap();
+        fs::create_dir_all(second.join("tools")).unwrap();
+        write_executable(first.join("bin/first-tool"));
+        write_executable(second.join("tools/second-tool"));
+        let config = CommandEditorConfig {
+            binary_dirs: Vec::new(),
+            ..CommandEditorConfig::default()
+        };
+        let first_env = [
+            ("PATH".into(), "bin".into()),
+            ("PATHEXT".into(), ".EXE".into()),
+        ];
+        let second_env = [
+            ("PATH".into(), "tools".into()),
+            ("PATHEXT".into(), ".EXE".into()),
+        ];
+        let first_key = CatalogKey::new(&config, Some(&first_env), Some(&first));
+        let second_key = CatalogKey::new(&config, Some(&second_env), Some(&second));
+        let catalog = CommandCatalog::load(first_key);
+        assert_eq!(catalog.names().as_ref(), ["first-tool"]);
+        assert!(!catalog.matches(&second_key));
+        assert_eq!(
+            CommandCatalog::load(second_key).names().as_ref(),
+            ["second-tool"]
+        );
+        #[cfg(windows)]
+        {
+            let env = [
+                ("path".into(), "bin".into()),
+                ("pathext".into(), ".CMD".into()),
+            ];
+            let key = CatalogKey::new(&config, Some(&env), Some(&first));
+            assert!(!catalog.matches(&key));
+            assert!(CommandCatalog::load(key).names().is_empty());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

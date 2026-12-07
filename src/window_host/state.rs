@@ -81,6 +81,11 @@ pub(crate) enum WindowMessage {
     AllHistoryLoaded(Result<Vec<history41::StoredHistoryEntry>, String>),
     HistoryMutationFinished(Result<String, String>),
     CommandCatalogLoaded(CommandCatalog),
+    PathCompletionLoaded {
+        tab_id: TabId,
+        generation: u64,
+        result: commands41::PathCompletionResult,
+    },
     SetActiveInputTab(Option<TabId>),
     UseSoftwareRenderer,
     #[cfg(feature = "hardware-accelerated")]
@@ -113,6 +118,7 @@ pub(crate) enum TabMessage {
     PermissionRequestsReady,
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
     RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
+    RecordingFinished(crate::output_recording::RecordingResult),
     LocalPasteReady {
         requested_at: Instant,
         target: LocalPasteTarget,
@@ -367,6 +373,7 @@ pub(crate) struct InputRuntime {
 }
 
 pub(crate) struct CommandRuntime {
+    pub(crate) path_completions: super::command_runtime::PathCompletions,
     pub(crate) catalog: CommandCatalog,
     pub(crate) catalog_updated: Option<Instant>,
     pub(crate) catalog_loading: bool,

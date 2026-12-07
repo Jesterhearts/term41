@@ -430,13 +430,13 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
-    const SCHEMA_VERSION: u32 = 1;
-    let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    const SCHEMA_VERSION: u32 = 2;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema(version));
     }
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    let transaction = conn.unchecked_transaction()?;
     transaction.execute_batch(
         "\
         CREATE TABLE IF NOT EXISTS commands_by_cwd (
@@ -462,6 +462,17 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
             ON commands_global (submitted_millis DESC, id DESC);
         ",
     )?;
+    if version < 2 {
+        // A replacement character may be literal or stand for any invalid
+        // byte sequence. Keep these entries available to global history and
+        // explicit deletion without attributing them to a live directory.
+        transaction.execute_batch(
+            "UPDATE commands_by_cwd SET cwd_key = char(0) || 'legacy:' || cwd_key
+                 WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;
+             UPDATE commands_global SET cwd_key = char(0) || 'legacy:' || cwd_key
+                 WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;",
+        )?;
+    }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
@@ -480,10 +491,35 @@ struct ResolvedCwd {
 
 fn resolve_cwd(path: &Path) -> ResolvedCwd {
     let display = path_to_string(path);
-    let key = fs::canonicalize(path)
-        .map(|path| path_to_string(&path))
-        .unwrap_or_else(|_| display.clone());
+    let canonical = fs::canonicalize(path).ok();
+    let key = native_path_key(canonical.as_deref().unwrap_or(path));
     ResolvedCwd { key, display }
+}
+
+fn native_path_key(path: &Path) -> String {
+    if let Some(text) = path.to_str().filter(|text| !text.contains('\0')) {
+        return text.to_owned();
+    }
+    use std::fmt::Write;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStrExt;
+
+    // Use the native representation for persistent keys. In particular,
+    // OsStr::as_encoded_bytes does not promise a stable on-disk encoding.
+    #[cfg(windows)]
+    let (mut key, units) = ("\0utf16:".to_owned(), path.as_os_str().encode_wide());
+    #[cfg(unix)]
+    let (mut key, units) = {
+        use std::os::unix::ffi::OsStrExt;
+        (
+            "\0unix:".to_owned(),
+            path.as_os_str().as_bytes().iter().copied(),
+        )
+    };
+    for unit in units {
+        write!(key, "{:0width$x}", unit, width = size_of_val(&unit) * 2).unwrap();
+    }
+    key
 }
 
 fn path_to_string(path: &Path) -> String {
@@ -827,6 +863,79 @@ mod tests {
                 ),
             ]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_directories_keep_separate_history() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = temp_root("non_utf8_directories_keep_separate_history");
+        let a = root.join(OsString::from_vec(vec![b'a', 0x80]));
+        let b = root.join(OsString::from_vec(vec![b'a', 0x81]));
+        assert_eq!(a.to_string_lossy(), b.to_string_lossy());
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        store_at(&store, "first", a.clone(), 1);
+        store_at(&store, "second", b.clone(), 2);
+
+        for (cwd, expected) in [(&a, "first"), (&b, "second")] {
+            let mut query = HistoryQuery::cwd(cwd.clone(), 10);
+            query.include_global_fallback = false;
+            assert_eq!(
+                commands(recent_commands(&store, query.clone()).unwrap()),
+                [expected]
+            );
+            assert_eq!(clear_cwd(&store, cwd).unwrap(), 2);
+            assert!(recent_commands(&store, query).unwrap().is_empty());
+        }
+        assert!(all_commands(&store).unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migrations_keep_legacy_ambiguous_keys_out_of_directory_deletion() {
+        let root = temp_root("legacy_directory_keys");
+        let regular = root.join("regular");
+        let ambiguous = root.join("ambiguous\u{fffd}");
+        fs::create_dir_all(&regular).unwrap();
+        fs::create_dir_all(&ambiguous).unwrap();
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        store_at(&store, "ordinary", regular.clone(), 1);
+        store_at(&store, "ambiguous", ambiguous.clone(), 2);
+        store
+            .writer
+            .lock()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        drop(store);
+
+        let store = open(&path).unwrap();
+        let cwd_only = |cwd| HistoryQuery {
+            include_global_fallback: false,
+            ..HistoryQuery::cwd(cwd, 10)
+        };
+        assert_eq!(
+            commands(recent_commands(&store, cwd_only(regular)).unwrap()),
+            ["ordinary"]
+        );
+        assert!(
+            recent_commands(&store, cwd_only(ambiguous.clone()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(clear_cwd(&store, &ambiguous).unwrap(), 0);
+        let entries = all_commands(&store).unwrap();
+        assert_eq!(stored_commands(&entries), ["ambiguous", "ordinary"]);
+        assert_eq!(
+            delete_entries(&store, &[entries[0].key.clone()]).unwrap(),
+            2
+        );
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 

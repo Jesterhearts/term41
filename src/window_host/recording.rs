@@ -18,6 +18,8 @@ use super::WindowMessage;
 use super::notify_interaction_changed;
 use crate::output_recording::PreparedRecording;
 use crate::output_recording::RecorderControl;
+use crate::output_recording::RecordingEnd;
+use crate::output_recording::RecordingResult;
 
 pub(crate) fn update_recording_popup_view(
     host: &mut WindowHost,
@@ -92,17 +94,55 @@ pub(crate) fn finish_recording_start(
         .route
         .exited
         .load(std::sync::atomic::Ordering::Acquire)
+        || target
+            .route
+            .output_drained
+            .load(std::sync::atomic::Ordering::Acquire)
     {
+        super::show_toast(host, "Terminal output has closed");
         return;
     }
-    let message = match prepared.and_then(|prepared| target.recorder.start(prepared)) {
+    let proxy = host.render.event_proxy.clone();
+    let message = match prepared.and_then(|prepared| {
+        target.recorder.start(prepared, move |result| {
+            proxy.send_tab_event(id, TabMessage::RecordingFinished(result));
+        })
+    }) {
         Ok(()) => "Output recording started".to_owned(),
         Err(error) => format!("Could not start output recording: {error}"),
     };
     super::show_toast(host, message);
 }
 
-pub(crate) fn show_recording_completed_popup(
+pub(crate) fn finish_recording(
+    host: &mut WindowHost,
+    result: RecordingResult,
+) {
+    if matches!(result.end, RecordingEnd::Complete) {
+        show_recording_completed_popup(host, result.path);
+    } else {
+        super::show_toast(host, recording_result_message(&result));
+    }
+}
+
+pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
+    let path = result.path.display();
+    match &result.end {
+        RecordingEnd::Complete => format!("Recorded to {path}."),
+        RecordingEnd::SizeLimit => format!("Recording reached its size limit. Saved to {path}."),
+        RecordingEnd::WriterBehind => {
+            format!("Storage could not keep up. Partial recording: {path}.")
+        }
+        RecordingEnd::DrainTimeout => {
+            format!("PTY output did not close in time. Partial recording: {path}.")
+        }
+        RecordingEnd::Io(error) => {
+            format!("Recording I/O failed: {error}. Partial recording: {path}.")
+        }
+    }
+}
+
+fn show_recording_completed_popup(
     host: &mut WindowHost,
     path: PathBuf,
 ) {

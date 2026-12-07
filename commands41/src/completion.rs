@@ -44,7 +44,21 @@ impl CompletionOffer {
 pub(crate) struct DisplayedCompletion {
     pub(crate) buffer: String,
     pub(crate) cursor: usize,
+    pub(crate) current_dir: Option<std::path::PathBuf>,
     pub(crate) offer: Option<CompletionOffer>,
+}
+
+pub(crate) fn discard_paths_for_other_directory(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) {
+    if editor
+        .path_cycle
+        .as_ref()
+        .is_some_and(|cycle| Some(&cycle.current_dir) != settings.current_dir.as_ref())
+    {
+        editor.path_cycle = None;
+    }
 }
 
 pub(crate) fn completion_preview(
@@ -192,6 +206,8 @@ fn take_completion_offer(
     if let Some(displayed) = editor.displayed_completion.take()
         && displayed.cursor == editor.cursor
         && displayed.buffer == editor.buffer
+        && (!matches!(displayed.offer, Some(CompletionOffer::Path(_)))
+            || displayed.current_dir == settings.current_dir)
     {
         return displayed.offer;
     }

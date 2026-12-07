@@ -91,7 +91,6 @@ use super::scroll_host_history_deletion;
 use super::send;
 use super::set_command_editor_view;
 use super::settle_permission_modal;
-use super::show_recording_completed_popup;
 use super::show_recording_start_popup;
 use super::show_toast;
 use super::stop_selection_drag;
@@ -696,6 +695,7 @@ fn handle_command_editor_input(
             context.current_dir,
             command_words,
             history_entries,
+            host.command.path_completions.source(tab_id),
         );
         let editor_was_empty = target.command_editor.is_empty();
         let outcome = apply_input(&mut target.command_editor, input.clone(), &settings);
@@ -1073,10 +1073,13 @@ pub(crate) fn run_local_action(
         Action::ToggleOutputRecording => {
             if target.recording_start_pending {
                 show_toast(host, "Preparing output recording");
-            } else if target.recorder.is_active() {
-                if let Some(path) = target.recorder.stop() {
-                    show_recording_completed_popup(host, path);
-                }
+            } else if target.recorder.is_busy() {
+                target.recorder.stop();
+                show_toast(host, "Finishing output recording");
+            } else if target.route.exited.load(Ordering::Acquire)
+                || target.route.output_drained.load(Ordering::Acquire)
+            {
+                show_toast(host, "Terminal output has closed");
             } else if let Some(path) = next_recording_path() {
                 show_recording_start_popup(host, path);
             } else {
@@ -1114,7 +1117,6 @@ pub(crate) fn run_local_command_palette_invocation(
                 .endpoints
                 .get(&tab_id)
                 .and_then(|target| target.foreground.working_directory())
-                .filter(|dir| dir.is_dir())
                 .or_else(|| host.input.launch_directory.clone());
             let cwd = resolve_command_palette_working_directory(base, &argument);
             host.render

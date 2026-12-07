@@ -63,14 +63,16 @@ impl crate::Terminal {
             settings.cursor_style,
         );
         set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);
-        set_default_status_display(
-            &mut self.active,
-            &mut self.stash,
-            &mut self.viewport,
-            &self.palette,
-            &mut self.default_status_display,
-            settings.status_display,
-        );
+        if self.default_status_display != settings.status_display {
+            set_default_status_display(
+                &mut self.active,
+                &mut self.stash,
+                &mut self.viewport,
+                &self.palette,
+                &mut self.default_status_display,
+                settings.status_display,
+            );
+        }
         set_scrollback_policy(
             &mut self.active,
             &mut self.stash,
@@ -226,6 +228,26 @@ mod tests {
 
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn applying_unchanged_status_default_preserves_the_application_display() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[2$~");
+        assert_eq!(
+            crate::view::status_display_kind(term.active()),
+            StatusDisplayKind::HostWritable
+        );
+        let config = config41::Config {
+            status_line: config41::StatusLineMode::Off,
+            ..config41::Config::default()
+        };
+        term.inner.apply_settings((&config).into());
+        assert_eq!(term.viewport().rows, 23);
+        assert_eq!(
+            crate::view::status_display_kind(term.active()),
+            StatusDisplayKind::HostWritable
+        );
+    }
 
     #[test]
     fn config_default_cursor_style_overrides_xterm_default() {

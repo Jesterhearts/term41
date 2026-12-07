@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -12,8 +14,12 @@ use crate::shell_words::current_completion_word;
 use crate::shell_words::is_command_completion_word;
 use crate::shell_words::is_path_separator;
 
-#[derive(Debug)]
-struct PathCompletionRequest {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathCompletionRequest {
+    buffer: String,
+    cursor: usize,
+    current_dir: PathBuf,
+    word: String,
     directory: PathBuf,
     entry_prefix: String,
     typed_entry_prefix: String,
@@ -23,10 +29,52 @@ struct PathCompletionRequest {
     syntax: PathCompletionSyntax,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathCompletionResult {
+    request: PathCompletionRequest,
+    candidates: Vec<PathCompletionCandidate>,
+}
+
+impl PathCompletionRequest {
+    /// Resolve a completion off the input thread with bounded work and results.
+    pub fn scan(self) -> PathCompletionResult {
+        const MAX_DIRECTORY_ENTRIES: usize = 100_000;
+        const MAX_PATH_CANDIDATES: usize = 256;
+        let candidates =
+            path_completion_candidates(&self, MAX_DIRECTORY_ENTRIES, MAX_PATH_CANDIDATES)
+                .unwrap_or_default();
+        PathCompletionResult {
+            request: self,
+            candidates,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PathCompletionCandidate {
     pub(crate) completed_word: String,
     pub(crate) is_dir: bool,
+}
+
+impl Ord for PathCompletionCandidate {
+    fn cmp(
+        &self,
+        other: &Self,
+    ) -> Ordering {
+        other
+            .is_dir
+            .cmp(&self.is_dir)
+            .then_with(|| self.completed_word.cmp(&other.completed_word))
+    }
+}
+
+impl PartialOrd for PathCompletionCandidate {
+    fn partial_cmp(
+        &self,
+        other: &Self,
+    ) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Debug)]
@@ -43,6 +91,7 @@ struct PathCompletionWord {
 pub(crate) struct PathCompletionCycle {
     pub(crate) base: String,
     pub(crate) cursor: usize,
+    pub(crate) current_dir: PathBuf,
     word: String,
     pub(crate) candidates: Vec<PathCompletionCandidate>,
     pub(crate) index: usize,
@@ -78,28 +127,35 @@ pub(super) fn path_completion_offer(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Option<PathCompletionCycle> {
-    let (word, mut candidates) =
-        path_completion_word_and_candidates(&editor.buffer, editor.cursor, settings)?;
-    candidates.retain(|candidate| {
-        candidate.completed_word != word && candidate.completed_word.starts_with(&word)
-    });
+    let request = editor.path_completion_request(settings)?;
+    let candidates = match &settings.path_completion {
+        crate::PathCompletionSource::Inline => {
+            path_completion_candidates(&request, usize::MAX, usize::MAX)?
+        }
+        crate::PathCompletionSource::Background(result) => {
+            let result = result.as_ref().filter(|result| result.request == request)?;
+            result.candidates.clone()
+        }
+    };
+    let word = request.word;
     if candidates.is_empty() {
         return None;
     }
     Some(PathCompletionCycle {
         base: editor.buffer.clone(),
         cursor: editor.cursor,
+        current_dir: request.current_dir,
         word,
         candidates,
         index: 0,
     })
 }
 
-fn path_completion_word_and_candidates(
+pub(crate) fn editor_path_completion_request(
     buffer: &str,
     cursor: usize,
     settings: &EditorSettings,
-) -> Option<(String, Vec<PathCompletionCandidate>)> {
+) -> Option<PathCompletionRequest> {
     let current_dir = settings.current_dir.as_deref()?;
     let word = current_path_completion_word(buffer, cursor, settings)?;
     if word.decoded.is_empty()
@@ -108,14 +164,7 @@ fn path_completion_word_and_candidates(
         return None;
     }
 
-    let request = path_completion_request(current_dir, &word)?;
-    let mut candidates = path_completion_candidates(&request)?;
-    candidates.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.completed_word.cmp(&b.completed_word))
-    });
-    Some((word.raw, candidates))
+    path_completion_request(buffer, cursor, current_dir, &word)
 }
 
 fn current_path_completion_word(
@@ -242,6 +291,8 @@ fn is_explicit_path(word: &str) -> bool {
 }
 
 fn path_completion_request(
+    buffer: &str,
+    cursor: usize,
     current_dir: &Path,
     word: &PathCompletionWord,
 ) -> Option<PathCompletionRequest> {
@@ -261,6 +312,10 @@ fn path_completion_request(
         return None;
     }
     Some(PathCompletionRequest {
+        buffer: buffer.to_owned(),
+        cursor,
+        current_dir: current_dir.to_owned(),
+        word: word.raw.clone(),
         directory,
         entry_prefix: entry_prefix.to_owned(),
         typed_entry_prefix,
@@ -342,10 +397,12 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn path_completion_candidates(
-    request: &PathCompletionRequest
+    request: &PathCompletionRequest,
+    max_entries: usize,
+    max_candidates: usize,
 ) -> Option<Vec<PathCompletionCandidate>> {
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(&request.directory).ok()? {
+    let mut candidates = BinaryHeap::new();
+    for entry in fs::read_dir(&request.directory).ok()?.take(max_entries) {
         let Ok(entry) = entry else {
             continue;
         };
@@ -370,12 +427,22 @@ fn path_completion_candidates(
             "{}{}{encoded}",
             request.completed_prefix, request.typed_entry_prefix
         );
-        candidates.push(PathCompletionCandidate {
+        if completed_word == request.word || !completed_word.starts_with(&request.word) {
+            continue;
+        }
+        let candidate = PathCompletionCandidate {
             completed_word,
             is_dir,
-        });
+        };
+        if candidates.len() < max_candidates {
+            candidates.push(candidate);
+        } else if let Some(mut last) = candidates.peek_mut()
+            && candidate < *last
+        {
+            *last = candidate;
+        }
     }
-    Some(candidates)
+    Some(candidates.into_sorted_vec())
 }
 
 fn encode_path_completion_text(

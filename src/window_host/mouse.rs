@@ -273,6 +273,7 @@ pub(crate) fn command_editor_settings_for_mouse(
             context.current_dir,
             command_words,
             history_entries,
+            host.command.path_completions.source(tab_id),
         ),
         vim_mode,
     ))

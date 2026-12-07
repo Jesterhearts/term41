@@ -26,6 +26,8 @@ pub(crate) struct SnapshotDirtyBaseline {
     scroll_bottom: u32,
     grid_rows_len: usize,
     total_popped: usize,
+    document_origin: u64,
+    page_memory: bool,
     viewport_top: usize,
     viewport_rows: u32,
     viewport_cols: u32,
@@ -86,7 +88,15 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         scroll_bottom: terminal.active.scroll_bottom,
         grid_rows_len: terminal.active.grid.rows.len(),
         total_popped: terminal.active.grid.total_popped,
-        viewport_top: terminal.viewport.top_index(terminal.active.grid.rows.len()),
+        document_origin: if terminal.on_alt_screen {
+            0
+        } else {
+            screen::active_block_document_base(&terminal.active)
+                - terminal.active.grid.total_popped as u64
+        },
+        viewport_top: screen::screen_viewport(&terminal.active, &terminal.viewport)
+            .top_index(terminal.active.grid.rows.len()),
+        page_memory: screen::page_memory_active(&terminal.active),
         viewport_rows: terminal.viewport.rows,
         viewport_cols: terminal.viewport.cols,
         offset: terminal.active.offset,
@@ -155,10 +165,6 @@ fn basic_action_dirty_scope(
     if before.active_display == screen::ActiveDisplay::Status {
         return SnapshotDirtyScope::CursorRows;
     }
-    if before.cursor_row != before.scroll_bottom {
-        return SnapshotDirtyScope::CursorRows;
-    }
-
     // UTF-8 byte length bounds the advance, including for a scalar split
     // across reads. Compare against the effective width of a DEC wide row.
     let max_advance = match action {
@@ -166,7 +172,9 @@ fn basic_action_dirty_scope(
         dispatch::BasicAction::PrintText(run) => run.len(),
         dispatch::BasicAction::Print(text) => text.len(),
         dispatch::BasicAction::Print8Bit(_) => 1,
-        dispatch::BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c') => {
+        dispatch::BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c')
+            if before.cursor_row == before.scroll_bottom =>
+        {
             return SnapshotDirtyScope::All;
         }
         dispatch::BasicAction::Execute(_) => return SnapshotDirtyScope::CursorRows,
@@ -174,6 +182,8 @@ fn basic_action_dirty_scope(
     let viewport = screen::screen_viewport(&terminal.active, &terminal.viewport);
     let cols = crate::parser::current_row_display_cols(&terminal.active, &viewport);
     if (before.cursor_col as usize).saturating_add(max_advance) > cols as usize {
+        // One print run can wrap several times and scroll rows above its
+        // starting cursor, even when it starts above the scroll margin.
         SnapshotDirtyScope::All
     } else {
         SnapshotDirtyScope::CursorRows
@@ -186,19 +196,23 @@ pub(crate) fn mark_snapshot_dirty_after(
     scope: SnapshotDirtyScope,
 ) {
     let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
+    if scope == SnapshotDirtyScope::None {
+        return;
+    }
+    let mut after = snapshot_dirty_baseline(terminal);
+    if terminal.search.active && !terminal.search.query.is_empty() {
+        mark_search_dirty(terminal, before, after, scope, sized_text_changed);
+    }
     match scope {
         SnapshotDirtyScope::None => return,
         SnapshotDirtyScope::All => {
-            terminal.search.invalidate();
             terminal.snapshot.mark_all();
             return;
         }
         SnapshotDirtyScope::CursorRows => {}
     }
-    terminal.search.invalidate();
-
-    let mut after = snapshot_dirty_baseline(terminal);
     if sized_text_changed
+        || ((before.page_memory || after.page_memory) && scope == SnapshotDirtyScope::All)
         || before.grid_rows_len != after.grid_rows_len
         || before.total_popped != after.total_popped
         || before.viewport_top != after.viewport_top
@@ -227,5 +241,37 @@ pub(crate) fn mark_snapshot_dirty_after(
 
     if after.active_display != before.active_display {
         terminal.snapshot.mark_all();
+    }
+}
+
+fn mark_search_dirty(
+    terminal: &mut Terminal,
+    before: SnapshotDirtyBaseline,
+    after: SnapshotDirtyBaseline,
+    scope: SnapshotDirtyScope,
+    sized_text_changed: bool,
+) {
+    if sized_text_changed
+        || before.document_origin != after.document_origin
+        || before.total_popped > after.total_popped
+        || before.viewport_cols != after.viewport_cols
+    {
+        terminal.search.invalidate();
+        return;
+    }
+    let before_top = before.document_origin + (before.total_popped + before.viewport_top) as u64;
+    let after_top = after.document_origin + (after.total_popped + after.viewport_top) as u64;
+    if scope == SnapshotDirtyScope::All {
+        terminal.search.invalidate_rows(
+            before_top.min(after_top)
+                ..(before_top + u64::from(before.viewport_rows))
+                    .max(after_top + u64::from(after.viewport_rows)),
+        );
+    } else if before.active_display == screen::ActiveDisplay::Main {
+        let before_row = before_top + u64::from(before.cursor_row);
+        let after_row = after_top + u64::from(after.cursor_row);
+        terminal
+            .search
+            .invalidate_rows(before_row.min(after_row)..before_row.max(after_row) + 1);
     }
 }
