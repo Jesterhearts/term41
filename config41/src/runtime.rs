@@ -399,10 +399,12 @@ mod tests {
 
         thread::scope(|scope| {
             let (sender, events) = mpsc::channel();
-            let sender = std::sync::Arc::new(Mutex::new(Some(sender)));
-            let event_sender = sender.clone();
+            // The scoped thread must see the channel close even if an assertion
+            // panics.
+            let sender = std::sync::Arc::new(sender);
+            let event_sender = std::sync::Arc::downgrade(&sender);
             let watcher = watch_config_dir(&dir, move |event| {
-                if let Some(sender) = event_sender.lock().as_ref() {
+                if let Some(sender) = event_sender.upgrade() {
                     let _ = sender.send(event);
                 }
             })
@@ -428,7 +430,6 @@ mod tests {
                     break;
                 }
             }
-            sender.lock().take();
         });
         std::fs::remove_dir_all(root).unwrap();
     }

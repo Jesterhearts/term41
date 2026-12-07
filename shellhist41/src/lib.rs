@@ -525,9 +525,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn command_timeout_also_applies_to_stdout_inherited_by_a_descendant() {
-        let error =
-            run_command("sh", ["-c", "sleep 1 & exit 0"], Duration::from_millis(50)).unwrap_err();
+    fn command_timeout_also_applies_to_stdout_after_child_exits() {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+
+        // Keep the reader connected without sending EOF, as when a descendant
+        // still holds the writing end of stdout.
+        let error = thread::scope(|scope| {
+            let (reader, stdout) = mpsc::channel();
+            let (finished, result) = mpsc::channel();
+            scope.spawn(move || {
+                let result = wait_for_command(
+                    &mut child,
+                    "sh".to_owned(),
+                    Instant::now(),
+                    Duration::ZERO,
+                    stdout,
+                );
+                let _ = finished.send(result);
+            });
+            let result = result.recv_timeout(Duration::from_secs(5));
+            drop(reader);
+            result.expect("stdout deadline did not return").unwrap_err()
+        });
         assert!(matches!(error, ShellHistoryError::CommandTimedOut(_)));
     }
 

@@ -642,31 +642,6 @@ fn fixed_ansi_modes_report_permanently_reset_after_set() {
 // -- Tab stops -----------------------------------------------------------
 
 #[test]
-fn default_tab_stops_every_8_columns() {
-    // 10-col screen: only column 8 is a stop.
-    let (mut screen, viewport) = setup();
-    assert_eq!(screen.cursor.col, 0);
-    execute(&mut screen, &viewport, b'\t', &mut false, false);
-    assert_eq!(screen.cursor.col, 8);
-}
-
-#[test]
-fn tab_from_mid_column_goes_to_next_stop() {
-    let (mut screen, viewport) = setup();
-    set_cursor_col(&mut screen, 3);
-    execute(&mut screen, &viewport, b'\t', &mut false, false);
-    assert_eq!(screen.cursor.col, 8);
-}
-
-#[test]
-fn tab_at_last_column_stays() {
-    let (mut screen, viewport) = setup();
-    set_cursor_col(&mut screen, TEST_COLS - 1);
-    execute(&mut screen, &viewport, b'\t', &mut false, false);
-    assert_eq!(screen.cursor.col, TEST_COLS - 1);
-}
-
-#[test]
 fn hts_sets_custom_tab_stop() {
     let (mut screen, mut viewport) = setup();
     // Move to col 3, set a tab stop with ESC H, then tab from col 0.

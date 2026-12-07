@@ -2,7 +2,7 @@ default:
   image: rust:bookworm
   before_script:
     - apt-get update
-    - apt-get install -y --no-install-recommends libxkbcommon-dev zsh
+    - apt-get install -y --no-install-recommends bash fish libxkbcommon-dev zsh
 
 stages:
   - test
@@ -11,7 +11,22 @@ workspace:
   stage: test
   script:
     - cargo test --locked --workspace
+    # PowerShell runs separately because it is not in the Debian package repository.
+    - cargo test --locked -p hooks41 -- --ignored --skip powershell_hook_reports_prompt_and_command_lifecycle
     - cargo test --locked -p term41 --no-default-features
+
+powershell:
+  stage: test
+  before_script:
+    - >-
+      curl --fail --silent --show-error --location
+      https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb
+      --output /tmp/packages-microsoft-prod.deb
+    - dpkg -i /tmp/packages-microsoft-prod.deb
+    - apt-get update
+    - apt-get install -y --no-install-recommends powershell
+  script:
+    - cargo test --locked -p hooks41 powershell_hook_reports_prompt_and_command_lifecycle -- --ignored
 
 format:
   stage: test

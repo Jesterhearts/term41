@@ -973,7 +973,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn da1_replies_vt420() {
+    fn da1_reports_lower_conformance_by_default() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[c");
         assert_eq!(term.take_pending_output(), b"\x1b[?63;7;21;22;28;29c");
@@ -1037,13 +1037,6 @@ mod integration_tests {
         assert_eq!(term.modes.conformance_level, ConformanceLevel::Level1);
         assert_eq!(term.modes.c1_mode, crate::C1Mode::SevenBit);
         assert_eq!(term.take_pending_output(), b"\x1b[>41;0;0c");
-    }
-
-    #[test]
-    fn da1_downgrades_when_macros_are_not_allowlisted() {
-        let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?63;7;21;22;28;29c");
     }
 
     #[test]

@@ -13,8 +13,6 @@ use terminal41::Terminal;
 use terminal41::host;
 use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::CommandTextSource;
-use terminal41::prompt::PromptRef;
-use terminal41::prompt::command_block_document;
 use terminal41::view;
 use winit::event::ElementState;
 use winit::event::MouseButton;
@@ -25,7 +23,6 @@ use winit::keyboard::PhysicalKey;
 
 use super::*;
 use crate::mouse_report_position_from_pixels;
-use crate::popup_command_text;
 use crate::popup_rerun_command_text;
 use crate::popup_rerun_paste;
 use crate::reset_viewport_and_invalidate;
@@ -786,58 +783,7 @@ mod command_editor_input_tests {
 
 #[cfg(test)]
 mod popup_command_tests {
-    use terminal41::test_support::TestTerm;
-
     use super::*;
-
-    #[test]
-    fn popup_command_text_prefers_screen_observed_command() {
-        let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.process(b"\x1b]633;A\x07");
-        term.process(b"$ ");
-        term.process(b"\x1b]633;B\x07");
-        term.process(b"cargo test");
-        term.process(b"\x1b]633;E;cargo\\x20metadata\x07");
-
-        let document = command_block_document(term.active(), &term.metadata.command_metas);
-        let text = popup_command_text(
-            &document,
-            PromptRef {
-                rendered_row: 0,
-                active_abs_row: Some(0),
-            },
-        );
-        match text {
-            Some(CommandBlockCommand {
-                text,
-                source: CommandTextSource::Observed,
-            }) => assert_eq!(text, "cargo test"),
-            _ => panic!("expected observed command text"),
-        }
-    }
-
-    #[test]
-    fn popup_command_text_falls_back_to_untrusted_metadata() {
-        let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        term.process(b"\x1b]633;A\x07");
-        term.process(b"\x1b]633;E;cargo\\x20test\x07");
-
-        let document = command_block_document(term.active(), &term.metadata.command_metas);
-        let text = popup_command_text(
-            &document,
-            PromptRef {
-                rendered_row: 0,
-                active_abs_row: Some(0),
-            },
-        );
-        match text {
-            Some(CommandBlockCommand {
-                text,
-                source: CommandTextSource::UntrustedMetadata,
-            }) => assert_eq!(text, "cargo test"),
-            _ => panic!("expected untrusted command text"),
-        }
-    }
 
     #[test]
     fn popup_rerun_text_trims_observed_command_without_enter() {

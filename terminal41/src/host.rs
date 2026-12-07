@@ -19,7 +19,14 @@ use crate::io::mouse::should_report;
 
 /// Whether synchronized-output mode is still within its safety deadline.
 pub fn synchronized_update_active(since: Option<Instant>) -> bool {
-    since.is_some_and(|start| start.elapsed() < SYNCHRONIZED_UPDATE_TIMEOUT)
+    since.is_some_and(|start| synchronized_update_active_at(start, Instant::now()))
+}
+
+fn synchronized_update_active_at(
+    start: Instant,
+    now: Instant,
+) -> bool {
+    now.saturating_duration_since(start) < SYNCHRONIZED_UPDATE_TIMEOUT
 }
 
 /// Emit a focus-in/focus-out report when focus reporting is enabled.
@@ -232,9 +239,9 @@ mod tests {
     #[test]
     fn bsu_sets_synchronized_update_flag() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        assert!(!term.is_synchronized_update_active());
+        assert!(term.modes.synchronized_update_since.is_none());
         term.process(b"\x1b[?2026h");
-        assert!(term.is_synchronized_update_active());
+        assert!(term.modes.synchronized_update_since.is_some());
     }
 
     #[test]
@@ -242,16 +249,21 @@ mod tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?2026h");
         term.process(b"\x1b[?2026l");
-        assert!(!term.is_synchronized_update_active());
         assert!(term.modes.synchronized_update_since.is_none());
     }
 
     #[test]
     fn synchronized_update_expires_after_timeout() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.process(b"\x1b[?2026h");
-        term.modes.synchronized_update_since =
-            Some(Instant::now() - SYNCHRONIZED_UPDATE_TIMEOUT - Duration::from_millis(1));
-        assert!(!term.is_synchronized_update_active());
+        let start = Instant::now();
+        let deadline = start + SYNCHRONIZED_UPDATE_TIMEOUT;
+        assert!(!synchronized_update_active(None));
+        assert!(!synchronized_update_active(Some(
+            start - SYNCHRONIZED_UPDATE_TIMEOUT
+        )));
+        assert!(synchronized_update_active_at(
+            start,
+            deadline - Duration::from_nanos(1)
+        ));
+        assert!(!synchronized_update_active_at(start, deadline));
     }
 }

@@ -139,12 +139,15 @@ fn animation_control_reaches_unicode_placeholders_and_stops_scheduling_at_loop_e
     send(&mut term, "a=T,i=7,s=1,v=1,U=1,c=1,r=1", &[255, 0, 0, 255]);
     term.process("\x1b[38;5;7m\u{10eeee}\u{0305}\u{0305}".as_bytes());
     send(&mut term, "a=f,i=7,s=1,v=1,z=100", &[0, 0, 255, 255]);
+    // Playback clamps a time before it started to zero elapsed.
+    let before_start = Instant::now();
     term.process(b"\x1b_Ga=a,i=7,r=1,z=100,s=3,v=2\x1b\\");
-    let now = Instant::now();
-    let running = visible(&term, now);
+    let after_start = Instant::now();
+    let running = visible(&term, before_start);
     assert_eq!(running.len(), 1);
-    assert!(running[0].next_frame_in.is_some());
-    let finished = visible(&term, now + Duration::from_secs(1));
+    assert_eq!(running[0].image.frames[0].pixels, [255, 0, 0, 255]);
+    assert_eq!(running[0].next_frame_in, Some(Duration::from_millis(100)));
+    let finished = visible(&term, after_start + Duration::from_secs(1));
     assert_eq!(finished[0].image.frames[0].pixels, [0, 0, 255, 255]);
     assert!(finished[0].next_frame_in.is_none());
     assert_ne!(running[0].id, finished[0].id);
@@ -204,15 +207,29 @@ fn image_numbers_errors_quiet_modes_and_c1_replies() {
 fn invalid_animation_selectors_are_silent_and_valid_controls_still_apply() {
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
-    send(&mut term, "a=f,i=7,s=2,v=1", &[0, 0, 255, 255].repeat(2));
+    send(
+        &mut term,
+        "a=f,i=7,s=2,v=1,z=100",
+        &[0, 0, 255, 255].repeat(2),
+    );
     term.take_pending_output();
     term.process(b"\x1b_Ga=a,i=7,r=99,c=2,s=1\x1b\\");
+    let before_start = Instant::now();
+    let stopped = visible(&term, before_start);
     assert_eq!(
-        visible(&term, Instant::now())[0].image.frames[0].pixels,
+        stopped[0].image.frames[0].pixels,
         [0, 0, 255, 255].repeat(2)
     );
-    term.process(b"\x1b_Ga=a,i=7,c=99,r=1,z=100,s=3,v=2\x1b\\");
-    let finished = visible(&term, Instant::now() + Duration::from_secs(1));
+    assert!(stopped[0].next_frame_in.is_none());
+    term.process(b"\x1b_Ga=a,i=7,c=99,r=2,z=150,s=3,v=2\x1b\\");
+    let after_start = Instant::now();
+    let running = visible(&term, before_start);
+    assert_eq!(
+        running[0].image.frames[0].pixels,
+        [0, 0, 255, 255].repeat(2)
+    );
+    assert_eq!(running[0].next_frame_in, Some(Duration::from_millis(150)));
+    let finished = visible(&term, after_start + Duration::from_secs(1));
     assert_eq!(
         finished[0].image.frames[0].pixels,
         [0, 0, 255, 255].repeat(2)

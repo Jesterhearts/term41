@@ -1057,6 +1057,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires bash on PATH; run the shell integration tests explicitly"]
     fn hooked_bash_loads_login_profile_in_native_bash_mode() {
         let installed = install_shell_hooks_with_environment(
             detect_shell_path(Some(OsStr::new("bash"))),
@@ -1096,14 +1097,8 @@ mod tests {
             .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
             .envs(command.env.iter().map(|(key, value)| (key, value)))
             .env("__TERM41_BASH_INIT", literal_init_path)
-            .output();
-        if output
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            return;
-        }
-        let output = output.unwrap();
+            .output()
+            .expect("run bash login hook test");
         assert!(output.status.success(), "{:?}", output);
         assert!(output.stdout.ends_with(b"1\noriginal $ENV\nfunction\n"));
     }
@@ -1131,6 +1126,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires zsh on PATH or TERM41_TEST_ZSH; run the shell integration tests explicitly"]
     fn hooked_zsh_restores_startup_directory_before_native_login_files() {
         let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
         let detection = ShellDetection::Supported {
@@ -1192,21 +1188,20 @@ mod tests {
                     r#"print -r -- "$TERM41_TEST_ORDER" "$ZDOTDIR" "$HISTFILE"
 __term41_start_prompt_hooks
 print -r -- "${precmd_functions[@]}"
-print -rP -- "$PROMPT""#,
+print -rP -- "$PROMPT"
+__term41_preexec
+false
+__term41_precmd
+[[ $? -eq 1 ]]"#,
                 ])
+                .current_dir(&config)
                 .env("HOME", &home)
                 .env("TERM41_TEST_CONFIG", &config)
                 .env("TERM41_TEST_ORIGINAL", &original)
                 .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
                 .envs(command.env.iter().map(|(key, value)| (key, value)))
-                .output();
-            if output
-                .as_ref()
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            {
-                return;
-            }
-            let output = output.unwrap();
+                .output()
+                .expect("run zsh login hook test");
             assert!(output.status.success(), "{output:?}");
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(stdout.contains(&format!(
@@ -1219,6 +1214,11 @@ print -rP -- "$PROMPT""#,
                 "custom prompt> \x1b]133;B;term41={}\x07",
                 installed.prompt_token().unwrap()
             )));
+            assert!(stdout.contains("\x1b]133;A\x07"));
+            assert!(stdout.contains("\x1b]133;C\x07\x1b]133;D;1\x07"));
+            assert!(stdout.split('\x07').any(|part| {
+                part.contains("\x1b]7;file://localhost") && part.ends_with("/config%20directory")
+            }));
         }
     }
 
@@ -1242,14 +1242,9 @@ print -rP -- "$PROMPT""#,
         assert!(command.env.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn bash_hook_uses_ps0_for_command_start() {
-        assert!(BASH_HOOK.contains("__term41_bash_supports_ps0"));
-        assert!(BASH_HOOK.contains("PS0='\\033]133;C\\007'"));
-        assert!(BASH_HOOK.contains("$((__term41_command_running=1,0))"));
-    }
-
-    #[test]
+    #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
     fn bash_prompt_redraw_does_not_finish_a_command() {
         let script = format!(
             r#"
@@ -1258,9 +1253,12 @@ print -rP -- "$PROMPT""#,
             fi
             unset __TERM41_SHELL_INTEGRATION_INSTALLED
             PS0=
+            PS1='test prompt> '
+            PWD='/term41 test'
             {BASH_HOOK}
             __term41_prompt_command
             __term41_prompt_command_end
+            printf '%s' "${{PS1@P}}"
             : redraw
             __term41_prompt_command
             __term41_prompt_command_end
@@ -1276,56 +1274,94 @@ print -rP -- "$PROMPT""#,
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
             .env_remove("BASH_ENV")
-            .output();
-        let output = match output {
-            Ok(output) if output.status.code() == Some(77) => return,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            other => other.unwrap(),
-        };
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .output()
+            .expect("run bash prompt hook test");
+        assert_ne!(output.status.code(), Some(77), "requires Bash 4.4 or newer");
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let lifecycle: Vec<_> = output
-            .stdout
-            .split(|&byte| byte == 7)
-            .filter_map(|part| part.strip_prefix(b"\x1b]133;"))
-            .collect();
-        assert_eq!(lifecycle, [b"C".as_slice(), b"D;0"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0"]);
+        assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
     }
 
     #[test]
-    fn hook_snippets_emit_all_lifecycle_markers() {
-        for hook in [BASH_HOOK, ZSH_HOOK, FISH_HOOK, POWERSHELL_HOOK] {
-            assert!(hook_emits_marker(hook, "A"));
-            assert!(hook_emits_marker(hook, "B"));
-            assert!(hook_emits_marker(hook, "C"));
-            assert!(hook_emits_marker(hook, "D"));
-        }
-    }
-
-    #[test]
-    fn hook_snippets_emit_current_directory_updates() {
-        for hook in [BASH_HOOK, ZSH_HOOK, FISH_HOOK, POWERSHELL_HOOK] {
-            assert!(hook.contains("]7;file://localhost"));
-            assert!(hook.contains("percent_encode_path") || hook.contains("PercentEncodePath"));
-        }
-    }
-
-    #[test]
-    fn powershell_appends_command_start_to_prompt_text() {
-        assert!(POWERSHELL_HOOK.contains(r#""$term41PromptText`e]133;B`a""#));
-        assert!(!POWERSHELL_HOOK.contains(r#"[Console]::Write("`e]133;B`a")"#));
-    }
-
-    #[test]
-    fn powershell_wraps_command_line_acceptance_for_command_start() {
-        assert!(POWERSHELL_HOOK.contains("function global:PSConsoleHostReadLine"));
-        assert!(
-            POWERSHELL_HOOK.contains("Get-Command PSConsoleHostReadLine -CommandType Function")
+    #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
+    fn fish_hook_reports_prompt_and_command_lifecycle() {
+        let script = format!(
+            r#"
+            set -e __TERM41_SHELL_INTEGRATION_INSTALLED
+            function fish_prompt
+                printf 'test prompt> '
+            end
+            {FISH_HOOK}
+            fish_prompt
+            emit fish_preexec 'true'
+            true
+            emit fish_postexec 'true'
+            fish_prompt
+            "#
         );
-        assert!(POWERSHELL_HOOK.contains("__term41EmitCommandStart"));
+        let output = std::process::Command::new("fish")
+            .args(["--no-config", "-c", &script])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("run fish prompt hook test");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("test prompt> \x1b]133;B\x07"));
+        assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0", "A", "B"]);
+        assert!(stdout.split('\x07').any(|part| {
+            part.contains("\x1b]7;file://localhost") && part.ends_with("/hooks41")
+        }));
+    }
+
+    #[test]
+    #[ignore = "requires pwsh on PATH; run the PowerShell integration test explicitly"]
+    fn powershell_hook_reports_prompt_and_command_lifecycle() {
+        let script = format!(
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $false
+            function global:prompt {{ 'test prompt> ' }}
+            function global:PSConsoleHostReadLine {{ 'echo sample' }}
+            {POWERSHELL_HOOK}
+            [Console]::Write((prompt))
+            $line = PSConsoleHostReadLine
+            if ($line -cne 'echo sample') {{ throw 'Hook changed the input line' }}
+            [Console]::Write((prompt))
+            "#
+        );
+        let output = std::process::Command::new("pwsh")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("run PowerShell prompt hook test");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("test prompt> \x1b]133;B\x07"));
+        assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0", "A", "B"]);
+        assert!(stdout.split('\x07').any(|part| {
+            part.contains("\x1b]7;file://localhost") && part.ends_with("/hooks41")
+        }));
+    }
+
+    fn osc133_markers(stdout: &str) -> Vec<&str> {
+        stdout
+            .split('\x1b')
+            .filter_map(|part| part.strip_prefix("]133;"))
+            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
+            .collect()
     }
 
     #[test]
@@ -1336,14 +1372,5 @@ print -rP -- "$PROMPT""#,
             r#"[Console]::Write("`e]133;C`a")
                 $global:__term41CommandRunning = $true"#
         ));
-    }
-
-    fn hook_emits_marker(
-        hook: &str,
-        marker: &str,
-    ) -> bool {
-        hook.contains(&format!("133;{marker}"))
-            || hook.contains(&format!("__term41_emit_osc133 {marker}"))
-            || hook.contains(&format!("__term41_emit_osc133 \"{marker};"))
     }
 }

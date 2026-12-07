@@ -167,10 +167,6 @@ impl TestTerm {
         )
     }
 
-    pub fn is_synchronized_update_active(&self) -> bool {
-        crate::host::synchronized_update_active(self.inner.modes.synchronized_update_since)
-    }
-
     pub fn take_bell_pending(&mut self) -> bool {
         std::mem::replace(&mut self.effects.bell, false)
     }

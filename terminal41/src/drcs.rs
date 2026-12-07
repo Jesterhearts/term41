@@ -522,18 +522,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn decdld_accepts_pcn_zero_for_94_character_sets() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.process(b"\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\");
-        term.process(b"\x1b( @!");
-
-        let expected = font41::encode_drcs_char(0).unwrap();
-        let actual = term.visible_row(0).cells[0].chars().next().unwrap();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn decdld_supports_space_intermediate_designation() {
+    fn decdld_accepts_pcn_zero_with_space_intermediate_designation() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\");
         term.process(b"\x1b( @!");
