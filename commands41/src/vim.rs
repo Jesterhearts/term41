@@ -139,13 +139,13 @@ fn apply_vim_normal_text(
             EditOutcome::Updated
         }
         'a' => {
-            move_vim_cursor(editor, vim_motion_target(editor, VimMotion::Right));
             editor.vim_mode = VimMode::Insert;
+            move_vim_cursor(editor, vim_motion_target(editor, VimMotion::Right));
             EditOutcome::Updated
         }
         'A' => {
-            move_vim_cursor(editor, vim_motion_target(editor, VimMotion::LineEnd));
             editor.vim_mode = VimMode::Insert;
+            move_vim_cursor(editor, vim_motion_target(editor, VimMotion::LineEnd));
             EditOutcome::Updated
         }
         'o' => vim_open_line(editor, OpenLinePlacement::Below),
@@ -294,9 +294,33 @@ fn apply_vim_operator_motion(
     operator: VimOperator,
     motion: VimMotion,
 ) -> EditOutcome {
-    let Some(target) = vim_motion_target(editor, motion) else {
+    let Some(mut target) = vim_motion_target(editor, motion) else {
         return EditOutcome::Ignored;
     };
+    if matches!(motion, VimMotion::LineUp | VimMotion::LineDown) {
+        let (first, last) = ordered_range(editor.cursor, target);
+        let (mut start, _) = current_line_range(&editor.buffer, first);
+        let (_, mut end) = current_line_range(&editor.buffer, last);
+        if end < editor.buffer.len() {
+            end += 1;
+        } else {
+            start = start.saturating_sub(1);
+        }
+        return match operator {
+            VimOperator::Delete => vim_delete_range(editor, start, end),
+            VimOperator::Yank => {
+                editor.kill_buffer = editor.buffer[start..end].to_owned();
+                EditOutcome::Updated
+            }
+        };
+    }
+    if matches!(
+        motion,
+        VimMotion::WordStart | VimMotion::WhitespaceWordStart
+    ) {
+        let (_, line_end) = current_line_range(&editor.buffer, editor.cursor);
+        target = target.min(line_end);
+    }
     let (start, end) = ordered_range(editor.cursor, target);
     if start == end {
         return EditOutcome::Ignored;
@@ -304,13 +328,7 @@ fn apply_vim_operator_motion(
     editor.kill_buffer = editor.buffer[start..end].to_owned();
     match operator {
         VimOperator::Yank => EditOutcome::Updated,
-        VimOperator::Delete => {
-            begin_text_edit(editor);
-            editor.buffer.drain(start..end);
-            editor.cursor = start.min(editor.buffer.len());
-            normalize_vim_normal_cursor(editor);
-            EditOutcome::Updated
-        }
+        VimOperator::Delete => vim_delete_range(editor, start, end),
     }
 }
 
@@ -318,9 +336,12 @@ fn move_vim_cursor(
     editor: &mut CommandEditor,
     target: Option<usize>,
 ) -> EditOutcome {
-    let Some(target) = target else {
+    let Some(mut target) = target else {
         return EditOutcome::Ignored;
     };
+    if editor.vim_mode == VimMode::Normal && editor.buffer.as_bytes().get(target) == Some(&b'\n') {
+        target = normal_line_position(&editor.buffer, target);
+    }
     if target == editor.cursor {
         return EditOutcome::Ignored;
     }
@@ -441,6 +462,7 @@ fn vim_delete_range(
     begin_text_edit(editor);
     editor.kill_buffer = editor.buffer[start..end].to_owned();
     editor.buffer.drain(start..end);
+    editor.selection = None;
     editor.cursor = start.min(editor.buffer.len());
     normalize_vim_normal_cursor(editor);
     EditOutcome::Updated
@@ -468,11 +490,18 @@ fn vim_paste(
 }
 
 fn normalize_vim_normal_cursor(editor: &mut CommandEditor) {
-    if editor.buffer.is_empty() {
-        editor.cursor = 0;
-    } else if editor.cursor >= editor.buffer.len() {
-        editor.cursor =
-            previous_grapheme_boundary(&editor.buffer, editor.buffer.len()).unwrap_or(0);
+    editor.cursor = normal_line_position(&editor.buffer, editor.cursor);
+}
+
+fn normal_line_position(
+    text: &str,
+    cursor: usize,
+) -> usize {
+    let (start, end) = current_line_range(text, cursor.min(text.len()));
+    if start < end && cursor >= end {
+        previous_grapheme_boundary(text, end).unwrap_or(start)
+    } else {
+        cursor
     }
 }
 
@@ -487,7 +516,7 @@ fn ordered_range(
     }
 }
 
-fn current_line_range(
+pub(crate) fn current_line_range(
     text: &str,
     cursor: usize,
 ) -> (usize, usize) {

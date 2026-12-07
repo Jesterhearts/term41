@@ -15,13 +15,13 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
 
 use bytemuck::Pod;
 use bytemuck::Zeroable;
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
-use renderer41::startup_snapshot_path;
-use utils41::lerp;
 use wgpu::util::DeviceExt;
 
 /// One vertex of the background quad: position in pixels, UV into the
@@ -58,27 +58,53 @@ pub(crate) struct Background {
     window_size: (u32, u32),
 }
 
+pub(crate) struct BackgroundLoad {
+    pub(crate) path: PathBuf,
+    pub(crate) dim: f32,
+    pub(crate) result: mpsc::Receiver<Option<(BackgroundPlayback, Arc<BackgroundFrame>)>>,
+}
+
+pub(crate) fn start_load(
+    path: PathBuf,
+    dim: f32,
+    reload: bool,
+) -> Option<BackgroundLoad> {
+    let (sender, result) = mpsc::sync_channel(1);
+    let source = path.clone();
+    let render_thread = std::thread::current();
+    std::thread::Builder::new()
+        .name("background-loader".into())
+        .spawn(move || {
+            let playback = if reload {
+                BackgroundPlayback::reload(&source)
+            } else {
+                BackgroundPlayback::open(&source)
+            };
+            let loaded = playback
+                .inspect_err(|error| warn!("Cannot open background {}: {error}", source.display()))
+                .ok()
+                .and_then(|mut playback| {
+                    let frame = playback.first_frame()?;
+                    Some((playback, frame))
+                });
+            let _ = sender.send(loaded);
+            render_thread.unpark();
+        })
+        .ok()?;
+    Some(BackgroundLoad { path, dim, result })
+}
+
 impl Background {
-    /// Join playback for the image and build the window's GPU resources.
-    /// Returns `None` if the file cannot be read or decoded.
-    pub(crate) fn load(
+    pub(crate) fn from_loaded(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         path: PathBuf,
         dim: f32,
         window_size: (u32, u32),
-        startup_snapshot_size: (u32, u32),
-        reload: bool,
+        playback: BackgroundPlayback,
+        first: &BackgroundFrame,
     ) -> Option<Self> {
-        let mut playback = if reload {
-            BackgroundPlayback::reload(&path)
-        } else {
-            BackgroundPlayback::open(&path)
-        }
-        .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
-        .ok()?;
-        let first = playback.first_frame()?;
         let max_dimension = device.limits().max_texture_dimension_2d;
         if first.width == 0 || first.height == 0 || first.width.max(first.height) > max_dimension {
             warn!(
@@ -95,11 +121,10 @@ impl Background {
             queue,
             layout,
             path,
-            &first,
+            first,
             playback,
             dim,
             window_size,
-            startup_snapshot_size,
         ))
     }
 
@@ -112,9 +137,7 @@ impl Background {
         playback: BackgroundPlayback,
         dim: f32,
         window_size: (u32, u32),
-        startup_snapshot_size: (u32, u32),
     ) -> Self {
-        save_startup_snapshot(first, dim, startup_snapshot_size);
         let texture = create_texture(device, first.width, first.height);
         upload_frame(queue, &texture, first.width, first.height, &first.pixels);
 
@@ -236,145 +259,6 @@ impl Background {
     pub(crate) fn ibuf(&self) -> &wgpu::Buffer {
         &self.ibuf
     }
-}
-
-fn save_startup_snapshot(
-    frame: &BackgroundFrame,
-    dim: f32,
-    window_size: (u32, u32),
-) {
-    let Some(path) = startup_snapshot_path() else {
-        return;
-    };
-    let rgba =
-        render_startup_snapshot_rgba(window_size, frame.width, frame.height, &frame.pixels, dim);
-    if rgba.is_empty() {
-        return;
-    }
-
-    if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
-        warn!("startup background snapshot: failed to create data dir: {err}");
-        return;
-    }
-
-    let Ok(mut file) = atomic_write_file::AtomicWriteFile::options().open(&path) else {
-        warn!(
-            "startup background snapshot: failed to open {} for atomic write",
-            path.display()
-        );
-        return;
-    };
-
-    if let Err(err) = write_png_rgba(&mut file, window_size.0, window_size.1, &rgba) {
-        warn!(
-            "startup background snapshot: failed to write {}: {err}",
-            path.display()
-        );
-        return;
-    }
-    if let Err(err) = file.commit() {
-        warn!(
-            "startup background snapshot: failed to commit {}: {err}",
-            path.display()
-        );
-    }
-}
-
-fn render_startup_snapshot_rgba(
-    window_size: (u32, u32),
-    img_w: u32,
-    img_h: u32,
-    pixels: &[u8],
-    dim: f32,
-) -> Vec<u8> {
-    let out_w = window_size.0.max(1) as usize;
-    let out_h = window_size.1.max(1) as usize;
-    let src_w = img_w.max(1) as usize;
-    let src_h = img_h.max(1) as usize;
-    let expected = src_w.saturating_mul(src_h).saturating_mul(4);
-    if pixels.len() < expected {
-        return Vec::new();
-    }
-
-    let scale = (out_w as f32 / src_w as f32).max(out_h as f32 / src_h as f32);
-    let scaled_w = src_w as f32 * scale;
-    let scaled_h = src_h as f32 * scale;
-    let crop_x = ((scaled_w - out_w as f32) * 0.5).max(0.0);
-    let crop_y = ((scaled_h - out_h as f32) * 0.5).max(0.0);
-    let dim = dim.clamp(0.0, 1.0);
-
-    let mut out = vec![0u8; out_w * out_h * 4];
-    for y in 0..out_h {
-        let src_y = ((y as f32 + crop_y) / scale).clamp(0.0, (src_h - 1) as f32);
-        for x in 0..out_w {
-            let src_x = ((x as f32 + crop_x) / scale).clamp(0.0, (src_w - 1) as f32);
-            let rgba = sample_bilinear_rgba(pixels, src_w, src_h, src_x, src_y);
-            let dst = (y * out_w + x) * 4;
-            out[dst] = (rgba[0] as f32 * dim).round() as u8;
-            out[dst + 1] = (rgba[1] as f32 * dim).round() as u8;
-            out[dst + 2] = (rgba[2] as f32 * dim).round() as u8;
-            out[dst + 3] = rgba[3];
-        }
-    }
-    out
-}
-
-fn sample_bilinear_rgba(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    x: f32,
-    y: f32,
-) -> [u8; 4] {
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
-    let tx = x - x0 as f32;
-    let ty = y - y0 as f32;
-    let c00 = rgba_at(pixels, width, x0, y0);
-    let c10 = rgba_at(pixels, width, x1, y0);
-    let c01 = rgba_at(pixels, width, x0, y1);
-    let c11 = rgba_at(pixels, width, x1, y1);
-    let mut out = [0u8; 4];
-    for channel in 0..4 {
-        let top = lerp(c00[channel] as f32, c10[channel] as f32, tx);
-        let bottom = lerp(c01[channel] as f32, c11[channel] as f32, tx);
-        out[channel] = lerp(top, bottom, ty).round() as u8;
-    }
-    out
-}
-
-fn rgba_at(
-    pixels: &[u8],
-    width: usize,
-    x: usize,
-    y: usize,
-) -> [u8; 4] {
-    let idx = (y * width + x) * 4;
-    [
-        pixels[idx],
-        pixels[idx + 1],
-        pixels[idx + 2],
-        pixels[idx + 3],
-    ]
-}
-
-fn write_png_rgba(
-    writer: &mut atomic_write_file::AtomicWriteFile,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> std::io::Result<()> {
-    let mut encoder = png::Encoder::new(&mut *writer, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut png = encoder.write_header().map_err(std::io::Error::other)?;
-    png.write_image_data(rgba).map_err(std::io::Error::other)?;
-    png.finish().map_err(std::io::Error::other)?;
-    Ok(())
 }
 
 /// Bind group layout for the background pipeline: one texture + one
@@ -543,22 +427,5 @@ mod tests {
         assert!((br[1] - 1.0).abs() < 1e-6);
         assert!((tl[0] - 0.375).abs() < 1e-6);
         assert!((br[0] - 0.625).abs() < 1e-6);
-    }
-
-    #[test]
-    fn startup_snapshot_applies_dim_without_touching_alpha() {
-        let rgba = render_startup_snapshot_rgba((1, 1), 1, 1, &[200, 100, 50, 128], 0.5);
-        assert_eq!(rgba, vec![100, 50, 25, 128]);
-    }
-
-    #[test]
-    fn startup_snapshot_uses_cover_crop() {
-        let pixels = [
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-        ];
-        let rgba = render_startup_snapshot_rgba((1, 2), 2, 2, &pixels, 1.0);
-        assert_eq!(rgba.len(), 8);
-        assert_ne!(&rgba[0..4], &pixels[0..4]);
-        assert_ne!(&rgba[4..8], &pixels[12..16]);
     }
 }

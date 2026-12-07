@@ -37,7 +37,9 @@ pub const MAX_READ_CHUNK: usize = 64 * 1024;
 // output during huge bursts like `cat bigfile`.
 /// Maximum bytes buffered between the PTY pump thread and terminal thread.
 pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
-const MAX_QUEUED_INPUT: usize = 1024 * 1024;
+// The queue is file-mapped and commits pages as they are written. A 64 MiB
+// clipboard read expands to about 86 MiB in an OSC 52 reply.
+const MAX_QUEUED_INPUT: usize = 128 * 1024 * 1024;
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Read half of a PTY connection. Owns the cueue ring-buffer consumer and the
@@ -91,13 +93,58 @@ impl Drop for PtyReader {
     }
 }
 
-/// Write half of a PTY connection. Keeps the master fd (for resize), the
-/// child killer (for cleanup). Lives on the render thread.
+/// PTY resize and child lifetime control, owned by the render thread.
 pub struct Pty {
-    master: Box<dyn MasterPty + Send>,
+    master: Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>,
     stop_child: Arc<AtomicBool>,
     child_watcher: Thread,
     _hooks: Option<hooks41::InstalledHooks>,
+}
+
+#[derive(Clone)]
+pub struct PtyForeground(Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>);
+
+impl std::fmt::Debug for PtyForeground {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        formatter
+            .debug_struct("PtyForeground")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PtyForeground {
+    /// Read the process group currently receiving input from this PTY.
+    pub fn process_group(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            self.0
+                .lock()
+                .process_group_leader()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|&pid| pid != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Local working directory reported by the OS for the foreground group
+    /// leader, when the platform and process permit reading it.
+    pub fn working_directory(&self) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let group = self.process_group()?;
+            std::fs::read_link(format!("/proc/{group}/cwd")).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
 }
 
 /// Producer for the bounded PTY input queue.
@@ -130,12 +177,12 @@ impl Pty {
         cell_width: u32,
         cell_height: u32,
         term_features: Option<String>,
-        command: Option<Vec<String>>,
+        command: Option<Vec<OsString>>,
         environment: Option<&[(OsString, OsString)]>,
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         data_thread: Arc<OnceLock<Thread>>,
-        child_exited: impl FnOnce(TabId) + Send + 'static,
+        child_exited: impl FnOnce(TabId, Option<portable_pty::ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
         TabId: Send + 'static + Into<u64>,
@@ -149,6 +196,7 @@ impl Pty {
 
         let (mut cmd, hooks) = shell_command(command, shell_hooks, environment)?;
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
         // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
         // output on a hardcoded allowlist (viu, chafa, rich, etc.) emit the
         // iTerm2 OSC 1337 protocol - which we now implement. The app
@@ -228,8 +276,8 @@ impl Pty {
         let child_watcher = thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
-                watch_child(child, &stop);
-                child_exited(tab_id);
+                let status = watch_child(child, &stop);
+                child_exited(tab_id, status);
             })
             .map_err(io::Error::other)?
             .thread()
@@ -237,7 +285,7 @@ impl Pty {
 
         Ok((
             Self {
-                master: pair.master,
+                master: Arc::new(parking_lot::Mutex::new(pair.master)),
                 stop_child,
                 child_watcher,
                 _hooks: hooks,
@@ -257,7 +305,12 @@ impl Pty {
     ) {
         let _ = self
             .master
+            .lock()
             .resize(pty_size(cols, rows, cell_width, cell_height));
+    }
+
+    pub fn foreground(&self) -> PtyForeground {
+        PtyForeground(self.master.clone())
     }
 
     pub fn shell_prompt_token(&self) -> Option<&str> {
@@ -293,7 +346,7 @@ fn pty_size(
 }
 
 fn shell_command(
-    command: Option<Vec<String>>,
+    command: Option<Vec<OsString>>,
     shell_hooks: bool,
     environment: Option<&[(OsString, OsString)]>,
 ) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
@@ -349,7 +402,7 @@ fn shell_command(
     Ok((builder, hooks))
 }
 
-fn command_builder(argv: Vec<String>) -> CommandBuilder {
+fn command_builder(argv: Vec<OsString>) -> CommandBuilder {
     let mut iter = argv.into_iter();
     let program = iter.next().expect("argv non-empty");
     let mut builder = CommandBuilder::new(program);
@@ -370,9 +423,10 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn try_wait(&mut self) -> io::Result<bool> {
-        self.reaped = self.child.try_wait()?.is_some();
-        Ok(self.reaped)
+    fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.reaped = status.is_some();
+        Ok(status)
     }
 
     #[cfg(unix)]
@@ -415,19 +469,19 @@ impl Drop for ChildGuard {
 fn watch_child(
     mut child: ChildGuard,
     stop: &AtomicBool,
-) {
+) -> Option<portable_pty::ExitStatus> {
     let poll_interval = Duration::from_millis(50);
     loop {
         match child.try_wait() {
-            Ok(true) => return,
-            Ok(false) => {}
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 // An external SIGCHLD handler can already have reaped the
                 // child. Do not signal after losing ownership of its PID.
                 child.reaped = true;
                 debug!("Could not wait for PTY child: {error}");
-                return;
+                return None;
             }
         }
         if stop.load(Ordering::Acquire) {
@@ -438,16 +492,16 @@ fn watch_child(
             let deadline = std::time::Instant::now() + Duration::from_millis(250);
             while std::time::Instant::now() < deadline {
                 match child.try_wait() {
-                    Ok(true) => return,
-                    Ok(false) => thread::park_timeout(poll_interval),
+                    Ok(Some(status)) => return Some(status),
+                    Ok(None) => thread::park_timeout(poll_interval),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => {
                         child.reaped = true;
-                        return;
+                        return None;
                     }
                 }
             }
-            return;
+            return None;
         }
         thread::park_timeout(poll_interval);
     }
@@ -455,7 +509,14 @@ fn watch_child(
 
 impl PtyWriter {
     fn spawn(writer: impl Write + Send + 'static) -> io::Result<Self> {
-        let (tx, rx) = cueue(MAX_QUEUED_INPUT)?;
+        Self::spawn_with_capacity(writer, MAX_QUEUED_INPUT)
+    }
+
+    fn spawn_with_capacity(
+        writer: impl Write + Send + 'static,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        let (tx, rx) = cueue(capacity)?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
@@ -803,8 +864,9 @@ mod tests {
             }
         }
 
-        let mut writer = PtyWriter::spawn(BackpressuredWriter).unwrap();
-        writer.write(&vec![0; MAX_QUEUED_INPUT - 1]).unwrap();
+        const CAPACITY: usize = 1024 * 1024 * 2;
+        let mut writer = PtyWriter::spawn_with_capacity(BackpressuredWriter, CAPACITY).unwrap();
+        writer.write(&vec![0; CAPACITY - 1]).unwrap();
         assert_eq!(
             writer.write(b"ab").unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -856,12 +918,8 @@ mod tests {
 
     #[test]
     fn explicit_command_ignores_shell_hooks_flag() {
-        let (builder, hooks) = shell_command(
-            Some(vec!["echo".to_owned(), "hello".to_owned()]),
-            true,
-            None,
-        )
-        .unwrap();
+        let (builder, hooks) =
+            shell_command(Some(vec!["echo".into(), "hello".into()]), true, None).unwrap();
 
         assert_eq!(
             builder.get_argv(),
@@ -881,18 +939,18 @@ mod tests {
             8,
             16,
             None,
-            Some(["/bin/sh", "-c", "exit 0"].map(String::from).into()),
+            Some(["/bin/sh", "-c", "exit 0"].map(OsString::from).into()),
             None,
             false,
             None,
             Arc::new(OnceLock::new()),
-            move |id| {
-                let _ = exit_tx.send(id);
+            move |id, status| {
+                let _ = exit_tx.send((id, status.map(|status| status.exit_code())));
             },
         )
         .unwrap();
 
-        assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 42);
+        assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), (42, Some(0)));
     }
 
     #[test]
@@ -955,7 +1013,7 @@ mod tests {
     #[test]
     fn native_size_reports_text_area_pixels_on_spawn_and_resize() {
         fn native_size(pty: &Pty) -> (u16, u16, u16, u16) {
-            let size = pty.master.get_size().unwrap();
+            let size = pty.master.lock().get_size().unwrap();
             (size.cols, size.rows, size.pixel_width, size.pixel_height)
         }
 
@@ -966,12 +1024,12 @@ mod tests {
             8,
             16,
             None,
-            Some(["/bin/sh", "-c", "read -r line"].map(String::from).into()),
+            Some(["/bin/sh", "-c", "read -r line"].map(OsString::from).into()),
             None,
             false,
             None,
             Arc::new(OnceLock::new()),
-            |_| {},
+            |_, _| {},
         )
         .unwrap();
 
@@ -982,17 +1040,5 @@ mod tests {
         assert_eq!(native_size(&pty), (100, 30, 900, 540));
         pty.resize(100, 30, u32::MAX, 18);
         assert_eq!(native_size(&pty), (100, 30, u16::MAX, 540));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn process_group_parser_skips_ppid_field() {
-        let stat = "1234 (selftest41) S 4321 5678 5678 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
-        let after_comm = stat.rsplit_once(") ").unwrap().1;
-        let mut fields = after_comm.split_ascii_whitespace();
-        let _state = fields.next().unwrap();
-        let _ppid = fields.next().unwrap();
-        let pgrp: libc::pid_t = fields.next().unwrap().parse().unwrap();
-        assert_eq!(pgrp, 5678);
     }
 }

@@ -44,7 +44,7 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Launch {
     pub(crate) cwd: Option<OsString>,
-    pub(crate) command: Option<Vec<String>>,
+    pub(crate) command: Option<Vec<OsString>>,
     pub(crate) environment: Vec<(OsString, OsString)>,
 }
 
@@ -290,8 +290,8 @@ fn serve(
                         | io::ErrorKind::ConnectionReset
                 ) => {}
             Err(error) => {
-                warn!("term41 listener stopped: {error}");
-                break;
+                warn!("Could not accept an instance connection: {error}");
+                thread::sleep(RETRY_INTERVAL);
             }
         }
     }
@@ -487,7 +487,7 @@ mod tests {
     fn launch(id: usize) -> Launch {
         Launch {
             cwd: Some(OsString::from(format!("directory {id}"))),
-            command: Some(vec![format!("command {id}"), String::new()]),
+            command: Some(vec![format!("command {id}").into(), OsString::new()]),
             environment: vec![("TERM41_TEST".into(), id.to_string().into())],
         }
     }

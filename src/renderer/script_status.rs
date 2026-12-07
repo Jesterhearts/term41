@@ -36,6 +36,7 @@ pub(crate) fn apply_script_status_line(
             let gap = largest_status_gap(&row.cells);
             let cells = renderer41::text::chrome_cells(text, gap.len());
             if !cells.is_empty() {
+                let row = std::sync::Arc::make_mut(row);
                 let start = gap.start;
                 row.cells[start..start + cells.len()].clone_from_slice(&cells);
                 row.generation = script_status_row_generation(generation, row.generation);
@@ -53,9 +54,9 @@ pub(crate) fn apply_script_status_line(
                 &snap.palette,
             );
             if let Some(existing) = existing {
-                *existing = row;
+                *existing = row.into();
             } else {
-                snap.rows.push(row);
+                snap.rows.push(row.into());
             }
         }
     }
@@ -101,7 +102,7 @@ mod tests {
         let palette = ColorPalette::default();
         TermSnapshot {
             generation,
-            rows: vec![local_status_line_row("/dir", 8, 2, generation, &palette)],
+            rows: vec![local_status_line_row("/dir", 8, 2, generation, &palette).into()],
             total_rows: 3,
             viewport_rows: 2,
             viewport_cols: 8,

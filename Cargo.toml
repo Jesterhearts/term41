@@ -104,7 +104,6 @@ nucleo-matcher.workspace       = true
 open                           = "5.4.5"
 parking_lot.workspace          = true
 png.workspace                  = true
-pollster                       = { version = "1.0.3", optional = true }
 pty-pipe41.workspace           = true
 renderer-hw41                  = { workspace = true, optional = true }
 renderer-sw41.workspace        = true
@@ -144,7 +143,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 default              = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
 deadlock-detection   = ["parking_lot/deadlock_detection"]
 # Use the GPU renderer. Without this feature, keep the software presenter.
-hardware-accelerated = ["dep:pollster", "dep:renderer-hw41"]
+hardware-accelerated = ["dep:renderer-hw41"]
 # Optional in-memory GIF and video decoding.
 oxideav              = ["renderer-hw41?/oxideav", "renderer-sw41/oxideav"]
 # Adds a hook which tracks Ctrl+C hits in the PTY output stream, allowing us

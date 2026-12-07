@@ -416,6 +416,21 @@ impl Row {
         self.clear_expanded_range(range, fg, fg_source, bg, bg_source);
     }
 
+    pub(crate) fn erase_wide_at_cut(
+        &mut self,
+        col: usize,
+        fg: Srgb<u8>,
+        fg_source: ColorSource,
+        bg: Srgb<u8>,
+        bg_source: ColorSource,
+    ) {
+        if let Some(span) = self.grapheme_span_at(col)
+            && span.start < col
+        {
+            self.clear_expanded_range(span, fg, fg_source, bg, bg_source);
+        }
+    }
+
     pub(crate) fn clear_expanded_range(
         &mut self,
         range: std::ops::Range<usize>,
@@ -674,13 +689,6 @@ impl Row {
         self.links[dst_start..dst_start + copy_len].copy_from_slice(&snap.links[..copy_len]);
         self.has_wide_cells |= snap.has_wide_cells;
         self.may_have_kitty_placeholder |= snap.may_have_kitty_placeholder;
-    }
-
-    pub(crate) fn has_drawn_cell_at(
-        &self,
-        col: usize,
-    ) -> bool {
-        col < self.content_len() as usize
     }
 
     /// Apply SGR attribute parameters to every cell in [left, right_excl).

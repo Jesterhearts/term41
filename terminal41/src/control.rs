@@ -77,6 +77,40 @@ impl<'a> ControlState<'a> {
             vt52_cursor_addr: &mut terminal.vt52_cursor_addr,
         }
     }
+
+    pub(crate) fn hard_reset(
+        self,
+        bell: &mut bool,
+    ) {
+        crate::parser::apply_hard_reset_state()
+            .screen(self.screens.active)
+            .stash(self.screens.stash)
+            .viewport(self.screens.viewport)
+            .on_alt_screen(self.screens.on_alt_screen)
+            .modes(self.modes)
+            .kitty_keyboard(self.keyboard)
+            .default_cursor_style(self.cursor.default)
+            .cursor_style(self.cursor.current)
+            .saved_alt_cursor_style(self.cursor.saved_alt)
+            .current_title(&mut self.metadata.current_title)
+            .title_stack(&mut self.metadata.title_stack)
+            .saved_modes(self.saved_modes)
+            .current_prompt_row(&mut self.metadata.current_prompt_row)
+            .shell_integration_phase(&mut self.metadata.shell_integration_phase)
+            .bell_pending(bell)
+            .vt52_cursor_addr(self.vt52_cursor_addr)
+            .palette(self.colors.palette)
+            .base_palette(self.colors.base)
+            .dec_color(self.colors.dec)
+            .runtime_colors(self.colors.overrides)
+            .default_status_display(self.screens.default_status_display)
+            .macros(&mut self.protocol.macros)
+            .udks(&mut self.protocol.udks)
+            .drcs(&mut self.protocol.drcs)
+            .conformance_level(crate::ConformanceLevel::Level4)
+            .c1_mode(crate::C1Mode::SevenBit)
+            .call();
+    }
 }
 
 pub(crate) fn apply_csi(
@@ -99,8 +133,73 @@ pub(crate) fn apply_csi(
             .feature_permissions(&state.protocol.feature_permissions)
             .call(),
         crate::CsiAction::Parsed(action) => {
+            use crate::parser::MainCsiAction;
+            use crate::parser::ParsedCsiAction;
+            use crate::parser::StatusLineCsiAction;
+
+            match &action {
+                ParsedCsiAction::ResetWithConfirmation { confirmation_param } => {
+                    state.hard_reset(&mut effects.bell);
+                    if let Some(value) = confirmation_param {
+                        crate::conformance::write_csi(
+                            &mut effects.host_bytes,
+                            crate::C1Mode::SevenBit,
+                            format_args!("{value}*q"),
+                        );
+                    }
+                    return crate::dispatch::PendingApplication::None;
+                }
+                ParsedCsiAction::Main(MainCsiAction::SelfTest { requested_tests }) => {
+                    if requested_tests.is_empty()
+                        || requested_tests.iter().any(|test| matches!(test, 0 | 1))
+                    {
+                        state.hard_reset(&mut effects.bell);
+                    }
+                    return crate::dispatch::PendingApplication::None;
+                }
+                _ => {}
+            }
+            let repeat = match action {
+                ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count }) => {
+                    Some((false, count.max(1)))
+                }
+                ParsedCsiAction::StatusLine(StatusLineCsiAction::RepeatLastChar { count }) => {
+                    Some((true, count))
+                }
+                _ => None,
+            };
+            if let Some((status_line, remaining)) = repeat {
+                return crate::dispatch::PendingApplication::Repeat {
+                    status_line,
+                    remaining,
+                };
+            }
             crate::parser::csi_apply(state, action, effects);
             crate::dispatch::PendingApplication::None
         }
     }
+}
+
+pub(crate) fn apply_esc(
+    terminal: &mut Terminal,
+    action: crate::parser::ParsedEscAction,
+    effects: &mut TerminalEffects,
+) {
+    if matches!(action, crate::parser::ParsedEscAction::HardReset) {
+        terminal.activity = Default::default();
+        terminal.shell_prompt_trust.authenticated = false;
+        ControlState::new(terminal).hard_reset(&mut effects.bell);
+        return;
+    }
+    crate::parser::esc_apply(
+        action,
+        &mut terminal.active,
+        &terminal.viewport,
+        terminal.on_alt_screen,
+        &mut terminal.modes,
+        &terminal.palette,
+        &terminal.dec_color,
+        &mut effects.host_bytes,
+        &mut terminal.vt52_cursor_addr,
+    );
 }

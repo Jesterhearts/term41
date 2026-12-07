@@ -115,6 +115,7 @@ pub(crate) fn kitty_image_layout(
 pub struct PlacedImage {
     /// Inline pixels or a reference to shared Kitty frame data.
     pub image: PlacedImageData,
+    pub(crate) placement_charge: Option<Arc<PlacementCharge>>,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
     /// Terminal-local image id used for storage and renderer diffing.
@@ -393,8 +394,14 @@ pub enum PlacedImageData {
     },
 }
 
+#[derive(Debug, Default)]
+struct InlineImageUsage {
+    bytes: AtomicUsize,
+    kitty_placements: AtomicUsize,
+}
+
 #[derive(Debug, Clone, Default)]
-pub(crate) struct InlineImageBudget(Arc<AtomicUsize>);
+pub(crate) struct InlineImageBudget(Arc<InlineImageUsage>);
 
 impl InlineImageBudget {
     pub(crate) fn retain(
@@ -403,16 +410,60 @@ impl InlineImageBudget {
         limit: usize,
     ) -> Option<PlacedImageData> {
         let bytes = decoded_bytes(&image)?;
-        self.0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&total| total <= limit)
-            })
-            .ok()?;
+        self.reserve_bytes(bytes, limit)?;
         Some(PlacedImageData::Inline(Arc::new(InlineImage {
             image,
             bytes,
             budget: self.clone(),
         })))
+    }
+
+    fn reserve_bytes(
+        &self,
+        bytes: usize,
+        limit: usize,
+    ) -> Option<()> {
+        self.0
+            .bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= limit)
+            })
+            .ok()?;
+        Some(())
+    }
+
+    pub(crate) fn reserve_kitty_placement(
+        &self,
+        limit: usize,
+    ) -> Option<Arc<PlacementCharge>> {
+        self.0
+            .kitty_placements
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < 4096).then_some(count + 1)
+            })
+            .ok()?;
+        if self.reserve_bytes(PlacementCharge::BYTES, limit).is_none() {
+            self.0.kitty_placements.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Arc::new(PlacementCharge(self.clone())))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PlacementCharge(InlineImageBudget);
+
+impl PlacementCharge {
+    pub(crate) const BYTES: usize = std::mem::size_of::<PlacedImage>()
+        + std::mem::size_of::<u64>()
+        + std::mem::size_of::<Self>()
+        + 4 * std::mem::size_of::<usize>();
+}
+
+impl Drop for PlacementCharge {
+    fn drop(&mut self) {
+        self.0.0.bytes.fetch_sub(Self::BYTES, Ordering::Relaxed);
+        self.0.0.kitty_placements.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -433,7 +484,7 @@ pub struct InlineImage {
 
 impl Drop for InlineImage {
     fn drop(&mut self) {
-        self.budget.0.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.0.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -501,7 +552,7 @@ pub(super) fn retain_inline_replacement(
     let budget = &screen.inline_image_budget;
     let col = screen.cursor.col;
     let bytes = decoded_bytes(&image)?;
-    let used = budget.0.load(Ordering::Relaxed);
+    let used = budget.0.bytes.load(Ordering::Relaxed);
     if used.saturating_add(bytes) > limit {
         let reclaimable: usize = screen
             .images
@@ -530,13 +581,13 @@ pub(super) fn retain_inline_kitty(
     screen: &mut Screen,
     image: DecodedImage,
     limit: usize,
-) -> Option<PlacedImageData> {
+) -> Option<(PlacedImageData, Arc<PlacementCharge>)> {
     let budget = &screen.inline_image_budget;
-    let bytes = decoded_bytes(&image)?;
+    let bytes = decoded_bytes(&image)?.checked_add(PlacementCharge::BYTES)?;
     if bytes > limit {
         return None;
     }
-    let used = budget.0.load(Ordering::Relaxed);
+    let used = budget.0.bytes.load(Ordering::Relaxed);
     let mut reclaim = used.saturating_sub(limit - bytes);
     if reclaim != 0 {
         let mut evict = Vec::new();
@@ -547,7 +598,12 @@ pub(super) fn retain_inline_kitty(
                 && Arc::strong_count(inline) == 1
             {
                 evict.push(id);
-                reclaim = reclaim.saturating_sub(inline.bytes);
+                let metadata_bytes = placement
+                    .placement_charge
+                    .as_ref()
+                    .filter(|charge| Arc::strong_count(charge) == 1)
+                    .map_or(0, |_| PlacementCharge::BYTES);
+                reclaim = reclaim.saturating_sub(inline.bytes.saturating_add(metadata_bytes));
                 if reclaim == 0 {
                     break;
                 }
@@ -560,7 +616,8 @@ pub(super) fn retain_inline_kitty(
             screen.images.remove(&id);
         }
     }
-    budget.retain(image, limit)
+    let charge = budget.reserve_kitty_placement(limit)?;
+    Some((budget.retain(image, limit)?, charge))
 }
 
 fn remove_overlapping(
@@ -942,6 +999,7 @@ mod tests {
             id,
             PlacedImage {
                 image,
+                placement_charge: None,
                 name: None,
                 id,
                 kitty_image_id: None,

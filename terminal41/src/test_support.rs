@@ -1,7 +1,6 @@
 use std::ops::Deref;
 use std::ops::DerefMut;
 
-use clip41::ClipboardKind;
 use config41::StatusLineMode;
 
 use crate::ColorPalette;
@@ -242,14 +241,6 @@ impl TestTerm {
                 mode: PasteMode::Bracketed,
             },
         );
-        self.effects.host_bytes.extend(effects.host_bytes);
-    }
-
-    pub fn paste_from_clipboard(
-        &mut self,
-        kind: ClipboardKind,
-    ) {
-        let effects = apply_host_input(&mut self.inner, HostInput::PasteFromClipboard { kind });
         self.effects.host_bytes.extend(effects.host_bytes);
     }
 

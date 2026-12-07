@@ -7,15 +7,19 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use arboard::Clipboard as ArboardClipboard;
 
 use super::ClipboardImage;
 use super::ClipboardKind;
+use super::Selections;
 use super::get_real;
 use super::set_real;
+use super::worker_process::ProcessClipboard;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
@@ -48,64 +52,146 @@ fn worker_channels() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
 
 pub(super) fn spawn() -> Result<ClipboardWorker, String> {
     let (worker, requests, idle) = worker_channels();
-    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("clipboard".into())
         .spawn(move || {
-            let clipboard = match ArboardClipboard::new() {
-                Ok(clipboard) => clipboard,
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-            if idle.send(()).is_err() || ready_tx.send(Ok(())).is_err() {
+            if idle.send(()).is_err() {
                 return;
             }
-            run(clipboard, requests, idle);
+            run(requests, idle);
         })
         .map_err(|error| format!("could not start clipboard worker: {error}"))?;
-    receive(ready_rx, REQUEST_TIMEOUT)?;
     Ok(worker)
 }
 
+#[derive(Default)]
+struct WorkerBackend {
+    clipboard: Option<PlatformClipboard>,
+    fallback: Selections,
+    retry_at: Option<Instant>,
+}
+
+enum PlatformClipboard {
+    Direct(ArboardClipboard),
+    Process(ProcessClipboard),
+}
+
+impl PlatformClipboard {
+    fn open() -> Result<Self, arboard::Error> {
+        if let Some(executable) = super::worker_process::worker_executable() {
+            ProcessClipboard::open(executable).map(Self::Process)
+        } else {
+            ArboardClipboard::new().map(Self::Direct)
+        }
+    }
+}
+
+impl WorkerBackend {
+    fn reconnect(&mut self) {
+        if self.clipboard.is_none()
+            && self
+                .retry_at
+                .is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            match PlatformClipboard::open() {
+                Ok(clipboard) => self.clipboard = Some(clipboard),
+                Err(error) => {
+                    log::debug!("Clipboard unavailable; using the local buffer: {error}");
+                    self.retry_at = Some(Instant::now() + INIT_RETRY_INTERVAL);
+                }
+            }
+        }
+    }
+
+    fn get(
+        &mut self,
+        kind: ClipboardKind,
+    ) -> Result<String, arboard::Error> {
+        let result = match &mut self.clipboard {
+            Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
+            Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind),
+            None => Ok(self.fallback.slot(kind).clone()),
+        };
+        self.release_failed_worker();
+        result
+    }
+
+    fn set(
+        &mut self,
+        kind: ClipboardKind,
+        text: &str,
+    ) -> Result<(), arboard::Error> {
+        let result = match &mut self.clipboard {
+            Some(PlatformClipboard::Direct(clipboard)) => set_real(clipboard, kind, text),
+            Some(PlatformClipboard::Process(clipboard)) => clipboard.set(kind, text),
+            None => {
+                self.fallback.set(kind, text);
+                Ok(())
+            }
+        };
+        self.release_failed_worker();
+        result
+    }
+
+    fn get_image(&mut self) -> Result<ClipboardImage, arboard::Error> {
+        let result = match &mut self.clipboard {
+            Some(PlatformClipboard::Direct(clipboard)) => {
+                clipboard.get_image().map(|image| ClipboardImage {
+                    width: image.width as u32,
+                    height: image.height as u32,
+                    rgba: image.bytes.into_owned(),
+                })
+            }
+            Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(),
+            None => Err(arboard::Error::ContentNotAvailable),
+        };
+        self.release_failed_worker();
+        result
+    }
+
+    fn release_failed_worker(&mut self) {
+        if matches!(&self.clipboard, Some(PlatformClipboard::Process(process)) if process.failed())
+        {
+            self.clipboard = None;
+            self.retry_at = None;
+        }
+    }
+}
+
 fn run(
-    mut clipboard: ArboardClipboard,
     requests: Receiver<Request>,
     idle: SyncSender<()>,
 ) {
+    let mut backend = WorkerBackend::default();
     while let Ok(request) = requests.recv() {
+        backend.reconnect();
         match request {
             Request::GetText(kind, reply, wake) => {
-                let result = get_real(&mut clipboard, kind);
+                let result = backend.get(kind);
                 complete(&idle, reply, result);
                 if let Some(thread) = wake {
                     thread.unpark();
                 }
             }
             Request::ReadText(kind, callback) => {
-                let text = get_real(&mut clipboard, kind).ok();
+                let text = backend.get(kind).ok();
                 let _ = idle.send(());
                 callback(text);
             }
             Request::SetText(kind, text, reply) => {
-                let result = set_real(&mut clipboard, kind, &text);
+                let result = backend.set(kind, &text);
                 complete(&idle, reply, result);
             }
             Request::SetSelections(kinds, text) => {
                 for kind in kinds {
-                    if let Err(error) = set_real(&mut clipboard, kind, &text) {
+                    if let Err(error) = backend.set(kind, &text) {
                         log::warn!("clipboard set failed: {error}");
                     }
                 }
                 let _ = idle.send(());
             }
             Request::GetImage(reply) => {
-                let result = clipboard.get_image().map(|image| ClipboardImage {
-                    width: image.width as u32,
-                    height: image.height as u32,
-                    rgba: image.bytes.into_owned(),
-                });
+                let result = backend.get_image();
                 complete(&idle, reply, result);
             }
         }

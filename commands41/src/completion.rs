@@ -23,15 +23,18 @@ const MAX_COMPLETION_CANDIDATES: usize = 5;
 
 #[derive(Debug, Clone)]
 pub(crate) enum CompletionOffer {
-    History(String),
     Path(path::PathCompletionCycle),
-    Word(String),
+    Ranked(CompletionMatches),
 }
 
 impl CompletionOffer {
     fn suffix(&self) -> Option<&str> {
         match self {
-            Self::History(suffix) | Self::Word(suffix) => Some(suffix),
+            Self::Ranked(matches) => matches
+                .candidates
+                .first()
+                .filter(|candidate| !candidate.is_fuzzy())
+                .and_then(|candidate| candidate.text.strip_prefix(&matches.query)),
             Self::Path(cycle) => cycle.current_suffix(),
         }
     }
@@ -66,7 +69,6 @@ fn valid_path_cycle(editor: &CommandEditor) -> Option<&path::PathCompletionCycle
 
 pub(crate) fn completion_candidate_view(
     editor: &CommandEditor,
-    settings: &EditorSettings,
     offer: Option<&CompletionOffer>,
 ) -> (Vec<String>, usize) {
     if let Some(selection) = valid_completion_selection(editor) {
@@ -96,15 +98,13 @@ pub(crate) fn completion_candidate_view(
         return (candidates, cycle.index - start);
     }
 
-    let matches = completion_matches(editor, settings);
-    let candidates = matches
-        .map(|matches| {
-            visible_completion_candidates(matches)
-                .into_iter()
-                .map(|candidate| candidate.text)
-                .collect()
-        })
-        .unwrap_or_default();
+    let candidates = match offer {
+        Some(CompletionOffer::Ranked(matches)) => visible_completion_candidates(matches.clone())
+            .into_iter()
+            .map(|candidate| candidate.text)
+            .collect(),
+        _ => Vec::new(),
+    };
     (candidates, 0)
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn complete_current_prefix(
     let Some(suffix) = offer.suffix() else {
         return EditOutcome::Ignored;
     };
-    let suffix = if matches!(offer, CompletionOffer::History(_)) {
+    let suffix = if matches!(offer, CompletionOffer::Ranked(ref matches) if matches.history) {
         &suffix[..next_completion_step_end(suffix).unwrap_or(suffix.len())]
     } else {
         suffix
@@ -165,10 +165,24 @@ pub(crate) fn completion_offer(
     if valid_completion_selection(editor).is_some() || valid_path_cycle(editor).is_some() {
         return None;
     }
-    history_completion_suffix(editor, settings)
-        .map(CompletionOffer::History)
-        .or_else(|| path::path_completion_offer(editor, settings).map(CompletionOffer::Path))
-        .or_else(|| word_completion_suffix(editor, settings).map(CompletionOffer::Word))
+    let history = history_matches(editor, settings);
+    if history
+        .as_ref()
+        .is_some_and(|matches| !matches.candidates[0].is_fuzzy())
+    {
+        return history.map(CompletionOffer::Ranked);
+    }
+    if let Some(path) = path::path_completion_offer(editor, settings) {
+        return Some(CompletionOffer::Path(path));
+    }
+    let words = word_matches(editor, settings);
+    if words
+        .as_ref()
+        .is_some_and(|matches| !matches.candidates[0].is_fuzzy())
+    {
+        return words.map(CompletionOffer::Ranked);
+    }
+    history.or(words).map(CompletionOffer::Ranked)
 }
 
 fn take_completion_offer(
@@ -182,47 +196,6 @@ fn take_completion_offer(
         return displayed.offer;
     }
     completion_offer(editor, settings)
-}
-
-fn word_completion_suffix(
-    editor: &CommandEditor,
-    settings: &EditorSettings,
-) -> Option<String> {
-    let buffer = &editor.buffer;
-    let cursor = editor.cursor;
-    let (word_start, prefix) = current_completion_word(buffer, cursor, settings.escape_character)?;
-    if prefix.is_empty() {
-        return None;
-    }
-    let candidates = if is_command_completion_word(buffer, word_start) {
-        command_completion_candidates(&editor.history, settings)
-    } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
-    {
-        candidates
-    } else {
-        word_completion_candidates(&editor.history, settings)
-    };
-    for candidate in candidates {
-        if candidate != prefix && candidate.starts_with(prefix) {
-            return Some(candidate[prefix.len()..].to_owned());
-        }
-    }
-    None
-}
-
-fn history_completion_suffix(
-    editor: &CommandEditor,
-    settings: &EditorSettings,
-) -> Option<String> {
-    let buffer = &editor.buffer;
-    let cursor = editor.cursor;
-    if cursor != buffer.len() || buffer.is_empty() {
-        return None;
-    }
-    history::command_candidates(&editor.history, &settings.history_entries)
-        .into_iter()
-        .find(|candidate| candidate != buffer && candidate.starts_with(buffer))
-        .map(|candidate| candidate[buffer.len()..].to_owned())
 }
 
 fn next_completion_step_end(text: &str) -> Option<usize> {
@@ -247,7 +220,7 @@ fn next_completion_step_end(text: &str) -> Option<usize> {
     saw_segment_text.then_some(end)
 }
 
-fn completion_matches(
+fn history_matches(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Option<CompletionMatches> {
@@ -257,32 +230,36 @@ fn completion_matches(
         let candidates = command_history_completion_candidates(editor, settings, buffer);
         if !candidates.is_empty() {
             return Some(CompletionMatches {
+                history: true,
                 replacement_start: 0,
                 query: buffer.to_owned(),
                 candidates,
             });
         }
     }
+    None
+}
 
-    if let Some(matches) = path::path_completion_matches(buffer, cursor, settings)
-        && !matches.candidates.is_empty()
-    {
-        return Some(matches);
-    }
-
+fn word_matches(
+    editor: &CommandEditor,
+    settings: &EditorSettings,
+) -> Option<CompletionMatches> {
+    let buffer = &editor.buffer;
+    let cursor = editor.cursor;
     let (word_start, prefix) = current_completion_word(buffer, cursor, settings.escape_character)?;
     if prefix.is_empty() {
         return None;
     }
     let candidates = if is_command_completion_word(buffer, word_start) {
-        command_word_completion_matches(&editor.history, settings, prefix)
+        command_word_completion_matches(editor, settings, prefix)
     } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
     {
         prefix_completion_candidates(prefix, candidates)
     } else {
         word_completion_matches(&editor.history, settings, prefix)
     };
-    Some(CompletionMatches {
+    (!candidates.is_empty()).then_some(CompletionMatches {
+        history: false,
         replacement_start: word_start,
         query: prefix.to_owned(),
         candidates,
@@ -301,11 +278,11 @@ fn command_history_completion_candidates(
 }
 
 fn command_word_completion_matches(
-    history: &history::EditorHistory,
+    editor: &CommandEditor,
     settings: &EditorSettings,
     query: &str,
 ) -> Vec<CompletionCandidate> {
-    prefix_then_fuzzy_completion_candidates(query, command_completion_candidates(history, settings))
+    prefix_then_fuzzy_completion_candidates(query, command_completion_candidates(editor, settings))
 }
 
 fn word_completion_matches(
@@ -334,10 +311,12 @@ fn prefix_then_fuzzy_completion_candidates(
     let mut out = candidates
         .iter()
         .filter(|candidate| candidate.as_str() != query && candidate.starts_with(query))
+        .take(MAX_COMPLETION_CANDIDATES)
         .map(|candidate| CompletionCandidate::prefix(candidate.clone()))
         .collect::<Vec<_>>();
-    for candidate in fuzzy_completion_candidates(query, candidates) {
-        push_unique_completion_candidate(&mut out, candidate);
+    let missing = MAX_COMPLETION_CANDIDATES - out.len();
+    if missing != 0 {
+        out.extend(fuzzy_completion_candidates(query, candidates, missing));
     }
     out
 }
@@ -345,6 +324,7 @@ fn prefix_then_fuzzy_completion_candidates(
 fn fuzzy_completion_candidates(
     query: &str,
     candidates: Vec<String>,
+    limit: usize,
 ) -> Vec<CompletionCandidate> {
     if query.is_empty() {
         return Vec::new();
@@ -370,7 +350,11 @@ fn fuzzy_completion_candidates(
                 .map(|score| ScoredCompletionCandidate { candidate, score })
         })
         .collect::<Vec<_>>();
-    matches.sort_by(fuzzy_completion_match_order);
+    if matches.len() > limit {
+        matches.select_nth_unstable_by(limit, fuzzy_completion_match_order);
+        matches.truncate(limit);
+    }
+    matches.sort_unstable_by(fuzzy_completion_match_order);
     matches
         .into_iter()
         .map(|matched| CompletionCandidate::fuzzy(matched.candidate))
@@ -404,37 +388,44 @@ fn visible_completion_candidates(matches: CompletionMatches) -> Vec<CompletionCa
         .collect()
 }
 
-fn dedupe_completion_candidates(candidates: Vec<CompletionCandidate>) -> Vec<CompletionCandidate> {
-    let mut out = Vec::new();
-    for candidate in candidates {
-        push_unique_completion_candidate(&mut out, candidate);
-    }
-    out
+fn dedupe_completion_candidates(
+    mut candidates: Vec<CompletionCandidate>
+) -> Vec<CompletionCandidate> {
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .retain(|candidate| !candidate.text.is_empty() && seen.insert(candidate.text.clone()));
+    candidates
 }
 
-fn push_unique_completion_candidate(
-    out: &mut Vec<CompletionCandidate>,
-    candidate: CompletionCandidate,
-) {
-    if !candidate.text.is_empty() && !out.iter().any(|existing| existing.text == candidate.text) {
-        out.push(candidate);
-    }
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CommandCatalog {
+    source: std::sync::Arc<[String]>,
+    sorted: Vec<String>,
 }
 
 fn command_completion_candidates(
-    history: &history::EditorHistory,
+    editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Vec<String> {
-    let mut out = history::command_word_candidates(history, &settings.history_entries);
-    for word in &settings.completion_words {
-        push_unique(&mut out, word);
+    let mut out = history::command_word_candidates(&editor.history, &settings.history_entries);
+    out.extend(settings.completion_words.iter().cloned());
+    out.extend(
+        settings
+            .command_completions
+            .iter()
+            .map(|entry| entry.command.clone()),
+    );
+    let mut catalog = editor.completion_catalog.borrow_mut();
+    if !std::sync::Arc::ptr_eq(&catalog.source, &settings.command_words) {
+        catalog.source = settings.command_words.clone();
+        catalog.sorted = settings.command_words.to_vec();
+        catalog
+            .sorted
+            .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     }
-    for completion in &settings.command_completions {
-        push_unique(&mut out, &completion.command);
-    }
-    for word in shortest_first(&settings.command_words) {
-        push_unique(&mut out, word);
-    }
+    out.extend(catalog.sorted.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|word| !word.is_empty() && seen.insert(word.clone()));
     out
 }
 
@@ -487,14 +478,9 @@ fn push_unique(
     }
 }
 
-fn shortest_first(words: &[String]) -> Vec<&str> {
-    let mut sorted = words.iter().map(String::as_str).collect::<Vec<_>>();
-    sorted.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-    sorted
-}
-
 #[derive(Debug, Clone)]
-struct CompletionMatches {
+pub(crate) struct CompletionMatches {
+    history: bool,
     replacement_start: usize,
     query: String,
     candidates: Vec<CompletionCandidate>,
@@ -587,13 +573,28 @@ pub(crate) fn cycle_completion_selection(
     settings: &EditorSettings,
     direction: CompletionDirection,
 ) -> Option<EditOutcome> {
+    if let Some(cycle) = editor.path_cycle.as_mut()
+        && cycle.cursor == editor.cursor
+        && cycle.base == editor.buffer
+    {
+        return cycle.step(direction).then_some(EditOutcome::Updated);
+    }
     let selection = if let Some(selection) = editor.completion_selection.as_mut()
         && selection.cursor == editor.cursor
         && selection.base == editor.buffer
     {
         selection
     } else {
-        let matches = completion_matches(editor, settings)?;
+        let offer = take_completion_offer(editor, settings)?;
+        let matches = match offer {
+            CompletionOffer::Path(mut cycle) => {
+                return cycle.step(direction).then(|| {
+                    editor.path_cycle = Some(cycle);
+                    EditOutcome::Updated
+                });
+            }
+            CompletionOffer::Ranked(matches) => matches,
+        };
         let candidates = visible_completion_candidates(matches.clone());
         if candidates.is_empty() {
             return None;

@@ -233,10 +233,10 @@ fn modified_command_editor_input(
 
 fn control_command_editor_input(text: &str) -> Option<EditorInput> {
     match text {
-        "a" | "A" => Some(EditorInput::MoveHome),
+        "a" | "A" => Some(EditorInput::MoveLineStart),
         "c" | "C" => Some(EditorInput::Cancel),
         "d" | "D" => Some(EditorInput::Delete),
-        "e" | "E" => Some(EditorInput::MoveEnd),
+        "e" | "E" => Some(EditorInput::MoveLineEnd),
         "k" | "K" => Some(EditorInput::KillToEnd),
         "u" | "U" => Some(EditorInput::KillToStart),
         "w" | "W" => Some(EditorInput::DeleteWordLeft),

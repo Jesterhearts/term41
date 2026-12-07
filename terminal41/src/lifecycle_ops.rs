@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ColorPalette;
-use crate::CommandMeta;
 use crate::PlacedImage;
 use crate::Row;
 use crate::Screen;
@@ -1244,22 +1243,14 @@ pub(crate) struct ResizeOutcome {
     pub stash: ResizeScreenOutcome,
 }
 
-pub(crate) fn track_scroll(
+pub(crate) fn rebase_scrolled_images(
     screen: &mut Screen,
-    viewport: &Viewport,
-    command_metas: &mut HashMap<u64, CommandMeta>,
     popped_before: usize,
 ) {
     let newly_popped = screen.grid.total_popped.saturating_sub(popped_before);
     if newly_popped > 0 {
         crate::image::rebase_images_after_front_trim(&mut screen.images, newly_popped);
-        let min_abs = screen.grid.total_popped as u64;
-        command_metas.retain(|&abs, _| abs >= min_abs);
     }
-    // The active block only caps its own storage, so a command that keeps
-    // producing output has to push the older blocks out as it grows rather
-    // than waiting for the next prompt to reconcile the budget.
-    screen::trim_scrollback_blocks(screen, viewport);
 }
 
 #[cfg(test)]
@@ -1348,6 +1339,7 @@ mod tests {
             id,
             PlacedImage {
                 image,
+                placement_charge: None,
                 name: None,
                 id,
                 kitty_image_id: None,
@@ -1508,9 +1500,8 @@ mod tests {
         assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
         reset_viewport(&mut term.inner.active);
 
-        // DECSLPP switches the screen to VT420 page memory, which has no
-        // scrollback at all.
-        term.process(b"\x1b[24t");
+        // Explicit page selection activates VT420 page memory.
+        term.process(b"\x1b[1U");
         let viewport = term.inner.viewport;
         assert_eq!(scroll_viewport_up(&mut term.inner.active, &viewport, 5), 0);
 

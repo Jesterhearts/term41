@@ -84,7 +84,7 @@ mod geometry_tests {
                 .map(|row| {
                     let mut snapshot = blank_row(cols as usize);
                     snapshot.screen_row = row;
-                    snapshot
+                    Arc::new(snapshot)
                 })
                 .collect(),
             total_rows: rows,
@@ -188,9 +188,9 @@ mod geometry_tests {
         use crate::renderer::r#impl::row_cache::row_blink_attrs;
 
         let mut snap = snapshot(4, 1);
-        snap.rows[0].line_attr = LineAttr::DoubleWidth;
-        snap.rows[0].attrs[0] = CellAttrs::BLINK;
-        snap.rows[0].attrs[2] = CellAttrs::RAPID_BLINK;
+        Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
+        Arc::make_mut(&mut snap.rows[0]).attrs[0] = CellAttrs::BLINK;
+        Arc::make_mut(&mut snap.rows[0]).attrs[2] = CellAttrs::RAPID_BLINK;
 
         let frame_time = Instant::now();
         let elapsed = Duration::from_millis(240);
@@ -203,14 +203,14 @@ mod geometry_tests {
             deadline(&snap),
             Some(frame_time + Duration::from_millis(260))
         );
-        snap.rows[0].attrs[1] = CellAttrs::RAPID_BLINK;
+        Arc::make_mut(&mut snap.rows[0]).attrs[1] = CellAttrs::RAPID_BLINK;
         assert_eq!(
             deadline(&snap),
             Some(frame_time + Duration::from_millis(10))
         );
 
-        snap.rows[0].attrs[0] = CellAttrs::empty();
-        snap.rows[0].attrs[1] = CellAttrs::empty();
+        Arc::make_mut(&mut snap.rows[0]).attrs[0] = CellAttrs::empty();
+        Arc::make_mut(&mut snap.rows[0]).attrs[1] = CellAttrs::empty();
         assert_eq!(deadline(&snap), None);
     }
 
@@ -218,8 +218,8 @@ mod geometry_tests {
     fn terminal_blocks_bottom_align_when_shorter_than_viewport() {
         let mut snap = snapshot(4, 5);
         snap.rows.truncate(2);
-        snap.rows[0].cells[0] = smol_str::SmolStr::new_inline("$");
-        snap.rows[1].cells[0] = smol_str::SmolStr::new_inline("x");
+        Arc::make_mut(&mut snap.rows[0]).cells[0] = smol_str::SmolStr::new_inline("$");
+        Arc::make_mut(&mut snap.rows[1]).cells[0] = smol_str::SmolStr::new_inline("x");
 
         assert_eq!(terminal_block_y_offset_rows(&snap.rows, &snap), 3);
     }
@@ -227,9 +227,9 @@ mod geometry_tests {
     #[test]
     fn full_height_terminal_blocks_do_not_bottom_align_to_content() {
         let mut snap = snapshot(4, 5);
-        snap.rows[0].cells[0] = smol_str::SmolStr::new_inline("$");
-        snap.rows[1].cells[0] = smol_str::SmolStr::new_inline("x");
-        snap.rows[2].cells[0] = smol_str::SmolStr::new_inline("y");
+        Arc::make_mut(&mut snap.rows[0]).cells[0] = smol_str::SmolStr::new_inline("$");
+        Arc::make_mut(&mut snap.rows[1]).cells[0] = smol_str::SmolStr::new_inline("x");
+        Arc::make_mut(&mut snap.rows[2]).cells[0] = smol_str::SmolStr::new_inline("y");
 
         assert_eq!(terminal_block_y_offset_rows(&snap.rows, &snap), 0);
     }
@@ -238,7 +238,7 @@ mod geometry_tests {
     fn block_cursor_at_col0_does_not_fill_gutter_with_cursor_color() {
         let mut snap = snapshot(4, 5);
         snap.palette.cursor = Some(Srgb::new(255, 0, 0));
-        snap.rows[0].bg[0] = Srgb::new(0, 32, 64);
+        Arc::make_mut(&mut snap.rows[0]).bg[0] = Srgb::new(0, 32, 64);
 
         let fill = gutter_fill_bg_for_col0(&snap, &snap.rows[0], 0, Some((0, 0)), false);
 
@@ -591,8 +591,8 @@ mod geometry_tests {
     #[test]
     fn sticky_prompt_row_ignores_block_offset() {
         let mut snap = snapshot(80, 24);
-        snap.rows[0].prompt_start = true;
-        snap.rows[0].sticky_prompt = true;
+        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
+        Arc::make_mut(&mut snap.rows[0]).sticky_prompt = true;
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,
@@ -609,7 +609,7 @@ mod geometry_tests {
     #[test]
     fn natural_prompt_row_uses_block_offset() {
         let mut snap = snapshot(80, 24);
-        snap.rows[0].prompt_start = true;
+        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,
@@ -625,8 +625,8 @@ mod geometry_tests {
     #[test]
     fn sticky_prompt_only_hides_a_row_that_overlaps_it() {
         let mut snap = snapshot(80, 24);
-        snap.rows[0].prompt_start = true;
-        snap.rows[0].sticky_prompt = true;
+        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
+        Arc::make_mut(&mut snap.rows[0]).sticky_prompt = true;
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,
@@ -636,7 +636,7 @@ mod geometry_tests {
             block_y_offset: 0.0,
         };
 
-        let mut covered_row = snap.rows[0].clone();
+        let mut covered_row = snap.rows[0].as_ref().clone();
         covered_row.sticky_prompt = false;
         assert!(row_hidden_by_sticky_prompt(&covered_row, &snap, &layout));
         assert!(!row_hidden_by_sticky_prompt(&snap.rows[0], &snap, &layout));

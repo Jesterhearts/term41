@@ -127,12 +127,16 @@ pub enum PermissionPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 pub struct ScriptPermissions {
+    #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     pub filesystem: bool,
+    #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     pub shell: bool,
+    #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     pub process_info: bool,
+    #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     pub resource_usage: bool,
 }
@@ -160,6 +164,7 @@ pub(crate) struct BuiltSecurity {
 
 #[derive(Deserialize, Default)]
 struct AllowFeaturesConfig {
+    #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     host_resize: bool,
     #[serde(deserialize_with = "program_allowlist_opt")]

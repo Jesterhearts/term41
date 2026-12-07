@@ -1,0 +1,284 @@
+use std::ffi::OsString;
+use std::io::Read;
+use std::io::Write;
+use std::io::{
+    self,
+};
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::process::ExitCode;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::sync::mpsc;
+
+use arboard::Clipboard as ArboardClipboard;
+use arboard::Error;
+
+use crate::ClipboardImage;
+use crate::ClipboardKind;
+use crate::get_real;
+use crate::set_real;
+
+const WORKER_ARG: &str = "--internal-clipboard-worker";
+const FRAME_LIMIT: usize = 64 * 1024 * 1024;
+const PING: u8 = 0;
+const READ_TEXT: u8 = 1;
+const WRITE_TEXT: u8 = 2;
+const READ_IMAGE: u8 = 3;
+const OK: u8 = 0;
+const UNAVAILABLE: u8 = 1;
+static WORKER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Use a subprocess of the application to enforce clipboard deadlines.
+/// The executable must dispatch its internal worker invocation to
+/// [`run_platform_worker`] before it opens a GUI or uses the clipboard.
+pub fn configure_platform_worker(executable: PathBuf) {
+    let _ = WORKER.set(executable);
+}
+
+pub(crate) fn worker_executable() -> Option<&'static Path> {
+    WORKER.get().map(PathBuf::as_path)
+}
+
+type Exchange = (Vec<u8>, mpsc::SyncSender<io::Result<Vec<u8>>>);
+
+pub(crate) struct ProcessClipboard {
+    child: Child,
+    exchanges: mpsc::SyncSender<Exchange>,
+    failed: bool,
+}
+
+impl ProcessClipboard {
+    pub(crate) fn open(executable: &Path) -> Result<Self, Error> {
+        let mut child = Command::new(executable)
+            .arg(WORKER_ARG)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(platform_error)?;
+        let input = child.stdin.take().expect("piped clipboard worker input");
+        let output = child.stdout.take().expect("piped clipboard worker output");
+        let (exchanges, requests) = mpsc::sync_channel(1);
+        let mut clipboard = Self {
+            child,
+            exchanges,
+            failed: false,
+        };
+        std::thread::Builder::new()
+            .name("clipboard-transport".into())
+            .spawn(move || run_transport(input, output, requests))
+            .map_err(platform_error)?;
+        clipboard.exchange(vec![PING])?;
+        Ok(clipboard)
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        kind: ClipboardKind,
+    ) -> Result<String, Error> {
+        let bytes = self.exchange(vec![READ_TEXT, encode_selection(kind)])?;
+        String::from_utf8(bytes).map_err(platform_error)
+    }
+
+    pub(crate) fn set(
+        &mut self,
+        kind: ClipboardKind,
+        text: &str,
+    ) -> Result<(), Error> {
+        if text.len() > FRAME_LIMIT - 2 {
+            return Err(platform_error("Clipboard text is too large"));
+        }
+        let mut request = Vec::with_capacity(2 + text.len());
+        request.extend([WRITE_TEXT, encode_selection(kind)]);
+        request.extend(text.as_bytes());
+        self.exchange(request).map(|_| ())
+    }
+
+    pub(crate) fn get_image(&mut self) -> Result<ClipboardImage, Error> {
+        let mut response = io::Cursor::new(self.exchange(vec![READ_IMAGE])?);
+        let width = read_u32(&mut response).map_err(platform_error)?;
+        let height = read_u32(&mut response).map_err(platform_error)?;
+        let mut rgba = response.into_inner();
+        rgba.drain(..8);
+        if (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            != Some(rgba.len())
+        {
+            return Err(platform_error("Invalid clipboard image dimensions"));
+        }
+        Ok(ClipboardImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn exchange(
+        &mut self,
+        request: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.exchanges.try_send((request, reply)).map_err(|error| {
+            self.failed = true;
+            platform_error(error)
+        })?;
+        match result.recv_timeout(crate::worker::REQUEST_TIMEOUT) {
+            Ok(Ok(mut frame)) if frame.first() == Some(&OK) => {
+                frame.remove(0);
+                Ok(frame)
+            }
+            Ok(Ok(frame)) if frame.first() == Some(&UNAVAILABLE) => Err(Error::ContentNotAvailable),
+            Ok(Ok(_)) => {
+                self.failed = true;
+                Err(platform_error("Invalid clipboard worker reply"))
+            }
+            Ok(Err(error)) => {
+                self.failed = true;
+                Err(platform_error(error))
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(platform_error(error))
+            }
+        }
+    }
+}
+
+impl Drop for ProcessClipboard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_transport(
+    mut input: impl Write,
+    mut output: impl Read,
+    requests: mpsc::Receiver<Exchange>,
+) {
+    while let Ok((request, reply)) = requests.recv() {
+        let result = write_frame(&mut input, &request).and_then(|()| read_frame(&mut output));
+        let failed = result.is_err();
+        let _ = reply.send(result);
+        if failed {
+            break;
+        }
+    }
+}
+
+/// Return `Some` only for the process invocation owned by the clipboard broker.
+pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
+    if !matches!(args, [arg] if arg == WORKER_ARG) {
+        return None;
+    }
+    let mut clipboard = match ArboardClipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(error) => {
+            eprintln!("{error}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while let Ok(request) = read_frame(&mut input) {
+        let response = run_request(&mut clipboard, &request).unwrap_or_else(|_| vec![UNAVAILABLE]);
+        if write_frame(&mut output, &response).is_err() {
+            break;
+        }
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+fn run_request(
+    clipboard: &mut ArboardClipboard,
+    request: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut response = vec![OK];
+    match request {
+        [PING] => {}
+        [READ_TEXT, selection] => {
+            let text = get_real(clipboard, decode_selection(*selection))?;
+            if text.len() > FRAME_LIMIT - 1 {
+                return Err(platform_error("Clipboard text is too large"));
+            }
+            response.extend(text.into_bytes());
+        }
+        [WRITE_TEXT, selection, text @ ..] => {
+            let text = std::str::from_utf8(text).map_err(platform_error)?;
+            set_real(clipboard, decode_selection(*selection), text)?;
+        }
+        [READ_IMAGE] => {
+            let image = clipboard.get_image()?;
+            if image.bytes.len() > FRAME_LIMIT - 9 {
+                return Err(platform_error("Clipboard image is too large"));
+            }
+            response.extend(
+                u32::try_from(image.width)
+                    .map_err(platform_error)?
+                    .to_le_bytes(),
+            );
+            response.extend(
+                u32::try_from(image.height)
+                    .map_err(platform_error)?
+                    .to_le_bytes(),
+            );
+            response.extend(image.bytes.as_ref());
+        }
+        _ => return Err(platform_error("Unknown clipboard request")),
+    }
+    Ok(response)
+}
+
+fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let len = read_u32(reader)? as usize;
+    if len > FRAME_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Clipboard message too large",
+        ));
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_frame(
+    writer: &mut impl Write,
+    bytes: &[u8],
+) -> io::Result<()> {
+    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
+fn encode_selection(kind: ClipboardKind) -> u8 {
+    u8::from(kind == ClipboardKind::Primary)
+}
+
+fn decode_selection(kind: u8) -> ClipboardKind {
+    if kind == 1 {
+        ClipboardKind::Primary
+    } else {
+        ClipboardKind::Clipboard
+    }
+}
+
+fn platform_error(error: impl std::fmt::Display) -> Error {
+    Error::Unknown {
+        description: error.to_string(),
+    }
+}

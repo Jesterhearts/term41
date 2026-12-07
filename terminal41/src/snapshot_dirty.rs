@@ -7,7 +7,6 @@ use crate::StatusDisplayKind;
 use crate::Terminal;
 use crate::dispatch;
 use crate::screen;
-use crate::screen::grid::Viewport;
 use crate::snapshot::SnapshotState;
 use crate::view;
 
@@ -53,45 +52,6 @@ pub(crate) fn action_clears_history_blocks(action: &dispatch::TerminalAction<'_>
     )
 }
 
-fn active_cursor_snapshot_row(
-    active: &screen::Screen,
-    viewport: &Viewport,
-) -> Option<u32> {
-    let active_row = screen::active_row_index(active, viewport) as u32;
-    rendered_active_row_to_snapshot_row(active, viewport, active_row)
-}
-
-fn rendered_active_row_to_snapshot_row(
-    active: &screen::Screen,
-    viewport: &Viewport,
-    active_row: u32,
-) -> Option<u32> {
-    let rendered_row = rendered_active_block_top(active).saturating_add(active_row);
-    let rendered_top = rendered_view_top_for_snapshot_dirty(active, viewport);
-    let rendered_bottom = rendered_top.saturating_add(viewport.rows);
-    (rendered_row >= rendered_top && rendered_row < rendered_bottom)
-        .then(|| rendered_row - rendered_top)
-}
-
-fn rendered_active_block_top(active: &screen::Screen) -> u32 {
-    active
-        .scrollback_blocks
-        .iter()
-        .map(|block| screen::command_block_rendered_rows_len(block) as u32)
-        .fold(0_u32, |top, rows| {
-            top.saturating_add(rows.saturating_add(1))
-        })
-}
-
-fn rendered_view_top_for_snapshot_dirty(
-    active: &screen::Screen,
-    viewport: &Viewport,
-) -> u32 {
-    let rendered_len = screen::rendered_rows_len_for_viewport(active, viewport) as u32;
-    let max_top = rendered_len.saturating_sub(viewport.rows);
-    max_top.saturating_sub(active.offset)
-}
-
 fn mark_snapshot_cursor_rows(
     snapshot: &mut SnapshotState,
     before: SnapshotDirtyBaseline,
@@ -122,7 +82,7 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         active_display: terminal.active.active_display,
         cursor_row: terminal.active.cursor.row,
         cursor_col: terminal.active.cursor.col,
-        cursor_snapshot_row: active_cursor_snapshot_row(&terminal.active, &terminal.viewport),
+        cursor_snapshot_row: None,
         scroll_bottom: terminal.active.scroll_bottom,
         grid_rows_len: terminal.active.grid.rows.len(),
         total_popped: terminal.active.grid.total_popped,
@@ -132,6 +92,21 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         offset: terminal.active.offset,
         total_rows: terminal.viewport.rows + u32::from(status_line_row.is_some()),
         status_line_row,
+    }
+}
+
+pub(crate) fn capture_cursor_row(
+    terminal: &Terminal,
+    baseline: &mut SnapshotDirtyBaseline,
+) {
+    if baseline.active_display == screen::ActiveDisplay::Main {
+        let row = screen::active_row_index(&terminal.active, &terminal.viewport) as u32;
+        let completed = screen::completed_block_rendered_rows_len(&terminal.active) as u32;
+        // Mark coordinates in the consumer's current layout. Publishing will
+        // invalidate all rows if its dimensions or viewport top changed.
+        baseline.cursor_snapshot_row = terminal
+            .snapshot
+            .published_row(completed.saturating_add(row));
     }
 }
 
@@ -211,14 +186,19 @@ pub(crate) fn mark_snapshot_dirty_after(
     scope: SnapshotDirtyScope,
 ) {
     let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
-    if scope == SnapshotDirtyScope::None {
-        return;
+    match scope {
+        SnapshotDirtyScope::None => return,
+        SnapshotDirtyScope::All => {
+            terminal.search.invalidate();
+            terminal.snapshot.mark_all();
+            return;
+        }
+        SnapshotDirtyScope::CursorRows => {}
     }
     terminal.search.invalidate();
 
-    let after = snapshot_dirty_baseline(terminal);
+    let mut after = snapshot_dirty_baseline(terminal);
     if sized_text_changed
-        || scope == SnapshotDirtyScope::All
         || before.grid_rows_len != after.grid_rows_len
         || before.total_popped != after.total_popped
         || before.viewport_top != after.viewport_top
@@ -231,6 +211,7 @@ pub(crate) fn mark_snapshot_dirty_after(
         terminal.snapshot.mark_all();
         return;
     }
+    capture_cursor_row(terminal, &mut after);
 
     match before.active_display {
         screen::ActiveDisplay::Main => {

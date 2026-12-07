@@ -147,8 +147,7 @@ impl Grid {
         // state and the free/alloc pair shows up in profiles.
         let max_rows = viewport.rows as usize + self.scrollback_limit as usize;
         if self.rows.len() >= max_rows && max_rows > 0 {
-            sized::erase_split_at(self, 1);
-            let mut recycled = self.rows.pop_front().expect("max_rows > 0");
+            let mut recycled = self.pop_front_row().expect("max_rows > 0");
             recycled.reset_for_reuse(
                 viewport.cols,
                 self.default_fg,
@@ -157,7 +156,6 @@ impl Grid {
                 self.default_bg_source,
             );
             self.rows.push_back(recycled);
-            self.total_popped += 1;
         } else {
             self.rows.push_back(Row::new_styled(
                 viewport.cols,
@@ -167,6 +165,13 @@ impl Grid {
                 self.default_bg_source,
             ));
         }
+    }
+
+    pub(crate) fn pop_front_row(&mut self) -> Option<Row> {
+        sized::erase_split_at(self, 1);
+        let row = self.rows.pop_front()?;
+        self.total_popped += 1;
+        Some(row)
     }
 
     /// Convert a cursor row to the local backing-row index.

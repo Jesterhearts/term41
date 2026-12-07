@@ -275,9 +275,8 @@ impl Keybindings {
         Self { bindings: parsed }
     }
 
-    /// Resolve a key event to its bound action, if any. Returns the *first*
-    /// matching binding so users can override defaults by listing their
-    /// override earlier in the config.
+    /// Resolve a key event to the first matching binding in the configured
+    /// list.
     pub fn lookup(
         &self,
         key: &Key,

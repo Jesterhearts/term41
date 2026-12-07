@@ -164,21 +164,25 @@ pub(super) fn create_terminal_layer_quad(
             pos: [0.0, 0.0],
             uv: [0.0, 0.0],
             z: 0.0,
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
         ImageVertex {
             pos: [w, 0.0],
             uv: [1.0, 0.0],
             z: 0.0,
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
         ImageVertex {
             pos: [0.0, h],
             uv: [0.0, 1.0],
             z: 0.0,
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
         ImageVertex {
             pos: [w, h],
             uv: [1.0, 1.0],
             z: 0.0,
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
     ];
     let indices = [0_u32, 1, 2, 2, 1, 3];

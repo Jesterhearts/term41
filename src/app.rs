@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -107,7 +108,7 @@ impl WindowProxy {
 }
 
 enum WindowStart {
-    Session(Option<Vec<String>>),
+    Session(Option<Vec<OsString>>),
     Transfer {
         id: TabId,
         position: Option<PhysicalPosition<i32>>,
@@ -137,14 +138,14 @@ struct AppHost {
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
-    initial_command: Option<Option<Vec<String>>>,
+    initial_command: Option<Option<Vec<OsString>>>,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     exit_status: ExitCode,
 }
 
 pub(crate) fn run(
-    command: Option<Vec<String>>,
+    command: Option<Vec<OsString>>,
     start_time: Instant,
     master: &Master,
 ) -> io::Result<ExitCode> {
@@ -210,6 +211,8 @@ impl AppHost {
         let cell_width = font_system.cell_width;
         let cell_height = font_system.cell_height;
         let window = create_window(event_loop, cell_width, cell_height, config.opacity)?;
+        let initial_size =
+            matches!(&start, WindowStart::Session(_)).then(|| window.inner_size().into());
         if let WindowStart::Transfer {
             position: Some(position),
             ..
@@ -325,6 +328,7 @@ impl AppHost {
             mouse: MouseRuntime::default(),
             metrics: WindowMetrics {
                 window_size: window.inner_size().into(),
+                initial_size,
                 new_tab_text: config.new_tab_text.clone(),
             },
             modals: ModalRuntime {
@@ -569,15 +573,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 };
                 match message {
                     WindowMessage::OpenWindow(cwd) => {
-                        if let Some(dir) = cwd.as_ref()
-                            && !dir.is_dir()
-                        {
-                            warn!(
-                                "failed to open new window: no such directory: {}",
-                                dir.display()
-                            );
-                            return;
-                        }
+                        let cwd = cwd.filter(|dir| dir.is_dir());
                         let environment = host.input.launch_environment.clone();
                         if let Err(error) = self.open_window(
                             event_loop,
@@ -637,7 +633,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         .max_by_key(|address| address.generation)
                         .map(|address| address.id)
                 });
-                if let Some(host) = id.and_then(|id| self.windows.get_mut(&id)) {
+                if let Some(host) = id.and_then(|id| self.windows.get_mut(&id))
+                    && host.modals.toast_deadline.is_none()
+                {
                     let _ = host.handle_message(WindowMessage::ShowToast(message));
                 }
             }

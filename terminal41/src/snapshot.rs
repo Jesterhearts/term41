@@ -81,7 +81,7 @@ pub struct TermSnapshot {
     pub generation: u64,
     /// Every row in the visible viewport, plus the visible status line when
     /// present.
-    pub rows: Vec<RowSnapshot>,
+    pub rows: Vec<Arc<RowSnapshot>>,
     pub total_rows: u32,
     pub viewport_rows: u32,
     pub viewport_cols: u32,
@@ -166,6 +166,15 @@ impl SnapshotState {
         let generation = self.next_generation();
         self.row_generations.fill(generation);
     }
+
+    pub(crate) fn published_row(
+        &self,
+        rendered_row: u32,
+    ) -> Option<u32> {
+        let shape = self.shape?;
+        let row = rendered_row.checked_sub(shape.rendered_view_top)?;
+        (row < shape.rendered_terminal_rows).then_some(row)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,17 +208,19 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
     let status_line_row = view::status_line_row(&terminal.active).map(|_| vp_rows);
-    let rendered_terminal_rows = if terminal.on_alt_screen {
+    let rendered_len = if terminal.on_alt_screen {
         vp_rows
     } else {
         (crate::screen::rendered_rows_len_for_viewport(&terminal.active, &terminal.viewport) as u32)
-            .min(vp_rows)
             .max(1)
     };
+    let rendered_terminal_rows = rendered_len.min(vp_rows);
     let rendered_view_top = if terminal.on_alt_screen {
         0
     } else {
-        rendered_view_top(terminal, rendered_terminal_rows)
+        rendered_len
+            .saturating_sub(rendered_terminal_rows)
+            .saturating_sub(terminal.active.offset)
     };
     let terminal_rows = vp_rows;
     let total_rows = terminal_rows + u32::from(status_line_row.is_some());
@@ -237,7 +248,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
             if terminal.on_alt_screen {
-                rows.push(snapshot_alternate_row(terminal, row, generation));
+                rows.push(Arc::new(snapshot_alternate_row(terminal, row, generation)));
                 continue;
             }
             let document_row =
@@ -252,7 +263,9 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
             }
             let rendered =
                 rendered_row(terminal, document_row, active_base, blocks.peek().copied());
-            rows.push(snapshot_rendered_row(terminal, row, generation, rendered));
+            rows.push(Arc::new(snapshot_rendered_row(
+                terminal, row, generation, rendered,
+            )));
         }
     });
 
@@ -263,7 +276,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
             row_generation(&terminal.snapshot, terminal_rows),
         )
     {
-        rows.push(status_row);
+        rows.push(Arc::new(status_row));
     }
 
     let search = search_state(&terminal.search).map(|s| SearchSnapshot {
@@ -277,7 +290,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
             view::status_line_cursor_col(&terminal.active).map(|col| (terminal_rows, col))
         } else {
             Some((
-                active_cursor_snapshot_row(terminal, terminal_rows),
+                active_cursor_snapshot_row(terminal, rendered_view_top),
                 terminal.active.cursor.col,
             ))
         }
@@ -531,34 +544,18 @@ fn rendered_row<'a>(
 
 fn active_cursor_snapshot_row(
     terminal: &Terminal,
-    terminal_rows: u32,
+    rendered_view_top: u32,
 ) -> u32 {
     let rendered_cursor =
         active_block_rendered_top(terminal)
             .saturating_add(
                 crate::screen::active_row_index(&terminal.active, &terminal.viewport) as u32,
             );
-    rendered_cursor.saturating_sub(rendered_view_top(terminal, terminal_rows))
+    rendered_cursor.saturating_sub(rendered_view_top)
 }
 
 fn active_block_rendered_top(terminal: &Terminal) -> u32 {
-    terminal
-        .active
-        .scrollback_blocks
-        .iter()
-        .map(|block| crate::screen::command_block_rendered_rows_len(block) as u32)
-        .map(|rows| rows + 1)
-        .sum::<u32>()
-}
-
-fn rendered_view_top(
-    terminal: &Terminal,
-    terminal_rows: u32,
-) -> u32 {
-    let rendered_len =
-        crate::screen::rendered_rows_len_for_viewport(&terminal.active, &terminal.viewport) as u32;
-    let max_top = rendered_len.saturating_sub(terminal_rows);
-    max_top.saturating_sub(terminal.active.offset)
+    crate::screen::completed_block_rendered_rows_len(&terminal.active) as u32
 }
 
 fn snapshot_status_line_row(

@@ -13,7 +13,6 @@ use crate::dispatch;
 use crate::dynamic_color::effective_runtime_palette;
 use crate::feature;
 use crate::graphics;
-use crate::metadata::shift_terminal_metadata_rows;
 use crate::screen;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
@@ -114,14 +113,15 @@ pub(crate) fn apply(
     if !private_prompt_marker {
         trace!("Classified action: {:?}", action);
     }
-    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
+    let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
+    if dirty_scope == SnapshotDirtyScope::CursorRows {
+        snapshot_dirty::capture_cursor_row(terminal, &mut dirty_before);
+    }
     let input_context_before = snapshot_dirty::input_context_state(terminal);
     if !terminal.on_alt_screen && action_clears_history_blocks(&action) {
         rebase_selection_before_clearing_blocks(terminal);
-        let shifted =
-            screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
-        shift_terminal_metadata_rows(&mut terminal.metadata, shifted);
+        screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
         terminal.snapshot.mark_all();
     }
     let was_on_alt_screen = terminal.on_alt_screen;
@@ -164,41 +164,8 @@ pub(crate) fn apply(
             crate::control::apply_csi(crate::control::ControlState::new(terminal), action, effects)
         }
         dispatch::TerminalAction::Esc(action) => {
-            if matches!(
-                action,
-                dispatch::EscAction::Parsed(crate::parser::ParsedEscAction::HardReset)
-            ) {
-                terminal.activity = Default::default();
-                terminal.shell_prompt_trust.authenticated = false;
-            }
-            dispatch::apply_esc_action(
-                action,
-                &mut terminal.active,
-                &mut terminal.stash,
-                &mut terminal.viewport,
-                &mut terminal.on_alt_screen,
-                &mut terminal.modes,
-                &mut terminal.kitty_keyboard,
-                terminal.default_cursor_style,
-                &mut terminal.cursor_style,
-                &mut terminal.saved_alt_cursor_style,
-                &mut terminal.metadata.current_title,
-                &mut terminal.metadata.title_stack,
-                &mut terminal.saved_private_modes,
-                &mut terminal.metadata.current_prompt_row,
-                &mut terminal.metadata.shell_integration_phase,
-                &mut effects.bell,
-                &mut terminal.palette,
-                &terminal.base_palette,
-                &mut terminal.dec_color,
-                &mut terminal.runtime_colors,
-                &mut terminal.default_status_display,
-                &mut effects.host_bytes,
-                &mut terminal.vt52_cursor_addr,
-                &mut terminal.protocol.macros,
-                &mut terminal.protocol.udks,
-                &mut terminal.protocol.drcs,
-            );
+            let dispatch::EscAction::Parsed(action) = action;
+            crate::control::apply_esc(terminal, action, effects);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(data)) => {
@@ -262,6 +229,31 @@ pub(crate) fn apply(
     pending
 }
 
+pub(crate) fn apply_repeat_slice(
+    terminal: &mut Terminal,
+    status_line: bool,
+    count: u16,
+    effects: &mut TerminalEffects,
+) {
+    use crate::parser::MainCsiAction;
+    use crate::parser::ParsedCsiAction;
+    use crate::parser::StatusLineCsiAction;
+
+    let before = snapshot_dirty::snapshot_dirty_baseline(terminal);
+    let action = if status_line {
+        ParsedCsiAction::StatusLine(StatusLineCsiAction::RepeatLastChar { count })
+    } else {
+        ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count })
+    };
+    let scope = snapshot_dirty::snapshot_dirty_scope(
+        terminal,
+        &dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action.clone())),
+        before,
+    );
+    crate::parser::csi_apply(crate::control::ControlState::new(terminal), action, effects);
+    snapshot_dirty::mark_snapshot_dirty_after(terminal, before, scope);
+}
+
 fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
     let Some(selection) = terminal.selection.as_mut().filter(|s| s.rendered) else {
         return;
@@ -321,6 +313,7 @@ pub fn place_sixel_image(
         id,
         PlacedImage {
             image,
+            placement_charge: None,
             name: None,
             id,
             kitty_image_id: None,

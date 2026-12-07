@@ -516,11 +516,14 @@ mod emoji_compatibility_tests {
         term.process(b"\x1b[6n");
         assert_eq!(term.take_pending_output(), b"\x1b[?2027;2$y\x1b[1;12R");
 
-        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
-            term.process(b"\x1b[?2027h");
+        term.process(b"\x1b[?2027h");
+        for (reset, expect) in [
+            (b"\x1b[!p".as_slice(), b"\x1b[?2027;1$y"),
+            (b"\x1bc".as_slice(), b"\x1b[?2027;2$y"),
+        ] {
             term.process(reset);
             term.process(b"\x1b[?2027$p");
-            assert_eq!(term.take_pending_output(), b"\x1b[?2027;2$y");
+            assert_eq!(term.take_pending_output(), expect);
         }
     }
 
@@ -562,13 +565,13 @@ mod emoji_compatibility_tests {
     }
 
     #[test]
-    fn grapheme_repeat_keeps_the_width_that_fit_at_the_margin() {
+    fn grapheme_repeat_does_not_reuse_text_after_carriage_return() {
         let mut term = TestTerm::new(4, 3, 100, 16, 8);
         term.process(b"\x1b[?2027h\x1b[?7labc1");
         term.process("\u{FE0F}\u{20E3}\r\x1b[b".as_bytes());
 
-        assert_eq!(term.cursor_col(), 1);
-        assert_eq!(term.visible_row(0).cells[0], "1\u{FE0F}\u{20E3}");
+        assert_eq!(term.cursor_col(), 0);
+        assert_eq!(term.visible_row(0).cells[0], "a");
         assert_eq!(term.visible_row(0).cells[1], "b");
     }
 

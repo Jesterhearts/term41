@@ -98,51 +98,13 @@ fn render_label_cells(
             continue;
         }
 
-        let sx = slot.x();
-        let sy = slot.y();
-        let sw = slot.width();
-        let sh = slot.height();
-
         let gx = x + sg.col as f32 * cell_w + slot.bearing_x as f32 + sg.x_offset;
         let gx = gx.floor();
 
         let gy = y + baseline - slot.bearing_y as f32 - sg.y_offset;
         let gy = if round_y_up { gy.ceil() } else { gy.floor() };
 
-        let gw = sw as f32;
-        let gh = sh as f32;
-        let flags: u32 = if slot.is_color { 1 } else { 0 };
-
-        push_fg_quad(
-            fg,
-            slot.page_index,
-            [
-                FgVertex {
-                    pos: [gx, gy],
-                    uv: [sx as f32, sy as f32],
-                    color,
-                    flags,
-                },
-                FgVertex {
-                    pos: [gx + gw, gy],
-                    uv: [(sx + sw) as f32, sy as f32],
-                    color,
-                    flags,
-                },
-                FgVertex {
-                    pos: [gx, gy + gh],
-                    uv: [sx as f32, (sy + sh) as f32],
-                    color,
-                    flags,
-                },
-                FgVertex {
-                    pos: [gx + gw, gy + gh],
-                    uv: [(sx + sw) as f32, (sy + sh) as f32],
-                    color,
-                    flags,
-                },
-            ],
-        );
+        super::super::geometry::push_label_quad(fg, slot, gx, gy, color);
     }
 }
 

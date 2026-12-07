@@ -158,7 +158,14 @@ pub(crate) fn handle_permission_modal_key(
     host: &mut WindowHost,
     key: &Key,
 ) {
-    let Some(decision) = permission_key_decision(key) else {
+    let Some(modal) = &host.modals.permission_modal else {
+        return;
+    };
+    if !super::permissions::permission_modal_ready(modal.shown_at, host.window.as_deref()) {
+        return;
+    }
+    let modifiers = host.keyboard.modifiers | host.keyboard.physical_modifiers.modifiers();
+    let Some(decision) = permission_key_decision(key, modifiers) else {
         return;
     };
     if decision == PermissionDecision::Allow && !super::permission_details_fit(host) {
@@ -260,7 +267,7 @@ fn handle_history_deletion_key(
     true
 }
 
-fn handle_command_palette_key(
+pub(crate) fn handle_command_palette_key(
     host: &mut WindowHost,
     tab_id: TabId,
     key: &Key,
@@ -454,11 +461,14 @@ pub(crate) fn receive_permission_requests(
     };
     let pending = std::mem::take(&mut *target.route.pending_permissions.lock());
     for request in pending
+        .effects
         .clipboard_requests
         .into_iter()
-        .map(PermissionRequest::Clipboard)
+        .zip(pending.clipboard_groups)
+        .map(|(request, group)| PermissionRequest::Clipboard(request, group))
         .chain(
             pending
+                .effects
                 .kitty_file_requests
                 .into_iter()
                 .map(|request| PermissionRequest::KittyFile(Box::new(request))),
@@ -483,16 +493,14 @@ pub(crate) fn resolve_permission_request(
         return;
     }
     match request {
-        PermissionRequest::Clipboard(request) => {
-            resolve_clipboard_request(&mut host.input, tab_id, request, decision)
+        PermissionRequest::Clipboard(request, process_group) => {
+            resolve_clipboard_request(&mut host.input, tab_id, request, process_group, decision)
         }
         PermissionRequest::KittyFile(request) => {
             resolve_kitty_file_request(host, tab_id, *request, decision)
         }
         PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
-            if let Err(error) = open::that_detached(&url) {
-                warn!("failed to open hyperlink: {error}");
-            }
+            drop(open::that_in_background(&url));
         }
         PermissionRequest::OpenLink(_) => {}
     }
@@ -502,6 +510,7 @@ pub(crate) fn resolve_clipboard_request(
     input: &mut InputRuntime,
     tab_id: TabId,
     request: ClipboardRequest,
+    process_group: Option<u32>,
     decision: PermissionDecision,
 ) {
     if decision != PermissionDecision::Allow {
@@ -510,12 +519,18 @@ pub(crate) fn resolve_clipboard_request(
     let Some(target) = input.endpoints.get_mut(&tab_id) else {
         return;
     };
+    if matches!(request, ClipboardRequest::Read { .. })
+        && (process_group.is_none() || target.foreground.process_group() != process_group)
+    {
+        return;
+    }
     let host_bytes = {
         let mut terminal = target.terminal.lock();
         terminal41::io::clipboard::queue_approved_clipboard_request(
             &mut terminal,
             request,
             target.terminal_thread.get().cloned(),
+            process_group.map(|group| (target.foreground.clone(), group)),
         )
     };
     unpark_thread_if_started(&target.terminal_thread);
@@ -1042,11 +1057,9 @@ pub(crate) fn run_local_action(
         }
         Action::OpenWindow => {
             let cwd = target
-                .terminal
-                .lock()
-                .metadata
-                .current_directory
-                .clone()
+                .foreground
+                .working_directory()
+                .filter(|dir| dir.is_dir())
                 .or_else(|| host.input.launch_directory.clone());
             host.render
                 .event_proxy
@@ -1092,7 +1105,14 @@ pub(crate) fn run_local_command_palette_invocation(
         Some(CommandPaletteArgument::WorkingDirectory(argument))
             if invocation.action == Action::OpenWindow =>
         {
-            let cwd = host_command_palette_working_directory(host, tab_id, &argument);
+            let base = host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .and_then(|target| target.foreground.working_directory())
+                .filter(|dir| dir.is_dir())
+                .or_else(|| host.input.launch_directory.clone());
+            let cwd = resolve_command_palette_working_directory(base, &argument);
             host.render
                 .event_proxy
                 .send_event(WindowMessage::OpenWindow(cwd));
@@ -1321,6 +1341,9 @@ pub(crate) fn handle_key_event(
         host.keyboard.modifiers,
         app_cursor_keys,
         app_keypad,
+        host.keyboard
+            .lock_keys
+            .contains(terminal41::KittyKeys::NUM_LOCK),
         c1_mode,
     );
 
@@ -1470,6 +1493,9 @@ fn forward_recorded_repeat(
                     modifiers,
                     app_cursor_keys,
                     app_keypad,
+                    host.keyboard
+                        .lock_keys
+                        .contains(terminal41::KittyKeys::NUM_LOCK),
                     c1_mode,
                 )
             })
@@ -1507,6 +1533,7 @@ fn legacy_encode_key(
     modifiers: ModifiersState,
     app_cursor_keys: bool,
     app_keypad: bool,
+    num_lock: bool,
     c1_mode: terminal41::C1Mode,
 ) -> Option<Vec<u8>> {
     if modifiers.control_key() {
@@ -1528,18 +1555,18 @@ fn legacy_encode_key(
     }
 
     match key {
-        Key::Character(c) => {
-            legacy_encode_numpad_character(c, location, physical, modifiers, app_keypad, c1_mode)
-                .or_else(|| {
-                    if modifiers.alt_key() {
-                        let mut bytes = vec![0x1b];
-                        bytes.extend_from_slice(c.as_bytes());
-                        Some(bytes)
-                    } else {
-                        Some(c.as_bytes().to_vec())
-                    }
-                })
-        }
+        Key::Character(c) => legacy_encode_numpad_character(
+            c, location, physical, modifiers, app_keypad, num_lock, c1_mode,
+        )
+        .or_else(|| {
+            if modifiers.alt_key() {
+                let mut bytes = vec![0x1b];
+                bytes.extend_from_slice(c.as_bytes());
+                Some(bytes)
+            } else {
+                Some(c.as_bytes().to_vec())
+            }
+        }),
         Key::Named(named) => legacy_encode_named(
             *named,
             location,

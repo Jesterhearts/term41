@@ -70,8 +70,8 @@ pub struct ImageAtlas {
 impl ImageAtlas {
     pub fn new(device: &wgpu::Device) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -149,6 +149,16 @@ impl ImageAtlas {
         [src_x, src_y, width, height]: [u32; 4],
     ) -> Option<&ImageEntry> {
         let frame = image.frames.get(frame_index)?;
+        let row_bytes = image.width.checked_mul(4)? as usize;
+        let frame_bytes = row_bytes.checked_mul(image.height as usize)?;
+        if frame.pixels.len() != frame_bytes
+            || width == 0
+            || height == 0
+            || src_x.checked_add(width)? > image.width
+            || src_y.checked_add(height)? > image.height
+        {
+            return None;
+        }
         let key = atlas_key(tab_id, image_id, frame_index);
         if self.cache.contains_key(&key) {
             self.frame_pins.insert(key);
@@ -404,8 +414,8 @@ fn upload_tile(
     // the right distance between rows.
     let bytes_per_pixel = 4;
     let row_stride = image_width * bytes_per_pixel;
-    let offset = ((src_y + tile.src_y) * image_width + src_x + tile.src_x) as usize
-        * bytes_per_pixel as usize;
+    let offset = (src_y + tile.src_y) as usize * row_stride as usize
+        + (src_x + tile.src_x) as usize * bytes_per_pixel as usize;
 
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {

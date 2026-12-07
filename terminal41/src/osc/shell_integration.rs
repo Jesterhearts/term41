@@ -38,15 +38,13 @@ impl ShellPromptTrust {
         on_alt_screen: bool,
     ) {
         let (protocol, rest) = split_osc(bytes);
-        if !matches!(protocol, b"133" | b"633") {
+        if !matches!(protocol, b"133" | b"633") || on_alt_screen {
             return;
         }
         let (kind, args) = split_osc(rest);
-        match kind {
-            b"A" | b"C" | b"D" => self.authenticated = false,
-            b"B" => {
+        match parse_lifecycle(kind, args) {
+            Some(ShellIntegrationAction::CommandStart) => {
                 self.authenticated = protocol == b"133"
-                    && !on_alt_screen
                     && phase == ShellIntegrationPhase::Prompt
                     && args.strip_prefix(b"term41=").is_some_and(|token| {
                         self.token
@@ -54,7 +52,8 @@ impl ShellPromptTrust {
                             .is_some_and(|expected| token == expected.as_bytes())
                     });
             }
-            _ => {}
+            Some(_) => self.authenticated = false,
+            None => {}
         }
     }
 }
@@ -118,9 +117,10 @@ pub(super) fn apply_vscode(
         VscodeShellIntegrationAction::SetDirectory(action) => {
             directory::apply(action, current_directory);
         }
-        VscodeShellIntegrationAction::SetCommandLine(command_line) => {
+        VscodeShellIntegrationAction::SetCommandLine(command_line) if !on_alt_screen => {
             apply_command_line_metadata(command_line, *current_prompt_row, command_metas);
         }
+        VscodeShellIntegrationAction::SetCommandLine(_) => {}
     }
 }
 
@@ -135,11 +135,12 @@ pub(super) fn apply(
     shell_integration_phase: &mut ShellIntegrationPhase,
     command_metas: &mut HashMap<u64, CommandMeta>,
 ) {
+    if on_alt_screen {
+        return;
+    }
     match action {
         ShellIntegrationAction::PromptStart => {
-            if !on_alt_screen {
-                crate::screen::start_command_block(screen, viewport, selection);
-            }
+            crate::screen::start_command_block(screen, viewport, selection);
             let abs = mark_current_row(screen, viewport, |row| {
                 row.prompt_start = true;
                 row.command_start_col = None;

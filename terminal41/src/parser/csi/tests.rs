@@ -510,14 +510,11 @@ fn decsnls_resizes_visible_rows_and_activates_page_memory() {
 }
 
 #[test]
-fn decslpp_extends_page_length_without_resizing_screen() {
+fn window_line_request_does_not_enable_page_memory() {
     let (mut screen, mut viewport) = setup();
     feed(b"\x1b[72t", &mut screen, &mut viewport);
-    assert_eq!(viewport.rows, TEST_ROWS);
-    assert_eq!(
-        screen.page_memory.as_ref().map(|page| page.lines_per_page),
-        Some(72)
-    );
+    assert_eq!(viewport.rows, 72);
+    assert!(screen.page_memory.is_none());
 }
 
 #[test]

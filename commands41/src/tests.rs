@@ -280,17 +280,17 @@ fn undo_keeps_a_bounded_number_of_steps() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();
 
-    for _ in 0..35 {
-        apply_input(&mut editor, EditorInput::Insert("x".to_owned()), &settings);
+    for _ in 0..131 {
+        apply_input(&mut editor, EditorInput::Insert("xx".to_owned()), &settings);
     }
 
-    for _ in 0..32 {
+    for _ in 0..128 {
         assert_eq!(
             apply_input(&mut editor, EditorInput::Undo, &settings),
             EditOutcome::Updated
         );
     }
-    assert_eq!(editor.view(&settings).text, "xxx");
+    assert_eq!(editor.view(&settings).text, "xxxxxx");
     assert_eq!(
         apply_input(&mut editor, EditorInput::Undo, &settings),
         EditOutcome::Ignored
@@ -409,8 +409,8 @@ fn vim_hjkl_move_around_multiline_text() {
     assert_eq!(editor.view(&settings).cursor, "one\ntwo\nth".len());
     assert_eq!(vim_text(&mut editor, "k"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
-    assert_eq!(vim_text(&mut editor, "l"), EditOutcome::Updated);
-    assert_eq!(editor.view(&settings).cursor, "one\ntwo".len());
+    assert_eq!(vim_text(&mut editor, "l"), EditOutcome::Ignored);
+    assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
 }
 
 #[test]

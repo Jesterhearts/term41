@@ -133,6 +133,8 @@ pub enum EditorInput {
     MoveWordRight,
     MoveHome,
     MoveEnd,
+    MoveLineStart,
+    MoveLineEnd,
     DeleteWordLeft,
     DeleteWordRight,
     KillToStart,
@@ -168,6 +170,7 @@ pub struct CommandEditor {
     path_cycle: Option<completion::path::PathCompletionCycle>,
     completion_selection: Option<completion::CompletionSelection>,
     displayed_completion: Option<completion::DisplayedCompletion>,
+    completion_catalog: std::cell::RefCell<completion::CommandCatalog>,
 }
 
 impl Default for CommandEditor {
@@ -184,6 +187,7 @@ impl Default for CommandEditor {
             path_cycle: None,
             completion_selection: None,
             displayed_completion: None,
+            completion_catalog: Default::default(),
         }
     }
 }
@@ -202,7 +206,7 @@ impl CommandEditor {
         settings: &EditorSettings,
     ) -> CommandLineView {
         let offer = completion::completion_offer(self, settings);
-        self.view_with_offer(settings, offer.as_ref())
+        self.view_with_offer(offer.as_ref())
     }
 
     /// Build the view to publish to the UI and retain the offer it shows.
@@ -212,7 +216,7 @@ impl CommandEditor {
         settings: &EditorSettings,
     ) -> CommandLineView {
         let offer = completion::completion_offer(self, settings);
-        let view = self.view_with_offer(settings, offer.as_ref());
+        let view = self.view_with_offer(offer.as_ref());
         self.displayed_completion = Some(completion::DisplayedCompletion {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
@@ -223,12 +227,10 @@ impl CommandEditor {
 
     fn view_with_offer(
         &self,
-        settings: &EditorSettings,
         offer: Option<&completion::CompletionOffer>,
     ) -> CommandLineView {
         let completion = completion::completion_preview(self, offer);
-        let (candidates, candidate_index) =
-            completion::completion_candidate_view(self, settings, offer);
+        let (candidates, candidate_index) = completion::completion_candidate_view(self, offer);
         CommandLineView {
             text: self.buffer.clone(),
             cursor: self.cursor,

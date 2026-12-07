@@ -13,6 +13,7 @@ use crate::screen::row::LineAttr;
 
 fn reset_row_after_full_clear(row: &mut Row) {
     row.wrapped = false;
+    row.wrap_end = None;
     row.line_attr = LineAttr::Normal;
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn erase_in_display(
 ) {
     let active = grid.active_row_index(cursor, viewport);
     let first_visible = viewport.top_index(grid.rows.len());
+    let visible_end = (first_visible + viewport.rows as usize).min(grid.rows.len());
     let col = cursor.col as usize;
     let cols = viewport.cols as usize;
 
@@ -90,27 +92,29 @@ pub(crate) fn erase_in_display(
             clear_row_range(grid, active, col..cols);
             grid.rows[active].wrapped = false;
             grid.rows[active].wrap_end = None;
-            for r in (active + 1)..grid.rows.len() {
+            for r in (active + 1)..visible_end {
                 clear_row(grid, r);
                 reset_row_after_full_clear(&mut grid.rows[r]);
             }
             clear_anchored_cells(images, active, active + 1, col, cols);
-            clear_anchored_cells(images, active + 1, grid.rows.len(), 0, cols);
+            clear_anchored_cells(images, active + 1, visible_end, 0, cols);
         }
         1 => {
             for r in first_visible..active {
                 clear_row(grid, r);
+                grid.rows[r].wrapped = false;
+                grid.rows[r].wrap_end = None;
             }
             clear_row_range(grid, active, 0..col + 1);
             clear_anchored_cells(images, first_visible, active, 0, cols);
             clear_anchored_cells(images, active, active + 1, 0, col + 1);
         }
         2 => {
-            for r in first_visible..grid.rows.len() {
+            for r in first_visible..visible_end {
                 clear_row(grid, r);
                 reset_row_after_full_clear(&mut grid.rows[r]);
             }
-            clear_anchored_cells(images, first_visible, grid.rows.len(), 0, cols);
+            clear_anchored_cells(images, first_visible, visible_end, 0, cols);
         }
         3 => {
             sized::erase_split_at(grid, first_visible);
@@ -130,6 +134,7 @@ pub(crate) fn erase_in_display_selective(
 ) {
     let active = grid.active_row_index(cursor, viewport);
     let first_visible = viewport.top_index(grid.rows.len());
+    let visible_end = (first_visible + viewport.rows as usize).min(grid.rows.len());
     let col = cursor.col as usize;
     let cols = viewport.cols as usize;
 
@@ -137,25 +142,27 @@ pub(crate) fn erase_in_display_selective(
         0 => {
             let cols = grid.rows[active].cells.len();
             clear_row_range_selective(grid, active, col..cols);
-            for r in (active + 1)..grid.rows.len() {
+            for r in (active + 1)..visible_end {
                 clear_row_selective(grid, r);
             }
             clear_anchored_cells(images, active, active + 1, col, cols);
-            clear_anchored_cells(images, active + 1, grid.rows.len(), 0, cols);
+            clear_anchored_cells(images, active + 1, visible_end, 0, cols);
         }
         1 => {
             for r in first_visible..active {
                 clear_row_selective(grid, r);
+                grid.rows[r].wrapped = false;
+                grid.rows[r].wrap_end = None;
             }
             clear_row_range_selective(grid, active, 0..col + 1);
             clear_anchored_cells(images, first_visible, active, 0, cols);
             clear_anchored_cells(images, active, active + 1, 0, col + 1);
         }
         2 => {
-            for r in first_visible..grid.rows.len() {
+            for r in first_visible..visible_end {
                 clear_row_selective(grid, r);
             }
-            clear_anchored_cells(images, first_visible, grid.rows.len(), 0, cols);
+            clear_anchored_cells(images, first_visible, visible_end, 0, cols);
         }
         _ => {}
     }
@@ -243,9 +250,7 @@ pub(crate) fn delete_chars(
         return;
     }
 
-    sized::prepare_column_shift(grid, active, col..cols, col + count..cols, col);
-    grid.rows[active].copy_within(col + count..cols, col);
-    clear_row_range(grid, active, cols - count..cols);
+    shift_row_cells(grid, active, col..cols, col + count..cols, col);
     shift_anchored_cells_left(images, active, active + 1, col, cols, count);
 }
 
@@ -265,10 +270,39 @@ pub(crate) fn shift_chars(
         return;
     }
 
-    sized::prepare_column_shift(grid, active, col..cols, col..cols - count, col + count);
-    grid.rows[active].copy_within(col..cols - count, col + count);
-    clear_row_range(grid, active, col..col + count);
+    shift_row_cells(grid, active, col..cols, col..cols - count, col + count);
     shift_anchored_cells_right(images, active, active + 1, col, cols, count);
+}
+
+pub(super) fn shift_row_cells(
+    grid: &mut Grid,
+    row: usize,
+    affected: std::ops::Range<usize>,
+    source: std::ops::Range<usize>,
+    dest: usize,
+) {
+    sized::prepare_column_shift(grid, row, affected.clone(), source.clone(), dest);
+    let line = &mut grid.rows[row];
+    for cut in [affected.start, affected.end, source.start, source.end] {
+        line.erase_wide_at_cut(
+            cut,
+            grid.default_fg,
+            grid.default_fg_source,
+            grid.default_bg,
+            grid.default_bg_source,
+        );
+    }
+    let moved_end = dest + source.len();
+    line.copy_within(source, dest);
+    for range in [affected.start..dest, moved_end..affected.end] {
+        line.clear_expanded_range(
+            range,
+            grid.default_fg,
+            grid.default_fg_source,
+            grid.default_bg,
+            grid.default_bg_source,
+        );
+    }
 }
 
 pub(crate) fn erase_chars(

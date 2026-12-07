@@ -437,17 +437,14 @@ fn handle_modal_mouse_input(
                 host.mouse.pos.0,
                 host.mouse.pos.1,
             );
+            let ready =
+                super::permissions::permission_modal_ready(modal.shown_at, host.window.as_deref());
             if pressed {
-                let ready = modal.shown_at.elapsed() >= std::time::Duration::from_millis(300)
-                    && host
-                        .window
-                        .as_ref()
-                        .is_some_and(|window| window.has_focus());
                 modal.pressed = choice.filter(|_| ready);
             } else if let Some(choice) = modal
                 .pressed
                 .take()
-                .filter(|pressed| Some(*pressed) == choice)
+                .filter(|pressed| ready && Some(*pressed) == choice)
             {
                 let decision = match choice {
                     PermissionChoice::Allow => PermissionDecision::Allow,
@@ -467,6 +464,46 @@ fn handle_modal_mouse_input(
     if super::handle_window_picker_mouse(host, pressed, button) {
         return MouseHandling::Handled;
     }
+    if super::command_palette_is_open(&host.render) {
+        if button == MouseButton::Left {
+            let row = {
+                let state = host.render.input_state.lock();
+                let cell = (state.cell_width as f32, state.cell_height as f32);
+                let size = host.metrics.window_size;
+                let bar_height = renderer41::layout::tab_bar_height(state.cell_height) as f32;
+                state.command_palette.as_ref().and_then(|palette| {
+                    renderer41::overlay::command_palette_row_at(
+                        &palette.render_view(),
+                        cell,
+                        (size.0 as f32, size.1 as f32),
+                        bar_height,
+                        (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
+                    )
+                })
+            };
+            if pressed {
+                host.mouse.palette_pressed_row = row;
+            } else if let Some(row) = host
+                .mouse
+                .palette_pressed_row
+                .take()
+                .filter(|&start| Some(start) == row)
+                && let Some(tab_id) = host.input.active_tab
+            {
+                if let Some(palette) = &mut host.render.input_state.lock().command_palette {
+                    palette.selected = row;
+                }
+                super::handle_command_palette_key(
+                    host,
+                    tab_id,
+                    &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+                    winit::keyboard::ModifiersState::empty(),
+                );
+            }
+        }
+        return MouseHandling::Handled;
+    }
+    host.mouse.palette_pressed_row = None;
     MouseHandling::Unhandled
 }
 
@@ -724,7 +761,13 @@ fn finish_mouse_selection(
             let mut guard = target.terminal.lock();
             let terminal = &mut *guard;
             if terminal.has_selection() {
-                terminal.copy_selection(ClipboardKind::Primary);
+                if let Some(text) =
+                    terminal41::selection::selection_text(terminal.selection(), terminal.active())
+                {
+                    terminal
+                        .clipboard
+                        .begin_write(vec![ClipboardKind::Primary], text);
+                }
             } else {
                 terminal.clear_selection();
             }
@@ -1031,6 +1074,25 @@ pub(crate) fn handle_mouse_wheel(
     pixels: bool,
 ) {
     if host.modals.permission_modal.is_some() {
+        return;
+    }
+    if super::command_palette_is_open(&host.render) {
+        let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
+        let (_, lines) = wheel_scroll_lines(
+            &mut host.mouse.scroll_carry,
+            (raw_x, raw_y),
+            (cell_w, cell_h),
+            pixels,
+        );
+        if lines != 0 {
+            super::move_host_command_palette_selection(
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+                -(lines as isize),
+            );
+        }
         return;
     }
     if history_deletion_is_open(&host.render) {

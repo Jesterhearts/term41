@@ -118,14 +118,14 @@ mod tests {
             None,
             Some(
                 ["/bin/sh", "-c", r"printf '\033[?2048h'; read -r line"]
-                    .map(String::from)
+                    .map(std::ffi::OsString::from)
                     .into(),
             ),
             None,
             false,
             None,
             terminal_thread.thread_handle.clone(),
-            |_| {},
+            |_, _| {},
         )
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
@@ -143,6 +143,9 @@ mod tests {
                     startup_redraw: None,
                 }),
                 exited: Default::default(),
+                retain_on_exit: false,
+                exit_status: Mutex::default(),
+                reported_exit: Default::default(),
                 pending_permissions: Mutex::default(),
             }),
         };

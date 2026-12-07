@@ -204,7 +204,7 @@ pub fn row_hidden_by_sticky_prompt(
 }
 
 pub fn terminal_block_y_offset_rows(
-    rows: &[RowSnapshot],
+    rows: &[std::sync::Arc<RowSnapshot>],
     snap: &TermSnapshot,
 ) -> u32 {
     if snap.on_alt_screen || snap.viewport_offset != 0 {

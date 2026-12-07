@@ -1,0 +1,29 @@
+default:
+  image: rust:1.95-bookworm
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends libxkbcommon-dev zsh
+
+stages:
+  - test
+
+workspace:
+  stage: test
+  script:
+    - cargo test --locked --workspace
+    - cargo test --locked -p term41 --no-default-features
+
+format:
+  stage: test
+  before_script: []
+  script:
+    - rustup toolchain install nightly --profile minimal --component rustfmt
+    - cargo +nightly fmt --all -- --check
+
+lint:
+  stage: test
+  script:
+    - rustup component add clippy
+    - cargo clippy --locked --workspace --all-targets -- -D warnings
+    - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    - cargo clippy --locked -p term41 --all-targets --no-default-features -- -D warnings

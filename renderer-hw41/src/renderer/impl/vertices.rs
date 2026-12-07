@@ -37,6 +37,7 @@ pub(super) struct ImageVertex {
     pub(super) pos: [f32; 2],
     pub(super) uv: [f32; 2],
     pub(super) z: f32,
+    pub(super) uv_bounds: [f32; 4],
 }
 
 pub(super) fn pack_color(

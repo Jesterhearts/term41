@@ -15,22 +15,24 @@ pub(crate) fn erase_intersecting(
         slice.intersects(&columns)
             && (!selective || !grid.rows[row].attrs[slice.col].contains(CellAttrs::PROTECTED))
     }) {
-        erase_block(grid, row - usize::from(slice.row_offset), slice.col);
+        erase_block(grid, row, slice.col, slice.row_offset);
     }
 }
 
 fn erase_block(
     grid: &mut Grid,
-    top: usize,
+    row: usize,
     col: usize,
-) {
-    let height = grid.rows[top].sized_text_at(col).unwrap().size.rows();
-    for row in grid.rows.range_mut(top..top + usize::from(height)) {
-        let index = row
-            .sized_text
-            .iter()
-            .position(|slice| slice.col == col)
-            .unwrap();
+    row_offset: u8,
+) -> Option<()> {
+    let slice = grid.rows.get(row)?.sized_text_at(col)?;
+    let top = row.saturating_sub(usize::from(row_offset));
+    let end =
+        (row + usize::from(slice.size.rows().saturating_sub(row_offset))).min(grid.rows.len());
+    for row in grid.rows.range_mut(top..end) {
+        let Some(index) = row.sized_text.iter().position(|slice| slice.col == col) else {
+            continue;
+        };
         let columns = row.sized_text.remove(index).columns();
         row.clear_expanded_range(
             columns,
@@ -41,6 +43,7 @@ fn erase_block(
         );
     }
     grid.sized_text_changed = true;
+    Some(())
 }
 
 /// Erase blocks that would straddle a row insertion, removal, or history cut.
@@ -53,7 +56,7 @@ pub(crate) fn erase_split_at(
         .get(row)
         .and_then(|row| row.sized_text.iter().find(|slice| slice.row_offset != 0))
     {
-        erase_block(grid, row - usize::from(slice.row_offset), slice.col);
+        erase_block(grid, row, slice.col, slice.row_offset);
     }
 }
 
@@ -68,7 +71,7 @@ pub(crate) fn erase_outside_size(
             .iter()
             .find(|slice| slice.columns().end > cols || u32::from(slice.size.rows()) > rows)
         {
-            erase_block(grid, row - usize::from(slice.row_offset), slice.col);
+            erase_block(grid, row, slice.col, slice.row_offset);
         }
     }
 }
@@ -83,7 +86,7 @@ pub(super) fn erase_unfit_for_reflow(
             .iter()
             .find(|slice| slice.width > cols)
         {
-            erase_block(grid, row - usize::from(slice.row_offset), slice.col);
+            erase_block(grid, row, slice.col, slice.row_offset);
         }
     }
 }
@@ -99,7 +102,7 @@ pub(crate) fn prepare_column_shift(
         slice.intersects(&affected)
             && (slice.size.rows() > 1 || slice.col < kept.start || slice.columns().end > kept.end)
     }) {
-        erase_block(grid, row - usize::from(slice.row_offset), slice.col);
+        erase_block(grid, row, slice.col, slice.row_offset);
     }
     for slice in &mut grid.rows[row].sized_text {
         if kept.contains(&slice.col) {

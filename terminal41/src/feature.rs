@@ -157,8 +157,7 @@ pub(crate) fn apply_scrollback_limit(
     let grid = &mut screen.grid;
     let popped_before = grid.rows.len();
     while grid.rows.len() > max_rows {
-        grid.rows.pop_front();
-        grid.total_popped += 1;
+        grid.pop_front_row();
     }
     let popped = popped_before - grid.rows.len();
     if popped > 0 {

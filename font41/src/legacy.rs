@@ -95,8 +95,16 @@ pub fn rasterize(
         return empty();
     }
 
-    let w = (cell_width * supersample) as usize;
-    let h = (cell_height * supersample) as usize;
+    let Some(w) = cell_width.checked_mul(supersample) else {
+        return empty();
+    };
+    let Some(h) = cell_height.checked_mul(supersample) else {
+        return empty();
+    };
+    if supersample == 0 || w.saturating_mul(h) > super::rasterize::MAX_GLYPH_PIXELS {
+        return empty();
+    }
+    let (w, h) = (w as usize, h as usize);
     let mut alpha = vec![0u8; w * h];
 
     match decode(glyph_id) {

@@ -294,10 +294,14 @@ overlays. They use [`renderer41`](renderer41/) for shared layout, text shaping, 
 - startup software paint path for low time-to-first-paint
 - tabs, multiple windows, and background images
 
+Window opacity requires a graphics surface that supports alpha compositing. On opaque-only surfaces,
+term41 draws at full opacity to preserve the configured colors.
+
 ### Text, Fonts, and Drawing
 
 - Unicode shaping with fallback fonts (`harfrust` + `fontdb`)
 - embedded Fairfax HD fallback font
+- TrueType outlines and supported color glyph tables; monochrome CFF outlines are skipped
 - bold, italic, underline styles, strikethrough, overline, truecolor, 256-color
 - color emoji and custom rasterisation for block/braille/box/legacy shapes
 - wide characters, grapheme clusters, ZWJ sequences, variation selectors
@@ -327,7 +331,9 @@ one clock across physical and Unicode placeholder placements. Each frame is stor
 canvas and counts toward `kitty_graphics_storage_bytes` (128 MiB by default); each image can have at
 most 4096 frames. New frames that exceed either limit return `ENOSPC` without changing the image.
 Each screen can retain up to 256 placements descended from virtual Kitty placements, including
-placements hidden while their parent has no placeholder cells.
+placements hidden while their parent has no placeholder cells. Each terminal can retain up to 4,096
+physical Kitty placements, with up to 16 direct placements at the same cell. Physical placement
+metadata also counts toward the inline graphics limit.
 
 To try terminal-driven playback, run `python3 examples/kitty_animation.py`. The program exits after
 uploading the frames, and the terminal plays three loops.
@@ -446,9 +452,11 @@ vsync = "auto"
 
 [command_editor]
 # Edit directly at the shell prompt using term41's editing keys and completions.
-# Off by default. Enabling this installs authenticated prompt hooks for Bash,
+# Off by default. Enabling this installs token-based prompt hooks for Bash,
 # Zsh, Fish, and PowerShell in new default-shell sessions. Other prompt markers
 # can still drive shell integration but cannot enable the command editor.
+# The token helps identify the configured shell's prompt. It is readable by
+# other processes running as the same user and does not isolate those processes.
 # The shell must use its normal insertion/Emacs bindings for arrows and Delete.
 # enabled = true
 # Vim bindings are handled by term41; keep the shell's own Vi mode disabled.
@@ -533,12 +541,14 @@ Notes:
 - `[security.limits]` settings live-reload for new protocol actions. They control how much
   macro/UDK/DRCS/kitty graphics state term41 accepts or retains.
 
-- Lua scripts are discovered from `$XDG_CONFIG_HOME/term41/scripts/*.lua`. Each script runs in its
-  own Lua state on its own thread and can `require("terminal")` to read the active tab title/cwd and
-  set the current tab title or indicator status text.
+- Lua scripts are discovered from `$XDG_CONFIG_HOME/term41/scripts/*.lua`. Each script runs in a
+  separate process and can `require("terminal")` to read the active tab title/cwd and set the
+  current tab title or indicator status text.
 
 - `[security.scripts.<script_name>]` controls which optional libraries a script receives. The
-  default sandbox has only basic string/table/math/utf8 support plus `require("terminal")`.
+  default sandbox has only basic string/table/math/utf8 support plus `require("terminal")`. The Lua
+  instruction limit applies to interpreted Lua code. The terminal stops a script worker if it does
+  not respond within three seconds, including when a native call blocks.
 
 - `[shell_integration] hooks = true` opts in to runtime shell hooks for the default spawned shell.
   The hooks emit OSC 133 `A`, `B`, `C`, and `D` markers for prompt start, command start, output

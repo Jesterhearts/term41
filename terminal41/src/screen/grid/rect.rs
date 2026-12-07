@@ -231,11 +231,11 @@ pub(crate) fn change_attrs_rect(
                 } else {
                     cols
                 };
-                for c in start..end_excl {
-                    if row.has_drawn_cell_at(c) {
-                        row.apply_attrs_at(c, sgr_params);
-                    }
-                }
+                row.apply_attrs_in_range(
+                    start,
+                    end_excl.min(row.content_len() as usize),
+                    sgr_params,
+                );
             }
         }
     }
@@ -272,11 +272,11 @@ pub(crate) fn reverse_attrs_rect(
                 } else {
                     cols
                 };
-                for c in start..end_excl {
-                    if row.has_drawn_cell_at(c) {
-                        row.toggle_attrs_at(c, sgr_params);
-                    }
-                }
+                row.toggle_attrs_in_range(
+                    start,
+                    end_excl.min(row.content_len() as usize),
+                    sgr_params,
+                );
             }
         }
     }

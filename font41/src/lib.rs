@@ -161,6 +161,7 @@ pub struct FontSystem {
     final_font: Arc<loader::LoadedFont>,
     fonts: Arc<loader::FontSet>,
     pending_fonts: Option<loader::PendingFonts>,
+    fonts_config: Option<String>,
 
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
     font_generation: u64,
@@ -187,7 +188,10 @@ impl FontSystem {
         font_size: f32,
         supersample: u32,
     ) -> Self {
-        let pending_fonts = Some(loader::start_background_font_load(fonts_config));
+        let pending_fonts = Some(loader::start_background_font_load(
+            fonts_config.clone(),
+            false,
+        ));
 
         let final_font = loader::load_font(Arc::new(FAIRFAX_HD), 0, false, false)
             .expect("Failed to load embedded font");
@@ -196,6 +200,7 @@ impl FontSystem {
             final_font: Arc::new(final_font),
             fonts: Arc::new(loader::FontSet::default()),
             pending_fonts,
+            fonts_config,
             plan_cache: HashMap::new(),
             font_generation: 0,
             cell_width: 0,
@@ -218,6 +223,7 @@ impl FontSystem {
             final_font: self.final_font.clone(),
             fonts: self.fonts.clone(),
             pending_fonts: self.pending_fonts.clone(),
+            fonts_config: self.fonts_config.clone(),
             plan_cache: HashMap::new(),
             font_generation: self.font_generation,
             cell_width: self.cell_width,
@@ -259,18 +265,22 @@ impl FontSystem {
         Some((left + glyph.x_offset, right + glyph.x_offset))
     }
 
-    /// Reload fonts, font size, and supersampling factor. Scans system fonts
-    /// synchronously (appropriate for config-file hot-reload), then recomputes
-    /// cell metrics. The caller must clear the glyph atlas and recalculate the
-    /// grid size after calling this.
+    /// Apply size and supersampling changes immediately and load any new font
+    /// list on a background worker.
     pub fn reload(
         &mut self,
         fonts_config: Option<String>,
         font_size: f32,
         supersample: u32,
     ) {
-        self.fonts = loader::load_fonts(fonts_config);
-        self.pending_fonts = None;
+        if self.fonts_config != fonts_config {
+            self.pending_fonts = Some(loader::start_background_font_load(
+                fonts_config.clone(),
+                true,
+            ));
+            self.fonts_config = fonts_config;
+            self.wake_when_fonts_ready(std::thread::current());
+        }
         let scale = self.font_size / self.base_font_size;
         self.base_font_size = font_size;
         self.font_size = font_size * scale;
@@ -278,6 +288,15 @@ impl FontSystem {
         self.plan_cache.clear();
         self.font_generation = self.font_generation.wrapping_add(1);
         self.recompute_metrics();
+    }
+
+    pub fn wake_when_fonts_ready(
+        &self,
+        thread: std::thread::Thread,
+    ) {
+        if let Some(pending) = &self.pending_fonts {
+            pending.wake_when_ready(thread);
+        }
     }
 
     /// Identity of this instance's installed font snapshot. Stable until reload
@@ -295,7 +314,7 @@ impl FontSystem {
         let Some(fonts) = self
             .pending_fonts
             .as_ref()
-            .and_then(|pending| pending.get())
+            .and_then(|pending| pending.fonts.get())
             .cloned()
         else {
             return false;

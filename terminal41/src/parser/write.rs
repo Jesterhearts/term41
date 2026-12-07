@@ -684,13 +684,15 @@ fn put_text_run_impl(
     }
 
     let mut chars = run.chars();
-    let run = if screen.charset.single_shift.take().is_some() {
+    let run = if screen.charset.single_shift.is_some() {
         let ch = chars.next().unwrap();
+        let cell = translated_codepoint(screen, ch)
+            .unwrap_or_else(|| SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4])));
         put_char_impl(
             screen,
             viewport,
             target,
-            SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4])),
+            cell,
             insert_mode,
             legacy_emoji_compatibility,
         );
@@ -768,9 +770,6 @@ fn put_ascii_run_fast(
     let Some(style) = target_style(screen, target) else {
         return;
     };
-    let last_byte = *run.last().unwrap();
-    set_target_last_char(screen, target, ascii_cell(last_byte), 1);
-
     let mut i = 0;
     while i < run.len() {
         if !prepare_ascii_cursor(screen, viewport, target) {
@@ -789,6 +788,7 @@ fn put_ascii_run_fast(
                     .map(|slice| slice.col)
                     .min()
                     .unwrap_or(cols)
+                    .min(cols)
                     - col
             }
             WriteTarget::Status => cols - col,
@@ -808,6 +808,7 @@ fn put_ascii_run_fast(
         );
         advance_target_cursor(screen, target, chunk_len as u32);
         i += chunk_len;
+        set_target_last_char(screen, target, ascii_cell(run[i - 1]), 1);
     }
 }
 
@@ -1038,8 +1039,21 @@ fn target_cols(
     target: WriteTarget,
 ) -> Option<u32> {
     match target {
-        WriteTarget::Main { .. } => Some(current_row_display_cols(screen, viewport)),
+        WriteTarget::Main { .. } => Some(main_print_cols(screen, viewport)),
         WriteTarget::Status => status_line_ref(screen).map(|status| status.row.len().max(1)),
+    }
+}
+
+fn main_print_cols(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    let cols = current_row_display_cols(screen, viewport);
+    let margin = screen.right_margin.saturating_add(1);
+    if screen.cursor.col < margin || (screen.cursor.col == margin && screen.last_char.is_some()) {
+        cols.min(margin)
+    } else {
+        cols
     }
 }
 
@@ -1093,7 +1107,7 @@ fn prepare_ascii_cursor(
             preserve_top_origin_scrollback,
         } => {
             screen::ensure_cursor_row_exists(screen, viewport);
-            let cols = current_row_display_cols(screen, viewport);
+            let cols = main_print_cols(screen, viewport);
             if screen.cursor.col >= cols {
                 if screen.autowrap {
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, None);
@@ -1128,12 +1142,15 @@ fn fit_char_to_target(
             preserve_top_origin_scrollback,
         } => {
             screen::ensure_cursor_row_exists(screen, viewport);
-            let cols = current_row_display_cols(screen, viewport);
+            let cols = main_print_cols(screen, viewport);
             let width = width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, None);
-                    let width = width.min(current_row_display_cols(screen, viewport) as usize);
+                    let width = width.min(
+                        main_print_cols(screen, viewport).saturating_sub(screen.cursor.col)
+                            as usize,
+                    );
                     return sized::skip_lower_slices(
                         screen,
                         viewport,
@@ -1430,7 +1447,29 @@ fn soft_wrap(
     preserve_top_origin_scrollback: bool,
     wrap_end: Option<usize>,
 ) {
-    screen.cursor.col = 0;
+    let within_margins = screen.cursor.col <= screen.right_margin.saturating_add(1);
+    screen.cursor.col = if within_margins {
+        screen.left_margin
+    } else {
+        0
+    };
+    if within_margins && (screen.left_margin != 0 || screen.right_margin < viewport.cols - 1) {
+        if screen.cursor.row == screen.scroll_bottom {
+            grid::scroll_up_in_rect(
+                &mut screen.grid,
+                viewport,
+                &mut screen.images,
+                screen.scroll_top,
+                screen.scroll_bottom,
+                screen.left_margin,
+                screen.right_margin,
+                1,
+            );
+        } else if screen.cursor.row < viewport.rows - 1 {
+            screen.cursor.row += 1;
+        }
+        return;
+    }
     let r = screen::active_row_index(screen, viewport);
     screen.grid.rows[r].wrapped = true;
     screen.grid.rows[r].wrap_end = wrap_end;
@@ -1496,6 +1535,17 @@ mod tests {
             screen.grid.rows[screen.grid.active_row_index(&screen.cursor, &viewport) - 1].wrapped
         );
         assert_eq!(&row_text(&screen, &viewport, 1)[..1], "k");
+    }
+
+    #[test]
+    fn color_and_bell_preserve_pending_wrap() {
+        let (mut screen, mut viewport) = setup();
+        feed(b"abcdefghij", &mut screen, &mut viewport);
+        feed(b"\x1b[31m\x07k", &mut screen, &mut viewport);
+
+        assert_eq!(screen.cursor.row, 1);
+        assert_eq!(&row_text(&screen, &viewport, 1)[..1], "k");
+        assert_eq!(&row_text(&screen, &viewport, 0)[9..10], "j");
     }
 
     #[test]

@@ -64,27 +64,32 @@ pub(super) fn clip_image_quad(
     let u1 = quad.u1 - (quad.right - right) * u_per_px;
     let v0 = quad.v0 + (top - quad.top) * v_per_px;
     let v1 = quad.v1 - (quad.bottom - bottom) * v_per_px;
+    let uv_bounds = [quad.u0, quad.v0, quad.u1, quad.v1];
 
     Some([
         ImageVertex {
             pos: [left, top],
             uv: [u0, v0],
             z: quad.z,
+            uv_bounds,
         },
         ImageVertex {
             pos: [right, top],
             uv: [u1, v0],
             z: quad.z,
+            uv_bounds,
         },
         ImageVertex {
             pos: [left, bottom],
             uv: [u0, v1],
             z: quad.z,
+            uv_bounds,
         },
         ImageVertex {
             pos: [right, bottom],
             uv: [u1, v1],
             z: quad.z,
+            uv_bounds,
         },
     ])
 }

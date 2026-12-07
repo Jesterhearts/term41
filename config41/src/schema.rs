@@ -30,7 +30,6 @@ use crate::deserialize::power_preference_opt;
 use crate::deserialize::smolstr_opt;
 use crate::deserialize::status_line_mode_opt;
 use crate::deserialize::u32_opt;
-use crate::deserialize::u32_opt_clamp_1_16;
 use crate::deserialize::vsync_opt;
 use crate::keybindings::Keybinding;
 use crate::keybindings::KeybindingConfig;
@@ -120,7 +119,7 @@ pub(crate) struct ConfigFile {
     /// Supersampling factor for font rasterization. Higher values produce
     /// smoother results at the cost of increased CPU usage and memory
     /// consumption. Default is 4.
-    #[serde(deserialize_with = "u32_opt_clamp_1_16")]
+    #[serde(deserialize_with = "u32_opt")]
     #[serde(default)]
     font_supersampling: Option<u32>,
 
@@ -152,6 +151,25 @@ fn bounded_setting(
         warn!("invalid {name}: {value}; using {default}");
         return default;
     }
+    if !(min..=max).contains(&value) {
+        warn!("{name} value {value} out of range [{min}, {max}]; clamping");
+    }
+    value.clamp(min, max)
+}
+
+fn bounded_integer(
+    value: Option<u32>,
+    name: &str,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> u32 {
+    let Some(value) = value else {
+        return default;
+    };
+    if !(min..=max).contains(&value) {
+        warn!("{name} value {value} out of range [{min}, {max}]; clamping");
+    }
     value.clamp(min, max)
 }
 
@@ -180,10 +198,13 @@ pub(crate) fn parse_config(
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),
-        scrollback_lines: file
-            .scrollback_lines
-            .unwrap_or(DEFAULT_SCROLLBACK)
-            .min(1_000_000),
+        scrollback_lines: bounded_integer(
+            file.scrollback_lines,
+            "scrollback_lines",
+            DEFAULT_SCROLLBACK,
+            0,
+            1_000_000,
+        ),
         status_line: file.status_line.unwrap_or_default(),
         cursor_style,
         keybindings,
@@ -202,7 +223,7 @@ pub(crate) fn parse_config(
             0.0,
             1.0,
         ),
-        font_supersampling: file.font_supersampling.unwrap_or(4).clamp(1, 8),
+        font_supersampling: bounded_integer(file.font_supersampling, "font_supersampling", 4, 1, 8),
         palette,
         feature_permissions: security.feature_permissions,
         limits: security.limits,

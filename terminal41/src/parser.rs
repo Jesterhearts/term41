@@ -229,6 +229,9 @@ pub(super) enum ParsedCsiAction<'a> {
     SetScreenLines {
         lines: u16,
     },
+    SetWindowLines {
+        lines: u16,
+    },
     SetAttrChangeExtent {
         extent: grid::AttrChangeExtent,
     },
@@ -292,9 +295,6 @@ pub(super) enum MainCsiAction<'a> {
     ReportPrimaryDeviceAttrs,
     DeviceStatusReport {
         selector: u16,
-    },
-    SetPageLines {
-        lines: u16,
     },
     PushTitle,
     PopTitle,
@@ -594,7 +594,7 @@ fn sync_screen_erase_defaults(
 }
 
 #[bon::builder]
-fn apply_hard_reset_state(
+pub(crate) fn apply_hard_reset_state(
     screen: &mut Screen,
     stash: &mut Screen,
     viewport: &mut Viewport,
@@ -637,11 +637,9 @@ fn apply_hard_reset_state(
         s.grid.default_fg_source = crate::color::ColorSource::Default;
         s.grid.default_bg = palette.bg;
         s.grid.default_bg_source = crate::color::ColorSource::Default;
-        // Nothing else ever leaves page memory, and while it is active the
-        // viewport cannot scroll at all, so a hard reset is the user's only
-        // way back to a scrollable terminal after a stray DECSLPP/DECSNLS.
         screen::deactivate_page_memory(s, viewport);
         s.scrollback_blocks.clear();
+        s.completed_block_rows = 0;
         *s.archived_kitty_anchors.get_mut() = None;
         s.active_command_block_started = false;
         s.cursor = grid::Cursor::default();
@@ -681,7 +679,11 @@ fn apply_hard_reset_state(
             palette,
         );
         sync_screen_erase_defaults(s, dec_color);
-        screen::clear_visible(s, viewport);
+        let rows = total_rows
+            .saturating_sub(screen::status_line_rows(s))
+            .max(1);
+        s.scroll_bottom = rows - 1;
+        screen::clear_visible(s, &Viewport { rows, ..*viewport });
     }
     viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     *modes = TerminalModes::new();
@@ -1312,15 +1314,18 @@ mod integration_tests {
     }
 
     #[test]
-    fn terminal_resets_disable_visibility_reports_but_keep_host_visibility() {
+    fn hard_reset_disables_visibility_reports_but_soft_reset_keeps_them() {
         let mut term = TestTerm::new_80x24();
         assert!(!term.set_view_hidden(true));
-        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
-            term.process(b"\x1b[?2033h");
-            assert_eq!(term.take_pending_output(), b"\x1b[?999;2n");
+        term.process(b"\x1b[?2033h");
+        assert_eq!(term.take_pending_output(), b"\x1b[?999;2n");
+        for (reset, expect) in [
+            (b"\x1b[!p".as_slice(), b"\x1b[?2033;1$y\x1b[?999;2n"),
+            (b"\x1bc".as_slice(), b"\x1b[?2033;2$y\x1b[?999;2n"),
+        ] {
             term.process(reset);
             term.process(b"\x1b[?2033$p\x1b[?998n");
-            assert_eq!(term.take_pending_output(), b"\x1b[?2033;2$y\x1b[?999;2n");
+            assert_eq!(term.take_pending_output(), expect);
         }
     }
 
@@ -1408,6 +1413,22 @@ mod integration_tests {
         assert_eq!(term.take_pending_host_resize(), Some((80, 36)));
         term.process(b"\x1b[132$|");
         assert_eq!(term.take_pending_host_resize(), Some((132, 36)));
+    }
+
+    #[test]
+    fn window_line_request_needs_host_resize_permission() {
+        let mut term = TestTerm::new(80, 30, 100, 16, 8);
+        term.process(b"\x1b[25t");
+        assert_eq!(term.viewport.rows, 30);
+        assert!(term.active.page_memory.is_none());
+        assert_eq!(term.take_pending_host_resize(), None);
+
+        term.allow_host_resize();
+        term.process(b"\x1b[25t\x1b[r\x1b[999;1H");
+        assert_eq!(term.viewport.rows, 25);
+        assert_eq!(term.active.cursor.row, 24);
+        assert_eq!(term.take_pending_host_resize(), Some((80, 25)));
+        assert_eq!(term.take_pending_host_resize(), None);
     }
 
     #[test]

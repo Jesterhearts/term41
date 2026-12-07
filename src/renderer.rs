@@ -127,6 +127,7 @@ pub enum RenderEvent {
 struct AppliedTitle {
     title: Option<String>,
     tab_position: Option<(usize, usize)>,
+    exit_status: Option<String>,
 }
 
 pub struct RenderHost {
@@ -165,6 +166,7 @@ pub struct RenderHost {
     /// Monotonic counter for real window/grid changes. Tabs record the last
     /// epoch they were resized to so activation can reconcile stale tabs.
     window_resize_epoch: u64,
+    initial_font_sync: bool,
 
     /// Window handle, persisted after the first frame so IME requests
     /// (`set_ime_cursor_area`) can be issued from event handlers.
@@ -236,6 +238,7 @@ impl RenderHost {
             last_visible_images: Vec::new(),
             window_size: (0, 0),
             window_resize_epoch: 0,
+            initial_font_sync: true,
             window: None,
             render_thread_handle,
             ime_cursor_area: None,
@@ -271,6 +274,8 @@ impl RenderHost {
 
         let initial_size = window.inner_size();
         self.window_size = (initial_size.width, initial_size.height);
+        self.font_system
+            .wake_when_fonts_ready(std::thread::current());
         self.handle_resize();
 
         cfg_if::cfg_if! {
@@ -312,14 +317,12 @@ impl RenderHost {
 
             if self.renderer.is_none() {
                 let prepared = tracing::debug_span!("prepare_renderer").in_scope(|| {
-                    pollster::block_on(Renderer::prepare(
+                    Renderer::prepare(
                         display.clone(),
                         self.config.power_preference,
                         effective_bg_path(&self.config),
                         self.config.background_opacity,
-                        self.startup_snapshot_size(),
-                        window.inner_size(),
-                    ))
+                    )
                 });
                 let Some(prepared_renderer) = prepared else {
                     // Nothing has been handed over yet, so the window thread
@@ -466,14 +469,24 @@ impl RenderHost {
 
     fn drain_render_events(&mut self) {
         self.finish_wallpaper_paste();
+        let mut pending_resize = None;
         while !self.should_exit {
             match self.event_rx.try_recv() {
-                Ok(event) => self.handle_render_event(&event),
+                Ok(event @ RenderEvent::Resized { .. }) => pending_resize = Some(event),
+                Ok(event) => {
+                    if let Some(resize) = pending_resize.take() {
+                        self.handle_render_event(&resize);
+                    }
+                    self.handle_render_event(&event);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.should_exit = true;
                 }
             }
+        }
+        if let Some(resize) = pending_resize.filter(|_| !self.should_exit) {
+            self.handle_render_event(&resize);
         }
         let bell = self.input_state.lock().pending_bell.take();
         if let Some(tab_id) = bell.filter(|_| !self.should_exit) {
@@ -500,11 +513,10 @@ impl RenderHost {
     }
 
     fn drain_child_exit_notifications(&mut self) {
-        while let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.route.exited.load(Ordering::Acquire))
-        {
+        while let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.route.exited.load(Ordering::Acquire)
+                && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
+        }) {
             self.handle_child_exited(tab.id);
         }
     }
@@ -559,8 +571,18 @@ impl RenderHost {
     }
 
     fn sync_loaded_font_metrics(&mut self) {
+        let old_pitch = (self.font_system.cell_width, self.font_system.cell_height);
         if !self.font_system.sync_loaded_fonts() {
             return;
+        }
+        let cell_width = self.font_system.cell_width;
+        let cell_height = self.font_system.cell_height;
+        if std::mem::take(&mut self.initial_font_sync) && old_pitch != (cell_width, cell_height) {
+            self.proxy.send_event(WindowMessage::InitialFontMetrics {
+                cell_width,
+                cell_height,
+                gutter: self.config.gutter,
+            });
         }
 
         self.reset_glyph_atlas();
@@ -813,13 +835,11 @@ impl RenderHost {
     ) {
         let opacity = self.config.background_opacity;
         #[cfg(feature = "hardware-accelerated")]
-        let startup_snapshot_size = self.startup_snapshot_size();
-        #[cfg(feature = "hardware-accelerated")]
         if let Some(renderer) = self.renderer.as_mut() {
             if replace {
-                renderer.replace_background(path.as_deref(), opacity, startup_snapshot_size);
+                renderer.replace_background(path.as_deref(), opacity);
             } else {
-                renderer.set_background(path.as_deref(), opacity, startup_snapshot_size);
+                renderer.set_background(path.as_deref(), opacity);
             }
             return;
         }
@@ -920,20 +940,6 @@ impl RenderHost {
         self.tabs.iter().find(|t| t.id == self.active_tab_id)
     }
 
-    #[cfg(feature = "hardware-accelerated")]
-    fn startup_snapshot_size(&self) -> (u32, u32) {
-        let gutter = if self.config.gutter {
-            compute_gutter_width(self.font_system.cell_width)
-        } else {
-            0
-        };
-        (
-            INITIAL_COLS * self.font_system.cell_width + gutter,
-            INITIAL_ROWS * self.font_system.cell_height
-                + renderer41::layout::tab_bar_height(self.font_system.cell_height),
-        )
-    }
-
     fn spawn_new_tab(&mut self) {
         let cwd = if let Some(tab) = self.active_tab() {
             tab.terminal.lock().metadata.current_directory.clone()
@@ -1026,6 +1032,18 @@ impl RenderHost {
         tab_id: TabId,
     ) {
         if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            let route = &self.tabs[idx].route;
+            if route.retain_on_exit {
+                let status = route
+                    .exit_status
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "status unavailable".into());
+                self.proxy.send_event(WindowMessage::ShowToast(format!(
+                    "Command exited: {status}"
+                )));
+                return;
+            }
             self.take_tab(idx, true);
             self.sync_after_tab_removed(tab_id, idx);
         }
@@ -1335,6 +1353,19 @@ impl RenderHost {
             (index + 1, self.tabs.len())
         });
         let terminal = script_output.title.is_none().then(|| tab.terminal.lock());
+        let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
+            .then(|| {
+                tab.route
+                    .exit_status
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "status unavailable".into())
+            });
+        let status = if tab.terminal_thread.has_failed() {
+            Some("Terminal worker failed".to_owned())
+        } else {
+            exit_status.map(|status| format!("Command exited: {status}"))
+        };
         let base = script_output.title.as_deref().or_else(|| {
             terminal
                 .as_ref()
@@ -1342,19 +1373,24 @@ impl RenderHost {
         });
         if self.applied_title.title.as_deref() == base
             && self.applied_title.tab_position == position
+            && self.applied_title.exit_status == status
         {
             return;
         }
         let current = AppliedTitle {
             title: base.map(str::to_owned),
             tab_position: position,
+            exit_status: status,
         };
         drop(terminal);
         let label = current.title.as_deref().unwrap_or("term41");
-        let title = match position {
+        let mut title = match position {
             Some((index, count)) => format!("[{index}/{count}] {label}"),
             None => label.to_owned(),
         };
+        if let Some(status) = &current.exit_status {
+            title.push_str(&format!(" - {status}"));
+        }
         self.proxy.send_event(WindowMessage::SetTitle(title));
         self.applied_title = current;
     }
@@ -1548,7 +1584,9 @@ impl RenderHost {
         let live_tabs: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| !tab.route.exited.load(Ordering::Acquire))
+            .filter(|tab| {
+                !tab.terminal_thread.has_failed() && !tab.route.exited.load(Ordering::Acquire)
+            })
             .map(|tab| tab.id)
             .collect();
         if window_close_needs_confirmation(&live_tabs, confirmed) {

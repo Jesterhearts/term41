@@ -250,6 +250,13 @@ fn parse_osc_with_permissions<'a>(
     let Ok(cmd) = OscCommand::try_from(cmd) else {
         return ParsedOscAction::Unsupported;
     };
+    if matches!(
+        cmd,
+        OscCommand::ShellIntegration | OscCommand::VscodeShellIntegration
+    ) && !matches!(cmd_bytes, b"133" | b"633")
+    {
+        return ParsedOscAction::Unsupported;
+    }
 
     match cmd {
         OscCommand::SetIconAndTitle | OscCommand::SetIcon | OscCommand::SetTitle => {

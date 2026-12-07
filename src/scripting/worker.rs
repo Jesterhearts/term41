@@ -1,0 +1,217 @@
+use std::ffi::OsString;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::io::{
+    self,
+};
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use config41::ScriptPermissions;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::ScriptFile;
+use super::ScriptInput;
+use super::ScriptOutput;
+use super::run_script;
+
+const WORKER_ARG: &str = "--internal-lua-worker";
+const WORKER_DEADLINE: Duration = Duration::from_secs(3);
+const CHECK_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
+
+pub(super) fn supervise(
+    script: ScriptFile,
+    permissions: ScriptPermissions,
+    updates: &mpsc::Receiver<ScriptInput>,
+    report: &impl Fn(ScriptOutput),
+) -> io::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(WORKER_ARG)
+        .arg(&script.path)
+        .arg(permission_bits(permissions).to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = ScriptChild(command.spawn()?);
+    let input = child.0.stdin.take().expect("piped worker input");
+    let output = child.0.stdout.take().expect("piped worker output");
+    let (input_tx, input_rx) = mpsc::sync_channel(1);
+    let (output_tx, output_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("script-input".into())
+        .spawn(move || write_messages(input, &input_rx))?;
+    thread::Builder::new()
+        .name("script-output".into())
+        .spawn(move || read_messages(output, &output_tx))?;
+
+    let mut next = None;
+    let mut deadline = Instant::now() + WORKER_DEADLINE;
+    loop {
+        loop {
+            match updates.try_recv() {
+                Ok(input) => next = Some(input),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if let Some(input) = next.take()
+            && let Err(mpsc::TrySendError::Full(input)) = input_tx.try_send(input)
+        {
+            next = Some(input);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Lua worker exceeded its time limit",
+            ));
+        }
+        match output_rx.recv_timeout(remaining.min(CHECK_INTERVAL)) {
+            Ok(output) => {
+                deadline = Instant::now() + WORKER_DEADLINE;
+                report(output);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+struct ScriptChild(Child);
+
+impl Drop for ScriptChild {
+    fn drop(&mut self) {
+        // Stop shell commands launched by a permitted script as well as the
+        // evaluator. The group belongs to this unreaped child.
+        #[cfg(unix)]
+        let _ = rustix::process::kill_process_group(
+            rustix::process::Pid::from_child(&self.0),
+            rustix::process::Signal::KILL,
+        );
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitCode> {
+    if args.first().is_none_or(|arg| arg != WORKER_ARG) {
+        return None;
+    }
+    let [_, path, mask] = args else {
+        return Some(std::process::ExitCode::FAILURE);
+    };
+    let Some(mask) = mask
+        .to_str()
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|&mask| mask <= 15)
+    else {
+        return Some(std::process::ExitCode::FAILURE);
+    };
+    let path = PathBuf::from(path);
+    let script = ScriptFile {
+        name: path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        path,
+    };
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if thread::Builder::new()
+        .spawn(move || read_messages(io::stdin(), &sender))
+        .is_err()
+    {
+        return Some(std::process::ExitCode::FAILURE);
+    }
+    let mut stdout = io::stdout().lock();
+    run_script(
+        script,
+        permissions_from_bits(mask),
+        receiver,
+        |mut output| {
+            if let Some(error) = &mut output.error {
+                error.truncate(error.floor_char_boundary(super::MAX_SCRIPT_TEXT_BYTES));
+            }
+            write_message(&mut stdout, &output).is_ok()
+        },
+    );
+    Some(std::process::ExitCode::SUCCESS)
+}
+
+fn read_messages<T: DeserializeOwned>(
+    reader: impl Read,
+    sender: &mpsc::SyncSender<T>,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let Ok(count) = (&mut reader)
+            .take(MAX_MESSAGE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+        else {
+            break;
+        };
+        if count == 0 || count as u64 > MAX_MESSAGE_BYTES {
+            break;
+        }
+        let Ok(message) = serde_json::from_slice(&line) else {
+            break;
+        };
+        if sender.send(message).is_err() {
+            break;
+        }
+    }
+}
+
+fn write_messages<T: Serialize>(
+    mut writer: impl Write,
+    receiver: &mpsc::Receiver<T>,
+) {
+    while let Ok(message) = receiver.recv() {
+        if write_message(&mut writer, &message).is_err() {
+            break;
+        }
+    }
+}
+
+fn write_message(
+    mut writer: impl Write,
+    message: &impl Serialize,
+) -> io::Result<()> {
+    serde_json::to_writer(&mut writer, message)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn permission_bits(permissions: ScriptPermissions) -> u8 {
+    u8::from(permissions.filesystem)
+        | u8::from(permissions.shell) << 1
+        | u8::from(permissions.process_info) << 2
+        | u8::from(permissions.resource_usage) << 3
+}
+
+fn permissions_from_bits(mask: u8) -> ScriptPermissions {
+    ScriptPermissions {
+        filesystem: mask & 1 != 0,
+        shell: mask & 2 != 0,
+        process_info: mask & 4 != 0,
+        resource_usage: mask & 8 != 0,
+    }
+}

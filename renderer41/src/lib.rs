@@ -2,8 +2,6 @@
 
 //! Layout, text shaping, and UI state shared by both rendering backends.
 
-use std::path::PathBuf;
-
 pub mod card;
 pub mod decorations;
 pub mod frame_state;
@@ -61,9 +59,4 @@ impl From<TabId> for u64 {
     fn from(val: TabId) -> Self {
         val.0
     }
-}
-
-/// Where the GPU backend saves the background used by the software presenter.
-pub fn startup_snapshot_path() -> Option<PathBuf> {
-    config41::data_dir_path().map(|dir| dir.join("startup_background_.png"))
 }

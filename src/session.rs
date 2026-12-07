@@ -53,7 +53,7 @@ pub(crate) struct SessionRequest<'a> {
     /// Working directory for the child process. `None` inherits ours.
     pub(crate) cwd: Option<PathBuf>,
     /// Program to run in place of the user's shell, from the command line.
-    pub(crate) command: Option<Vec<String>>,
+    pub(crate) command: Option<Vec<OsString>>,
     /// Launcher's environment for a window opened by another term41 process.
     pub(crate) environment: Option<&'a [(OsString, OsString)]>,
     pub(crate) window_sync_epoch: u64,
@@ -63,7 +63,16 @@ pub(crate) struct SessionRequest<'a> {
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
     pub(crate) exited: AtomicBool,
-    pub(crate) pending_permissions: Mutex<TerminalEffects>,
+    pub(crate) retain_on_exit: bool,
+    pub(crate) exit_status: Mutex<Option<String>>,
+    pub(crate) reported_exit: AtomicBool,
+    pub(crate) pending_permissions: Mutex<PendingPermissions>,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingPermissions {
+    pub(crate) effects: TerminalEffects,
+    pub(crate) clipboard_groups: Vec<Option<u32>>,
 }
 
 pub(crate) struct SessionView {
@@ -124,6 +133,9 @@ pub(crate) fn spawn_session(
             startup_redraw: startup_redraw.then(|| proxy.clone()),
         }),
         exited: AtomicBool::new(false),
+        retain_on_exit: command.is_some(),
+        exit_status: Mutex::default(),
+        reported_exit: AtomicBool::default(),
         pending_permissions: Mutex::default(),
     });
 
@@ -142,7 +154,8 @@ pub(crate) fn spawn_session(
             config.shell_integration.hooks || config.command_editor.enabled,
             cwd,
             terminal_thread.thread_handle.clone(),
-            move |_| {
+            move |_, status| {
+                *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
                 unpark_thread_if_started(&child_route.view.lock().renderer);
             },
@@ -163,6 +176,8 @@ pub(crate) fn spawn_session(
     let worker_terminal = terminal.clone();
     let snapshot_route = route.clone();
     let effects_route = route.clone();
+    let foreground = pty.foreground();
+    let worker_foreground = foreground.clone();
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
             return;
@@ -191,8 +206,13 @@ pub(crate) fn spawn_session(
                 };
                 if !requests.is_empty() {
                     let mut pending = effects_route.pending_permissions.lock();
-                    let notify = pending.is_empty();
-                    pending.extend(requests);
+                    let notify = pending.effects.is_empty();
+                    let process_group = (!requests.clipboard_requests.is_empty())
+                        .then(|| worker_foreground.process_group())
+                        .flatten();
+                    pending.effects.extend(requests);
+                    let count = pending.effects.clipboard_requests.len();
+                    pending.clipboard_groups.resize(count, process_group);
                     drop(pending);
                     if notify {
                         proxy.send_tab_event(id, TabMessage::PermissionRequestsReady);
@@ -212,6 +232,7 @@ pub(crate) fn spawn_session(
             terminal: terminal.clone(),
             terminal_thread: terminal_thread_handle,
             writer,
+            foreground,
             recorder,
             recording_start_pending: false,
             command_editor: CommandEditor::new(),

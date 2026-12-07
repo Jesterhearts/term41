@@ -57,10 +57,12 @@ pub struct SubcommandCompletionConfig {
 pub(crate) struct CommandEditorSettings {
     /// Enable inline shell editing. Disabled by default so the
     /// normal keyboard path remains unchanged unless the user opts in.
+    #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     enabled: Option<bool>,
     /// Start the command editor in a vim-like normal mode and interpret
     /// unmodified keys as modal editing commands.
+    #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     vim_mode: Option<bool>,
     /// Static completion candidates. Recent command history is always added
@@ -76,10 +78,12 @@ pub(crate) struct CommandEditorSettings {
     binary_dirs: Option<Vec<PathBuf>>,
     /// When true, `binary_dirs` is appended to the platform default list.
     /// When false, `binary_dirs` replaces the default list.
+    #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     merge_extra_dirs: Option<bool>,
     /// When true, attempt to discover the user's active shell history and
     /// merge it into command editor history navigation/completion.
+    #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     deep_history_integration: Option<bool>,
     #[serde(deserialize_with = "usize_opt")]

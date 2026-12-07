@@ -8,6 +8,8 @@
 //! (common for single-glyph documents) we render the whole tree.
 
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use flate2::read::GzDecoder;
 use read_fonts::FontRef;
@@ -21,17 +23,49 @@ use super::RasterizedGlyph;
 
 const MAX_SVG_BYTES: usize = 1024 * 1024;
 
+#[derive(Default)]
+pub(crate) struct SvgCache(Mutex<Option<CachedDocument>>);
+
+struct CachedDocument {
+    source: (usize, usize),
+    tree: Option<Arc<usvg::Tree>>,
+}
+
 /// Rasterise a glyph via the font's SVG table.
-pub fn rasterize_svg(
+pub(crate) fn rasterize_svg(
     font: &FontRef<'_>,
+    cache: &SvgCache,
     glyph_id: u16,
     cell_width: u32,
     cell_height: u32,
 ) -> Option<RasterizedGlyph> {
     let svg = font.svg().ok()?;
     let raw = svg.glyph_data(GlyphId::new(glyph_id as u32))?;
+    let source = (raw.as_ptr() as usize, raw.len());
+    let tree = {
+        let mut cached = cache.0.lock().unwrap();
+        if cached.as_ref().is_none_or(|doc| doc.source != source) {
+            *cached = Some(CachedDocument {
+                source,
+                tree: parse_svg(raw).map(Arc::new),
+            });
+        }
+        cached.as_ref()?.tree.clone()?
+    };
+    let scale = font_scale(font, cell_height);
+    let pad = super::rasterize::COLOR_BITMAP_PAD;
+    let id = format!("glyph{}", glyph_id);
+    match tree.node_by_id(&id) {
+        Some(node) => render_node(node, scale, cell_width, cell_height, pad),
+        None => render_tree(&tree, scale, cell_width, cell_height, pad),
+    }
+}
 
-    let decompressed = maybe_decompress(raw)?;
+fn parse_svg(raw: &[u8]) -> Option<usvg::Tree> {
+    let decompressed = maybe_decompress(raw).or_else(|| {
+        log::debug!("Skipping invalid or oversized SVG font document");
+        None
+    })?;
     let svg_bytes: &[u8] = decompressed.as_deref().unwrap_or(raw);
 
     let opts = usvg::Options {
@@ -43,15 +77,7 @@ pub fn rasterize_svg(
         },
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_data(svg_bytes, &opts).ok()?;
-
-    let scale = font_scale(font, cell_height);
-    let pad = super::rasterize::COLOR_BITMAP_PAD;
-    let id = format!("glyph{}", glyph_id);
-    match tree.node_by_id(&id) {
-        Some(node) => render_node(node, scale, cell_width, cell_height, pad),
-        None => render_tree(&tree, scale, cell_width, cell_height, pad),
-    }
+    usvg::Tree::from_data(svg_bytes, &opts).ok()
 }
 
 /// Returns the decompressed bytes when the input is gzip, `Some(None)` when

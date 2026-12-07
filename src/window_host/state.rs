@@ -97,6 +97,11 @@ pub(crate) enum WindowMessage {
         gutter: bool,
         new_tab_text: SmolStr,
     },
+    InitialFontMetrics {
+        cell_width: u32,
+        cell_height: u32,
+        gutter: bool,
+    },
     DismissRecordingPopup(u64),
     ShowCloseWindowConfirmation(Vec<TabId>),
     ShowToast(String),
@@ -165,6 +170,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) terminal_thread: Arc<OnceLock<Thread>>,
     pub(crate) writer: PtyWriter,
+    pub(crate) foreground: pty_pipe41::PtyForeground,
     pub(crate) recorder: RecorderControl,
     pub(crate) recording_start_pending: bool,
     pub(crate) command_editor: CommandEditor,
@@ -208,7 +214,7 @@ pub(crate) enum PermissionDecision {
 }
 
 pub(crate) enum PermissionRequest {
-    Clipboard(ClipboardRequest),
+    Clipboard(ClipboardRequest, Option<u32>),
     KittyFile(Box<KittyFileRequest>),
     OpenLink(String),
 }
@@ -219,7 +225,9 @@ impl PermissionRequest {
         other: &Self,
     ) -> bool {
         match (self, other) {
-            (Self::Clipboard(a), Self::Clipboard(b)) => a == b,
+            (Self::Clipboard(a, group_a), Self::Clipboard(b, group_b)) => {
+                a == b && group_a == group_b
+            }
             (Self::KittyFile(a), Self::KittyFile(b)) => a.coalesces_with(b),
             (Self::OpenLink(a), Self::OpenLink(b)) => a == b,
             _ => false,
@@ -423,6 +431,7 @@ pub(crate) struct MouseRuntime {
     pub(crate) last_click_time: Option<Instant>,
     pub(crate) last_titlebar_click: Option<(Instant, (f64, f64))>,
     pub(crate) last_click_cell: Option<(u32, u32)>,
+    pub(crate) palette_pressed_row: Option<usize>,
     pub(crate) click_count: u32,
     pub(crate) left_drag_active: bool,
     pub(crate) selection_drag_moved: bool,
@@ -457,6 +466,7 @@ impl TabDrag {
 
 pub(crate) struct WindowMetrics {
     pub(crate) window_size: (u32, u32),
+    pub(crate) initial_size: Option<(u32, u32)>,
     pub(crate) new_tab_text: SmolStr,
 }
 
@@ -470,9 +480,19 @@ pub(crate) struct ModalRuntime {
     pub(crate) toast_deadline: Option<Instant>,
 }
 
-pub(crate) fn permission_key_decision(key: &Key) -> Option<PermissionDecision> {
+pub(crate) fn permission_key_decision(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<PermissionDecision> {
     match key {
-        Key::Character(text) if text.eq_ignore_ascii_case("y") => Some(PermissionDecision::Allow),
+        Key::Character(text)
+            if text.eq_ignore_ascii_case("y")
+                && !modifiers.intersects(
+                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+                ) =>
+        {
+            Some(PermissionDecision::Allow)
+        }
         Key::Character(text) if text.eq_ignore_ascii_case("n") => Some(PermissionDecision::Deny),
         Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
             Some(PermissionDecision::Deny)

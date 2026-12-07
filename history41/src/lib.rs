@@ -129,6 +129,7 @@ pub enum HistoryError {
     Io(std::io::Error),
     Database(rusqlite::Error),
     TimestampOutOfRange(u64),
+    UnsupportedSchema(u32),
 }
 
 impl fmt::Display for HistoryError {
@@ -139,6 +140,9 @@ impl fmt::Display for HistoryError {
         match self {
             Self::Io(error) => write!(f, "history I/O error: {error}"),
             Self::Database(error) => write!(f, "history database error: {error}"),
+            Self::UnsupportedSchema(version) => {
+                write!(f, "unsupported history schema version {version}")
+            }
             Self::TimestampOutOfRange(millis) => {
                 write!(f, "history timestamp out of SQLite INTEGER range: {millis}")
             }
@@ -161,6 +165,13 @@ impl From<rusqlite::Error> for HistoryError {
 }
 
 pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
+    open_store(path, false)
+}
+
+fn open_store(
+    path: &Path,
+    private_parent: bool,
+) -> Result<HistoryStore, HistoryError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -173,6 +184,12 @@ pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
             builder.mode(0o700);
         }
         builder.create(parent)?;
+        #[cfg(unix)]
+        if private_parent {
+            restrict_permissions(&fs::File::open(parent)?, 0o700)?;
+        }
+        #[cfg(not(unix))]
+        let _ = private_parent;
     }
     #[cfg(unix)]
     create_private_database(path)?;
@@ -185,20 +202,86 @@ pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
     })
 }
 
+/// Preserve a corrupt database and its sidecars, then open a fresh database.
+/// On Unix, restrict access to the database directory as well as the file.
+/// Call this only for a dedicated directory owned by the application.
+pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
+    match open_store(path, true) {
+        Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
+            if matches!(
+                error.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ) =>
+        {
+            quarantine_database(path)?;
+            open_store(path, true)
+        }
+        result => result,
+    }
+}
+
+fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = path.with_extension(format!("corrupt-{}-{nonce}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&backup)?;
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-shm", ""] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let source = PathBuf::from(name);
+        let target = backup.join(
+            source
+                .file_name()
+                .ok_or(std::io::ErrorKind::InvalidInput)
+                .map_err(std::io::Error::from)?,
+        );
+        match fs::rename(&source, &target) {
+            Ok(()) => moved.push((source, target)),
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                for (source, target) in moved.into_iter().rev() {
+                    let _ = fs::rename(target, source);
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn create_private_database(path: &Path) -> Result<(), HistoryError> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    match fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .mode(0o600)
-        .open(path)
-    {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error.into()),
+        .open(path)?;
+    restrict_permissions(&file, 0o600)
+}
+
+#[cfg(unix)]
+fn restrict_permissions(
+    file: &fs::File,
+    private_mode: u32,
+) -> Result<(), HistoryError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(private_mode))?;
     }
+    Ok(())
 }
 
 pub fn store_command(
@@ -347,10 +430,15 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
-    conn.execute_batch(
+    const SCHEMA_VERSION: u32 = 1;
+    let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(HistoryError::UnsupportedSchema(version));
+    }
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    let transaction = conn.unchecked_transaction()?;
+    transaction.execute_batch(
         "\
-        PRAGMA journal_mode = WAL;
-
         CREATE TABLE IF NOT EXISTS commands_by_cwd (
             id INTEGER PRIMARY KEY,
             cwd_key TEXT NOT NULL,
@@ -374,6 +462,8 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
             ON commands_global (submitted_millis DESC, id DESC);
         ",
     )?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -466,7 +556,7 @@ fn recent_cwd_entries(
     cwd_key: &str,
     limit: usize,
 ) -> Result<HistoryEntryMap, HistoryError> {
-    let mut out = HistoryEntryMap::with_capacity(limit);
+    let mut out = HistoryEntryMap::with_capacity(limit.min(1024));
     let mut stmt = conn.prepare(
         "\
         SELECT display_cwd, command, submitted_millis
@@ -672,6 +762,45 @@ fn sql_millis_to_system_time(millis: i64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovering_open_preserves_corrupt_history() {
+        let root = temp_root("recovering_open_preserves_corrupt_history");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("history.sqlite3");
+        let contents = b"not a history database";
+        fs::write(&path, contents).unwrap();
+
+        let _store = open_recovering(&path).unwrap();
+        let backup = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        assert_eq!(fs::read(backup.join("history.sqlite3")).unwrap(), contents);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovering_open_restricts_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("recovering_open_restricts_existing_permissions");
+        let path = root.join("history.sqlite3");
+        drop(open(&path).unwrap());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _store = open_recovering(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn stores_and_reads_cwd_history_before_global_fallback() {

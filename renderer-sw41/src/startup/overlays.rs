@@ -63,12 +63,6 @@ impl OverlayPainter<'_> {
                 layout,
             );
         }
-        if let Some(modal) = &overlays.permission_modal {
-            self.paint(
-                overlay::permission_modal(modal, layout, &style, size),
-                layout,
-            );
-        }
     }
 
     pub(super) fn paint_top(
@@ -91,6 +85,12 @@ impl OverlayPainter<'_> {
         if let Some(history) = &overlays.history_deletion {
             self.paint(
                 overlay::history_deletion(history, layout, &style, size),
+                layout,
+            );
+        }
+        if let Some(modal) = &overlays.permission_modal {
+            self.paint(
+                overlay::permission_modal(modal, layout, &style, size),
                 layout,
             );
         }
@@ -178,7 +178,7 @@ mod tests {
             width,
             height,
         }
-        .paint_popups(&overlays, &layout, &palette);
+        .paint_top(&overlays, &layout, &palette);
 
         let fill = |(x, y, w, h): (f32, f32, f32, f32)| {
             // Sample past the label, inside the control.

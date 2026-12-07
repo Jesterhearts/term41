@@ -29,6 +29,7 @@ use crate::protocol_state::TerminalImageState;
 use crate::protocol_state::TerminalModes;
 use crate::protocol_state::TerminalProtocolState;
 use crate::protocol_state::Vt52CursorAddr;
+use crate::screen;
 use crate::screen::MIN_MAIN_ROWS;
 use crate::screen::Screen;
 use crate::screen::StatusDisplayKind;
@@ -101,7 +102,7 @@ pub struct Terminal {
 
     /// Kitty keyboard protocol mode stack. Apps push richer key encodings
     /// here when they want unambiguous Ctrl+letter, Shift+Enter, etc. The
-    /// effective flags drive the input encoder in `main.rs`.
+    /// effective flags drive the application's keyboard encoder.
     pub kitty_keyboard: KittyKeyboardState,
 
     /// Configured cursor shape and blink used when an app asks for the
@@ -466,6 +467,11 @@ impl Terminal {
         cols: u32,
         rows: u32,
     ) {
+        let cols = cols.max(1);
+        if self.viewport.cols != cols {
+            // Width reflow changes both row boundaries and cell positions.
+            self.selection = None;
+        }
         let outcome = lifecycle_ops::resize(
             &mut self.active,
             &mut self.stash,
@@ -517,12 +523,40 @@ impl Terminal {
         &mut self,
         popped_before: usize,
     ) {
-        lifecycle_ops::track_scroll(
-            &mut self.active,
-            &self.viewport,
-            &mut self.metadata.command_metas,
-            popped_before,
-        );
+        let mut baselines = [self.stash.grid.total_popped, self.active.grid.total_popped];
+        baselines[1] = popped_before;
+        if !self.on_alt_screen {
+            baselines.swap(0, 1);
+        }
+        self.track_buffer_scroll(baselines);
+    }
+
+    pub(crate) fn track_buffer_scroll(
+        &mut self,
+        popped_before: [usize; 2],
+    ) {
+        let (primary, alternate) = if self.on_alt_screen {
+            (&mut self.stash, &mut self.active)
+        } else {
+            (&mut self.active, &mut self.stash)
+        };
+        lifecycle_ops::rebase_scrolled_images(alternate, popped_before[1]);
+        lifecycle_ops::rebase_scrolled_images(primary, popped_before[0]);
+        let min_abs = primary.grid.total_popped as u64;
+        self.metadata.command_metas.retain(|&abs, _| abs >= min_abs);
+        let total_rows = self.viewport.rows
+            + screen::status_line_rows(if self.on_alt_screen {
+                alternate
+            } else {
+                primary
+            });
+        let primary_viewport = Viewport {
+            rows: total_rows
+                .saturating_sub(screen::status_line_rows(primary))
+                .max(1),
+            ..self.viewport
+        };
+        screen::trim_scrollback_blocks(primary, &primary_viewport);
         self.validate_search_selection();
     }
 }

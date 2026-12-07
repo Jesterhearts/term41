@@ -91,7 +91,7 @@ fn shaped_glyphs_rasterize() {
 fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
     let mut first = FontSystem::new(None, 18.0, 1);
     let mut second = FontSystem::new(None, 18.0, 1);
-    let pending = Arc::new(std::sync::OnceLock::new());
+    let pending = Arc::new(loader::FontLoad::default());
     first.pending_fonts = Some(pending.clone());
     second.pending_fonts = None;
     let cells = [SmolStr::new("A")];
@@ -117,7 +117,7 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
             bold_italic: None,
         }],
     });
-    assert!(pending.set(fonts).is_ok());
+    assert!(pending.fonts.set(fonts).is_ok());
 
     let before_sync = first.shape_row(&cells, &attrs).remove(0);
     assert_eq!(before_sync.font_index, original.font_index);
@@ -148,7 +148,7 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
 #[test]
 fn fork_shares_font_loading_but_installs_at_independent_boundaries() {
     let mut first = FontSystem::new(None, 18.0, 1);
-    let pending = Arc::new(std::sync::OnceLock::new());
+    let pending = Arc::new(loader::FontLoad::default());
     first.pending_fonts = Some(pending.clone());
     let mut second = first.fork();
     assert!(Arc::ptr_eq(
@@ -157,7 +157,7 @@ fn fork_shares_font_loading_but_installs_at_independent_boundaries() {
     ));
     assert!(Arc::ptr_eq(&first.final_font, &second.final_font));
     let loaded = Arc::new(loader::FontSet::default());
-    assert!(pending.set(loaded.clone()).is_ok());
+    assert!(pending.fonts.set(loaded.clone()).is_ok());
     assert!(first.sync_loaded_fonts());
     assert_ne!(first.font_generation(), second.font_generation());
     assert!(second.sync_loaded_fonts());

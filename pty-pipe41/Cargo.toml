@@ -4,11 +4,12 @@ version = "0.2.2"
 edition = "2024"
 
 [dependencies]
-cueue.workspace   = true
-hooks41.workspace = true
-libc              = "0.2.191"
-log.workspace     = true
-portable-pty      = "0.9.0"
+cueue.workspace       = true
+hooks41.workspace     = true
+libc                  = "0.2.191"
+log.workspace         = true
+parking_lot.workspace = true
+portable-pty          = "0.9.0"
 
 [lints]
 workspace = true

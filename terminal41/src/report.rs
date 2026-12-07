@@ -113,6 +113,11 @@ pub(crate) fn handle_decrqss(
             if attrs.contains(font41::attrs::CellAttrs::OVERLINE) {
                 parts.push("53".into());
             }
+            append_sgr_color(&mut parts, 38, screen.fg_index, screen.fg);
+            append_sgr_color(&mut parts, 48, screen.bg_index, screen.bg);
+            if let Some(color) = screen.underline_color {
+                append_sgr_color(&mut parts, 58, screen.underline_index, color);
+            }
             if parts.is_empty() {
                 parts.push("0".into());
             }
@@ -241,6 +246,25 @@ pub(crate) fn handle_decrqss(
         }
         _ => {
             conformance::write_dcs(out, c1_mode, format_args!("0$r"));
+        }
+    }
+}
+
+fn append_sgr_color(
+    parts: &mut Vec<String>,
+    selector: u8,
+    source: crate::color::ColorSource,
+    color: palette::Srgb<u8>,
+) {
+    use crate::color::ColorSource;
+    match source {
+        ColorSource::Default => {}
+        ColorSource::Indexed(index) => parts.push(format!("{selector};5;{index}")),
+        ColorSource::Dec(_) | ColorSource::Direct => {
+            let palette::rgb::Rgb {
+                red, green, blue, ..
+            } = color;
+            parts.push(format!("{selector};2;{red};{green};{blue}"));
         }
     }
 }

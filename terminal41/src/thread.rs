@@ -1,5 +1,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -18,6 +20,7 @@ use crate::runtime;
 /// Handle to a running terminal thread. Signals the thread to stop on drop.
 pub struct TerminalThread {
     stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     /// Thread handle populated by the terminal thread after it starts.
     pub thread_handle: Arc<OnceLock<Thread>>,
 }
@@ -35,8 +38,13 @@ impl TerminalThread {
     pub fn new() -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
             thread_handle: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Spawn the terminal thread. `thread_handle` must be the same `OnceLock`
@@ -57,25 +65,36 @@ impl TerminalThread {
         }
 
         let stop = self.stop.clone();
+        let failed = self.failed.clone();
         let handle_ = self.thread_handle.clone();
 
-        thread::Builder::new()
-            .name(name)
+        let result = thread::Builder::new()
+            .name(name.clone())
             .spawn(move || {
                 handle_
                     .set(thread::current())
                     .expect("set terminal thread handle");
-                runtime::run_terminal_thread(
-                    terminal,
-                    pty_reader,
-                    stop,
-                    snapshot_publisher,
-                    snapshot_ready,
-                    tee_read,
-                    deliver_effects,
-                );
-            })
-            .expect("spawn terminal thread");
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    runtime::run_terminal_thread(
+                        terminal,
+                        pty_reader,
+                        stop,
+                        snapshot_publisher,
+                        &*snapshot_ready,
+                        tee_read,
+                        deliver_effects,
+                    );
+                }));
+                if result.is_err() {
+                    failed.store(true, Ordering::Release);
+                    error!(target: "term41::user_notification", "{name} stopped after an unexpected failure");
+                    let _ = catch_unwind(AssertUnwindSafe(snapshot_ready));
+                }
+            });
+        if let Err(err) = result {
+            self.failed.store(true, Ordering::Release);
+            error!("Could not start terminal thread: {err}");
+        }
     }
 }
 

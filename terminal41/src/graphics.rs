@@ -40,6 +40,12 @@ pub(crate) fn handle_kitty_graphics(
     let chunked = &mut terminal.images.kitty_chunked;
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
+    if parsed.action == b'q'
+        && let Some(action) = parsed.feature_query
+    {
+        send_kitty_feature_reply(&parsed, action, c1_mode, pending_output);
+        return;
+    }
     if parsed.action != b'd'
         && chunked.payload.len().saturating_add(parsed.payload.len())
             > limits.kitty_graphics_payload_bytes
@@ -257,14 +263,17 @@ impl KittyFileRequest {
         } else {
             "Read image file"
         };
-        let path: String = self
-            .path
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .flat_map(|&byte| std::ascii::escape_default(byte))
-            .map(char::from)
-            .collect();
+        let mut path = String::new();
+        for chunk in self.path.as_os_str().as_encoded_bytes().utf8_chunks() {
+            path.extend(chunk.valid().chars().flat_map(char::escape_debug));
+            path.extend(
+                chunk
+                    .invalid()
+                    .iter()
+                    .flat_map(|&byte| std::ascii::escape_default(byte))
+                    .map(char::from),
+            );
+        }
         format!("{action}\n{path}")
     }
 }
@@ -285,11 +294,7 @@ enum KittyFileAction {
         target: Option<image41::kitty::KittyFrameIdentity>,
         base: Option<image41::kitty::KittyFrameIdentity>,
     },
-    TransmitDisplay {
-        row: usize,
-        col: u32,
-        move_cursor: bool,
-    },
+    TransmitDisplay,
 }
 
 fn make_file_request(
@@ -495,14 +500,21 @@ pub(crate) fn apply_decoded_kitty_file_request(
             let id = store.resolve_transmission_id(&cmd);
             send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
         }
-        (
-            KittyFileAction::TransmitDisplay {
-                row,
-                col,
-                move_cursor,
-            },
-            Some(image),
-        ) => {
+        (KittyFileAction::TransmitDisplay, Some(image)) => {
+            let (row, col, move_cursor) = match placement_anchor(&cmd, screen, viewport, store) {
+                Ok(anchor) => anchor,
+                Err(message) => {
+                    send_kitty_response(
+                        &cmd,
+                        response_image_id(&cmd),
+                        false,
+                        message,
+                        request.c1_mode,
+                        pending_output,
+                    );
+                    return;
+                }
+            };
             let id = store.resolve_transmission_id(&cmd);
             if let Err(message) = store_kitty_image(
                 store,
@@ -550,7 +562,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 cell_width,
                 row,
                 col,
-                move_cursor,
+                move_cursor && !cmd.no_move_cursor,
                 request.limits.inline_graphics_decoded_bytes,
             ) {
                 Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
@@ -559,7 +571,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 }
             }
         }
-        (KittyFileAction::TransmitDisplay { .. }, None) => {
+        (KittyFileAction::TransmitDisplay, None) => {
             let id = store.resolve_transmission_id(&cmd);
             send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
         }
@@ -644,6 +656,22 @@ fn place_kitty_image_at(
         None
     };
     let relative_to = relative_placement(cmd, screen, store)?;
+    if relative_to.is_none()
+        && screen
+            .images
+            .values()
+            .filter(|placement| {
+                placement.is_kitty
+                    && placement.relative_to.is_none()
+                    && placement.row == row
+                    && placement.col == col
+                    && Some(placement.id) != existing
+            })
+            .nth(15)
+            .is_some()
+    {
+        return Err("ENOSPC");
+    }
     if let Some(relative) = relative_to
         && let PlacementAnchor::Virtual(parent, ..) =
             resolve_placement_anchor(&screen.images, store, relative, existing)?
@@ -671,7 +699,7 @@ fn place_kitty_image_at(
     )
     .ok_or("EINVAL")?;
 
-    let image = if kitty_image_id == 0 {
+    let (image, placement_charge) = if kitty_image_id == 0 {
         crate::image::retain_inline_kitty(
             screen,
             image41::kitty::crop_source_rect(image, cmd),
@@ -679,10 +707,27 @@ fn place_kitty_image_at(
         )
         .ok_or("ENOSPC")?
     } else {
-        crate::image::PlacedImageData::Kitty {
+        let placement_charge = existing
+            .and_then(|id| {
+                screen.images.get(&id).or_else(|| {
+                    screen
+                        .scrollback_blocks
+                        .iter()
+                        .find_map(|block| block.images.get(&id))
+                })
+            })
+            .and_then(|placement| placement.placement_charge.clone())
+            .or_else(|| {
+                screen
+                    .inline_image_budget
+                    .reserve_kitty_placement(inline_limit)
+            })
+            .ok_or("ENOSPC")?;
+        let image = crate::image::PlacedImageData::Kitty {
             generation: store.image_generation(kitty_image_id),
             source_rect,
-        }
+        };
+        (image, placement_charge)
     };
 
     if kitty_image_id != 0 && cmd.placement_id != 0 {
@@ -714,6 +759,7 @@ fn place_kitty_image_at(
         id,
         PlacedImage {
             image,
+            placement_charge: Some(placement_charge),
             name: None,
             id,
             kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
@@ -896,7 +942,7 @@ fn send_kitty_response(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    if cmd.quiet >= 2 {
+    if cmd.quiet >= 2 || (cmd.image_id == 0 && cmd.image_number == 0) {
         return;
     }
     if cmd.quiet >= 1 && ok {
@@ -923,6 +969,67 @@ fn send_kitty_response(
         c1_mode,
         format_args!("Gi={image_id}{image_number}{placement}{frame};{status}"),
     );
+}
+
+fn send_kitty_feature_reply(
+    cmd: &image41::kitty::KittyCommand,
+    action: u8,
+    c1_mode: C1Mode,
+    output: &mut Vec<u8>,
+) {
+    use std::fmt::Write as _;
+    if cmd.image_id == 0 || cmd.image_number != 0 || cmd.quiet != 0 {
+        return;
+    }
+    let mut options = format!("Gi={}", cmd.image_id);
+    if matches!(action, b'T' | b't' | b'p' | b'd' | b'f' | b'a' | b'c') {
+        let _ = write!(options, ",e={}", char::from(action));
+        if matches!(action, b'T' | b't' | b'f') {
+            if matches!(cmd.format, 24 | 100) {
+                let _ = write!(options, ",f={}", cmd.format);
+            }
+            if matches!(cmd.transmission, b't' | b'f') {
+                let _ = write!(options, ",t={}", char::from(cmd.transmission));
+            }
+            if cmd.compression == b'z' {
+                options.push_str(",o=z");
+            }
+        }
+        if matches!(action, b'T' | b'p') {
+            for (key, value) in [
+                ('C', u32::from(cmd.no_move_cursor)),
+                ('U', u32::from(cmd.virtual_placement)),
+                ('p', cmd.placement_id),
+                ('P', cmd.parent_image_id),
+                ('Q', cmd.parent_placement_id),
+                ('c', cmd.columns),
+                ('r', cmd.rows),
+                ('x', cmd.src_x),
+                ('y', cmd.src_y),
+                ('w', cmd.src_w),
+                ('h', cmd.src_h),
+                ('X', cmd.cell_x_offset),
+                ('Y', cmd.cell_y_offset),
+            ] {
+                if value != 0 {
+                    let _ = write!(options, ",{key}={value}");
+                }
+            }
+            for (key, value) in [
+                ('z', cmd.z_index),
+                ('H', cmd.relative_col_offset),
+                ('V', cmd.relative_row_offset),
+            ] {
+                if value != 0 {
+                    let _ = write!(options, ",{key}={value}");
+                }
+            }
+        }
+        if action == b'f' && cmd.rows != 0 {
+            let _ = write!(options, ",r={}", cmd.rows);
+        }
+    }
+    conformance::write_apc(output, c1_mode, format_args!("{options};OK"));
 }
 
 fn handle_kitty_query(
@@ -1074,18 +1181,9 @@ fn handle_kitty_transmit_display(
         );
         return;
     }
-    match placement_anchor(cmd, screen, viewport, store).and_then(|(row, col, move_cursor)| {
-        make_file_request(
-            cmd,
-            KittyFileAction::TransmitDisplay {
-                row,
-                col,
-                move_cursor: move_cursor && !cmd.no_move_cursor,
-            },
-            c1_mode,
-            limits,
-        )
-    }) {
+    match placement_anchor(cmd, screen, viewport, store)
+        .and_then(|_| make_file_request(cmd, KittyFileAction::TransmitDisplay, c1_mode, limits))
+    {
         Ok(Some(request)) => {
             handle_file_request(request, file_permission, pending_output, file_requests);
             return;
@@ -1568,6 +1666,7 @@ fn place_iterm_image(
         id,
         PlacedImage {
             image,
+            placement_charge: None,
             name: cmd
                 .name
                 .as_deref()
@@ -1843,7 +1942,8 @@ mod tests {
     #[test]
     fn anonymous_kitty_placements_keep_redrawing_at_the_inline_limit() {
         let mut term = TestTerm::new(10, 3, 20, 16, 8);
-        term.inner.protocol.limits.inline_graphics_decoded_bytes = 4;
+        term.inner.protocol.limits.inline_graphics_decoded_bytes =
+            crate::image::PlacementCharge::BYTES + 4;
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;/wAA/w==\x1b\\");
         let first = visible_images(&term).pop().unwrap();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;AP8A/w==\x1b\\");
@@ -2166,7 +2266,9 @@ mod tests {
     fn kitty_cursor_advance_moves_the_view_then_scrolls_at_the_end_of_a_dec_page() {
         let with_page = || {
             let mut term = TestTerm::new(5, 3, 100, 16, 8);
-            term.process(b"\x1b[72tAAA");
+            let viewport = term.inner.viewport;
+            crate::screen::activate_page_memory(&mut term.inner.active, &viewport, 72);
+            term.process(b"AAA");
             term.process("\x1bE".repeat(66).as_bytes());
             term.process(b"BBB\r\nCCC\r\nDDD\r\nEEE\r\nFFF\x1b[3;1H");
             assert_eq!(term.active.page_memory.as_ref().unwrap().display_top, 68);

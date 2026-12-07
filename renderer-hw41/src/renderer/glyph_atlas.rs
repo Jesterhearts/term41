@@ -86,6 +86,7 @@ pub struct GlyphAtlas {
     pages: Vec<GlyphAtlasPage>,
     cache: Lru<GlyphKey, GlyphSlot>,
     frame_pins: HashSet<GlyphKey>,
+    eviction_candidates: Option<Vec<GlyphKey>>,
     font_generation: u64,
     drcs_glyphs: Option<font41::DrcsGlyphMap>,
     page_limit: usize,
@@ -139,6 +140,7 @@ impl GlyphAtlas {
             pages: Vec::new(),
             cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
             frame_pins: HashSet::new(),
+            eviction_candidates: None,
             font_generation: 0,
             drcs_glyphs: None,
             page_limit: MAX_ATLAS_PAGES,
@@ -191,6 +193,7 @@ impl GlyphAtlas {
         }
         self.drcs_glyphs = Some(glyphs.clone());
         self.overflow_reported = false;
+        self.eviction_candidates = None;
     }
 
     /// Release pins only after commands using this frame's slots are submitted.
@@ -199,11 +202,21 @@ impl GlyphAtlas {
     }
 
     fn evict_unused(&mut self) -> bool {
-        let key = self
-            .cache
-            .keys()
-            .find(|key| !self.frame_pins.contains(key))
-            .copied();
+        if self.frame_pins.len() == self.cache.len() {
+            return false;
+        }
+        let candidates = self.eviction_candidates.get_or_insert_with(|| {
+            let mut candidates: Vec<_> = self
+                .cache
+                .keys()
+                .filter(|key| !self.frame_pins.contains(key))
+                .copied()
+                .collect();
+            candidates.reverse();
+            candidates
+        });
+        let key =
+            std::iter::from_fn(|| candidates.pop()).find(|key| !self.frame_pins.contains(key));
         let Some(slot) = key.and_then(|key| self.cache.remove(&key)) else {
             return false;
         };

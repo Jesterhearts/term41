@@ -26,6 +26,11 @@ use mlua::Value;
 use mlua::VmState;
 use mlua::chunk::ChunkMode;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::Serialize;
+
+mod worker;
+pub(crate) use worker::run_script_worker;
 
 const MAX_SCRIPT_TEXT_BYTES: usize = 4096;
 const MAX_SCRIPT_SOURCE_BYTES: usize = 1024 * 1024;
@@ -34,7 +39,7 @@ const INSTRUCTION_CHECK_INTERVAL: u32 = 1000;
 const INSTRUCTION_CHECKS_PER_CALL: u32 = 1000;
 const SCRIPT_IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScriptInput {
     pub tab_title: Option<String>,
     pub cwd: Option<String>,
@@ -43,14 +48,14 @@ pub(crate) struct ScriptInput {
     pub active_tab_index: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScriptOutput {
     pub title: Option<String>,
     pub status_text: Option<StatusText>,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum StatusText {
     Replace(String),
     Append(String),
@@ -60,6 +65,7 @@ struct ScriptHandle {
     name: String,
     tx: mpsc::SyncSender<ScriptInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
+    delivered: std::cell::RefCell<Option<ScriptInput>>,
 }
 
 #[derive(Default)]
@@ -96,8 +102,11 @@ impl ScriptRuntime {
     ) -> bool {
         let mut delivered = true;
         for script in &self.scripts {
+            if script.delivered.borrow().as_ref() == Some(&input) {
+                continue;
+            }
             match script.tx.try_send(input.clone()) {
-                Ok(()) => {}
+                Ok(()) => *script.delivered.borrow_mut() = Some(input.clone()),
                 Err(mpsc::TrySendError::Full(_)) => {
                     delivered = false;
                 }
@@ -169,7 +178,19 @@ fn spawn_script(
     let thread_name = format!("lua-script-{}", script.name);
     let builder = thread::Builder::new().name(thread_name);
     if let Err(e) = builder.spawn(move || {
-        run_script(script, permissions, rx, thread_output, render_thread_handle);
+        let report = |message| {
+            if publish_script_output_if_changed(&thread_output, message)
+                && let Some(thread) = render_thread_handle.get()
+            {
+                thread.unpark();
+            }
+        };
+        if let Err(error) = worker::supervise(script, permissions, &rx, &report) {
+            report(ScriptOutput {
+                error: Some(error.to_string()),
+                ..ScriptOutput::default()
+            });
+        }
     }) {
         publish_script_output(
             &output,
@@ -183,6 +204,7 @@ fn spawn_script(
         name: handle_name,
         tx,
         output,
+        delivered: Default::default(),
     }
 }
 
@@ -196,19 +218,15 @@ fn run_script(
     script: ScriptFile,
     permissions: ScriptPermissions,
     rx: mpsc::Receiver<ScriptInput>,
-    output: Arc<ArcSwap<ScriptOutput>>,
-    render_thread_handle: Arc<OnceLock<Thread>>,
+    mut publish: impl FnMut(ScriptOutput) -> bool,
 ) {
     let source = match read_script(&script.path) {
         Ok(source) => source,
         Err(e) => {
-            publish_script_output(
-                &output,
-                ScriptOutput {
-                    error: Some(format!("failed to read {}: {e}", script.path.display())),
-                    ..ScriptOutput::default()
-                },
-            );
+            publish(ScriptOutput {
+                error: Some(format!("failed to read {}: {e}", script.path.display())),
+                ..ScriptOutput::default()
+            });
             return;
         }
     };
@@ -216,36 +234,25 @@ fn run_script(
     let lua = match sandboxed_lua(permissions) {
         Ok(lua) => lua,
         Err(e) => {
-            publish_script_output(
-                &output,
-                ScriptOutput {
-                    error: Some(format!("failed to create Lua state: {e}")),
-                    ..ScriptOutput::default()
-                },
-            );
+            publish(ScriptOutput {
+                error: Some(format!("failed to create Lua state: {e}")),
+                ..ScriptOutput::default()
+            });
             return;
         }
     };
     let context = Arc::new(Mutex::new(ScriptContext::default()));
     if let Err(e) = install_terminal_module(&lua, context.clone()) {
-        publish_script_output(
-            &output,
-            ScriptOutput {
-                error: Some(format!("failed to install terminal module: {e}")),
-                ..ScriptOutput::default()
-            },
-        );
+        publish(ScriptOutput {
+            error: Some(format!("failed to install terminal module: {e}")),
+            ..ScriptOutput::default()
+        });
         return;
     }
     let budget = match install_instruction_limit(&lua) {
         Ok(budget) => budget,
         Err(e) => {
-            publish_context_output(
-                &context,
-                &output,
-                Some(e.to_string()),
-                &render_thread_handle,
-            );
+            publish(context_output(&context, Some(e.to_string())));
             return;
         }
     };
@@ -255,17 +262,16 @@ fn run_script(
         .set_name(&script.name)
         .exec()
     {
-        publish_script_output(
-            &output,
-            ScriptOutput {
-                error: Some(format!("failed to load script: {e}")),
-                ..ScriptOutput::default()
-            },
-        );
+        publish(ScriptOutput {
+            error: Some(format!("failed to load script: {e}")),
+            ..ScriptOutput::default()
+        });
         return;
     }
 
-    publish_context_output(&context, &output, None, &render_thread_handle);
+    if !publish(context_output(&context, None)) {
+        return;
+    }
     let mut next_update = Instant::now();
     loop {
         match rx.recv_timeout(next_update.saturating_duration_since(Instant::now())) {
@@ -281,8 +287,7 @@ fn run_script(
         let result = call_update(&lua);
         let exhausted = budget.get() == 0;
         let error = result.err().map(|e| e.to_string());
-        publish_context_output(&context, &output, error, &render_thread_handle);
-        if exhausted {
+        if !publish(context_output(&context, error)) || exhausted {
             break;
         }
         next_update = next_script_update_deadline(update_started, Instant::now());
@@ -385,6 +390,8 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
     let lua = Lua::new_with(libs, LuaOptions::default())?;
     lua.set_memory_limit(MAX_LUA_BYTES)?;
     let globals = lua.globals();
+    globals.set("print", Value::Nil)?;
+    globals.set("warn", Value::Nil)?;
     globals.get::<Table>("string")?.set("dump", Value::Nil)?;
     restrict_chunk_loaders(&lua, permissions.filesystem)?;
     if !permissions.resource_usage {
@@ -393,14 +400,59 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
     if !permissions.filesystem {
         globals.set("dofile", Value::Nil)?;
         globals.set("loadfile", Value::Nil)?;
-    } else if !permissions.shell {
-        globals.get::<Table>("io")?.set("popen", Value::Nil)?;
+    } else {
+        let io = globals.get::<Table>("io")?;
+        for name in [
+            "stdin", "stdout", "stderr", "input", "output", "read", "write", "flush", "close",
+            "lines",
+        ] {
+            io.set(name, Value::Nil)?;
+        }
+        io.set("popen", Value::Nil)?;
     }
     if let Ok(os) = globals.get::<Table>("os") {
         os.set("exit", Value::Nil)?;
         os.set("setlocale", Value::Nil)?;
+        os.set("getenv", Value::Nil)?;
         if !permissions.shell {
             os.set("execute", Value::Nil)?;
+        } else {
+            let execute = lua.create_function(|_, command: Option<String>| {
+                let Some(command) = command else {
+                    return Ok((Some(true), None, None));
+                };
+                #[cfg(windows)]
+                let mut child = {
+                    let mut child = std::process::Command::new("cmd.exe");
+                    child.args(["/C", &command]);
+                    child
+                };
+                #[cfg(not(windows))]
+                let mut child = {
+                    let mut child = std::process::Command::new("/bin/sh");
+                    child.args(["-c", &command]);
+                    child
+                };
+                let status = child
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map_err(mlua::Error::external)?;
+                let (kind, code) = match status.code() {
+                    Some(code) => ("exit", code),
+                    None => {
+                        #[cfg(unix)]
+                        let signal =
+                            std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0);
+                        #[cfg(not(unix))]
+                        let signal = 0;
+                        ("signal", signal)
+                    }
+                };
+                Ok((status.success().then_some(true), Some(kind), Some(code)))
+            })?;
+            os.set("execute", execute)?;
         }
         if !permissions.filesystem {
             os.set("remove", Value::Nil)?;
@@ -408,7 +460,6 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
             os.set("tmpname", Value::Nil)?;
         }
         if !permissions.process_info {
-            os.set("getenv", Value::Nil)?;
             os.set("date", Value::Nil)?;
             os.set("time", Value::Nil)?;
             os.set("difftime", Value::Nil)?;
@@ -596,19 +647,13 @@ fn call_update(lua: &Lua) -> mlua::Result<()> {
     }
 }
 
-fn publish_context_output(
+fn context_output(
     context: &Arc<Mutex<ScriptContext>>,
-    output: &ArcSwap<ScriptOutput>,
     error: Option<String>,
-    render_thread_handle: &Arc<OnceLock<Thread>>,
-) {
+) -> ScriptOutput {
     let mut script_output = context.lock().output.clone();
     script_output.error = error;
-    if publish_script_output_if_changed(output, script_output)
-        && let Some(thread) = render_thread_handle.get()
-    {
-        thread.unpark();
-    }
+    script_output
 }
 
 fn publish_script_output(
@@ -685,16 +730,13 @@ mod tests {
                 io.get::<Value>("open").unwrap(),
                 Value::Function(_)
             ));
-            for (table, name) in [(&io, "popen"), (&os, "execute")] {
-                let value = table.get::<Value>(name).unwrap();
-                assert!(
-                    matches!(
-                        (shell, value),
-                        (false, Value::Nil) | (true, Value::Function(_))
-                    ),
-                    "unexpected value for {name} with shell = {shell}"
-                );
+            for name in ["popen", "stdin", "stdout", "stderr", "read"] {
+                assert!(io.get::<Value>(name).unwrap().is_nil(), "io.{name}");
             }
+            assert!(matches!(
+                (shell, os.get::<Value>("execute").unwrap()),
+                (false, Value::Nil) | (true, Value::Function(_))
+            ));
         }
     }
 
@@ -833,6 +875,7 @@ terminal.set_status_text(terminal.current_cwd())
                 name: "status".to_owned(),
                 tx,
                 output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
+                delivered: Default::default(),
             }],
         };
 

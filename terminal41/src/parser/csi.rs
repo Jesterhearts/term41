@@ -4,7 +4,6 @@ use vte_mode41::C1Mode;
 use vte_mode41::ConformanceLevel;
 use vtepp::Params;
 
-use crate::KittyKeyboardState;
 use crate::Screen;
 use crate::StatusDisplayKind;
 use crate::TerminalModes;
@@ -22,7 +21,6 @@ use crate::parser::ParsedCsiAction;
 use crate::parser::StatusLineCsiAction;
 use crate::parser::TabClearMode;
 use crate::parser::WinManipulationAction;
-use crate::parser::apply_hard_reset_state;
 use crate::parser::apply_status_line_csi;
 use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::current_row_display_cols;
@@ -129,7 +127,7 @@ fn parse_main_plain_csi<'a>(
         't' => {
             let ps = first_group_param(&params, 0);
             if params.iter().count() <= 1 && valid_page_lines(ps).is_some() {
-                ParsedCsiAction::Main(MainCsiAction::SetPageLines { lines: ps })
+                ParsedCsiAction::SetWindowLines { lines: ps }
             } else {
                 let Ok(ps) = WinManipulationAction::try_from(ps) else {
                     return ParsedCsiAction::Unsupported;
@@ -427,99 +425,47 @@ fn apply_main_csi(
 ) {
     let crate::control::ControlState {
         screens,
-        cursor,
         colors,
         modes,
-        keyboard: kitty_keyboard,
         metadata,
         protocol,
-        saved_modes,
-        vt52_cursor_addr,
-        view_hidden: _,
+        ..
     } = state;
     let crate::control::ScreenBuffers {
         active: screen,
-        stash,
         viewport,
         on_alt_screen,
-        default_status_display,
         cell_width,
         cell_height,
+        ..
     } = screens;
-    let crate::control::CursorStyles {
-        default: default_cursor_style,
-        current: cursor_style,
-        saved_alt: saved_alt_cursor_style,
-    } = cursor;
     let crate::control::TerminalColors {
         palette,
-        base: base_palette,
         dec: dec_color,
-        overrides: runtime_colors,
+        ..
     } = colors;
     let crate::metadata::TerminalMetadata {
         title_stack,
         current_title,
-        current_prompt_row,
-        shell_integration_phase,
         ..
     } = metadata;
     let crate::TerminalProtocolState {
-        macros,
-        udks,
         feature_permissions,
-        drcs,
         ..
     } = protocol;
     let crate::TerminalEffects {
         host_bytes: pending_output,
-        resize_request: pending_resize,
-        bell: bell_pending,
         ..
     } = effects;
     let pending_output = &mut *pending_output;
     let screen = &mut *screen;
-    let mut viewport = screen::screen_viewport(screen, viewport);
+    let viewport = screen::screen_viewport(screen, viewport);
     let preserve_top_origin_scrollback = !*on_alt_screen && !screen::page_memory_active(screen);
 
     trace!("Applying main CSI action: {action:?}");
 
     match action {
-        MainCsiAction::SelfTest { requested_tests } => {
-            let power_up_self_test = requested_tests.is_empty()
-                || requested_tests.contains(&0)
-                || requested_tests.contains(&1);
-            if power_up_self_test {
-                apply_hard_reset_state()
-                    .screen(screen)
-                    .stash(stash)
-                    .on_alt_screen(on_alt_screen)
-                    .modes(modes)
-                    .viewport(&mut viewport)
-                    .kitty_keyboard(kitty_keyboard)
-                    .default_cursor_style(default_cursor_style)
-                    .cursor_style(cursor_style)
-                    .saved_alt_cursor_style(saved_alt_cursor_style)
-                    .current_title(current_title)
-                    .title_stack(title_stack)
-                    .saved_modes(saved_modes)
-                    .current_prompt_row(current_prompt_row)
-                    .shell_integration_phase(shell_integration_phase)
-                    .bell_pending(bell_pending)
-                    .vt52_cursor_addr(vt52_cursor_addr)
-                    .palette(palette)
-                    .base_palette(base_palette)
-                    .dec_color(dec_color)
-                    .runtime_colors(runtime_colors)
-                    .default_status_display(default_status_display)
-                    .macros(macros)
-                    .udks(udks)
-                    .drcs(drcs)
-                    .conformance_level(ConformanceLevel::Level4)
-                    .c1_mode(C1Mode::SevenBit)
-                    .call();
-            }
-        }
+        MainCsiAction::SelfTest { .. } => unreachable!("self-test handled by control state"),
         MainCsiAction::ReportPrimaryDeviceAttrs => {
             let macro_allowed = feature_permissions.macros.allow();
             let udk_allowed = feature_permissions.udks.allow();
@@ -547,42 +493,17 @@ fn apply_main_csi(
                 }
                 DsrParameters::Cpr => {
                     let row = screen::cursor_report_row(screen, &viewport, *on_alt_screen) + 1;
-                    let col = screen.cursor.col + 1;
+                    let col = screen
+                        .cursor
+                        .col
+                        .min(current_row_display_cols(screen, &viewport) - 1)
+                        + 1;
                     conformance::write_csi(
                         pending_output,
                         modes.c1_mode,
                         format_args!("{row};{col}R"),
                     );
                 }
-            }
-        }
-        MainCsiAction::SetPageLines { lines } => {
-            let Some(lines_per_page) = valid_page_lines(lines) else {
-                return;
-            };
-            let rows = viewport.rows.min(lines_per_page);
-            for screen in [&mut *screen, &mut *stash] {
-                screen::activate_page_memory(
-                    screen,
-                    &Viewport {
-                        rows,
-                        cols: viewport.cols,
-                        top: 0,
-                    },
-                    lines_per_page,
-                );
-            }
-            if rows != viewport.rows {
-                let old_cols = viewport.cols;
-                let old_total_rows = viewport.rows + screen::status_line_rows(screen);
-                let new_total_rows = rows + screen::status_line_rows(screen);
-                for screen in [&mut *screen, &mut *stash] {
-                    let old_rows = old_total_rows.saturating_sub(screen::status_line_rows(screen));
-                    let new_rows = screen::fit_status_line(screen, new_total_rows);
-                    screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows);
-                }
-                viewport.rows = rows;
-                *pending_resize = Some((viewport.cols, rows + screen::status_line_rows(screen)));
             }
         }
         MainCsiAction::PushTitle if title_stack.len() < 16 => {
@@ -651,10 +572,24 @@ fn apply_main_csi(
         }
         MainCsiAction::CursorForward { count } => {
             let cols = row_display_cols(screen, &viewport, screen.cursor.row);
-            screen.cursor.col = (screen.cursor.col + count.max(1) as u32).min(cols - 1);
+            let limit = if screen.cursor.col <= screen.right_margin {
+                screen.right_margin.min(cols - 1)
+            } else {
+                cols - 1
+            };
+            screen.cursor.col = (screen.cursor.col + count.max(1) as u32).min(limit);
         }
         MainCsiAction::CursorBackward { count } => {
-            screen.cursor.col = screen.cursor.col.saturating_sub(count.max(1) as u32);
+            let limit = if screen.cursor.col >= screen.left_margin {
+                screen.left_margin
+            } else {
+                0
+            };
+            screen.cursor.col = screen
+                .cursor
+                .col
+                .saturating_sub(count.max(1) as u32)
+                .max(limit);
         }
         MainCsiAction::CursorNextLine { count } => {
             let n = count.max(1) as u32;
@@ -682,6 +617,9 @@ fn apply_main_csi(
             screen.cursor.col = col.min(cols - 1);
         }
         MainCsiAction::EraseInDisplay { mode } => {
+            if mode == 3 && screen::page_memory_active(screen) {
+                return;
+            }
             screen::ensure_cursor_row_exists(screen, &viewport);
             if mode == 22 && preserve_top_origin_scrollback {
                 screen::scroll_full_viewport_up(screen, &viewport, viewport.rows);
@@ -961,12 +899,52 @@ fn apply_main_csi(
     }
 }
 
+fn cancels_pending_wrap(action: &ParsedCsiAction<'_>) -> bool {
+    match action {
+        ParsedCsiAction::Main(action) => matches!(
+            action,
+            MainCsiAction::CursorUp { .. }
+                | MainCsiAction::CursorDown { .. }
+                | MainCsiAction::CursorForward { .. }
+                | MainCsiAction::CursorBackward { .. }
+                | MainCsiAction::CursorNextLine { .. }
+                | MainCsiAction::CursorPreviousLine { .. }
+                | MainCsiAction::CursorPosition { .. }
+                | MainCsiAction::EraseInDisplay { .. }
+                | MainCsiAction::EraseInLine { .. }
+                | MainCsiAction::LinePositionAbsolute { .. }
+                | MainCsiAction::CursorHorizontalAbsolute { .. }
+                | MainCsiAction::CursorForwardRelative { .. }
+                | MainCsiAction::CursorVerticalRelative { .. }
+                | MainCsiAction::InsertLines { .. }
+                | MainCsiAction::DeleteLines { .. }
+                | MainCsiAction::DeleteChars { .. }
+                | MainCsiAction::InsertChars { .. }
+                | MainCsiAction::EraseChars { .. }
+                | MainCsiAction::SetScrollRegion { .. }
+                | MainCsiAction::SetLeftRightMargins { .. }
+                | MainCsiAction::CursorForwardTabulation { .. }
+                | MainCsiAction::CursorBackwardTabulation { .. }
+        ),
+        _ => matches!(
+            action,
+            ParsedCsiAction::SelectiveEraseDisplay { .. }
+                | ParsedCsiAction::SelectiveEraseLine { .. }
+                | ParsedCsiAction::InsertColumns { .. }
+                | ParsedCsiAction::DeleteColumns { .. }
+        ),
+    }
+}
+
 pub(crate) fn csi_apply(
     state: crate::control::ControlState<'_>,
     action: ParsedCsiAction<'_>,
     effects: &mut crate::TerminalEffects,
 ) {
-    clamp_cursor_to_row_width(state.screens.active, state.screens.viewport);
+    if cancels_pending_wrap(&action) {
+        clamp_cursor_to_row_width(state.screens.active, state.screens.viewport);
+        state.screens.active.last_char = None;
+    }
     if let ParsedCsiAction::Main(action) = action {
         apply_main_csi(state, action, effects);
         return;
@@ -977,18 +955,17 @@ pub(crate) fn csi_apply(
         colors,
         modes,
         keyboard: kitty_keyboard,
-        metadata,
         protocol,
         saved_modes,
-        vt52_cursor_addr,
         view_hidden,
+        ..
     } = state;
     let crate::control::ScreenBuffers {
         active: screen,
         stash,
         viewport,
         on_alt_screen,
-        default_status_display,
+        default_status_display: _,
         cell_width,
         cell_height,
     } = screens;
@@ -1001,17 +978,9 @@ pub(crate) fn csi_apply(
         palette,
         base: base_palette,
         dec: dec_color,
-        overrides: runtime_colors,
+        overrides: _,
     } = colors;
-    let crate::metadata::TerminalMetadata {
-        title_stack,
-        current_title,
-        current_prompt_row,
-        shell_integration_phase,
-        ..
-    } = metadata;
     let crate::TerminalProtocolState {
-        macros,
         udks,
         feature_permissions,
         drcs,
@@ -1020,7 +989,6 @@ pub(crate) fn csi_apply(
     let crate::TerminalEffects {
         host_bytes: pending_output,
         resize_request: pending_resize,
-        bell: bell_pending,
         ..
     } = effects;
 
@@ -1067,6 +1035,7 @@ pub(crate) fn csi_apply(
                             screen::resize_screen(s, old_cols, rows, new_cols, rows);
                         }
                         viewport.cols = new_cols;
+                        *pending_resize = Some((new_cols, rows + screen::status_line_rows(screen)));
                         if !modes.decncsm {
                             let view = screen::screen_viewport(screen, viewport);
                             screen::clear_visible(screen, &view);
@@ -1123,6 +1092,15 @@ pub(crate) fn csi_apply(
                     continue;
                 };
                 if let Some(&saved) = saved_modes.get(&mode) {
+                    if matches!(
+                        mode,
+                        mode::PrivateMode::AltScreen
+                            | mode::PrivateMode::AltScreenClear
+                            | mode::PrivateMode::AltScreenSave
+                    ) && saved == *on_alt_screen
+                    {
+                        continue;
+                    }
                     if mode == mode::PrivateMode::VisibilityReporting
                         && saved == modes.visibility_reporting
                     {
@@ -1482,6 +1460,22 @@ pub(crate) fn csi_apply(
                 screen.cursor.row = screen.cursor.row.min(rows.saturating_sub(1));
             }
         }
+        ParsedCsiAction::SetWindowLines { lines } => {
+            if feature_permissions.host_resize
+                && let Some(rows) = valid_page_lines(lines)
+            {
+                if screen::page_memory_active(screen) && rows >= viewport.rows {
+                    for buffer in [&mut *screen, &mut *stash] {
+                        screen::resize_page_memory(buffer, viewport, rows);
+                    }
+                } else if rows != viewport.rows {
+                    let cols = viewport.cols;
+                    let total_rows = rows + screen::configured_status_line_rows(screen);
+                    crate::lifecycle_ops::resize(screen, stash, viewport, cols, total_rows);
+                    *pending_resize = Some((cols, total_rows));
+                }
+            }
+        }
         ParsedCsiAction::SetAttrChangeExtent { extent } => {
             screen.attr_change_extent = extent;
         }
@@ -1579,6 +1573,7 @@ pub(crate) fn csi_apply(
             if modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation() {
                 return;
             }
+            screen::deactivate_page_memory(screen, viewport);
             screen.fg = palette.fg;
             screen.fg_index = crate::color::ColorSource::Default;
             screen.bg = palette.bg;
@@ -1604,14 +1599,9 @@ pub(crate) fn csi_apply(
             screen.attr_change_extent = grid::AttrChangeExtent::Stream;
             screen.app_keypad = false;
             screen.charset = charset::CharsetState::new();
-            let conformance_level = modes.conformance_level;
-            let c1_mode = modes.c1_mode;
-            *modes = TerminalModes::new();
-            modes.conformance_level = conformance_level;
-            modes.c1_mode = c1_mode;
-            *kitty_keyboard = KittyKeyboardState::new();
+            modes.insert_mode = false;
+            modes.declrmm = false;
             *cursor_style = default_cursor_style;
-            *saved_alt_cursor_style = None;
         }
         ParsedCsiAction::ReportUserPreferredSupplementalSet => {
             conformance::write_dcs(
@@ -1620,39 +1610,8 @@ pub(crate) fn csi_apply(
                 format_args!("{}", charset::decaupss_report(screen.upss)),
             );
         }
-        ParsedCsiAction::ResetWithConfirmation { confirmation_param } => {
-            apply_hard_reset_state()
-                .screen(screen)
-                .stash(stash)
-                .viewport(viewport)
-                .on_alt_screen(on_alt_screen)
-                .modes(modes)
-                .kitty_keyboard(kitty_keyboard)
-                .default_cursor_style(default_cursor_style)
-                .cursor_style(cursor_style)
-                .saved_alt_cursor_style(saved_alt_cursor_style)
-                .current_title(current_title)
-                .title_stack(title_stack)
-                .saved_modes(saved_modes)
-                .current_prompt_row(current_prompt_row)
-                .shell_integration_phase(shell_integration_phase)
-                .bell_pending(bell_pending)
-                .vt52_cursor_addr(vt52_cursor_addr)
-                .dec_color(dec_color)
-                .runtime_colors(runtime_colors)
-                .default_status_display(default_status_display)
-                .macros(macros)
-                .udks(udks)
-                .drcs(drcs)
-                .palette(palette)
-                .base_palette(base_palette)
-                .conformance_level(ConformanceLevel::Level4)
-                .c1_mode(C1Mode::SevenBit)
-                .call();
-
-            if let Some(pr) = confirmation_param {
-                conformance::write_csi(pending_output, modes.c1_mode, format_args!("{pr}*q"));
-            }
+        ParsedCsiAction::ResetWithConfirmation { .. } => {
+            unreachable!("reset handled by control state")
         }
         ParsedCsiAction::SetLocalFunctions { params } => {
             if feature_permissions.udks.allow() {

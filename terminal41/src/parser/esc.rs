@@ -1,27 +1,18 @@
 use config41::ColorPalette;
 use smol_str::SmolStr;
 use vte_mode41::C1Mode;
-use vte_mode41::ConformanceLevel;
 
-use crate::CursorStyle;
 use crate::DecColorState;
-use crate::KittyKeyboardState;
 use crate::LineAttr;
 use crate::Screen;
-use crate::ShellIntegrationPhase;
-use crate::StatusDisplayKind;
 use crate::TerminalModes;
 use crate::Viewport;
 use crate::charset;
 use crate::charset::CharacterSet;
 use crate::charset::GraphicSetSlot;
-use crate::dec::r#macro::MacroStore;
-use crate::dec::udk::UdkState;
 use crate::drcs::DrcsStore;
-use crate::mode;
 use crate::parser::ParsedEscAction;
 use crate::parser::Vt52EscAction;
-use crate::parser::apply_hard_reset_state;
 use crate::parser::can_negotiate_c1;
 use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::row_display_cols;
@@ -226,19 +217,18 @@ fn apply_screen_alignment_test(
     viewport: &Viewport,
     palette: &ColorPalette,
 ) {
-    let first_visible = screen
-        .grid
-        .rows
-        .len()
-        .saturating_sub(viewport.rows as usize);
+    let viewport = screen::screen_viewport(screen, viewport);
+    let first_visible = screen.grid.ensure_viewport_rows(&viewport);
+    let end = first_visible + viewport.rows as usize;
     let e_cell = SmolStr::new_inline("E");
     let fg = palette.fg;
     let bg = palette.bg;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
-    for r in first_visible..screen.grid.rows.len() {
-        let row = &mut screen.grid.rows[r];
+    grid::sized::erase_split_at(&mut screen.grid, end);
+    for row in screen.grid.rows.range_mut(first_visible..end) {
         row.clear(fg, bg);
         row.wrapped = false;
+        row.wrap_end = None;
         row.line_attr = LineAttr::Normal;
         for cell in row.cells.iter_mut() {
             *cell = e_cell.clone();
@@ -261,20 +251,13 @@ fn apply_esc_line_attr(
     line_attr: LineAttr,
 ) {
     screen::ensure_cursor_row_exists(screen, viewport);
-    let visible_start = screen
-        .grid
-        .rows
-        .len()
-        .saturating_sub(viewport.rows as usize);
-    let abs_row = visible_start + screen.cursor.row as usize;
+    let abs_row = screen::active_row_index(screen, viewport);
     if line_attr != LineAttr::Normal && abs_row < screen.grid.rows.len() {
         grid::sized::erase_intersecting(&mut screen.grid, abs_row, 0..usize::MAX, false);
     }
     if let Some(row) = screen.grid.rows.get_mut(abs_row) {
         row.line_attr = line_attr;
-        if screen.cursor.row as usize + visible_start == abs_row {
-            clamp_cursor_to_row_width(screen, viewport);
-        }
+        clamp_cursor_to_row_width(screen, viewport);
     }
 }
 
@@ -383,35 +366,22 @@ fn apply_esc_forward_index(
     }
 }
 
-#[bon::builder]
 pub(crate) fn esc_apply(
     action: ParsedEscAction,
     screen: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    on_alt_screen: &mut bool,
+    viewport: &Viewport,
+    on_alt_screen: bool,
     modes: &mut TerminalModes,
-    kitty_keyboard: &mut KittyKeyboardState,
-    default_cursor_style: CursorStyle,
-    cursor_style: &mut CursorStyle,
-    saved_alt_cursor_style: &mut Option<CursorStyle>,
-    current_title: &mut Option<String>,
-    title_stack: &mut Vec<Option<String>>,
-    saved_modes: &mut std::collections::HashMap<mode::PrivateMode, bool>,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    bell_pending: &mut bool,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut crate::RuntimeColorOverrides,
-    default_status_display: &mut StatusDisplayKind,
+    palette: &ColorPalette,
+    dec_color: &DecColorState,
     pending_output: &mut Vec<u8>,
     vt52_cursor_addr: &mut crate::Vt52CursorAddr,
-    macros: &mut MacroStore,
-    udks: &mut UdkState,
-    drcs: &mut DrcsStore,
 ) {
+    if screen.active_display == crate::screen::ActiveDisplay::Status
+        && apply_status_esc(screen, &action)
+    {
+        return;
+    }
     match action {
         ParsedEscAction::Unsupported => {}
         ParsedEscAction::Vt52(action) => {
@@ -448,38 +418,7 @@ pub(crate) fn esc_apply(
         ParsedEscAction::SetDoubleWidthLine => {
             apply_esc_line_attr(screen, viewport, LineAttr::DoubleWidth);
         }
-        ParsedEscAction::HardReset => {
-            let conformance_level = ConformanceLevel::Level4;
-            let c1_mode = C1Mode::SevenBit;
-            apply_hard_reset_state()
-                .screen(screen)
-                .stash(stash)
-                .on_alt_screen(on_alt_screen)
-                .modes(modes)
-                .viewport(viewport)
-                .kitty_keyboard(kitty_keyboard)
-                .default_cursor_style(default_cursor_style)
-                .cursor_style(cursor_style)
-                .saved_alt_cursor_style(saved_alt_cursor_style)
-                .current_title(current_title)
-                .title_stack(title_stack)
-                .saved_modes(saved_modes)
-                .current_prompt_row(current_prompt_row)
-                .shell_integration_phase(shell_integration_phase)
-                .bell_pending(bell_pending)
-                .vt52_cursor_addr(vt52_cursor_addr)
-                .palette(palette)
-                .base_palette(base_palette)
-                .dec_color(dec_color)
-                .runtime_colors(runtime_colors)
-                .default_status_display(default_status_display)
-                .macros(macros)
-                .udks(udks)
-                .drcs(drcs)
-                .conformance_level(conformance_level)
-                .c1_mode(c1_mode)
-                .call();
-        }
+        ParsedEscAction::HardReset => unreachable!("reset handled by control state"),
         ParsedEscAction::SaveCursor => {
             clamp_cursor_to_row_width(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
@@ -498,7 +437,7 @@ pub(crate) fn esc_apply(
             apply_esc_index(
                 screen,
                 &screen_view,
-                !*on_alt_screen && !screen::page_memory_active(screen),
+                !on_alt_screen && !screen::page_memory_active(screen),
             );
         }
         ParsedEscAction::NextLine => {
@@ -507,7 +446,7 @@ pub(crate) fn esc_apply(
             apply_esc_next_line(
                 screen,
                 &screen_view,
-                !*on_alt_screen && !screen::page_memory_active(screen),
+                !on_alt_screen && !screen::page_memory_active(screen),
             );
         }
         ParsedEscAction::SetTabStop => {
@@ -559,6 +498,60 @@ pub(crate) fn esc_apply(
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_forward_index(screen, &screen_view);
         }
+    }
+}
+
+fn apply_status_esc(
+    screen: &mut Screen,
+    action: &ParsedEscAction,
+) -> bool {
+    match action {
+        ParsedEscAction::SetTabStop => {
+            let col = screen
+                .status_line
+                .as_ref()
+                .map_or(0, |status| status.cursor.col);
+            if let Some(stop) = screen.tab_stops.get_mut(col as usize) {
+                *stop = true;
+            }
+            true
+        }
+        ParsedEscAction::SaveCursor
+        | ParsedEscAction::RestoreCursor
+        | ParsedEscAction::Index
+        | ParsedEscAction::NextLine
+        | ParsedEscAction::ReverseIndex
+        | ParsedEscAction::BackIndex
+        | ParsedEscAction::ForwardIndex
+        | ParsedEscAction::ScreenAlignmentTest
+        | ParsedEscAction::SetDoubleHeightTopLine
+        | ParsedEscAction::SetDoubleHeightBottomLine
+        | ParsedEscAction::SetDoubleWidthLine
+        | ParsedEscAction::SetSingleWidthLine => {
+            if let Some(status) = screen.status_line.as_mut() {
+                match action {
+                    ParsedEscAction::SaveCursor => status.saved_cursor = Some(status.cursor),
+                    ParsedEscAction::RestoreCursor => {
+                        if let Some(cursor) = status.saved_cursor {
+                            status.cursor = cursor;
+                            status.cursor.col = cursor.col.min(status.row.len().saturating_sub(1));
+                        }
+                    }
+                    ParsedEscAction::NextLine => status.cursor.col = 0,
+                    ParsedEscAction::BackIndex => {
+                        status.cursor.col = status.cursor.col.saturating_sub(1)
+                    }
+                    ParsedEscAction::ForwardIndex => {
+                        status.cursor.col =
+                            (status.cursor.col + 1).min(status.row.len().saturating_sub(1))
+                    }
+                    _ => {}
+                }
+                status.last_char = None;
+            }
+            true
+        }
+        _ => false,
     }
 }
 #[cfg(test)]

@@ -22,6 +22,14 @@ impl HistoryEntry {
 pub(super) struct EditorHistory {
     local: Vec<String>,
     draft: Option<String>,
+    candidates: std::cell::RefCell<Option<CachedHistory>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHistory {
+    external: Vec<HistoryEntry>,
+    entries: std::sync::Arc<[String]>,
+    words: std::sync::Arc<[String]>,
 }
 
 pub(super) fn clear(history: &mut EditorHistory) {
@@ -47,7 +55,7 @@ pub(super) fn previous(
             None => history.draft.take(),
         };
     }
-    let command = commands.into_iter().last()?;
+    let command = commands.last()?.clone();
     history.draft = Some(current_buffer.to_owned());
     Some(command)
 }
@@ -76,6 +84,7 @@ pub(super) fn push(
         return;
     }
     history.local.push(command.to_owned());
+    history.candidates.get_mut().take();
     let max_history = max_history.max(1);
     let excess = history.local.len().saturating_sub(max_history);
     if excess > 0 {
@@ -87,60 +96,71 @@ pub(super) fn command_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
 ) -> Vec<String> {
-    let mut out = Vec::new();
-    for command in commands(history, external).iter().rev() {
-        push_unique(&mut out, command);
-    }
-    out
+    commands(history, external).iter().rev().cloned().collect()
 }
 
 pub(super) fn command_word_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
 ) -> Vec<String> {
-    let mut out = Vec::new();
-    for command in commands(history, external).iter().rev() {
-        if let Some(first_word) = command.split_whitespace().next() {
-            push_unique(&mut out, first_word);
-        }
-    }
-    out
+    ensure_candidates(history, external);
+    history
+        .candidates
+        .borrow()
+        .as_ref()
+        .expect("history cached")
+        .words
+        .to_vec()
 }
 
 fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in external {
-        push_latest(&mut out, &entry.command);
-    }
-    for command in &history.local {
-        push_latest(&mut out, command);
-    }
-    out
+) -> std::sync::Arc<[String]> {
+    ensure_candidates(history, external);
+    history
+        .candidates
+        .borrow()
+        .as_ref()
+        .expect("history cached")
+        .entries
+        .clone()
 }
 
-fn push_latest(
-    out: &mut Vec<String>,
-    command: &str,
+fn ensure_candidates(
+    history: &EditorHistory,
+    external: &[HistoryEntry],
 ) {
-    if command.trim().is_empty() {
+    let mut cache = history.candidates.borrow_mut();
+    if cache
+        .as_ref()
+        .is_some_and(|cache| cache.external == external)
+    {
         return;
     }
-    if let Some(idx) = out.iter().position(|existing| existing == command) {
-        out.remove(idx);
-    }
-    out.push(command.to_owned());
-}
-
-fn push_unique(
-    out: &mut Vec<String>,
-    value: &str,
-) {
-    if !value.is_empty() && !out.iter().any(|existing| existing == value) {
-        out.push(value.to_owned());
-    }
+    let mut seen = std::collections::HashSet::new();
+    let mut entries: Vec<_> = history
+        .local
+        .iter()
+        .rev()
+        .chain(external.iter().rev().map(|entry| &entry.command))
+        .filter(|command| !command.trim().is_empty() && seen.insert(command.as_str()))
+        .cloned()
+        .collect();
+    entries.reverse();
+    seen.clear();
+    let words = entries
+        .iter()
+        .rev()
+        .filter_map(|command| command.split_whitespace().next())
+        .filter(|word| seen.insert(word))
+        .map(str::to_owned)
+        .collect();
+    *cache = Some(CachedHistory {
+        external: external.to_vec(),
+        entries: entries.into(),
+        words,
+    });
 }
 
 #[cfg(test)]

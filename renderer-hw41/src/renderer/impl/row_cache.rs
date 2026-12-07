@@ -157,9 +157,49 @@ pub(super) fn blank_cached_row(
 }
 
 pub(super) fn cached_rows_match_snapshot_shape(
-    rows: &[RowSnapshot],
+    rows: &[std::sync::Arc<RowSnapshot>],
     snap: &TermSnapshot,
 ) -> bool {
     rows.iter()
         .all(|row| row_paintable_cols(row) == snap.viewport_cols as usize)
+}
+
+pub(super) fn update_cached_row(
+    incoming: &std::sync::Arc<RowSnapshot>,
+    cached: &mut std::sync::Arc<RowSnapshot>,
+    generation: &mut u64,
+    geometry: &mut [Option<CachedRowKey>],
+) {
+    if *generation == incoming.generation
+        && cached.sticky_prompt == incoming.sticky_prompt
+        && (!incoming.sticky_prompt || cached == incoming)
+    {
+        return;
+    }
+    *generation = incoming.generation;
+    cached.clone_from(incoming);
+    invalidate_row_cache_with_neighbors(geometry, incoming.screen_row as usize);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn sticky_prompt_replaces_same_generation_and_can_be_unpinned() {
+        let original = Arc::new(blank_cached_row(0, 2, &ColorPalette::default()));
+        let mut pinned = original.as_ref().clone();
+        pinned.sticky_prompt = true;
+        pinned.cells[0] = smol_str::SmolStr::new_inline("$");
+        let pinned = Arc::new(pinned);
+        let mut cached = original.clone();
+        let mut generation = original.generation;
+        let mut geometry = [None];
+        update_cached_row(&pinned, &mut cached, &mut generation, &mut geometry);
+        assert!(Arc::ptr_eq(&cached, &pinned));
+        update_cached_row(&original, &mut cached, &mut generation, &mut geometry);
+        assert!(Arc::ptr_eq(&cached, &original));
+    }
 }

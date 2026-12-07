@@ -1,4 +1,5 @@
-use clip41::ClipboardKind;
+use std::time::Instant;
+
 use parking_lot::MutexGuard;
 
 use crate::MouseButton;
@@ -119,11 +120,6 @@ pub enum HostInput<'a> {
         /// Paste wrapping behavior.
         mode: PasteMode,
     },
-    /// Paste text from the selected clipboard.
-    PasteFromClipboard {
-        /// Clipboard selection to read from.
-        kind: ClipboardKind,
-    },
 }
 
 /// Apply one host-originated input event to terminal state and collect bytes
@@ -168,13 +164,6 @@ pub fn apply_host_input(
                 text,
             );
         }
-        HostInput::PasteFromClipboard { kind } => io::clipboard::paste_from_clipboard(
-            &mut terminal.clipboard,
-            &mut effects.host_bytes,
-            terminal.modes.c1_mode,
-            terminal.modes.bracketed_paste,
-            kind,
-        ),
     }
 
     effects
@@ -194,39 +183,30 @@ impl Default for ParserFrame {
     }
 }
 
-enum FrameInput<'a> {
-    Borrowed { bytes: &'a [u8], offset: usize },
-    Owned { bytes: Vec<u8>, offset: usize },
-}
-
-impl<'a> FrameInput<'a> {
-    fn remaining(&self) -> &[u8] {
-        match self {
-            Self::Borrowed { bytes, offset } => &bytes[*offset..],
-            Self::Owned { bytes, offset } => &bytes[*offset..],
-        }
-    }
-
-    fn advance(
-        &mut self,
-        amount: usize,
-    ) {
-        match self {
-            Self::Borrowed { offset, .. } | Self::Owned { offset, .. } => *offset += amount,
-        }
-    }
+struct MacroInput {
+    bytes: Vec<u8>,
+    offset: usize,
 }
 
 /// Stateful parser/dispatcher for PTY output bytes.
 pub struct TerminalProcessor {
     frames: Vec<ParserFrame>,
+    macro_inputs: Vec<MacroInput>,
+    remaining_macro_bytes: usize,
+    remaining_macro_invocations: usize,
+    repeat: Option<(bool, u16)>,
+}
+
+pub(crate) struct BatchBudget {
+    pub start: Instant,
+    pub remaining_repeats: u16,
 }
 
 pub(crate) enum TerminalAccess<'a, 'lock> {
     Exclusive(&'a mut Terminal),
     Shared {
         guard: &'a mut MutexGuard<'lock, Terminal>,
-        host_popped_rows: usize,
+        host_popped_rows: [usize; 2],
     },
 }
 
@@ -249,15 +229,32 @@ impl TerminalAccess<'_, '_> {
                 host_popped_rows,
             } => {
                 flush_deferred_palette_rows(guard);
-                let before = guard.active.grid.total_popped;
+                let before = popped_rows(guard);
                 let result = MutexGuard::unlocked(guard, work);
-                *host_popped_rows += guard.active.grid.total_popped.saturating_sub(before);
+                for ((host, before), after) in host_popped_rows
+                    .iter_mut()
+                    .zip(before)
+                    .zip(popped_rows(guard))
+                {
+                    *host += after.saturating_sub(before);
+                }
                 guard.active.defer_palette_rows = true;
                 guard.stash.defer_palette_rows = true;
                 result
             }
         }
     }
+}
+
+fn popped_rows(terminal: &Terminal) -> [usize; 2] {
+    let mut rows = [
+        terminal.active.grid.total_popped,
+        terminal.stash.grid.total_popped,
+    ];
+    if terminal.on_alt_screen {
+        rows.swap(0, 1);
+    }
+    rows
 }
 
 fn flush_deferred_palette_rows(terminal: &mut Terminal) {
@@ -281,6 +278,10 @@ impl TerminalProcessor {
     pub fn new() -> Self {
         Self {
             frames: vec![ParserFrame::default()],
+            macro_inputs: Vec::new(),
+            remaining_macro_bytes: 1024 * 1024,
+            remaining_macro_invocations: 256,
+            repeat: None,
         }
     }
 
@@ -290,31 +291,49 @@ impl TerminalProcessor {
         terminal: &mut Terminal,
         data: &[u8],
     ) -> TerminalEffects {
-        self.process(TerminalAccess::Exclusive(terminal), data)
+        self.process(TerminalAccess::Exclusive(terminal), data, None)
+            .1
     }
 
     pub(crate) fn process(
         &mut self,
         mut access: TerminalAccess<'_, '_>,
         data: &[u8],
-    ) -> TerminalEffects {
+        mut budget: Option<&mut BatchBudget>,
+    ) -> (usize, TerminalEffects) {
         let terminal = access.terminal();
-        let popped_before = terminal.active.grid.total_popped;
+        let mut popped_before = popped_rows(terminal);
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let mut effects = TerminalEffects::default();
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports.
         drain_host_reports(terminal, &mut effects.host_bytes);
-        let mut inputs = vec![FrameInput::Borrowed {
-            bytes: data,
-            offset: 0,
-        }];
-        let mut remaining_macro_bytes = 1024 * 1024;
-        let mut remaining_macro_invocations = 256;
+        let mut root_offset = 0;
         terminal.active.defer_palette_rows = true;
         terminal.stash.defer_palette_rows = true;
 
         loop {
+            if budget.as_ref().is_some_and(|budget| {
+                budget.remaining_repeats == 0
+                    || crate::runtime::terminal_batch_budget_exhausted(budget.start)
+            }) {
+                break;
+            }
+            if let Some((status_line, remaining)) = self.repeat.take() {
+                let count = budget.as_ref().map_or(remaining, |budget| {
+                    remaining.min(256).min(budget.remaining_repeats)
+                });
+                if count > 0 {
+                    apply::apply_repeat_slice(access.terminal(), status_line, count, &mut effects);
+                }
+                if let Some(budget) = &mut budget {
+                    budget.remaining_repeats -= count;
+                }
+                if count < remaining {
+                    self.repeat = Some((status_line, remaining - count));
+                }
+                continue;
+            }
             let terminal = access.terminal();
             let stack_depth = self.frames.len();
             let frame = self.frames.last_mut().expect("parser frame");
@@ -323,9 +342,12 @@ impl TerminalProcessor {
                 hook_limits.macro_storage_bytes = 0;
             }
             frame.dcs.set_limits(hook_limits);
-            let input = inputs.last_mut().expect("frame input");
-            let mut parser = frame.parser.parse(input.remaining());
-            let mut pushed_frame = false;
+            let (bytes, offset) = match self.macro_inputs.last_mut() {
+                Some(input) => (input.bytes.as_slice(), &mut input.offset),
+                None => (data, &mut root_offset),
+            };
+            let mut parser = frame.parser.parse(&bytes[*offset..]);
+            let mut pending = dispatch::PendingApplication::None;
 
             loop {
                 parser
@@ -339,56 +361,59 @@ impl TerminalProcessor {
                         dcs::dispatch_hook(hook, &mut access, &mut effects);
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
-                        match apply::apply(&mut access, action, &mut effects) {
-                            dispatch::PendingApplication::None => {}
-                            dispatch::PendingApplication::Macro(id) => {
-                                let protocol = &access.terminal().protocol;
-                                if remaining_macro_invocations == 0
-                                    || stack_depth > protocol.limits.macro_invocation_depth.min(32)
-                                {
-                                    continue;
-                                }
-                                let Some(bytes) = protocol.macros.get(id) else {
-                                    continue;
-                                };
-                                if bytes.len() > remaining_macro_bytes {
-                                    continue;
-                                }
-                                remaining_macro_invocations -= 1;
-                                remaining_macro_bytes -= bytes.len();
-                                let bytes = bytes.to_owned();
-                                input.advance(parser.tell());
-                                self.frames.push(ParserFrame::default());
-                                inputs.push(FrameInput::Owned { bytes, offset: 0 });
-                                pushed_frame = true;
-                                break;
-                            }
+                        pending = apply::apply(&mut access, action, &mut effects);
+                        if !matches!(pending, dispatch::PendingApplication::None) {
+                            break;
                         }
                     }
                 }
             }
-
-            if pushed_frame {
-                continue;
+            *offset += parser.tell();
+            match pending {
+                dispatch::PendingApplication::Repeat {
+                    status_line,
+                    remaining,
+                } => {
+                    self.repeat = Some((status_line, remaining));
+                }
+                dispatch::PendingApplication::Macro(id) => {
+                    let protocol = &access.terminal().protocol;
+                    if self.remaining_macro_invocations > 0
+                        && stack_depth <= protocol.limits.macro_invocation_depth.min(32)
+                        && let Some(bytes) = protocol.macros.get(id)
+                        && bytes.len() <= self.remaining_macro_bytes
+                    {
+                        self.remaining_macro_invocations -= 1;
+                        self.remaining_macro_bytes -= bytes.len();
+                        self.frames.push(ParserFrame::default());
+                        self.macro_inputs.push(MacroInput {
+                            bytes: bytes.to_owned(),
+                            offset: 0,
+                        });
+                    }
+                }
+                dispatch::PendingApplication::None if stack_depth == 1 => break,
+                dispatch::PendingApplication::None => {
+                    self.frames.pop();
+                    self.macro_inputs.pop();
+                }
             }
-
-            if stack_depth == 1 {
-                break;
-            }
-
-            self.frames.pop();
-            inputs.pop();
         }
-
-        let popped_before = match &access {
-            TerminalAccess::Shared {
-                host_popped_rows, ..
-            } => popped_before.saturating_add(*host_popped_rows),
-            TerminalAccess::Exclusive(_) => popped_before,
-        };
+        if root_offset == data.len() && !self.has_pending_work() {
+            self.remaining_macro_bytes = 1024 * 1024;
+            self.remaining_macro_invocations = 256;
+        }
+        if let TerminalAccess::Shared {
+            host_popped_rows, ..
+        } = &access
+        {
+            for (before, host) in popped_before.iter_mut().zip(host_popped_rows) {
+                *before = before.saturating_add(*host);
+            }
+        }
         let terminal = access.terminal();
         flush_deferred_palette_rows(terminal);
-        terminal.track_scroll(popped_before);
+        terminal.track_buffer_scroll(popped_before);
         // A VT command can change the text area even if the host cannot
         // honor the accompanying window-size request.
         if viewport_before != (terminal.viewport.cols, terminal.viewport.rows)
@@ -396,6 +421,10 @@ impl TerminalProcessor {
         {
             size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
         }
-        effects
+        (root_offset, effects)
+    }
+
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.repeat.is_some() || !self.macro_inputs.is_empty()
     }
 }

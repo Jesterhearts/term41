@@ -23,7 +23,7 @@ where
             Ok(None)
         }
         Err(e) => {
-            warn!("failed to parse char in config: {e}");
+            warn!("failed to parse text in config: {e}");
             Ok(None)
         }
     }
@@ -84,7 +84,7 @@ where
     match Option::<usize>::deserialize(deserializer) {
         Ok(opt) => Ok(opt),
         Err(e) => {
-            warn!("failed to parse byte/depth limit in config: {e}");
+            warn!("failed to parse non-negative integer in config: {e}");
             Ok(None)
         }
     }
@@ -275,24 +275,22 @@ where
     }
 }
 
-pub(crate) fn u32_opt_clamp_1_16<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+pub(crate) fn bool_opt<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    match Option::<u32>::deserialize(deserializer) {
-        Ok(opt) => {
-            if let Some(v) = opt {
-                if !(1..=16).contains(&v) {
-                    warn!("integer value {v} out of range [1, 16]; clamping");
-                }
-                Ok(Some(v.clamp(1, 16)))
-            } else {
-                Ok(None)
-            }
-        }
+    match Option::<bool>::deserialize(deserializer) {
+        Ok(value) => Ok(value),
         Err(e) => {
-            warn!("failed to parse integer in config: {e}");
+            warn!("failed to parse boolean in config: {e}");
             Ok(None)
         }
     }
+}
+
+pub(crate) fn bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool_opt(deserializer).map(Option::unwrap_or_default)
 }

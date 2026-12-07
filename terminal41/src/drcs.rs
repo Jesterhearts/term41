@@ -48,7 +48,7 @@ pub struct DrcsStore {
     buffers: Vec<Option<Buffer>>,
     next_serial: u64,
     total_storage_bytes: usize,
-    render_glyphs: DrcsGlyphMap,
+    render_glyphs: std::sync::OnceLock<DrcsGlyphMap>,
 }
 
 impl Default for DrcsStore {
@@ -57,7 +57,7 @@ impl Default for DrcsStore {
             buffers: vec![None; MAX_DRCS_BUFFERS],
             next_serial: 1,
             total_storage_bytes: 0,
-            render_glyphs: Arc::new(HashMap::new()),
+            render_glyphs: Default::default(),
         }
     }
 }
@@ -66,11 +66,13 @@ impl DrcsStore {
     pub fn clear(&mut self) {
         self.buffers.fill(None);
         self.total_storage_bytes = 0;
-        self.render_glyphs = Arc::new(HashMap::new());
+        self.render_glyphs.take();
     }
 
     pub fn render_glyphs(&self) -> DrcsGlyphMap {
-        self.render_glyphs.clone()
+        self.render_glyphs
+            .get_or_init(|| self.build_render_glyphs())
+            .clone()
     }
 
     pub fn designation_for_buffer(
@@ -210,10 +212,10 @@ impl DrcsStore {
         buffer.serial = self.next_serial;
         self.next_serial += 1;
         self.buffers[buffer_idx] = Some(buffer);
-        self.rebuild_render_glyphs();
+        self.render_glyphs.take();
     }
 
-    fn rebuild_render_glyphs(&mut self) {
+    fn build_render_glyphs(&self) -> DrcsGlyphMap {
         let mut glyphs = HashMap::new();
         for (buffer_idx, buffer) in self.buffers.iter().enumerate() {
             let Some(buffer) = buffer else {
@@ -240,7 +242,7 @@ impl DrcsStore {
                 }
             }
         }
-        self.render_glyphs = Arc::new(glyphs);
+        Arc::new(glyphs)
     }
 }
 

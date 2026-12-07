@@ -71,18 +71,27 @@ pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
     let join_handle = thread::Builder::new()
         .name("history-writer".into())
         .spawn(move || {
-            let store = match history41::open(&path) {
-                Ok(store) => Some(store),
-                Err(error) => {
-                    warn!(
-                        "persistent command history: failed to open {}: {error}",
-                        path.display()
-                    );
-                    None
-                }
-            };
+            let mut store = None;
+            let mut retry_at = std::time::Instant::now();
             while let Ok(job) = rx.recv() {
-                job(store.as_ref());
+                if store.is_none() && std::time::Instant::now() >= retry_at {
+                    match history41::open_recovering(&path) {
+                        Ok(opened) => store = Some(opened),
+                        Err(error) => {
+                            warn!(
+                                "persistent command history: failed to open {}: {error}",
+                                path.display()
+                            );
+                            retry_at =
+                                std::time::Instant::now() + std::time::Duration::from_secs(1);
+                        }
+                    }
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(store.as_ref())))
+                    .is_err()
+                {
+                    error!("A persistent history operation stopped unexpectedly");
+                }
             }
         })
         .map_err(|error| {

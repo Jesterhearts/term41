@@ -80,7 +80,13 @@ pub(crate) fn rasterize_glyph(
         debug!("rasterized COLR glyph {glyph_index} for cell span {cells_wide}");
         return position_color_bitmap(glyph, font_system.ascent);
     }
-    if let Some(glyph) = svg::rasterize_svg(&font, glyph_index, target_w, font_system.cell_height) {
+    if let Some(glyph) = svg::rasterize_svg(
+        &font,
+        &loaded.svg_cache,
+        glyph_index,
+        target_w,
+        font_system.cell_height,
+    ) {
         debug!("rasterized SVG glyph {glyph_index} for cell span {cells_wide}");
         return position_color_bitmap(glyph, font_system.ascent);
     }
@@ -305,16 +311,6 @@ fn embolden_contour(
         return;
     }
 
-    // Signed area via the shoelace formula. In screen-space (Y-down) a
-    // positive result means CW winding (inner/hole contour), negative means
-    // CCW (outer contour).
-    let mut area2 = 0.0f32;
-    for i in 0..n {
-        let j = (i + 1) % n;
-        area2 += points[i].0 * points[j].1 - points[j].0 * points[i].1;
-    }
-
-    let sign = if area2 >= 0.0 { -amount } else { amount };
     let max_offset = 2.0 * amount;
 
     let offsets: Vec<(f32, f32)> = (0..n)
@@ -336,7 +332,9 @@ fn embolden_contour(
 
             let (ax, ay) = (n1x + n2x, n1y + n2y);
             let alen = (ax * ax + ay * ay).sqrt().max(1e-6);
-            let offset = (sign / alen).clamp(-max_offset, max_offset);
+            // TrueType outer and inner contours wind in opposite directions.
+            // The same directed normal expands the fill on both boundaries.
+            let offset = (amount / alen).min(max_offset);
             (ax * offset, ay * offset)
         })
         .collect();
@@ -345,6 +343,29 @@ fn embolden_contour(
         points[i].0 += dx;
         points[i].1 += dy;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn emboldening_grows_outer_outline_and_shrinks_hole() {
+    let mut outer = [
+        (0., 0., true),
+        (0., 10., true),
+        (10., 10., true),
+        (10., 0., true),
+    ];
+    let mut hole = [
+        (3., 3., true),
+        (7., 3., true),
+        (7., 7., true),
+        (3., 7., true),
+    ];
+    embolden_contour(&mut outer, 0.4);
+    embolden_contour(&mut hole, 0.4);
+    assert!(outer[0].0 < 0. && outer[0].1 < 0.);
+    assert!(outer[2].0 > 10. && outer[2].1 > 10.);
+    assert!(hole[0].0 > 3. && hole[0].1 > 3.);
+    assert!(hole[2].0 < 7. && hole[2].1 < 7.);
 }
 
 pub(crate) fn append_contour(

@@ -10,6 +10,7 @@ use crate::completion::CompletionDirection;
 use crate::history;
 use crate::syntax::is_operator_char;
 use crate::undo;
+use crate::vim::current_line_range;
 
 pub fn set_cursor(
     editor: &mut CommandEditor,
@@ -63,12 +64,19 @@ pub fn apply_input(
     input: EditorInput,
     settings: &EditorSettings,
 ) -> EditOutcome {
+    if !matches!(&input, EditorInput::Insert(text) if undo::can_group_insert(text))
+        && !matches!(&input, EditorInput::Vim(crate::VimKey::Text(_)))
+    {
+        undo::end_typing_group(editor);
+    }
     match input {
         EditorInput::Insert(text) => {
             if text.is_empty() {
                 return EditOutcome::Ignored;
             }
-            begin_text_edit(editor);
+            undo::begin_insert(editor, &text);
+            completion::clear_completion_state(editor);
+            replace_history_edit_with_draft(editor);
             replace_selection_or_insert(editor, &text);
             EditOutcome::Updated
         }
@@ -117,9 +125,10 @@ pub fn apply_input(
             EditOutcome::Updated
         }
         EditorInput::MoveRight => {
-            if completion::accept_selected_completion(editor)
-                || completion::accept_path_cycle(editor)
-                || completion::accept_displayed_completion(editor, settings)
+            if editor.cursor == editor.buffer.len()
+                && (completion::accept_selected_completion(editor)
+                    || completion::accept_path_cycle(editor)
+                    || completion::accept_displayed_completion(editor, settings))
             {
                 return EditOutcome::Updated;
             }
@@ -149,22 +158,32 @@ pub fn apply_input(
             editor.selection = None;
             EditOutcome::Updated
         }
-        EditorInput::MoveHome => {
-            if editor.cursor == 0 {
+        EditorInput::MoveHome | EditorInput::MoveLineStart => {
+            let start = if input == EditorInput::MoveHome {
+                0
+            } else {
+                current_line_range(&editor.buffer, editor.cursor).0
+            };
+            if editor.cursor == start {
                 EditOutcome::Ignored
             } else {
                 completion::clear_completion_state(editor);
-                editor.cursor = 0;
+                editor.cursor = start;
                 editor.selection = None;
                 EditOutcome::Updated
             }
         }
-        EditorInput::MoveEnd => {
-            if editor.cursor == editor.buffer.len() {
+        EditorInput::MoveEnd | EditorInput::MoveLineEnd => {
+            let end = if input == EditorInput::MoveEnd {
+                editor.buffer.len()
+            } else {
+                current_line_range(&editor.buffer, editor.cursor).1
+            };
+            if editor.cursor == end {
                 EditOutcome::Ignored
             } else {
                 completion::clear_completion_state(editor);
-                editor.cursor = editor.buffer.len();
+                editor.cursor = end;
                 editor.selection = None;
                 EditOutcome::Updated
             }
@@ -205,23 +224,25 @@ pub fn apply_input(
             EditOutcome::Updated
         }
         EditorInput::KillToStart => {
-            if editor.cursor == 0 {
+            let (start, _) = current_line_range(&editor.buffer, editor.cursor);
+            if editor.cursor == start {
                 return EditOutcome::Ignored;
             }
             begin_text_edit(editor);
-            editor.kill_buffer = editor.buffer[..editor.cursor].to_owned();
-            editor.buffer.drain(..editor.cursor);
-            editor.cursor = 0;
+            editor.kill_buffer = editor.buffer[start..editor.cursor].to_owned();
+            editor.buffer.drain(start..editor.cursor);
+            editor.cursor = start;
             editor.selection = None;
             EditOutcome::Updated
         }
         EditorInput::KillToEnd => {
-            if editor.cursor == editor.buffer.len() {
+            let (_, end) = current_line_range(&editor.buffer, editor.cursor);
+            if editor.cursor == end {
                 return EditOutcome::Ignored;
             }
             begin_text_edit(editor);
-            editor.kill_buffer = editor.buffer[editor.cursor..].to_owned();
-            editor.buffer.truncate(editor.cursor);
+            editor.kill_buffer = editor.buffer[editor.cursor..end].to_owned();
+            editor.buffer.drain(editor.cursor..end);
             editor.selection = None;
             EditOutcome::Updated
         }
@@ -297,21 +318,17 @@ fn previous_word_start(
         return None;
     }
 
-    let mut boundary = cursor;
-    while let Some(prev) = previous_grapheme_boundary(text, boundary) {
-        if !is_word_separator(&text[prev..boundary]) {
-            break;
-        }
-        boundary = prev;
-    }
-    while let Some(prev) = previous_grapheme_boundary(text, boundary) {
-        if is_word_separator(&text[prev..boundary]) {
-            break;
-        }
-        boundary = prev;
-    }
-
-    (boundary != cursor).then_some(boundary)
+    let mut graphemes = text[..cursor].grapheme_indices(true).rev().peekable();
+    while graphemes
+        .next_if(|(_, text)| is_word_separator(text))
+        .is_some()
+    {}
+    let boundary = graphemes
+        .take_while(|(_, text)| !is_word_separator(text))
+        .map(|(index, _)| index)
+        .last()
+        .unwrap_or(0);
+    Some(boundary)
 }
 
 fn next_word_end(
@@ -322,21 +339,17 @@ fn next_word_end(
         return None;
     }
 
-    let mut boundary = cursor;
-    while let Some(next) = next_grapheme_boundary(text, boundary) {
-        if !is_word_separator(&text[boundary..next]) {
-            break;
-        }
-        boundary = next;
-    }
-    while let Some(next) = next_grapheme_boundary(text, boundary) {
-        if is_word_separator(&text[boundary..next]) {
-            break;
-        }
-        boundary = next;
-    }
-
-    (boundary != cursor).then_some(boundary)
+    let mut graphemes = text[cursor..].grapheme_indices(true).peekable();
+    while graphemes
+        .next_if(|(_, text)| is_word_separator(text))
+        .is_some()
+    {}
+    let boundary = graphemes
+        .take_while(|(_, text)| !is_word_separator(text))
+        .map(|(index, grapheme)| cursor + index + grapheme.len())
+        .last()
+        .unwrap_or(text.len());
+    Some(boundary)
 }
 
 fn is_word_separator(grapheme: &str) -> bool {

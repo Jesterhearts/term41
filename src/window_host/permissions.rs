@@ -1,3 +1,4 @@
+use std::time::Duration;
 use std::time::Instant;
 
 use super::PermissionDecision;
@@ -12,6 +13,14 @@ use super::stop_selection_drag;
 use super::update_tab_context_menu;
 use crate::renderer::PermissionChoice;
 use crate::renderer::PermissionModal;
+
+pub(crate) fn permission_modal_ready(
+    shown_at: Instant,
+    window: Option<&winit::window::Window>,
+) -> bool {
+    shown_at.elapsed() >= Duration::from_millis(300)
+        && window.is_some_and(winit::window::Window::has_focus)
+}
 
 pub(crate) fn update_permission_modal_view(
     host: &mut WindowHost,
@@ -87,10 +96,10 @@ fn show_permission_modal(
     request: PermissionRequest,
 ) {
     let detail = match &request {
-        PermissionRequest::Clipboard(request) => request.permission_feature(),
+        PermissionRequest::Clipboard(request, _) => request.permission_feature(),
         PermissionRequest::KittyFile(request) => request.permission_feature(),
         PermissionRequest::OpenLink(url) => {
-            let escaped: String = url.chars().flat_map(char::escape_default).collect();
+            let escaped: String = url.chars().flat_map(char::escape_debug).collect();
             format!("Open link in browser\n{escaped}")
         }
     };

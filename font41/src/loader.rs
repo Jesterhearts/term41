@@ -35,6 +35,7 @@ pub(crate) struct LoadedFont {
     pub(crate) is_bold: bool,
     /// True when the face was loaded as an italic/oblique variant.
     pub(crate) is_italic: bool,
+    pub(crate) svg_cache: crate::svg::SvgCache,
 }
 
 pub(crate) fn font_bytes(data: &SharedFontData) -> &[u8] {
@@ -83,7 +84,25 @@ impl LazyFontFace {
         self.loaded
             .get_or_init(|| {
                 let data = shared_font_data_from_source(&self.source)?;
-                load_font(data, self.face_index, self.is_bold, self.is_italic).map(Arc::new)
+                let loaded = load_font(data, self.face_index, self.is_bold, self.is_italic);
+                if loaded.is_none() {
+                    match &self.source {
+                        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                            warn!(
+                                "Skipping font face {} in {}: unsupported font or invalid font \
+                                 data",
+                                self.face_index,
+                                path.display()
+                            );
+                        }
+                        fontdb::Source::Binary(_) => warn!(
+                            "Skipping in-memory font face {}: unsupported font or invalid font \
+                             data",
+                            self.face_index
+                        ),
+                    }
+                }
+                loaded.map(Arc::new)
             })
             .clone()
     }
@@ -104,12 +123,61 @@ pub(crate) struct FontSet {
     pub(crate) families: Vec<FamilyVariants>,
 }
 
-pub(crate) type PendingFonts = Arc<OnceLock<Arc<FontSet>>>;
+#[derive(Default)]
+pub(crate) struct FontLoad {
+    pub(crate) fonts: OnceLock<Arc<FontSet>>,
+    waiters: std::sync::Mutex<Vec<thread::Thread>>,
+}
 
-pub(crate) fn load_fonts(fonts_config: Option<String>) -> Arc<FontSet> {
-    let mut db = fontdb::Database::new();
-    db.load_system_fonts();
+impl FontLoad {
+    pub(crate) fn wake_when_ready(
+        &self,
+        thread: thread::Thread,
+    ) {
+        let mut waiters = self.waiters.lock().expect("font loader waiters");
+        if self.fonts.get().is_some() {
+            thread.unpark();
+        } else {
+            waiters.push(thread);
+        }
+    }
+
+    fn publish(
+        &self,
+        fonts: Arc<FontSet>,
+    ) {
+        let mut waiters = self.waiters.lock().expect("font loader waiters");
+        let _ = self.fonts.set(fonts);
+        for waiter in waiters.drain(..) {
+            waiter.unpark();
+        }
+    }
+}
+
+pub(crate) type PendingFonts = Arc<FontLoad>;
+
+fn load_fonts(
+    fonts_config: Option<String>,
+    rescan: bool,
+) -> Arc<FontSet> {
+    static DATABASE: std::sync::Mutex<Option<Arc<fontdb::Database>>> = std::sync::Mutex::new(None);
+    let db = {
+        let mut cached = DATABASE.lock().expect("system font database");
+        if rescan {
+            *cached = None;
+        }
+        cached
+            .get_or_insert_with(|| {
+                let mut db = fontdb::Database::new();
+                db.load_system_fonts();
+                Arc::new(db)
+            })
+            .clone()
+    };
     let (faces, families) = load_fonts_from_database(&db, fonts_config.as_deref());
+    for face in &faces {
+        face.load();
+    }
     Arc::new(FontSet { faces, families })
 }
 
@@ -205,16 +273,20 @@ fn load_fonts_from_database(
     (fonts, family_variants)
 }
 
-pub(crate) fn start_background_font_load(fonts_config: Option<String>) -> PendingFonts {
-    let pending = Arc::new(OnceLock::new());
+pub(crate) fn start_background_font_load(
+    fonts_config: Option<String>,
+    rescan: bool,
+) -> PendingFonts {
+    let pending = Arc::new(FontLoad::default());
     let output = pending.clone();
     let spawn_result = thread::Builder::new()
         .name("font-loader".into())
         .spawn(move || {
-            let _ = output.set(load_fonts(fonts_config));
+            output.publish(load_fonts(fonts_config, rescan));
         });
     if let Err(err) = spawn_result {
         warn!("failed to start font-loader thread: {err}");
+        pending.publish(Arc::new(FontSet::default()));
     }
     pending
 }
@@ -258,7 +330,6 @@ pub(crate) fn load_font(
     let units_per_em = head.units_per_em() as f32;
     let is_color = color_tables(&rf).any();
     if units_per_em == 0.0 || (!is_color && (rf.glyf().is_err() || rf.loca(None).is_err())) {
-        warn!("Skipping font face {face_index}: unsupported outline tables or invalid scale");
         return None;
     }
     let metrics = font_em_metrics(&rf, head);
@@ -272,6 +343,7 @@ pub(crate) fn load_font(
         is_color,
         is_bold,
         is_italic,
+        svg_cache: Default::default(),
     })
 }
 

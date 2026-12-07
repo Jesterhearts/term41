@@ -37,6 +37,8 @@ use animation::StoredImage;
 pub struct KittyCommand {
     /// `a` - action (default `t`).
     pub action: u8,
+    /// `e` - action whose supported options a feature query asks about.
+    pub feature_query: Option<u8>,
     /// `f` - pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
     /// term41 also accepts JPEG bytes as a compatibility extension).
     pub format: u32,
@@ -104,6 +106,7 @@ impl Default for KittyCommand {
     fn default() -> Self {
         Self {
             action: b't',
+            feature_query: None,
             format: 32,
             transmission: b'd',
             compression: 0,
@@ -201,6 +204,7 @@ fn apply_key(
                 cmd.action = v;
             }
         }
+        b'e' => cmd.feature_query = val.first().copied(),
         b'f' => cmd.format = parse_u32(val),
         b't' => {
             if let Some(&v) = val.first() {
@@ -346,8 +350,11 @@ fn read_file_payload(
     };
 
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
     if !delete {
-        let file = fs::open(path, flags, Mode::empty()).ok()?;
+        let file = open_regular_kitty_file(fs::CWD, path, flags)?;
         return read_ranged_file(File::from(file), cmd, max_bytes);
     }
 
@@ -365,7 +372,7 @@ fn read_file_payload(
         .ok()?;
     }
     let name = path.file_name()?;
-    let file = fs::openat(&parent, name, flags | OFlags::NOFOLLOW, Mode::empty()).ok()?;
+    let file = open_regular_kitty_file(&parent, Path::new(name), flags | OFlags::NOFOLLOW)?;
     let opened = fs::fstat(&file).ok()?;
     let bytes = read_ranged_file(File::from(file), cmd, max_bytes)?;
     let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
@@ -374,6 +381,64 @@ fn read_file_payload(
     }
     fs::unlinkat(&parent, name, AtFlags::empty()).ok()?;
     Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_kitty_file(
+    parent: impl rustix::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::OFlags,
+) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fd::AsRawFd;
+    use rustix::fs::FileType;
+    use rustix::fs::Mode;
+    use rustix::fs::OFlags;
+    use rustix::fs::{
+        self,
+    };
+
+    // O_PATH inspects the inode without opening a potentially special file
+    // for I/O. Reopen that same inode, even if the path changes in between.
+    let flags_for_path = OFlags::PATH | OFlags::CLOEXEC | (flags & OFlags::NOFOLLOW);
+    let metadata = fs::openat(parent, path, flags_for_path, Mode::empty()).ok()?;
+    let stat = fs::fstat(&metadata).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    fs::open(
+        format!("/proc/self/fd/{}", metadata.as_raw_fd()),
+        flags - OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_regular_kitty_file(
+    parent: impl rustix::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::OFlags,
+) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::AtFlags;
+    use rustix::fs::FileType;
+    use rustix::fs::Mode;
+    use rustix::fs::OFlags;
+    use rustix::fs::{
+        self,
+    };
+
+    let stat_flags = if flags.contains(OFlags::NOFOLLOW) {
+        AtFlags::SYMLINK_NOFOLLOW
+    } else {
+        AtFlags::empty()
+    };
+    let before = fs::statat(&parent, path, stat_flags).ok()?;
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    let file = fs::openat(parent, path, flags, Mode::empty()).ok()?;
+    let after = fs::fstat(&file).ok()?;
+    (before.st_dev == after.st_dev && before.st_ino == after.st_ino).then_some(file)
 }
 
 #[cfg(not(unix))]

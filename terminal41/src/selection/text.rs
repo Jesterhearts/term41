@@ -39,17 +39,17 @@ pub fn selection_text(
         }
 
         let (col_start, col_end, trim) = match selection.mode {
-            SelectionMode::Line => (0, row_len_cols - 1, true),
+            SelectionMode::Line => (0, row_len_cols - 1, abs_row == end.row || !row.wrapped),
             _ => {
                 let is_first = abs_row == start.row;
                 let is_last = abs_row == end.row;
                 let cs = if is_first { start.col } else { 0 };
                 let ce = if is_last { end.col } else { row_len_cols - 1 };
-                let trim = !is_last;
+                let trim = !is_last && !row.wrapped;
                 (cs, ce, trim)
             }
         };
-        let col_end = col_end.min(row_len_cols - 1);
+        let col_end = col_end.min(copy_end(row, abs_row < end.row));
         if col_start > col_end {
             if abs_row < end.row && !row.wrapped {
                 out.push('\n');
@@ -90,17 +90,17 @@ fn rendered_selection_text(
         }
 
         let (col_start, col_end, trim) = match selection.mode {
-            SelectionMode::Line => (0, row_len_cols - 1, true),
+            SelectionMode::Line => (0, row_len_cols - 1, abs_row == end.row || !row.wrapped),
             _ => {
                 let is_first = abs_row == start.row;
                 let is_last = abs_row == end.row;
                 let cs = if is_first { start.col } else { 0 };
                 let ce = if is_last { end.col } else { row_len_cols - 1 };
-                let trim = !is_last;
+                let trim = !is_last && !row.wrapped;
                 (cs, ce, trim)
             }
         };
-        let col_end = col_end.min(row_len_cols - 1);
+        let col_end = col_end.min(copy_end(row, abs_row < end.row));
         if col_start <= col_end {
             row.append_text(&mut out, col_start as usize..col_end as usize + 1, trim);
         }
@@ -109,6 +109,18 @@ fn rendered_selection_text(
         }
     }
     Some(out)
+}
+
+fn copy_end(
+    row: &crate::screen::row::Row,
+    continues: bool,
+) -> u32 {
+    let width = if continues && row.wrapped {
+        row.wrap_end.map_or(row.len(), |end| end as u32)
+    } else {
+        row.len()
+    };
+    width.saturating_sub(1)
 }
 
 /// Copy selected text into the requested clipboard selection.

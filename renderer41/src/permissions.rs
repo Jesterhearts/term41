@@ -138,23 +138,15 @@ fn permission_lines(
     feature: &str,
     width: usize,
 ) -> Vec<String> {
-    feature
-        .lines()
-        .flat_map(|line| {
-            line.as_bytes().chunks(width).map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|&byte| {
-                        if byte.is_ascii_graphic() || byte == b' ' {
-                            char::from(byte)
-                        } else {
-                            '?'
-                        }
-                    })
-                    .collect()
-            })
-        })
-        .collect()
+    let mut lines = Vec::new();
+    for line in feature.lines() {
+        let chars: Vec<char> = line
+            .chars()
+            .map(|ch| if ch.is_control() { '?' } else { ch })
+            .collect();
+        lines.extend(chars.chunks(width).map(|chunk| chunk.iter().collect()));
+    }
+    lines
 }
 
 fn point_in_rect(

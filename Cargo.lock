@@ -3560,6 +3560,7 @@ dependencies = [
  "hooks41",
  "libc",
  "log",
+ "parking_lot 0.13.0",
  "portable-pty",
 ]
 
@@ -3906,14 +3907,12 @@ dependencies = [
  "image41",
  "log",
  "palette",
- "png",
  "pollster",
  "renderer41",
  "smol_str 0.3.7",
  "terminal41",
  "tracing",
  "unicode-width",
- "utils41",
  "wgpu",
  "winit",
 ]
@@ -4610,7 +4609,6 @@ dependencies = [
  "open",
  "parking_lot 0.13.0",
  "png",
- "pollster",
  "pty-pipe41",
  "renderer-hw41",
  "renderer-sw41",

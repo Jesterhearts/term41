@@ -2,8 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::CompletionCandidate;
-use super::CompletionMatches;
+use super::CompletionDirection;
 use crate::CommandEditor;
 use crate::EditorSettings;
 use crate::PathCompletionSyntax;
@@ -17,6 +16,7 @@ use crate::shell_words::is_path_separator;
 struct PathCompletionRequest {
     directory: PathBuf,
     entry_prefix: String,
+    typed_entry_prefix: String,
     completed_prefix: String,
     quote: Option<char>,
     escape_character: char,
@@ -55,10 +55,21 @@ impl PathCompletionCycle {
     }
 
     pub(super) fn advance(&mut self) -> bool {
+        self.step(CompletionDirection::Next)
+    }
+
+    pub(super) fn step(
+        &mut self,
+        direction: CompletionDirection,
+    ) -> bool {
         if self.candidates.len() <= 1 {
             return false;
         }
-        self.index = (self.index + 1) % self.candidates.len();
+        let len = self.candidates.len();
+        self.index = match direction {
+            CompletionDirection::Next => (self.index + 1) % len,
+            CompletionDirection::Previous => (self.index + len - 1) % len,
+        };
         true
     }
 }
@@ -81,29 +92,6 @@ pub(super) fn path_completion_offer(
         word,
         candidates,
         index: 0,
-    })
-}
-
-pub(super) fn path_completion_matches(
-    buffer: &str,
-    cursor: usize,
-    settings: &EditorSettings,
-) -> Option<CompletionMatches> {
-    let (word, candidates) = path_completion_word_and_candidates(buffer, cursor, settings)?;
-    let candidates = candidates
-        .into_iter()
-        .filter(|candidate| {
-            candidate.completed_word != word && candidate.completed_word.starts_with(&word)
-        })
-        .map(|candidate| candidate.completed_word)
-        .collect::<Vec<_>>();
-    Some(CompletionMatches {
-        replacement_start: cursor.saturating_sub(word.len()),
-        query: word,
-        candidates: candidates
-            .into_iter()
-            .map(CompletionCandidate::prefix)
-            .collect(),
     })
 }
 
@@ -266,10 +254,16 @@ fn path_completion_request(
     } else {
         raw_path_directory(word)
     };
-    let directory = path_completion_directory(current_dir, decoded_dir)?;
+    let expand_tilde = word.quote.is_none() && raw_dir.starts_with("~/");
+    let directory = path_completion_directory(current_dir, decoded_dir, expand_tilde)?;
+    let typed_entry_prefix = word.raw[raw_dir.len()..].to_owned();
+    if word.quote.is_none() && raw_dir.is_empty() && typed_entry_prefix.starts_with('#') {
+        return None;
+    }
     Some(PathCompletionRequest {
         directory,
         entry_prefix: entry_prefix.to_owned(),
+        typed_entry_prefix,
         completed_prefix: raw_dir.to_owned(),
         quote: word.quote,
         escape_character: word.escape_character,
@@ -326,14 +320,12 @@ fn split_path_completion_word(word: &str) -> (&str, &str) {
 fn path_completion_directory(
     current_dir: &Path,
     typed_dir: &str,
+    expand_tilde: bool,
 ) -> Option<PathBuf> {
     if typed_dir.is_empty() {
         return Some(current_dir.to_owned());
     }
-    if typed_dir == "~/" {
-        return home_dir();
-    }
-    if let Some(rest) = typed_dir.strip_prefix("~/") {
+    if expand_tilde && let Some(rest) = typed_dir.strip_prefix("~/") {
         return home_dir().map(|home| home.join(rest));
     }
     let normalized_dir = typed_dir.replace('\\', "/");
@@ -366,12 +358,18 @@ fn path_completion_candidates(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let is_dir = file_type.is_dir();
+        let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
         let suffix = if is_dir { format!("{name}/") } else { name };
-        let Some(encoded) = encode_path_completion_text(&suffix, request) else {
+        let Some(remainder) = suffix.strip_prefix(&request.entry_prefix) else {
             continue;
         };
-        let completed_word = format!("{}{encoded}", request.completed_prefix);
+        let Some(encoded) = encode_path_completion_text(remainder, request) else {
+            continue;
+        };
+        let completed_word = format!(
+            "{}{}{encoded}",
+            request.completed_prefix, request.typed_entry_prefix
+        );
         candidates.push(PathCompletionCandidate {
             completed_word,
             is_dir,
@@ -397,6 +395,20 @@ fn encode_path_completion_text(
         Some('"') => escape_double_quoted_path_text(text, escape_character),
         Some('\'') if escape_character == '`' => text.replace('\'', "''"),
         Some('\'') => text.replace('\'', "'\\''"),
+        None if escape_character == '\\' => {
+            let mut output = String::new();
+            for ch in text.chars() {
+                if ch == '\n' {
+                    output.push_str("'\n'");
+                } else {
+                    if unquoted_path_char_needs_escape(ch, escape_character) {
+                        output.push(escape_character);
+                    }
+                    output.push(ch);
+                }
+            }
+            output
+        }
         None => escape_unquoted_path_text(text, escape_character),
         Some(_) => text.to_owned(),
     })
@@ -439,7 +451,20 @@ fn unquoted_path_char_needs_escape(
         || is_glob_char(ch)
         || matches!(
             ch,
-            '\'' | '"' | '$' | '`' | '!' | '&' | ';' | '|' | '<' | '>' | '(' | ')'
+            '\'' | '"'
+                | '$'
+                | '`'
+                | '!'
+                | '&'
+                | ';'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '#'
         )
 }
 

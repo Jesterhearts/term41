@@ -47,14 +47,45 @@ pub(super) fn fg_batch_for_page(
 pub(super) fn push_fg_quad(
     geometry: &mut FgGeometry,
     page_index: usize,
-    vertices: [FgVertex; 4],
+    positions: [[f32; 2]; 4],
+    [u0, v0, u1, v1]: [f32; 4],
+    color: u32,
+    is_color: bool,
 ) {
+    let uv = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
+    let vertices: [_; 4] = std::array::from_fn(|index| FgVertex {
+        pos: positions[index],
+        uv: uv[index],
+        color,
+        flags: u32::from(is_color),
+    });
     let batch = fg_batch_for_page(geometry, page_index);
     let fi = batch.vertices.len() as u32;
     batch.vertices.extend_from_slice(&vertices);
     batch
         .indices
         .extend_from_slice(&[fi, fi + 1, fi + 2, fi + 2, fi + 1, fi + 3]);
+}
+
+pub(super) fn push_label_quad(
+    geometry: &mut FgGeometry,
+    slot: crate::renderer::glyph_atlas::GlyphSlot,
+    x: f32,
+    y: f32,
+    color: u32,
+) {
+    let (u, v) = (slot.x(), slot.y());
+    let (width, height) = (slot.width(), slot.height());
+    let right = x + width as f32;
+    let bottom = y + height as f32;
+    push_fg_quad(
+        geometry,
+        slot.page_index,
+        [[x, y], [right, y], [x, bottom], [right, bottom]],
+        [u as f32, v as f32, (u + width) as f32, (v + height) as f32],
+        color,
+        slot.is_color,
+    );
 }
 
 #[derive(Clone, Default)]

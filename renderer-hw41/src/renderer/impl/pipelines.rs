@@ -178,6 +178,7 @@ pub(super) fn build_pipeline_for_format(
                     0 => Float32x2,
                     1 => Float32x2,
                     2 => Float32,
+                    3 => Float32x4,
                 ],
             })],
             compilation_options: Default::default(),

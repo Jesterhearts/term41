@@ -5,7 +5,6 @@ use config41::Config;
 use config41::keybindings::Action;
 use font41::FontSystem;
 use renderer_sw41::StartupPresenter;
-use renderer41::startup_snapshot_path;
 use winit::error::OsError;
 use winit::event::ElementState;
 use winit::event::Ime;
@@ -242,6 +241,28 @@ impl WindowHost {
                     }
                 }
             }
+            WindowMessage::InitialFontMetrics {
+                cell_width,
+                cell_height,
+                gutter,
+            } => {
+                if let Some(initial) = self.metrics.initial_size.take()
+                    && let Some(window) = &self.window
+                    && <(u32, u32)>::from(window.inner_size()) == initial
+                    && !window.is_maximized()
+                    && window.fullscreen().is_none()
+                {
+                    let width = INITIAL_COLS * cell_width
+                        + if gutter {
+                            compute_gutter_width(cell_width)
+                        } else {
+                            0
+                        };
+                    let height = INITIAL_ROWS * cell_height
+                        + renderer41::layout::tab_bar_height(cell_height);
+                    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+                }
+            }
             WindowMessage::OpenInputTab {
                 tab_id,
                 endpoint,
@@ -354,7 +375,6 @@ impl WindowHost {
             scale_factor,
             config.gutter,
             effective_bg_path(config).map(|path| (path, config.background_opacity)),
-            startup_snapshot_path(),
             self.startup.start_time,
         );
         if present_startup_frame(self, window) {
@@ -374,6 +394,13 @@ impl WindowHost {
             }
 
             WindowEvent::Resized(size) => {
+                if self
+                    .metrics
+                    .initial_size
+                    .is_some_and(|initial| initial != size.into())
+                {
+                    self.metrics.initial_size = None;
+                }
                 sync_window_visibility(self);
                 update_hovered_tab_bar_button(&self.render, None);
                 self.metrics.window_size = (size.width, size.height);

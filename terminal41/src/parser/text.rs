@@ -27,8 +27,6 @@ pub(crate) fn execute_with_scrollback_policy(
     newline_mode: bool,
     preserve_top_origin_scrollback: bool,
 ) {
-    clamp_cursor_to_row_width(screen, viewport);
-
     let Ok(byte) = AsciiControlBytes::try_from(byte) else {
         return;
     };
@@ -37,8 +35,10 @@ pub(crate) fn execute_with_scrollback_policy(
         AsciiControlBytes::LineFeed
         | AsciiControlBytes::VerticalTab
         | AsciiControlBytes::FormFeed => {
+            clamp_cursor_to_row_width(screen, viewport);
+            screen.last_char = None;
             if newline_mode {
-                screen.cursor.col = 0;
+                screen.cursor.col = carriage_return_column(screen);
             }
             if screen.cursor.row == screen.scroll_bottom {
                 if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
@@ -60,14 +60,18 @@ pub(crate) fn execute_with_scrollback_policy(
             }
         }
         AsciiControlBytes::CarriageReturn => {
-            screen.cursor.col = 0;
+            screen.cursor.col = carriage_return_column(screen);
+            screen.last_char = None;
         }
         AsciiControlBytes::Backspace => {
+            clamp_cursor_to_row_width(screen, viewport);
             screen.cursor.col = screen.cursor.col.saturating_sub(1);
+            screen.last_char = None;
         }
         AsciiControlBytes::HorizontalTab => {
             let cols = current_row_display_cols(screen, viewport);
             screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);
+            screen.last_char = None;
         }
         AsciiControlBytes::ShiftOut => {
             screen.charset.set_gl(GraphicSetSlot::G1);
@@ -79,6 +83,14 @@ pub(crate) fn execute_with_scrollback_policy(
             *bell_pending = true;
         }
         AsciiControlBytes::Nul => {}
+    }
+}
+
+fn carriage_return_column(screen: &Screen) -> u32 {
+    if screen.cursor.col >= screen.left_margin {
+        screen.left_margin
+    } else {
+        0
     }
 }
 

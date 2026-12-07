@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -151,6 +150,8 @@ pub struct Renderer {
     app_started: Instant,
     device: wgpu::Device,
     device_lost: Arc<AtomicBool>,
+    surface_failed: bool,
+    under_text_images_visible: bool,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -175,6 +176,7 @@ pub struct Renderer {
     /// Currently loaded background image, if any. `None` when the user
     /// hasn't set `background_image` (or the load failed).
     background: Option<Background>,
+    background_load: Option<background::BackgroundLoad>,
 
     bg_alpha: u8,
 
@@ -191,7 +193,7 @@ pub struct Renderer {
     gutter_enabled: bool,
 
     /// Materialized terminal rows reconstructed from dirty row snapshots.
-    terminal_rows: Vec<RowSnapshot>,
+    terminal_rows: Vec<Arc<RowSnapshot>>,
     terminal_row_generations: Vec<u64>,
     terminal_block_y_offset_rows: u32,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
@@ -205,28 +207,43 @@ pub struct Renderer {
 /// renderer that acquired it.
 pub struct AcquiredFrame(wgpu::SurfaceTexture, wgpu::TextureView);
 
+fn surface_size_supported(
+    device: &wgpu::Device,
+    size: PhysicalSize<u32>,
+) -> bool {
+    let limit = device.limits().max_texture_dimension_2d;
+    if size.width.max(size.height) > limit {
+        warn!(
+            "Window size {}x{} exceeds the GPU limit of {limit}",
+            size.width, size.height
+        );
+        return false;
+    }
+    true
+}
+
 pub struct PreparedRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
+    device_lost: Arc<AtomicBool>,
     queue: wgpu::Queue,
     screen_size_buffer: wgpu::Buffer,
     screen_size_bind_group: wgpu::BindGroup,
     screen_size_layout: wgpu::BindGroupLayout,
     bg_image_layout: wgpu::BindGroupLayout,
-    background: Option<Background>,
+    background_load: Option<background::BackgroundLoad>,
     glyph_atlas: GlyphAtlas,
     image_atlas: ImageAtlas,
-    pipelines: HashMap<
-        TextureFormat,
-        (
-            FgPipeline,
-            BgPipeline,
-            ImagePipeline,
-            BgImagePipeline,
-            LayerPipeline,
-        ),
-    >,
+}
+
+#[derive(Clone)]
+struct SharedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    failed: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -287,71 +304,26 @@ async fn load_pipeline_cache(
 use renderer41::frame_state::BELL_FLASH_DURATION;
 
 impl Renderer {
-    pub async fn prepare(
+    pub fn prepare(
         display: OwnedDisplayHandle,
         power_preference: PowerPreference,
         background_image: Option<PathBuf>,
         background_opacity: f32,
-        startup_snapshot_size: (u32, u32),
-        size: PhysicalSize<u32>,
     ) -> Option<PreparedRenderer> {
-        let instance = tracing::debug_span!("create_instance").in_scope(|| {
-            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
-            #[cfg(not(feature = "vulkan"))]
-            {
-                desc.backends = wgpu::Backends::GL;
-            }
-            #[cfg(feature = "vulkan")]
-            {
-                desc.backends = wgpu::Backends::VULKAN;
-            }
+        let SharedGpu {
+            instance,
+            adapter,
+            device,
+            queue,
+            failed: device_lost,
+        } = shared_gpu(display, power_preference)?;
 
-            wgpu::Instance::new(desc)
-        });
-
-        let adapter = {
-            let _s = tracing::debug_span!("request_adapter").entered();
-            instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    compatible_surface: None,
-                    power_preference: match power_preference {
-                        PowerPreference::Auto => wgpu::PowerPreference::None,
-                        PowerPreference::LowPower => wgpu::PowerPreference::LowPower,
-                        PowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
-                    },
-                    ..Default::default()
-                })
-                .await
-                .inspect_err(|err| error!("gpu: no usable graphics adapter: {err}"))
-                .ok()?
-        };
-
-        let (device, queue) = {
-            let _s = tracing::debug_span!("request_device").entered();
-
-            let descriptor = cfg_select! {
-                feature = "vulkan" => wgpu::DeviceDescriptor {
-                    required_features: wgpu::Features::PIPELINE_CACHE,
-                    ..Default::default()
-                },
-                _ => wgpu::DeviceDescriptor::default(),
-            };
-
-            adapter
-                .request_device(&descriptor)
-                .await
-                .inspect_err(|err| error!("gpu: adapter refused a device: {err}"))
-                .ok()?
-        };
-
-        // Screen size uniform (shared by all pipelines).
         let screen_size_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("screen_size"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
         let screen_size_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("screen_size_layout"),
@@ -366,7 +338,6 @@ impl Renderer {
                     count: None,
                 }],
             });
-
         let screen_size_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("screen_size_bg"),
             layout: &screen_size_layout,
@@ -375,66 +346,124 @@ impl Renderer {
                 resource: screen_size_buffer.as_entire_binding(),
             }],
         });
-
         let bg_image_layout = background::bind_group_layout(&device);
-
         let glyph_atlas = GlyphAtlas::new(&device);
         let image_atlas = ImageAtlas::new(&device);
-
-        let mut pipelines = HashMap::new();
-        for format in [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm] {
-            let pipeline_cache = cfg_select! {
-                feature = "vulkan" => {
-                    load_pipeline_cache(&device, &adapter.get_info(), format).await
-                }
-                _ => None,
-            };
-
-            pipelines.insert(
-                format,
-                build_pipeline_for_format(
-                    format,
-                    &device,
-                    pipeline_cache,
-                    &screen_size_layout,
-                    &bg_image_layout,
-                    &glyph_atlas,
-                    &image_atlas,
-                ),
-            );
-        }
-
-        let background = tracing::debug_span!("load_background").in_scope(|| {
-            background_image.and_then(|p| {
-                Background::load(
-                    &device,
-                    &queue,
-                    &bg_image_layout,
-                    p,
-                    background_opacity.clamp(0.0, 1.0),
-                    (size.width.max(1), size.height.max(1)),
-                    startup_snapshot_size,
-                    false,
-                )
-            })
+        let background_load = background_image.and_then(|path| {
+            background::start_load(path, background_opacity.clamp(0.0, 1.0), false)
         });
 
         Some(PreparedRenderer {
             instance,
             adapter,
             device,
+            device_lost,
             queue,
-            pipelines,
             screen_size_buffer,
             screen_size_bind_group,
             screen_size_layout,
             glyph_atlas,
             image_atlas,
             bg_image_layout,
-            background,
+            background_load,
         })
     }
+}
 
+fn shared_gpu(
+    display: OwnedDisplayHandle,
+    preference: PowerPreference,
+) -> Option<SharedGpu> {
+    // The process has one window event loop and can request three adapter
+    // preferences. Serialize initialization so two new windows reuse it.
+    static DEVICES: std::sync::Mutex<Vec<(PowerPreference, SharedGpu)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut devices = DEVICES.lock().expect("GPU initialization lock");
+    devices.retain(|(_, gpu)| !gpu.failed.load(Ordering::Acquire));
+    if let Some((_, gpu)) = devices.iter().find(|(key, _)| *key == preference) {
+        return Some(gpu.clone());
+    }
+    let gpu = pollster::block_on(open_gpu(display, preference))?;
+    devices.push((preference, gpu.clone()));
+    Some(gpu)
+}
+
+async fn open_gpu(
+    display: OwnedDisplayHandle,
+    power_preference: PowerPreference,
+) -> Option<SharedGpu> {
+    let instance = tracing::debug_span!("create_instance").in_scope(|| {
+        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        #[cfg(not(feature = "vulkan"))]
+        {
+            desc.backends = wgpu::Backends::GL;
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            desc.backends = wgpu::Backends::VULKAN;
+        }
+
+        wgpu::Instance::new(desc)
+    });
+
+    let adapter = {
+        let _s = tracing::debug_span!("request_adapter").entered();
+        instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: None,
+                power_preference: match power_preference {
+                    PowerPreference::Auto => wgpu::PowerPreference::None,
+                    PowerPreference::LowPower => wgpu::PowerPreference::LowPower,
+                    PowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
+                },
+                ..Default::default()
+            })
+            .await
+            .inspect_err(|err| error!("gpu: no usable graphics adapter: {err}"))
+            .ok()?
+    };
+
+    let (device, queue) = {
+        let _s = tracing::debug_span!("request_device").entered();
+
+        let descriptor = cfg_select! {
+            feature = "vulkan" => wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::PIPELINE_CACHE,
+                ..Default::default()
+            },
+            _ => wgpu::DeviceDescriptor::default(),
+        };
+
+        adapter
+            .request_device(&descriptor)
+            .await
+            .inspect_err(|err| error!("gpu: adapter refused a device: {err}"))
+            .ok()?
+    };
+    let device_lost = Arc::new(AtomicBool::new(false));
+    let failed = device_lost.clone();
+    device.on_uncaptured_error(Arc::new(move |error| {
+        if !failed.swap(true, Ordering::AcqRel) {
+            error!("GPU rendering error: {error}");
+        }
+    }));
+
+    let failed = device_lost.clone();
+    device.set_device_lost_callback(move |reason, message| {
+        if reason != wgpu::DeviceLostReason::Destroyed && !failed.swap(true, Ordering::AcqRel) {
+            error!("GPU device lost: {message}");
+        }
+    });
+    Some(SharedGpu {
+        instance,
+        adapter,
+        device,
+        queue,
+        failed: device_lost,
+    })
+}
+
+impl Renderer {
     /// Use the same application start time as the software presenter to
     /// keep blink and animation phases consistent after the handoff.
     pub fn from_prepared(
@@ -449,18 +478,21 @@ impl Renderer {
             instance,
             adapter,
             device,
+            device_lost,
             queue,
             screen_size_buffer,
             screen_size_bind_group,
             screen_size_layout,
             glyph_atlas,
             image_atlas,
-            mut pipelines,
             bg_image_layout,
-            background,
+            background_load,
         } = prepared;
 
         let size = window.inner_size();
+        if device_lost.load(Ordering::Acquire) || !surface_size_supported(&device, size) {
+            return None;
+        }
         let surface = tracing::debug_span!("create_surface").in_scope(|| {
             instance
                 .create_surface(window)
@@ -483,8 +515,19 @@ impl Renderer {
             .copied()
             .unwrap_or(surface_caps.formats[0]);
 
-        let transparent = opacity < 1.0;
-        let alpha_mode = if transparent {
+        let has_surface_alpha = surface_caps.alpha_modes.iter().any(|mode| {
+            matches!(
+                mode,
+                wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied
+            )
+        });
+        if opacity < 1.0 && !has_surface_alpha {
+            warn!(
+                "Window transparency is unavailable on this graphics surface; using opaque colors"
+            );
+        }
+        let opacity = if has_surface_alpha { opacity } else { 1.0 };
+        let alpha_mode = if opacity < 1.0 {
             let preferred = [
                 wgpu::CompositeAlphaMode::PreMultiplied,
                 wgpu::CompositeAlphaMode::PostMultiplied,
@@ -524,29 +567,29 @@ impl Renderer {
         };
         surface.configure(&device, &surface_config);
 
+        let pipeline_cache = cfg_select! {
+            feature = "vulkan" => pollster::block_on(load_pipeline_cache(
+                &device,
+                &adapter.get_info(),
+                surface_format,
+            )),
+            _ => None,
+        };
         let (
             FgPipeline(fg_pipeline),
             bg_pipeline,
             ImagePipeline(image_pipeline),
             BgImagePipeline(bg_image_pipeline),
             LayerPipeline(layer_pipeline),
-        ) = if let Some(pipelines) = pipelines.remove(&surface_format) {
-            pipelines
-        } else {
-            warn!(
-                "surface format {:?} wasn't in the prepared pipelines; this should be rare.",
-                surface_format
-            );
-            build_pipeline_for_format(
-                surface_format,
-                &device,
-                None,
-                &screen_size_layout,
-                &bg_image_layout,
-                &glyph_atlas,
-                &image_atlas,
-            )
-        };
+        ) = build_pipeline_for_format(
+            surface_format,
+            &device,
+            pipeline_cache,
+            &screen_size_layout,
+            &bg_image_layout,
+            &glyph_atlas,
+            &image_atlas,
+        );
         let terminal_layer = TerminalLayer::new(
             &device,
             image_atlas.bind_group_layout(),
@@ -559,7 +602,9 @@ impl Renderer {
 
         let mut renderer = Self {
             app_started,
-            device_lost: Arc::new(AtomicBool::new(false)),
+            device_lost,
+            surface_failed: false,
+            under_text_images_visible: false,
             device,
             queue,
             surface,
@@ -574,7 +619,8 @@ impl Renderer {
             glyph_atlas,
             image_atlas,
             bg_image_layout,
-            background,
+            background: None,
+            background_load,
             bg_alpha: (opacity * 255.0) as u8,
             bell_started: None,
             gutter_enabled,
@@ -587,24 +633,6 @@ impl Renderer {
             image_depth,
             uploads: RendererUploads::default(),
         };
-        let lost = renderer.device_lost.clone();
-        let render_thread = std::thread::current();
-        renderer
-            .device
-            .set_device_lost_callback(move |reason, message| {
-                if reason != wgpu::DeviceLostReason::Destroyed {
-                    error!("GPU device lost: {message}");
-                    lost.store(true, Ordering::Release);
-                    render_thread.unpark();
-                }
-            });
-        let logged = AtomicBool::new(false);
-        renderer.device.on_uncaptured_error(Arc::new(move |error| {
-            if !logged.swap(true, Ordering::Relaxed) {
-                error!("GPU rendering error: {error}");
-            }
-        }));
-
         renderer.update_screen_size(size);
         if let Some(background) = renderer.background.as_mut() {
             background.resize(&renderer.queue, (size.width, size.height));
@@ -618,6 +646,10 @@ impl Renderer {
         size: PhysicalSize<u32>,
     ) {
         if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if !surface_size_supported(&self.device, size) {
+            self.surface_failed = true;
             return;
         }
         self.surface_config.width = size.width;
@@ -664,16 +696,24 @@ impl Renderer {
         &mut self,
         path: Option<&std::path::Path>,
         opacity: f32,
-        startup_snapshot_size: (u32, u32),
     ) {
         let opacity = opacity.clamp(0.0, 1.0);
+        if let Some(pending) = self
+            .background_load
+            .as_mut()
+            .filter(|pending| Some(pending.path.as_path()) == path)
+        {
+            pending.dim = opacity;
+            return;
+        }
         if let (Some(path), Some(bg)) = (path, self.background.as_mut())
             && bg.path() == path
         {
+            self.background_load = None;
             bg.set_dim(&self.queue, opacity);
             return;
         }
-        self.load_background(path, opacity, startup_snapshot_size, false);
+        self.load_background(path, opacity, false);
     }
 
     /// Reload the background after replacing the file at the same path.
@@ -681,35 +721,30 @@ impl Renderer {
         &mut self,
         path: Option<&std::path::Path>,
         opacity: f32,
-        startup_snapshot_size: (u32, u32),
     ) {
-        self.load_background(path, opacity, startup_snapshot_size, true);
+        self.load_background(path, opacity, true);
     }
 
     fn load_background(
         &mut self,
         path: Option<&std::path::Path>,
         opacity: f32,
-        startup_snapshot_size: (u32, u32),
         reload: bool,
     ) {
-        let window = (
-            self.surface_config.width.max(1),
-            self.surface_config.height.max(1),
-        );
-        let had_background = self.background.is_some();
-        self.background = path.and_then(|path| {
-            Background::load(
-                &self.device,
-                &self.queue,
-                &self.bg_image_layout,
-                path.to_path_buf(),
-                opacity.clamp(0.0, 1.0),
-                window,
-                startup_snapshot_size,
-                reload,
-            )
+        self.background_load = path.and_then(|path| {
+            background::start_load(path.to_path_buf(), opacity.clamp(0.0, 1.0), reload)
         });
+        if self.background_load.is_none() {
+            self.install_background(None);
+        }
+    }
+
+    fn install_background(
+        &mut self,
+        background: Option<Background>,
+    ) {
+        let had_background = self.background.is_some();
+        self.background = background;
         if had_background != self.background.is_some() {
             self.terminal_layer.needs_full_repaint = true;
             self.row_geometry_cache.clear();
@@ -721,6 +756,31 @@ impl Renderer {
     /// is animated (caller should keep the render loop ticking instead of
     /// blocking on input idleness).
     pub fn advance_background_frame(&mut self) -> bool {
+        if let Some(pending) = &self.background_load {
+            match pending.result.try_recv() {
+                Ok(result) => {
+                    let pending = self.background_load.take().expect("pending background");
+                    let background = result.and_then(|(playback, first)| {
+                        Background::from_loaded(
+                            &self.device,
+                            &self.queue,
+                            &self.bg_image_layout,
+                            pending.path,
+                            pending.dim,
+                            (self.surface_config.width, self.surface_config.height),
+                            playback,
+                            &first,
+                        )
+                    });
+                    self.install_background(background);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.background_load = None;
+                    self.install_background(None);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(bg) = self.background.as_mut() else {
             return false;
         };
@@ -782,7 +842,7 @@ impl Renderer {
                 None
             }
             wgpu::CurrentSurfaceTexture::Lost => {
-                self.device_lost.store(true, Ordering::Release);
+                self.surface_failed = true;
                 std::thread::current().unpark();
                 None
             }
@@ -806,7 +866,7 @@ impl Renderer {
     }
 
     pub fn lost_device_or_surface(&self) -> bool {
-        self.device_lost.load(Ordering::Acquire)
+        self.surface_failed || self.device_lost.load(Ordering::Acquire)
     }
 
     pub fn render(
@@ -846,6 +906,7 @@ impl Renderer {
             frame::build_image_geometry(self, tab_id, visible_images, &layout, true);
         let over_text_image_geometry =
             frame::build_image_geometry(self, tab_id, visible_images, &layout, false);
+        self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
         let geometry = frame::build_render_geometry(
             self,
             font_system,

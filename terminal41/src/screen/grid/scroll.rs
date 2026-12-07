@@ -153,9 +153,7 @@ fn trim_scrollback_to_limit(
 ) {
     let max_rows = viewport.rows as usize + grid.scrollback_limit as usize;
     while max_rows > 0 && grid.rows.len() > max_rows {
-        sized::erase_split_at(grid, 1);
-        grid.rows.pop_front();
-        grid.total_popped += 1;
+        grid.pop_front_row();
     }
 }
 
@@ -295,9 +293,7 @@ pub(crate) fn scroll_left(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
-        sized::prepare_column_shift(grid, abs, 0..cols, n..cols, 0);
-        grid.rows[abs].copy_within(n..cols, 0);
-        clear_range(grid, abs, cols - n..cols);
+        super::edit::shift_row_cells(grid, abs, 0..cols, n..cols, 0);
     }
     shift_anchored_cells_left(
         images,
@@ -325,9 +321,7 @@ pub(crate) fn scroll_right(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
-        sized::prepare_column_shift(grid, abs, 0..cols, 0..cols - n, n);
-        grid.rows[abs].copy_within(0..cols - n, n);
-        clear_range(grid, abs, 0..n);
+        super::edit::shift_row_cells(grid, abs, 0..cols, 0..cols - n, n);
     }
     shift_anchored_cells_right(
         images,
@@ -357,9 +351,7 @@ pub(crate) fn insert_cols(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
-        sized::prepare_column_shift(grid, abs, col..cols, col..cols - n, col + n);
-        grid.rows[abs].copy_within(col..cols - n, col + n);
-        clear_range(grid, abs, col..col + n);
+        super::edit::shift_row_cells(grid, abs, col..cols, col..cols - n, col + n);
     }
     shift_anchored_cells_right(
         images,
@@ -389,9 +381,7 @@ pub(crate) fn delete_cols(
     let first_visible = grid.ensure_viewport_rows(viewport);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
-        sized::prepare_column_shift(grid, abs, col..cols, col + n..cols, col);
-        grid.rows[abs].copy_within(col + n..cols, col);
-        clear_range(grid, abs, cols - n..cols);
+        super::edit::shift_row_cells(grid, abs, col..cols, col + n..cols, col);
     }
     shift_anchored_cells_left(
         images,

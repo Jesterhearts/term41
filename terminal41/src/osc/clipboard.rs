@@ -56,6 +56,7 @@ pub(super) fn parse(
         return None;
     }
     if permissions.write == PermissionPolicy::Ask && (queue_full || pd.len() > 1024 * 1024) {
+        debug!("Clipboard write exceeds the approval queue or payload limit");
         return None;
     }
     let decoded = decode_osc52(pd)?;
@@ -91,14 +92,20 @@ pub(super) fn apply(
                     pending_output,
                 );
             }
-            PermissionPolicy::Ask => crate::effects::push_permission(
-                clipboard_requests,
-                ClipboardRequest::Read {
-                    kind,
-                    response_selector,
-                    c1_mode,
-                },
-            ),
+            PermissionPolicy::Ask => {
+                if clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+                    debug!("Clipboard read approval queue is full");
+                } else {
+                    crate::effects::push_permission(
+                        clipboard_requests,
+                        ClipboardRequest::Read {
+                            kind,
+                            response_selector,
+                            c1_mode,
+                        },
+                    );
+                }
+            }
             PermissionPolicy::Deny => {}
         },
         ClipboardAction::Write { kinds, text } => match clipboard_permissions.write {

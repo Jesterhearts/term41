@@ -101,7 +101,7 @@ pub(super) fn apply_terminal_snapshot_rows(
         || !cached_rows_match_snapshot_shape(&renderer.terminal_rows, snap)
     {
         renderer.terminal_rows = (0..total_rows)
-            .map(|row| blank_cached_row(row as u32, snap.viewport_cols, &snap.palette))
+            .map(|row| blank_cached_row(row as u32, snap.viewport_cols, &snap.palette).into())
             .collect();
         renderer.terminal_row_generations = vec![u64::MAX; total_rows];
         renderer.row_geometry_cache.clear();
@@ -122,7 +122,7 @@ pub(super) fn apply_terminal_snapshot_rows(
             && (row.fg.first() != Some(&snap.palette.fg)
                 || row.bg.first() != Some(&snap.palette.bg))
         {
-            *row = blank_cached_row(idx as u32, snap.viewport_cols, &snap.palette);
+            *row = blank_cached_row(idx as u32, snap.viewport_cols, &snap.palette).into();
             invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, idx);
         }
     }
@@ -131,24 +131,17 @@ pub(super) fn apply_terminal_snapshot_rows(
         let idx = row.screen_row as usize;
         if idx >= renderer.terminal_rows.len() {
             renderer.terminal_rows.resize_with(idx + 1, || {
-                blank_cached_row(0, snap.viewport_cols, &snap.palette)
+                blank_cached_row(idx as u32, snap.viewport_cols, &snap.palette).into()
             });
-            renderer.terminal_rows[idx].screen_row = idx as u32;
             renderer.terminal_row_generations.resize(idx + 1, u64::MAX);
             renderer.row_geometry_cache.resize_with(idx + 1, || None);
         }
-        if renderer
-            .terminal_row_generations
-            .get(idx)
-            .is_some_and(|generation| *generation == row.generation)
-            && renderer.terminal_rows[idx].sticky_prompt == row.sticky_prompt
-            && (!row.sticky_prompt || renderer.terminal_rows[idx] == *row)
-        {
-            continue;
-        }
-        renderer.terminal_rows[idx] = row.clone();
-        renderer.terminal_row_generations[idx] = row.generation;
-        invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, idx);
+        super::row_cache::update_cached_row(
+            row,
+            &mut renderer.terminal_rows[idx],
+            &mut renderer.terminal_row_generations[idx],
+            &mut renderer.row_geometry_cache,
+        );
     }
 }
 
@@ -168,7 +161,7 @@ pub(super) fn apply_terminal_snapshot_status_row(
     };
     if status_row_idx >= renderer.terminal_rows.len() {
         renderer.terminal_rows.resize_with(status_row_idx + 1, || {
-            blank_cached_row(0, snap.viewport_cols, &snap.palette)
+            blank_cached_row(status_row_idx as u32, snap.viewport_cols, &snap.palette).into()
         });
         renderer
             .terminal_row_generations
@@ -177,17 +170,12 @@ pub(super) fn apply_terminal_snapshot_status_row(
             .row_geometry_cache
             .resize_with(status_row_idx + 1, || None);
     }
-    renderer.terminal_rows[status_row_idx].screen_row = status_row_idx as u32;
-    if renderer
-        .terminal_row_generations
-        .get(status_row_idx)
-        .is_some_and(|generation| *generation == row.generation)
-    {
-        return;
-    }
-    renderer.terminal_rows[status_row_idx] = row.clone();
-    renderer.terminal_row_generations[status_row_idx] = row.generation;
-    invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, status_row_idx);
+    super::row_cache::update_cached_row(
+        row,
+        &mut renderer.terminal_rows[status_row_idx],
+        &mut renderer.terminal_row_generations[status_row_idx],
+        &mut renderer.row_geometry_cache,
+    );
 }
 
 pub(super) fn frame_layout(
@@ -330,7 +318,7 @@ pub(super) fn build_render_geometry(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
-    rows: &[RowSnapshot],
+    rows: &[Arc<RowSnapshot>],
     tabs: &[TabBarEntry],
     new_tab_text: SmolStr,
     controls: &WindowControls,
@@ -646,18 +634,6 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(modal) = permission_modal {
-        render_overlay(
-            renderer,
-            font_system,
-            renderer41::overlay::permission_modal(modal, &chrome_layout, &card_style, surface_size),
-            &chrome_layout,
-            &mut geometry.overlay_bg_vertices,
-            &mut geometry.overlay_bg_indices,
-            &mut geometry.overlay_fg,
-        );
-    }
-
     if let Some(preedit) = preedit
         && !snap.search_active
     {
@@ -702,6 +678,21 @@ pub(super) fn build_render_geometry(
         );
     }
 
+    if let Some(modal) = permission_modal {
+        geometry.top_overlay_bg_vertices.clear();
+        geometry.top_overlay_bg_indices.clear();
+        geometry.top_overlay_fg = Default::default();
+        render_overlay(
+            renderer,
+            font_system,
+            renderer41::overlay::permission_modal(modal, &chrome_layout, &card_style, surface_size),
+            &chrome_layout,
+            &mut geometry.top_overlay_bg_vertices,
+            &mut geometry.top_overlay_bg_indices,
+            &mut geometry.top_overlay_fg,
+        );
+    }
+
     geometry
 }
 
@@ -732,7 +723,7 @@ pub(super) fn row_render_key(
             exit_status: snap_row.exit_status,
             block_separator: snap_row.block_separator,
         },
-        background_present: renderer.background.is_some(),
+        background_present: renderer.background.is_some() || renderer.under_text_images_visible,
         screen_reverse: snap.screen_reverse,
         bg_alpha: renderer.bg_alpha,
         viewport_cols: snap.viewport_cols,
@@ -761,31 +752,21 @@ pub(super) fn append_row_geometry(
     }
     let effective_cell_w =
         layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
+    let show_behind_cells = renderer.background.is_some() || renderer.under_text_images_visible;
     let visible_cols = visible_row_cols(snap, snap_row);
     let mut cell_background_right = None;
 
     for col in 0..visible_cols {
         let x = col as f32 * effective_cell_w + layout.gutter_px;
         let block_cursor = cursor_state.block_cursor();
-        let painted = resolve_painted_cell(
-            snap,
-            snap_row,
-            row,
-            col,
-            block_cursor,
-            renderer.background.is_some(),
-        );
+        let painted =
+            resolve_painted_cell(snap, snap_row, row, col, block_cursor, show_behind_cells);
         if let Some(fill_bg) = painted.fill_bg {
             let bg_color = pack_color(&fill_bg, renderer.bg_alpha);
             if col == 0
                 && layout.gutter_px > 0.0
-                && let Some(gutter_bg) = gutter_fill_bg_for_col0(
-                    snap,
-                    snap_row,
-                    row,
-                    block_cursor,
-                    renderer.background.is_some(),
-                )
+                && let Some(gutter_bg) =
+                    gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
             {
                 push_rect(
                     0.0,
@@ -912,7 +893,7 @@ pub(super) fn append_row_geometry(
         geometry,
     );
     cell_background_cutout(
-        renderer.background.is_some(),
+        show_behind_cells,
         renderer.bg_alpha,
         cell_background_right,
         y,
@@ -1009,36 +990,18 @@ pub(super) fn append_row_glyphs(
         };
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
         let fg_color = pack_color(&glyph.fg, 255);
-        let flags: u32 = if slot.is_color { 1 } else { 0 };
         push_fg_quad(
             &mut geometry.fg,
             slot.page_index,
             [
-                FgVertex {
-                    pos: [glyph_x.start + shear_at(glyph_y.start), glyph_y.start],
-                    uv: [atlas_x.start, atlas_y.start],
-                    color: fg_color,
-                    flags,
-                },
-                FgVertex {
-                    pos: [glyph_x.end + shear_at(glyph_y.start), glyph_y.start],
-                    uv: [atlas_x.end, atlas_y.start],
-                    color: fg_color,
-                    flags,
-                },
-                FgVertex {
-                    pos: [glyph_x.start + shear_at(glyph_y.end), glyph_y.end],
-                    uv: [atlas_x.start, atlas_y.end],
-                    color: fg_color,
-                    flags,
-                },
-                FgVertex {
-                    pos: [glyph_x.end + shear_at(glyph_y.end), glyph_y.end],
-                    uv: [atlas_x.end, atlas_y.end],
-                    color: fg_color,
-                    flags,
-                },
+                [glyph_x.start + shear_at(glyph_y.start), glyph_y.start],
+                [glyph_x.end + shear_at(glyph_y.start), glyph_y.start],
+                [glyph_x.start + shear_at(glyph_y.end), glyph_y.end],
+                [glyph_x.end + shear_at(glyph_y.end), glyph_y.end],
             ],
+            [atlas_x.start, atlas_y.start, atlas_x.end, atlas_y.end],
+            fg_color,
+            slot.is_color,
         );
     }
 }

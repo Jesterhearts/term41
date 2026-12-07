@@ -59,16 +59,18 @@ fn display_command_text_at(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    if let Some(command) = untrusted_command_line_at(prompt_abs, command_metas) {
-        return flatten_status_command_text(command);
-    }
     if let Some(prompt) = prompt_ref_for_active_abs(screen, prompt_abs)
         && let Some(command) = command_text_for_prompt(prompt, command_metas, screen)
     {
         return flatten_status_command_text(&command);
     }
-    let command = command_text_at(prompt_abs, command_metas, screen)?;
-    flatten_status_command_text(&command)
+    command_text_at(prompt_abs, command_metas, screen)
+        .as_deref()
+        .and_then(flatten_status_command_text)
+        .or_else(|| {
+            untrusted_command_line_at(prompt_abs, command_metas)
+                .and_then(flatten_status_command_text)
+        })
 }
 
 fn flatten_status_command_text(command: &str) -> Option<String> {
@@ -1143,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn indicator_status_prefers_osc_633_command_metadata() {
+    fn indicator_status_prefers_observed_command_text() {
         let mut term = TestTerm::new(24, 4, 100, 16, 8);
         term.metadata.current_directory = Some(PathBuf::from("/tmp/project"));
         term.process(b"\x1b[1$~");
@@ -1156,7 +1158,7 @@ mod tests {
 
         assert_eq!(
             term.indicator_status_text().as_deref(),
-            Some("/ > tmp > project > cargo test --workspace")
+            Some("/ > tmp > project > screen text")
         );
     }
 

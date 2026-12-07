@@ -1,6 +1,6 @@
 //! VTE parser throughput benchmarks.
 //!
-//! Two built-in corpora:
+//! Two built-in corpora and focused terminal workloads:
 //!
 //! * `parse_ascii_heavy` - mostly printable ASCII with newlines, approximating
 //!   the output of `cat bigfile.txt`.
@@ -121,6 +121,7 @@ fn bench_all(c: &mut Criterion) {
     let mixed = mixed_corpus();
     bench_corpus(c, "mixed", &mixed);
     bench_terminal_corpus(c, "mixed", &mixed);
+    bench_slow_states(c);
 
     if let Some((path, bytes)) = load_external_corpus() {
         eprintln!(
@@ -131,6 +132,43 @@ fn bench_all(c: &mut Criterion) {
         bench_corpus(c, "external", &bytes);
         bench_terminal_corpus(c, "external", &bytes);
     }
+}
+
+fn bench_slow_states(c: &mut Criterion) {
+    let escapes = b"\x1b[31m\x1b[0m".repeat(4096);
+    bench_terminal_corpus(c, "blank_screen", &escapes);
+    bench_terminal_corpus(c, "repeat", &b"x\x1b[4096b".repeat(16));
+    c.bench_function("terminal_process/many_command_blocks", |b| {
+        b.iter_batched_ref(
+            || {
+                let mut terminal = new_terminal();
+                let mut processor = TerminalProcessor::new();
+                let blocks =
+                    b"\x1b]133;A\x07$ \x1b]133;B\x07echo x\r\n\x1b]133;C\x07x\r\n\x1b]133;D;0\x07"
+                        .repeat(300);
+                processor.process_bytes(&mut terminal, &blocks);
+                (processor, terminal)
+            },
+            |(processor, terminal)| {
+                black_box(processor.process_bytes(terminal, black_box(&escapes)));
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    c.bench_function("terminal_process/narrow_full_scrollback", |b| {
+        b.iter_batched_ref(
+            || {
+                let mut terminal = new_terminal();
+                let mut processor = TerminalProcessor::new();
+                let mut line = vec![b'x'; 120];
+                line.extend_from_slice(b"\r\n");
+                processor.process_bytes(&mut terminal, &line.repeat(1100));
+                terminal
+            },
+            |terminal| terminal.resize(black_box(20), 40),
+            BatchSize::PerIteration,
+        );
+    });
 }
 
 criterion_group!(benches, bench_all);

@@ -18,6 +18,10 @@ use std::task::Poll;
 use arboard::Clipboard as ArboardClipboard;
 
 mod worker;
+mod worker_process;
+
+pub use worker_process::configure_platform_worker;
+pub use worker_process::run_platform_worker;
 
 #[macro_use]
 extern crate log;
@@ -37,15 +41,25 @@ pub enum ClipboardRead {
 }
 
 #[derive(Debug)]
-pub struct PendingText(mpsc::Receiver<Result<String, arboard::Error>>);
+pub struct PendingText {
+    receiver: mpsc::Receiver<Result<String, arboard::Error>>,
+    deadline: std::time::Instant,
+}
 
 impl PendingText {
     pub fn poll(&self) -> Poll<Option<String>> {
-        match self.0.try_recv() {
+        if std::time::Instant::now() >= self.deadline {
+            return Poll::Ready(None);
+        }
+        match self.receiver.try_recv() {
             Ok(Ok(text)) => Poll::Ready(Some(text)),
             Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
             Err(mpsc::TryRecvError::Empty) => Poll::Pending,
         }
+    }
+
+    pub fn deadline(&self) -> std::time::Instant {
+        self.deadline
     }
 }
 
@@ -97,8 +111,8 @@ impl Selections {
 impl Clipboard {
     /// Open a handle to the process-wide clipboard.
     ///
-    /// The first call initializes the platform backend. If initialization
-    /// fails, it logs a warning and all handles share an in-memory clipboard.
+    /// The platform worker is initialized on first use. When the platform
+    /// clipboard is unavailable, requests share an in-memory clipboard.
     pub fn new() -> Self {
         static CLIPBOARD: LazyLock<Arc<Backend>> = LazyLock::new(|| match worker::spawn() {
             Ok(worker) => Arc::new(Backend::Real(worker)),
@@ -181,7 +195,10 @@ impl Clipboard {
         match self.backend.as_ref() {
             Backend::Real(worker) => {
                 let receiver = worker::begin_get_text(worker, kind, wake).ok()?;
-                Some(ClipboardRead::Pending(PendingText(receiver)))
+                Some(ClipboardRead::Pending(PendingText {
+                    receiver,
+                    deadline: std::time::Instant::now() + worker::REQUEST_TIMEOUT,
+                }))
             }
             Backend::InMemory(selections) => {
                 let text = selections.lock().unwrap().slot(kind).clone();

@@ -259,7 +259,7 @@ fn parse_rgbi_components(components: &str) -> Option<Srgb<u8>> {
 }
 
 fn parse_hash_color(hex: &str) -> Option<Srgb<u8>> {
-    if !matches!(hex.len(), 3 | 6 | 9 | 12) {
+    if !hex.is_ascii() || !matches!(hex.len(), 3 | 6 | 9 | 12) {
         return None;
     }
     let width = hex.len() / 3;
@@ -375,6 +375,26 @@ mod tests {
         for invalid in ["rgb:/0/0", "rgb:00000/0/0", "#12", "rgbi:2/0/0", "unknown"] {
             assert_eq!(parse_color(invalid), None, "accepted {invalid}");
         }
+    }
+
+    #[test]
+    fn osc_4_requires_ascii_hex() {
+        assert!(parse_palette("0;#１２３".as_bytes()).is_none());
+    }
+
+    #[test]
+    fn osc_10_requires_ascii_hex() {
+        assert!(parse_dynamic("#１２３".as_bytes(), DynamicColorTarget::Foreground).is_none());
+    }
+
+    #[test]
+    fn osc_11_requires_ascii_hex() {
+        assert!(parse_dynamic("#１２３".as_bytes(), DynamicColorTarget::Background).is_none());
+    }
+
+    #[test]
+    fn osc_12_requires_ascii_hex() {
+        assert!(parse_dynamic("#１２３".as_bytes(), DynamicColorTarget::Cursor).is_none());
     }
 
     #[test]

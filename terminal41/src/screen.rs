@@ -111,6 +111,7 @@ pub(crate) struct PrintedCell {
 pub struct StatusLine {
     pub row: Row,
     pub cursor: Cursor,
+    pub(crate) saved_cursor: Option<Cursor>,
     pub fg: Srgb<u8>,
     pub(crate) fg_index: ColorSource,
     pub bg: Srgb<u8>,
@@ -131,6 +132,7 @@ impl StatusLine {
         Self {
             row: Row::new(cols, fg, bg),
             cursor: Cursor::default(),
+            saved_cursor: None,
             fg,
             fg_index: ColorSource::Default,
             bg,
@@ -154,6 +156,7 @@ pub struct Screen {
     /// Completed primary-screen command blocks. The writable active block is
     /// `grid`; alternate screens keep this empty and behave as a single block.
     pub(crate) scrollback_blocks: Vec<CommandBlock>,
+    pub(crate) completed_block_rows: usize,
     pub(crate) archived_kitty_anchors:
         parking_lot::Mutex<Option<crate::lifecycle_ops::ArchivedKittyAnchors>>,
     pub(crate) kitty_placeholder_palette:
@@ -292,6 +295,7 @@ impl Screen {
                 default_bg_source: ColorSource::Default,
             },
             scrollback_blocks: Vec::new(),
+            completed_block_rows: 0,
             archived_kitty_anchors: parking_lot::Mutex::new(None),
             kitty_placeholder_palette: parking_lot::Mutex::new(None),
             rendered_row_base: 0,
@@ -508,6 +512,7 @@ pub(super) fn start_command_block(
         grid: completed,
         images,
     });
+    screen.completed_block_rows += completed_rows + 1;
     *screen.archived_kitty_anchors.get_mut() = None;
     trim_scrollback_blocks(screen, viewport);
     screen.active_command_block_started = true;
@@ -587,6 +592,7 @@ pub(super) fn trim_scrollback_blocks(
         return;
     }
     screen.scrollback_blocks.drain(..evicted_blocks);
+    screen.completed_block_rows -= evicted_rows as usize;
     *screen.archived_kitty_anchors.get_mut() = None;
     screen.rendered_row_base += evicted_rows;
 }
@@ -594,12 +600,7 @@ pub(super) fn trim_scrollback_blocks(
 /// Rows the screen is holding on to: every completed block's rows and
 /// separator, plus the active grid's storage.
 fn retained_storage_rows(screen: &Screen) -> usize {
-    screen
-        .scrollback_blocks
-        .iter()
-        .map(|block| command_block_rendered_rows_len(block) + 1)
-        .sum::<usize>()
-        + screen.grid.rows.len()
+    screen.completed_block_rows + screen.grid.rows.len()
 }
 
 fn active_block_is_unfinished_prompt_or_command(screen: &Screen) -> bool {
@@ -641,16 +642,15 @@ fn reset_active_command_block(
 pub(super) fn clear_command_history_blocks(
     screen: &mut Screen,
     viewport: &Viewport,
-) -> u64 {
+) {
     if page_memory_active(screen) {
-        return 0;
+        return;
     }
-    let removed = rendered_scrollback_len(screen, viewport) as u64;
     screen.scrollback_blocks.clear();
+    screen.completed_block_rows = 0;
     *screen.archived_kitty_anchors.get_mut() = None;
     screen.offset = 0;
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
-    removed
 }
 
 pub(super) fn retain_images(
@@ -667,13 +667,7 @@ pub(crate) fn rendered_rows_len_for_viewport(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
-    let completed_rows = screen
-        .scrollback_blocks
-        .iter()
-        .map(command_block_rendered_rows_len)
-        .map(|rows| rows + 1)
-        .sum::<usize>();
-    completed_rows + active_block_rendered_rows_len_for_viewport(screen, viewport)
+    screen.completed_block_rows + active_block_rendered_rows_len_for_viewport(screen, viewport)
 }
 
 pub(super) fn cursor_viewport_row(
@@ -824,11 +818,7 @@ pub(super) fn local_row_for_document_row(
 /// Rendered rows occupied by the retained completed blocks, separators
 /// included.
 pub(super) fn completed_block_rendered_rows_len(screen: &Screen) -> u64 {
-    screen
-        .scrollback_blocks
-        .iter()
-        .map(|block| command_block_rendered_rows_len(block) as u64 + 1)
-        .sum()
+    screen.completed_block_rows as u64
 }
 
 pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
@@ -1359,6 +1349,11 @@ pub(super) fn resize_screen(
 
     if new_cols != old_cols {
         reflow_command_blocks(&mut screen.scrollback_blocks, new_cols);
+        screen.completed_block_rows = screen
+            .scrollback_blocks
+            .iter()
+            .map(|block| command_block_rendered_rows_len(block) + 1)
+            .sum();
     }
     if page_memory_active(screen) {
         resize_page_grid(screen, old_cols, new_cols, new_rows);
@@ -1438,14 +1433,14 @@ fn resize_scrolling_grid(
     if new_cols != old_cols {
         let anchors = anchor_images(&grid.rows, images);
 
-        let (new_abs, new_col) = self::grid::reflow_cursor(grid, new_cols, cursor_abs, cursor.col);
-        let popped = grid.rows.len().saturating_sub(max_rows);
+        let popped_before = grid.total_popped;
+        let (new_abs, new_col) =
+            self::grid::reflow_cursor(grid, new_cols, cursor_abs, cursor.col, max_rows);
 
         while grid.rows.len() > max_rows {
-            self::grid::sized::erase_split_at(grid, 1);
-            grid.rows.pop_front();
+            grid.pop_front_row();
         }
-        grid.total_popped += popped;
+        let popped = grid.total_popped - popped_before;
 
         restore_images(&grid.rows, &anchors, images);
 
@@ -1468,12 +1463,10 @@ fn resize_scrolling_grid(
         let old_abs = grid.rows.len().saturating_sub(effective_old_rows) + cursor.row as usize;
 
         while grid.rows.len() > max_rows {
-            self::grid::sized::erase_split_at(grid, 1);
-            grid.rows.pop_front();
+            grid.pop_front_row();
         }
 
         let popped = old_len - grid.rows.len();
-        grid.total_popped += popped;
 
         if popped > 0 {
             crate::image::rebase_images_after_front_trim(images, popped);
@@ -2434,6 +2427,7 @@ mod integration_tests {
             id,
             crate::PlacedImage {
                 image,
+                placement_charge: None,
                 name: None,
                 id,
                 kitty_image_id: None,

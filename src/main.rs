@@ -13,6 +13,7 @@ mod session;
 mod window_host;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -91,7 +92,7 @@ where
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let level = *event.metadata().level();
-        if !matches!(level, tracing::Level::WARN | tracing::Level::ERROR) {
+        if !event.metadata().target().eq("term41::user_notification") {
             return;
         }
 
@@ -339,7 +340,44 @@ fn main() -> ExitCode {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(result) = clip41::run_platform_worker(&args) {
+        return result;
+    }
+    if let Some(result) = scripting::run_script_worker(&args) {
+        return result;
+    }
+    let mut args = args.into_iter().peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("--help" | "-h") => {
+            println!(
+                "Usage: term41 [--] [COMMAND [ARG ...]]\n\nOptions:\n  -h, --help     Show this \
+                 help\n  -V, --version  Show the version"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some("--version" | "-V") => {
+            println!("term41 {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some("--") => {
+            args.next();
+        }
+        _ => {}
+    }
+    let command: Vec<_> = args.collect();
+    let command = (!command.is_empty()).then_some(command);
     let start_time = Instant::now();
+    if let Ok(executable) = std::env::current_exe() {
+        clip41::configure_platform_worker(executable);
+    }
+    if let Some(path) = config41::data_dir_path().map(|dir| dir.join("startup_background_.png")) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("Could not remove the old startup background: {error}"),
+        }
+    }
 
     tracing_subscriber::registry()
         .with(
@@ -351,17 +389,20 @@ fn main() -> ExitCode {
         .with(LogToastLayer)
         .init();
 
-    let result = run_launch(start_time);
+    let result = run_launch(start_time, command);
     result.unwrap_or_else(|error| {
         error!("failed to launch term41: {error}");
         ExitCode::FAILURE
     })
 }
 
-fn run_launch(start_time: Instant) -> std::io::Result<ExitCode> {
+fn run_launch(
+    start_time: Instant,
+    command: Option<Vec<OsString>>,
+) -> std::io::Result<ExitCode> {
     let launch = instance::Launch {
         cwd: std::env::current_dir().ok().map(PathBuf::into_os_string),
-        command: parse_command_args(),
+        command,
         environment: std::env::vars_os().collect(),
     };
     let master = match instance::elect(&launch)? {
@@ -420,14 +461,4 @@ fn expand_home_path(argument: &str) -> Option<PathBuf> {
         .strip_prefix("~/")
         .or_else(|| argument.strip_prefix("~\\"))?;
     Some(dirs::home_dir()?.join(rest))
-}
-
-fn parse_command_args() -> Option<Vec<String>> {
-    let mut args = std::env::args();
-    let _argv0 = args.next();
-    let mut rest: Vec<String> = args.collect();
-    if rest.first().map(String::as_str) == Some("--") {
-        rest.remove(0);
-    }
-    if rest.is_empty() { None } else { Some(rest) }
 }

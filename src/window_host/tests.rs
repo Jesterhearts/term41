@@ -386,32 +386,48 @@ mod viewport_reset_tests {
 
 #[cfg(test)]
 mod permission_tests {
+    use winit::keyboard::ModifiersState;
+
     use super::*;
 
     #[test]
     fn permission_keys_accept_y_only() {
         assert_eq!(
-            permission_key_decision(&Key::Character("y".into())),
+            permission_key_decision(&Key::Character("y".into()), ModifiersState::empty()),
             Some(PermissionDecision::Allow)
         );
         assert_eq!(
-            permission_key_decision(&Key::Character("Y".into())),
+            permission_key_decision(&Key::Character("Y".into()), ModifiersState::SHIFT),
             Some(PermissionDecision::Allow)
         );
     }
 
     #[test]
+    fn permission_key_rejects_shortcut_modifiers() {
+        for modifier in [
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+        ] {
+            assert_eq!(
+                permission_key_decision(&Key::Character("y".into()), modifier),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn permission_keys_default_to_no_for_n_enter_and_escape() {
         assert_eq!(
-            permission_key_decision(&Key::Character("n".into())),
+            permission_key_decision(&Key::Character("n".into()), ModifiersState::empty()),
             Some(PermissionDecision::Deny)
         );
         assert_eq!(
-            permission_key_decision(&Key::Named(NamedKey::Enter)),
+            permission_key_decision(&Key::Named(NamedKey::Enter), ModifiersState::empty()),
             Some(PermissionDecision::Deny)
         );
         assert_eq!(
-            permission_key_decision(&Key::Named(NamedKey::Escape)),
+            permission_key_decision(&Key::Named(NamedKey::Escape), ModifiersState::empty()),
             Some(PermissionDecision::Deny)
         );
     }
@@ -557,7 +573,7 @@ mod command_editor_input_tests {
     fn control_keys_map_to_line_editor_inputs() {
         assert_eq!(
             command_editor_input(&Key::Character("a".into()), ModifiersState::CONTROL, false),
-            Some(EditorInput::MoveHome)
+            Some(EditorInput::MoveLineStart)
         );
         assert_eq!(
             command_editor_input(&Key::Character("c".into()), ModifiersState::CONTROL, false),
@@ -569,7 +585,7 @@ mod command_editor_input_tests {
         );
         assert_eq!(
             command_editor_input(&Key::Character("e".into()), ModifiersState::CONTROL, false),
-            Some(EditorInput::MoveEnd)
+            Some(EditorInput::MoveLineEnd)
         );
         assert_eq!(
             command_editor_input(&Key::Character("k".into()), ModifiersState::CONTROL, false),

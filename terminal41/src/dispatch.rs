@@ -12,19 +12,15 @@ use vtepp::Params;
 
 use crate::C1Mode;
 use crate::CommandMeta;
-use crate::CursorStyle;
 use crate::DecColorSpace;
 use crate::DecColorState;
 use crate::FeaturePermissions;
-use crate::KittyKeyboardState;
 use crate::ShellIntegrationPhase;
 use crate::TerminalModes;
 use crate::Vt52CursorAddr;
 use crate::conformance;
 use crate::dec::color::TEXT_COLOR_ASSIGNMENT_CLASS;
 use crate::dec::color::assign_color;
-use crate::dec::r#macro::MacroStore;
-use crate::dec::udk::UdkState;
 use crate::dec_assign_alternate_text_color;
 use crate::dec_select_lookup_table;
 use crate::dynamic_color::RuntimeColorOverrides;
@@ -34,7 +30,6 @@ use crate::osc::handle_osc;
 use crate::parser::ParsedCsiAction;
 use crate::parser::ParsedEscAction;
 use crate::parser::csi_parse;
-use crate::parser::esc_apply;
 use crate::parser::esc_parse;
 use crate::parser::execute_status;
 use crate::parser::execute_with_scrollback_policy;
@@ -51,7 +46,6 @@ use crate::report;
 use crate::report_color_table;
 use crate::screen;
 use crate::screen::Screen;
-use crate::screen::StatusDisplayKind;
 use crate::screen::grid::Viewport;
 use crate::screen::hyperlink::HyperlinkRegistry;
 use crate::screen::palette_sync::apply_screen_palette;
@@ -124,6 +118,7 @@ pub(super) enum ApcAction {
 pub(crate) enum PendingApplication {
     None,
     Macro(u16),
+    Repeat { status_line: bool, remaining: u16 },
 }
 
 pub(super) fn classify_action<'action, 'data>(
@@ -280,68 +275,6 @@ pub(super) fn apply_vt52_action(
             col,
             trailing_ascii,
         ),
-    }
-}
-
-pub(super) fn apply_esc_action(
-    action: EscAction,
-    active: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    on_alt_screen: &mut bool,
-    modes: &mut TerminalModes,
-    kitty_keyboard: &mut KittyKeyboardState,
-    default_cursor_style: CursorStyle,
-    cursor_style: &mut CursorStyle,
-    saved_alt_cursor_style: &mut Option<CursorStyle>,
-    current_title: &mut Option<String>,
-    title_stack: &mut Vec<Option<String>>,
-    saved_modes: &mut HashMap<crate::mode::PrivateMode, bool>,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    bell_pending: &mut bool,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut RuntimeColorOverrides,
-    default_status_display: &mut StatusDisplayKind,
-    pending_output: &mut Vec<u8>,
-    vt52_cursor_addr: &mut Vt52CursorAddr,
-    macros: &mut MacroStore,
-    udks: &mut UdkState,
-    drcs: &mut crate::drcs::DrcsStore,
-) {
-    match action {
-        EscAction::Parsed(action) => {
-            esc_apply()
-                .action(action)
-                .screen(active)
-                .stash(stash)
-                .viewport(viewport)
-                .on_alt_screen(on_alt_screen)
-                .modes(modes)
-                .kitty_keyboard(kitty_keyboard)
-                .default_cursor_style(default_cursor_style)
-                .cursor_style(cursor_style)
-                .saved_alt_cursor_style(saved_alt_cursor_style)
-                .current_title(current_title)
-                .title_stack(title_stack)
-                .saved_modes(saved_modes)
-                .current_prompt_row(current_prompt_row)
-                .shell_integration_phase(shell_integration_phase)
-                .bell_pending(bell_pending)
-                .palette(palette)
-                .base_palette(base_palette)
-                .dec_color(dec_color)
-                .runtime_colors(runtime_colors)
-                .default_status_display(default_status_display)
-                .pending_output(pending_output)
-                .vt52_cursor_addr(vt52_cursor_addr)
-                .macros(macros)
-                .udks(udks)
-                .drcs(drcs)
-                .call();
-        }
     }
 }
 

@@ -65,6 +65,7 @@ pub struct ShellIntegrationConfig {
 #[derive(Deserialize, Default)]
 pub(crate) struct ShellIntegrationSettings {
     /// Install ephemeral shell hooks in spawned default shells.
+    #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     hooks: Option<bool>,
 }

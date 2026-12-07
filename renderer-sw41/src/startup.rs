@@ -113,7 +113,7 @@ struct PresentedTerminal {
 #[derive(Default)]
 struct TerminalFrameCache {
     presented: Option<PresentedTerminal>,
-    rows: Vec<RowSnapshot>,
+    rows: Vec<Arc<RowSnapshot>>,
     row_generations: Vec<u64>,
 }
 
@@ -140,7 +140,6 @@ impl StartupPresenter {
         scale_factor: f64,
         gutter_enabled: bool,
         live_background: Option<(PathBuf, f32)>,
-        startup_snapshot: Option<PathBuf>,
         app_started: Instant,
     ) -> Option<Self> {
         let context = match Context::new(window.clone()) {
@@ -171,20 +170,7 @@ impl StartupPresenter {
             drcs_glyphs: None,
             gutter_enabled,
             background: live_background
-                .and_then(|(path, dim)| {
-                    let playback = BackgroundPlayback::subscribe(&path)?;
-                    Some(CachedBackground {
-                        path,
-                        playback,
-                        frame: None,
-                        dim: dim.clamp(0.0, 1.0),
-                    })
-                })
-                .or_else(|| {
-                    startup_snapshot
-                        .filter(|path| path.is_file())
-                        .and_then(|path| load_cached_background(path, 1.0, false))
-                }),
+                .and_then(|(path, dim)| load_cached_background(path, dim.clamp(0.0, 1.0), false)),
             bell_started: None,
             first_frame: true,
             terminal: TerminalFrameCache::default(),
@@ -344,7 +330,8 @@ impl StartupPresenter {
         let has_background = self
             .background
             .as_ref()
-            .is_some_and(|bg| bg.frame.is_some());
+            .is_some_and(|bg| bg.frame.is_some())
+            || !under_text.is_empty();
         let tab_tooltip = paint_tab_bar(
             &mut self.font_system,
             &frame.snap,
@@ -576,8 +563,8 @@ impl StartupPresenter {
         {
             overlay_painter.paint(tooltip, &layout);
         }
-        overlay_painter.paint_top(overlays, &chrome_layout, &frame.snap.palette);
         if gutter_w > 0
+            && overlays.permission_modal.is_none()
             && let Some(popup) = gutter_popup
         {
             paint_gutter_popup(
@@ -593,7 +580,9 @@ impl StartupPresenter {
                 tab_bar_h,
             );
         }
-        if let Some(menu) = tab_context_menu {
+        if let Some(menu) = tab_context_menu
+            && overlays.permission_modal.is_none()
+        {
             paint_tab_context_menu(
                 &mut self.font_system,
                 &frame.snap,
@@ -606,6 +595,14 @@ impl StartupPresenter {
                 tab_bar_h,
             );
         }
+        overlays::OverlayPainter {
+            font_system: &mut self.font_system,
+            glyph_cache: &mut self.glyph_cache,
+            buffer: buffer.as_mut(),
+            width,
+            height,
+        }
+        .paint_top(overlays, &chrome_layout, &frame.snap.palette);
 
         if let Err(err) = buffer.present() {
             warn!("startup presenter: present failed: {err}");
@@ -707,7 +704,7 @@ impl TerminalFrameCache {
         let total_rows = startup_cached_row_count(snap);
         if snap.reset_cached_rows || self.rows.len() != total_rows {
             self.rows = (0..total_rows)
-                .map(|row| blank_startup_row(row as u32, snap.viewport_cols, &snap.palette))
+                .map(|row| blank_startup_row(row as u32, snap.viewport_cols, &snap.palette).into())
                 .collect();
             self.row_generations = vec![u64::MAX; total_rows];
         }
@@ -717,7 +714,7 @@ impl TerminalFrameCache {
                 && (row.fg.first() != Some(&snap.palette.fg)
                     || row.bg.first() != Some(&snap.palette.bg))
             {
-                *row = blank_startup_row(idx as u32, snap.viewport_cols, &snap.palette);
+                *row = blank_startup_row(idx as u32, snap.viewport_cols, &snap.palette).into();
             }
         }
 
@@ -725,9 +722,8 @@ impl TerminalFrameCache {
             let idx = row.screen_row as usize;
             if idx >= self.rows.len() {
                 self.rows.resize_with(idx + 1, || {
-                    blank_startup_row(0, snap.viewport_cols, &snap.palette)
+                    blank_startup_row(idx as u32, snap.viewport_cols, &snap.palette).into()
                 });
-                self.rows[idx].screen_row = idx as u32;
                 self.row_generations.resize(idx + 1, u64::MAX);
             }
             if self
@@ -1855,8 +1851,9 @@ mod tests {
     #[test]
     fn resize_with_same_column_count_paints_the_extra_pixel() {
         let mut snap = test_snapshot(2, 1, &[0]);
-        snap.rows[0].bg[0] = Srgb::new(255, 0, 0);
-        snap.rows[0].bg[1] = Srgb::new(0, 0, 255);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.bg[0] = Srgb::new(255, 0, 0);
+        row.bg[1] = Srgb::new(0, 0, 255);
         for width in [8, 9, 10, 11] {
             let mut buffer = vec![0; width];
             paint_row_backgrounds(
@@ -2099,7 +2096,7 @@ mod tests {
 
         snap.status_line_row = Some(24);
         snap.total_rows = 25;
-        snap.rows.push(test_row(24, 80, &snap.palette));
+        snap.rows.push(test_row(24, 80, &snap.palette).into());
 
         assert_eq!(startup_cached_row_count(&snap), 25);
     }
@@ -2130,8 +2127,8 @@ mod tests {
         snap.total_rows = 3;
         snap.status_line_row = Some(2);
         snap.cursor = Some((1, 0));
-        snap.rows[1].cells[0] = SmolStr::new_inline("A");
-        let mut sticky = snap.rows[0].clone();
+        Arc::make_mut(&mut snap.rows[1]).cells[0] = SmolStr::new_inline("A");
+        let mut sticky = snap.rows[0].as_ref().clone();
         sticky.sticky_prompt = true;
         sticky.cells[0] = SmolStr::new_inline("P");
         let image = VisibleImage {
@@ -2166,10 +2163,12 @@ mod tests {
         snap.reset_cached_rows = false;
         snap.synchronized_update_active = true;
         snap.cursor = Some((1, 1));
-        snap.rows[1].generation += 1;
-        snap.rows[1].cells[0] = SmolStr::new_inline("B");
-        snap.rows[2].generation += 1;
-        snap.rows[2].cells[0] = SmolStr::new_inline("S");
+        let row = Arc::make_mut(&mut snap.rows[1]);
+        row.generation += 1;
+        row.cells[0] = SmolStr::new_inline("B");
+        let row = Arc::make_mut(&mut snap.rows[2]);
+        row.generation += 1;
+        row.cells[0] = SmolStr::new_inline("S");
         sticky.cells[0] = SmolStr::new_inline("Q");
         let (frozen, suspended) = cache.prepare_frame(
             tab,
@@ -2208,7 +2207,7 @@ mod tests {
             rows: row_indices
                 .iter()
                 .copied()
-                .map(|row| test_row(row, cols, &palette))
+                .map(|row| test_row(row, cols, &palette).into())
                 .collect(),
             total_rows: rows,
             viewport_rows: rows,

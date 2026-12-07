@@ -12,12 +12,13 @@ pub(crate) fn ctrl_byte(c: &str) -> Option<u8> {
     match c.as_bytes() {
         [b @ b'a'..=b'z'] => Some(b - b'a' + 1),
         [b @ b'A'..=b'Z'] => Some(b - b'A' + 1),
-        [b'@'] => Some(0x00),
-        [b'['] => Some(0x1B),
-        [b'\\'] => Some(0x1C),
-        [b']'] => Some(0x1D),
-        [b'^'] => Some(0x1E),
-        [b'_'] => Some(0x1F),
+        [b'@' | b' ' | b'2'] => Some(0x00),
+        [b'[' | b'3'] => Some(0x1B),
+        [b'\\' | b'4'] => Some(0x1C),
+        [b']' | b'5'] => Some(0x1D),
+        [b'^' | b'6'] => Some(0x1E),
+        [b'_' | b'-' | b'7' | b'/'] => Some(0x1F),
+        [b'?' | b'8'] => Some(0x7F),
         _ => None,
     }
 }
@@ -313,15 +314,17 @@ fn kitty_encode_named(
         _ => None,
     };
     if let Some(cp) = direct_code {
-        let legacy_reset_key =
-            matches!(named, NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace);
+        let reset_key = matches!(named, NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace);
+        let modified_reset_key = reset_key && mod_bits & !LOCK_MODIFIERS != 0;
         let space_needs_disambiguation =
             named == NamedKey::Space && mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
         let encode = all_as_escape
-            || (!legacy_reset_key
+            || ((!reset_key || modified_reset_key)
                 && ((report_events && !produces_text)
                     || (disambiguate
-                        && (named == NamedKey::Escape || space_needs_disambiguation))));
+                        && (named == NamedKey::Escape
+                            || space_needs_disambiguation
+                            || modified_reset_key))));
         if !encode {
             return None;
         }
@@ -850,6 +853,7 @@ pub(crate) fn legacy_encode_numpad_character(
     physical: PhysicalKey,
     mods: ModifiersState,
     app_keypad: bool,
+    num_lock: bool,
     c1_mode: C1Mode,
 ) -> Option<Vec<u8>> {
     if location != KeyLocation::Numpad || legacy_modifier_param(mods) != 0 {
@@ -861,7 +865,7 @@ pub(crate) fn legacy_encode_numpad_character(
         _ => return None,
     };
 
-    if app_keypad {
+    if app_keypad && !num_lock {
         let ch = match code {
             KeyCode::Numpad0 => 'p',
             KeyCode::Numpad1 => 'q',
@@ -1393,6 +1397,56 @@ mod kitty_encode_tests {
     }
 
     #[test]
+    fn kitty_disambiguates_modified_enter_tab_and_backspace() {
+        for (named, physical, modifiers, expected) in [
+            (
+                NamedKey::Enter,
+                KeyCode::Enter,
+                ModifiersState::SHIFT,
+                b"\x1b[13;2u".as_slice(),
+            ),
+            (
+                NamedKey::Tab,
+                KeyCode::Tab,
+                ModifiersState::CONTROL,
+                b"\x1b[9;5u".as_slice(),
+            ),
+            (
+                NamedKey::Backspace,
+                KeyCode::Backspace,
+                ModifiersState::ALT,
+                b"\x1b[127;3u".as_slice(),
+            ),
+        ] {
+            let key = Key::Named(named);
+            let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
+            assert_eq!(
+                encode(
+                    &key,
+                    &key,
+                    PhysicalKey::Code(physical),
+                    modifiers,
+                    flags,
+                    KittyKeyEventType::Press
+                )
+                .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                encode(
+                    &key,
+                    &key,
+                    PhysicalKey::Code(physical),
+                    ModifiersState::empty(),
+                    flags,
+                    KittyKeyEventType::Press
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn legacy_app_keypad_encodes_numpad_named_keys_as_ss3() {
         let bytes = legacy_encode_named(
             NamedKey::Enter,
@@ -1414,6 +1468,7 @@ mod kitty_encode_tests {
             PhysicalKey::Code(KeyCode::Numpad7),
             ModifiersState::empty(),
             true,
+            false,
             C1Mode::SevenBit,
         )
         .expect("encoded");
@@ -1427,7 +1482,8 @@ mod kitty_encode_tests {
             KeyLocation::Numpad,
             PhysicalKey::Code(KeyCode::Numpad7),
             ModifiersState::empty(),
-            false,
+            true,
+            true,
             C1Mode::SevenBit,
         )
         .expect("encoded");

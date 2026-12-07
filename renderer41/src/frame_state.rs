@@ -92,9 +92,9 @@ pub fn apply_sticky_prompt(
         .iter_mut()
         .find(|row| row.screen_row == 0 && snap.status_line_row != Some(row.screen_row))
     {
-        *first = row;
+        *first = row.into();
     } else {
-        snap.rows.push(row);
+        snap.rows.push(row.into());
         snap.rows.sort_by_key(|row| row.screen_row);
     }
 }
