@@ -384,6 +384,10 @@ keeps the last valid configuration until a later save succeeds.
 Some individual settings accept invalid values by using their field defaults. Run with `warning`
 level logging to see parsing issues.
 
+`font_supersampling` controls how many samples per axis are used for outline glyphs and COLR or SVG
+color glyphs, including vector emoji. Bitmap emoji use the images embedded in the font and average
+source pixels when scaled down.
+
 Example:
 
 ```toml

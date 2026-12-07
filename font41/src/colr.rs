@@ -36,6 +36,10 @@ use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
 
 use super::RasterizedGlyph;
+use crate::rasterize::COLOR_BITMAP_PAD;
+use crate::rasterize::ColorRasterSize;
+
+const MAX_COLR_PIXELS: u32 = 1024 * 1024;
 
 /// Rasterise a glyph via the font's COLR table. Returns `None` if the font
 /// has no COLR table, no base-glyph record for this id, or the outline tables
@@ -51,12 +55,13 @@ pub fn rasterize_colr(
     glyph_id: u16,
     cell_width: u32,
     cell_height: u32,
+    supersample: u32,
 ) -> Option<RasterizedGlyph> {
     let colr = font.colr().ok()?;
     let loca = font.loca(None).ok()?;
     let glyf = font.glyf().ok()?;
     let palette = load_palette(font)?;
-    let layout = colr_layout(font, cell_width, cell_height)?;
+    let layout = colr_layout(font, cell_width, cell_height, supersample)?;
 
     rasterize_colr_v1(
         colr.clone(),
@@ -70,9 +75,7 @@ pub fn rasterize_colr(
 }
 
 struct ColrLayout {
-    width: i32,
-    height: i32,
-    pad: i32,
+    size: ColorRasterSize,
     base_transform: Transform,
 }
 
@@ -80,6 +83,7 @@ fn colr_layout(
     font: &FontRef<'_>,
     cell_width: u32,
     cell_height: u32,
+    supersample: u32,
 ) -> Option<ColrLayout> {
     // Emoji font's own horizontal metrics. We fit the emoji's natural line
     // height (ascent + |descent|) to `cell_height`, and additionally cap the
@@ -95,28 +99,22 @@ fn colr_layout(
     let scale_h = cell_height as f32 / line_height_units;
     let scale_w = cell_width as f32 / ascent_units.max(1.0);
     let scale = scale_h.min(scale_w);
-    // Bitmap size - match the cell with small padding for ink that slightly
-    // exceeds the advance/ascent.
-    let pad = super::rasterize::COLOR_BITMAP_PAD as i32;
-    let width = i32::try_from(cell_width).ok()?.checked_add(pad * 2)?;
-    let height = i32::try_from(cell_height).ok()?.checked_add(pad * 2)?;
-    if width <= 0 || height <= 0 || width.checked_mul(height)? > 1024 * 1024 {
-        return None;
-    }
+    // COLR composites can allocate several render targets per glyph.
+    let size = ColorRasterSize::new(cell_width, cell_height, supersample, MAX_COLR_PIXELS)?;
 
     // Base transform: font units (y-up) -> pixel coords (y-down). Center the
     // approximate ink box (ascent-sized, square) inside the cell. The em
     // box would leave an unused descender strip that biases the glyph
     // upward; the ascent box is a better fit for where the ink actually is.
     let ink_box = ascent_units * scale;
-    let x_origin = pad as f32 + ((cell_width as f32 - ink_box) * 0.5).max(0.0);
-    let y_origin = pad as f32 + ((cell_height as f32 - ink_box) * 0.5).max(0.0) + ink_box;
-    let base_transform =
-        Transform::scale(scale, -scale).then_translate(raqote::Vector::new(x_origin, y_origin));
+    let x_origin = COLOR_BITMAP_PAD as f32 + ((cell_width as f32 - ink_box) * 0.5).max(0.0);
+    let y_origin =
+        COLOR_BITMAP_PAD as f32 + ((cell_height as f32 - ink_box) * 0.5).max(0.0) + ink_box;
+    let samples = size.samples_per_axis as f32;
+    let base_transform = Transform::scale(scale * samples, -scale * samples)
+        .then_translate(raqote::Vector::new(x_origin * samples, y_origin * samples));
     Some(ColrLayout {
-        width,
-        height,
-        pad,
+        size,
         base_transform,
     })
 }
@@ -130,15 +128,17 @@ fn rasterize_colr_v1<'a>(
     layout: &ColrLayout,
 ) -> Option<RasterizedGlyph> {
     let (root_paint, root_id) = colr.v1_base_glyph(GlyphId::new(glyph_id as u32))?;
+    let width = layout.size.sample_width;
+    let height = layout.size.sample_height;
 
     let mut painter = Painter {
         colr,
         palette,
         loca,
         glyf,
-        dt: DrawTarget::new(layout.width, layout.height),
-        width: layout.width,
-        height: layout.height,
+        dt: DrawTarget::new(width, height),
+        width,
+        height,
         transforms: vec![layout.base_transform],
         current_path: None,
         visited: HashSet::new(),
@@ -148,15 +148,7 @@ fn rasterize_colr_v1<'a>(
     painter.visited.insert(root_id);
     painter.paint(&root_paint);
 
-    let pixels = painter.dt.into_vec();
-    Some(RasterizedGlyph {
-        bitmap: premul_argb_to_rgba(&pixels),
-        width: layout.width as u32,
-        height: layout.height as u32,
-        bearing_x: -layout.pad,
-        bearing_y: 0,
-        is_color: true,
-    })
+    Some(finish_colr(&layout.size, painter.dt.get_data()))
 }
 
 fn rasterize_colr_v0<'a>(
@@ -168,14 +160,16 @@ fn rasterize_colr_v0<'a>(
     layout: &ColrLayout,
 ) -> Option<RasterizedGlyph> {
     let layers = colr.v0_base_glyph(GlyphId::new(glyph_id as u32))?;
+    let width = layout.size.sample_width;
+    let height = layout.size.sample_height;
     let mut painter = Painter {
         colr: colr.clone(),
         palette,
         loca,
         glyf,
-        dt: DrawTarget::new(layout.width, layout.height),
-        width: layout.width,
-        height: layout.height,
+        dt: DrawTarget::new(width, height),
+        width,
+        height,
         transforms: vec![layout.base_transform],
         current_path: None,
         visited: HashSet::new(),
@@ -189,14 +183,16 @@ fn rasterize_colr_v0<'a>(
         painter.paint_colr_v0_layer(layer_glyph.to_u16(), palette_index);
     }
 
-    let pixels = painter.dt.into_vec();
-    Some(RasterizedGlyph {
-        bitmap: premul_argb_to_rgba(&pixels),
-        width: layout.width as u32,
-        height: layout.height as u32,
-        bearing_x: -layout.pad,
-        bearing_y: 0,
-        is_color: true,
+    Some(finish_colr(&layout.size, painter.dt.get_data()))
+}
+
+fn finish_colr(
+    size: &ColorRasterSize,
+    pixels: &[u32],
+) -> RasterizedGlyph {
+    size.finish(|index| {
+        let [a, r, g, b] = pixels[index].to_be_bytes();
+        [r, g, b, a]
     })
 }
 
@@ -1129,19 +1125,4 @@ fn skew(
 fn rotation(radians: f32) -> Transform {
     let (s, c) = radians.sin_cos();
     Transform::new(c, s, -s, c, 0.0, 0.0)
-}
-
-/// Convert raqote's `DrawTarget` output (premultiplied ARGB in platform byte
-/// order) into the RGBA8 byte order the atlas expects.
-fn premul_argb_to_rgba(pixels: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 4);
-    for &p in pixels {
-        // Platform-order u32: bits 24-31 = A, 16-23 = R, 8-15 = G, 0-7 = B
-        let a = ((p >> 24) & 0xFF) as u8;
-        let r = ((p >> 16) & 0xFF) as u8;
-        let g = ((p >> 8) & 0xFF) as u8;
-        let b = (p & 0xFF) as u8;
-        out.extend_from_slice(&[r, g, b, a]);
-    }
-    out
 }

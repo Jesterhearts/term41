@@ -218,46 +218,108 @@ fn place_emoji(
         scale *= cell_width as f32 / natural_w;
     }
 
-    let scaled_w = (src.width() as f32 * scale).round() as u32;
-    let scaled_h = (src.height() as f32 * scale).round() as u32;
+    let scaled_w = src.width() as f32 * scale;
+    let scaled_h = src.height() as f32 * scale;
 
-    let x_off = pad as f32 + ((cell_width as f32 - scaled_w as f32) * 0.5).max(0.0);
-    let y_off = pad as f32 + ((cell_height as f32 - scaled_h as f32) * 0.5).max(0.0);
+    let x_off = pad as f32 + ((cell_width as f32 - scaled_w) * 0.5).max(0.0);
+    let y_off = pad as f32 + ((cell_height as f32 - scaled_h) * 0.5).max(0.0);
 
-    let mut dst = match Pixmap::new(out_w, out_h) {
-        Some(p) => p,
-        None => {
-            // Should only hit for zero-sized cells. Return a degenerate
-            // bitmap rather than panicking - the atlas handles width=0.
-            return RasterizedGlyph {
-                bitmap: vec![],
-                width: 0,
-                height: 0,
-                bearing_x: 0,
-                bearing_y: 0,
-                is_color: true,
-            };
-        }
+    let Some(mut dst) = Pixmap::new(out_w, out_h) else {
+        return super::rasterize::empty_glyph();
     };
 
-    dst.draw_pixmap(
-        x_off as i32,
-        y_off as i32,
-        src.as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..Default::default()
-        },
-        Transform::from_scale(scale, scale),
-        None,
-    );
+    if scale > 0.0 && scale < 1.0 {
+        downscale_bitmap(&src, &mut dst, scale, x_off, y_off);
+    } else if scale >= 1.0 {
+        dst.draw_pixmap(
+            0,
+            0,
+            src.as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            Transform::from_translate(x_off, y_off).pre_scale(scale, scale),
+            None,
+        );
+    }
 
     RasterizedGlyph {
-        bitmap: dst.data().to_vec(),
+        bitmap: dst.take(),
         width: out_w,
         height: out_h,
         bearing_x: -(pad as i32),
         bearing_y: 0,
         is_color: true,
+    }
+}
+
+fn downscale_bitmap(
+    src: &Pixmap,
+    dst: &mut Pixmap,
+    scale: f32,
+    x_off: f32,
+    y_off: f32,
+) {
+    let (scale, x_off, y_off) = (f64::from(scale), f64::from(x_off), f64::from(y_off));
+    let src_width = src.width() as usize;
+    let src_height = src.height() as usize;
+    let dst_width = dst.width() as usize;
+    let dst_height = dst.height() as usize;
+    let x_end = x_off + src_width as f64 * scale;
+    let y_end = y_off + src_height as f64 * scale;
+    let source = src.data().as_chunks::<4>().0;
+    let target = dst.data_mut().as_chunks_mut::<4>().0;
+
+    // Integrate the source pixels under each destination pixel. Keep the
+    // uncovered part of the footprint transparent, including at fractional
+    // image boundaries, by averaging over the full destination pixel.
+    for y in y_off.floor() as usize..(y_end.ceil() as usize).min(dst_height) {
+        let top = ((y as f64 - y_off) / scale).max(0.0);
+        let bottom = (((y + 1) as f64 - y_off) / scale).min(src_height as f64);
+        for x in x_off.floor() as usize..(x_end.ceil() as usize).min(dst_width) {
+            let left = ((x as f64 - x_off) / scale).max(0.0);
+            let right = (((x + 1) as f64 - x_off) / scale).min(src_width as f64);
+            let mut sums = [0.0; 4];
+            for sy in top.floor() as usize..bottom.ceil() as usize {
+                let height = bottom.min((sy + 1) as f64) - top.max(sy as f64);
+                for sx in left.floor() as usize..right.ceil() as usize {
+                    let width = right.min((sx + 1) as f64) - left.max(sx as f64);
+                    let area = width * height;
+                    for (sum, channel) in sums.iter_mut().zip(source[sy * src_width + sx]) {
+                        *sum += f64::from(channel) * area;
+                    }
+                }
+            }
+            target[y * dst_width + x] = sums.map(|sum| (sum * scale * scale).round() as u8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_averages_interior_pixels_and_fractional_edges() {
+        let mut source = Pixmap::new(4, 4).unwrap();
+        for row in source.data_mut().as_chunks_mut::<16>().0 {
+            row[..4].copy_from_slice(&[255, 0, 0, 255]);
+            row[4..8].copy_from_slice(&[0, 255, 0, 255]);
+            row[12..].copy_from_slice(&[0, 0, 128, 128]);
+        }
+        let mut target = Pixmap::new(5, 4).unwrap();
+        downscale_bitmap(&source, &mut target, 0.25, 1.5, 2.0);
+        let pixels = target.data().as_chunks::<4>().0;
+        assert_eq!(
+            &pixels[10..15],
+            &[
+                [0, 0, 0, 0],
+                [64, 64, 0, 128],
+                [0, 0, 32, 32],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ]
+        );
     }
 }

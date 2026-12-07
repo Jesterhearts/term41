@@ -20,6 +20,9 @@ use resvg::tiny_skia::Transform;
 use resvg::usvg;
 
 use super::RasterizedGlyph;
+use crate::rasterize::COLOR_BITMAP_PAD;
+use crate::rasterize::ColorRasterSize;
+use crate::rasterize::MAX_GLYPH_PIXELS;
 
 const MAX_SVG_BYTES: usize = 1024 * 1024;
 
@@ -38,6 +41,7 @@ pub(crate) fn rasterize_svg(
     glyph_id: u16,
     cell_width: u32,
     cell_height: u32,
+    supersample: u32,
 ) -> Option<RasterizedGlyph> {
     let svg = font.svg().ok()?;
     let raw = svg.glyph_data(GlyphId::new(glyph_id as u32))?;
@@ -53,12 +57,15 @@ pub(crate) fn rasterize_svg(
         cached.as_ref()?.tree.clone()?
     };
     let scale = font_scale(font, cell_height);
-    let pad = super::rasterize::COLOR_BITMAP_PAD;
     let id = format!("glyph{}", glyph_id);
-    match tree.node_by_id(&id) {
-        Some(node) => render_node(node, scale, cell_width, cell_height, pad),
-        None => render_tree(&tree, scale, cell_width, cell_height, pad),
-    }
+    render_svg(
+        &tree,
+        tree.node_by_id(&id),
+        scale,
+        cell_width,
+        cell_height,
+        supersample,
+    )
 }
 
 fn parse_svg(raw: &[u8]) -> Option<usvg::Tree> {
@@ -96,62 +103,42 @@ fn maybe_decompress(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
     }
 }
 
-fn render_node(
-    node: &usvg::Node,
-    scale: f32,
-    cell_width: u32,
-    cell_height: u32,
-    pad: u32,
-) -> Option<RasterizedGlyph> {
-    // `render_node` translates the node so its bounding box sits at pixmap
-    // origin; we choose where in the pixmap that origin lands.
-    let bbox = node.abs_layer_bounding_box()?;
-    let scale = clamp_scale(scale, bbox.width(), bbox.height(), cell_width, cell_height);
-    let (out_w, out_h, x_off, y_off) = layout(
-        bbox.width(),
-        bbox.height(),
-        scale,
-        cell_width,
-        cell_height,
-        pad,
-    );
-
-    if out_w.checked_mul(out_h)? > super::rasterize::MAX_GLYPH_PIXELS {
-        return None;
-    }
-    let mut pixmap = Pixmap::new(out_w, out_h)?;
-    let transform = Transform::from_translate(x_off, y_off).pre_scale(scale, scale);
-    resvg::render_node(node, transform, &mut pixmap.as_mut());
-
-    Some(finish(pixmap, out_w, out_h, pad))
-}
-
-fn render_tree(
+fn render_svg(
     tree: &usvg::Tree,
+    node: Option<&usvg::Node>,
     scale: f32,
     cell_width: u32,
     cell_height: u32,
-    pad: u32,
+    supersample: u32,
 ) -> Option<RasterizedGlyph> {
-    let size = tree.size();
-    let scale = clamp_scale(scale, size.width(), size.height(), cell_width, cell_height);
-    let (out_w, out_h, x_off, y_off) = layout(
-        size.width(),
-        size.height(),
-        scale,
-        cell_width,
-        cell_height,
-        pad,
-    );
-
-    if out_w.checked_mul(out_h)? > super::rasterize::MAX_GLYPH_PIXELS {
-        return None;
+    // `render_node` translates the node so its bounding box starts at the
+    // origin. Without a glyph node, fit the entire SVG viewport instead.
+    let (src_w, src_h) = match node {
+        Some(node) => {
+            let bbox = node.abs_layer_bounding_box()?;
+            (bbox.width(), bbox.height())
+        }
+        None => (tree.size().width(), tree.size().height()),
+    };
+    let scale = clamp_scale(scale, src_w, src_h, cell_width, cell_height);
+    let scaled_w = (src_w * scale).round() as u32;
+    let scaled_h = (src_h * scale).round() as u32;
+    let x_off = COLOR_BITMAP_PAD as f32 + ((cell_width as f32 - scaled_w as f32) * 0.5).max(0.0);
+    let y_off = COLOR_BITMAP_PAD as f32 + ((cell_height as f32 - scaled_h as f32) * 0.5).max(0.0);
+    let size = ColorRasterSize::new(cell_width, cell_height, supersample, MAX_GLYPH_PIXELS)?;
+    let samples = size.samples_per_axis as f32;
+    let transform = Transform::from_translate(x_off * samples, y_off * samples)
+        .pre_scale(scale * samples, scale * samples);
+    let mut pixmap = Pixmap::new(size.sample_width as u32, size.sample_height as u32)?;
+    match node {
+        Some(node) => {
+            resvg::render_node(node, transform, &mut pixmap.as_mut());
+        }
+        None => resvg::render(tree, transform, &mut pixmap.as_mut()),
     }
-    let mut pixmap = Pixmap::new(out_w, out_h)?;
-    let transform = Transform::from_translate(x_off, y_off).pre_scale(scale, scale);
-    resvg::render(tree, transform, &mut pixmap.as_mut());
 
-    Some(finish(pixmap, out_w, out_h, pad))
+    let pixels = pixmap.data().as_chunks::<4>().0;
+    Some(size.finish(|index| pixels[index]))
 }
 
 /// Cap the scale so the rendered content fits within `cell_width x
@@ -177,43 +164,6 @@ fn clamp_scale(
     scale
 }
 
-/// Pixmap dimensions and the in-pixmap offset that places the scaled content
-/// centered inside the cell box (with `pad` of slack on every side). Bitmap
-/// stays at `cell_* + 2*pad` so colour glyphs share one consistent layout
-/// contract regardless of how much the artwork was shrunk.
-fn layout(
-    src_w: f32,
-    src_h: f32,
-    scale: f32,
-    cell_width: u32,
-    cell_height: u32,
-    pad: u32,
-) -> (u32, u32, f32, f32) {
-    let scaled_w = (src_w * scale).round() as u32;
-    let scaled_h = (src_h * scale).round() as u32;
-    let out_w = cell_width.saturating_add(2 * pad);
-    let out_h = cell_height.saturating_add(2 * pad);
-    let x_off = pad as f32 + ((cell_width as f32 - scaled_w as f32) * 0.5).max(0.0);
-    let y_off = pad as f32 + ((cell_height as f32 - scaled_h as f32) * 0.5).max(0.0);
-    (out_w, out_h, x_off, y_off)
-}
-
-fn finish(
-    pixmap: Pixmap,
-    out_w: u32,
-    out_h: u32,
-    pad: u32,
-) -> RasterizedGlyph {
-    RasterizedGlyph {
-        bitmap: pixmap.data().to_vec(),
-        width: out_w,
-        height: out_h,
-        bearing_x: -(pad as i32),
-        bearing_y: 0,
-        is_color: true,
-    }
-}
-
 /// Derive the SVG-to-pixel scale from the emoji
 /// font's horizontal metrics. The OpenType SVG coord system is the font's
 /// unit-per-em box, so fitting `ascender + |descender|` units into the cell
@@ -230,4 +180,42 @@ fn font_scale(
     let descent_units = -hhea.descender().to_i16() as f32;
     let line_h = (ascent_units + descent_units).max(1.0);
     cell_height as f32 / line_h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supersampling_preserves_svg_layout_and_premultiplied_color() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <path id="glyph1" d="M0 0 L8 1.7 L3.4 8 Z" fill="red" fill-opacity=".5"/>
+        </svg>"#;
+        let tree = parse_svg(svg).unwrap();
+        for node in [None, Some(tree.node_by_id("glyph1").unwrap())] {
+            let native = render_svg(&tree, node, 1.0, 10, 8, 1).unwrap();
+            let sampled = render_svg(&tree, node, 1.0, 10, 8, 4).unwrap();
+            assert_eq!(
+                (sampled.width, sampled.height),
+                (native.width, native.height)
+            );
+            assert_eq!(
+                (sampled.bearing_x, sampled.bearing_y),
+                (native.bearing_x, native.bearing_y)
+            );
+            assert_ne!(sampled.bitmap, native.bitmap);
+
+            let pixel = |x, y| sampled.bitmap.as_chunks::<4>().0[y * sampled.width as usize + x];
+            assert_eq!(pixel(0, 0), [0; 4]);
+            assert_eq!(pixel(6, 5), [128, 0, 0, 128]);
+            assert!(
+                sampled
+                    .bitmap
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|&[r, g, b, a]| { (1..128).contains(&a) && [r, g, b] == [a, 0, 0] })
+            );
+        }
+    }
 }

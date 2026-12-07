@@ -75,8 +75,13 @@ pub(crate) fn rasterize_glyph(
     // more than one cell.
     let target_w = font_system.cell_width.saturating_mul(cells_wide.max(1));
 
-    if let Some(glyph) = colr::rasterize_colr(&font, glyph_index, target_w, font_system.cell_height)
-    {
+    if let Some(glyph) = colr::rasterize_colr(
+        &font,
+        glyph_index,
+        target_w,
+        font_system.cell_height,
+        font_system.supersample,
+    ) {
         debug!("rasterized COLR glyph {glyph_index} for cell span {cells_wide}");
         return position_color_bitmap(glyph, font_system.ascent);
     }
@@ -86,6 +91,7 @@ pub(crate) fn rasterize_glyph(
         glyph_index,
         target_w,
         font_system.cell_height,
+        font_system.supersample,
     ) {
         debug!("rasterized SVG glyph {glyph_index} for cell span {cells_wide}");
         return position_color_bitmap(glyph, font_system.ascent);
@@ -133,6 +139,72 @@ fn position_color_bitmap(
     // from the emoji font's own ascent.
     glyph.bearing_y = ascent.floor() as i32 + COLOR_BITMAP_PAD as i32;
     glyph
+}
+
+pub(crate) struct ColorRasterSize {
+    width: i32,
+    height: i32,
+    pub(crate) sample_width: i32,
+    pub(crate) sample_height: i32,
+    pub(crate) samples_per_axis: i32,
+}
+
+impl ColorRasterSize {
+    pub(crate) fn new(
+        cell_width: u32,
+        cell_height: u32,
+        supersample: u32,
+        pixel_limit: u32,
+    ) -> Option<Self> {
+        let width = i32::try_from(cell_width.checked_add(2 * COLOR_BITMAP_PAD)?).ok()?;
+        let height = i32::try_from(cell_height.checked_add(2 * COLOR_BITMAP_PAD)?).ok()?;
+        let (sample_width, sample_height, samples_per_axis) =
+            supersampled_dimensions(width, height, supersample, pixel_limit)?;
+        Some(Self {
+            width,
+            height,
+            sample_width,
+            sample_height,
+            samples_per_axis,
+        })
+    }
+
+    pub(crate) fn finish(
+        &self,
+        sample_rgba: impl Fn(usize) -> [u8; 4],
+    ) -> RasterizedGlyph {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let stride = self.sample_width as usize;
+        let samples = self.samples_per_axis as usize;
+        let area = (samples * samples) as u32;
+        let mut bitmap = Vec::with_capacity(width * height * 4);
+        // Average premultiplied channels together so transparent samples do
+        // not introduce a fringe when the glyph is composited over text.
+        for y in 0..height {
+            for x in 0..width {
+                let mut sums = [0; 4];
+                for dy in 0..samples {
+                    let row_start = (y * samples + dy) * stride + x * samples;
+                    for dx in 0..samples {
+                        for (sum, channel) in sums.iter_mut().zip(sample_rgba(row_start + dx)) {
+                            *sum += u32::from(channel);
+                        }
+                    }
+                }
+                bitmap.extend(sums.map(|sum| ((sum + area / 2) / area) as u8));
+            }
+        }
+
+        RasterizedGlyph {
+            bitmap,
+            width: self.width as u32,
+            height: self.height as u32,
+            bearing_x: -(COLOR_BITMAP_PAD as i32),
+            bearing_y: 0,
+            is_color: true,
+        }
+    }
 }
 
 pub(crate) fn outline_glyph_bounds(
@@ -190,7 +262,9 @@ fn rasterize_outline(
     let width = ((right.ceil() - x_min) as i32).saturating_add(2);
     let height = ((y_max - bottom.floor()) as i32).saturating_add(2);
 
-    let Some((ss_w, ss_h, ss)) = supersampled_dimensions(width, height, supersample) else {
+    let Some((ss_w, ss_h, ss)) =
+        supersampled_dimensions(width, height, supersample, MAX_GLYPH_PIXELS)
+    else {
         return empty_glyph();
     };
 
@@ -227,13 +301,14 @@ fn supersampled_dimensions(
     width: i32,
     height: i32,
     supersample: u32,
+    pixel_limit: u32,
 ) -> Option<(i32, i32, i32)> {
     let cell_pixels = width.checked_mul(height)?;
-    if width <= 0 || height <= 0 || cell_pixels > MAX_GLYPH_PIXELS as i32 {
+    if width <= 0 || height <= 0 || cell_pixels > pixel_limit as i32 {
         return None;
     }
     // Reduce supersampling before dropping a glyph that fits at native size.
-    let sample_budget = MAX_GLYPH_PIXELS as i32 / cell_pixels;
+    let sample_budget = pixel_limit as i32 / cell_pixels;
     let ss = (supersample.clamp(1, 8) as i32).min(sample_budget.isqrt());
     Some((width * ss, height * ss, ss))
 }

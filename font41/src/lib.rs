@@ -169,7 +169,7 @@ pub struct FontSystem {
     pub cell_width: u32,
     /// Current terminal cell height in physical pixels.
     pub cell_height: u32,
-    /// Supersampling factor used while rasterizing outline glyphs.
+    /// Supersampling factor per axis for outline, COLR, and SVG glyphs.
     pub supersample: u32,
     /// Effective font size after DPI scaling.
     pub font_size: f32,
