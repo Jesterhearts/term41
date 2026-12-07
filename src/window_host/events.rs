@@ -5,6 +5,7 @@ use config41::Config;
 use config41::keybindings::Action;
 use font41::FontSystem;
 use renderer_sw41::StartupPresenter;
+use winit::dpi::PhysicalSize;
 use winit::error::OsError;
 use winit::event::ElementState;
 use winit::event::Ime;
@@ -260,7 +261,7 @@ impl WindowHost {
                         };
                     let height = INITIAL_ROWS * cell_height
                         + renderer41::layout::tab_bar_height(cell_height);
-                    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+                    self.request_inner_size(PhysicalSize::new(width, height));
                 }
             }
             WindowMessage::OpenInputTab {
@@ -382,6 +383,43 @@ impl WindowHost {
         }
     }
 
+    pub(crate) fn request_inner_size(
+        &mut self,
+        size: PhysicalSize<u32>,
+    ) {
+        // An immediate resize, such as on Wayland, may not emit Resized.
+        if let Some(window) = &self.window
+            && let Some(applied) = window.request_inner_size(size)
+            && self.metrics.window_size != applied.into()
+        {
+            self.handle_resize(applied);
+        }
+    }
+
+    fn handle_resize(
+        &mut self,
+        size: PhysicalSize<u32>,
+    ) {
+        if self
+            .metrics
+            .initial_size
+            .is_some_and(|initial| initial != size.into())
+        {
+            self.metrics.initial_size = None;
+        }
+        sync_window_visibility(self);
+        update_hovered_tab_bar_button(&self.render, None);
+        self.metrics.window_size = size.into();
+        refresh_command_editor_view(self);
+        send(
+            &mut self.render,
+            RenderEvent::Resized {
+                width: size.width,
+                height: size.height,
+            },
+        );
+    }
+
     pub(crate) fn handle_window_event(
         &mut self,
         event: WindowEvent,
@@ -394,21 +432,8 @@ impl WindowHost {
             }
 
             WindowEvent::Resized(size) => {
-                if self
-                    .metrics
-                    .initial_size
-                    .is_some_and(|initial| initial != size.into())
-                {
-                    self.metrics.initial_size = None;
-                }
-                sync_window_visibility(self);
-                update_hovered_tab_bar_button(&self.render, None);
-                self.metrics.window_size = (size.width, size.height);
-                refresh_command_editor_view(self);
-                RenderEvent::Resized {
-                    width: size.width,
-                    height: size.height,
-                }
+                self.handle_resize(size);
+                return;
             }
 
             WindowEvent::RedrawRequested => {
