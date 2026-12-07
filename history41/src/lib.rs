@@ -226,13 +226,13 @@ fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
         .unwrap_or_default()
         .as_nanos();
     let backup = path.with_extension(format!("corrupt-{}-{nonce}", std::process::id()));
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(&backup)?;
     }
-    builder.create(&backup)?;
+    #[cfg(not(unix))]
+    fs::create_dir(&backup)?;
     let mut moved = Vec::new();
     for suffix in ["-wal", "-shm", ""] {
         let mut name = path.as_os_str().to_owned();

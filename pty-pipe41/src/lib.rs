@@ -102,7 +102,10 @@ pub struct Pty {
 }
 
 #[derive(Clone)]
-pub struct PtyForeground(Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>);
+pub struct PtyForeground {
+    #[cfg(unix)]
+    master: Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>,
+}
 
 impl std::fmt::Debug for PtyForeground {
     fn fmt(
@@ -120,7 +123,7 @@ impl PtyForeground {
     pub fn process_group(&self) -> Option<u32> {
         #[cfg(unix)]
         {
-            self.0
+            self.master
                 .lock()
                 .process_group_leader()
                 .and_then(|pid| u32::try_from(pid).ok())
@@ -310,7 +313,10 @@ impl Pty {
     }
 
     pub fn foreground(&self) -> PtyForeground {
-        PtyForeground(self.master.clone())
+        PtyForeground {
+            #[cfg(unix)]
+            master: self.master.clone(),
+        }
     }
 
     pub fn shell_prompt_token(&self) -> Option<&str> {
