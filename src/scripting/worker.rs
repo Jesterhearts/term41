@@ -52,7 +52,7 @@ pub(super) fn supervise(
     let input = child.0.stdin.take().expect("piped worker input");
     let output = child.0.stdout.take().expect("piped worker output");
     let (input_tx, input_rx) = mpsc::sync_channel(1);
-    let (output_tx, output_rx) = mpsc::sync_channel(1);
+    let (output_tx, output_rx) = mpsc::sync_channel::<Option<ScriptOutput>>(1);
     thread::Builder::new()
         .name("script-input".into())
         .spawn(move || write_messages(input, &input_rx))?;
@@ -83,12 +83,18 @@ pub(super) fn supervise(
             ));
         }
         match output_rx.recv_timeout(remaining.min(CHECK_INTERVAL)) {
-            Ok(output) => {
+            Ok(Some(output)) => {
                 deadline = Instant::now() + WORKER_DEADLINE;
                 report(output);
             }
+            Ok(None) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Lua worker stopped without reporting completion",
+                ));
+            }
         }
     }
 }
@@ -151,7 +157,15 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
             write_message(&mut stdout, &output).is_ok()
         },
     );
-    Some(std::process::ExitCode::SUCCESS)
+    // An explicit final message distinguishes script completion from a child
+    // that was killed or lost its connection.
+    Some(
+        if write_message(&mut stdout, &None::<ScriptOutput>).is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        },
+    )
 }
 
 fn read_messages<T: DeserializeOwned>(

@@ -276,7 +276,9 @@ some set of bytes in the input is from `good` vs `evil`. If such a way becomes a
 to adding a per-process allowlist.
 
 OSC 52 clipboard reads and writes default to asking for each request. Allowing from the confirmation
-modal applies only to the single clipboard request that triggered the prompt.
+modal applies only to the single clipboard request that triggered the prompt. Read approvals require
+a foreground process group the terminal can verify. If the platform or session does not provide one,
+the read is canceled.
 
 <details>
 <summary><strong>Feature Set</strong></summary>

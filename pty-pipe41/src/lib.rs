@@ -6,6 +6,7 @@
 //! read/write/control handles, and pumps output into a bounded ring buffer so
 //! huge bursts of PTY output cannot grow memory without limit.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
 use std::io::Read;
@@ -37,8 +38,8 @@ pub const MAX_READ_CHUNK: usize = 64 * 1024;
 // output during huge bursts like `cat bigfile`.
 /// Maximum bytes buffered between the PTY pump thread and terminal thread.
 pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
-// The queue is file-mapped and commits pages as they are written. A 64 MiB
-// clipboard read expands to about 86 MiB in an OSC 52 reply.
+// A 64 MiB clipboard read expands to about 86 MiB in an OSC 52 reply.
+// Allocate this space only when there is input to queue.
 const MAX_QUEUED_INPUT: usize = 128 * 1024 * 1024;
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -152,10 +153,37 @@ impl PtyForeground {
 
 /// Producer for the bounded PTY input queue.
 pub struct PtyWriter {
-    tx: cueue::Writer<u8>,
+    queue: Arc<parking_lot::Mutex<WriterQueue>>,
+    capacity: usize,
     pump: Thread,
     stop: Arc<AtomicBool>,
     deferred: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct WriterQueue {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    closed: bool,
+}
+
+impl WriterQueue {
+    fn push(
+        &mut self,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.bytes += bytes.len();
+        if let Some(last) = self.chunks.back_mut()
+            && last.len() + bytes.len() <= MAX_READ_CHUNK
+        {
+            last.extend_from_slice(bytes);
+        } else {
+            self.chunks.push_back(bytes.to_vec());
+        }
+    }
 }
 
 impl Pty {
@@ -522,14 +550,16 @@ impl PtyWriter {
         writer: impl Write + Send + 'static,
         capacity: usize,
     ) -> io::Result<Self> {
-        let (tx, rx) = cueue(capacity)?;
+        let queue = Arc::new(parking_lot::Mutex::new(WriterQueue::default()));
+        let reader = WriterQueueReader(queue.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("pty-writer".into())
-            .spawn(move || pump_writer(writer, rx, worker_stop))?;
+            .spawn(move || pump_writer(writer, reader, worker_stop))?;
         Ok(Self {
-            tx,
+            queue,
+            capacity,
             stop,
             pump: worker.thread().clone(),
             deferred: None,
@@ -539,7 +569,7 @@ impl PtyWriter {
     /// Reserve the next position among user inputs. Protocol replies can
     /// still reach the child while the paste is pending.
     pub fn begin_deferred_write(&mut self) -> io::Result<()> {
-        if self.tx.is_abandoned() {
+        if self.queue.lock().closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if self.deferred.is_some() {
@@ -573,13 +603,13 @@ impl PtyWriter {
         data: &[u8],
         reply: bool,
     ) -> io::Result<()> {
-        if self.tx.is_abandoned() {
+        let mut queue = self.queue.lock();
+        if queue.closed {
             debug!("Discarding PTY input: writer is closed");
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let chunk = self.tx.write_chunk();
         let held = self.deferred.as_ref().map_or(0, Vec::len);
-        if data.len() > chunk.len() - held {
+        if data.len() > self.capacity - queue.bytes - held {
             debug!(
                 "Discarding {} bytes of PTY input: queue is full",
                 data.len()
@@ -590,8 +620,8 @@ impl PtyWriter {
             deferred.extend_from_slice(data);
             return Ok(());
         }
-        chunk[..data.len()].copy_from_slice(data);
-        self.tx.commit(data.len());
+        queue.push(data);
+        drop(queue);
         self.pump.unpark();
         Ok(())
     }
@@ -610,17 +640,20 @@ impl PtyWriter {
                 self.write(data)
             };
         };
-        if self.tx.is_abandoned() {
+        let mut queue = self.queue.lock();
+        if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let chunk = self.tx.write_chunk();
         // Replies also account for the bytes reserved by deferred writes.
-        let accepted = data.len() <= chunk.len() - deferred.len();
-        let prefix = if accepted { data } else { &[] };
-        let count = prefix.len() + deferred.len();
-        chunk[..prefix.len()].copy_from_slice(prefix);
-        chunk[prefix.len()..count].copy_from_slice(&deferred);
-        self.tx.commit(count);
+        let accepted = data.len() <= self.capacity - queue.bytes - deferred.len();
+        if accepted {
+            queue.push(data);
+        }
+        if !deferred.is_empty() {
+            queue.bytes += deferred.len();
+            queue.chunks.push_back(deferred);
+        }
+        drop(queue);
         self.pump.unpark();
         if accepted {
             Ok(())
@@ -637,22 +670,46 @@ impl Drop for PtyWriter {
     }
 }
 
+struct WriterQueueReader(Arc<parking_lot::Mutex<WriterQueue>>);
+
+impl Drop for WriterQueueReader {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock();
+        queue.closed = true;
+        queue.chunks.clear();
+        queue.bytes = 0;
+    }
+}
+
 fn pump_writer(
     mut writer: impl Write,
-    mut rx: cueue::Reader<u8>,
+    reader: WriterQueueReader,
     stop: Arc<AtomicBool>,
 ) {
+    let mut chunk = Vec::new();
+    let mut offset = 0;
     while !stop.load(Ordering::Acquire) {
-        let chunk = rx.limited_read_chunk(MAX_READ_CHUNK as u64);
-        if chunk.is_empty() {
-            thread::park();
-            continue;
+        if offset == chunk.len() {
+            let next = reader.0.lock().chunks.pop_front();
+            let Some(next) = next else {
+                thread::park();
+                continue;
+            };
+            chunk = next;
+            offset = 0;
         }
-        match writer.write(chunk) {
+        let end = (offset + MAX_READ_CHUNK).min(chunk.len());
+        match writer.write(&chunk[offset..end]) {
             Ok(0) => break,
             Ok(written) => {
-                rx.limited_read_chunk(written as u64);
-                rx.commit();
+                offset += written;
+                // A partially written chunk still owns its entire allocation.
+                if offset == chunk.len() {
+                    let length = chunk.len();
+                    chunk = Vec::new();
+                    offset = 0;
+                    reader.0.lock().bytes -= length;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -820,7 +877,7 @@ mod tests {
     fn rejected_or_canceled_deferred_write_releases_later_input() {
         let (send, received) = mpsc::channel();
         let mut writer = PtyWriter::spawn_with_capacity(SendBytes(send), 4096).unwrap();
-        let too_large_with_held_input = vec![0; writer.tx.capacity()];
+        let too_large_with_held_input = vec![0; writer.capacity];
 
         writer.begin_deferred_write().unwrap();
         writer.write(b"first").unwrap();

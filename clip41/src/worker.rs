@@ -19,7 +19,7 @@ use super::set_real;
 use super::worker_process::ProcessClipboard;
 
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
@@ -97,7 +97,7 @@ impl WorkerBackend {
                 Ok(clipboard) => self.clipboard = Some(clipboard),
                 Err(error) => {
                     log::debug!("Clipboard unavailable; using the local buffer: {error}");
-                    self.retry_at = Some(Instant::now() + INIT_RETRY_INTERVAL);
+                    self.retry_at = Some(Instant::now() + RECONNECT_INTERVAL);
                 }
             }
         }
@@ -153,7 +153,7 @@ impl WorkerBackend {
         if matches!(&self.clipboard, Some(PlatformClipboard::Process(process)) if process.failed())
         {
             self.clipboard = None;
-            self.retry_at = None;
+            self.retry_at = Some(Instant::now() + RECONNECT_INTERVAL);
         }
     }
 }

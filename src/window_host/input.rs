@@ -494,7 +494,7 @@ pub(crate) fn resolve_permission_request(
     }
     match request {
         PermissionRequest::Clipboard(request, process_group) => {
-            resolve_clipboard_request(&mut host.input, tab_id, request, process_group, decision)
+            resolve_clipboard_request(host, tab_id, request, process_group, decision)
         }
         PermissionRequest::KittyFile(request) => {
             resolve_kitty_file_request(host, tab_id, *request, decision)
@@ -506,8 +506,8 @@ pub(crate) fn resolve_permission_request(
     }
 }
 
-pub(crate) fn resolve_clipboard_request(
-    input: &mut InputRuntime,
+fn resolve_clipboard_request(
+    host: &mut WindowHost,
     tab_id: TabId,
     request: ClipboardRequest,
     process_group: Option<u32>,
@@ -516,12 +516,16 @@ pub(crate) fn resolve_clipboard_request(
     if decision != PermissionDecision::Allow {
         return;
     }
-    let Some(target) = input.endpoints.get_mut(&tab_id) else {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
     if matches!(request, ClipboardRequest::Read { .. })
         && (process_group.is_none() || target.foreground.process_group() != process_group)
     {
+        show_toast(
+            host,
+            "Clipboard read canceled: could not verify the foreground process",
+        );
         return;
     }
     let host_bytes = {
