@@ -819,13 +819,14 @@ mod tests {
     #[test]
     fn rejected_or_canceled_deferred_write_releases_later_input() {
         let (send, received) = mpsc::channel();
-        let mut writer = PtyWriter::spawn(SendBytes(send)).unwrap();
+        let mut writer = PtyWriter::spawn_with_capacity(SendBytes(send), 4096).unwrap();
+        let too_large_with_held_input = vec![0; writer.tx.capacity()];
 
         writer.begin_deferred_write().unwrap();
         writer.write(b"first").unwrap();
         assert_eq!(
             writer
-                .finish_deferred_write(&vec![0; MAX_QUEUED_INPUT])
+                .finish_deferred_write(&too_large_with_held_input)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -836,6 +837,29 @@ mod tests {
         writer.write(b"second").unwrap();
         writer.finish_deferred_write(&[]).unwrap();
         assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"second");
+    }
+
+    #[test]
+    fn large_replies_and_deferred_pastes_keep_their_order() {
+        let (send, received) = mpsc::channel();
+        let mut writer = PtyWriter::spawn(SendBytes(send)).unwrap();
+        let reply = vec![b'r'; 1024 * 1024 + 1];
+        let paste = vec![b'p'; 1024 * 1024 + 2];
+
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"next").unwrap();
+        writer.write_reply(&reply).unwrap();
+        writer.finish_deferred_write(&paste).unwrap();
+
+        let mut bytes = Vec::new();
+        while bytes.len() < reply.len() + paste.len() + 4 {
+            bytes.extend(received.recv_timeout(TEST_TIMEOUT).unwrap());
+        }
+        let (actual_reply, rest) = bytes.split_at(reply.len());
+        let (actual_paste, next) = rest.split_at(paste.len());
+        assert_eq!(actual_reply, reply);
+        assert_eq!(actual_paste, paste);
+        assert_eq!(next, b"next");
     }
 
     struct SendBytes(mpsc::Sender<Vec<u8>>);
