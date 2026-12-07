@@ -1197,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn indicator_status_uses_primary_prompt_while_alt_screen_is_active() {
+    fn indicator_status_keeps_primary_prompt_across_alternate_screen_scrolling() {
         let mut terminal = Terminal::new(
             20,
             3,
@@ -1214,7 +1214,8 @@ mod tests {
             &mut terminal,
             b"\x1b]133;A\x07$ \x1b]133;B\x07vim\x1b]133;C\x07",
         );
-        processor.process_bytes(&mut terminal, b"\x1b[?1049h");
+        let prompt_row = terminal.metadata.current_prompt_row;
+        processor.process_bytes(&mut terminal, b"\x1b[?1049hfirst\r\nsecond\r\nthird\r\n");
 
         let snap = snapshot_terminal(&mut terminal);
         let status_row = snap.rows.last().expect("status row");
@@ -1222,6 +1223,45 @@ mod tests {
         assert!(terminal.on_alt_screen);
         assert_eq!(snap.status_line_row, Some(terminal.viewport.rows));
         assert_eq!(snapshot_row_text(status_row).trim_end(), "vim");
+
+        processor.process_bytes(&mut terminal, b"\x1b[?1049l");
+        let snap = snapshot_terminal(&mut terminal);
+        assert!(!terminal.on_alt_screen);
+        assert_eq!(terminal.metadata.current_prompt_row, prompt_row);
+        assert_eq!(
+            snapshot_row_text(snap.rows.last().unwrap()).trim_end(),
+            "vim"
+        );
+    }
+
+    #[test]
+    fn clearing_scrollback_keeps_the_running_command_in_the_indicator() {
+        let mut terminal = Terminal::new(
+            20,
+            4,
+            10,
+            StatusLineMode::Indicator,
+            FeaturePermissions::default(),
+            TerminalLimits::default(),
+            16,
+            8,
+            ColorPalette::default(),
+        );
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(
+            &mut terminal,
+            b"first\r\nsecond\r\nthird\r\nfourth\r\n\x1b]133;A\x07$ \x1b]133;B\x07cargo\x1b]133;C\x07",
+        );
+        let prompt_row = terminal.metadata.current_prompt_row;
+
+        processor.process_bytes(&mut terminal, b"\x1b[3J");
+
+        assert_eq!(terminal.metadata.current_prompt_row, prompt_row);
+        let snap = snapshot_terminal(&mut terminal);
+        assert_eq!(
+            snapshot_row_text(snap.rows.last().unwrap()).trim_end(),
+            "cargo"
+        );
     }
 
     #[test]
