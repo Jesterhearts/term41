@@ -224,20 +224,13 @@ pub(crate) fn run(
 
 impl AppHost {
     fn show_pending_toast(&mut self) -> Option<Instant> {
-        let host = self
-            .windows
-            .values_mut()
-            .filter(|host| host.window.is_some() && host.modals.toast_deadline.is_none())
-            .max_by_key(|host| {
-                let address = host.render.event_proxy.address;
-                (Some(address.id) == self.last_focused, address.generation)
-            })?;
-        let message = self
-            .recording_warnings
-            .pop_front()
-            .or_else(crate::take_log_toast)?;
-        let _ = host.handle_message(WindowMessage::ShowToast(message));
-        host.modals.toast_deadline
+        show_pending_toast(
+            self.windows
+                .values_mut()
+                .filter(|host| host.window.is_some()),
+            self.last_focused,
+            &mut self.recording_warnings,
+        )
     }
 
     fn open_window(
@@ -466,6 +459,24 @@ impl AppHost {
             self.exit_status = ExitCode::FAILURE;
         }
     }
+}
+
+fn show_pending_toast<'a>(
+    windows: impl Iterator<Item = &'a mut WindowHost>,
+    last_focused: Option<WindowId>,
+    recording_warnings: &mut VecDeque<String>,
+) -> Option<Instant> {
+    let host = windows
+        .filter(|host| host.modals.toast_deadline.is_none())
+        .max_by_key(|host| {
+            let address = host.render.event_proxy.address;
+            (Some(address.id) == last_focused, address.generation)
+        })?;
+    let message = recording_warnings
+        .pop_front()
+        .or_else(crate::take_log_toast)?;
+    let _ = host.handle_message(WindowMessage::ShowToast(message));
+    host.modals.toast_deadline
 }
 
 impl ApplicationHandler<AppEvent> for AppHost {
@@ -713,5 +724,30 @@ impl ApplicationHandler<AppEvent> for AppHost {
             )
             .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_recording_warning_waits_for_the_current_toast() {
+        let (mut host, _) = crate::window_host::headless_host();
+        host.handle_message(WindowMessage::ShowToast("already visible".to_owned()))
+            .unwrap();
+        let mut pending = VecDeque::from(["Partial recording: session.rec".to_owned()]);
+        assert!(show_pending_toast(std::iter::once(&mut host), None, &mut pending).is_none());
+        assert_eq!(pending.len(), 1);
+
+        host.modals.toast_deadline = Some(Instant::now());
+        host.tick();
+        assert!(show_pending_toast(std::iter::once(&mut host), None, &mut pending).is_some());
+        assert!(pending.is_empty());
+        let state = host.render.input_state.lock();
+        assert_eq!(
+            state.toast.as_ref().unwrap().text,
+            "Partial recording: session.rec"
+        );
     }
 }

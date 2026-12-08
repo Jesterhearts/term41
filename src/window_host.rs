@@ -44,3 +44,5 @@ pub(crate) use window_picker::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::headless_host;

@@ -102,6 +102,13 @@ pub(crate) struct SessionView {
     pub(crate) startup_redraw: Option<WindowProxy>,
 }
 
+pub(crate) fn notify_snapshot_ready(view: &SessionView) {
+    if let Some(proxy) = &view.startup_redraw {
+        proxy.send_event(WindowMessage::RequestStartupRedraw);
+    }
+    unpark_thread_if_started(&view.renderer);
+}
+
 /// A live session, split by the thread that owns each half.
 pub(crate) struct Session {
     pub(crate) tab: Tab,
@@ -220,11 +227,7 @@ pub(crate) fn spawn_session(
             pty_reader,
             snapshot_publisher,
             Box::new(move || {
-                let view = snapshot_route.view.lock();
-                if let Some(proxy) = &view.startup_redraw {
-                    proxy.send_event(WindowMessage::RequestStartupRedraw);
-                }
-                unpark_thread_if_started(&view.renderer);
+                notify_snapshot_ready(&snapshot_route.view.lock());
             }),
             Box::new(move |bytes| {
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);

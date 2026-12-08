@@ -29,7 +29,7 @@ use crate::reset_viewport_and_invalidate;
 use crate::selection_autoscroll_direction;
 use crate::selection_copy_source;
 
-pub(super) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::app::AppEvent>) {
+pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::app::AppEvent>) {
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -259,6 +259,45 @@ fn unverified_clipboard_reads_do_not_open_permission_prompts() {
         host.render.input_state.lock().toast.as_ref().unwrap().text,
         UNVERIFIED_CLIPBOARD_READ,
     );
+}
+
+#[cfg(all(unix, feature = "hardware-accelerated"))]
+#[test]
+fn session_stops_posting_startup_redraws_at_gpu_handoff() {
+    use crate::app::AppEvent;
+    use crate::session::notify_snapshot_ready;
+
+    let (mut host, events) = headless_host();
+    let tab_id = TabId(1);
+    let (endpoint, _pty, _reader) = test_pty(
+        tab_id,
+        terminal41::test_support::TestTerm::new_80x24().inner,
+        "exec cat",
+    );
+    let route = endpoint.route.clone();
+    route.view.lock().startup_redraw = Some(host.render.event_proxy.clone());
+    host.input.endpoints.insert(tab_id, endpoint);
+
+    for _ in 0..3 {
+        notify_snapshot_ready(&route.view.lock());
+    }
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|event| matches!(
+                event,
+                AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
+            ))
+            .count(),
+        3
+    );
+
+    host.handle_message(WindowMessage::ReleaseStartupSurface)
+        .unwrap();
+    for _ in 0..3 {
+        notify_snapshot_ready(&route.view.lock());
+    }
+    assert!(events.try_recv().is_err());
 }
 
 #[cfg(unix)]
