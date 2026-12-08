@@ -94,6 +94,18 @@ impl WindowHost {
             TabMessage::RecordingFinished(result) => {
                 super::recording::finish_recording(self, result)
             }
+            TabMessage::ShellHistoryLoaded { limit, entries } => {
+                if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
+                    endpoint.shell_history.loading = false;
+                    let config = super::command_editor_config(&self.render);
+                    if config.deep_history_integration && config.max_history == limit {
+                        endpoint.shell_history.loaded = Some((limit, entries));
+                    }
+                    if self.input.active_tab == Some(id) {
+                        refresh_command_editor_view(self);
+                    }
+                }
+            }
             TabMessage::LocalPasteReady {
                 requested_at,
                 target,
@@ -278,15 +290,6 @@ impl WindowHost {
             }
             WindowMessage::RemoveInputEndpoint(tab_id) => {
                 self.take_input_endpoint(tab_id);
-            }
-            WindowMessage::ShellHistoryLoaded { limit, entries } => {
-                self.command.shell_history_loading = false;
-                let config = super::command_editor_config(&self.render);
-                if config.deep_history_integration && config.max_history == limit {
-                    self.command.shell_history_limit = Some(limit);
-                    self.command.shell_history_entries = entries;
-                }
-                refresh_command_editor_view(self);
             }
             WindowMessage::RecentHistoryLoaded {
                 cwd,

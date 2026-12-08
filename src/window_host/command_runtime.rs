@@ -229,7 +229,7 @@ pub(crate) fn command_editor_view_for_tab(
         command_editor_view_context(&terminal)
     }?;
     let history_entries =
-        command_editor_history_entries(host, &config, context.current_dir.as_deref());
+        command_editor_history_entries(host, tab_id, &config, context.current_dir.as_deref());
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let settings = command_editor_settings(
         &config,

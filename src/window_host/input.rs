@@ -686,7 +686,8 @@ fn handle_command_editor_input(
         return Ok(false);
     };
     let history_cwd = context.current_dir.clone();
-    let history_entries = command_editor_history_entries(host, &config, history_cwd.as_deref());
+    let history_entries =
+        command_editor_history_entries(host, tab_id, &config, history_cwd.as_deref());
     let (handled, view, submitted_command) = {
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return Ok(false);

@@ -975,7 +975,7 @@ impl RenderHost {
                 scrollback_lines: self.config.scrollback_lines,
                 cwd: cwd.or_else(|| self.launch_directory.clone()),
                 command: None,
-                environment: self.launch_environment.as_deref(),
+                environment: self.launch_environment.clone(),
                 window_sync_epoch: self.window_resize_epoch,
             },
             &self.config,

@@ -265,7 +265,7 @@ pub(crate) fn command_editor_settings_for_mouse(
     }?;
     let command_words = super::editor_command_words(host, &config);
     let history_entries =
-        command_editor_history_entries(host, &config, context.current_dir.as_deref());
+        command_editor_history_entries(host, tab_id, &config, context.current_dir.as_deref());
     Some((
         command_editor_settings(
             &config,

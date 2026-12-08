@@ -30,6 +30,7 @@ use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
 use crate::unpark_thread_if_started;
 use crate::window_host::InputEndpoint;
+use crate::window_host::SessionShellHistory;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
@@ -43,7 +44,7 @@ pub(crate) fn next_tab_id() -> TabId {
 }
 
 /// Everything that differs between one session and the next.
-pub(crate) struct SessionRequest<'a> {
+pub(crate) struct SessionRequest {
     pub(crate) id: TabId,
     /// Terminal grid width in cells.
     pub(crate) cols: u32,
@@ -56,7 +57,7 @@ pub(crate) struct SessionRequest<'a> {
     /// Program to run in place of the user's shell, from the command line.
     pub(crate) command: Option<Vec<OsString>>,
     /// Launcher's environment for a window opened by another term41 process.
-    pub(crate) environment: Option<&'a [(OsString, OsString)]>,
+    pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) window_sync_epoch: u64,
 }
 
@@ -93,7 +94,7 @@ pub(crate) struct Session {
 
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
 pub(crate) fn spawn_session(
-    request: SessionRequest<'_>,
+    request: SessionRequest,
     config: &Config,
     fonts: &FontSystem,
     render_thread_handle: Arc<OnceLock<Thread>>,
@@ -142,6 +143,13 @@ pub(crate) fn spawn_session(
         pending_permissions: Mutex::default(),
     });
 
+    let history_directory = cwd.clone().or_else(|| {
+        if environment.is_none() {
+            std::env::current_dir().ok()
+        } else {
+            None
+        }
+    });
     let child_route = route.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
@@ -153,7 +161,7 @@ pub(crate) fn spawn_session(
             cell_height,
             Some(term_features),
             command,
-            environment,
+            environment.as_deref(),
             config.shell_integration.hooks || config.command_editor.enabled,
             cwd,
             terminal_thread.thread_handle.clone(),
@@ -253,6 +261,11 @@ pub(crate) fn spawn_session(
             hooked_shell: pty.hooked_shell(),
             shell_editing: Default::default(),
             pending_local_paste: None,
+            shell_history: SessionShellHistory {
+                environment,
+                directory: history_directory,
+                ..SessionShellHistory::default()
+            },
             route: route.clone(),
         },
         tab: Tab {

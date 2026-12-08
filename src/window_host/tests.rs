@@ -58,9 +58,6 @@ pub(super) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             catalog_updated: None,
             catalog_loading: false,
             history_writer: Default::default(),
-            shell_history_entries: Vec::new(),
-            shell_history_limit: None,
-            shell_history_loading: false,
             recent_history: None,
             recent_history_loading: false,
         },
@@ -130,6 +127,7 @@ pub(super) fn test_pty(
         hooked_shell: None,
         shell_editing: Default::default(),
         pending_local_paste: None,
+        shell_history: Default::default(),
         route: Arc::new(crate::session::SessionRoute {
             view: crate::session::SessionView {
                 renderer: Default::default(),

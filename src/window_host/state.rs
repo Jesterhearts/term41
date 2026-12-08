@@ -69,10 +69,6 @@ pub(crate) enum WindowMessage {
         start_terminal: Box<dyn FnOnce() + Send>,
     },
     RemoveInputEndpoint(TabId),
-    ShellHistoryLoaded {
-        limit: usize,
-        entries: Vec<HistoryEntry>,
-    },
     RecentHistoryLoaded {
         cwd: PathBuf,
         limit: usize,
@@ -119,6 +115,10 @@ pub(crate) enum TabMessage {
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
     RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
     RecordingFinished(crate::output_recording::RecordingResult),
+    ShellHistoryLoaded {
+        limit: usize,
+        entries: Vec<HistoryEntry>,
+    },
     LocalPasteReady {
         requested_at: Instant,
         target: LocalPasteTarget,
@@ -198,7 +198,16 @@ pub(crate) struct InputEndpoint {
     pub(crate) hooked_shell: Option<hooks41::Shell>,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
     pub(crate) pending_local_paste: Option<PendingLocalPaste>,
+    pub(crate) shell_history: SessionShellHistory,
     pub(crate) route: Arc<SessionRoute>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionShellHistory {
+    pub(crate) environment: Option<LaunchEnvironment>,
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) loaded: Option<(usize, Vec<HistoryEntry>)>,
+    pub(crate) loading: bool,
 }
 
 #[derive(Clone)]
@@ -393,9 +402,6 @@ pub(crate) struct CommandRuntime {
     pub(crate) catalog_updated: Option<Instant>,
     pub(crate) catalog_loading: bool,
     pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
-    pub(crate) shell_history_entries: Vec<HistoryEntry>,
-    pub(crate) shell_history_limit: Option<usize>,
-    pub(crate) shell_history_loading: bool,
     pub(crate) recent_history: Option<RecentHistory>,
     pub(crate) recent_history_loading: bool,
 }

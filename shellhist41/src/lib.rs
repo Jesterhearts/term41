@@ -57,6 +57,85 @@ impl Default for ShellHistoryOptions {
     }
 }
 
+/// The environment and initial directory of the shell whose history is read.
+/// An explicit environment replaces the process environment, including absent
+/// variables.
+#[derive(Clone, Copy, Default)]
+pub struct ShellHistoryContext<'a> {
+    pub environment: Option<&'a [(OsString, OsString)]>,
+    pub cwd: Option<&'a Path>,
+}
+
+impl ShellHistoryContext<'_> {
+    fn var(
+        self,
+        name: &str,
+    ) -> Option<OsString> {
+        let Some(environment) = self.environment else {
+            return env::var_os(name);
+        };
+        let name = OsStr::new(name);
+        environment.iter().rev().find_map(|(key, value)| {
+            let matches = if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key == name
+            };
+            matches.then(|| value.clone())
+        })
+    }
+
+    fn shell(self) -> Option<OsString> {
+        self.var("SHELL").or_else(|| {
+            if cfg!(windows) {
+                self.var("ComSpec")
+            } else {
+                None
+            }
+        })
+    }
+
+    fn working_directory(self) -> Option<PathBuf> {
+        if let Some(cwd) = self.cwd {
+            return Some(cwd.to_owned());
+        }
+        if self.environment.is_none() {
+            return env::current_dir().ok();
+        }
+        self.var("HOME")
+            .or_else(|| {
+                if cfg!(windows) {
+                    self.var("USERPROFILE")
+                } else {
+                    None
+                }
+            })
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    }
+
+    fn resolve(
+        self,
+        path: &Path,
+    ) -> Option<PathBuf> {
+        if path.is_absolute() {
+            Some(path.to_owned())
+        } else {
+            Some(self.working_directory()?.join(path))
+        }
+    }
+
+    fn find_on_path(
+        self,
+        program: &str,
+    ) -> Option<PathBuf> {
+        let paths = self.var("PATH")?;
+        env::split_paths(&paths)
+            .filter_map(|path| self.resolve(&path.join(program)))
+            .find(|path| path.is_file())
+    }
+}
+
 #[derive(Debug)]
 pub enum ShellHistoryError {
     UnsupportedShell(Option<OsString>),
@@ -92,43 +171,41 @@ impl Error for ShellHistoryError {}
 pub fn load_current_shell_history(
     options: &ShellHistoryOptions
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let providers = current_history_providers(options);
-    if providers.is_empty() {
-        return Err(ShellHistoryError::UnsupportedShell(env::var_os("SHELL")));
-    }
+    load_shell_history(ShellHistoryContext::default(), options)
+}
 
+pub fn load_shell_history(
+    context: ShellHistoryContext<'_>,
+    options: &ShellHistoryOptions,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    let shell = context.shell();
     let mut last_error = None;
-    for provider in providers {
-        match load_provider_history(provider, options) {
+    let atuin_present =
+        context.var("ATUIN_SESSION").is_some() || context.var("ATUIN_HISTORY_ID").is_some();
+    if options.prefer_atuin
+        && atuin_present
+        && let Some(program) = context.find_on_path("atuin")
+    {
+        match load_atuin_history(context, &program, options) {
             Ok(entries) => return Ok(entries),
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| ShellHistoryError::UnsupportedShell(env::var_os("SHELL"))))
+
+    match (detect_shell_provider(shell.as_deref()), shell) {
+        (Some(provider @ (ShellHistorySource::Bash | ShellHistorySource::Zsh)), _) => {
+            load_file_history(context, provider, options)
+        }
+        (Some(ShellHistorySource::Fish), Some(shell)) => load_fish_history(context, shell, options),
+        (Some(ShellHistorySource::PowerShell), Some(shell)) => {
+            load_powershell_history(context, shell, options)
+        }
+        (_, shell) => Err(last_error.unwrap_or(ShellHistoryError::UnsupportedShell(shell))),
+    }
 }
 
 pub fn detect_current_shell() -> Option<ShellHistorySource> {
-    detect_shell_provider(env::var_os("SHELL").as_deref())
-}
-
-fn current_history_providers(options: &ShellHistoryOptions) -> Vec<ShellHistorySource> {
-    let mut providers = Vec::new();
-    if options.prefer_atuin && atuin_env_present() && command_on_path("atuin") {
-        providers.push(ShellHistorySource::Atuin);
-    }
-    if let Some(provider) = detect_current_shell() {
-        push_unique_provider(&mut providers, provider);
-    }
-    providers
-}
-
-fn push_unique_provider(
-    providers: &mut Vec<ShellHistorySource>,
-    provider: ShellHistorySource,
-) {
-    if !providers.contains(&provider) {
-        providers.push(provider);
-    }
+    detect_shell_provider(ShellHistoryContext::default().shell().as_deref())
 }
 
 fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
@@ -148,25 +225,14 @@ fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
     }
 }
 
-fn load_provider_history(
-    provider: ShellHistorySource,
-    options: &ShellHistoryOptions,
-) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let entries = match provider {
-        ShellHistorySource::Bash => load_file_history(provider, options)?,
-        ShellHistorySource::Zsh => load_file_history(provider, options)?,
-        ShellHistorySource::Fish => load_fish_history(options)?,
-        ShellHistorySource::PowerShell => load_powershell_history(options)?,
-        ShellHistorySource::Atuin => load_atuin_history(options)?,
-    };
-    Ok(entries)
-}
-
 fn load_file_history(
+    context: ShellHistoryContext<'_>,
     provider: ShellHistorySource,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let history_file = history_file_path(provider).ok_or(ShellHistoryError::HistoryFileMissing)?;
+    let history_file = history_file_path(context, provider)
+        .and_then(|path| context.resolve(&path))
+        .ok_or(ShellHistoryError::HistoryFileMissing)?;
     let raw = read_history_tail(&history_file)?;
     let commands = match provider {
         ShellHistorySource::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
@@ -176,14 +242,17 @@ fn load_file_history(
     Ok(entries(provider, commands, options.max_entries))
 }
 
-fn history_file_path(provider: ShellHistorySource) -> Option<PathBuf> {
-    if let Some(path) = env::var_os("HISTFILE") {
+fn history_file_path(
+    context: ShellHistoryContext<'_>,
+    provider: ShellHistorySource,
+) -> Option<PathBuf> {
+    if let Some(path) = context.var("HISTFILE") {
         return (!path.is_empty()).then(|| PathBuf::from(path));
     }
     match provider {
-        ShellHistorySource::Bash => Some(PathBuf::from(env::var_os("HOME")?).join(".bash_history")),
+        ShellHistorySource::Bash => Some(PathBuf::from(context.var("HOME")?).join(".bash_history")),
         ShellHistorySource::Zsh => {
-            let directory = env::var_os("ZDOTDIR").or_else(|| env::var_os("HOME"))?;
+            let directory = context.var("ZDOTDIR").or_else(|| context.var("HOME"))?;
             Some(PathBuf::from(directory).join(".zsh_history"))
         }
         _ => None,
@@ -230,12 +299,14 @@ fn decode_zsh_metafied(raw: &[u8]) -> String {
 }
 
 fn load_fish_history(
-    options: &ShellHistoryOptions
+    context: ShellHistoryContext<'_>,
+    shell: OsString,
+    options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     let max = options.max_entries.max(1).to_string();
     let script = format!("history search --reverse --null --max {max}");
-    let shell = env::var_os("SHELL").unwrap_or_else(|| OsString::from("fish"));
     let output = run_command(
+        context,
         shell,
         ["--no-config", "-c", script.as_str()],
         options.timeout,
@@ -248,10 +319,12 @@ fn load_fish_history(
 }
 
 fn load_powershell_history(
-    options: &ShellHistoryOptions
+    context: ShellHistoryContext<'_>,
+    shell: OsString,
+    options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let shell = env::var_os("SHELL").ok_or(ShellHistoryError::UnsupportedShell(None))?;
     let output = run_command(
+        context,
         shell,
         [
             "-NoLogo",
@@ -267,7 +340,7 @@ fn load_powershell_history(
         .lines()
         .map(str::trim)
         .rfind(|line| !line.is_empty())
-        .map(PathBuf::from)
+        .and_then(|line| context.resolve(Path::new(line)))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
     let raw = read_history_tail(&history_file)?;
     Ok(entries(
@@ -278,10 +351,13 @@ fn load_powershell_history(
 }
 
 fn load_atuin_history(
-    options: &ShellHistoryOptions
+    context: ShellHistoryContext<'_>,
+    program: &Path,
+    options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     let output = run_command(
-        "atuin",
+        context,
+        program,
         [
             "history",
             "list",
@@ -385,23 +461,13 @@ fn push_history_command(
     }
 }
 
-fn atuin_env_present() -> bool {
-    env::var_os("ATUIN_SESSION").is_some() || env::var_os("ATUIN_HISTORY_ID").is_some()
-}
-
-fn command_on_path(command: &str) -> bool {
-    let Some(paths) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&paths).any(|path| path.join(command).is_file())
-}
-
 #[derive(Debug)]
 struct CommandOutput {
     stdout: Vec<u8>,
 }
 
 fn run_command<I, S>(
+    context: ShellHistoryContext<'_>,
     command: impl AsRef<OsStr>,
     args: I,
     timeout: Duration,
@@ -410,8 +476,34 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let command_name = command.as_ref().to_string_lossy().to_string();
-    let mut child = Command::new(command)
+    let program = Path::new(command.as_ref());
+    let command_name = program.to_string_lossy().into_owned();
+    let program = if program.is_absolute() {
+        program.to_owned()
+    } else if program
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        context
+            .resolve(program)
+            .ok_or_else(|| ShellHistoryError::Command(io::ErrorKind::NotFound.into()))?
+    } else if context.environment.is_some() {
+        context
+            .find_on_path(&command_name)
+            .ok_or_else(|| ShellHistoryError::Command(io::ErrorKind::NotFound.into()))?
+    } else {
+        program.to_owned()
+    };
+    let mut command = Command::new(program);
+    if let Some(environment) = context.environment {
+        command
+            .env_clear()
+            .envs(environment.iter().map(|(k, v)| (k, v)));
+    }
+    if let Some(cwd) = context.working_directory() {
+        command.current_dir(cwd);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -508,6 +600,7 @@ mod tests {
     #[test]
     fn command_stdout_can_exceed_pipe_capacity() {
         let output = run_command(
+            ShellHistoryContext::default(),
             "head",
             ["-c", "1048576", "/dev/zero"],
             Duration::from_secs(3),
@@ -519,7 +612,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn command_timeout_does_not_wait_for_stdout() {
-        let error = run_command("sleep", ["5"], Duration::from_millis(30)).unwrap_err();
+        let error = run_command(
+            ShellHistoryContext::default(),
+            "sleep",
+            ["5"],
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
         assert!(matches!(error, ShellHistoryError::CommandTimedOut(_)));
     }
 

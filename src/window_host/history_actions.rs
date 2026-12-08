@@ -14,6 +14,7 @@ use super::InputRuntime;
 use super::RenderRuntime;
 use super::StartupState;
 use super::TabId;
+use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::history_deletion_view;
@@ -23,6 +24,79 @@ use super::set_history_deletion_query;
 use super::show_toast;
 use super::update_history_confirmation_view;
 use crate::history_runtime;
+
+#[cfg(all(test, unix))]
+#[test]
+fn forwarded_sessions_offer_only_their_own_shell_history() {
+    use crate::app::AppEvent;
+    use crate::session;
+
+    let root =
+        std::env::temp_dir().join(format!("term41-forwarded-history-{}", std::process::id()));
+    let fonts = font41::FontSystem::new(None, 16.0, 1);
+    let mut config = config41::Config::default();
+    config.command_editor.deep_history_integration = true;
+    for (index, file, command) in [
+        (1, "first.history", "echo first window"),
+        (2, "second.history", "echo second window"),
+    ] {
+        let cwd = root.join(index.to_string());
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join(file), format!("{command}\n")).unwrap();
+        let (mut host, events) = super::tests::headless_host();
+        host.render.input_state.lock().command_editor_config = config.command_editor.clone();
+        let tab_id = TabId(index);
+        let session = session::spawn_session(
+            session::SessionRequest {
+                id: tab_id,
+                cols: 80,
+                rows: 24,
+                scrollback_lines: 100,
+                cwd: Some(cwd.clone()),
+                command: Some(vec!["/bin/cat".into()]),
+                environment: Some(
+                    vec![
+                        ("SHELL".into(), "/bin/bash".into()),
+                        ("HISTFILE".into(), file.into()),
+                    ]
+                    .into(),
+                ),
+                window_sync_epoch: 0,
+            },
+            &config,
+            &fonts,
+            Default::default(),
+            host.render.event_proxy.clone(),
+            false,
+        )
+        .unwrap();
+        host.input.endpoints.insert(tab_id, session.endpoint);
+        host.input.active_tab = Some(tab_id);
+        assert!(
+            command_editor_history_entries(&mut host, tab_id, &config.command_editor, None)
+                .is_empty()
+        );
+        let AppEvent::Tab(id, reply @ TabMessage::ShellHistoryLoaded { .. }) =
+            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected the shell history worker reply");
+        };
+        assert_eq!(id, tab_id);
+        host.handle_tab_message(id, reply);
+        let offers =
+            command_editor_history_entries(&mut host, tab_id, &config.command_editor, None);
+        assert_eq!(
+            offers
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            [command]
+        );
+        std::fs::remove_file(cwd.join(file)).unwrap();
+        std::fs::remove_dir(cwd).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}
 
 pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
     render.input_state.lock().history_deletion.is_some()
@@ -73,57 +147,72 @@ pub(crate) fn scroll_host_history_deletion(
 
 pub(crate) fn command_editor_history_entries(
     host: &mut WindowHost,
+    tab_id: TabId,
     config: &CommandEditorConfig,
     current_dir: Option<&std::path::Path>,
 ) -> Vec<HistoryEntry> {
-    let mut entries = shell_history_entries(host, config);
+    let mut entries = shell_history_entries(host, tab_id, config);
     entries.extend(persistent_history_entries(host, config, current_dir));
     entries
 }
 
-pub(crate) fn shell_history_entries(
+fn shell_history_entries(
     host: &mut WindowHost,
+    tab_id: TabId,
     config: &CommandEditorConfig,
 ) -> Vec<HistoryEntry> {
+    let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
+        return Vec::new();
+    };
+    let history = &mut endpoint.shell_history;
     if !config.deep_history_integration {
-        host.command.shell_history_entries.clear();
-        host.command.shell_history_limit = None;
+        history.loaded = None;
         return Vec::new();
     }
 
     let limit = config.max_history;
-    if host.command.shell_history_limit != Some(limit) && !host.command.shell_history_loading {
+    if let Some((_, entries)) = history.loaded.as_ref().filter(|(max, _)| *max == limit) {
+        return entries.clone();
+    }
+    if !history.loading {
         let proxy = host.render.event_proxy.clone();
+        let environment = history.environment.clone();
+        let directory = history.directory.clone();
         let worker = thread::Builder::new()
             .name("shell-history".into())
             .spawn(move || {
-                let entries =
-                    shellhist41::load_current_shell_history(&shellhist41::ShellHistoryOptions {
+                let entries = shellhist41::load_shell_history(
+                    shellhist41::ShellHistoryContext {
+                        environment: environment.as_deref(),
+                        cwd: directory.as_deref(),
+                    },
+                    &shellhist41::ShellHistoryOptions {
                         max_entries: limit,
                         ..shellhist41::ShellHistoryOptions::default()
-                    })
-                    .map(|entries| {
-                        entries
-                            .into_iter()
-                            .map(|entry| HistoryEntry::external(entry.command))
-                            .collect()
-                    })
-                    .unwrap_or_else(|error| {
-                        debug!("command editor deep history unavailable: {error}");
-                        Vec::new()
-                    });
-                proxy.send_event(WindowMessage::ShellHistoryLoaded { limit, entries });
+                    },
+                )
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| HistoryEntry::external(entry.command))
+                        .collect()
+                })
+                .unwrap_or_else(|error| {
+                    debug!("command editor deep history unavailable: {error}");
+                    Vec::new()
+                });
+                proxy.send_tab_event(tab_id, TabMessage::ShellHistoryLoaded { limit, entries });
             });
         match worker {
-            Ok(_) => host.command.shell_history_loading = true,
+            Ok(_) => history.loading = true,
             Err(error) => {
                 debug!("could not start shell history loader: {error}");
-                host.command.shell_history_limit = Some(limit);
+                history.loaded = Some((limit, Vec::new()));
             }
         }
     }
 
-    host.command.shell_history_entries.clone()
+    Vec::new()
 }
 
 fn persistent_history_entries(
