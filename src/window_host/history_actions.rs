@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -24,6 +25,54 @@ use super::set_history_deletion_query;
 use super::show_toast;
 use super::update_history_confirmation_view;
 use crate::history_runtime;
+
+#[cfg(all(test, unix))]
+#[test]
+fn clearing_directory_history_requires_a_verified_local_report() {
+    use terminal41::test_support::TestTerm;
+
+    let root = std::env::temp_dir().join(format!("term41-clear-history-{}", std::process::id()));
+    let cwd = root.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = history41::open(&root.join("history.sqlite3")).unwrap();
+    history41::store_command(
+        &store,
+        history_runtime::store_request(
+            "keep me".into(),
+            cwd.clone(),
+            &CommandEditorConfig::default(),
+        ),
+    )
+    .unwrap();
+    let (mut host, _) = super::tests::headless_host();
+    let id = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.inner.set_shell_prompt_token(Some("test-token"));
+    term.process(format!("\x1b]7;file://remote{}\x07", cwd.display()).as_bytes());
+    term.process(b"\x1b]133;A\x07\x1b]133;B;term41=test-token\x07");
+    let (endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+    let terminal = endpoint.terminal.clone();
+    host.input.endpoints.insert(id, endpoint);
+    open_clear_directory_history_confirmation(&mut host, id);
+    assert!(host.modals.confirmation.is_none());
+    assert_eq!(history41::all_commands(&store).unwrap().len(), 1);
+
+    let local = root.join("local-link");
+    std::os::unix::fs::symlink(&cwd, &local).unwrap();
+    terminal41::TerminalProcessor::new().process_bytes(
+        &mut terminal.lock(),
+        format!("\x1b]7;file://localhost{}\x07", local.display()).as_bytes(),
+    );
+    open_clear_directory_history_confirmation(&mut host, id);
+    let Some(Confirmation::History(confirmation)) = host.modals.confirmation.take() else {
+        panic!("expected a confirmation for the local prompt directory");
+    };
+    std::fs::remove_file(local).unwrap();
+    mutate_history(&store, confirmation).unwrap();
+    assert!(history41::all_commands(&store).unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
 
 #[cfg(all(test, unix))]
 #[test]
@@ -197,17 +246,14 @@ fn shell_history_entries(
                         .map(|entry| HistoryEntry::external(entry.command))
                         .collect()
                 })
-                .unwrap_or_else(|error| {
-                    debug!("command editor deep history unavailable: {error}");
-                    Vec::new()
-                });
+                .inspect_err(|error| debug!("command editor deep history unavailable: {error}"))
+                .ok();
                 proxy.send_tab_event(tab_id, TabMessage::ShellHistoryLoaded { limit, entries });
             });
         match worker {
             Ok(_) => history.loading = true,
             Err(error) => {
                 debug!("could not start shell history loader: {error}");
-                history.loaded = Some((limit, Vec::new()));
             }
         }
     }
@@ -308,12 +354,17 @@ pub(crate) fn open_clear_directory_history_confirmation(
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
     };
-    let Some(cwd) = target.terminal.lock().metadata.current_directory.clone() else {
-        show_toast(host, "Current directory is not available");
+    let Some(cwd) = target
+        .terminal
+        .lock()
+        .local_reported_directory()
+        .map(Path::to_owned)
+    else {
+        show_toast(host, "Verified local directory is not available");
         return;
     };
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::ClearDirectory(
-        cwd.clone(),
+        history41::DirectoryKey::resolve(&cwd),
     )));
     update_history_confirmation_view(
         host,
@@ -409,8 +460,8 @@ fn mutate_history(
         HistoryConfirmation::ClearAll => {
             (history41::clear_all(store), "History cleared".to_owned())
         }
-        HistoryConfirmation::ClearDirectory(cwd) => (
-            history41::clear_cwd(store, &cwd),
+        HistoryConfirmation::ClearDirectory(key) => (
+            history41::clear_directory(store, &key),
             "History cleared".to_owned(),
         ),
         HistoryConfirmation::DeleteEntries(keys) => (

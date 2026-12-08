@@ -56,7 +56,6 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             active_tab: None,
             window_hidden: false,
             window_focused: false,
-            launch_directory: None,
             launch_environment: None,
         },
         command: CommandRuntime {
@@ -124,11 +123,13 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     );
     host.input.endpoints.insert(original, endpoint);
     host.input.active_tab = Some(original);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
     super::events::open_input_tab(&mut host, None);
     assert!(matches!(
         actions.try_recv(),
         Ok(crate::renderer::RenderEvent::SpawnNewTab { .. })
     ));
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
     host.input
         .endpoints
@@ -152,6 +153,48 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
         read_pty_until(&mut new_reader, b"queued", timeout),
         b"queued"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let id = TabId(1);
+    let mut terminal = TestTerm::new_80x24();
+    terminal.process(b"\x1b[?1003h\x1b[?1006h");
+    let (endpoint, _pty, mut reader) =
+        test_pty(id, terminal.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+    {
+        let mut state = host.render.input_state.lock();
+        state.tab_order = vec![id];
+        state.cell_width = 8;
+        state.cell_height = 16;
+    }
+    host.mouse.pos = (16.0, 2.0);
+    super::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+    super::handle_mouse_input(&mut host, true, MouseButton::Right, false);
+    host.mouse.pos = (16.0, 32.0);
+    super::handle_mouse_input(&mut host, false, MouseButton::Right, false);
+    let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
+    writer.write(b"marker").unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"marker", timeout), b"marker");
+
+    super::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+    host.input
+        .endpoints
+        .get_mut(&id)
+        .unwrap()
+        .writer
+        .write(b"!")
+        .unwrap();
+    let reported = read_pty_until(&mut reader, b"!", timeout);
+    assert!(reported.starts_with(b"\x1b[<64;"), "{reported:?}");
 }
 
 #[cfg(unix)]
@@ -239,7 +282,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
 }
 
 #[cfg(unix)]
-pub(super) fn test_pty(
+pub(crate) fn test_pty(
     id: TabId,
     mut terminal: Terminal,
     script: &str,
@@ -295,7 +338,7 @@ pub(super) fn test_pty(
 }
 
 #[cfg(unix)]
-pub(super) fn read_pty_until(
+pub(crate) fn read_pty_until(
     reader: &mut pty_pipe41::PtyReader,
     expected: &[u8],
     timeout: std::time::Duration,

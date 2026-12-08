@@ -174,6 +174,22 @@ fn open_store(
     path: &Path,
     private_parent: bool,
 ) -> Result<HistoryStore, HistoryError> {
+    prepare_parent(path, private_parent)?;
+    #[cfg(unix)]
+    create_private_database(path)?;
+    let writer = open_connection(path)?;
+    initialize_schema(&writer)?;
+    let reader = open_connection(path)?;
+    Ok(HistoryStore {
+        reader: Arc::new(Mutex::new(reader)),
+        writer: Arc::new(Mutex::new(writer)),
+    })
+}
+
+fn prepare_parent(
+    path: &Path,
+    private_parent: bool,
+) -> Result<(), HistoryError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -193,21 +209,24 @@ fn open_store(
         #[cfg(not(unix))]
         let _ = private_parent;
     }
-    #[cfg(unix)]
-    create_private_database(path)?;
-    let writer = open_connection(path)?;
-    initialize_schema(&writer)?;
-    let reader = open_connection(path)?;
-    Ok(HistoryStore {
-        reader: Arc::new(Mutex::new(reader)),
-        writer: Arc::new(Mutex::new(writer)),
-    })
+    Ok(())
 }
 
 /// Preserve a corrupt database and its sidecars, then open a fresh database.
 /// On Unix, restrict access to the database directory as well as the file.
 /// Call this only for a dedicated directory owned by the application.
 pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
+    prepare_parent(path, true)?;
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".open.lock");
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_name)?;
+    // The lock outlives a rename of the database and its sidecars.
+    lock.lock()?;
     match open_store(path, true) {
         Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
             if matches!(
@@ -339,8 +358,8 @@ fn store_command_once(
     } else {
         insert_cwd_record(&tx, cwd, &request.command, submitted_at_sql)?;
         insert_global_record(&tx, cwd, &request.command, submitted_at_sql)?;
-        trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
     }
+    trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
     trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
     tx.commit()?;
     Ok(())
@@ -439,10 +458,27 @@ pub fn clear_cwd(
     store: &HistoryStore,
     cwd: &Path,
 ) -> Result<DeletionOutcome, HistoryError> {
-    let cwd = resolve_cwd(cwd);
+    clear_directory(store, &DirectoryKey::resolve(cwd))
+}
+
+/// The exact history key for a directory, resolved before asking for
+/// confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryKey(String);
+
+impl DirectoryKey {
+    pub fn resolve(path: &Path) -> Self {
+        Self(resolve_cwd(path).key)
+    }
+}
+
+pub fn clear_directory(
+    store: &HistoryStore,
+    key: &DirectoryKey,
+) -> Result<DeletionOutcome, HistoryError> {
     delete_with_cleanup(
         store,
-        |tx| delete_directory_rows(tx, &cwd.key),
+        |tx| delete_directory_rows(tx, &key.0),
         checkpoint_history,
     )
 }
@@ -1058,6 +1094,37 @@ mod tests {
         assert_eq!(commands(global_entries), ["b4", "a3", "a2", "a1"]);
         assert_eq!(commands(local_with_fallback), ["a3", "a2", "b4", "a1"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeating_the_newest_entry_applies_a_smaller_directory_limit() {
+        let root = temp_root("repeat_trims_directory");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        for index in 0..6 {
+            store_at(&store, format!("command {index}"), root.clone(), index);
+        }
+        store_with_retention(
+            &store,
+            "command 5",
+            root.clone(),
+            6,
+            HistoryRetention {
+                max_entries_per_cwd: 2,
+                ..HistoryRetention::default()
+            },
+        );
+        let entries = recent_commands(
+            &store,
+            HistoryQuery {
+                cwd: root.clone(),
+                limit: 20,
+                include_global_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(commands(entries), ["command 5", "command 4"]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

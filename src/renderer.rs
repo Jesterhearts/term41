@@ -759,9 +759,6 @@ impl RenderHost {
         }
 
         match action {
-            Action::CloseActiveTab => {
-                self.close_active_tab();
-            }
             Action::CloseWindow => self.request_close_window(&[]),
             Action::PasteAsBackground => {
                 self.handle_paste_as_background();
@@ -1003,14 +1000,6 @@ impl RenderHost {
         });
     }
 
-    fn close_active_tab(&mut self) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == self.active_tab_id) else {
-            return;
-        };
-
-        self.close_tab(idx);
-    }
-
     fn handle_child_exited(
         &mut self,
         tab_id: TabId,
@@ -1066,6 +1055,7 @@ impl RenderHost {
         self.config.bell = cfg.bell;
         self.config.scrollback_lines = cfg.scrollback_lines;
         self.config.status_line = cfg.status_line;
+        self.config.cursor_style = cfg.cursor_style;
         self.config.palette = cfg.palette.clone();
         self.config.feature_permissions = cfg.feature_permissions.clone();
         self.config.limits = cfg.limits;
@@ -1205,8 +1195,7 @@ impl RenderHost {
             snap.synchronized_update_active,
             renderer.terminal_layer_needs_repaint(),
         );
-        let was_suspended =
-            std::mem::replace(&mut self.terminal_area_suspended, suspend_terminal_area);
+        let was_suspended = self.terminal_area_suspended;
         if suspend_terminal_area {
             let presented = self
                 .last_terminal_snapshot
@@ -1262,31 +1251,35 @@ impl RenderHost {
         let sticky_prompt_row = if suspend_terminal_area {
             None
         } else {
-            let (images, sticky_prompt_row) =
-                debug_span!("reading terminal state").in_scope(|| {
-                    let terminal = self.tabs[active_idx].terminal.lock();
-                    let images = debug_span!("recording visible images").in_scope(|| {
-                        terminal41::view::visible_image_sources(
-                            terminal.active(),
-                            terminal.viewport(),
-                            terminal.cell_height(),
-                            terminal.cell_width(),
-                            terminal.kitty_images(),
-                            terminal.palette(),
-                            Instant::now(),
-                        )
-                        .collect::<Vec<_>>()
-                    });
-                    let sticky_prompt_row = sticky_prompt::row_snapshot(&terminal, &snap);
-                    (images, sticky_prompt_row)
+            let geometry = debug_span!("reading terminal state").in_scope(|| {
+                let terminal = self.tabs[active_idx].terminal.lock();
+                if !terminal.matches_render_snapshot(&snap) {
+                    return None;
+                }
+                let images = debug_span!("recording visible images").in_scope(|| {
+                    terminal41::view::visible_image_sources(
+                        terminal.active(),
+                        terminal.viewport(),
+                        terminal.cell_height(),
+                        terminal.cell_width(),
+                        terminal.kitty_images(),
+                        terminal.palette(),
+                        Instant::now(),
+                    )
+                    .collect::<Vec<_>>()
                 });
+                let sticky_prompt_row = sticky_prompt::row_snapshot(&terminal, &snap);
+                Some((images, sticky_prompt_row))
+            });
+            let Some((images, sticky_prompt_row)) = geometry else {
+                return;
+            };
             self.last_visible_images = images;
             sticky_prompt_row
         };
-        if !suspend_terminal_area
-            && (was_suspended || self.last_rendered_tab_id != Some(active_tab_id))
-        {
-            snap.to_mut().reset_cached_rows = true;
+        self.terminal_area_suspended = suspend_terminal_area;
+        if !suspend_terminal_area && was_suspended {
+            renderer.invalidate_terminal_rows();
         }
         if sticky_prompt_row.is_some() {
             sticky_prompt::apply_to_snapshot(snap.to_mut(), sticky_prompt_row);
@@ -1403,9 +1396,7 @@ impl RenderHost {
             return ScriptOutput::default();
         }
 
-        self.scripts.send_input(self.script_input(active_idx));
-
-        let output = self.scripts.output();
+        let output = self.scripts.update(self.script_input(active_idx));
         self.report_script_error(&output);
         output
     }
@@ -1416,6 +1407,7 @@ impl RenderHost {
     ) -> ScriptInput {
         let terminal = self.tabs[active_idx].terminal.lock();
         ScriptInput {
+            tab_id: self.tabs[active_idx].id.0,
             tab_title: terminal.metadata.current_title.clone(),
             cwd: terminal
                 .metadata
@@ -1424,6 +1416,7 @@ impl RenderHost {
                 .map(|path| path.to_string_lossy().into_owned()),
             tab_count: self.tabs.len(),
             active_tab_index: active_idx + 1,
+            ..ScriptInput::default()
         }
     }
 
@@ -1612,4 +1605,92 @@ impl RenderHost {
         }
         tab
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+    use crate::window_host::read_pty_until;
+    use crate::window_host::test_pty;
+
+    let (mut window, messages) = headless_host();
+    let (send, actions) = mpsc::channel();
+    window.render.event_tx = send;
+    let first = TabId(1);
+    let second = TabId(2);
+    let mut renderer = RenderHost::new(
+        actions,
+        mpsc::channel().1,
+        Default::default(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        Config::default(),
+        window.render.input_state.clone(),
+        Default::default(),
+        first,
+        None,
+        None,
+    );
+    let timeout = Duration::from_secs(5);
+    let mut readers = Vec::new();
+    for (id, script) in [
+        (first, "stty raw -echo; printf ready; read line"),
+        (second, "stty raw -echo; printf ready; exec cat"),
+    ] {
+        let (endpoint, pty, mut reader) = test_pty(id, TestTerm::new_80x24().inner, script);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        renderer.tabs.push(Tab {
+            id,
+            terminal: endpoint.terminal.clone(),
+            snapshot_output: endpoint.snapshot_output.clone(),
+            route: endpoint.route.clone(),
+            pty,
+            window_sync_epoch: 0,
+            terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+        });
+        readers.push(reader);
+        window.input.endpoints.insert(id, endpoint);
+    }
+    window.input.active_tab = Some(first);
+    assert!(crate::window_host::input::run_local_action(
+        &mut window,
+        Action::CloseActiveTab,
+        first
+    ));
+    window
+        .input
+        .endpoints
+        .get_mut(&first)
+        .unwrap()
+        .writer
+        .write(b"\n")
+        .unwrap();
+    read_pty_until(&mut readers[0], b"", timeout);
+    assert!(readers[0].output_ended());
+    renderer.handle_child_exited(first);
+    renderer.drain_render_events();
+    for message in messages.try_iter() {
+        if let AppEvent::Window(_, message) = message {
+            window.handle_message(message).unwrap();
+        }
+    }
+    assert_eq!(renderer.active_tab_id, second);
+    assert_eq!(renderer.tabs.len(), 1);
+    assert!(!window.input.endpoints.contains_key(&first));
+    window
+        .input
+        .endpoints
+        .get_mut(&second)
+        .unwrap()
+        .writer
+        .write(b"survived")
+        .unwrap();
+    assert_eq!(
+        read_pty_until(&mut readers[1], b"survived", timeout),
+        b"survived"
+    );
 }

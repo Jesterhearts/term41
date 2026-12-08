@@ -31,6 +31,8 @@ pub struct TerminalEffects {
     /// Latest host-driven geometry request emitted by VT controls such as
     /// DECSNLS / DECSCPP.
     pub resize_request: Option<(u32, u32)>,
+    /// The emulator changed its text area without a host window resize.
+    pub text_area_changed: bool,
     /// True if at least one BEL was seen while producing this batch.
     pub bell: bool,
     /// Host-driven OSC 52 clipboard requests that need app-level approval.
@@ -47,6 +49,7 @@ impl TerminalEffects {
         self.host_bytes.is_empty()
             && !self.input_context_changed
             && self.resize_request.is_none()
+            && !self.text_area_changed
             && !self.bell
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
@@ -61,6 +64,7 @@ impl TerminalEffects {
     ) {
         self.host_bytes.extend(other.host_bytes);
         self.input_context_changed |= other.input_context_changed;
+        self.text_area_changed |= other.text_area_changed;
         if other.resize_request.is_some() {
             self.resize_request = other.resize_request;
         }

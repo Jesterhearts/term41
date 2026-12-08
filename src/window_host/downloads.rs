@@ -7,6 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use terminal41::ItermDownload;
@@ -16,6 +17,20 @@ use super::TabId;
 use super::WindowHost;
 use super::WindowMessage;
 use super::show_toast;
+
+static FILE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn download_cleanup_pending() -> bool {
+    FILE_WRITES.load(Ordering::Acquire) != 0
+}
+
+struct FileWrite;
+
+impl Drop for FileWrite {
+    fn drop(&mut self) {
+        FILE_WRITES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub(crate) struct PendingDownload {
     tab_id: TabId,
@@ -191,6 +206,8 @@ fn save_download(
     overwrite: bool,
     approval: &AtomicBool,
 ) -> io::Result<bool> {
+    FILE_WRITES.fetch_add(1, Ordering::AcqRel);
+    let _file_write = FileWrite;
     if !approval.load(Ordering::Acquire) {
         return Ok(false);
     }

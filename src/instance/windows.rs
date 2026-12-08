@@ -50,6 +50,23 @@ use windows_sys::Win32::System::Threading::OpenProcessToken;
 
 pub(super) type PrivateDir = File;
 
+pub(super) fn graphical_session_id() -> io::Result<u32> {
+    let mut session = 0;
+    // SAFETY: The output pointer refers to a live u32 for the duration of the
+    // call.
+    let ok = unsafe {
+        windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+            std::process::id(),
+            &mut session,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(session)
+    }
+}
+
 struct LocalAllocation(*mut c_void);
 
 impl Drop for LocalAllocation {

@@ -8,6 +8,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
+#[cfg(unix)]
+use std::hash::Hash;
+#[cfg(unix)]
+use std::hash::Hasher;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -91,7 +95,41 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
     let root = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .ok_or_else(|| io::Error::other("no term41 runtime directory"))?;
-    elect_in(&root.join("term41-instance"), launch)
+    #[cfg(unix)]
+    let scope = display_scope(|name| std::env::var_os(name));
+    #[cfg(windows)]
+    let scope = windows::graphical_session_id()?.to_string();
+    let dir = root.join(format!("term41-instance-{scope}"));
+    elect_in(&dir, launch)
+}
+
+#[cfg(unix)]
+fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> String {
+    let var = |name| get(name).filter(|value| !value.is_empty());
+    let mut hash = std::hash::DefaultHasher::new();
+    if let Some(socket) = var("WAYLAND_SOCKET") {
+        // An inherited Wayland connection takes precedence over the named
+        // display.
+        "wayland-socket".hash(&mut hash);
+        let identity = socket
+            .to_str()
+            .and_then(|fd| fd.parse::<u32>().ok())
+            .and_then(|fd| fs::read_link(format!("/proc/self/fd/{fd}")).ok());
+        identity
+            .map_or(socket, PathBuf::into_os_string)
+            .hash(&mut hash);
+    } else if let Some(display) = var("WAYLAND_DISPLAY") {
+        "wayland".hash(&mut hash);
+        display.hash(&mut hash);
+    } else if let Some(display) = var("DISPLAY") {
+        "x11".hash(&mut hash);
+        display.hash(&mut hash);
+    } else {
+        var("SECURITYSESSIONID")
+            .or_else(|| var("XDG_SESSION_ID"))
+            .hash(&mut hash);
+    }
+    format!("{:016x}", hash.finish())
 }
 
 fn elect_in(
@@ -504,6 +542,23 @@ mod tests {
             command: Some(vec![format!("command {id}").into(), OsString::new()]),
             environment: vec![("TERM41_TEST".into(), id.to_string().into())],
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simultaneous_displays_elect_distinct_masters() {
+        let dir = TestDir::new();
+        let scope = |display: &str| {
+            display_scope(|name| match name {
+                "WAYLAND_DISPLAY" => Some(display.into()),
+                "DISPLAY" => Some(":0".into()),
+                _ => None,
+            })
+        };
+        let first = elect_in(&dir.0.join(scope("wayland-1")), &launch(1)).unwrap();
+        let second = elect_in(&dir.0.join(scope("wayland-2")), &launch(2)).unwrap();
+        assert!(matches!(first, Election::Master(_)));
+        assert!(matches!(second, Election::Master(_)));
     }
 
     #[test]

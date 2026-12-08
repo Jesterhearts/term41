@@ -48,12 +48,12 @@ pub(crate) fn action_owner(action: Action) -> ActionOwner {
         | Action::OpenCommandPalette
         | Action::ClearAllHistory
         | Action::ClearDirectoryHistory
-        | Action::ClearHistoryEntries => ActionOwner::Window,
+        | Action::ClearHistoryEntries
+        | Action::CloseActiveTab => ActionOwner::Window,
 
-        Action::CloseActiveTab
-        | Action::CloseWindow
-        | Action::PasteAsBackground
-        | Action::ClearPastedBackground => ActionOwner::Render,
+        Action::CloseWindow | Action::PasteAsBackground | Action::ClearPastedBackground => {
+            ActionOwner::Render
+        }
     }
 }
 
@@ -87,12 +87,15 @@ mod tests {
     }
 
     #[test]
-    fn tab_selection_is_window_owned_and_closing_is_render_owned() {
-        for action in [Action::NewTab, Action::NextTab, Action::PrevTab] {
+    fn tab_actions_are_bound_to_the_window_threads_selection() {
+        for action in [
+            Action::NewTab,
+            Action::NextTab,
+            Action::PrevTab,
+            Action::CloseActiveTab,
+        ] {
             assert_eq!(action_owner(action), ActionOwner::Window, "{action:?}");
         }
-        for action in [Action::CloseActiveTab, Action::CloseWindow] {
-            assert_eq!(action_owner(action), ActionOwner::Render, "{action:?}");
-        }
+        assert_eq!(action_owner(Action::CloseWindow), ActionOwner::Render);
     }
 }

@@ -6,7 +6,7 @@ mod downloads;
 mod events;
 mod history_actions;
 mod history_deletion;
-mod input;
+pub(crate) mod input;
 mod interaction;
 mod mouse;
 mod permissions;
@@ -23,6 +23,7 @@ pub(crate) use actions::*;
 pub(crate) use command_editor::*;
 pub(crate) use command_palette::*;
 use command_runtime::*;
+pub(crate) use downloads::download_cleanup_pending;
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 use history_actions::*;
@@ -47,3 +48,7 @@ pub(crate) use window_picker::*;
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::headless_host;
+#[cfg(all(test, unix))]
+pub(crate) use tests::read_pty_until;
+#[cfg(all(test, unix))]
+pub(crate) use tests::test_pty;

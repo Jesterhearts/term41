@@ -224,7 +224,7 @@ pub(crate) fn command_editor_view_for_tab(
     if !super::shell_editing_active(target) {
         return None;
     }
-    let command_words = editor_command_words(host, &config);
+    let command_words = editor_command_words(host, tab_id, &config);
     let context = {
         let target = host.input.endpoints.get(&tab_id)?;
         let terminal = target.terminal.lock();
@@ -247,16 +247,20 @@ pub(crate) fn command_editor_view_for_tab(
 
 pub(crate) fn editor_command_words(
     host: &mut WindowHost,
+    tab_id: TabId,
     config: &CommandEditorConfig,
 ) -> Arc<[String]> {
+    let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
+        return Arc::default();
+    };
     let stale = host
         .command
         .catalog_updated
         .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(5));
     let key = CatalogKey::new(
         config,
-        host.input.launch_environment.as_deref(),
-        host.input.launch_directory.as_deref(),
+        endpoint.shell_history.environment.as_deref(),
+        endpoint.shell_history.directory.as_deref(),
     );
     let matches = host.command.catalog.matches(&key);
     if !host.command.catalog_loading && (stale || !matches) {

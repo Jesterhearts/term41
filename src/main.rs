@@ -439,26 +439,27 @@ fn run_launch(
 
 fn resolve_command_palette_working_directory(
     current_dir: Option<PathBuf>,
+    home: Option<&std::path::Path>,
     argument: &str,
 ) -> Option<PathBuf> {
     let argument = argument.trim();
     if argument.is_empty() {
         return None;
     }
-    let path = expand_home_path(argument).unwrap_or_else(|| PathBuf::from(argument));
+    let path = if argument == "~" {
+        home?.to_owned()
+    } else if let Some(rest) = argument.strip_prefix("~/").or(if cfg!(windows) {
+        argument.strip_prefix("~\\")
+    } else {
+        None
+    }) {
+        home?.join(rest)
+    } else {
+        PathBuf::from(argument)
+    };
     if path.is_absolute() {
         Some(path)
     } else {
         Some(current_dir.map_or(path.clone(), |dir| dir.join(path)))
     }
-}
-
-fn expand_home_path(argument: &str) -> Option<PathBuf> {
-    if argument == "~" {
-        return dirs::home_dir();
-    }
-    let rest = argument
-        .strip_prefix("~/")
-        .or_else(|| argument.strip_prefix("~\\"))?;
-    Some(dirs::home_dir()?.join(rest))
 }

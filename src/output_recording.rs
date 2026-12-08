@@ -72,10 +72,10 @@ pub(crate) struct RecordingResult {
     _activity: RecordingActivity,
 }
 
-struct RecordingActivity;
+pub(crate) struct RecordingActivity;
 
 impl RecordingActivity {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         PENDING_RECORDINGS.fetch_add(1, Ordering::AcqRel);
         Self
     }
@@ -91,14 +91,28 @@ pub(crate) fn recordings_in_progress() -> bool {
     PENDING_RECORDINGS.load(Ordering::Acquire) != 0
 }
 
+struct RecordingQuota {
+    lock: File,
+    directory: PathBuf,
+}
+
+impl Drop for RecordingQuota {
+    fn drop(&mut self) {
+        // A concurrent PTY spawn can briefly inherit the descriptor before
+        // exec.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl PreparedRecording {
     fn new(
         path: PathBuf,
         writer: impl Write + Send + 'static,
-        quota: Option<(File, PathBuf)>,
+        quota: Option<RecordingQuota>,
     ) -> io::Result<Self> {
         let (activate, ready) = mpsc::channel::<RecordingJob>();
         let worker_path = path.clone();
+        let preparation = RecordingActivity::new();
         let worker = thread::Builder::new()
             .name("recording-writer".into())
             .spawn(move || {
@@ -109,11 +123,12 @@ impl PreparedRecording {
                     let _ = std::fs::remove_file(worker_path);
                     return;
                 };
+                drop(preparation);
                 // The session accepted this recording. Keep the quota lock
                 // through eviction, on the worker so filesystem work cannot
                 // block either the window or the terminal's output thread.
-                let eviction = quota.as_ref().map_or(Ok(()), |(_, directory)| {
-                    prune_recordings(directory, &worker_path)
+                let eviction = quota.as_ref().map_or(Ok(()), |quota| {
+                    prune_recordings(&quota.directory, &worker_path)
                 });
                 let end = match eviction {
                     Ok(()) => {
@@ -195,7 +210,10 @@ impl RecorderControl {
             .write(true)
             .open(parent.join(".quota.lock"))?;
         quota_lock.lock()?;
-        let quota = (quota_lock, parent.to_owned());
+        let quota = RecordingQuota {
+            lock: quota_lock,
+            directory: parent.to_owned(),
+        };
         let file = file.create_new(true).read(true).write(true).open(&path)?;
         if let Err(error) = file.lock() {
             drop(file);

@@ -62,15 +62,12 @@ fn worker_channels() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
 
 pub(super) fn spawn() -> Result<ClipboardWorker, String> {
     let (worker, requests, idle) = worker_channels();
+    idle.send(())
+        .expect("new clipboard worker owns the idle receiver");
     let after_write = worker.after_write.clone();
     thread::Builder::new()
         .name("clipboard".into())
-        .spawn(move || {
-            if idle.send(()).is_err() {
-                return;
-            }
-            run(requests, idle, &after_write);
-        })
+        .spawn(move || run(requests, idle, &after_write))
         .map_err(|error| format!("could not start clipboard worker: {error}"))?;
     Ok(worker)
 }
@@ -221,13 +218,16 @@ fn finish_write(
 ) -> Option<Request> {
     let mut state = after_write.lock().unwrap();
     state.write_deadline = None;
-    if let Some((read, deadline)) = state.read.take()
-        && Instant::now() < deadline
-    {
+    let expired = match state.read.take() {
         // The read owns the idle token before the write reports completion.
-        return Some(read);
-    }
+        Some((read, deadline)) if Instant::now() < deadline => return Some(read),
+        expired => expired,
+    };
     let _ = idle.send(());
+    drop(state);
+    if let Some((Request::ReadText(_, callback), _)) = expired {
+        callback(None);
+    }
     None
 }
 
@@ -322,7 +322,7 @@ pub(super) fn read_text_async(
     kind: ClipboardKind,
     callback: TextCallback,
 ) -> bool {
-    send(worker, Request::ReadText(kind, callback)).is_ok()
+    admit(worker, Request::ReadText(kind, callback), true).is_ok()
 }
 
 pub(super) fn set_text(
@@ -458,6 +458,35 @@ mod tests {
         );
         assert!(matches!(
             read.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn local_paste_callback_waits_for_the_copy() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        begin_set_selections(&worker, vec![kind], "copied text".into(), Box::new(|_| {})).unwrap();
+        let (send, receive) = mpsc::channel();
+        assert!(read_text_async(
+            &worker,
+            kind,
+            Box::new(move |text| send.send(text).unwrap())
+        ));
+        let Request::SetSelections(_, written, _) = requests.recv().unwrap() else {
+            panic!("expected the copy first");
+        };
+        assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let Some(Request::ReadText(selected, callback)) = finish_write(&idle, &worker.after_write)
+        else {
+            panic!("expected a pending paste");
+        };
+        assert_eq!(selected, kind);
+        callback(Some(written));
+        assert_eq!(receive.recv().unwrap().as_deref(), Some("copied text"));
+        assert!(matches!(
+            receive.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
     }

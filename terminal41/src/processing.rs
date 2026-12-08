@@ -449,10 +449,11 @@ impl TerminalProcessor {
         let terminal = access.terminal();
         // A VT command can change the text area even if the host cannot
         // honor the accompanying window-size request.
-        if viewport_before != (terminal.viewport.cols, terminal.viewport.rows)
-            && let Some(size) = terminal.record_text_area_resize()
-        {
-            size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
+        if viewport_before != (terminal.viewport.cols, terminal.viewport.rows) {
+            effects.text_area_changed = true;
+            if let Some(size) = terminal.record_text_area_resize() {
+                size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
+            }
         }
         (root_offset, effects)
     }

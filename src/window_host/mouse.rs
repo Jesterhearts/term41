@@ -201,7 +201,16 @@ pub(crate) fn handle_cursor_moved(
             return;
         }
         host.mouse.last_motion_position = Some(motion_position);
-        let button = host.mouse.mouse_buttons.primary_held();
+        let button = [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+            .into_iter()
+            .find(|button| {
+                host.mouse
+                    .reported_presses
+                    .get(button)
+                    .is_some_and(|(id, _)| Some(*id) == host.input.active_tab)
+            })
+            .and_then(terminal_mouse_button)
+            .unwrap_or(TermMouseButton::None);
         let mods = mouse_modifiers(&host.keyboard);
         let Some(target) = active_input_target(&mut host.input) else {
             return;
@@ -256,7 +265,7 @@ pub(crate) fn command_editor_settings_for_mouse(
         let terminal = target.terminal.lock();
         command_editor_view_context(&terminal)
     }?;
-    let command_words = super::editor_command_words(host, &config);
+    let command_words = super::editor_command_words(host, tab_id, &config);
     let history_entries =
         command_editor_history_entries(host, tab_id, &config, context.current_dir.as_deref());
     Some((
@@ -381,6 +390,18 @@ pub(crate) fn handle_mouse_input(
 ) {
     if !pressed {
         host.mouse.mouse_buttons.set(button, false);
+        if let Some((tab, press_position)) = host.mouse.reported_presses.remove(&button) {
+            let position = if host.input.active_tab == Some(tab) {
+                app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
+                    .unwrap_or(press_position)
+            } else {
+                press_position
+            };
+            if let Some(button) = terminal_mouse_button(button) {
+                send_reported_mouse_button(host, tab, button, MouseEventKind::Release, position);
+            }
+            return;
+        }
     }
     if let Some(owner) = super::modal_input_owner(host) {
         stop_selection_drag(&mut host.mouse);
@@ -414,11 +435,8 @@ pub(crate) fn handle_mouse_input(
             return;
         }
     }
-    let term_button = match button {
-        MouseButton::Left => TermMouseButton::Left,
-        MouseButton::Middle => TermMouseButton::Middle,
-        MouseButton::Right => TermMouseButton::Right,
-        _ => return,
+    let Some(term_button) = terminal_mouse_button(button) else {
+        return;
     };
     host.mouse.mouse_buttons.set(button, pressed);
 
@@ -433,11 +451,21 @@ pub(crate) fn handle_mouse_input(
         host.mouse.last_motion_position = None;
     }
     if finish_mouse_selection(host, pressed, button) == MouseHandling::Handled
-        || report_mouse_button_to_app(host, pressed, term_button) == MouseHandling::Handled
+        || (pressed
+            && report_mouse_press_to_app(host, button, term_button) == MouseHandling::Handled)
     {
         return;
     }
     handle_terminal_mouse_input(host, pressed, button);
+}
+
+fn terminal_mouse_button(button: MouseButton) -> Option<TermMouseButton> {
+    match button {
+        MouseButton::Left => Some(TermMouseButton::Left),
+        MouseButton::Middle => Some(TermMouseButton::Middle),
+        MouseButton::Right => Some(TermMouseButton::Right),
+        _ => None,
+    }
 }
 
 fn handle_modal_mouse_input(
@@ -788,45 +816,54 @@ fn finish_mouse_selection(
     MouseHandling::Unhandled
 }
 
-fn report_mouse_button_to_app(
+fn report_mouse_press_to_app(
     host: &mut WindowHost,
-    pressed: bool,
+    button: MouseButton,
     term_button: TermMouseButton,
 ) -> MouseHandling {
     if forward_mouse_to_app(&host.keyboard, &mut host.input)
         && let Some(pos) = app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
+        && let Some(tab) = host.input.active_tab
     {
-        let kind = if pressed {
-            MouseEventKind::Press
-        } else {
-            MouseEventKind::Release
-        };
-        let mods = mouse_modifiers(&host.keyboard);
-        let Some(target) = active_input_target(&mut host.input) else {
-            return MouseHandling::Handled;
-        };
-        emit_host_input(
-            target,
-            HostInput::Mouse(HostMouse {
-                kind,
-                button: term_button,
-                col: pos.col,
-                row: pos.row,
-                pixel_x: pos.pixel_x,
-                pixel_y: pos.pixel_y,
-                mods,
-            }),
-            true,
-        );
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        if send_reported_mouse_button(host, tab, term_button, MouseEventKind::Press, pos) {
+            host.mouse.reported_presses.insert(button, (tab, pos));
+        }
         return MouseHandling::Handled;
     }
     MouseHandling::Unhandled
+}
+
+fn send_reported_mouse_button(
+    host: &mut WindowHost,
+    tab: TabId,
+    button: TermMouseButton,
+    kind: MouseEventKind,
+    pos: MouseReportPosition,
+) -> bool {
+    let mods = mouse_modifiers(&host.keyboard);
+    let Some(target) = host.input.endpoints.get_mut(&tab) else {
+        return false;
+    };
+    let sent = emit_host_input(
+        target,
+        HostInput::Mouse(HostMouse {
+            kind,
+            button,
+            col: pos.col,
+            row: pos.row,
+            pixel_x: pos.pixel_x,
+            pixel_y: pos.pixel_y,
+            mods,
+        }),
+        true,
+    );
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+    sent
 }
 
 fn handle_terminal_mouse_input(
@@ -848,21 +885,14 @@ fn handle_terminal_mouse_input(
                     {
                         view::hyperlink_in_row(prompt.row, &terminal.hyperlinks, col)
                     } else {
-                        terminal41::selection::active_screen_row_at_viewport_row(
+                        view::rendered_hyperlink_at(
                             terminal.active(),
                             terminal.viewport(),
+                            &terminal.hyperlinks,
                             terminal.on_alt_screen(),
                             viewport_row,
+                            col,
                         )
-                        .and_then(|row| {
-                            view::hyperlink_at(
-                                terminal.active(),
-                                terminal.viewport(),
-                                &terminal.hyperlinks,
-                                row,
-                                col,
-                            )
-                        })
                     };
                     link.map(str::to_owned)
                 };
@@ -1503,7 +1533,24 @@ pub(crate) fn app_mouse_report_position_at(
     x: f64,
     y: f64,
 ) -> Option<MouseReportPosition> {
-    let (_, cell_h, _, _) = layout_snapshot(&host.render);
+    let (cell_w, cell_h, gutter_w, _) = layout_snapshot(&host.render);
+    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
+    let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
+    let pitch = renderer41::layout::fitted_cell_pitch(available_h, cell_h);
+    let target = active_input_target(&mut host.input)?;
+    let terminal = target.terminal.lock();
+    let viewport = terminal.viewport();
+    if !(f64::from(gutter_w)
+        ..f64::from(gutter_w.saturating_add(cell_w.saturating_mul(viewport.cols))))
+        .contains(&x)
+        || !(f64::from(tab_bar)
+            ..f64::from(tab_bar)
+                + (f64::from(viewport.rows) * f64::from(pitch)).min(f64::from(available_h)))
+            .contains(&y)
+    {
+        return None;
+    }
+    drop(terminal);
     let pos = mouse_report_position_at(host, x, y);
     let target = active_input_target(&mut host.input)?;
     let terminal = target.terminal.lock();

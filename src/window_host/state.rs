@@ -23,7 +23,6 @@ pub(crate) use renderer41::TabId;
 use smol_str::SmolStr;
 use terminal41::ClipboardRequest;
 use terminal41::KittyFileRequest;
-use terminal41::MouseButton as TermMouseButton;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
@@ -125,7 +124,7 @@ pub(crate) enum TabMessage {
     },
     ShellHistoryLoaded {
         limit: usize,
-        entries: Vec<HistoryEntry>,
+        entries: Option<Vec<HistoryEntry>>,
     },
     LocalPasteReady {
         requested_at: Instant,
@@ -241,7 +240,7 @@ pub(crate) enum Confirmation {
 
 pub(crate) enum HistoryConfirmation {
     ClearAll,
-    ClearDirectory(PathBuf),
+    ClearDirectory(history41::DirectoryKey),
     DeleteEntries(Vec<history41::HistoryEntryKey>),
 }
 
@@ -404,7 +403,6 @@ pub(crate) struct InputRuntime {
     pub(crate) new_tab_input: Option<NewTabInput>,
     pub(crate) window_hidden: bool,
     pub(crate) window_focused: bool,
-    pub(crate) launch_directory: Option<PathBuf>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
 }
 
@@ -470,6 +468,7 @@ pub(crate) struct KeyboardRuntime {
     /// key only while its tab remains active.
     pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
     pub(crate) ime_preedit_active: bool,
+    pub(crate) ime_owner: Option<TabId>,
 }
 
 #[derive(Clone)]
@@ -493,6 +492,7 @@ pub(crate) enum ForwardedKeyEncoding {
 pub(crate) struct MouseRuntime {
     pub(crate) pos: (f64, f64),
     pub(crate) mouse_buttons: MouseButtonState,
+    pub(crate) reported_presses: HashMap<MouseButton, (TabId, MouseReportPosition)>,
     pub(crate) last_motion_position: Option<(u32, u32)>,
     pub(crate) last_click_time: Option<Instant>,
     pub(crate) last_titlebar_click: Option<(Instant, (f64, f64))>,
@@ -658,18 +658,6 @@ impl MouseButtonState {
             MouseButton::Middle => self.middle = pressed,
             MouseButton::Right => self.right = pressed,
             _ => {}
-        }
-    }
-
-    pub(crate) fn primary_held(&self) -> TermMouseButton {
-        if self.left {
-            TermMouseButton::Left
-        } else if self.middle {
-            TermMouseButton::Middle
-        } else if self.right {
-            TermMouseButton::Right
-        } else {
-            TermMouseButton::None
         }
     }
 }

@@ -416,6 +416,7 @@ pub(crate) fn apply_terminal_effects(
         host_bytes,
         input_context_changed: _,
         resize_request,
+        text_area_changed: _,
         bell,
         clipboard_requests,
         kitty_file_requests,
@@ -681,7 +682,7 @@ fn handle_command_editor_input(
     if !super::shell_editing_active(target) {
         return Ok(false);
     }
-    let command_words = super::editor_command_words(host, &config);
+    let command_words = super::editor_command_words(host, tab_id, &config);
     let Some(context) =
         command_editor_input_context(&host.input.endpoints[&tab_id].terminal.lock())
     else {
@@ -1111,6 +1112,10 @@ pub(crate) fn run_local_action(
         open_clear_directory_history_confirmation(host, tab_id);
         return true;
     }
+    if action == Action::CloseActiveTab {
+        send(&mut host.render, RenderEvent::CloseTab(tab_id));
+        return true;
+    }
     if action == Action::ClearHistoryEntries {
         open_history_deletion(host);
         return true;
@@ -1230,7 +1235,16 @@ pub(crate) fn run_local_command_palette_invocation(
             if invocation.action == Action::OpenWindow =>
         {
             let base = local_launch_directory(host, tab_id);
-            let cwd = resolve_command_palette_working_directory(base, &argument);
+            let home = host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .and_then(super::session_completion_home);
+            let cwd = resolve_command_palette_working_directory(base, home.as_deref(), &argument);
+            if cwd.is_none() {
+                show_toast(host, "No working directory for this argument");
+                return true;
+            }
             host.render
                 .event_proxy
                 .send_event(WindowMessage::OpenWindow(cwd));
@@ -1239,10 +1253,20 @@ pub(crate) fn run_local_command_palette_invocation(
         Some(CommandPaletteArgument::WorkingDirectory(argument))
             if invocation.action == Action::NewTab =>
         {
+            let home = host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .and_then(super::session_completion_home);
             let cwd = resolve_command_palette_working_directory(
                 local_launch_directory(host, tab_id),
+                home.as_deref(),
                 &argument,
             );
+            if cwd.is_none() {
+                show_toast(host, "No working directory for this argument");
+                return true;
+            }
             if let Some(dir) = cwd.as_ref()
                 && !dir.is_dir()
             {
@@ -1271,28 +1295,26 @@ pub(crate) fn open_tab_in_current_directory(host: &mut WindowHost) {
     super::events::open_input_tab(host, cwd);
 }
 
-fn local_launch_directory(
+pub(crate) fn local_launch_directory(
     host: &WindowHost,
     tab_id: TabId,
 ) -> Option<PathBuf> {
-    host.input
-        .endpoints
-        .get(&tab_id)
-        .and_then(|target| {
-            target
-                .foreground
-                .working_directory()
-                .filter(|dir| dir.is_dir())
-                .or_else(|| {
-                    let directory = target
-                        .terminal
-                        .lock()
-                        .local_reported_directory()
-                        .map(std::path::Path::to_owned);
-                    directory.filter(|dir| dir.is_dir())
-                })
-        })
-        .or_else(|| host.input.launch_directory.clone())
+    host.input.endpoints.get(&tab_id).and_then(|target| {
+        target
+            .foreground
+            .working_directory()
+            .filter(|dir| dir.is_dir())
+            .or_else(|| {
+                let directory = target
+                    .terminal
+                    .lock()
+                    .local_reported_directory()
+                    .map(std::path::Path::to_owned);
+                directory.filter(|dir| dir.is_dir())
+            })
+            .or_else(|| target.shell_history.directory.clone())
+            .or_else(|| super::session_completion_home(target).filter(|dir| dir.is_dir()))
+    })
 }
 
 pub(crate) fn handle_key_event(
@@ -1878,6 +1900,7 @@ fn route_local_input(
     let owner = super::modal_input_owner(host);
     if source == InputSource::Keyboard
         && host.keyboard.ime_preedit_active
+        && host.keyboard.ime_owner == host.input.active_tab
         && matches!(key, Key::Character(_))
         && !matches!(
             owner,
@@ -1986,14 +2009,14 @@ mod tests {
 
         let (mut host, replies) = headless_host();
         let tab = TabId(1);
-        host.input.launch_directory = Some(PathBuf::from("/var"));
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
-        let (endpoint, _pty, mut reader) = test_pty(
+        let (mut endpoint, _pty, mut reader) = test_pty(
             tab,
             TestTerm::new_80x24().inner,
             "cd / && printf ready && exec cat",
         );
+        endpoint.shell_history.directory = Some(PathBuf::from("/var"));
         let timeout = Duration::from_secs(5);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
@@ -2127,7 +2150,7 @@ mod tests {
         press(&mut host, false);
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::Action(Action::CloseActiveTab))
+            Ok(RenderEvent::CloseTab(TabId(1)))
         ));
         host.input.active_tab = Some(TabId(2));
         for _ in 0..3 {

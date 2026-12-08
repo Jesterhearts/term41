@@ -58,6 +58,8 @@ impl Drop for SupervisorLifetime {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScriptInput {
+    pub tab_id: u64,
+    pub generation: u64,
     pub tab_title: Option<String>,
     pub cwd: Option<String>,
     pub tab_count: usize,
@@ -67,6 +69,8 @@ pub(crate) struct ScriptInput {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScriptOutput {
+    pub tab_id: u64,
+    pub generation: u64,
     pub title: Option<String>,
     pub status_text: Option<StatusText>,
     pub error: Option<String>,
@@ -88,6 +92,7 @@ struct ScriptHandle {
 #[derive(Default)]
 pub(crate) struct ScriptRuntime {
     scripts: Vec<ScriptHandle>,
+    latest_input: Option<ScriptInput>,
 }
 
 impl ScriptRuntime {
@@ -110,7 +115,26 @@ impl ScriptRuntime {
                 )
             })
             .collect();
-        Self { scripts }
+        Self {
+            scripts,
+            latest_input: None,
+        }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        mut input: ScriptInput,
+    ) -> ScriptOutput {
+        if let Some(previous) = &self.latest_input {
+            input.generation = previous.generation;
+            if input != *previous {
+                input.generation = input.generation.wrapping_add(1);
+            }
+        }
+        self.send_input(input.clone());
+        let output = self.output_for(input.tab_id, input.generation);
+        self.latest_input = Some(input);
+        output
     }
 
     pub(crate) fn send_input(
@@ -137,15 +161,21 @@ impl ScriptRuntime {
         self.scripts.is_empty()
     }
 
-    pub(crate) fn output(&self) -> ScriptOutput {
+    fn output_for(
+        &self,
+        tab_id: u64,
+        generation: u64,
+    ) -> ScriptOutput {
         let mut merged = ScriptOutput::default();
         for script in &self.scripts {
             let output = script.output.load_full();
-            if merged.title.is_none() {
-                merged.title = output.title.clone();
-            }
-            if merged.status_text.is_none() {
-                merged.status_text = output.status_text.clone();
+            if output.tab_id == tab_id && output.generation == generation {
+                if merged.title.is_none() {
+                    merged.title = output.title.clone();
+                }
+                if merged.status_text.is_none() {
+                    merged.status_text = output.status_text.clone();
+                }
             }
             if merged.error.is_none() {
                 merged.error = output
@@ -392,7 +422,11 @@ fn set_latest_script_input(
     context: &Arc<Mutex<ScriptContext>>,
     input: ScriptInput,
 ) {
-    context.lock().input = input;
+    let mut context = context.lock();
+    if context.input != input {
+        context.output = ScriptOutput::default();
+        context.input = input;
+    }
 }
 
 fn drain_pending_script_input(
@@ -690,7 +724,10 @@ fn context_output(
     context: &Arc<Mutex<ScriptContext>>,
     error: Option<String>,
 ) -> ScriptOutput {
-    let mut script_output = context.lock().output.clone();
+    let context = context.lock();
+    let mut script_output = context.output.clone();
+    script_output.tab_id = context.input.tab_id;
+    script_output.generation = context.input.generation;
     script_output.error = error;
     script_output
 }
@@ -804,6 +841,34 @@ mod tests {
     }
 
     #[test]
+    fn sys_info_does_not_count_linux_guest_time_twice() {
+        let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext::default()));
+        install_terminal_module(&lua, context.clone()).unwrap();
+        lua.load(
+            r#"
+            local next_sample = 0
+            local samples = {"cpu 0 0 0 0 0 0 0 0 0 0", "cpu 50 0 0 50 0 0 0 0 40 0"}
+            io = {open = function(path)
+                if path ~= "/proc/stat" then return nil end
+                next_sample = next_sample + 1
+                return {read = function() return samples[next_sample] end, close = function() end}
+            end}
+        "#,
+        )
+        .exec()
+        .unwrap();
+        lua.load(include_str!("../examples/sys_info.lua"))
+            .exec()
+            .unwrap();
+        call_update(&lua).unwrap();
+        match &context.lock().output.status_text {
+            Some(StatusText::Append(status)) => assert!(status.contains("CPU 50%"), "{status}"),
+            other => panic!("missing status: {other:?}"),
+        }
+    }
+
+    #[test]
     fn resource_usage_permission_exposes_collectgarbage_and_os_clock() {
         let lua = sandboxed_lua(ScriptPermissions {
             resource_usage: true,
@@ -833,6 +898,7 @@ mod tests {
                 cwd: Some("/tmp/project".to_owned()),
                 tab_count: 3,
                 active_tab_index: 2,
+                ..ScriptInput::default()
             },
             output: ScriptOutput::default(),
         }));
@@ -861,7 +927,7 @@ terminal.set_status_text(terminal.current_cwd())
         let output = ArcSwap::from_pointee(ScriptOutput {
             title: Some("build".to_owned()),
             status_text: Some(StatusText::Replace("ok".to_owned())),
-            error: None,
+            ..ScriptOutput::default()
         });
 
         assert!(!publish_script_output_if_changed(
@@ -869,7 +935,7 @@ terminal.set_status_text(terminal.current_cwd())
             ScriptOutput {
                 title: Some("build".to_owned()),
                 status_text: Some(StatusText::Replace("ok".to_owned())),
-                error: None,
+                ..ScriptOutput::default()
             }
         ));
         assert!(publish_script_output_if_changed(
@@ -877,7 +943,7 @@ terminal.set_status_text(terminal.current_cwd())
             ScriptOutput {
                 title: Some("build".to_owned()),
                 status_text: Some(StatusText::Append("ok".to_owned())),
-                error: None,
+                ..ScriptOutput::default()
             }
         ));
         assert_eq!(
@@ -916,6 +982,7 @@ terminal.set_status_text(terminal.current_cwd())
                 output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
                 delivered: Default::default(),
             }],
+            ..ScriptRuntime::default()
         };
 
         assert!(!runtime.send_input(ScriptInput {
@@ -923,6 +990,46 @@ terminal.set_status_text(terminal.current_cwd())
             cwd: None,
             tab_count: 1,
             active_tab_index: 1,
+            ..ScriptInput::default()
         }));
+    }
+
+    #[test]
+    fn only_the_matching_tab_and_generation_can_set_the_title_or_status() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
+        let mut runtime = ScriptRuntime {
+            scripts: vec![ScriptHandle {
+                name: "project".into(),
+                tx,
+                output: output.clone(),
+                delivered: Default::default(),
+            }],
+            ..ScriptRuntime::default()
+        };
+        let a = ScriptInput {
+            tab_id: 1,
+            ..Default::default()
+        };
+        let b = ScriptInput {
+            tab_id: 2,
+            ..Default::default()
+        };
+        runtime.update(a.clone());
+        let first = rx.recv().unwrap();
+        output.store(Arc::new(ScriptOutput {
+            tab_id: first.tab_id,
+            generation: first.generation,
+            title: Some("Project A".into()),
+            status_text: Some(StatusText::Replace("A".into())),
+            ..Default::default()
+        }));
+        assert_eq!(
+            runtime.update(a.clone()).title.as_deref(),
+            Some("Project A")
+        );
+        assert_eq!(runtime.update(b), ScriptOutput::default());
+        rx.recv().unwrap();
+        assert_eq!(runtime.update(a), ScriptOutput::default());
     }
 }

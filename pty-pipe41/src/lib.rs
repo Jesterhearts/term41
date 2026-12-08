@@ -417,10 +417,15 @@ impl Pty {
         cell_width: u32,
         cell_height: u32,
     ) {
-        let _ = self
-            .master
-            .lock()
-            .resize(pty_size(cols, rows, cell_width, cell_height));
+        resize_master(&self.master, cols, rows, cell_width, cell_height);
+    }
+
+    /// Resize from the terminal worker when a VT command changes the text area.
+    pub fn resize_handle(&self) -> impl Fn(u32, u32, u32, u32) + Send + use<> {
+        let master = self.master.clone();
+        move |cols, rows, cell_width, cell_height| {
+            resize_master(&master, cols, rows, cell_width, cell_height);
+        }
     }
 
     pub fn foreground(&self) -> PtyForeground {
@@ -443,6 +448,18 @@ impl Pty {
             _ => None,
         }
     }
+}
+
+fn resize_master(
+    master: &parking_lot::Mutex<Box<dyn MasterPty + Send>>,
+    cols: u32,
+    rows: u32,
+    cell_width: u32,
+    cell_height: u32,
+) {
+    let _ = master
+        .lock()
+        .resize(pty_size(cols, rows, cell_width, cell_height));
 }
 
 fn pty_size(

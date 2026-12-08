@@ -212,6 +212,8 @@ pub(crate) fn spawn_session(
     let finish_recording = recorder.clone();
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
+    let resize_terminal = terminal.clone();
+    let resize_pty = pty.resize_handle();
     let snapshot_route = route.clone();
     let effects_route = route.clone();
     let drain_route = route.clone();
@@ -234,6 +236,17 @@ pub(crate) fn spawn_session(
                 record_output.write_chunk(bytes);
             }),
             Box::new(move |mut effects| {
+                if std::mem::take(&mut effects.text_area_changed) {
+                    // Read under the same lock as window-driven resizes so an
+                    // older VT update cannot overwrite newer PTY dimensions.
+                    let terminal = resize_terminal.lock();
+                    resize_pty(
+                        terminal.viewport().cols,
+                        terminal.viewport().rows,
+                        terminal.cell_width(),
+                        terminal.cell_height(),
+                    );
+                }
                 let requests = TerminalEffects {
                     clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
                     kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),

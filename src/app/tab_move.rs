@@ -121,14 +121,12 @@ impl AppHost {
             TabDestination::Existing { window, before } => (window, before),
             TabDestination::NewWindow(position) => {
                 let host = &self.windows[&source.id];
-                let cwd = tab
-                    .terminal
-                    .lock()
-                    .metadata
-                    .current_directory
-                    .clone()
-                    .or_else(|| host.input.launch_directory.clone());
-                let environment = host.input.launch_environment.clone();
+                let cwd = crate::window_host::input::local_launch_directory(host, id);
+                let environment = host
+                    .input
+                    .endpoints
+                    .get(&id)
+                    .and_then(|endpoint| endpoint.shell_history.environment.clone());
                 match self.open_window(
                     event_loop,
                     cwd,

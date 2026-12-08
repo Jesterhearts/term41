@@ -100,11 +100,14 @@ impl WindowHost {
                 if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
                     endpoint.shell_history.loading = false;
                     let config = super::command_editor_config(&self.render);
-                    if config.deep_history_integration && config.max_history == limit {
+                    if let Some(entries) = entries
+                        && config.deep_history_integration
+                        && config.max_history == limit
+                    {
                         endpoint.shell_history.loaded = Some((limit, entries));
-                    }
-                    if self.input.active_tab == Some(id) {
-                        refresh_command_editor_view(self);
+                        if self.input.active_tab == Some(id) {
+                            refresh_command_editor_view(self);
+                        }
                     }
                 }
             }
@@ -481,6 +484,14 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
+        if matches!(&event, WindowEvent::Ime(Ime::Commit(_)))
+            && self.input.new_tab_input.is_some()
+            && self.keyboard.ime_owner.take().is_some()
+        {
+            self.keyboard.ime_preedit_active = false;
+            update_preedit(self, None);
+            return;
+        }
         if matches!(
             &event,
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(Ime::Commit(_))
@@ -635,17 +646,26 @@ impl WindowHost {
                 Ime::Enabled => return,
                 Ime::Disabled => {
                     self.keyboard.ime_preedit_active = false;
+                    self.keyboard.ime_owner = None;
                     update_preedit(self, None);
                     return;
                 }
                 Ime::Preedit(text, cursor) => {
+                    if !text.is_empty() && !self.keyboard.ime_preedit_active {
+                        self.keyboard.ime_owner = self.input.active_tab;
+                    }
                     self.keyboard.ime_preedit_active = !text.is_empty();
-                    let preedit = (!text.is_empty()).then_some(PreeditState { text, cursor });
+                    let preedit = (!text.is_empty()
+                        && self.keyboard.ime_owner == self.input.active_tab)
+                        .then_some(PreeditState { text, cursor });
                     update_preedit(self, preedit);
                     return;
                 }
                 Ime::Commit(text) => {
-                    handle_ime_commit(self, &text);
+                    let owner = self.keyboard.ime_owner.take();
+                    if owner.is_none() || owner == self.input.active_tab {
+                        handle_ime_commit(self, &text);
+                    }
                     self.keyboard.ime_preedit_active = false;
                     update_preedit(self, None);
                     return;
@@ -713,6 +733,9 @@ fn set_input_tab(
     }
     host.input.active_tab = tab_id;
     if previous != tab_id {
+        if host.keyboard.ime_owner.is_some() {
+            update_preedit(host, None);
+        }
         if host.input.window_focused {
             report_tab_focus(&mut host.input, previous, false);
             report_tab_focus(&mut host.input, tab_id, true);

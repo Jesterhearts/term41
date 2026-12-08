@@ -1,10 +1,12 @@
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use std::time::Instant;
 
 use config41::CommandEditorConfig;
 use history41::HistoryRetention;
@@ -18,6 +20,7 @@ pub(crate) struct HistoryWriter {
     tx: Option<mpsc::SyncSender<HistoryJob>>,
     join_handle: Option<JoinHandle<()>>,
     dropped_writes: u64,
+    closing: Arc<AtomicBool>,
 }
 
 type HistoryJob = Box<dyn FnOnce(Option<&HistoryStore>) + Send>;
@@ -33,7 +36,7 @@ impl HistoryWriter {
                     warn!("persistent command history write failed: {error}");
                 }
             }
-            None => warn!("persistent command history dropped a write: database unavailable"),
+            None => warn!("accepted command history write could not be persisted before shutdown"),
         }) {
             self.record_drop();
         }
@@ -52,7 +55,7 @@ impl HistoryWriter {
         self.dropped_writes = self.dropped_writes.saturating_add(1);
         if self.dropped_writes == 1 || self.dropped_writes.is_multiple_of(100) {
             warn!(
-                "persistent command history dropped {} write request(s)",
+                "persistent command history queue rejected {} write request(s)",
                 self.dropped_writes
             );
         }
@@ -61,6 +64,7 @@ impl HistoryWriter {
 
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
         self.tx.take();
         if let Some(handle) = self.join_handle.take()
             && let Err(error) = handle.join()
@@ -72,6 +76,8 @@ impl Drop for HistoryWriter {
 
 pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
     let (tx, rx) = mpsc::sync_channel::<HistoryJob>(HISTORY_WRITE_QUEUE_SIZE);
+    let closing = Arc::new(AtomicBool::new(false));
+    let worker_closing = closing.clone();
     let join_handle = thread::Builder::new()
         .name("history-writer".into())
         .spawn(move || {
@@ -80,6 +86,7 @@ pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
                 rx,
                 history41::open_recovering,
                 Duration::from_secs(1),
+                &worker_closing,
             )
         })
         .map_err(|error| {
@@ -91,6 +98,7 @@ pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
         tx: Some(tx),
         join_handle: Some(join_handle),
         dropped_writes: 0,
+        closing,
     })
 }
 
@@ -99,27 +107,25 @@ fn run_history_jobs(
     rx: mpsc::Receiver<HistoryJob>,
     mut open: impl FnMut(&Path) -> Result<HistoryStore, history41::HistoryError>,
     retry_delay: Duration,
+    closing: &AtomicBool,
 ) {
     let mut store = None;
-    let mut retry_at = Instant::now();
+    let mut failures = 0usize;
     while let Ok(job) = rx.recv() {
-        if store.is_none() && Instant::now() >= retry_at {
-            let opened = open(path).or_else(|error| {
-                warn!(
-                    "persistent command history: retrying {}: {error}",
-                    path.display()
-                );
-                thread::sleep(retry_delay);
-                open(path)
-            });
-            match opened {
+        while store.is_none() && (failures < 3 || !closing.load(Ordering::Relaxed)) {
+            match open(path) {
                 Ok(opened) => store = Some(opened),
                 Err(error) => {
-                    warn!(
-                        "persistent command history: failed to open {}: {error}",
-                        path.display()
-                    );
-                    retry_at = Instant::now() + retry_delay;
+                    failures = failures.saturating_add(1);
+                    if failures == 1 {
+                        warn!(
+                            "persistent command history: retrying open of {}: {error}",
+                            path.display()
+                        );
+                    }
+                    if failures < 3 || !closing.load(Ordering::Relaxed) {
+                        thread::sleep(retry_delay);
+                    }
                 }
             }
         }
@@ -179,28 +185,37 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("history.sqlite3");
-        let (tx, rx) = mpsc::sync_channel(3);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
         let join_handle = thread::spawn(move || {
-            let mut fail = true;
+            let mut failures_left = 2;
             run_history_jobs(
                 &path,
                 rx,
                 |path| {
-                    if std::mem::take(&mut fail) {
+                    if failures_left > 0 {
+                        failures_left -= 1;
                         return Err(std::io::Error::other("temporary open failure").into());
                     }
                     history41::open_recovering(path)
                 },
                 Duration::ZERO,
+                &worker_closing,
             );
         });
         let mut writer = HistoryWriter {
             tx: Some(tx),
             join_handle: Some(join_handle),
             dropped_writes: 0,
+            closing,
         };
         let config = CommandEditorConfig::default();
-        writer.enqueue(store_request("first".into(), dir.clone(), &config));
+        let discarded = dir.join("discarded");
+        writer.enqueue(store_request("first".into(), discarded.clone(), &config));
+        assert!(writer.submit(move |store| {
+            history41::clear_cwd(store.unwrap(), &discarded).unwrap();
+        }));
         writer.enqueue(store_request("second".into(), dir.clone(), &config));
         let (answer, response) = mpsc::channel();
         let cwd = dir.clone();
@@ -219,7 +234,7 @@ mod tests {
                 .into_iter()
                 .map(|entry| entry.command)
                 .collect::<Vec<_>>(),
-            ["second", "first"]
+            ["second"]
         );
         drop(writer);
         std::fs::remove_dir_all(dir).unwrap();

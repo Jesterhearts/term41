@@ -82,12 +82,14 @@ pub(crate) fn prepare_recording_start(
         return;
     }
     target.recording_start_pending = true;
+    let preparation = crate::output_recording::RecordingActivity::new();
     let proxy = host.render.event_proxy.clone();
     let spawn = thread::Builder::new()
         .name("recording-start".to_owned())
         .spawn(move || {
             let prepared = RecorderControl::prepare(path);
             proxy.send_tab_event(id, TabMessage::RecordingReady(prepared));
+            drop(preparation);
         });
     if let Err(error) = spawn {
         finish_recording_start(host, id, Err(error));

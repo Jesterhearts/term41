@@ -357,7 +357,6 @@ impl AppHost {
                 active_tab,
                 window_hidden: false,
                 window_focused: false,
-                launch_directory: cwd.clone(),
                 launch_environment: environment.clone(),
             },
             command: CommandRuntime {
@@ -708,13 +707,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
             keyboard.dispatch();
         }
         let finishing_windows = self.initial_launch.is_none() && self.running_renderers.is_empty();
-        let cleanup_pending =
-            pty_pipe41::child_cleanup_pending() || crate::scripting::script_cleanup_pending();
-        if finishing_windows
-            && !cleanup_pending
-            && !crate::output_recording::recordings_in_progress()
-            && self.server.close_if_idle()
-        {
+        let cleanup_pending = pty_pipe41::child_cleanup_pending()
+            || crate::scripting::script_cleanup_pending()
+            || crate::output_recording::recordings_in_progress()
+            || crate::window_host::download_cleanup_pending();
+        if finishing_windows && !cleanup_pending && self.server.close_if_idle() {
             event_loop.exit();
             return;
         }

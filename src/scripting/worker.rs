@@ -84,7 +84,7 @@ pub(crate) fn supervise(
         .spawn(move || read_messages(output, &output_tx))?;
 
     let mut next = None;
-    let mut deadline = Instant::now() + WORKER_DEADLINE;
+    let mut deadline = None;
     loop {
         let mut received = false;
         loop {
@@ -100,12 +100,18 @@ pub(crate) fn supervise(
         if received {
             input_consumed();
         }
-        if let Some(input) = next.take()
-            && let Err(mpsc::TrySendError::Full(input)) = input_tx.try_send(input)
-        {
-            next = Some(input);
+        if let Some(input) = next.take() {
+            match input_tx.try_send(input) {
+                Ok(()) => {
+                    deadline.get_or_insert_with(|| Instant::now() + WORKER_DEADLINE);
+                }
+                Err(mpsc::TrySendError::Full(input)) => next = Some(input),
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.map_or(CHECK_INTERVAL, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -114,7 +120,7 @@ pub(crate) fn supervise(
         }
         match output_rx.recv_timeout(remaining.min(CHECK_INTERVAL)) {
             Ok(Some(output)) => {
-                deadline = Instant::now() + WORKER_DEADLINE;
+                deadline = Some(Instant::now() + WORKER_DEADLINE);
                 report(output);
             }
             Ok(None) => return Ok(()),

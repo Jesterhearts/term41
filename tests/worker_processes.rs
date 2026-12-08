@@ -115,6 +115,34 @@ fn lua_top_level_sees_the_first_real_tab_snapshot() {
     }
 }
 
+#[test]
+fn lua_execution_budget_starts_with_the_first_snapshot() {
+    let dir = WorkerDir::new();
+    let script = dir.0.join("late.lua");
+    fs::write(&script, b"require('terminal').set_status_text('ready')").unwrap();
+    let (send, updates) = mpsc::channel();
+    let (reported, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        scripting::worker::supervise(
+            Path::new(TERM41),
+            &script,
+            ScriptPermissions::default(),
+            &updates,
+            &|output| {
+                if output.status_text == Some(scripting::StatusText::Replace("ready".into())) {
+                    let _ = reported.send(());
+                }
+            },
+            &|| {},
+        )
+    });
+    std::thread::sleep(Duration::from_millis(3200));
+    send.send(scripting::ScriptInput::default()).unwrap();
+    result.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(send);
+    worker.join().unwrap().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn lua_supervisor_reports_worker_exit_without_a_final_message() {
