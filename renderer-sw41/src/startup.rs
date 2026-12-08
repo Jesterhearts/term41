@@ -2007,6 +2007,41 @@ mod tests {
     }
 
     #[test]
+    fn painting_the_same_label_reuses_cached_rasters() {
+        let snap = test_snapshot(4, 1, &[0]);
+        let row = label_row("AAAA", snap.palette.fg, snap.palette.bg, false);
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut cache = HashMap::new();
+        let mut pixels = [0; 64 * 24];
+        paint_shaped_label(
+            &mut fonts,
+            &mut cache,
+            &snap,
+            &mut pixels,
+            64,
+            24,
+            &row,
+            0.0,
+            0.0,
+        );
+        assert_eq!(cache.len(), 1);
+        let first = cache.values().next().unwrap().clone();
+        paint_shaped_label(
+            &mut fonts,
+            &mut cache,
+            &snap,
+            &mut pixels,
+            64,
+            24,
+            &row,
+            0.0,
+            0.0,
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(Arc::ptr_eq(&first, cache.values().next().unwrap()));
+    }
+
+    #[test]
     fn scaled_rgba_blit_respects_content_clip() {
         let mut buffer = vec![0x000000; 4];
         let pixels = vec![255, 0, 0, 255];
