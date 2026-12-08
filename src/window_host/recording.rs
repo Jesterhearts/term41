@@ -111,7 +111,7 @@ pub(crate) fn finish_recording_start(
             proxy.send_tab_event(id, TabMessage::RecordingFinished(result));
         })
     }) {
-        Ok(()) => "Output recording started".to_owned(),
+        Ok(()) => "Starting output recording".to_owned(),
         Err(error) => format!("Could not start output recording: {error}"),
     };
     super::show_toast(host, message);

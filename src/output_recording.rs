@@ -717,6 +717,58 @@ mod tests {
     }
 
     #[test]
+    fn activation_failure_at_quota_releases_the_reservation() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-quota-failure-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let path = directory.join("new.rec");
+        RecorderControl::prepare(path.clone())
+            .unwrap()
+            .cancel_and_wait();
+        let completed = directory.join("completed.rec");
+        std::fs::write(&completed, b"keep").unwrap();
+        let active: Vec<_> = (0..MAX_RECORDINGS_BYTES / MAX_RECORDING_BYTES as u64)
+            .map(|index| {
+                let file = File::create_new(directory.join(format!("active-{index}.rec"))).unwrap();
+                file.lock().unwrap();
+                file
+            })
+            .collect();
+
+        let recorder = RecorderControl::new();
+        let (finished, result) = mpsc::channel();
+        recorder
+            .start(
+                RecorderControl::prepare(path.clone()).unwrap(),
+                move |result| {
+                    finished.send(result).unwrap();
+                },
+            )
+            .unwrap();
+        let result = result.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(result.end, RecordingEnd::StartFailed(_)));
+        assert!(
+            crate::window_host::recording_result_message(&result)
+                .starts_with("Could not start output recording")
+        );
+        assert!(!recorder.is_busy());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(completed).unwrap(), b"keep");
+
+        let quota = File::options()
+            .read(true)
+            .write(true)
+            .open(directory.join(".quota.lock"))
+            .unwrap();
+        quota.try_lock().unwrap();
+        drop(quota);
+        drop(active);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn read_only_recordings_use_their_actual_size() {
         let directory = std::env::temp_dir().join(format!(
             "term41-recording-read-only-test-{}-{}",
