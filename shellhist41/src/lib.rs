@@ -476,6 +476,12 @@ fn parse_zsh_history(raw: &str) -> Vec<String> {
             command.push_str(part);
             command.push('\n');
         } else {
+            // Zsh adds a space after a final backslash so it cannot look
+            // like a continuation. Its reader removes exactly that space.
+            let line = line
+                .strip_suffix(' ')
+                .filter(|line| line.trim_end_matches(' ').ends_with('\\'))
+                .unwrap_or(line);
             command.push_str(line);
             push_history_command(&mut out, &command);
             command.clear();
@@ -765,6 +771,19 @@ mod tests {
             let start = complete_history_start(tail, cutoff - read_from, true);
             assert_eq!(&tail[start..], b"next\n", "cutoff {cutoff}");
         }
+    }
+
+    #[test]
+    fn zsh_final_backslash_keeps_only_the_original_spaces() {
+        let raw = concat!(
+            ": 1796692806:0;echo final \\\x20\n",
+            ": 1796692806:0;echo literal \\\x20\x20\x20\n",
+            ": 1796692806:0;next\n",
+        );
+        assert_eq!(
+            parse_zsh_history(raw),
+            ["echo final \\", "echo literal \\  ", "next"]
+        );
     }
 
     #[test]
