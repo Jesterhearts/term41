@@ -63,7 +63,10 @@ fn tilde_completion_uses_the_supplied_home() {
             home_dir: Some(home),
             ..powershell_path_settings(root.clone())
         };
-        for word in ["cat ~/s", "cat ~\\s", "cat ~//s"] {
+        for word in ["cat ~/s", "cat ~//s"]
+            .into_iter()
+            .chain(cfg!(windows).then_some("cat ~\\s"))
+        {
             let mut editor = CommandEditor::new();
             apply_input(&mut editor, EditorInput::Insert(word.into()), &settings);
             assert_eq!(
@@ -1690,12 +1693,42 @@ fn completion_matches_nested_path_prefix() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn completion_keeps_the_shell_meaning_of_an_unquoted_backslash() {
+    let root = unique_test_dir("unix-escape");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "").unwrap();
+    let settings = path_settings(root.clone());
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert(r"printf '%s' src\ma".to_owned()),
+        &settings,
+    );
+    assert_eq!(editor.view(&settings).completion, None);
+
+    fs::write(root.join("srcmain.rs"), "").unwrap();
+    assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
+    apply_input(&mut editor, EditorInput::MoveRight, &settings);
+    let output = std::process::Command::new("sh")
+        .args(["-c", &editor.view(&settings).text])
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"srcmain.rs");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
 #[test]
 fn completion_matches_nested_backslash_path_prefix() {
     let root = unique_test_dir("nested-backslash");
     fs::create_dir_all(root.join("src")).expect("create temp dir");
     fs::write(root.join("src/main.rs"), "").expect("write temp file");
-    let settings = path_settings(root.clone());
+    let settings = EditorSettings {
+        escape_character: '`',
+        ..path_settings(root.clone())
+    };
     let mut editor = CommandEditor::new();
     apply_input(
         &mut editor,
@@ -1992,26 +2025,6 @@ fn completion_decodes_configured_escape_in_unquoted_path_prefix() {
     assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
     apply_input(&mut editor, EditorInput::MoveRight, &settings);
     assert_eq!(editor.view(&settings).text, "cat foo` bar.txt");
-
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn completion_preserves_backslash_path_separator_with_configured_escape() {
-    let root = unique_test_dir("powershell-nested-backslash");
-    fs::create_dir_all(root.join("src")).expect("create temp dir");
-    fs::write(root.join("src/main.rs"), "").expect("write temp file");
-    let settings = powershell_path_settings(root.clone());
-    let mut editor = CommandEditor::new();
-    apply_input(
-        &mut editor,
-        EditorInput::Insert("vim src\\ma".to_owned()),
-        &settings,
-    );
-
-    assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
-    apply_input(&mut editor, EditorInput::MoveRight, &settings);
-    assert_eq!(editor.view(&settings).text, "vim src\\main.rs");
 
     let _ = fs::remove_dir_all(root);
 }

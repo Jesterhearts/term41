@@ -163,11 +163,17 @@ install_desktop_assets() {
 
     copy_asset "$icon_svg" "$svg_icon_dir/$icon_name.svg"
     copy_asset "$icon_png" "$png_icon_dir/$icon_name.png"
-    write_desktop_file "$desktop_dir/$app_id.desktop" "$exec_command"
-
-    if command -v desktop-file-validate >/dev/null 2>&1; then
-        desktop-file-validate "$desktop_dir/$app_id.desktop"
-    fi
+    (
+        staged=$(mktemp "$desktop_dir/.$app_id.XXXXXXXX.desktop")
+        trap 'rm -f -- "$staged"' EXIT
+        trap 'exit 1' HUP INT TERM
+        write_desktop_file "$staged" "$exec_command"
+        if command -v desktop-file-validate >/dev/null 2>&1; then
+            desktop-file-validate "$staged"
+        fi
+        chmod 0644 "$staged"
+        mv -f -- "$staged" "$desktop_dir/$app_id.desktop"
+    )
 
     refresh_caches "$data_home"
 

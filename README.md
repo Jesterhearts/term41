@@ -413,6 +413,16 @@ vsync = "auto"
 # background_image = "/path/to/wallpaper.png"
 # background_opacity = 0.3
 
+keybindings = [
+  { keys = "Shift+PageUp", action = "ScrollPageUp" },
+  { keys = "Shift+PageDown", action = "ScrollPageDown" },
+  { keys = "Ctrl+Shift+C", action = "Copy" },
+  { keys = "Ctrl+Shift+V", action = "Paste" },
+  { keys = "Ctrl+Shift+D", action = "ToggleCommandEditor" },
+  { keys = "Ctrl+Shift+P", action = "OpenCommandPalette" },
+  { keys = "Alt+Shift+L", action = "CycleEmojiCompatibility" },
+]
+
 [security.features]
 # Set host_resize = true to allow programs to request window grid sizes.
 # Only turn this on if you need it.
@@ -499,15 +509,6 @@ vsync = "auto"
 # cursor = "#88c0d0"
 # text = "#2e3440"
 
-keybindings = [
-  { keys = "Shift+PageUp", action = "ScrollPageUp" },
-  { keys = "Shift+PageDown", action = "ScrollPageDown" },
-  { keys = "Ctrl+Shift+C", action = "Copy" },
-  { keys = "Ctrl+Shift+V", action = "Paste" },
-  { keys = "Ctrl+Shift+D", action = "ToggleCommandEditor" },
-  { keys = "Ctrl+Shift+P", action = "OpenCommandPalette" },
-  { keys = "Alt+Shift+L", action = "CycleEmojiCompatibility" },
-]
 ```
 
 Notes:

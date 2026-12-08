@@ -350,7 +350,7 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         $term41Success = $?
         $term41Exit = if ($term41Success) {
             0
-        } elseif ($global:LASTEXITCODE -is [int]) {
+        } elseif ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) {
             $global:LASTEXITCODE
         } else {
             1

@@ -40,8 +40,9 @@ local function parse_cpu_line(line)
 
   local idle = (values[4] or 0) + (values[5] or 0)
   local total = 0
-  for _, value in ipairs(values) do
-    total = total + value
+  -- Linux already includes guest ticks in user and nice.
+  for index = 1, 8 do
+    total = total + (values[index] or 0)
   end
 
   return idle, total

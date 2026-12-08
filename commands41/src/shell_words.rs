@@ -107,7 +107,9 @@ pub(crate) fn shell_segment_words_before(
 
     for ch in prefix.chars() {
         if escaped {
-            word.push(ch);
+            if ch != '\n' {
+                word.push(ch);
+            }
             escaped = false;
             continue;
         }
@@ -135,11 +137,14 @@ pub(crate) fn shell_segment_words_before(
                     escaped = true;
                 } else if ch == '\'' || ch == '"' {
                     quote = Some(ch);
+                } else if ch == '\n' || is_command_separator_char(ch) {
+                    push_shell_word(&mut words, &mut word);
+                    words.clear();
                 } else if ch.is_whitespace() {
                     push_shell_word(&mut words, &mut word);
                 } else if is_operator_char(ch) {
                     push_shell_word(&mut words, &mut word);
-                    words.clear();
+                    words.push(ch.to_string());
                 } else {
                     word.push(ch);
                 }
@@ -160,22 +165,33 @@ fn push_shell_word(
 }
 
 pub(crate) fn is_path_separator(ch: char) -> bool {
-    matches!(ch, '/' | '\\')
+    ch == '/' || cfg!(windows) && ch == '\\'
 }
 
 pub(crate) fn is_command_completion_word(
     buffer: &str,
     word_start: usize,
+    escape_character: char,
 ) -> bool {
-    let Some(prefix) = buffer.get(..word_start) else {
-        return false;
-    };
-    let prefix = prefix.trim_end();
-    if prefix.is_empty() {
-        return true;
+    buffer.is_char_boundary(word_start)
+        && shell_segment_words_before(buffer, word_start, escape_character).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_command_completion_word;
+
+    #[test]
+    fn only_a_bare_newline_starts_another_command() {
+        for (prefix, expected) in [
+            ("echo first\n", true),
+            ("echo 'first\n' ", false),
+            ("echo first \\\n", false),
+        ] {
+            assert_eq!(
+                is_command_completion_word(prefix, prefix.len(), '\\'),
+                expected
+            );
+        }
     }
-    prefix
-        .chars()
-        .next_back()
-        .is_some_and(is_command_separator_char)
 }

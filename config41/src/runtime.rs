@@ -130,9 +130,13 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
     // Queue events before reading the file so changes during startup are not
     // missed.
     let (sender, events) = mpsc::channel();
-    let watcher = config_path
+    let mut watcher = config_path
         .parent()
         .and_then(|dir| watch_config_dir(dir, sender));
+    let mut paths = WatchPaths::default();
+    if let Some(watcher) = &mut watcher {
+        paths.refresh(watcher, &config_path, current.as_ref());
+    }
     let config = match load_from(&config_path) {
         Ok(config) => config,
         Err(ConfigLoadError::Read { source, .. })
@@ -148,8 +152,9 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
     *current = Some(config.clone());
     drop(current);
 
-    if let Some(watcher) = watcher {
-        spawn_config_watcher(watcher, events, config_path, on_change);
+    if let Some(mut watcher) = watcher {
+        paths.refresh(&mut watcher, &config_path, Some(&config));
+        spawn_config_watcher(watcher, events, config_path, paths, on_change);
     }
     config
 }
@@ -189,12 +194,13 @@ fn spawn_config_watcher(
     watcher: RecommendedWatcher,
     events: mpsc::Receiver<notify::Result<Event>>,
     config_path: PathBuf,
+    paths: WatchPaths,
     on_change: impl Fn() + Send + 'static,
 ) {
     std::thread::Builder::new()
         .name("config-watcher".into())
         .spawn(move || {
-            watch_config_events(watcher, events, &config_path, &CONFIG, on_change);
+            watch_config_events(watcher, events, &config_path, &CONFIG, paths, on_change);
         })
         .expect("spawn config watcher");
 }
@@ -204,12 +210,12 @@ fn watch_config_events(
     events: mpsc::Receiver<notify::Result<Event>>,
     config_path: &Path,
     current: &Mutex<Option<Config>>,
+    mut paths: WatchPaths,
     on_change: impl Fn(),
 ) {
     const DEBOUNCE: Duration = Duration::from_millis(100);
     let scripts_dir = config_path.with_file_name("scripts");
-    let mut paths = WatchPaths::default();
-    paths.refresh(&mut watcher, config_path, current);
+    paths.refresh(&mut watcher, config_path, current.lock().as_ref());
     let mut pending_config = false;
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
@@ -231,7 +237,7 @@ fn watch_config_events(
                 let changed = match std::mem::take(&mut pending_config) {
                     true => match reload_from(current, config_path) {
                         Ok(()) => {
-                            paths.refresh(&mut watcher, config_path, current);
+                            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
                             true
                         }
                         Err(error) => {
@@ -249,10 +255,24 @@ fn watch_config_events(
             }
         };
         let touches_link = event.paths.iter().any(|path| path == config_path);
-        if touches_link {
-            paths.refresh(&mut watcher, config_path, current);
+        let path_tree_changed = matches!(
+            event.kind,
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
+        let touches_target_parent = path_tree_changed
+            && event.paths.iter().any(|path| {
+                paths
+                    .config_target
+                    .as_ref()
+                    .is_some_and(|file| file.starts_with(path))
+            });
+        if touches_link || touches_target_parent {
+            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
         }
         let touches_config = touches_link
+            || touches_target_parent
             || paths
                 .config_target
                 .as_ref()
@@ -261,19 +281,15 @@ fn watch_config_events(
             .paths
             .iter()
             .any(|path| paths.completions.contains(path));
-        let completion_parent_changed = matches!(
-            event.kind,
-            EventKind::Create(_)
-                | EventKind::Remove(_)
-                | EventKind::Modify(notify::event::ModifyKind::Name(_))
-        ) && event.paths.iter().any(|path| {
-            paths
-                .completions
-                .iter()
-                .any(|file| file != path && file.starts_with(path))
-        });
+        let completion_parent_changed = path_tree_changed
+            && event.paths.iter().any(|path| {
+                paths
+                    .completions
+                    .iter()
+                    .any(|file| file != path && file.starts_with(path))
+            });
         if completion_parent_changed {
-            paths.refresh(&mut watcher, config_path, current);
+            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
             pending_config = true;
             deadline = Some(Instant::now() + DEBOUNCE);
         }
@@ -340,14 +356,23 @@ impl WatchPaths {
         &mut self,
         watcher: &mut RecommendedWatcher,
         config_path: &Path,
-        current: &Mutex<Option<Config>>,
+        current: Option<&Config>,
     ) {
-        self.config_target = config_path.canonicalize().ok();
-        let files = current
-            .lock()
-            .as_ref()
-            .map(|config| config.command_editor.completion_files.clone())
-            .unwrap_or_default();
+        self.config_target = config_path.canonicalize().ok().or_else(|| {
+            let target = config_path
+                .parent()?
+                .join(std::fs::read_link(config_path).ok()?);
+            let ancestor = target.parent()?.ancestors().find(|path| path.is_dir())?;
+            Some(
+                ancestor
+                    .canonicalize()
+                    .ok()?
+                    .join(target.strip_prefix(ancestor).ok()?),
+            )
+        });
+        let files = current.map_or(&[][..], |config| {
+            config.command_editor.completion_files.as_slice()
+        });
         self.completions = files
             .iter()
             .flat_map(|path| {
@@ -432,9 +457,16 @@ mod tests {
             let changed_path = &path;
             let changed_config = &current;
             scope.spawn(move || {
-                watch_config_events(watcher, events, changed_path, changed_config, || {
-                    let _ = changed.send(());
-                });
+                watch_config_events(
+                    watcher,
+                    events,
+                    changed_path,
+                    changed_config,
+                    WatchPaths::default(),
+                    || {
+                        let _ = changed.send(());
+                    },
+                );
             });
 
             assert!(!path.exists());
@@ -498,7 +530,7 @@ mod tests {
                     .is_empty()
             );
             let mut paths = WatchPaths::default();
-            paths.refresh(&mut watcher, &path, &current);
+            paths.refresh(&mut watcher, &path, current.lock().as_ref());
             assert!(
                 paths
                     .external_dirs
@@ -506,7 +538,7 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, move || {
+                watch_config_events(watcher, events, &path, &current, paths, move || {
                     let _ = changed.send(());
                 });
             });

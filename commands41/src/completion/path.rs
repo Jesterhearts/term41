@@ -159,7 +159,13 @@ pub(crate) fn editor_path_completion_request(
     let current_dir = settings.current_dir.as_deref()?;
     let word = current_path_completion_word(buffer, cursor, settings)?;
     if word.decoded.is_empty()
-        || !path_completion_allowed(buffer, word.start, &word.decoded, word.quote)
+        || !path_completion_allowed(
+            buffer,
+            word.start,
+            &word.decoded,
+            word.quote,
+            word.escape_character,
+        )
     {
         return None;
     }
@@ -247,20 +253,12 @@ fn decode_unquoted_path_word(
             out.push(escape_character);
             break;
         };
-        if escape_character_escapes_path_char(escape_character, next) {
-            out.push(chars.next().expect("peeked char exists"));
-        } else {
-            out.push(escape_character);
+        chars.next();
+        if next != '\n' {
+            out.push(next);
         }
     }
     out
-}
-
-fn escape_character_escapes_path_char(
-    escape_character: char,
-    ch: char,
-) -> bool {
-    escape_character != '\\' || unquoted_path_char_needs_escape(ch, escape_character)
 }
 
 pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
@@ -284,13 +282,15 @@ fn path_completion_allowed(
     word_start: usize,
     word: &str,
     quote: Option<char>,
+    escape_character: char,
 ) -> bool {
-    quote.is_some() || is_explicit_path(word) || !is_command_completion_word(buffer, word_start)
+    quote.is_some()
+        || is_explicit_path(word)
+        || !is_command_completion_word(buffer, word_start, escape_character)
 }
 
 fn is_explicit_path(word: &str) -> bool {
-    word.contains('/')
-        || word.contains('\\')
+    word.contains(is_path_separator)
         || word.starts_with('.')
         || word.starts_with('~')
         || word.starts_with(std::path::MAIN_SEPARATOR)
@@ -357,13 +357,12 @@ fn raw_path_directory(word: &PathCompletionWord) -> &str {
     }
     let mut chars = word.raw.char_indices().peekable();
     let mut end = 0;
-    while let Some((idx, ch)) = chars.next() {
+    while let Some((mut idx, mut ch)) = chars.next() {
         if ch == word.escape_character
-            && chars
-                .next_if(|&(_, next)| escape_character_escapes_path_char(ch, next))
-                .is_some()
+            && let Some((escaped_idx, escaped)) = chars.next()
         {
-            continue;
+            idx = escaped_idx;
+            ch = escaped;
         }
         if is_path_separator(ch) {
             end = idx + ch.len_utf8();
@@ -390,11 +389,14 @@ fn path_completion_directory(
     if typed_dir.is_empty() {
         return Some(current_dir.to_owned());
     }
+    #[cfg(windows)]
     let normalized_dir = typed_dir.replace('\\', "/");
-    if expand_tilde && let Some(rest) = normalized_dir.strip_prefix("~/") {
+    #[cfg(windows)]
+    let typed_dir = normalized_dir.as_str();
+    if expand_tilde && let Some(rest) = typed_dir.strip_prefix("~/") {
         return home.map(|home| home.join(rest.trim_start_matches('/')));
     }
-    let typed_path = Path::new(&normalized_dir);
+    let typed_path = Path::new(typed_dir);
     if typed_path.is_absolute() {
         Some(typed_path.to_owned())
     } else {

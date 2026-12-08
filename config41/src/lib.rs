@@ -225,6 +225,30 @@ mod tests {
         crate::schema::parse_config(s, &"<test>").expect("valid test configuration")
     }
 
+    #[test]
+    fn readme_example_applies_the_keybindings_at_the_root() {
+        let readme = include_str!("../../README.md");
+        let example = readme
+            .split("```toml\n# ~/.config/term41/config.toml")
+            .nth(1)
+            .unwrap();
+        let config = parse(example.split("```").next().unwrap());
+        let expected = parse(
+            r#"
+            keybindings = [
+              { keys = "Shift+PageUp", action = "ScrollPageUp" },
+              { keys = "Shift+PageDown", action = "ScrollPageDown" },
+              { keys = "Ctrl+Shift+C", action = "Copy" },
+              { keys = "Ctrl+Shift+V", action = "Paste" },
+              { keys = "Ctrl+Shift+D", action = "ToggleCommandEditor" },
+              { keys = "Ctrl+Shift+P", action = "OpenCommandPalette" },
+              { keys = "Alt+Shift+L", action = "CycleEmojiCompatibility" },
+            ]"#,
+        );
+        assert_ne!(config.keybindings, Config::default().keybindings);
+        assert_eq!(config.keybindings, expected.keybindings);
+    }
+
     fn ignored_keys(s: &str) -> Vec<String> {
         crate::schema::parse_config_file(s)
             .expect("config parses")

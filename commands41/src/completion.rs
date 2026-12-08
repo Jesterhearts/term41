@@ -279,7 +279,7 @@ fn word_matches(
     if prefix.is_empty() {
         return None;
     }
-    let candidates = if is_command_completion_word(buffer, word_start) {
+    let candidates = if is_command_completion_word(buffer, word_start, settings.escape_character) {
         command_word_completion_matches(editor, settings, prefix)
     } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
     {

@@ -28,6 +28,13 @@ pub fn parse_da1_reply(bytes: &[u8]) -> Option<CapabilityReport> {
 }
 
 fn da1_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let range = da1_reply_range(bytes)?;
+    let reply = &bytes[range];
+    let prefix = if reply[0] == 0x9b { 2 } else { 3 };
+    Some(&reply[prefix..reply.len() - 1])
+}
+
+pub(crate) fn da1_reply_range(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut i = 0;
     while i < bytes.len() {
         let start = if bytes[i] == 0x9b {
@@ -44,15 +51,24 @@ fn da1_payload(bytes: &[u8]) -> Option<&[u8]> {
             continue;
         }
         let payload_start = start + 1;
-        let payload_end = bytes
-            .get(payload_start..)?
+        let payload = bytes.get(payload_start..)?;
+        let payload_end = payload
             .iter()
-            .position(|&b| b == b'c')?;
-        let payload = &bytes[payload_start..payload_start + payload_end];
-        if payload.iter().all(|b| b.is_ascii_digit() || *b == b';') {
-            return Some(payload);
+            .position(|b| !b.is_ascii_digit() && *b != b';')?;
+        if payload[payload_end] == b'c'
+            && payload[..payload_end]
+                .split(|&b| b == b';')
+                .next()
+                .is_some_and(|level| {
+                    std::str::from_utf8(level)
+                        .ok()
+                        .and_then(|level| level.parse::<u16>().ok())
+                        .is_some()
+                })
+        {
+            return Some(i..payload_start + payload_end + 1);
         }
-        i = payload_start + payload_end + 1;
+        i = payload_start + payload_end;
     }
     None
 }
