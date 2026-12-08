@@ -1,3 +1,7 @@
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::text::chrome_grapheme_width;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionChoice {
     Allow,
@@ -75,7 +79,11 @@ pub fn permission_panel_rect(
         .min(permission_text_height(cell_h, surface_h, tab_bar_h));
     let max_chars = lines
         .iter()
-        .map(String::len)
+        .map(|line| {
+            line.graphemes(true)
+                .map(chrome_grapheme_width)
+                .sum::<usize>()
+        })
         .max()
         .unwrap_or_default()
         .max(19);
@@ -110,6 +118,9 @@ pub(crate) fn visible_permission_lines(
     let width = permission_text_width(cell_w, surface_w);
     let rows = permission_text_height(cell_h, surface_h, tab_bar_h);
     let mut lines = permission_lines(feature, width);
+    if rows == 0 {
+        return Vec::new();
+    }
     if lines.len() > rows {
         lines.truncate(rows.saturating_sub(1));
         lines.push("Resize to see details".chars().take(width).collect());
@@ -140,11 +151,22 @@ fn permission_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for line in feature.lines() {
-        let chars: Vec<char> = line
+        let sanitized: String = line
             .chars()
             .map(|ch| if ch.is_control() { '?' } else { ch })
             .collect();
-        lines.extend(chars.chunks(width).map(|chunk| chunk.iter().collect()));
+        let mut cells = 0;
+        let mut start = 0;
+        for (offset, grapheme) in sanitized.grapheme_indices(true) {
+            let grapheme_width = chrome_grapheme_width(grapheme);
+            if cells != 0 && cells + grapheme_width > width {
+                lines.push(sanitized[start..offset].to_owned());
+                cells = 0;
+                start = offset;
+            }
+            cells += grapheme_width;
+        }
+        lines.push(sanitized[start..].to_owned());
     }
     lines
 }
@@ -212,5 +234,28 @@ mod tests {
             120.0,
             20.0
         ));
+    }
+
+    #[test]
+    fn approval_requires_room_for_every_display_cell() {
+        let path = format!("/{}", "\u{754c}".repeat(18));
+        let feature = format!("Replace\n{path}");
+        let (cw, ch, sw, tab) = (10.0, 20.0, 230.0, 20.0);
+        let short = tab + 6.0 * ch;
+        let tall = short + ch;
+        assert!(!permission_details_fit(&feature, cw, ch, sw, short, tab));
+        assert!(permission_details_fit(&feature, cw, ch, sw, tall, tab));
+        for (height, expected) in [(short, None), (tall, Some(PermissionChoice::Allow))] {
+            let buttons = permission_button_layout(&feature, cw, ch, sw, height, tab);
+            let (x, y, _, _) = buttons.yes;
+            assert_eq!(
+                permission_modal_button_at(&feature, x, y, cw, ch, sw, height, tab),
+                expected
+            );
+        }
+        let lines = visible_permission_lines(&feature, cw, ch, sw, tall, tab);
+        assert_eq!(lines[1..].concat(), path);
+        assert!(lines.iter().all(|line| crate::text::chrome_cells(line, 19)
+            == crate::text::chrome_cells(line, usize::MAX)));
     }
 }

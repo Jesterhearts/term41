@@ -162,6 +162,17 @@ pub fn glyph_x(
     glyph_axis(x, scale, texture, clip)
 }
 
+pub fn italic_shear(
+    synth_italic: bool,
+    layout: GlyphLayout,
+) -> f32 {
+    if synth_italic && layout.columns.is_none() {
+        0.2126
+    } else {
+        0.0
+    }
+}
+
 fn fit_kitty_grapheme(
     fonts: &FontSystem,
     glyphs: &[font41::ShapedGlyph],
@@ -212,21 +223,32 @@ pub fn collect_row_glyphs(
     let paintable_cols = row_paintable_cols(snap_row);
     let cells = &snap_row.cells[..paintable_cols];
     let mut plain_cells;
-    let cells = if snap_row.sized_text.is_empty() {
+    let attrs = &snap_row.attrs[..paintable_cols];
+    let cells = if snap_row.sized_text.is_empty()
+        && !attrs.iter().any(|attrs| attrs.contains(CellAttrs::HIDDEN))
+    {
         cells
     } else {
         plain_cells = cells.to_vec();
+        for (cell, attrs) in plain_cells.iter_mut().zip(attrs) {
+            if attrs.contains(CellAttrs::HIDDEN) && !cell.is_empty() {
+                *cell = SmolStr::new_inline(" ");
+            }
+        }
         for slice in &snap_row.sized_text {
             plain_cells[slice.columns()].fill(SmolStr::new_inline(" "));
         }
         &plain_cells
     };
-    let shaped = font_system.shape_row_with_drcs(cells, &snap_row.attrs[..paintable_cols], drcs);
+    let shaped = font_system.shape_row_with_drcs(cells, attrs, drcs);
     let mut collected = Vec::with_capacity(shaped.len());
 
     let mut collect =
         |font_system: &FontSystem, sg: font41::ShapedGlyph, col: u16, x: f32, layout| {
             let cell_attrs = snap_row.attrs[col as usize];
+            if cell_attrs.contains(CellAttrs::HIDDEN) {
+                return;
+            }
             if blink_animation_enabled(snap, cell_attrs)
                 && cell_attrs.contains(CellAttrs::BLINK)
                 && blink_off
@@ -272,7 +294,10 @@ pub fn collect_row_glyphs(
         }
     }
     for slice in &snap_row.sized_text {
-        if slice.col >= visible_cols as usize || slice.text.as_str() == " " {
+        if slice.col >= visible_cols as usize
+            || slice.text.as_str() == " "
+            || snap_row.attrs[slice.col].contains(CellAttrs::HIDDEN)
+        {
             continue;
         }
         let (_, scale_x) = slice.size.horizontal_layout(slice.width);
@@ -338,4 +363,22 @@ pub fn chrome_cells(
 
 pub(crate) fn chrome_grapheme_width(grapheme: &str) -> usize {
     terminal41::sized_grapheme_width(grapheme).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concealed_text_emits_no_ink_in_shared_row_geometry() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process("A\x1b[8mB\u{1f600}\x1b[28mZ".as_bytes());
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        assert_eq!(snap.rows[0].cells[1], "B");
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 5, None, false, false);
+        let columns: Vec<_> = glyphs.into_iter().map(|glyph| glyph.col).collect();
+        assert_eq!(columns, [0, 4]);
+    }
 }
