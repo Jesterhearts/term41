@@ -1,6 +1,7 @@
 //! Keep platform clipboard calls from blocking terminal and window threads
 //! forever.
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -39,6 +40,13 @@ pub(super) struct ClipboardWorker {
     // before accepting another request, especially a clipboard write that
     // could otherwise run long after the user has copied something else.
     idle: Mutex<Receiver<()>>,
+    after_write: Arc<Mutex<AfterWrite>>,
+}
+
+#[derive(Default)]
+struct AfterWrite {
+    write_deadline: Option<Instant>,
+    read: Option<(Request, Instant)>,
 }
 
 fn worker_channels() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
@@ -47,19 +55,21 @@ fn worker_channels() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
     let worker = ClipboardWorker {
         requests,
         idle: Mutex::new(idle),
+        after_write: Arc::new(Mutex::new(AfterWrite::default())),
     };
     (worker, receiver, idle_tx)
 }
 
 pub(super) fn spawn() -> Result<ClipboardWorker, String> {
     let (worker, requests, idle) = worker_channels();
+    let after_write = worker.after_write.clone();
     thread::Builder::new()
         .name("clipboard".into())
         .spawn(move || {
             if idle.send(()).is_err() {
                 return;
             }
-            run(requests, idle);
+            run(requests, idle, &after_write);
         })
         .map_err(|error| format!("could not start clipboard worker: {error}"))?;
     Ok(worker)
@@ -162,9 +172,11 @@ impl WorkerBackend {
 fn run(
     requests: Receiver<Request>,
     idle: SyncSender<()>,
+    after_write: &Mutex<AfterWrite>,
 ) {
     let mut backend = WorkerBackend::default();
-    while let Ok(request) = requests.recv() {
+    let mut next = None;
+    while let Some(request) = next.take().or_else(|| requests.recv().ok()) {
         backend.reconnect();
         match request {
             Request::GetText(kind, reply, wake) => {
@@ -181,7 +193,8 @@ fn run(
             }
             Request::SetText(kind, text, reply) => {
                 let result = backend.set(kind, &text);
-                complete(&idle, reply, result);
+                next = finish_write(&idle, after_write);
+                let _ = reply.send(result);
             }
             Request::SetSelections(kinds, text, callback) => {
                 let mut success = true;
@@ -191,7 +204,7 @@ fn run(
                         success = false;
                     }
                 }
-                let _ = idle.send(());
+                next = finish_write(&idle, after_write);
                 callback(success);
             }
             Request::GetImage(reply) => {
@@ -200,6 +213,22 @@ fn run(
             }
         }
     }
+}
+
+fn finish_write(
+    idle: &SyncSender<()>,
+    after_write: &Mutex<AfterWrite>,
+) -> Option<Request> {
+    let mut state = after_write.lock().unwrap();
+    state.write_deadline = None;
+    if let Some((read, deadline)) = state.read.take()
+        && Instant::now() < deadline
+    {
+        // The read owns the idle token before the write reports completion.
+        return Some(read);
+    }
+    let _ = idle.send(());
+    None
 }
 
 fn complete<T>(
@@ -218,15 +247,38 @@ fn send(
     worker: &ClipboardWorker,
     request: Request,
 ) -> Result<(), String> {
+    admit(worker, request, false)
+}
+
+fn admit(
+    worker: &ClipboardWorker,
+    request: Request,
+    read_after_write: bool,
+) -> Result<(), String> {
+    let mut state = worker.after_write.lock().unwrap();
     let idle = worker.idle.lock().unwrap().try_recv();
+    let now = Instant::now();
+    if matches!(idle, Err(mpsc::TryRecvError::Empty))
+        && read_after_write
+        && state.read.is_none()
+        && state.write_deadline.is_some_and(|deadline| now < deadline)
+    {
+        state.read = Some((request, now + REQUEST_TIMEOUT));
+        return Ok(());
+    }
     idle.map_err(|error| match error {
         mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
         mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
     })?;
+    let writing = matches!(&request, Request::SetText(..) | Request::SetSelections(..));
     worker
         .requests
         .try_send(request)
-        .map_err(|_| "clipboard worker stopped".to_owned())
+        .map_err(|_| "clipboard worker stopped".to_owned())?;
+    if writing {
+        state.write_deadline = Some(now + REQUEST_TIMEOUT);
+    }
+    Ok(())
 }
 
 fn receive<T>(
@@ -246,7 +298,7 @@ pub(super) fn get_text(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
 ) -> Result<String, String> {
-    let reply_rx = begin_get_text(worker, kind, None)?;
+    let reply_rx = begin_get_text(worker, kind, None, false)?;
     receive(reply_rx, REQUEST_TIMEOUT)
 }
 
@@ -254,9 +306,14 @@ pub(super) fn begin_get_text(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
     wake: Option<thread::Thread>,
+    read_after_write: bool,
 ) -> Result<Receiver<Result<String, arboard::Error>>, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    send(worker, Request::GetText(kind, reply_tx, wake))?;
+    admit(
+        worker,
+        Request::GetText(kind, reply_tx, wake),
+        read_after_write,
+    )?;
     Ok(reply_rx)
 }
 
@@ -367,6 +424,42 @@ mod tests {
             "changed by another application"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn asynchronous_read_waits_for_a_write_without_being_overtaken() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        begin_set_selections(
+            &worker,
+            vec![ClipboardKind::Clipboard],
+            "copied text".into(),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let read = begin_get_text(&worker, ClipboardKind::Clipboard, None, true).unwrap();
+        assert!(matches!(read.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let Request::SetSelections(_, written, _) = requests.recv().unwrap() else {
+            panic!("expected write request");
+        };
+        let Some(Request::GetText(kind, reply, _)) = finish_write(&idle, &worker.after_write)
+        else {
+            panic!("expected the deferred read");
+        };
+        assert_eq!(kind, ClipboardKind::Clipboard);
+        assert!(
+            begin_set_selections(&worker, vec![kind], "later copy".into(), Box::new(|_| {}),)
+                .is_err()
+        );
+        complete(&idle, reply, Ok(written));
+        assert_eq!(
+            read.recv_timeout(REQUEST_TIMEOUT).unwrap().unwrap(),
+            "copied text"
+        );
+        assert!(matches!(
+            read.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

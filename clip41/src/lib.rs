@@ -187,6 +187,8 @@ impl Clipboard {
     }
 
     /// Begin reading and wake the given thread when the platform replies.
+    /// One read can wait behind an in-progress write without being overtaken
+    /// by a later write.
     pub fn begin_read_waking(
         &mut self,
         kind: ClipboardKind,
@@ -194,7 +196,7 @@ impl Clipboard {
     ) -> Option<ClipboardRead> {
         match self.backend.as_ref() {
             Backend::Real(worker) => {
-                let receiver = worker::begin_get_text(worker, kind, wake).ok()?;
+                let receiver = worker::begin_get_text(worker, kind, wake, true).ok()?;
                 Some(ClipboardRead::Pending(PendingText {
                     receiver,
                     deadline: std::time::Instant::now() + worker::REQUEST_TIMEOUT,
