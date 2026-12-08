@@ -272,41 +272,133 @@ fn read_da1_from_stdin(
 
 #[cfg(unix)]
 fn retain_probe_keys(
-    mut bytes: &[u8],
+    bytes: &[u8],
     pending: &mut VecDeque<Event>,
 ) {
-    const NAVIGATION: &[(&[u8], KeyCode)] = &[
-        (b"\x1b[A", KeyCode::Up),
-        (b"\x1bOA", KeyCode::Up),
-        (b"\x1b[B", KeyCode::Down),
-        (b"\x1bOB", KeyCode::Down),
-        (b"\x1b[H", KeyCode::Home),
-        (b"\x1bOH", KeyCode::Home),
-        (b"\x1b[F", KeyCode::End),
-        (b"\x1bOF", KeyCode::End),
-        (b"\x1b[1~", KeyCode::Home),
-        (b"\x1b[4~", KeyCode::End),
-    ];
-    while let Some((&byte, remaining)) = bytes.split_first() {
-        let key = if let Some((sequence, key)) = NAVIGATION
-            .iter()
-            .find(|(sequence, _)| bytes.starts_with(sequence))
-        {
-            bytes = &bytes[sequence.len()..];
-            Some(*key)
-        } else {
-            bytes = remaining;
-            match byte {
-                0x1b => Some(KeyCode::Esc),
-                b'\r' | b'\n' => Some(KeyCode::Enter),
-                b' '..=b'~' => Some(KeyCode::Char(char::from(byte))),
-                _ => None,
+    use crossterm::event::KeyModifiers;
+
+    let text = String::from_utf8_lossy(bytes);
+    let mut input = text.as_ref();
+    while let Some(mut ch) = input.chars().next() {
+        input = &input[ch.len_utf8()..];
+        let mut mods = KeyModifiers::empty();
+        if ch == '\x1b' {
+            if let Some(sequence) = input.strip_prefix(['[', 'O']) {
+                let Some(end) = sequence.find(|ch: char| ('@'..='~').contains(&ch)) else {
+                    break;
+                };
+                let (params, after_params) = sequence.split_at(end);
+                let final_byte = after_params.as_bytes()[0];
+                input = &after_params[1..];
+                pending.extend(probe_sequence_event(params, final_byte));
+                continue;
             }
-        };
-        if let Some(key) = key {
-            pending.push_back(Event::Key(key.into()));
+            if let Some(next) = input.chars().next().filter(|next| *next != '\x1b') {
+                ch = next;
+                input = &input[next.len_utf8()..];
+                mods |= KeyModifiers::ALT;
+            }
         }
+        let key = match ch {
+            '\x1b' => KeyCode::Esc,
+            '\r' | '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            '\x7f' => KeyCode::Backspace,
+            '\x01'..='\x1a' => {
+                mods |= KeyModifiers::CONTROL;
+                KeyCode::Char(char::from(b'a' + ch as u8 - 1))
+            }
+            _ => KeyCode::Char(ch),
+        };
+        pending.push_back(Event::Key(event::KeyEvent::new(key, mods)));
     }
+}
+
+#[cfg(unix)]
+fn probe_sequence_event(
+    params: &str,
+    final_byte: u8,
+) -> Option<Event> {
+    use crossterm::event::KeyModifiers;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    if let Some(params) = params.strip_prefix('<') {
+        let mut values = params.split(';').map(|field| field.parse::<u16>().ok());
+        let button = values.next()??;
+        let column = values.next()??.checked_sub(1)?;
+        let row = values.next()??.checked_sub(1)?;
+        let kind = match (button & !28, final_byte) {
+            (0, b'M') => MouseEventKind::Down(MouseButton::Left),
+            (64, b'M') => MouseEventKind::ScrollUp,
+            (65, b'M') => MouseEventKind::ScrollDown,
+            _ => return None,
+        };
+        return Some(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: probe_modifiers((button >> 2) as u8),
+        }));
+    }
+
+    let mut fields = params.split(';');
+    let first = fields.next()?;
+    let key = match (final_byte, first) {
+        (b'A', _) => KeyCode::Up,
+        (b'B', _) => KeyCode::Down,
+        (b'H', _) | (b'~', "1" | "7") => KeyCode::Home,
+        (b'F', _) | (b'~', "4" | "8") => KeyCode::End,
+        (b'M', "") => KeyCode::Enter,
+        (b'u', codepoint) => KeyCode::Char(char::from_u32(codepoint.parse().ok()?)?),
+        _ => return None,
+    };
+    let modifiers = fields
+        .next()
+        .and_then(|field| field.parse::<u8>().ok())
+        .map_or(KeyModifiers::empty(), |bits| {
+            probe_modifiers(bits.saturating_sub(1))
+        });
+    Some(Event::Key(event::KeyEvent::new(key, modifiers)))
+}
+
+#[cfg(unix)]
+fn probe_modifiers(bits: u8) -> event::KeyModifiers {
+    [
+        (1, event::KeyModifiers::SHIFT),
+        (2, event::KeyModifiers::ALT),
+        (4, event::KeyModifiers::CONTROL),
+    ]
+    .into_iter()
+    .filter_map(|(bit, modifier)| (bits & bit != 0).then_some(modifier))
+    .fold(event::KeyModifiers::empty(), |mods, modifier| {
+        mods | modifier
+    })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn probe_keeps_menu_navigation_and_mouse_input_before_the_reply() {
+    use crossterm::event::KeyModifiers;
+    use crossterm::event::MouseEventKind;
+
+    let mut events = VecDeque::new();
+    retain_probe_keys("\u{00e9}\x1b[1;5A\x1b[<64;3;2M".as_bytes(), &mut events);
+    assert_eq!(
+        events.pop_front(),
+        Some(Event::Key(KeyCode::Char('\u{00e9}').into()))
+    );
+    assert_eq!(
+        events.pop_front(),
+        Some(Event::Key(event::KeyEvent::new(
+            KeyCode::Up,
+            KeyModifiers::CONTROL
+        )))
+    );
+    assert!(
+        matches!(events.pop_front(), Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::ScrollUp && mouse.column == 2 && mouse.row == 1)
+    );
 }
 
 #[cfg(not(unix))]
