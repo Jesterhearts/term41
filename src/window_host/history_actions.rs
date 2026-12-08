@@ -357,6 +357,7 @@ pub(crate) fn show_history_deletion(
     match entries {
         Ok(entries) if entries.is_empty() => show_toast(host, "Persistent history is empty"),
         Ok(entries) => {
+            super::stop_selection_drag(&mut host.mouse);
             host.render.input_state.lock().history_deletion = Some(history_deletion_view(entries));
             notify_interaction_changed(
                 &host.input,

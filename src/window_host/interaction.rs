@@ -51,10 +51,6 @@ pub(crate) fn keybindings(render: &RenderRuntime) -> Keybindings {
     render.input_state.lock().keybindings.clone()
 }
 
-pub(crate) fn history_confirmation_is_open(render: &RenderRuntime) -> bool {
-    render.input_state.lock().history_confirmation.is_some()
-}
-
 pub(crate) fn open_close_window_confirmation(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
@@ -217,6 +213,9 @@ pub(crate) fn update_history_confirmation_view(
     host: &mut WindowHost,
     modal: Option<HistoryConfirmationView>,
 ) {
+    if modal.is_some() {
+        super::stop_selection_drag(&mut host.mouse);
+    }
     host.render.input_state.lock().history_confirmation = modal;
     notify_interaction_changed(
         &host.input,

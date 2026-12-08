@@ -70,7 +70,6 @@ use super::dec_udk_selector;
 use super::delete_displayed_history_entries;
 use super::dismiss_recording_popup;
 use super::enqueue_persistent_command_history;
-use super::history_confirmation_is_open;
 use super::history_deletion_is_open;
 use super::ignored_command_editor_input_falls_through;
 use super::keybindings;
@@ -1047,6 +1046,7 @@ pub(crate) fn run_local_action(
         stop_selection_drag(&mut host.mouse);
     }
     if action == Action::OpenCommandPalette {
+        stop_selection_drag(&mut host.mouse);
         open_command_palette(
             &host.input,
             &mut host.render,
@@ -1262,10 +1262,19 @@ pub(crate) fn handle_key_event(
         repeat,
         ..
     } = event;
-    if repeat && (host.modals.permission_modal.is_some() || host.modals.confirmation.is_some()) {
+    let modal = super::modal_input_owner(host);
+    if repeat
+        && matches!(
+            modal,
+            Some(super::ModalInput::Permission | super::ModalInput::Confirmation)
+        )
+    {
         return;
     }
-    if repeat && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
+    if repeat
+        && modal.is_none()
+        && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned()
+    {
         forward_recorded_repeat(
             host,
             physical,
@@ -1297,6 +1306,9 @@ pub(crate) fn handle_key_event(
         None
     });
     if let Some(action) = binding {
+        if repeat && !action.repeats_on_hold() {
+            return;
+        }
         if run_local_action(host, action, active_tab_id) {
             notify_interaction_changed(
                 &host.input,
@@ -1795,15 +1807,31 @@ fn route_local_input(
     key: &Key,
     source: InputSource,
 ) -> Option<TabId> {
-    if host.modals.permission_modal.is_some() {
-        if source == InputSource::Keyboard {
-            handle_permission_modal_key(host, key);
-        }
-        return None;
-    }
-    if history_confirmation_is_open(&host.render) {
-        if source == InputSource::Keyboard {
-            handle_history_confirmation_key(host, key);
+    use super::ModalInput;
+    let modifiers = source.modifiers(&host.keyboard);
+    if let Some(owner) = super::modal_input_owner(host) {
+        match owner {
+            ModalInput::Permission if source == InputSource::Keyboard => {
+                handle_permission_modal_key(host, key);
+            }
+            ModalInput::Confirmation if source == InputSource::Keyboard => {
+                handle_history_confirmation_key(host, key);
+            }
+            ModalInput::WindowPicker => {
+                super::handle_window_picker_key(host, key);
+            }
+            ModalInput::CommandPalette => {
+                if let Some(tab_id) = host.input.active_tab {
+                    handle_command_palette_key(host, tab_id, key, modifiers);
+                }
+            }
+            ModalInput::HistoryDeletion => {
+                handle_history_deletion_key(host, key, modifiers);
+            }
+            ModalInput::Recording if source == InputSource::Keyboard => {
+                handle_recording_popup_key(host, key);
+            }
+            _ => {}
         }
         return None;
     }
@@ -1814,22 +1842,7 @@ fn route_local_input(
         return None;
     }
 
-    if super::handle_window_picker_key(host, key) {
-        return None;
-    }
     let tab_id = host.input.active_tab?;
-    let modifiers = source.modifiers(&host.keyboard);
-    if handle_command_palette_key(host, tab_id, key, modifiers)
-        || handle_history_deletion_key(host, key, modifiers)
-    {
-        return None;
-    }
-    if host.modals.recording_popup.is_some() {
-        if source == InputSource::Keyboard {
-            handle_recording_popup_key(host, key);
-        }
-        return None;
-    }
 
     let target = host.input.endpoints.get(&tab_id)?;
     if handle_search_key(&mut target.terminal.lock(), key, modifiers) {

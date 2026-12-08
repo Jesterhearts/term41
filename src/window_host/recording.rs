@@ -25,6 +25,9 @@ pub(crate) fn update_recording_popup_view(
     host: &mut WindowHost,
     popup: Option<RecordingPopupView>,
 ) {
+    if popup.is_some() {
+        super::stop_selection_drag(&mut host.mouse);
+    }
     host.render.input_state.lock().recording_popup = popup;
     notify_interaction_changed(
         &host.input,

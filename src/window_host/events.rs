@@ -465,6 +465,7 @@ impl WindowHost {
             WindowEvent::Focused(f) => {
                 sync_window_visibility(self);
                 if !f {
+                    super::stop_selection_drag(&mut self.mouse);
                     update_hovered_tab_bar_button(&self.render, None);
                     self.render.input_state.lock().image_hover_pointer = None;
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();

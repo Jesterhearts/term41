@@ -96,6 +96,21 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn repeats_on_hold(self) -> bool {
+        matches!(
+            self,
+            Self::ScrollPageUp
+                | Self::ScrollPageDown
+                | Self::ScrollPrevPrompt
+                | Self::ScrollNextPrompt
+                | Self::JumpToPreviousFailed
+                | Self::JumpToPreviousCommand
+                | Self::JumpToPreviousSuccessful
+                | Self::NextTab
+                | Self::PrevTab
+        )
+    }
+
     /// Actions shown by the command palette. This intentionally excludes
     /// [`Action::OpenCommandPalette`] because opening the palette from inside
     /// itself is not a useful command.

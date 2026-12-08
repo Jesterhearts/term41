@@ -613,10 +613,15 @@ mod permission_tests {
             ModifiersState::ALT,
             ModifiersState::SUPER,
         ] {
-            assert_eq!(
-                permission_key_decision(&Key::Character("y".into()), modifier),
-                None
-            );
+            for letter in ["Y", "N"] {
+                assert_eq!(
+                    permission_key_decision(
+                        &Key::Character(letter.into()),
+                        modifier | ModifiersState::SHIFT
+                    ),
+                    None
+                );
+            }
         }
     }
 

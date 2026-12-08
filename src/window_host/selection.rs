@@ -119,8 +119,7 @@ pub(crate) fn current_selection_autoscroll_direction(
 ) -> Option<SelectionAutoscroll> {
     if !host.mouse.left_drag_active
         || !host.mouse.selection_drag_moved
-        || host.modals.permission_modal.is_some()
-        || host.modals.recording_popup.is_some()
+        || super::modal_input_owner(host).is_some()
     {
         return None;
     }

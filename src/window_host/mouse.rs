@@ -37,6 +37,7 @@ use super::InputEndpoint;
 use super::InputRuntime;
 use super::KeyboardRuntime;
 use super::LocalPasteDestination;
+use super::ModalInput;
 use super::MouseReportPosition;
 use super::MouseRuntime;
 use super::PermissionDecision;
@@ -60,8 +61,6 @@ use super::command_editor_view_open_for_input_tab;
 use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
 use super::extend_selection_to_mouse;
-use super::history_confirmation_is_open;
-use super::history_deletion_is_open;
 use super::layout_snapshot;
 use super::notify_interaction_changed;
 use super::refresh_selection_autoscroll_direction;
@@ -98,6 +97,16 @@ pub(crate) fn handle_cursor_moved(
     over_another_bar: bool,
 ) {
     host.mouse.pos = (x, y);
+    if let Some(owner) = super::modal_input_owner(host) {
+        host.mouse.last_motion_position = None;
+        if owner == ModalInput::Permission {
+            update_permission_hover(
+                host,
+                permission_choice_at(&host.render, &host.metrics, x, y),
+            );
+        }
+        return;
+    }
     let (tab_drag, pointer_moved) = {
         let mut state = host.render.input_state.lock();
         let pointer = Some((x as f32, y as f32));
@@ -117,23 +126,6 @@ pub(crate) fn handle_cursor_moved(
             &host.startup,
             host.window.as_ref(),
         );
-    }
-
-    if host.modals.permission_modal.is_some() {
-        update_permission_hover(
-            host,
-            permission_choice_at(&host.render, &host.metrics, x, y),
-        );
-        return;
-    }
-    if history_confirmation_is_open(&host.render) || history_deletion_is_open(&host.render) {
-        return;
-    }
-    if host.modals.recording_popup.is_some() {
-        return;
-    }
-    if host.render.input_state.lock().window_picker.is_some() {
-        return;
     }
 
     let hovered_menu_item =
@@ -380,6 +372,15 @@ pub(crate) fn handle_mouse_input(
     button: MouseButton,
     over_another_bar: bool,
 ) {
+    if !pressed {
+        host.mouse.mouse_buttons.set(button, false);
+    }
+    if let Some(owner) = super::modal_input_owner(host) {
+        stop_selection_drag(&mut host.mouse);
+        handle_modal_mouse_input(host, owner, pressed, button);
+        return;
+    }
+    host.mouse.palette_pressed_row = None;
     if pressed && update_hovered_tab_bar_button(&host.render, None) {
         notify_interaction_changed(
             &host.input,
@@ -399,9 +400,6 @@ pub(crate) fn handle_mouse_input(
             }
             return;
         }
-    }
-    if handle_modal_mouse_input(host, pressed, button) == MouseHandling::Handled {
-        return;
     }
     let term_button = match button {
         MouseButton::Left => TermMouseButton::Left,
@@ -431,10 +429,13 @@ pub(crate) fn handle_mouse_input(
 
 fn handle_modal_mouse_input(
     host: &mut WindowHost,
+    owner: ModalInput,
     pressed: bool,
     button: MouseButton,
-) -> MouseHandling {
-    if let Some(modal) = host.modals.permission_modal.as_mut() {
+) {
+    if owner == ModalInput::Permission
+        && let Some(modal) = host.modals.permission_modal.as_mut()
+    {
         if button == MouseButton::Left {
             let choice = permission_choice_at(
                 &host.render,
@@ -458,18 +459,9 @@ fn handle_modal_mouse_input(
                 settle_permission_modal(host, decision);
             }
         }
-        return MouseHandling::Handled;
-    }
-    if history_confirmation_is_open(&host.render) || history_deletion_is_open(&host.render) {
-        return MouseHandling::Handled;
-    }
-    if host.modals.recording_popup.is_some() {
-        return MouseHandling::Handled;
-    }
-    if super::handle_window_picker_mouse(host, pressed, button) {
-        return MouseHandling::Handled;
-    }
-    if super::command_palette_is_open(&host.render) {
+    } else if owner == ModalInput::WindowPicker {
+        super::handle_window_picker_mouse(host, pressed, button);
+    } else if owner == ModalInput::CommandPalette {
         if button == MouseButton::Left {
             let row = {
                 let state = host.render.input_state.lock();
@@ -506,10 +498,7 @@ fn handle_modal_mouse_input(
                 );
             }
         }
-        return MouseHandling::Handled;
     }
-    host.mouse.palette_pressed_row = None;
-    MouseHandling::Unhandled
 }
 
 fn handle_window_mouse_input(
@@ -1078,10 +1067,8 @@ pub(crate) fn handle_mouse_wheel(
     raw_y: f64,
     pixels: bool,
 ) {
-    if host.modals.permission_modal.is_some() {
-        return;
-    }
-    if super::command_palette_is_open(&host.render) {
+    let owner = super::modal_input_owner(host);
+    if owner == Some(ModalInput::CommandPalette) {
         let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
         let (_, lines) = wheel_scroll_lines(
             &mut host.mouse.scroll_carry,
@@ -1100,7 +1087,7 @@ pub(crate) fn handle_mouse_wheel(
         }
         return;
     }
-    if history_deletion_is_open(&host.render) {
+    if owner == Some(ModalInput::HistoryDeletion) {
         let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
         let (_, y_lines) = wheel_scroll_lines(
             &mut host.mouse.scroll_carry,
@@ -1119,13 +1106,7 @@ pub(crate) fn handle_mouse_wheel(
         }
         return;
     }
-    if history_confirmation_is_open(&host.render) {
-        return;
-    }
-    if host.modals.recording_popup.is_some() {
-        return;
-    }
-    if host.render.input_state.lock().window_picker.is_some() {
+    if owner.is_some() {
         return;
     }
     close_gutter_popup(&host.render, &mut host.input);

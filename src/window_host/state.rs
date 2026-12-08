@@ -509,20 +509,48 @@ pub(crate) struct ModalRuntime {
     pub(crate) toast_deadline: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModalInput {
+    Permission,
+    Confirmation,
+    WindowPicker,
+    CommandPalette,
+    HistoryDeletion,
+    Recording,
+}
+
+pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
+    let state = host.render.input_state.lock();
+    if host.modals.permission_modal.is_some() {
+        Some(ModalInput::Permission)
+    } else if state.history_confirmation.is_some() {
+        Some(ModalInput::Confirmation)
+    } else if state.window_picker.is_some() {
+        Some(ModalInput::WindowPicker)
+    } else if state.command_palette.is_some() {
+        Some(ModalInput::CommandPalette)
+    } else if state.history_deletion.is_some() {
+        Some(ModalInput::HistoryDeletion)
+    } else if host.modals.recording_popup.is_some() {
+        Some(ModalInput::Recording)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn permission_key_decision(
     key: &Key,
     modifiers: ModifiersState,
 ) -> Option<PermissionDecision> {
+    let letter_allowed = !modifiers
+        .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER);
     match key {
-        Key::Character(text)
-            if text.eq_ignore_ascii_case("y")
-                && !modifiers.intersects(
-                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
-                ) =>
-        {
+        Key::Character(text) if letter_allowed && text.eq_ignore_ascii_case("y") => {
             Some(PermissionDecision::Allow)
         }
-        Key::Character(text) if text.eq_ignore_ascii_case("n") => Some(PermissionDecision::Deny),
+        Key::Character(text) if letter_allowed && text.eq_ignore_ascii_case("n") => {
+            Some(PermissionDecision::Deny)
+        }
         Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
             Some(PermissionDecision::Deny)
         }
