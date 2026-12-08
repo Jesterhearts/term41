@@ -81,8 +81,7 @@ cfg_if::cfg_if! {
 
         use renderer_hw41::{Renderer, WindowControls};
         use renderer41::{
-            CURSOR_BLINK_HALF_PERIOD, TAB_SPARK_INTERVAL, activity_animates,
-            should_suspend_terminal_area,
+            TAB_SPARK_INTERVAL, activity_animates, should_suspend_terminal_area,
         };
         use terminal41::VisibleImage;
         use tracing::debug_span;
@@ -611,11 +610,7 @@ impl RenderHost {
         let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
-        let cursor_wait = if snap.cursor.is_some() && snap.cursor_style.blink {
-            Some(CURSOR_BLINK_HALF_PERIOD.saturating_sub(last_frame_duration))
-        } else {
-            None
-        };
+        let cursor_blinks = snap.cursor.is_some() && snap.cursor_style.blink;
         drop(output);
         let spark_wait = self
             .tabs
@@ -630,7 +625,8 @@ impl RenderHost {
             .filter_map(|image| image.next_frame_in)
             .min()
             .map(|delay| delay.saturating_sub(last_frame_duration));
-        cursor_wait
+        cursor_blinks
+            .then(|| renderer.cursor_blink_wait())
             .into_iter()
             .chain(text_blink_wait)
             .chain(image_wait)

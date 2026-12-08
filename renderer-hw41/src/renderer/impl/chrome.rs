@@ -7,6 +7,7 @@ mod status_line;
 mod tab_bar;
 
 pub(in crate::renderer::r#impl) use command_editor::render_command_editor;
+pub(in crate::renderer::r#impl) use cursor::cursor_blink_phase;
 pub(in crate::renderer::r#impl) use cursor::cursor_state_from_snapshot;
 pub(in crate::renderer::r#impl) use gutter_popup::render_gutter_popup;
 pub(in crate::renderer::r#impl) use label::shape_and_render_label;

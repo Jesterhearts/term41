@@ -198,6 +198,7 @@ pub struct Renderer {
     terminal_row_generations: Vec<u64>,
     terminal_block_y_offset_rows: u32,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
+    cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
     image_depth: ImageDepthLayer,
@@ -629,6 +630,7 @@ impl Renderer {
             terminal_row_generations: Vec::new(),
             terminal_block_y_offset_rows: 0,
             row_geometry_cache: Vec::new(),
+            cursor_blink_deadline: app_started,
             text_blink_deadline: None,
             terminal_layer,
             image_depth,
@@ -800,6 +802,11 @@ impl Renderer {
             .is_some_and(|start| start.elapsed() < BELL_FLASH_DURATION)
     }
 
+    pub fn cursor_blink_wait(&self) -> Duration {
+        self.cursor_blink_deadline
+            .saturating_duration_since(Instant::now())
+    }
+
     pub fn text_blink_wait(&self) -> Option<Duration> {
         self.text_blink_deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
@@ -855,9 +862,11 @@ impl Renderer {
         };
         let Some(frame) = frame else {
             // An expired blink deadline would otherwise retry without parking.
-            self.text_blink_deadline = self.text_blink_deadline.map(|deadline| {
-                deadline.max(Instant::now() + renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD)
-            });
+            let retry_at = Instant::now() + renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+            self.cursor_blink_deadline = self.cursor_blink_deadline.max(retry_at);
+            self.text_blink_deadline = self
+                .text_blink_deadline
+                .map(|deadline| deadline.max(retry_at));
             return None;
         };
         let view = frame

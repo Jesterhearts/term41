@@ -47,6 +47,7 @@ use super::append_cached_row_geometry;
 use super::append_gutter_marker;
 use super::blank_cached_row;
 use super::cached_rows_match_snapshot_shape;
+use super::chrome::cursor_blink_phase;
 use super::chrome::cursor_state_from_snapshot;
 use super::chrome::render_command_editor;
 use super::chrome::render_gutter_popup;
@@ -340,7 +341,11 @@ pub(super) fn build_render_geometry(
             surface_clear_color(snap, renderer.bg_alpha, renderer.background.is_some());
     }
     let mut geometry = RenderGeometry::default();
-    let cursor = cursor_state_from_snapshot(snap, command_editor, renderer.app_started);
+    let frame_time = Instant::now();
+    let elapsed = frame_time.duration_since(renderer.app_started);
+    let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
+    renderer.cursor_blink_deadline = cursor_deadline;
+    let cursor = cursor_state_from_snapshot(snap, command_editor, cursor_off);
     let text_cursor = match cursor {
         CursorRenderState::Visible { row, col, .. } => {
             Some(renderer41::paint::text_cursor(snap, row, col))
@@ -352,8 +357,6 @@ pub(super) fn build_render_geometry(
         cell_h: font_system.cell_height as f32,
         ..*layout
     };
-    let frame_time = Instant::now();
-    let elapsed = frame_time.duration_since(renderer.app_started);
     let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let mut visible_blink_attrs = CellAttrs::empty();
