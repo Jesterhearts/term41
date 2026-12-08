@@ -711,14 +711,13 @@ impl KittyImageStore {
         if cmd.image_number == 0 {
             return 0;
         }
-        let id = loop {
+        loop {
             let candidate = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
             if !self.images.contains_key(&candidate) {
                 break candidate;
             }
-        };
-        id
+        }
     }
 
     /// Publish a numbered transmission only after its image has been stored.

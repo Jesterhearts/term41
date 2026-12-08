@@ -241,7 +241,9 @@ impl AppHost {
         }
         self.send_transfer(source, TabTransfer::FinishDetach);
         let host = self.windows.get_mut(&target.id).unwrap();
-        activate_input_tab(host, Some(id));
+        if host.input.pending_tab_changes == 0 {
+            activate_input_tab(host, Some(id));
+        }
         unpark_thread_if_started(&host.render.thread_handle);
         if source != target
             && let Some(window) = &host.window

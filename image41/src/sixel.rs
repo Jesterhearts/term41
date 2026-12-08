@@ -84,7 +84,7 @@ pub fn parse_sixel(
     let mut pixels = vec![0u8; checked_size(width, height, max_bytes)?];
     if !transparent {
         let background = palette[0];
-        for pixel in pixels[rows.len() * 6 * width * 4..].chunks_exact_mut(4) {
+        for pixel in pixels[rows.len() * 6 * width * 4..].as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[
                 background.red,
                 background.green,

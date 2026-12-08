@@ -1321,6 +1321,22 @@ __term41_precmd
         }));
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
+    fn installed_fish_hook_preserves_login_shell_status() {
+        let hooks = install_shell_hooks(detect_shell_path(Some(OsStr::new("fish"))))
+            .unwrap()
+            .unwrap();
+        let launched = hooks.command();
+        let output = std::process::Command::new(&launched.program)
+            .args(&launched.args)
+            .args(["--no-config", "-c", "status is-login"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
     #[test]
     #[ignore = "requires pwsh on PATH; run the PowerShell integration test explicitly"]
     fn powershell_hook_reports_prompt_and_command_lifecycle() {

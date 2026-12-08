@@ -173,15 +173,16 @@ impl Row {
     ) -> (u8, u32) {
         let col = physical_col / u32::from(self.line_attr.text_layout().0.columns_per_cell());
         self.sized_text_at(col as usize).map_or_else(
-            || {
-                (
-                    0,
-                    self.grapheme_span_at(col as usize)
-                        .map_or(col, |span| span.start as u32),
-                )
-            },
+            || (0, self.grapheme_start(col as usize) as u32),
             |slice| (slice.row_offset, slice.col as u32),
         )
+    }
+
+    pub(crate) fn grapheme_start(
+        &self,
+        col: usize,
+    ) -> usize {
+        self.grapheme_span_at(col).map_or(col, |span| span.start)
     }
 
     /// Cell clusters and parallel attributes always have the same length.

@@ -1001,6 +1001,16 @@ mod tests {
     }
 
     #[test]
+    fn both_halves_of_a_wide_character_select_the_same_word() {
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.process("\u{754c}=next".as_bytes());
+        let row = term.visible_row(0);
+        assert_eq!(expand_to_word(row, 0), (0, 1));
+        assert_eq!(expand_to_word(row, 1), (0, 1));
+        assert_eq!(expand_to_word(row, 2), (2, 2));
+    }
+
+    #[test]
     fn expand_to_line_covers_full_row() {
         let row = row_from("hello");
         assert_eq!(expand_to_line(&row), (0, 4));

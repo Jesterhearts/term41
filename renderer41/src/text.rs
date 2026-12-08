@@ -106,6 +106,16 @@ impl GlyphLayout {
         let (size, row_offset) = line_attr.text_layout();
         Self::new(size, row_offset, None)
     }
+
+    pub fn baseline_y(
+        self,
+        row_top: f32,
+        cell_h: f32,
+        baseline: f32,
+    ) -> f32 {
+        let (top, scale) = self.size.vertical_layout(self.row_offset);
+        row_top + top * cell_h + baseline * scale
+    }
 }
 
 fn glyph_axis(

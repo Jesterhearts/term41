@@ -532,6 +532,41 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn a_named_kitty_placement_gets_a_new_tile_when_its_crop_changes() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process(b"\x1b_Ga=t,f=32,s=2,v=1,i=42,q=2;/wAA/wAA//8=\x1b\\");
+        let mut place = |x| {
+            terminal.process(format!("\x1b_Ga=p,i=42,p=3,x={x},w=1,h=1,C=1,q=2\x1b\\").as_bytes());
+            terminal41::view::visible_image_sources(
+                terminal.active(),
+                terminal.viewport(),
+                terminal.cell_height(),
+                terminal.cell_width(),
+                terminal.kitty_images(),
+                terminal.palette(),
+                std::time::Instant::now(),
+            )
+            .next()
+            .unwrap()
+        };
+        let left = place(0);
+        let right = place(1);
+        assert_eq!(left.id, right.id);
+        assert_eq!(left.source_bounds(), [0, 0, 1, 1]);
+        assert_eq!(right.source_bounds(), [1, 0, 1, 1]);
+        let left_tile = cached_tile(&mut atlas, &device, &queue, TabId(1), &left);
+        let right_tile = cached_tile(&mut atlas, &device, &queue, TabId(1), &right);
+        assert_ne!(left_tile, right_tile);
+        assert_eq!(
+            cached_tile(&mut atlas, &device, &queue, TabId(1), &left),
+            left_tile
+        );
+    }
+
     fn graphics_device() -> (wgpu::Device, wgpu::Queue) {
         pollster::block_on(async {
             let instance = wgpu::Instance::default();

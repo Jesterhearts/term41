@@ -1511,6 +1511,18 @@ mod integration_tests {
     }
 
     #[test]
+    fn hard_reset_on_an_alternate_screen_preserves_the_host_height() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1049h\x1b[2$~");
+        assert!(term.status_line_visible());
+        assert_eq!(term.viewport.rows, 23);
+        term.process(b"\x1bc");
+        assert!(!term.on_alt_screen());
+        assert!(!term.status_line_visible());
+        assert_eq!(term.total_rows(), 24);
+    }
+
+    #[test]
     fn hard_reset_restores_utf8_for_all_reset_commands() {
         for reset in [b"\x1bc".as_slice(), b"\x1b[41+p", b"\x1b[4;1y"] {
             let mut term = TestTerm::new_80x24();

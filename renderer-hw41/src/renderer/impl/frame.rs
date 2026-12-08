@@ -957,8 +957,7 @@ pub(super) fn append_row_glyphs(
             continue;
         };
 
-        let (top, scale) = glyph.layout.size.vertical_layout(glyph.layout.row_offset);
-        let baseline_y = y + top * layout.cell_h + layout.baseline * scale;
+        let baseline_y = glyph.layout.baseline_y(y, layout.cell_h, layout.baseline);
         let shear = renderer41::text::italic_shear(glyph.synth_italic, glyph.layout);
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
         let fg_color = pack_color(&glyph.fg, 255);

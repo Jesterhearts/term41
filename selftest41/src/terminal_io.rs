@@ -112,10 +112,21 @@ impl TerminalSession {
                 | DemoId::HyperlinkLifecycle
                 | DemoId::AltScreen
         );
+        // These demos can alter settings that survive an alternate screen
+        // or cover portions of the primary screen.
         let uses_disposable = uses_primary
             || matches!(
                 demo_id,
-                DemoId::Tabs | DemoId::OscShell | DemoId::Drcs | DemoId::Macros
+                DemoId::Tabs
+                    | DemoId::OscShell
+                    | DemoId::Drcs
+                    | DemoId::Macros
+                    | DemoId::Charset
+                    | DemoId::CursorMarginsEdit
+                    | DemoId::Vt525Color
+                    | DemoId::StatusLine
+                    | DemoId::PageMemory
+                    | DemoId::Vt52
             );
         self.suspend_tui(uses_primary && disposable)?;
         {
@@ -140,7 +151,13 @@ impl TerminalSession {
             }
         }
         wait_for_keypress()?;
-        self.resume_tui(uses_primary && disposable)
+        let reset = uses_disposable && disposable;
+        if reset {
+            let out = self.terminal.backend_mut();
+            write!(out, "\x1bc")?;
+            out.flush()?;
+        }
+        self.resume_tui(reset)
     }
 
     fn run_paste_focus_demo(&mut self) -> io::Result<()> {
@@ -148,7 +165,7 @@ impl TerminalSession {
         {
             let out = self.terminal.backend_mut();
             render_paste_focus_demo(out, &[])?;
-            write!(out, "\x1b[?1004h\x1b[?2004h")?;
+            write!(out, "\x1b[?1004;2004s\x1b[?1004h\x1b[?2004h")?;
             out.flush()?;
         }
 
@@ -156,7 +173,7 @@ impl TerminalSession {
 
         {
             let out = self.terminal.backend_mut();
-            write!(out, "\x1b[?2004l\x1b[?1004l")?;
+            write!(out, "\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r")?;
             out.flush()?;
         }
         self.resume_tui(false)

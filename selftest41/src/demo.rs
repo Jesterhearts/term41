@@ -905,7 +905,7 @@ fn run_scroll_wrap_demo(
         out,
         "Autowrap on: a run at the right edge should continue on the next line.",
     )?;
-    write!(out, "\x1b[?7h")?;
+    write!(out, "\x1b[?7s\x1b[?7h")?;
     let start_col = cols.saturating_sub(7).max(1);
     write!(out, "\x1b[12;{start_col}HWRAP-ON-ABCDE")?;
     present_step(out)?;
@@ -917,7 +917,7 @@ fn run_scroll_wrap_demo(
     )?;
     write!(out, "\x1b[?7l")?;
     write!(out, "\x1b[14;{start_col}HWRAP-OFF-ABCDE")?;
-    write!(out, "\x1b[?7h")?;
+    write!(out, "\x1b[?7h\x1b[?7r")?;
     present_step(out)?;
 
     line(out, "")?;

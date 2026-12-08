@@ -1338,7 +1338,7 @@ fn handle_key_press(
         return;
     }
     if repeat && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
-        if modal.is_none() {
+        if modal.is_none() && host.input.active_tab == Some(forwarded.tab_id) {
             forward_recorded_repeat(
                 host,
                 physical,
@@ -1975,6 +1975,51 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relative_window_and_tab_launches_use_the_same_local_base() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        host.input.launch_directory = Some(PathBuf::from("/var"));
+        let (send, actions) = mpsc::channel();
+        host.render.event_tx = send;
+        let (endpoint, _pty, mut reader) = test_pty(
+            tab,
+            TestTerm::new_80x24().inner,
+            "cd / && printf ready && exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        for action in [Action::OpenWindow, Action::NewTab] {
+            assert!(run_local_command_palette_invocation(
+                &mut host,
+                CommandPaletteInvocation {
+                    action,
+                    argument: Some(CommandPaletteArgument::WorkingDirectory("tmp".into())),
+                },
+                tab,
+            ));
+        }
+        let AppEvent::Window(_, WindowMessage::OpenWindow(window_dir)) =
+            replies.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected a window launch")
+        };
+        let RenderEvent::SpawnNewTab { cwd: tab_dir } = actions.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected a tab launch")
+        };
+        assert_eq!(window_dir, Some(PathBuf::from("/tmp")));
+        assert_eq!(window_dir, tab_dir);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -927,32 +927,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn atuin_limits_the_provider_before_reading_its_output() {
-        use std::os::unix::fs::PermissionsExt;
-        let program = env::temp_dir().join(format!("term41-atuin-provider-{}", std::process::id()));
-        fs::write(&program, r#"#!/bin/sh
-if [ "$1 $2 $3" != "search --limit 20" ]; then
-    exec head -c 5000000 /dev/zero
-fi
-shift 3
-while [ "$#" -gt 0 ]; do
-    [ "$1" != "--reverse" ] || exit 1
-    shift
-done
-i=81
-while [ "$i" -le 100 ]; do
-    printf 'entry %s\000' "$i"
-    i=$((i + 1))
-done
-"#).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let program =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atuin-provider.sh");
         let actual = load_atuin_history(
             ShellHistoryContext::default(),
             &program,
-            &ShellHistoryOptions { max_entries: 20, ..Default::default() },
+            &ShellHistoryOptions {
+                max_entries: 20,
+                ..Default::default()
+            },
         );
-        fs::remove_file(program).unwrap();
-        let commands: Vec<_> = actual.unwrap().into_iter().map(|entry| entry.command).collect();
-        assert_eq!(commands, (81..=100).map(|n| format!("entry {n}")).collect::<Vec<_>>());
+        let commands: Vec<_> = actual
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect();
+        assert_eq!(
+            commands,
+            (81..=100).map(|n| format!("entry {n}")).collect::<Vec<_>>()
+        );
     }
 
     #[test]

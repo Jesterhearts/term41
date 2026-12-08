@@ -454,6 +454,90 @@ mod tests {
     }
 
     #[test]
+    fn loads_completion_file_created_below_a_missing_external_directory() {
+        let timestamp = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "term41-completion-watch-{}-{timestamp}",
+            std::process::id()
+        ));
+        let dir = root.join("config");
+        let path = dir.join("config.toml");
+        let parent = root.join("external");
+        let completion = parent.join("missing").join("commands.json");
+        std::fs::create_dir_all(&parent).unwrap();
+        let current = Mutex::new(None);
+        std::thread::scope(|scope| {
+            let (sender, events) = mpsc::channel();
+            let sender = std::sync::Arc::new(sender);
+            let weak = std::sync::Arc::downgrade(&sender);
+            let mut watcher = watch_config_dir(&dir, move |event| {
+                if let Some(sender) = weak.upgrade() {
+                    let _ = sender.send(event);
+                }
+            })
+            .unwrap();
+            std::fs::write(
+                &path,
+                format!(
+                    "[command_editor]\ncompletion_files = ['{}']\n",
+                    completion.display()
+                ),
+            )
+            .unwrap();
+            reload_from(&current, &path).unwrap();
+            assert!(
+                current
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .command_editor
+                    .command_completions
+                    .is_empty()
+            );
+            let mut paths = WatchPaths::default();
+            paths.refresh(&mut watcher, &path, &current);
+            assert!(
+                paths
+                    .external_dirs
+                    .contains(&parent.canonicalize().unwrap())
+            );
+            let (changed, changes) = mpsc::channel();
+            scope.spawn(|| {
+                watch_config_events(watcher, events, &path, &current, move || {
+                    let _ = changed.send(());
+                });
+            });
+            std::fs::create_dir_all(completion.parent().unwrap()).unwrap();
+            std::fs::write(
+                &completion,
+                r#"[{"command":"example","subcommands":{"run":["--fast"]}}]"#,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let config = current.lock();
+                if config
+                    .as_ref()
+                    .unwrap()
+                    .command_editor
+                    .command_completions
+                    .first()
+                    .is_some_and(|entry| entry.command == "example")
+                {
+                    break;
+                }
+            }
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_reload_preserves_config_and_a_later_valid_reload_applies() {
         let dir = std::env::temp_dir().join(format!("term41-config-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

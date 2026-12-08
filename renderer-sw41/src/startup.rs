@@ -472,7 +472,7 @@ impl StartupPresenter {
                     glyph.fg,
                     (
                         renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
-                        row_top + baseline,
+                        glyph.layout.baseline_y(row_top, layout.cell_h, baseline),
                     ),
                 );
             }

@@ -1396,6 +1396,12 @@ fn handle_kitty_delete(
             let Some(id) = store.resolve_existing_id(cmd) else {
                 return;
             };
+            if uppercase
+                && (cmd.placement_id == 0
+                    || store.virtual_placement(id, cmd.placement_id).is_some())
+            {
+                affected.insert(id);
+            }
             if cmd.placement_id != 0 {
                 crate::screen::retain_images(screen, |img| {
                     !(img.kitty_image_id == Some(id)
@@ -1405,9 +1411,6 @@ fn handle_kitty_delete(
             } else {
                 crate::screen::retain_images(screen, |img| img.kitty_image_id != Some(id));
                 store.remove_virtual_placements(id, None);
-            }
-            if uppercase && cmd.placement_id == 0 {
-                affected.insert(id);
             }
         }
         b'c' => {
@@ -1489,7 +1492,9 @@ fn handle_kitty_delete(
             affected.retain(|id| !referenced.contains(id));
         }
         for id in affected {
-            store.remove(id);
+            if store.virtual_placement(id, 0).is_none() {
+                store.remove(id);
+            }
         }
     }
 }

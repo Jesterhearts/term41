@@ -466,8 +466,8 @@ pub(crate) struct KeyboardRuntime {
     pub(crate) lock_keys: terminal41::KittyKeys,
     pub(crate) physical_modifiers: PhysicalModifierState,
     /// Press ownership and normalized encoding data for keys sent to a PTY.
-    /// Repeats and releases reuse these records so they stay paired with the
-    /// original tab and key even when focus or the keyboard layout changes.
+    /// Releases stay paired with the original tab. Repeats reuse the original
+    /// key only while its tab remains active.
     pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
     pub(crate) ime_preedit_active: bool,
 }
