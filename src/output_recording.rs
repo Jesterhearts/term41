@@ -62,6 +62,7 @@ pub(crate) enum RecordingEnd {
     SizeLimit,
     WriterBehind,
     DrainTimeout,
+    StartFailed(io::Error),
     Io(io::Error),
 }
 
@@ -94,6 +95,7 @@ impl PreparedRecording {
     fn new(
         path: PathBuf,
         writer: impl Write + Send + 'static,
+        quota: Option<(File, PathBuf)>,
     ) -> io::Result<Self> {
         let (activate, ready) = mpsc::channel::<RecordingJob>();
         let worker_path = path.clone();
@@ -107,7 +109,24 @@ impl PreparedRecording {
                     let _ = std::fs::remove_file(worker_path);
                     return;
                 };
-                let end = write_recording(writer, job.receiver, &job.end);
+                // The session accepted this recording. Keep the quota lock
+                // through eviction, on the worker so filesystem work cannot
+                // block either the window or the terminal's output thread.
+                let eviction = quota
+                    .as_ref()
+                    .map_or(Ok(()), |(_, directory)| prune_recordings(directory));
+                let end = match eviction {
+                    Ok(()) => {
+                        drop(quota);
+                        write_recording(writer, job.receiver, &job.end)
+                    }
+                    Err(error) => {
+                        drop(writer);
+                        let _ = std::fs::remove_file(&worker_path);
+                        drop(quota);
+                        RecordingEnd::StartFailed(error)
+                    }
+                };
                 (job.finished)(RecordingResult {
                     path: worker_path,
                     end,
@@ -176,14 +195,14 @@ impl RecorderControl {
             .write(true)
             .open(parent.join(".quota.lock"))?;
         quota_lock.lock()?;
-        prune_recordings(parent)?;
+        let quota = (quota_lock, parent.to_owned());
         let file = file.create_new(true).read(true).write(true).open(&path)?;
         if let Err(error) = file.lock() {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
-        PreparedRecording::new(path, BufWriter::new(file))
+        PreparedRecording::new(path, BufWriter::new(file), Some(quota))
     }
 
     pub(crate) fn start(
@@ -299,9 +318,9 @@ fn write_recording(
 }
 
 fn prune_recordings(directory: &Path) -> io::Result<()> {
-    let mut total = MAX_RECORDING_BYTES as u64;
-    let mut count = 1;
-    let mut reserved = total;
+    let mut total = 0_u64;
+    let mut count = 0;
+    let mut reserved = 0_u64;
     let mut completed = Vec::new();
     for entry in directory.read_dir()? {
         let entry = entry?;
@@ -403,7 +422,7 @@ mod tests {
         let (finished, completed) = mpsc::channel();
         recorder
             .start(
-                PreparedRecording::new(PathBuf::new(), writer).unwrap(),
+                PreparedRecording::new(PathBuf::new(), writer, None).unwrap(),
                 move |result| finished.send(result).unwrap(),
             )
             .unwrap();
@@ -630,18 +649,17 @@ mod tests {
             move |result| finished.send(result).unwrap(),
         )
         .unwrap();
-        let remaining = (old.exists(), recent.exists(), active.exists());
         next.stop();
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
+        ));
+        let remaining = (old.exists(), recent.exists(), active.exists());
         recorder.stop();
-        for _ in 0..2 {
-            assert!(matches!(
-                completed
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap()
-                    .end,
-                RecordingEnd::Complete
-            ));
-        }
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
+        ));
         let canceled = directory.join("canceled.rec");
         let prepared = RecorderControl::prepare(canceled.clone()).unwrap();
         assert!(canceled.exists());
@@ -649,6 +667,47 @@ mod tests {
         assert!(!canceled.exists());
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(remaining, (false, true, true));
+    }
+
+    #[test]
+    fn canceling_preparation_at_quota_preserves_completed_recordings() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-cancel-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let canceled = directory.join("canceled.rec");
+        RecorderControl::prepare(canceled.clone())
+            .unwrap()
+            .cancel_and_wait();
+        let completed: Vec<_> = (0..MAX_RECORDINGS)
+            .map(|index| directory.join(format!("{index}.rec")))
+            .collect();
+        for path in &completed {
+            std::fs::write(path, b"complete").unwrap();
+        }
+        let prepared = RecorderControl::prepare(canceled.clone()).unwrap();
+        assert!(completed.iter().all(|path| path.exists()));
+        prepared.cancel_and_wait();
+        assert!(!canceled.exists());
+        assert!(completed.iter().all(|path| path.exists()));
+
+        let recorder = RecorderControl::new();
+        let prepared = RecorderControl::prepare(canceled.clone()).unwrap();
+        recorder.finish_session(RecordingEnd::Complete);
+        assert!(
+            recorder
+                .start(prepared, |_| panic!("closed session started recording"))
+                .is_err()
+        );
+        // Acquiring the next reservation also waits for the canceled
+        // worker to remove the unused destination.
+        RecorderControl::prepare(canceled.clone())
+            .unwrap()
+            .cancel_and_wait();
+        assert!(!canceled.exists());
+        assert!(completed.iter().all(|path| path.exists()));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -674,9 +733,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        RecorderControl::prepare(directory.join("next.rec"))
-            .unwrap()
-            .cancel_and_wait();
         active.cancel_and_wait();
         for (path, permissions) in read_only {
             std::fs::set_permissions(path, permissions).unwrap();

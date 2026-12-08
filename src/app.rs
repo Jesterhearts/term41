@@ -169,6 +169,7 @@ struct AppHost {
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
+    recording_warnings: VecDeque<String>,
     initial_launch: Option<Launch>,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -180,11 +181,9 @@ pub(crate) fn run(
     start_time: Instant,
     master: &Master,
 ) -> io::Result<ExitCode> {
-    let event_loop = tracing::debug_span!("create_event_loop").in_scope(|| {
-        EventLoop::with_user_event()
-            .build()
-            .expect("create event loop")
-    });
+    let event_loop = tracing::debug_span!("create_event_loop")
+        .in_scope(|| EventLoop::with_user_event().build())
+        .map_err(io::Error::other)?;
     let proxy = event_loop.create_proxy();
     let launch_proxy = proxy.clone();
     let server = master.listen(move |id, launch| {
@@ -213,16 +212,34 @@ pub(crate) fn run(
         wayland_lock_keys: None,
         next_window_generation: 0,
         last_focused: None,
+        recording_warnings: VecDeque::new(),
         initial_launch: Some(launch),
         start_time,
         history_writer: Rc::new(RefCell::new(None)),
         exit_status: ExitCode::SUCCESS,
     };
-    event_loop.run_app(&mut host).expect("run event loop");
+    event_loop.run_app(&mut host).map_err(io::Error::other)?;
     Ok(host.exit_status)
 }
 
 impl AppHost {
+    fn show_pending_toast(&mut self) -> Option<Instant> {
+        let host = self
+            .windows
+            .values_mut()
+            .filter(|host| host.window.is_some() && host.modals.toast_deadline.is_none())
+            .max_by_key(|host| {
+                let address = host.render.event_proxy.address;
+                (Some(address.id) == self.last_focused, address.generation)
+            })?;
+        let message = self
+            .recording_warnings
+            .pop_front()
+            .or_else(crate::take_log_toast)?;
+        let _ = host.handle_message(WindowMessage::ShowToast(message));
+        host.modals.toast_deadline
+    }
+
     fn open_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -649,7 +666,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     if matches!(result.end, crate::output_recording::RecordingEnd::Complete) {
                         info!("{message}");
                     } else {
-                        warn!(target: "term41::user_notification", "{message}");
+                        warn!("{message}");
+                        self.recording_warnings.push_back(message);
                     }
                 }
             }
@@ -660,21 +678,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
             }
             AppEvent::LogToast => {
-                let Some(message) = crate::take_log_toast() else {
-                    return;
-                };
-                let id = self.last_focused.or_else(|| {
-                    self.windows
-                        .values()
-                        .map(|host| host.render.event_proxy.address)
-                        .max_by_key(|address| address.generation)
-                        .map(|address| address.id)
-                });
-                if let Some(host) = id.and_then(|id| self.windows.get_mut(&id))
-                    && host.modals.toast_deadline.is_none()
-                {
-                    let _ = host.handle_message(WindowMessage::ShowToast(message));
-                }
+                self.show_pending_toast();
             }
         }
     }
@@ -698,6 +702,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             return;
         }
         let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
+        let deadline = deadline.into_iter().chain(self.show_pending_toast()).min();
         #[cfg(target_os = "linux")]
         let deadline = deadline
             .into_iter()
