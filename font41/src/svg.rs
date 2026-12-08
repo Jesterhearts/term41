@@ -152,16 +152,9 @@ fn clamp_scale(
     cell_width: u32,
     cell_height: u32,
 ) -> f32 {
-    let mut scale = scale;
-    let scaled_w = src_w * scale;
-    let scaled_h = src_h * scale;
-    if scaled_w > cell_width as f32 {
-        scale *= cell_width as f32 / scaled_w;
-    }
-    if scaled_h > cell_height as f32 {
-        scale *= cell_height as f32 / scaled_h;
-    }
     scale
+        .min(cell_width as f32 / src_w)
+        .min(cell_height as f32 / src_h)
 }
 
 /// Derive the SVG-to-pixel scale from the emoji

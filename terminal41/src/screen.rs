@@ -708,6 +708,22 @@ pub(super) fn cursor_report_row(
     cursor_viewport_row(screen, viewport, on_alt_screen)
 }
 
+pub(super) fn scroll_up_in_margin_rectangle(
+    screen: &mut Screen,
+    viewport: &Viewport,
+) {
+    grid::scroll_up_in_rect(
+        &mut screen.grid,
+        viewport,
+        &mut screen.images,
+        screen.scroll_top,
+        screen.scroll_bottom,
+        screen.left_margin,
+        screen.right_margin,
+        1,
+    );
+}
+
 fn command_block_rendering_active(screen: &Screen) -> bool {
     screen.active_command_block_started || !screen.scrollback_blocks.is_empty()
 }
@@ -1280,7 +1296,7 @@ pub(super) fn set_private_mode(
             active.origin_mode = enable;
             // Entering/leaving origin mode homes the cursor per DEC spec.
             active.cursor.row = if enable { active.scroll_top } else { 0 };
-            active.cursor.col = 0;
+            active.cursor.col = if enable { active.left_margin } else { 0 };
         }
         mode::PrivateMode::Decawm => active.autowrap = enable,
         mode::PrivateMode::Decnkm => active.app_keypad = enable,
@@ -1368,7 +1384,11 @@ pub(super) fn resize_screen(
     screen.scroll_bottom = new_rows.saturating_sub(1);
     screen.left_margin = 0;
     screen.right_margin = new_cols.saturating_sub(1);
-    screen.tab_stops = init_tab_stops(new_cols);
+    let first_new_col = screen.tab_stops.len();
+    screen.tab_stops.resize(new_cols as usize, false);
+    for (col, stop) in screen.tab_stops.iter_mut().enumerate().skip(first_new_col) {
+        *stop = col.is_multiple_of(8);
+    }
     ResizeScreenOutcome::default()
 }
 
@@ -2175,7 +2195,7 @@ mod integration_tests {
         let cases: &[(&[u8], &str, &str)] = &[
             (b"\x1b[1;1;5;2$z", "  CDE", "     "),
             (b"\x1b[1;1;5;2${", "  CDE", "     "),
-            (b"\x1b[1;1;5;2;88$x", "XXCDE", "XX   "),
+            (b"\x1b[88;1;1;5;2$x", "XXCDE", "XX   "),
             (b"\x1b[1;1;1;5;1;5;1;1$v", "ABCDE", "ABCDE"),
             (b"\x1b[5;1;5;2;1;1;1;1$v", "  CDE", "     "),
         ];
@@ -2189,6 +2209,41 @@ mod integration_tests {
             assert_eq!(visible_row_text(&term, 4), last, "{command:?}");
             assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
         }
+    }
+
+    #[test]
+    fn line_feed_and_index_scroll_only_between_horizontal_margins() {
+        for control in [b"\n".as_slice(), b"\x1bD", b"\x1bE"] {
+            let mut term = TestTerm::new(10, 5, 10, 16, 8);
+            term.process(b"\x1b[2;1HAabcdefghA\x1b[3;1HB12345678B");
+            term.process(b"\x1b[2;3r\x1b[?69h\x1b[4;8s\x1b[3;4H");
+            term.process(control);
+            assert_eq!(visible_row_text(&term, 1), "Aab34567hA");
+            assert_eq!(visible_row_text(&term, 2), "B12     8B");
+        }
+    }
+
+    #[test]
+    fn origin_relative_cursor_positions_use_both_margins() {
+        let mut term = TestTerm::new(10, 5, 10, 16, 8);
+        term.process(b"\x1b[2;3r\x1b[?69h\x1b[4;8s\x1b[?6h\x1b[H");
+        assert_eq!(term.cursor(), (1, 3));
+        term.process(b"\x1b[999;999H");
+        assert_eq!(term.cursor(), (2, 7));
+    }
+
+    #[test]
+    fn resize_keeps_existing_tab_stops_and_adds_new_defaults() {
+        let mut term = TestTerm::new(16, 4, 10, 16, 8);
+        term.process(b"\x1b[3g\x1b[5G\x1bH");
+        term.resize(16, 5);
+        term.process(b"\r\t");
+        assert_eq!(term.cursor().1, 4);
+        term.resize(25, 5);
+        term.process(b"\r\t");
+        assert_eq!(term.cursor().1, 4);
+        term.process(b"\t");
+        assert_eq!(term.cursor().1, 16);
     }
 
     #[test]

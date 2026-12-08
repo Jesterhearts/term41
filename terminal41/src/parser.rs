@@ -602,7 +602,6 @@ pub(crate) fn apply_hard_reset_state(
     saved_modes: &mut std::collections::HashMap<mode::PrivateMode, bool>,
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
-    bell_pending: &mut bool,
     vt52_cursor_addr: &mut crate::Vt52CursorAddr,
     palette: &mut ColorPalette,
     base_palette: &ColorPalette,
@@ -619,11 +618,11 @@ pub(crate) fn apply_hard_reset_state(
     let reset_palette = crate::dynamic_color::runtime_palette(base_palette, runtime_colors);
     *dec_color = dec_color_state_from_palette(&reset_palette);
     *palette = effective_palette(&reset_palette, dec_color);
+    let total_rows = viewport.rows + screen::status_line_rows(screen);
     if *on_alt_screen {
         std::mem::swap(screen, stash);
         *on_alt_screen = false;
     }
-    let total_rows = viewport.rows + screen::status_line_rows(screen);
     for s in [&mut *screen, &mut *stash] {
         crate::screen::palette_sync::apply_screen_palette(s, palette, dec_color);
         s.grid.default_fg = palette.fg;
@@ -690,7 +689,6 @@ pub(crate) fn apply_hard_reset_state(
     saved_modes.clear();
     *current_prompt_row = None;
     *shell_integration_phase = ShellIntegrationPhase::None;
-    *bell_pending = false;
     *vt52_cursor_addr = crate::Vt52CursorAddr::Idle;
     macros.clear();
     udks.clear();
@@ -1485,10 +1483,55 @@ mod integration_tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.allow_host_resize();
         term.process(b"\x1b[?40h");
-        term.process(b"\x1b[?3h");
+        term.process(b"\x1b[?3h\x1b[?3h");
         assert_eq!(term.viewport.cols, 132);
         term.process(b"\x1b[?3l");
         assert_eq!(term.viewport.cols, 80);
         assert_eq!(term.active.cursor.row, 0);
+    }
+
+    #[test]
+    fn ordinary_and_private_cursor_reports_agree_at_pending_wrap() {
+        let mut term = TestTerm::new(5, 3, 5, 16, 8);
+        term.process(b"12345\x1b[6n\x1b[?6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;5R\x1b[?1;5;1R");
+        term.process(b"X");
+        assert_eq!(term.cell_char(1, 0), 'X');
+    }
+
+    #[test]
+    fn hard_reset_preserves_bells_already_received() {
+        let mut together = TestTerm::new_80x24();
+        together.process(b"\x07\x1bc");
+        let mut split = TestTerm::new_80x24();
+        split.process(b"\x07");
+        split.process(b"\x1bc");
+        assert!(together.take_bell_pending());
+        assert!(split.take_bell_pending());
+    }
+
+    #[test]
+    fn hard_reset_restores_utf8_for_all_reset_commands() {
+        for reset in [b"\x1bc".as_slice(), b"\x1b[41+p", b"\x1b[4;1y"] {
+            let mut term = TestTerm::new_80x24();
+            let data = [b"\x1b%@".as_slice(), reset, "\u{e9}".as_bytes()].concat();
+            term.process(&data);
+            assert_eq!(term.cell_char(0, 0), '\u{e9}');
+            assert_eq!(term.cursor(), (0, 1));
+        }
+    }
+
+    #[test]
+    fn single_shifts_are_equivalent_in_seven_and_eight_bit_forms() {
+        for (designate, esc, c1) in [(b'*', b'N', 0x8e), (b'+', b'O', 0x8f)] {
+            let mut seven = TestTerm::new_80x24();
+            seven.process(&[0x1b, designate, b'0', 0x1b, esc, b'q', b'q']);
+            let mut eight = TestTerm::new_80x24();
+            eight.process(b"\x1b G");
+            eight.process(&[0x1b, designate, b'0', c1, b'q', b'q']);
+            assert_eq!(seven.cell_char(0, 0), '\u{2500}');
+            assert_eq!(seven.cell_char(0, 1), 'q');
+            assert_eq!(seven.row_text(0), eight.row_text(0));
+        }
     }
 }

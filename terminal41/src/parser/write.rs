@@ -1044,7 +1044,7 @@ fn target_cols(
     }
 }
 
-fn main_print_cols(
+pub(crate) fn main_print_cols(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
@@ -1462,16 +1462,7 @@ fn soft_wrap(
     };
     if within_margins && (screen.left_margin != 0 || screen.right_margin < viewport.cols - 1) {
         if screen.cursor.row == screen.scroll_bottom {
-            grid::scroll_up_in_rect(
-                &mut screen.grid,
-                viewport,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                screen.left_margin,
-                screen.right_margin,
-                1,
-            );
+            screen::scroll_up_in_margin_rectangle(screen, viewport);
         } else if screen.cursor.row < viewport.rows - 1 {
             screen.cursor.row += 1;
         }

@@ -1395,6 +1395,11 @@ impl<'a> Iterator for ParseIter<'a> {
 }
 
 impl<'a> ParseIter<'a> {
+    /// Restore UTF-8 when the host applies a terminal reset.
+    pub fn reset_text_encoding(&mut self) {
+        self.parser.text_mode = TextMode::Utf8;
+    }
+
     /// Choose whether raw C1 bytes are controls on subsequent iterations.
     /// Valid UTF-8 continuation bytes are text regardless of this setting.
     pub fn set_accept_c1(

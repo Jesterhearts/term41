@@ -104,7 +104,9 @@ impl crate::Terminal {
         &mut self,
         action: SearchAction<'_>,
     ) {
-        self.refresh_search_matches(Some(selection::search::scan_deadline()));
+        if !matches!(action, SearchAction::Append(_) | SearchAction::Backspace) {
+            self.refresh_search_matches(Some(selection::search::scan_deadline()));
+        }
         let offset = match action {
             SearchAction::Open => {
                 if self.search_selection_cells.is_some() {
@@ -129,10 +131,16 @@ impl crate::Terminal {
                 self.active.offset
             }
             SearchAction::Append(text) => {
-                selection::search_append(&mut self.search, &self.active, &self.viewport, text)
+                selection::search::edit_query(&mut self.search, |query| query.push_str(text));
+                self.refresh_search_matches(Some(selection::search::scan_deadline()));
+                self.active.offset
             }
             SearchAction::Backspace => {
-                selection::search_backspace(&mut self.search, &self.active, &self.viewport)
+                selection::search::edit_query(&mut self.search, |query| {
+                    query.pop();
+                });
+                self.refresh_search_matches(Some(selection::search::scan_deadline()));
+                self.active.offset
             }
             SearchAction::Previous => {
                 selection::search_step_prev(&mut self.search, &self.active, &self.viewport)

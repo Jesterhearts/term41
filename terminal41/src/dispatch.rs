@@ -117,6 +117,7 @@ pub(super) enum ApcAction {
 
 pub(crate) enum PendingApplication {
     None,
+    ResetTextEncoding,
     Macro(u16),
     Repeat { status_line: bool, remaining: u16 },
 }
@@ -144,7 +145,7 @@ where
         Action::PrintText(run) => TerminalAction::Basic(BasicAction::PrintText(run)),
         Action::Print(text) => TerminalAction::Basic(BasicAction::Print(text.clone())),
         Action::Print8Bit(byte) => TerminalAction::Basic(BasicAction::Print8Bit(*byte)),
-        Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D)) if !modes.vt52_mode => {
+        Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D | 0x8E | 0x8F)) if !modes.vt52_mode => {
             TerminalAction::Esc(EscAction::Parsed(esc_parse(modes, drcs, &[], *byte - 0x40)))
         }
         Action::Execute(byte) => TerminalAction::Basic(BasicAction::Execute(*byte)),
@@ -309,7 +310,7 @@ pub(super) fn apply_osc_action(
     cell_width: u32,
     cell_height: u32,
     insert_mode: bool,
-) {
+) -> Option<bool> {
     match action {
         OscAction::TextSizing(data) => {
             let view = screen::screen_viewport(active, viewport);
@@ -321,37 +322,36 @@ pub(super) fn apply_osc_action(
                 insert_mode,
                 preserve_scrollback,
             );
+            None
         }
-        OscAction::Standard(data) => {
-            handle_osc()
-                .payload(&data)
-                .clipboard(clipboard)
-                .pending_clipboard_read(pending_clipboard_read)
-                .pending_output(pending_output)
-                .clipboard_requests(clipboard_requests)
-                .feature_permissions(feature_permissions)
-                .c1_mode(c1_mode)
-                .current_directory(current_directory)
-                .user_vars(user_vars)
-                .hyperlinks(hyperlinks)
-                .active_screen(active)
-                .stashed_screen(stash)
-                .selection(selection)
-                .viewport(viewport)
-                .on_alt_screen(on_alt_screen)
-                .current_title(current_title)
-                .current_prompt_row(current_prompt_row)
-                .shell_integration_phase(shell_integration_phase)
-                .command_metas(command_metas)
-                .activity(activity)
-                .palette(palette)
-                .base_palette(base_palette)
-                .dec_color(dec_color)
-                .runtime_colors(runtime_colors)
-                .cell_width(cell_width)
-                .cell_height(cell_height)
-                .call();
-        }
+        OscAction::Standard(data) => handle_osc()
+            .payload(&data)
+            .clipboard(clipboard)
+            .pending_clipboard_read(pending_clipboard_read)
+            .pending_output(pending_output)
+            .clipboard_requests(clipboard_requests)
+            .feature_permissions(feature_permissions)
+            .c1_mode(c1_mode)
+            .current_directory(current_directory)
+            .user_vars(user_vars)
+            .hyperlinks(hyperlinks)
+            .active_screen(active)
+            .stashed_screen(stash)
+            .selection(selection)
+            .viewport(viewport)
+            .on_alt_screen(on_alt_screen)
+            .current_title(current_title)
+            .current_prompt_row(current_prompt_row)
+            .shell_integration_phase(shell_integration_phase)
+            .command_metas(command_metas)
+            .activity(activity)
+            .palette(palette)
+            .base_palette(base_palette)
+            .dec_color(dec_color)
+            .runtime_colors(runtime_colors)
+            .cell_width(cell_width)
+            .cell_height(cell_height)
+            .call(),
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
         }

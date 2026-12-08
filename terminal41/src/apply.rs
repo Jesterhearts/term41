@@ -190,7 +190,7 @@ pub(crate) fn apply(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(action) => {
-            dispatch::apply_osc_action(
+            let local_directory_report = dispatch::apply_osc_action(
                 action,
                 &mut terminal.clipboard,
                 &mut terminal.pending_clipboard_read,
@@ -219,6 +219,9 @@ pub(crate) fn apply(
                 terminal.cell_height,
                 terminal.modes.insert_mode,
             );
+            if let Some(local) = local_directory_report {
+                terminal.metadata.current_directory_is_local_uri = local;
+            }
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::KittyGraphics(data)) => {
@@ -308,7 +311,6 @@ pub fn place_sixel_image(
     let display_width = image.width;
     let display_height = image.height;
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let popped_before: usize = terminal.active.grid.total_popped;
     let row = screen::active_row_index(&terminal.active, &terminal.viewport);
     let image_rows = layout.rows;
     let Some(image) = crate::image::retain_inline_replacement(
@@ -352,7 +354,6 @@ pub fn place_sixel_image(
         image_rows,
     );
 
-    terminal.track_scroll(popped_before);
     snapshot_dirty::mark_snapshot_dirty_after(
         terminal,
         dirty_before,

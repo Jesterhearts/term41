@@ -318,6 +318,13 @@ impl Terminal {
             && self.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Command
     }
 
+    /// The local file URI reported at an authenticated shell prompt.
+    pub fn local_reported_directory(&self) -> Option<&std::path::Path> {
+        (self.trusted_shell_prompt() && self.metadata.current_directory_is_local_uri)
+            .then_some(self.metadata.current_directory.as_deref())
+            .flatten()
+    }
+
     /// Borrow the DEC color state currently affecting rendering.
     pub fn dec_color_state(&self) -> &DecColorState {
         &self.dec_color
@@ -421,7 +428,9 @@ impl Terminal {
         &mut self,
         image: image41::DecodedImage,
     ) {
+        let popped_before = self.active.grid.total_popped;
         crate::apply::place_sixel_image(self, image);
+        self.track_scroll(popped_before);
     }
 
     /// Apply one approved kitty graphics file request.

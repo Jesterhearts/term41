@@ -7,7 +7,7 @@ const MAX_DIRECTORY_BYTES: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DirectoryAction {
     Clear,
-    Set(PathBuf),
+    Set { path: PathBuf, local_uri: bool },
 }
 
 pub(super) fn parse_file_uri(rest: &[u8]) -> Option<DirectoryAction> {
@@ -29,7 +29,10 @@ pub(super) fn parse_file_uri(rest: &[u8]) -> Option<DirectoryAction> {
 
     let decoded = percent_decode(encoded_path.as_bytes()).collect::<Vec<u8>>();
     let path = std::str::from_utf8(&decoded).ok()?;
-    absolute_directory_action(normalize_file_uri_path(authority, path))
+    absolute_directory_action(
+        normalize_file_uri_path(authority, path),
+        authority.is_empty() || authority.eq_ignore_ascii_case("localhost"),
+    )
 }
 
 pub(super) fn parse_absolute_or_file(value: &[u8]) -> Option<DirectoryAction> {
@@ -44,7 +47,7 @@ pub(super) fn parse_absolute_or_file(value: &[u8]) -> Option<DirectoryAction> {
     if path.len() > MAX_DIRECTORY_BYTES {
         return None;
     }
-    absolute_directory_action(PathBuf::from(path))
+    absolute_directory_action(PathBuf::from(path), false)
 }
 
 pub(super) fn apply(
@@ -53,22 +56,31 @@ pub(super) fn apply(
 ) {
     match action {
         DirectoryAction::Clear => *current_directory = None,
-        DirectoryAction::Set(path) => *current_directory = Some(path),
+        DirectoryAction::Set { path, .. } => *current_directory = Some(path),
     }
 }
 
-fn absolute_directory_action(path: PathBuf) -> Option<DirectoryAction> {
+fn absolute_directory_action(
+    path: PathBuf,
+    local_uri: bool,
+) -> Option<DirectoryAction> {
     let text = path.to_str()?;
     (path.is_absolute()
         && text.len() <= MAX_DIRECTORY_BYTES
         && text.chars().all(super::is_metadata_character))
-    .then_some(DirectoryAction::Set(path))
+    .then_some(DirectoryAction::Set { path, local_uri })
 }
 
 fn normalize_file_uri_path(
     authority: &str,
     path: &str,
 ) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(drive_path) = path.strip_prefix('/')
+        && drive_path.as_bytes().get(1..3) == Some(b":/")
+    {
+        return PathBuf::from(drive_path);
+    }
     #[cfg(unix)]
     {
         // PowerShell snippets commonly build OSC 7 as

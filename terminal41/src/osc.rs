@@ -193,12 +193,25 @@ pub(super) fn handle_osc(
     runtime_colors: &mut RuntimeColorOverrides,
     cell_width: u32,
     cell_height: u32,
-) {
+) -> Option<bool> {
     let action = parse_osc_with_permissions(
         payload,
         &feature_permissions.clipboard,
         clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS,
     );
+    let local_directory_report = match &action {
+        ParsedOscAction::SetDirectory(action)
+        | ParsedOscAction::VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(
+            action,
+        )) => Some(matches!(
+            action,
+            DirectoryAction::Set {
+                local_uri: true,
+                ..
+            }
+        )),
+        _ => None,
+    };
     apply_parsed_osc()
         .action(action)
         .clipboard(clipboard)
@@ -227,6 +240,7 @@ pub(super) fn handle_osc(
         .cell_width(cell_width)
         .cell_height(cell_height)
         .call();
+    local_directory_report
 }
 
 #[cfg(test)]
@@ -743,7 +757,7 @@ mod tests {
         assert!(matches!(
             parse_osc(b"633;P;Cwd=/tmp"),
             ParsedOscAction::VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(
-                DirectoryAction::Set(path),
+                DirectoryAction::Set { path, .. },
             )) if path.as_path() == Path::new("/tmp")
         ));
     }

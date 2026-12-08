@@ -244,6 +244,23 @@ impl TerminalAccess<'_, '_> {
             }
         }
     }
+
+    fn finish_scroll(
+        &mut self,
+        mut before: [usize; 2],
+    ) -> [usize; 2] {
+        if let Self::Shared {
+            host_popped_rows, ..
+        } = self
+        {
+            for (before, host) in before.iter_mut().zip(std::mem::take(host_popped_rows)) {
+                *before = before.saturating_add(host);
+            }
+        }
+        let terminal = self.terminal();
+        terminal.track_buffer_scroll(before);
+        popped_rows(terminal)
+    }
 }
 
 fn popped_rows(terminal: &Terminal) -> [usize; 2] {
@@ -348,28 +365,52 @@ impl TerminalProcessor {
             };
             let mut parser = frame.parser.parse(&bytes[*offset..]);
             let mut pending = dispatch::PendingApplication::None;
+            let mut actions = 0_u8;
+            let mut yielded = false;
 
             loop {
+                if actions == 64 {
+                    actions = 0;
+                    if budget.as_ref().is_some_and(|budget| {
+                        crate::runtime::terminal_batch_budget_exhausted(budget.start)
+                    }) {
+                        yielded = true;
+                        break;
+                    }
+                }
                 parser
                     .set_accept_c1(access.terminal().modes.c1_mode == vte_mode41::C1Mode::EightBit);
                 let Some(action) = parser.next() else {
                     break;
                 };
+                actions += 1;
                 match frame.dcs.consume(action) {
                     dcs::HookAccumulation::Pending => {}
                     dcs::HookAccumulation::Complete(hook) => {
+                        // New image anchors are relative to the
+                        // already-scrolled grid.
+                        popped_before = access.finish_scroll(popped_before);
                         dcs::dispatch_hook(hook, &mut access, &mut effects);
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
                         pending = apply::apply(&mut access, action, &mut effects);
-                        if !matches!(pending, dispatch::PendingApplication::None) {
-                            break;
+                        match pending {
+                            dispatch::PendingApplication::ResetTextEncoding => {
+                                parser.reset_text_encoding();
+                                pending = dispatch::PendingApplication::None;
+                            }
+                            dispatch::PendingApplication::None => {}
+                            _ => break,
                         }
                     }
                 }
             }
             *offset += parser.tell();
+            if yielded {
+                break;
+            }
             match pending {
+                dispatch::PendingApplication::ResetTextEncoding => unreachable!(),
                 dispatch::PendingApplication::Repeat {
                     status_line,
                     remaining,
@@ -403,17 +444,9 @@ impl TerminalProcessor {
             self.remaining_macro_bytes = 1024 * 1024;
             self.remaining_macro_invocations = 256;
         }
-        if let TerminalAccess::Shared {
-            host_popped_rows, ..
-        } = &access
-        {
-            for (before, host) in popped_before.iter_mut().zip(host_popped_rows) {
-                *before = before.saturating_add(*host);
-            }
-        }
+        flush_deferred_palette_rows(access.terminal());
+        access.finish_scroll(popped_before);
         let terminal = access.terminal();
-        flush_deferred_palette_rows(terminal);
-        terminal.track_buffer_scroll(popped_before);
         // A VT command can change the text area even if the host cannot
         // honor the accompanying window-size request.
         if viewport_before != (terminal.viewport.cols, terminal.viewport.rows)

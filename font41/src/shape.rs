@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -140,6 +141,12 @@ struct ApplyShapedInputs<'a> {
 struct ApplyShapedState<'a> {
     has_glyph: &'a mut [bool],
     result: &'a mut Vec<ShapedGlyph>,
+    partial: &'a mut BTreeMap<u16, PartialCluster>,
+}
+
+struct PartialCluster {
+    last_col: u16,
+    glyphs: Vec<ShapedGlyph>,
 }
 
 fn row_text_and_col_map(cells: &[SmolStr]) -> (String, Vec<u16>) {
@@ -240,6 +247,7 @@ fn shape_with_font_fallback(
     let final_font_index = inputs.font_faces.len();
     let runs = script_runs(inputs.row_text, inputs.col_map);
     let mut preferred_shapes = HashMap::new();
+    let mut partial = BTreeMap::new();
     for pass in 0..2 {
         for font_idx in 0..=final_font_index {
             if pass == 0
@@ -341,6 +349,7 @@ fn shape_with_font_fallback(
                     ApplyShapedState {
                         has_glyph: state.has_glyph,
                         result: state.result,
+                        partial: &mut partial,
                     },
                 );
                 // The unrestricted pass uses the same shaping inputs.
@@ -352,6 +361,13 @@ fn shape_with_font_fallback(
             if all_visible_cells_covered(inputs.cells, state.has_glyph) {
                 return;
             }
+        }
+    }
+    for (col, cluster) in partial {
+        let covered = &mut state.has_glyph[usize::from(col)..=usize::from(cluster.last_col)];
+        if !covered.contains(&true) {
+            state.result.extend(cluster.glyphs);
+            covered.fill(true);
         }
     }
 }
@@ -450,9 +466,15 @@ fn apply_shaped_output(
         }
 
         let output_before = state.result.len();
+        let mut pen_x = 0.0;
+        let mut missing_glyph = false;
         for (info, pos) in group.iter().zip(&positions[first..next]) {
             let glyph_id = info.glyph_id as u16;
+            let x_offset = pen_x + pos.x_offset as f32 * scale;
+            let x_advance = pos.x_advance as f32 * scale;
+            pen_x += x_advance;
             if glyph_id == 0 {
+                missing_glyph = true;
                 continue;
             }
             let y_offset = pos.y_offset as f32 * scale
@@ -470,12 +492,18 @@ fn apply_shaped_output(
                 font_index: inputs.font_idx,
                 col,
                 cells_wide: glyph_cells_wide(inputs.cells, col, max_col),
-                x_offset: pos.x_offset as f32 * scale,
-                x_advance: pos.x_advance as f32 * scale,
+                x_offset,
+                x_advance,
                 y_offset,
             });
         }
-        if state.result.len() != output_before {
+        if missing_glyph && state.result.len() != output_before {
+            let glyphs = state.result.split_off(output_before);
+            state.partial.entry(col).or_insert(PartialCluster {
+                last_col: max_col,
+                glyphs,
+            });
+        } else if state.result.len() != output_before {
             covered.fill(true);
         }
     }

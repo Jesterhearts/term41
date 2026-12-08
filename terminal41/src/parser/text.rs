@@ -36,27 +36,10 @@ pub(crate) fn execute_with_scrollback_policy(
         | AsciiControlBytes::VerticalTab
         | AsciiControlBytes::FormFeed => {
             clamp_cursor_to_row_width(screen, viewport);
+            advance_line(screen, viewport, preserve_top_origin_scrollback);
             screen.last_char = None;
             if newline_mode {
                 screen.cursor.col = carriage_return_column(screen);
-            }
-            if screen.cursor.row == screen.scroll_bottom {
-                if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-                    screen::scroll_full_viewport_up(screen, viewport, 1);
-                } else {
-                    grid::scroll_up_in_region_with_scrollback_policy(
-                        &mut screen.grid,
-                        viewport,
-                        &mut screen.images,
-                        screen.scroll_top,
-                        screen.scroll_bottom,
-                        1,
-                        preserve_top_origin_scrollback,
-                    );
-                }
-            } else if screen.cursor.row < viewport.rows - 1 {
-                screen.cursor.row += 1;
-                clamp_cursor_to_row_width(screen, viewport);
             }
         }
         AsciiControlBytes::CarriageReturn => {
@@ -86,7 +69,38 @@ pub(crate) fn execute_with_scrollback_policy(
     }
 }
 
-fn carriage_return_column(screen: &Screen) -> u32 {
+pub(super) fn advance_line(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    preserve_top_origin_scrollback: bool,
+) {
+    let col = screen.cursor.col;
+    let inside_margins = col >= screen.left_margin
+        && (col <= screen.right_margin
+            || (col == screen.right_margin + 1 && screen.last_char.is_some()));
+    if screen.cursor.row == screen.scroll_bottom && inside_margins {
+        if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
+            screen::scroll_up_in_margin_rectangle(screen, viewport);
+        } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
+            screen::scroll_full_viewport_up(screen, viewport, 1);
+        } else {
+            grid::scroll_up_in_region_with_scrollback_policy(
+                &mut screen.grid,
+                viewport,
+                &mut screen.images,
+                screen.scroll_top,
+                screen.scroll_bottom,
+                1,
+                preserve_top_origin_scrollback,
+            );
+        }
+    } else if screen.cursor.row < viewport.rows - 1 {
+        screen.cursor.row += 1;
+        clamp_cursor_to_row_width(screen, viewport);
+    }
+}
+
+pub(super) fn carriage_return_column(screen: &Screen) -> u32 {
     if screen.cursor.col >= screen.left_margin {
         screen.left_margin
     } else {

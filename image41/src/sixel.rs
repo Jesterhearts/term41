@@ -26,6 +26,12 @@ struct SixelRow {
     pixels: [Vec<Srgba<u8>>; 6],
 }
 
+#[derive(Default)]
+struct RasterExtent {
+    width: usize,
+    declared_height: usize,
+}
+
 impl SixelRow {
     fn new(color: Srgba<u8>) -> Self {
         Self {
@@ -50,7 +56,7 @@ pub fn parse_sixel(
         .nth(1)
         .is_some_and(|p| p.first().is_some_and(|p| *p == 1));
 
-    let mut max_w = 0;
+    let mut extent = RasterExtent::default();
     let mut rows = vec![];
     // Overdrawing the same pixels does not grow the output, but still costs
     // work. Allow several full passes over a canvas that fills the byte budget.
@@ -62,7 +68,7 @@ pub fn parse_sixel(
             &mut palette,
             &mut palette_entry,
             &mut rows,
-            &mut max_w,
+            &mut extent,
             &string[cursor..],
             transparent,
             max_bytes,
@@ -70,12 +76,23 @@ pub fn parse_sixel(
         )?;
     }
 
-    let width = max_w as u32;
-    let height = rows.len() as u32 * 6;
+    let width = extent.width;
+    let height = (rows.len() * 6).max(extent.declared_height);
     if width == 0 || height == 0 {
         return None;
     }
-    let mut pixels = vec![0u8; checked_size(max_w, height as usize, max_bytes)?];
+    let mut pixels = vec![0u8; checked_size(width, height, max_bytes)?];
+    if !transparent {
+        let background = palette[0];
+        for pixel in pixels[rows.len() * 6 * width * 4..].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[
+                background.red,
+                background.green,
+                background.blue,
+                background.alpha,
+            ]);
+        }
+    }
 
     for (idy, row) in rows.into_iter().enumerate() {
         let default_color = row.default_color;
@@ -83,32 +100,36 @@ pub fn parse_sixel(
             for (idx, pixel) in row
                 .into_iter()
                 .chain(std::iter::repeat(default_color))
-                .take(max_w)
+                .take(width)
                 .enumerate()
             {
                 let pixel_row = idy * 6 + offset_y;
-                pixels[(pixel_row * max_w + idx) * 4] = pixel.red;
-                pixels[(pixel_row * max_w + idx) * 4 + 1] = pixel.green;
-                pixels[(pixel_row * max_w + idx) * 4 + 2] = pixel.blue;
-                pixels[(pixel_row * max_w + idx) * 4 + 3] = pixel.alpha;
+                pixels[(pixel_row * width + idx) * 4] = pixel.red;
+                pixels[(pixel_row * width + idx) * 4 + 1] = pixel.green;
+                pixels[(pixel_row * width + idx) * 4 + 2] = pixel.blue;
+                pixels[(pixel_row * width + idx) * 4 + 3] = pixel.alpha;
             }
         }
     }
 
-    Some(DecodedImage::single_frame(width, height, pixels))
+    Some(DecodedImage::single_frame(
+        width as u32,
+        height as u32,
+        pixels,
+    ))
 }
 
 fn process_data(
     palette: &mut [Srgba<u8>; 256],
     palette_entry: &mut usize,
     rows: &mut Vec<SixelRow>,
-    max_w: &mut usize,
+    extent: &mut RasterExtent,
     string: &[u8],
     transparent: bool,
     max_bytes: usize,
     paint_remaining: &mut usize,
 ) -> Option<usize> {
-    let height = rows.len().max(1) * 6;
+    let height = (rows.len().max(1) * 6).max(extent.declared_height);
     let row_color = if transparent {
         Srgba::new(0, 0, 0, 0)
     } else {
@@ -137,15 +158,15 @@ fn process_data(
             if mask != 0 {
                 *paint_remaining =
                     paint_remaining.checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
-                let width = (*max_w).max(end);
+                let width = extent.width.max(end);
                 checked_size(width, height, max_bytes)?;
-                *max_w = width;
+                extent.width = width;
                 write_sixel(row, end, mask, palette[*palette_entry]);
             }
             row.cursor = end;
             Some(consumed)
         }
-        b'"' => Some(1 + process_raster(max_w, height, &string[1..], max_bytes)?),
+        b'"' => Some(1 + process_raster(extent, height, &string[1..], max_bytes)?),
         b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
         b'$' => {
             if let Some(row) = rows.last_mut() {
@@ -154,7 +175,11 @@ fn process_data(
             Some(1)
         }
         b'-' => {
-            checked_size((*max_w).max(1), (rows.len() + 1) * 6, max_bytes)?;
+            checked_size(
+                extent.width.max(1),
+                height.max((rows.len() + 1) * 6),
+                max_bytes,
+            )?;
             rows.push(SixelRow::new(row_color));
             Some(1)
         }
@@ -181,7 +206,7 @@ fn write_sixel(
 }
 
 fn process_raster(
-    max_w: &mut usize,
+    extent: &mut RasterExtent,
     height: usize,
     string: &[u8],
     max_bytes: usize,
@@ -230,9 +255,13 @@ fn process_raster(
     let (pv, end) = usize::from_radix_10_checked(string);
     processed += end;
 
-    let width = (*max_w).max(ph?);
-    checked_size(width, height.max(pv?), max_bytes)?;
-    *max_w = width;
+    let width = extent.width.max(ph?);
+    let declared_height = extent.declared_height.max(pv?);
+    checked_size(width, height.max(declared_height), max_bytes)?;
+    *extent = RasterExtent {
+        width,
+        declared_height,
+    };
 
     Some(processed)
 }

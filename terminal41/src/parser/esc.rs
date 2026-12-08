@@ -266,24 +266,7 @@ fn apply_esc_index(
     screen_view: &Viewport,
     preserve_top_origin_scrollback: bool,
 ) {
-    if screen.cursor.row == screen.scroll_bottom {
-        if screen.scroll_top == 0 && screen.scroll_bottom == screen_view.rows - 1 {
-            screen::scroll_full_viewport_up(screen, screen_view, 1);
-        } else {
-            grid::scroll_up_in_region_with_scrollback_policy(
-                &mut screen.grid,
-                screen_view,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                1,
-                preserve_top_origin_scrollback,
-            );
-        }
-    } else if screen.cursor.row < screen_view.rows - 1 {
-        screen.cursor.row += 1;
-        clamp_cursor_to_row_width(screen, screen_view);
-    }
+    super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
 }
 
 fn apply_esc_next_line(
@@ -291,24 +274,8 @@ fn apply_esc_next_line(
     screen_view: &Viewport,
     preserve_top_origin_scrollback: bool,
 ) {
-    screen.cursor.col = 0;
-    if screen.cursor.row == screen.scroll_bottom {
-        if screen.scroll_top == 0 && screen.scroll_bottom == screen_view.rows - 1 {
-            screen::scroll_full_viewport_up(screen, screen_view, 1);
-        } else {
-            grid::scroll_up_in_region_with_scrollback_policy(
-                &mut screen.grid,
-                screen_view,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                1,
-                preserve_top_origin_scrollback,
-            );
-        }
-    } else if screen.cursor.row < screen_view.rows - 1 {
-        screen.cursor.row += 1;
-    }
+    super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
+    screen.cursor.col = super::text::carriage_return_column(screen);
     clamp_cursor_to_row_width(screen, screen_view);
 }
 

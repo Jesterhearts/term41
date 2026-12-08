@@ -366,6 +366,7 @@ fn response_image_id(cmd: &image41::kitty::KittyCommand) -> u32 {
 
 fn store_kitty_image(
     store: &mut image41::kitty::KittyImageStore,
+    cmd: &image41::kitty::KittyCommand,
     id: u32,
     image: image41::DecodedImage,
     limits: TerminalLimits,
@@ -383,10 +384,11 @@ fn store_kitty_image(
         referenced.extend(lifecycle_ops::referenced_kitty_image_ids(
             stash, store, palette,
         ));
-        referenced.insert(id);
+        let mut retained = HashSet::from([id]);
+        retained.extend(store.resolve_existing_id(cmd));
+        referenced.extend(&retained);
         store.remove_unreferenced(&referenced);
 
-        let retained = HashSet::from([id]);
         while !store.can_store(id, &image, limits.kitty_graphics_storage_bytes)
             && store.remove_oldest_except(&retained)
         {}
@@ -400,6 +402,9 @@ fn store_kitty_image(
     if needs_space || (replaces_image && result.is_ok()) {
         remove_detached_screen_placements(screen, store);
         remove_detached_screen_placements(stash, store);
+    }
+    if result.is_ok() {
+        store.publish_transmission_number(cmd, id);
     }
     result
 }
@@ -489,7 +494,16 @@ pub(crate) fn apply_decoded_kitty_file_request(
         }
         (KittyFileAction::Transmit, Some(image)) => {
             let id = store.resolve_transmission_id(&cmd);
-            match store_kitty_image(store, id, image, request.limits, screen, stash, palette) {
+            match store_kitty_image(
+                store,
+                &cmd,
+                id,
+                image,
+                request.limits,
+                screen,
+                stash,
+                palette,
+            ) {
                 Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
                 Err(message) => {
                     send_kitty_response(&cmd, id, false, message, request.c1_mode, pending_output)
@@ -518,6 +532,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
             let id = store.resolve_transmission_id(&cmd);
             if let Err(message) = store_kitty_image(
                 store,
+                &cmd,
                 id,
                 image.clone(),
                 request.limits,
@@ -1131,7 +1146,7 @@ fn handle_kitty_transmit(
     match decoded {
         Some(image) => {
             if let Err(message) =
-                store_kitty_image(store, id, image, limits, screen, stash, palette)
+                store_kitty_image(store, cmd, id, image, limits, screen, stash, palette)
             {
                 send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
                 return;
@@ -1204,9 +1219,16 @@ fn handle_kitty_transmit_display(
     let id = store.resolve_transmission_id(cmd);
     match decoded {
         Some(image) => {
-            if let Err(message) =
-                store_kitty_image(store, id, image.clone(), limits, screen, stash, palette)
-            {
+            if let Err(message) = store_kitty_image(
+                store,
+                cmd,
+                id,
+                image.clone(),
+                limits,
+                screen,
+                stash,
+                palette,
+            ) {
                 send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
                 return;
             }
@@ -1337,6 +1359,14 @@ fn handle_kitty_delete(
     chunked.clear();
     let uppercase = cmd.delete.is_ascii_uppercase();
     let selector = cmd.delete.to_ascii_lowercase();
+    let mut affected = HashSet::new();
+    if uppercase && selector != b'f' {
+        for screen in [&*screen, &*stash] {
+            affected.extend(lifecycle_ops::referenced_kitty_image_ids(
+                screen, store, palette,
+            ));
+        }
+    }
     let virtual_anchors = if matches!(selector, 0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y') {
         lifecycle_ops::virtual_placement_anchors(screen, viewport.cols, store, palette)
     } else {
@@ -1355,33 +1385,14 @@ fn handle_kitty_delete(
         b'a' | 0 => {
             delete_visible_kitty_placements(
                 screen,
-                stash,
                 viewport,
                 store,
                 cell_height,
-                uppercase,
                 &virtual_anchors,
                 rendered_base,
-                palette,
             );
         }
-        b'i' => {
-            let id = cmd.image_id;
-            if cmd.placement_id != 0 {
-                crate::screen::retain_images(screen, |img| {
-                    !(img.kitty_image_id == Some(id)
-                        && img.kitty_placement_id == Some(cmd.placement_id))
-                });
-                store.remove_virtual_placements(id, Some(cmd.placement_id));
-            } else {
-                crate::screen::retain_images(screen, |img| img.kitty_image_id != Some(id));
-                store.remove_virtual_placements(id, None);
-            }
-            if uppercase {
-                store.remove(id);
-            }
-        }
-        b'n' => {
+        b'i' | b'n' => {
             let Some(id) = store.resolve_existing_id(cmd) else {
                 return;
             };
@@ -1395,8 +1406,8 @@ fn handle_kitty_delete(
                 crate::screen::retain_images(screen, |img| img.kitty_image_id != Some(id));
                 store.remove_virtual_placements(id, None);
             }
-            if uppercase {
-                store.remove(id);
+            if uppercase && cmd.placement_id == 0 {
+                affected.insert(id);
             }
         }
         b'c' => {
@@ -1440,7 +1451,7 @@ fn handle_kitty_delete(
             });
             store.remove_virtual_placements_range(lo, hi);
             if uppercase {
-                store.remove_range(lo, hi);
+                affected.extend(store.image_ids().filter(|id| (lo..=hi).contains(id)));
             }
         }
         b'x' => {
@@ -1472,6 +1483,15 @@ fn handle_kitty_delete(
     }
     remove_detached_screen_placements(screen, store);
     remove_detached_screen_placements(stash, store);
+    if !affected.is_empty() {
+        for screen in [&*screen, &*stash] {
+            let referenced = lifecycle_ops::referenced_kitty_image_ids(screen, store, palette);
+            affected.retain(|id| !referenced.contains(id));
+        }
+        for id in affected {
+            store.remove(id);
+        }
+    }
 }
 
 fn remove_detached_screen_placements(
@@ -1488,6 +1508,7 @@ fn remove_detached_placements(
     images: &mut BTreeMap<u64, PlacedImage>,
     store: &image41::kitty::KittyImageStore,
 ) {
+    images.retain(|_, image| kitty_placement_is_current(image, store));
     let removed: Vec<_> = images
         .values()
         .filter_map(|image| {
@@ -1508,55 +1529,37 @@ fn remove_positioned_kitty(
     virtual_anchors: &VirtualAnchors,
     rendered_base: usize,
     mut matches: impl FnMut(&PlacedImage, (i64, i64)) -> bool,
-) -> Vec<u32> {
+) {
     let removed: Vec<_> = images
         .values()
         .filter_map(|image| {
             let anchor = positioned_anchor(image, images, store, virtual_anchors, rendered_base)?;
-            (image.is_kitty && matches(image, anchor)).then_some((image.id, image.kitty_image_id))
+            (image.is_kitty && matches(image, anchor)).then_some(image.id)
         })
         .collect();
-    for (id, _) in &removed {
-        images.remove(id);
+    for id in removed {
+        images.remove(&id);
     }
-    removed
-        .into_iter()
-        .filter_map(|(_, image_id)| image_id)
-        .collect()
 }
 
 fn delete_visible_kitty_placements(
     screen: &mut Screen,
-    stash: &Screen,
     viewport: &Viewport,
     store: &mut image41::kitty::KittyImageStore,
     cell_height: u32,
-    remove_data: bool,
     virtual_anchors: &VirtualAnchors,
     rendered_base: usize,
-    palette: &ColorPalette,
 ) {
     let view = screen::screen_viewport(screen, viewport);
     let top = view.top_index(screen.grid.rows.len()) as i64;
     let bottom = top + i64::from(view.rows);
-    let removed = remove_positioned_kitty(
+    remove_positioned_kitty(
         &mut screen.images,
         store,
         virtual_anchors,
         rendered_base,
         |image, (row, _)| row < bottom && top < row + image.rows_from_anchor(cell_height) as i64,
     );
-    if !remove_data || removed.is_empty() {
-        return;
-    }
-    let mut removed: HashSet<_> = removed.into_iter().collect();
-    for screen in [&*screen, stash] {
-        let referenced = lifecycle_ops::referenced_kitty_image_ids(screen, store, palette);
-        removed.retain(|id| !referenced.contains(id));
-    }
-    for id in removed {
-        store.remove(id);
-    }
 }
 
 fn placement_intersects_row(
@@ -1946,6 +1949,66 @@ mod tests {
             (16, 16)
         );
         assert_eq!(images[1].cell_y_offset, 8);
+    }
+
+    #[test]
+    fn retransmitting_a_kitty_image_releases_the_stale_placement() {
+        let mut term = TestTerm::new_80x24();
+        for _ in 0..32 {
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,C=1;/wAA/w==\x1b\\");
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=42;OK\x1b\\");
+            assert_eq!(term.active.images.len(), 1);
+            assert_eq!(visible_images(&term).len(), 1);
+        }
+    }
+
+    #[test]
+    fn rejected_numbered_transmission_preserves_the_previous_alias() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,I=42,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,I=42,q=2;bad\x1b\\");
+        term.process(b"\x1b_Ga=p,I=42,C=1\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+    }
+
+    #[test]
+    fn uppercase_kitty_deletion_releases_data_only_after_the_last_placement() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=42,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=p,i=42,p=8,C=1,q=2\x1b\\");
+        term.process(b"\x1b[2;1H\x1b_Ga=p,i=42,p=9,C=1,q=2\x1b\\");
+        term.process(b"\x1b_Ga=d,d=I,i=42,p=8\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        assert!(term.kitty_images().get(42).is_some());
+        term.process(b"\x1b_Ga=d,d=P,x=1,y=2\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.kitty_images().get(42).is_none());
+    }
+
+    #[test]
+    fn sixel_preserves_declared_blank_extent_and_advances_past_it() {
+        let mut term = TestTerm::new(10, 8, 10, 16, 8);
+        term.process(b"\x1bPq\"1;1;4;48~\x1b\\X");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].image.width, images[0].image.height), (4, 48));
+        assert_eq!(images[0].image.frames[0].pixels.last(), Some(&255));
+        assert_eq!(term.cell_char(3, 0), 'X');
+    }
+
+    #[test]
+    fn sixel_anchors_scroll_once_when_scrollback_is_full() {
+        let show_images = |history| {
+            let mut term = TestTerm::new(10, 3, history, 16, 8);
+            term.process(b"A\r\nB\r\nC\r\nD");
+            term.process(b"\x1b[2;2H\x1bPq~\x1b\\\x1b[3;2H\x1bPq~\x1b\\");
+            visible_images(&term)
+                .into_iter()
+                .map(|image| image.screen_row)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(show_images(10), [0, 1]);
+        assert_eq!(show_images(1), show_images(10));
     }
 
     #[test]

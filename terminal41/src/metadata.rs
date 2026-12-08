@@ -74,6 +74,7 @@ pub struct TerminalMetadata {
     /// Last directory reported by the shell via OSC 7, OSC 633, or OSC 1337.
     /// This is untrusted metadata.
     pub current_directory: Option<PathBuf>,
+    pub(crate) current_directory_is_local_uri: bool,
     /// Untrusted session variables reported via OSC 1337 `SetUserVar`.
     pub user_vars: HashMap<String, String>,
     /// Title last reported by the foreground app via OSC 0 / OSC 2.

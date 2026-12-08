@@ -70,6 +70,7 @@ pub struct SearchState {
     scan_focus: Option<MatchSpan>,
     results_pending: bool,
     pending_steps: isize,
+    scroll_after_edit: bool,
 }
 
 impl SearchState {
@@ -344,11 +345,27 @@ pub(crate) fn apply_pending_navigation(
     screen: &Screen,
     viewport: &Viewport,
 ) -> Option<u32> {
-    if search.results_pending || search.pending_steps == 0 {
+    if search.results_pending {
         return None;
     }
     let steps = std::mem::take(&mut search.pending_steps);
-    Some(step_search(search, screen, viewport, steps))
+    let scroll = std::mem::take(&mut search.scroll_after_edit);
+    (scroll || steps != 0).then(|| step_search(search, screen, viewport, steps))
+}
+
+pub(crate) fn edit_query(
+    search: &mut SearchState,
+    edit: impl FnOnce(&mut String),
+) {
+    if !search.active {
+        return;
+    }
+    edit(&mut search.query);
+    reset_scan(search);
+    search.matches.clear();
+    search.active_idx = 0;
+    search.invalidate();
+    search.scroll_after_edit = !search.query.is_empty();
 }
 
 /// Whether a viewport cell belongs to any search match.
@@ -488,6 +505,7 @@ fn reset_scan(search: &mut SearchState) {
     search.scan_focus = None;
     search.results_pending = false;
     search.pending_steps = 0;
+    search.scroll_after_edit = false;
 }
 
 struct SearchLayout {

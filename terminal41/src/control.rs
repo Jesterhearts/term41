@@ -80,10 +80,7 @@ impl<'a> ControlState<'a> {
         }
     }
 
-    pub(crate) fn hard_reset(
-        self,
-        bell: &mut bool,
-    ) {
+    pub(crate) fn hard_reset(self) {
         self.iterm_chunked.cancel();
         crate::parser::apply_hard_reset_state()
             .screen(self.screens.active)
@@ -100,7 +97,6 @@ impl<'a> ControlState<'a> {
             .saved_modes(self.saved_modes)
             .current_prompt_row(&mut self.metadata.current_prompt_row)
             .shell_integration_phase(&mut self.metadata.shell_integration_phase)
-            .bell_pending(bell)
             .vt52_cursor_addr(self.vt52_cursor_addr)
             .palette(self.colors.palette)
             .base_palette(self.colors.base)
@@ -142,7 +138,7 @@ pub(crate) fn apply_csi(
 
             match &action {
                 ParsedCsiAction::ResetWithConfirmation { confirmation_param } => {
-                    state.hard_reset(&mut effects.bell);
+                    state.hard_reset();
                     if let Some(value) = confirmation_param {
                         crate::conformance::write_csi(
                             &mut effects.host_bytes,
@@ -150,13 +146,14 @@ pub(crate) fn apply_csi(
                             format_args!("{value}*q"),
                         );
                     }
-                    return crate::dispatch::PendingApplication::None;
+                    return crate::dispatch::PendingApplication::ResetTextEncoding;
                 }
                 ParsedCsiAction::Main(MainCsiAction::SelfTest { requested_tests }) => {
                     if requested_tests.is_empty()
                         || requested_tests.iter().any(|test| matches!(test, 0 | 1))
                     {
-                        state.hard_reset(&mut effects.bell);
+                        state.hard_reset();
+                        return crate::dispatch::PendingApplication::ResetTextEncoding;
                     }
                     return crate::dispatch::PendingApplication::None;
                 }
@@ -191,7 +188,7 @@ pub(crate) fn apply_esc(
     if matches!(action, crate::parser::ParsedEscAction::HardReset) {
         terminal.activity = Default::default();
         terminal.shell_prompt_trust.authenticated = false;
-        ControlState::new(terminal).hard_reset(&mut effects.bell);
+        ControlState::new(terminal).hard_reset();
         return;
     }
     crate::parser::esc_apply(

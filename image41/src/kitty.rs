@@ -718,12 +718,23 @@ impl KittyImageStore {
                 break candidate;
             }
         };
+        id
+    }
+
+    /// Publish a numbered transmission only after its image has been stored.
+    pub fn publish_transmission_number(
+        &mut self,
+        cmd: &KittyCommand,
+        id: u32,
+    ) {
+        if cmd.image_number == 0 || cmd.image_id != 0 || !self.images.contains_key(&id) {
+            return;
+        }
         if self.number_to_id.len() >= 2 * MAX_STORED_IMAGES {
             self.number_to_id
                 .retain(|_, id| self.images.contains_key(id));
         }
         self.number_to_id.insert(cmd.image_number, id);
-        id
     }
 
     /// Store or replace a single-frame RGBA image under `id`.
@@ -920,6 +931,10 @@ impl KittyImageStore {
         });
         self.remove_virtual_placements_range(lo, hi);
         self.number_to_id.retain(|_, v| *v < lo || *v > hi);
+    }
+
+    pub fn image_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.images.keys().copied()
     }
 
     /// Drop stored images that no live terminal content still references.
@@ -1213,9 +1228,15 @@ mod tests {
         };
 
         let first = store.resolve_transmission_id(&cmd);
+        let image = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        store.store(first, image.clone(), 12).unwrap();
+        store.publish_transmission_number(&cmd, first);
         let second = store.resolve_transmission_id(&cmd);
 
         assert_ne!(first, second);
+        assert_eq!(store.resolve_existing_id(&cmd), Some(first));
+        store.store(second, image, 12).unwrap();
+        store.publish_transmission_number(&cmd, second);
         assert_eq!(store.resolve_existing_id(&cmd), Some(second));
     }
 

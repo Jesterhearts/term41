@@ -28,7 +28,7 @@ pub enum SelectionMode {
 }
 
 /// Active selection state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     /// Fixed endpoint where selection began.
     pub anchor: SelectionPoint,

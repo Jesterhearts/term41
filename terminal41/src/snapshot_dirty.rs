@@ -180,7 +180,7 @@ fn basic_action_dirty_scope(
         dispatch::BasicAction::Execute(_) => return SnapshotDirtyScope::CursorRows,
     };
     let viewport = screen::screen_viewport(&terminal.active, &terminal.viewport);
-    let cols = crate::parser::current_row_display_cols(&terminal.active, &viewport);
+    let cols = crate::parser::write::main_print_cols(&terminal.active, &viewport);
     if (before.cursor_col as usize).saturating_add(max_advance) > cols as usize {
         // One print run can wrap several times and scroll rows above its
         // starting cursor, even when it starts above the scroll margin.

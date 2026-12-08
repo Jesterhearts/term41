@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 use std::task::Poll;
+use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -12,6 +14,9 @@ use clip41::PendingText;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
+
+const READ_DEADLINE: Duration = Duration::from_secs(1);
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 struct PendingClipboardRead {
@@ -25,17 +30,22 @@ struct QueuedClipboardRead {
     selector: Vec<u8>,
     c1_mode: C1Mode,
     origin: ClipboardReadOrigin,
+    deadline: Instant,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ClipboardReads {
     active: Option<PendingClipboardRead>,
     waiting: VecDeque<QueuedClipboardRead>,
+    retry_at: Option<Instant>,
 }
 
 impl ClipboardReads {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
-        self.active.as_ref().map(|read| read.text.deadline())
+        self.active
+            .as_ref()
+            .map(|read| read.text.deadline().min(read.request.deadline))
+            .or(self.retry_at)
     }
 }
 
@@ -59,8 +69,9 @@ pub(crate) fn begin_clipboard_read(
         selector,
         c1_mode,
         origin,
+        deadline: Instant::now() + READ_DEADLINE,
     };
-    if reads.active.is_some() {
+    if reads.active.is_some() || !reads.waiting.is_empty() {
         if reads.waiting.len() < crate::effects::MAX_PERMISSION_REQUESTS {
             reads.waiting.push_back(request);
         } else {
@@ -90,7 +101,10 @@ fn start_clipboard_read(
             reads.active = Some(PendingClipboardRead { text, request });
         }
         Some(ClipboardRead::Ready(text)) => respond_to_read(&request, &text, output),
-        None => {}
+        None => {
+            reads.retry_at = Some((Instant::now() + BUSY_RETRY_INTERVAL).min(request.deadline));
+            reads.waiting.push_front(request);
+        }
     }
 }
 
@@ -108,22 +122,25 @@ pub(crate) fn drain_clipboard_read(
         config41::PermissionPolicy::Deny => false,
     };
     loop {
+        let now = Instant::now();
         if let Some(read) = &reads.active {
-            if !permitted(&read.request) {
+            if !permitted(&read.request) || now >= read.request.deadline {
                 respond_to_read(&read.request, "", output);
             } else if let Poll::Ready(text) = read.text.poll() {
-                if let Some(text) = text.as_deref() {
-                    respond_to_read(&read.request, text, output);
-                }
+                respond_to_read(&read.request, text.as_deref().unwrap_or_default(), output);
             } else {
                 return;
             }
             reads.active = None;
         }
+        if reads.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return;
+        }
+        reads.retry_at = None;
         let Some(request) = reads.waiting.pop_front() else {
             return;
         };
-        if permitted(&request) {
+        if permitted(&request) && now < request.deadline {
             start_clipboard_read(clipboard, reads, request, output);
         } else {
             respond_to_read(&request, "", output);
@@ -311,15 +328,18 @@ mod tests {
                     selector: b"c".to_vec(),
                     c1_mode: C1Mode::SevenBit,
                     origin: ClipboardReadOrigin::Automatic,
+                    deadline: Instant::now() + READ_DEADLINE,
                 },
                 QueuedClipboardRead {
                     kind: ClipboardKind::Primary,
                     selector: b"p".to_vec(),
                     c1_mode: C1Mode::SevenBit,
                     origin: ClipboardReadOrigin::Automatic,
+                    deadline: Instant::now() + READ_DEADLINE,
                 },
             ]
             .into(),
+            retry_at: None,
         };
         let mut responses = Vec::new();
         drain_clipboard_read(

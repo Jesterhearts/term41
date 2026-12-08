@@ -44,6 +44,19 @@ use private_modes::query_ansi_mode_by_id;
 use private_modes::query_private_mode;
 use private_modes::query_private_mode_by_id;
 
+fn cursor_report_position(
+    screen: &Screen,
+    viewport: &Viewport,
+    on_alt_screen: bool,
+) -> (u32, u32) {
+    let row = screen::cursor_report_row(screen, viewport, on_alt_screen);
+    let col = screen
+        .cursor
+        .col
+        .min(current_row_display_cols(screen, viewport) - 1);
+    (row + 1, col + 1)
+}
+
 fn first_group_param(
     params: &BorrowedParams<'_>,
     default: u16,
@@ -492,12 +505,7 @@ fn apply_main_csi(
                     conformance::write_csi(pending_output, modes.c1_mode, format_args!("0n"));
                 }
                 DsrParameters::Cpr => {
-                    let row = screen::cursor_report_row(screen, &viewport, *on_alt_screen) + 1;
-                    let col = screen
-                        .cursor
-                        .col
-                        .min(current_row_display_cols(screen, &viewport) - 1)
-                        + 1;
+                    let (row, col) = cursor_report_position(screen, &viewport, *on_alt_screen);
                     conformance::write_csi(
                         pending_output,
                         modes.c1_mode,
@@ -614,7 +622,13 @@ fn apply_main_csi(
             let cols = row_display_cols(screen, &viewport, target_row);
             screen.cursor.row = target_row;
             screen::ensure_cursor_row_exists(screen, &viewport);
-            screen.cursor.col = col.min(cols - 1);
+            screen.cursor.col = if screen.origin_mode {
+                (screen.left_margin + col)
+                    .min(screen.right_margin)
+                    .min(cols - 1)
+            } else {
+                col.min(cols - 1)
+            };
         }
         MainCsiAction::EraseInDisplay { mode } => {
             if mode == 3 && screen::page_memory_active(screen) {
@@ -1023,6 +1037,9 @@ pub(crate) fn csi_apply(
                         if !modes.allow_deccolm || !feature_permissions.host_resize {
                             continue;
                         }
+                        if enable == modes.deccolm_saved_cols.is_some() {
+                            continue;
+                        }
                         let new_cols = if enable {
                             modes.deccolm_saved_cols = Some(viewport.cols);
                             132
@@ -1161,8 +1178,7 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::PrivateDeviceStatusReport { selector } => {
             if selector == DsrParameters::Cpr as u16 {
-                let row = screen::cursor_report_row(screen, viewport, *on_alt_screen) + 1;
-                let col = screen.cursor.col + 1;
+                let (row, col) = cursor_report_position(screen, viewport, *on_alt_screen);
                 let page = screen
                     .page_memory
                     .as_ref()
@@ -1313,11 +1329,19 @@ pub(crate) fn csi_apply(
                 return;
             }
 
-            let rect_top = p.first().copied().unwrap_or(1).max(1) as u32 - 1;
-            let rect_left = p.get(1).copied().unwrap_or(1).max(1) as u32 - 1;
-            let rect_bottom = (p.get(2).copied().unwrap_or(rows as u16).max(1) as u32 - 1)
+            let (fill, coords) = if matches!(action, ParsedCsiAction::FillRect { .. }) {
+                (
+                    p.first().copied().unwrap_or(0x20),
+                    p.get(1..).unwrap_or_default(),
+                )
+            } else {
+                (0, p.as_slice())
+            };
+            let rect_top = coords.first().copied().unwrap_or(1).max(1) as u32 - 1;
+            let rect_left = coords.get(1).copied().unwrap_or(1).max(1) as u32 - 1;
+            let rect_bottom = (coords.get(2).copied().unwrap_or(rows as u16).max(1) as u32 - 1)
                 .min(rows.saturating_sub(1));
-            let rect_right = (p.get(3).copied().unwrap_or(cols as u16).max(1) as u32 - 1)
+            let rect_right = (coords.get(3).copied().unwrap_or(cols as u16).max(1) as u32 - 1)
                 .min(cols.saturating_sub(1));
 
             if rect_top > rect_bottom || rect_left > rect_right {
@@ -1348,7 +1372,7 @@ pub(crate) fn csi_apply(
                     );
                 }
                 ParsedCsiAction::FillRect { .. } => {
-                    let ch_code = p.get(4).copied().unwrap_or(0x20) as u32;
+                    let ch_code = u32::from(fill);
                     let valid = (32..=126).contains(&ch_code) || (160..=255).contains(&ch_code);
                     if valid && let Some(ch) = char::from_u32(ch_code) {
                         let mut buf = [0u8; 4];
