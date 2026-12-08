@@ -72,8 +72,25 @@ default_exec_command() {
 quote_exec_path() {
     # Exec quoting is decoded after Desktop Entry string escapes. Percent
     # characters also need escaping so the launcher does not expand them.
-    escaped=$(printf '%s\n' "$1" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')
-    printf '"%s"\n' "$escaped"
+    # GIO looks up the executable before expanding percent escapes.
+    case $1 in
+        *%*) printf 'env -- ' ;;
+    esac
+    TERM41_EXEC_PATH="$1" awk 'BEGIN {
+        path = ENVIRON["TERM41_EXEC_PATH"]
+        printf "\""
+        for (i = 1; i <= length(path); i++) {
+            c = substr(path, i, 1)
+            if (c == "\\") printf "\\\\\\\\"
+            else if (c == "\"" || c == "$" || c == "`") printf "\\\\%s", c
+            else if (c == "%") printf "%%%%"
+            else if (c == "\t") printf "\\t"
+            else if (c == "\r") printf "\\r"
+            else if (c == "\n") printf "\\n"
+            else printf "%s", c
+        }
+        print "\""
+    }'
 }
 
 copy_asset() {
