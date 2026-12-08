@@ -456,7 +456,7 @@ fn searchable_cells(
     row: &Row,
     cols: u32,
 ) -> &[SmolStr] {
-    let cols = cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
+    let cols = row.line_attr.display_cols(cols);
     &row.cells[..row.cells.len().min(cols as usize)]
 }
 
@@ -625,6 +625,24 @@ mod tests {
     use super::*;
     use crate::test_support::TestTerm;
     use crate::view::SearchAction;
+
+    #[test]
+    fn minimum_width_accepts_text_and_searches_double_width_rows() {
+        for width in [0, 1, 2] {
+            let mut term = TestTerm::new(width, 2, 0, 16, 8);
+            assert_eq!(term.inner.viewport().cols, width.max(1));
+            term.process(b"\x1b#6Z");
+            term.inner.update_search(SearchAction::Open);
+            term.inner.update_search(SearchAction::Append("Z"));
+            let (mut publisher, mut output) = crate::terminal_snapshot_buffer(&mut term.inner);
+            crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+            output.update();
+            let snap = output.read();
+            assert_eq!(snap.rows[0].cells[0], "Z");
+            assert!(snap.rows[0].matched[0]);
+            assert!(snap.rows[0].active_match[0]);
+        }
+    }
 
     #[test]
     fn live_search_retains_focus_as_rows_arrive_and_are_evicted() {

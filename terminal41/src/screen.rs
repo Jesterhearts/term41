@@ -1452,9 +1452,7 @@ fn resize_scrolling_grid(
             .saturating_sub(popped + visible_start)
             .min(new_rows as usize - 1) as u32;
         let row = grid.rows.get(visible_start + cursor.row as usize);
-        let cols = row.map_or(new_cols, |row| {
-            (new_cols / u32::from(row.line_attr.text_layout().0.columns_per_cell())).max(1)
-        });
+        let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
         // Keep an insertion point at the right edge in pending-wrap state.
         cursor.col = if new_col == cols && row.is_some_and(|row| row.content_len() >= cols) {
             new_col

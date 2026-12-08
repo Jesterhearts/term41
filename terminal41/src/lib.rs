@@ -82,6 +82,7 @@ pub(crate) use crate::dispatch::CsiAction;
 pub(crate) use crate::drcs::DrcsStore;
 #[doc(hidden)]
 pub use crate::dynamic_color::RuntimeColorOverrides;
+pub use crate::effects::MAX_PERMISSION_REQUESTS;
 pub use crate::effects::TerminalEffects;
 pub(crate) use crate::feature::apply_status_display_mode;
 pub use crate::graphics::KittyFileRequest;
@@ -136,6 +137,7 @@ pub use crate::snapshot::TermSnapshotInput;
 pub use crate::snapshot::TermSnapshotOutput;
 pub use crate::snapshot::TermSnapshotPublisher;
 pub use crate::snapshot::publish_terminal_snapshot;
+pub use crate::snapshot::snapshot_sticky_prompt;
 pub use crate::snapshot::terminal_snapshot_buffer;
 pub use crate::state::Terminal;
 pub use crate::thread::TerminalThread;

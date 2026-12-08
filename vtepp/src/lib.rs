@@ -1337,10 +1337,12 @@ impl<'a> Iterator for ParseIter<'a> {
                 }
             }
 
-            // APC fast path: kitty graphics payloads are base64 (all
-            // printable ASCII). Batch the run and buffer it directly,
-            // avoiding per-byte dispatch through the state machine.
-            if self.parser.state == State::ApcString && self.pos < self.data.len() {
+            // Inline image payloads in OSC and APC are often printable ASCII.
+            // Leave non-printable bytes to the state machine for termination
+            // and UTF-8 handling.
+            if matches!(self.parser.state, State::OscString | State::ApcString)
+                && self.pos < self.data.len()
+            {
                 let start = self.pos;
                 let n = self
                     .parser
@@ -1349,11 +1351,12 @@ impl<'a> Iterator for ParseIter<'a> {
                 if n > 0 {
                     let buf = &self.data[start..start + n];
                     self.parser.reset_string_utf8();
-                    append_string(
-                        &mut self.parser.apc_buf,
-                        &mut self.parser.string_overflow,
-                        buf,
-                    );
+                    let buffer = if self.parser.state == State::OscString {
+                        &mut self.parser.osc_buf
+                    } else {
+                        &mut self.parser.apc_buf
+                    };
+                    append_string(buffer, &mut self.parser.string_overflow, buf);
                     self.pos += n;
                     continue;
                 }
@@ -1529,6 +1532,30 @@ mod tests {
             osc_payloads(b"\x1b]0;title\x1b\\"),
             vec![b"0;title".to_vec()]
         );
+    }
+
+    #[test]
+    fn printable_osc_runs_preserve_payload_across_chunk_boundaries() {
+        let input = b"\x1b]0;ascii\xe2\x9c\xb3more\x1b\\\x1b]0;again\x07";
+        for chunk_size in 1..=input.len() {
+            let mut parser = Parser::new();
+            let payloads: Vec<_> = input
+                .chunks(chunk_size)
+                .flat_map(|chunk| {
+                    parser
+                        .parse(chunk)
+                        .filter_map(|action| match action {
+                            Action::OscDispatch(payload) => Some(payload),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                payloads,
+                [b"0;ascii\xe2\x9c\xb3more".to_vec(), b"0;again".to_vec()]
+            );
+        }
     }
 
     #[test]

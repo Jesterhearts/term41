@@ -35,6 +35,14 @@ pub enum LineAttr {
 }
 
 impl LineAttr {
+    /// Number of writable cells for a grid of this width.
+    pub fn display_cols(
+        self,
+        grid_cols: u32,
+    ) -> u32 {
+        (grid_cols / u32::from(self.text_layout().0.columns_per_cell())).max(1)
+    }
+
     /// DEC rows have independent text, even when they show opposite halves
     /// of the same double-height line.
     pub fn text_layout(self) -> (TextSize, u8) {

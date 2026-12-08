@@ -833,48 +833,19 @@ pub(super) fn append_row_geometry(
 
     append_gutter_marker(snap_row, layout.gutter_px, layout.cell_h, y, geometry);
 
-    if let Some(overlay) = cursor_state.bar_overlay_at(
-        row,
-        &snap_row.fg,
-        snap.palette.cursor,
-        effective_cell_w,
-        layout.cell_h,
-    ) {
-        let ox = overlay.x + layout.gutter_px;
-        let oy = y + overlay.y - row as f32 * layout.cell_h;
-        let mut width = overlay.w;
-        if let CursorRenderState::Visible {
-            col,
-            shape: CursorShape::Underline,
-            ..
-        } = cursor_state
-            && let Some(slice) = snap_row.sized_text_at(col as usize)
-        {
-            width *= slice.width as f32;
-        }
-        let bi = geometry.bg.vertices.len() as u32;
-        geometry.bg.vertices.extend_from_slice(&[
-            BgVertex {
-                pos: [ox, oy],
-                color: overlay.color,
-            },
-            BgVertex {
-                pos: [ox + width, oy],
-                color: overlay.color,
-            },
-            BgVertex {
-                pos: [ox, oy + overlay.h],
-                color: overlay.color,
-            },
-            BgVertex {
-                pos: [ox + width, oy + overlay.h],
-                color: overlay.color,
-            },
-        ]);
-        geometry
-            .bg
-            .indices
-            .extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
+    if let CursorRenderState::Visible { col, shape, .. } = cursor_state
+        && let Some(([x, y, w, h], color)) =
+            renderer41::paint::bar_cursor_rect(snap, snap_row, col, shape, layout)
+    {
+        push_rect(
+            x,
+            y,
+            w,
+            h,
+            pack_color(&color, 255),
+            &mut geometry.bg.vertices,
+            &mut geometry.bg.indices,
+        );
     }
 
     append_row_glyphs(

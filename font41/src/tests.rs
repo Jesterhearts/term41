@@ -166,6 +166,13 @@ fn fork_shares_font_loading_but_installs_at_independent_boundaries() {
     assert!(Arc::ptr_eq(&loaded, &second.fonts));
 
     let original_metrics = (first.cell_width, first.cell_height);
+    let original_generation = second.font_generation();
+    second.set_scale_factor(0.99999);
+    assert_eq!((second.cell_width, second.cell_height), original_metrics);
+    assert_ne!(second.font_generation(), original_generation);
+    let scaled_generation = second.font_generation();
+    second.set_scale_factor(0.99999);
+    assert_eq!(second.font_generation(), scaled_generation);
     second.set_scale_factor(2.0);
     assert_eq!((first.cell_width, first.cell_height), original_metrics);
     assert_ne!((second.cell_width, second.cell_height), original_metrics);

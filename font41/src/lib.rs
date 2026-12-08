@@ -299,8 +299,8 @@ impl FontSystem {
         }
     }
 
-    /// Identity of this instance's installed font snapshot. Stable until reload
-    /// or `sync_loaded_fonts`; shaping and rasterization never replace it.
+    /// Cache generation for the installed fonts and their raster settings.
+    /// Changes when fonts, scale, or other raster settings change.
     /// Compare generations only within one instance, including after a fork.
     pub fn font_generation(&self) -> u64 {
         self.font_generation
@@ -405,9 +405,8 @@ impl FontSystem {
         self.ascent
     }
 
-    /// Apply a new DPI scale factor, recalculating cell metrics and effective
-    /// font size. The glyph atlas must be cleared separately after calling
-    /// this because cached rasters are at the old resolution.
+    /// Apply a new DPI scale factor, updating cell metrics and the cache
+    /// generation even if the rounded cell dimensions stay the same.
     pub fn set_scale_factor(
         &mut self,
         scale: f32,
@@ -417,6 +416,7 @@ impl FontSystem {
             return;
         }
         self.font_size = effective;
+        self.font_generation = self.font_generation.wrapping_add(1);
         self.recompute_metrics();
     }
 

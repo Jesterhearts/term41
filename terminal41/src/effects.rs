@@ -1,7 +1,8 @@
 use crate::graphics::KittyFileRequest;
 use crate::io::clipboard::ClipboardRequest;
 
-pub(crate) const MAX_PERMISSION_REQUESTS: usize = 4;
+/// Maximum queued requests of each permission kind in a terminal batch.
+pub const MAX_PERMISSION_REQUESTS: usize = 4;
 
 pub(crate) fn push_permission<T: PartialEq>(
     pending: &mut Vec<T>,

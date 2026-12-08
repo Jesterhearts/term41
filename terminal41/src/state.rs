@@ -201,7 +201,7 @@ impl Terminal {
     /// Create a terminal with primary and alternate screen buffers.
     ///
     /// `rows` is the total height, including any visible status line. A
-    /// height below one row is treated as one row.
+    /// height or width below one is treated as one.
     pub fn new(
         cols: u32,
         rows: u32,
@@ -213,6 +213,7 @@ impl Terminal {
         cell_width: u32,
         palette: ColorPalette,
     ) -> Self {
+        let cols = cols.max(1);
         let rows = rows.max(MIN_MAIN_ROWS);
         let default_status_display = match default_status_display {
             StatusLineMode::Off => StatusDisplayKind::None,

@@ -64,13 +64,6 @@ const fn ascii_cell(byte: u8) -> SmolStr {
     }
 }
 
-fn line_attr_display_cols(
-    line_attr: LineAttr,
-    viewport: &Viewport,
-) -> u32 {
-    (viewport.cols / u32::from(line_attr.text_layout().0.columns_per_cell())).max(1)
-}
-
 fn visible_row_index(
     screen: &Screen,
     viewport: &Viewport,
@@ -100,7 +93,7 @@ fn row_display_cols(
         .get(row_index)
         .map(|row| row.line_attr)
         .unwrap_or(LineAttr::Normal);
-    line_attr_display_cols(line_attr, viewport)
+    line_attr.display_cols(viewport.cols)
 }
 
 pub(crate) fn current_row_display_cols(

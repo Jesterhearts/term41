@@ -432,8 +432,7 @@ fn snapshot_grid_row(
     active_absolute_row: Option<u64>,
     rendered_row: Option<u64>,
 ) -> RowSnapshot {
-    let cols =
-        terminal.viewport.cols / u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
+    let cols = grid_row.line_attr.display_cols(terminal.viewport.cols);
 
     let text_hit = |c| {
         let slice = grid_row.sized_text_at(c as usize);
@@ -505,6 +504,25 @@ fn snapshot_grid_row(
         sticky_prompt: false,
     };
     normalize_snapshot_row(&mut snapshot, terminal.viewport.cols, &terminal.palette);
+    snapshot
+}
+
+/// Snapshot a pinned document row using the same selection and match flags as
+/// its normal position in the viewport.
+pub fn snapshot_sticky_prompt(
+    terminal: &Terminal,
+    prompt: crate::view::StickyPrompt<'_>,
+    generation: u64,
+) -> RowSnapshot {
+    let mut snapshot = snapshot_grid_row(
+        terminal,
+        0,
+        prompt.row,
+        generation,
+        prompt.active_absolute_row,
+        Some(prompt.rendered_row),
+    );
+    snapshot.sticky_prompt = true;
     snapshot
 }
 

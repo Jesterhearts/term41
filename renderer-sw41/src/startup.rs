@@ -471,6 +471,7 @@ impl StartupPresenter {
         }
         paint_status_line_chrome(
             &mut self.font_system,
+            &mut self.glyph_cache,
             &frame.snap,
             buffer.as_mut(),
             width,
@@ -486,7 +487,6 @@ impl StartupPresenter {
             terminal_cursor_visible,
             cursor_shape,
             &layout,
-            gutter_w,
         );
         let bell_delay = self.bell_started.and_then(|started| {
             let alpha = renderer41::frame_state::bell_flash_alpha(started.elapsed())?;
@@ -526,6 +526,7 @@ impl StartupPresenter {
         if let Some(command_editor) = command_editor {
             paint_command_editor(
                 overlay_painter.font_system,
+                overlay_painter.glyph_cache,
                 &frame.snap,
                 command_editor,
                 &layout,
@@ -569,6 +570,7 @@ impl StartupPresenter {
         {
             paint_gutter_popup(
                 &mut self.font_system,
+                &mut self.glyph_cache,
                 &frame.snap,
                 buffer.as_mut(),
                 width,
@@ -585,6 +587,7 @@ impl StartupPresenter {
         {
             paint_tab_context_menu(
                 &mut self.font_system,
+                &mut self.glyph_cache,
                 &frame.snap,
                 buffer.as_mut(),
                 width,
@@ -871,6 +874,7 @@ fn startup_frame_has_blinking_text(
 
 fn paint_gutter_popup(
     font_system: &mut FontSystem,
+    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -921,6 +925,7 @@ fn paint_gutter_popup(
         let row = label_row(&label, style.muted, style.surface, false);
         paint_shaped_label(
             font_system,
+            glyph_cache,
             snap,
             buffer,
             width,
@@ -950,6 +955,7 @@ fn paint_gutter_popup(
         let row = label_row(&label, style.text, style.surface, false);
         paint_shaped_label(
             font_system,
+            glyph_cache,
             snap,
             buffer,
             width,
@@ -963,6 +969,7 @@ fn paint_gutter_popup(
 
 fn paint_tab_context_menu(
     font_system: &mut FontSystem,
+    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1008,6 +1015,7 @@ fn paint_tab_context_menu(
         let row = label_row(&label, style.text, style.surface, false);
         paint_shaped_label(
             font_system,
+            glyph_cache,
             snap,
             buffer,
             width,
@@ -1058,6 +1066,7 @@ fn label_row(
 
 fn paint_shaped_label(
     font_system: &mut FontSystem,
+    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1080,7 +1089,7 @@ fn paint_shaped_label(
     let baseline = font_system.baseline_offset();
     for glyph in glyphs {
         let raster = cached_glyph(
-            &mut HashMap::new(),
+            glyph_cache,
             font_system,
             glyph.font_index,
             glyph.glyph_id,
@@ -1189,6 +1198,7 @@ fn paint_row_backgrounds(
 #[allow(clippy::too_many_arguments)]
 fn paint_command_editor(
     font_system: &mut FontSystem,
+    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     snap: &TermSnapshot,
     editor: &commands41::CommandLineView,
     layout: &FrameLayout,
@@ -1206,6 +1216,7 @@ fn paint_command_editor(
         let row = label_row(&label, Srgb::new(125, 136, 155), snap.palette.bg, false);
         paint_shaped_label(
             font_system,
+            glyph_cache,
             snap,
             buffer,
             width,
@@ -1263,6 +1274,7 @@ fn paint_command_editor(
         let row = label_row(&label, fg, style.surface, false);
         paint_shaped_label(
             font_system,
+            glyph_cache,
             snap,
             buffer,
             width,
@@ -1276,6 +1288,7 @@ fn paint_command_editor(
 
 fn paint_status_line_chrome(
     font_system: &mut FontSystem,
+    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1300,7 +1313,17 @@ fn paint_status_line_chrome(
     }
     let row = status_line_label_row("⟫", &snap.palette);
     let x = ((gutter_w - font_system.cell_width as i32) / 2).max(0) as f32;
-    paint_shaped_label(font_system, snap, buffer, width, height, &row, x, y as f32);
+    paint_shaped_label(
+        font_system,
+        glyph_cache,
+        snap,
+        buffer,
+        width,
+        height,
+        &row,
+        x,
+        y as f32,
+    );
 }
 
 fn load_cached_background(
@@ -1344,6 +1367,7 @@ fn paint_cached_background(
         dst_h,
         frame.width as usize,
         frame.height as usize,
+        [0, 0, frame.width as usize, frame.height as usize],
         &frame.pixels,
         dim,
     );
@@ -1388,6 +1412,7 @@ fn paint_visible_images(
             image.display_height as i32,
             image.image.width as usize,
             image.image.height as usize,
+            image.source_bounds().map(|edge| edge as usize),
             &frame.pixels,
             1.0,
         );
@@ -1403,18 +1428,25 @@ fn blit_scaled_rgba(
     dst_y: i32,
     dst_w: i32,
     dst_h: i32,
-    src_w: usize,
-    src_h: usize,
+    stride: usize,
+    rows: usize,
+    [source_x, source_y, src_w, src_h]: [usize; 4],
     pixels: &[u8],
     dim: f32,
 ) {
     if dst_w <= 0 || dst_h <= 0 {
         return;
     }
-    let expected = src_w.saturating_mul(src_h).saturating_mul(4);
-    if src_w == 0 || src_h == 0 || pixels.len() < expected {
+    let expected = stride.saturating_mul(rows).saturating_mul(4);
+    if src_w == 0
+        || src_h == 0
+        || pixels.len() < expected
+        || source_x.saturating_add(src_w) > stride
+        || source_y.saturating_add(src_h) > rows
+    {
         return;
     }
+    let pixels = &pixels[(source_y * stride + source_x) * 4..];
 
     let min_x = dst_x.max(clip_left).max(0) as usize;
     let min_y = dst_y.max(clip_top).max(0) as usize;
@@ -1438,7 +1470,7 @@ fn blit_scaled_rgba(
         let src_y = ((y as i32 - dst_y) as f32 * scale_y).clamp(0.0, (src_h - 1) as f32);
         for x in min_x..max_x {
             let src_x = ((x as i32 - dst_x) as f32 * scale_x).clamp(0.0, (src_w - 1) as f32);
-            let [r, g, b, alpha] = sample_bilinear_rgba(pixels, src_w, src_h, src_x, src_y);
+            let [r, g, b, alpha] = sample_bilinear_rgba(pixels, stride, src_w, src_h, src_x, src_y);
             let idx = y * width + x;
             let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
             buffer[idx] = blend_rgba_over(
@@ -1454,6 +1486,7 @@ fn blit_scaled_rgba(
 
 fn sample_bilinear_rgba(
     pixels: &[u8],
+    stride: usize,
     width: usize,
     height: usize,
     x: f32,
@@ -1465,10 +1498,10 @@ fn sample_bilinear_rgba(
     let y1 = (y0 + 1).min(height - 1);
     let tx = x - x0 as f32;
     let ty = y - y0 as f32;
-    let c00 = rgba_at(pixels, width, x0, y0);
-    let c10 = rgba_at(pixels, width, x1, y0);
-    let c01 = rgba_at(pixels, width, x0, y1);
-    let c11 = rgba_at(pixels, width, x1, y1);
+    let c00 = rgba_at(pixels, stride, x0, y0);
+    let c10 = rgba_at(pixels, stride, x1, y0);
+    let c01 = rgba_at(pixels, stride, x0, y1);
+    let c11 = rgba_at(pixels, stride, x1, y1);
     let mut out = [0u8; 4];
     for channel in 0..4 {
         let top = lerp_u8(c00[channel], c10[channel], tx);
@@ -1525,39 +1558,30 @@ fn paint_cursor_overlay(
     cursor_visible: bool,
     cursor_shape: CursorShape,
     layout: &FrameLayout,
-    gutter_w: i32,
 ) {
-    if !cursor_visible {
+    if !cursor_visible || cursor_shape == CursorShape::Block {
         return;
     }
     let Some((row, col)) = snap.cursor else {
         return;
     };
     let cursor = text_cursor(snap, row, col);
-    let color = pack_rgb(snap.palette.cursor.unwrap_or(snap.palette.fg));
-    let (left, cell_w) = pixel_span(
-        cursor.col as f32 * layout.cell_w,
-        (cursor.col + cursor.width) as f32 * layout.cell_w,
-    );
-    let x = gutter_w + left;
-
-    match cursor_shape {
-        CursorShape::Block => {}
-        CursorShape::Underline => {
-            let bottom = snapshot_row_y(cursor.rows.end.saturating_sub(1) as u32, snap, layout)
-                + layout.cell_h;
-            let (y, cell_h) = pixel_span(bottom - layout.cell_h, bottom);
-            let h = ((cell_h as f32 * 0.12).max(2.0)).round() as i32;
-            fill_rect(buffer, width, height, x, y + cell_h - h, cell_w, h, color);
+    for row in &snap.rows {
+        let index = row.screen_row as i32;
+        if !cursor.rows.contains(&index)
+            || cursor_shape == CursorShape::Underline && index != cursor.rows.end - 1
+            || row_hidden_by_sticky_prompt(row, snap, layout)
+        {
+            continue;
         }
-        CursorShape::Beam => {
-            let top = snapshot_row_y(cursor.rows.start.max(0) as u32, snap, layout);
-            let bottom = snapshot_row_y(cursor.rows.end.saturating_sub(1) as u32, snap, layout)
-                + layout.cell_h;
-            let (y, cell_h) = pixel_span(top, bottom);
-            let w = ((layout.cell_w * 0.12).max(2.0)).round() as i32;
-            fill_rect(buffer, width, height, x, y, w, cell_h, color);
-        }
+        let Some(([x, y, w, h], color)) =
+            renderer41::paint::bar_cursor_rect(snap, row, cursor.col, cursor_shape, layout)
+        else {
+            continue;
+        };
+        let (x, w) = pixel_span(x, x + w);
+        let (y, h) = pixel_span(y, y + h);
+        fill_rect(buffer, width, height, x, y, w, h, pack_rgb(color));
     }
 }
 
@@ -1906,6 +1930,7 @@ mod tests {
             2,
             1,
             1,
+            [0, 0, 1, 1],
             &pixels,
             1.0,
         );
@@ -1914,6 +1939,71 @@ mod tests {
         assert_eq!(buffer[1], 0x000000);
         assert_eq!(buffer[2], 0x000000);
         assert_eq!(buffer[3], 0x000000);
+    }
+
+    #[test]
+    fn kitty_crop_uses_the_selected_pixel_in_the_software_painter() {
+        let image = VisibleImage {
+            name: None,
+            source_rect: Some([1, 0, 1, 1]),
+            image: image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
+            id: 1,
+            kitty_image_id: Some(1),
+            screen_row: 0,
+            screen_col: 0,
+            clip_cell: None,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            display_width: 2,
+            display_height: 1,
+            frame_index: 0,
+            next_frame_in: None,
+            z_index: 0,
+        };
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        let mut buffer = [0; 2];
+        paint_visible_images(&mut buffer, 2, 1, &[image], &layout, 0);
+        assert_eq!(buffer, [0x0000ff; 2]);
+    }
+
+    #[test]
+    fn bar_cursor_uses_double_width_cell_geometry_and_foreground() {
+        let mut snap = test_snapshot(4, 1, &[0]);
+        snap.cursor = Some((0, 1));
+        snap.palette.cursor = None;
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.line_attr = terminal41::LineAttr::DoubleWidth;
+        row.fg[1] = Srgb::new(0, 255, 0);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        let mut buffer = [0; 32 * 16];
+        paint_cursor_overlay(&mut buffer, 32, 16, &snap, true, CursorShape::Beam, &layout);
+        assert_eq!(&buffer[16..18], &[0x00ff00; 2]);
+        assert_eq!(buffer[8], 0);
+        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        paint_cursor_overlay(
+            &mut buffer,
+            32,
+            16,
+            &snap,
+            true,
+            CursorShape::Underline,
+            &layout,
+        );
+        assert_eq!(&buffer[15 * 32 + 16..], &[0xff0000; 16]);
     }
 
     #[test]
@@ -1931,6 +2021,7 @@ mod tests {
             2,
             1,
             1,
+            [0, 0, 1, 1],
             &pixels,
             1.0,
         );
@@ -1956,6 +2047,7 @@ mod tests {
             1,
             1,
             1,
+            [0, 0, 1, 1],
             &pixels,
             1.0,
         );

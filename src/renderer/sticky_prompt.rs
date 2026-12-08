@@ -1,4 +1,3 @@
-use font41::attrs::CellAttrs;
 #[cfg(any(feature = "hardware-accelerated", test))]
 pub(super) use renderer41::frame_state::apply_sticky_prompt as apply_to_snapshot;
 use terminal41::RowSnapshot;
@@ -16,78 +15,10 @@ pub(crate) fn row_snapshot(
 
     let prompt =
         view::sticky_prompt_above_view(terminal.active(), terminal.viewport(), snap.viewport_rows)?;
-    Some(row_snapshot_for_sticky_prompt(
-        terminal,
-        prompt.row,
-        prompt.rendered_row,
-        prompt.active_absolute_row,
-        sticky_prompt_generation(snap.generation, prompt.rendered_row),
+    let generation = sticky_prompt_generation(snap.generation, prompt.rendered_row);
+    Some(terminal41::snapshot_sticky_prompt(
+        terminal, prompt, generation,
     ))
-}
-
-fn row_snapshot_for_sticky_prompt(
-    terminal: &Terminal,
-    row: &terminal41::Row,
-    rendered_row: u64,
-    active_absolute_row: Option<u64>,
-    generation: u64,
-) -> RowSnapshot {
-    let cols =
-        terminal.viewport().cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
-
-    let mut snapshot = RowSnapshot {
-        screen_row: 0,
-        generation,
-        cells: row.cells().to_vec(),
-        attrs: row.attributes().to_vec(),
-        fg: row.foregrounds().to_vec(),
-        bg: row.backgrounds().to_vec(),
-        fg_source: row.fg_sources().to_vec(),
-        bg_source: row.bg_sources().to_vec(),
-        underline_color: row.underline_colors().to_vec(),
-        has_link: row.hyperlinks().iter().map(|link| link.is_some()).collect(),
-        line_attr: row.line_attr,
-        sized_text: row.sized_text().to_vec(),
-        selected: (0..cols)
-            .map(|col| {
-                terminal41::selection::is_rendered_cell_selected(
-                    terminal.selection(),
-                    rendered_row,
-                    col,
-                ) || active_absolute_row.is_some_and(|absolute_row| {
-                    terminal41::selection::is_absolute_cell_selected(
-                        terminal.selection(),
-                        absolute_row,
-                        col,
-                    )
-                })
-            })
-            .collect(),
-        matched: vec![false; cols as usize],
-        active_match: vec![false; cols as usize],
-        prompt_start: row.prompt_start,
-        exit_status: row.exit_status,
-        block_separator: false,
-        sticky_prompt: true,
-    };
-    normalize_renderer_snapshot_row(&mut snapshot, terminal.viewport().cols, terminal);
-    snapshot
-}
-
-fn normalize_renderer_snapshot_row(
-    row: &mut RowSnapshot,
-    cols: u32,
-    terminal: &Terminal,
-) {
-    let cols = cols as usize;
-    row.cells.resize(cols, smol_str::SmolStr::new_inline(" "));
-    row.attrs.resize(cols, CellAttrs::default());
-    row.fg.resize(cols, terminal.palette().fg);
-    row.bg.resize(cols, terminal.palette().bg);
-    row.fg_source.resize(cols, terminal41::ColorSource::Default);
-    row.bg_source.resize(cols, terminal41::ColorSource::Default);
-    row.underline_color.resize(cols, None);
-    row.has_link.resize(cols, false);
 }
 
 fn sticky_prompt_generation(
@@ -175,6 +106,25 @@ mod tests {
         apply_to_snapshot(&mut snap, sticky_prompt);
         assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
         assert!(snap.rows[0].matched[0]);
+    }
+
+    #[test]
+    fn sticky_prompt_highlights_its_own_search_match() {
+        let mut terminal = terminal_with_completed_block();
+        terminal.update_search(view::SearchAction::Open);
+        terminal.update_search(view::SearchAction::Append("abc"));
+        let max_top = (view::rendered_rows_len(terminal.active(), terminal.viewport()) as u32)
+            .saturating_sub(terminal.viewport().rows);
+        terminal.set_viewport_offset(max_top.saturating_sub(4));
+        let mut snap = terminal_snapshot(&mut terminal);
+        let sticky = row_snapshot(&terminal, &snap);
+        apply_to_snapshot(&mut snap, sticky);
+        assert!(snap.rows[0].sticky_prompt);
+        assert_eq!(
+            &snap.rows[0].matched[..5],
+            &[false, false, true, true, true]
+        );
+        assert_eq!(snap.rows[0].active_match, snap.rows[0].matched);
     }
 
     #[test]

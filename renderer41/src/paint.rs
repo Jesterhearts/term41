@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use config41::ColorPalette;
+use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
@@ -18,6 +19,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::TabBarEntry;
 use crate::TabBarHover;
 use crate::card::card_gap;
+use crate::layout::FrameLayout;
+use crate::layout::snapshot_row_y;
 use crate::tab_ui::BUTTON_CELLS;
 use crate::tab_ui::BUTTONS_REGION_CELLS;
 use crate::tab_ui::MIN_TITLEBAR_DRAG_CELLS;
@@ -1060,8 +1063,7 @@ pub fn visible_row_cols(
     snap: &TermSnapshot,
     row: &RowSnapshot,
 ) -> u32 {
-    let display_cols =
-        snap.viewport_cols / u32::from(row.line_attr.text_layout().0.columns_per_cell());
+    let display_cols = row.line_attr.display_cols(snap.viewport_cols);
     display_cols.min(row_paintable_cols(row) as u32)
 }
 
@@ -1203,6 +1205,44 @@ pub fn text_cursor(
             width: 1,
         }
     }
+}
+
+/// The visible slice of a beam or underline on a single snapshot row.
+pub fn bar_cursor_rect(
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+    column: u32,
+    shape: CursorShape,
+    layout: &FrameLayout,
+) -> Option<([f32; 4], Srgb<u8>)> {
+    if row.block_separator || row.sticky_prompt {
+        return None;
+    }
+    let cell_width = layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
+    let x = layout.gutter_px + column as f32 * cell_width;
+    let y = snapshot_row_y(row.screen_row, snap, layout);
+    let height = layout.cell_h;
+    let rect = match shape {
+        CursorShape::Block => return None,
+        CursorShape::Beam => [x, y, (cell_width * 0.12).max(2.0), height],
+        CursorShape::Underline => {
+            let thickness = (height * 0.12).max(2.0);
+            let columns = row
+                .sized_text_at(column as usize)
+                .map_or(1, |slice| slice.width);
+            [
+                x,
+                y + height - thickness,
+                cell_width * columns as f32,
+                thickness,
+            ]
+        }
+    };
+    let color = snap
+        .palette
+        .cursor
+        .or_else(|| row.fg.get(column as usize).copied())?;
+    Some((rect, color))
 }
 
 fn resolve_dec_color_cell(
