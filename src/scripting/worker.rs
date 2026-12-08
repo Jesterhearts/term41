@@ -1,11 +1,10 @@
 use std::ffi::OsString;
+use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
-use std::io::{
-    self,
-};
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
@@ -24,21 +23,28 @@ use super::ScriptInput;
 use super::ScriptOutput;
 use super::run_script;
 
+#[cfg(windows)]
+#[path = "worker/windows_job.rs"]
+mod windows_job;
+#[cfg(windows)]
+const START_WORKER: u8 = b'\n';
+
 const WORKER_ARG: &str = "--internal-lua-worker";
 const WORKER_DEADLINE: Duration = Duration::from_secs(3);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
-pub(super) fn supervise(
-    script: ScriptFile,
+pub(crate) fn supervise(
+    executable: &Path,
+    script_path: &Path,
     permissions: ScriptPermissions,
     updates: &mpsc::Receiver<ScriptInput>,
     report: &impl Fn(ScriptOutput),
 ) -> io::Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(executable);
     command
         .arg(WORKER_ARG)
-        .arg(&script.path)
+        .arg(script_path)
         .arg(permission_bits(permissions).to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -48,9 +54,25 @@ pub(super) fn supervise(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = ScriptChild(command.spawn()?);
-    let input = child.0.stdin.take().expect("piped worker input");
-    let output = child.0.stdout.take().expect("piped worker output");
+    let mut child = ScriptChild {
+        child: command.spawn()?,
+        #[cfg(windows)]
+        job: None,
+    };
+    #[cfg(windows)]
+    {
+        child.job = Some(windows_job::kill_on_close_job(&child.child)?);
+        // The worker waits before running Lua, so no shell command can start
+        // before the worker joins the job.
+        child
+            .child
+            .stdin
+            .as_mut()
+            .expect("piped worker input")
+            .write_all(&[START_WORKER])?;
+    }
+    let input = child.child.stdin.take().expect("piped worker input");
+    let output = child.child.stdout.take().expect("piped worker output");
     let (input_tx, input_rx) = mpsc::sync_channel(1);
     let (output_tx, output_rx) = mpsc::sync_channel::<Option<ScriptOutput>>(1);
     thread::Builder::new()
@@ -99,7 +121,11 @@ pub(super) fn supervise(
     }
 }
 
-struct ScriptChild(Child);
+struct ScriptChild {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
 
 impl Drop for ScriptChild {
     fn drop(&mut self) {
@@ -107,11 +133,13 @@ impl Drop for ScriptChild {
         // evaluator. The group belongs to this unreaped child.
         #[cfg(unix)]
         let _ = rustix::process::kill_process_group(
-            rustix::process::Pid::from_child(&self.0),
+            rustix::process::Pid::from_child(&self.child),
             rustix::process::Signal::KILL,
         );
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        #[cfg(windows)]
+        drop(self.job.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -138,6 +166,13 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
             .into_owned(),
         path,
     };
+    #[cfg(windows)]
+    {
+        let mut signal = [0];
+        if io::stdin().read_exact(&mut signal).is_err() || signal[0] != START_WORKER {
+            return Some(std::process::ExitCode::FAILURE);
+        }
+    }
     let (sender, receiver) = mpsc::sync_channel(1);
     if thread::Builder::new()
         .spawn(move || read_messages(io::stdin(), &sender))

@@ -4604,6 +4604,7 @@ dependencies = [
  "image41",
  "infer",
  "log",
+ "mio",
  "mlua",
  "nucleo-matcher",
  "open",

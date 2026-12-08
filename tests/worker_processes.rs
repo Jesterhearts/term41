@@ -1,0 +1,238 @@
+use std::cell::RefCell;
+use std::fs;
+use std::io;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use config41::ScriptPermissions;
+
+// Exercise the same supervisor used by the application against the built
+// binary.
+#[allow(dead_code, unused_imports)]
+#[path = "../src/scripting.rs"]
+mod scripting;
+
+const TERM41: &str = env!("CARGO_BIN_EXE_term41");
+
+struct WorkerDir(PathBuf);
+
+impl WorkerDir {
+    fn new() -> Self {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("term41-worker-{:016x}", u64::from_ne_bytes(random)));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for WorkerDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
+    let dir = WorkerDir::new();
+    let script = dir.0.join("test.lua");
+    fs::write(
+        &script,
+        b"
+        local terminal = require('terminal')
+        function update()
+            terminal.set_current_tab_title(terminal.current_tab_title())
+        end
+    ",
+    )
+    .unwrap();
+    let (send, updates) = mpsc::channel();
+    send.send(scripting::ScriptInput {
+        tab_title: Some("pipe round trip".to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let send = RefCell::new(Some(send));
+    scripting::worker::supervise(
+        Path::new(TERM41),
+        &script,
+        ScriptPermissions::default(),
+        &updates,
+        &|output| {
+            assert_eq!(output.error, None);
+            if output.title.as_deref() == Some("pipe round trip") {
+                send.borrow_mut().take();
+            }
+        },
+    )
+    .unwrap();
+    assert!(send.into_inner().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn lua_supervisor_reports_worker_exit_without_a_final_message() {
+    let (_send, updates) = mpsc::channel();
+    let error = scripting::worker::supervise(
+        Path::new("/bin/false"),
+        Path::new("unused.lua"),
+        ScriptPermissions::default(),
+        &updates,
+        &|_| panic!("unexpected reply"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn lua_timeout_terminates_the_workers_running_shell_command() {
+    let dir = WorkerDir::new();
+    let script = dir.0.join("test.lua");
+    let pid_file = dir.0.join("command.pid");
+    #[cfg(target_os = "linux")]
+    let command = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+    #[cfg(windows)]
+    let command = format!(
+        "powershell.exe -NoProfile -Command \"[IO.File]::WriteAllText('{}',[string]$PID); \
+         Start-Sleep -Seconds 30\"",
+        pid_file.display().to_string().replace('\'', "''"),
+    );
+    fs::write(&script, format!("os.execute([=[{command}]=])")).unwrap();
+    let (_send, updates) = mpsc::channel();
+    let error = scripting::worker::supervise(
+        Path::new(TERM41),
+        &script,
+        ScriptPermissions {
+            shell: true,
+            ..Default::default()
+        },
+        &updates,
+        &|output| panic!("shell exited early: {output:?}"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let pid = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_shell_stopped(pid);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_shell_stopped(pid: u32) {
+    let stat_path = format!("/proc/{pid}/stat");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match fs::read_to_string(&stat_path) {
+            Ok(stat)
+                if stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, state)| state.starts_with('Z')) =>
+            {
+                return;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            result => assert!(
+                std::time::Instant::now() < deadline,
+                "shell command still running: {result:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(windows)]
+fn assert_shell_stopped(pid: u32) {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::OwnedHandle;
+
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // SAFETY: Open a non-inheritable handle with only wait permission.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_INVALID_PARAMETER as i32)
+        );
+        return;
+    }
+    // SAFETY: OpenProcess returned an owned handle that stays live for the
+    // wait.
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 1000) },
+        WAIT_OBJECT_0
+    );
+}
+
+#[test]
+#[ignore = "requires a system clipboard session"]
+fn clipboard_worker_answers_ping_and_exits_on_input_close() {
+    let mut worker = Command::new(TERM41)
+        .arg("--internal-clipboard-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let mut output = worker.stdout.take().unwrap();
+    let (send, response) = mpsc::channel();
+    let transport = std::thread::spawn(move || {
+        let mut reply = [0; 5];
+        let result = input
+            .write_all(&[1, 0, 0, 0, 0])
+            .and_then(|()| output.read_exact(&mut reply));
+        drop(input);
+        let _ = send.send(result.map(|()| reply));
+    });
+    let response = response.recv_timeout(Duration::from_secs(5));
+    if !matches!(&response, Ok(Ok(_))) {
+        let _ = worker.kill();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("clipboard worker did not exit after its input closed");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    transport.join().unwrap();
+    assert_eq!(response.unwrap().unwrap(), [1, 0, 0, 0, 0]);
+    assert!(status.success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn clipboard_worker_exits_when_the_system_clipboard_is_unavailable() {
+    let output = Command::new(TERM41)
+        .arg("--internal-clipboard-worker")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}

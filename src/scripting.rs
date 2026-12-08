@@ -29,7 +29,8 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
-mod worker;
+#[path = "scripting/worker.rs"]
+pub(crate) mod worker;
 pub(crate) use worker::run_script_worker;
 
 const MAX_SCRIPT_TEXT_BYTES: usize = 4096;
@@ -185,7 +186,9 @@ fn spawn_script(
                 thread.unpark();
             }
         };
-        if let Err(error) = worker::supervise(script, permissions, &rx, &report) {
+        if let Err(error) = std::env::current_exe().and_then(|executable| {
+            worker::supervise(&executable, &script.path, permissions, &rx, &report)
+        }) {
             report(ScriptOutput {
                 error: Some(error.to_string()),
                 ..ScriptOutput::default()

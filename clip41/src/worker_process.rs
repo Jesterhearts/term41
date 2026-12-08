@@ -282,3 +282,34 @@ fn platform_error(error: impl std::fmt::Display) -> Error {
         description: error.to_string(),
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_stalled_worker_times_out_and_is_reaped() {
+        let path =
+            std::env::temp_dir().join(format!("clip41-stalled-worker-{}", std::process::id()));
+        // Answer the initial ping, then wait indefinitely for an input
+        // newline. Clipboard frames contain no newline in these requests.
+        fs::write(
+            &path,
+            b"#!/bin/sh\nprintf '\\001\\000\\000\\000\\000'\nIFS= read -r unused\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut worker = ProcessClipboard::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(worker.get(ClipboardKind::Clipboard).is_err());
+        assert!(worker.failed());
+
+        let pid = worker.child.id();
+        assert!(worker.child.try_wait().unwrap().is_none());
+        drop(worker);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+}

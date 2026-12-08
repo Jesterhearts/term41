@@ -14,7 +14,6 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::net::Shutdown;
 use std::net::SocketAddr;
-use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
@@ -78,7 +77,7 @@ struct Admission {
 }
 
 pub(crate) struct Server {
-    addr: SocketAddr,
+    shutdown: mio::Waker,
     admission: Arc<Mutex<Admission>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -177,7 +176,11 @@ impl Master {
         &self,
         notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
     ) -> io::Result<Server> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut listener = mio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let poll = mio::Poll::new()?;
+        poll.registry()
+            .register(&mut listener, mio::Token(0), mio::Interest::READABLE)?;
+        let shutdown = mio::Waker::new(poll.registry(), mio::Token(1))?;
         let addr = listener.local_addr()?;
         // Each side proves it read the private endpoint file. An old port
         // can be reused by an unrelated process after a master crashes.
@@ -192,6 +195,7 @@ impl Master {
             .name("instance-listener".into())
             .spawn(move || {
                 serve(
+                    poll,
                     listener,
                     client_token,
                     server_token,
@@ -200,7 +204,7 @@ impl Master {
                 )
             })?;
         let server = Server {
-            addr,
+            shutdown,
             admission,
             worker: Some(worker),
         };
@@ -238,7 +242,8 @@ fn connect(path: &Path) -> io::Result<TcpStream> {
 }
 
 fn serve(
-    listener: TcpListener,
+    mut poll: mio::Poll,
+    listener: mio::net::TcpListener,
     client_token: [u8; TOKEN_BYTES],
     server_token: [u8; TOKEN_BYTES],
     admission: Arc<Mutex<Admission>>,
@@ -246,12 +251,14 @@ fn serve(
 ) {
     let notify = Arc::new(notify);
     let mut workers: Vec<ClientWorker> = Vec::new();
-    for connection in listener.incoming() {
-        if admission.lock().closed {
-            break;
-        }
-        match connection {
-            Ok(stream) => {
+    let mut ready = mio::Events::with_capacity(2);
+    while !admission.lock().closed {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let stream = TcpStream::from(stream);
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 workers.retain(|worker| !worker.thread.is_finished());
                 if workers.len() == MAX_CONNECTIONS && !cancel_unverified_client(&mut workers) {
                     continue;
@@ -280,6 +287,15 @@ fn serve(
                         })
                 {
                     workers.push(ClientWorker { thread, unverified });
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Bound the wait even if the shutdown waker itself fails.
+                if let Err(error) = poll.poll(&mut ready, Some(Duration::from_secs(1)))
+                    && error.kind() != io::ErrorKind::Interrupted
+                {
+                    warn!("Could not wait for instance connections: {error}");
+                    break;
                 }
             }
             Err(error)
@@ -388,9 +404,7 @@ impl Drop for Server {
             admission.closed = true;
             admission.pending.clear();
         }
-        // Wake a listener blocked in accept. If the backlog is full, an
-        // already queued connection will wake it instead.
-        let _ = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT);
+        let _ = self.shutdown.wake();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -490,6 +504,21 @@ mod tests {
             command: Some(vec![format!("command {id}").into(), OsString::new()]),
             environment: vec![("TERM41_TEST".into(), id.to_string().into())],
         }
+    }
+
+    #[test]
+    fn idle_server_shuts_down_without_a_client_connection() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let server = master.listen(|_, _| panic!("unexpected launch")).unwrap();
+        let (send, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            drop(server);
+            send.send(()).unwrap();
+        });
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]
