@@ -56,9 +56,14 @@ fn mixed_corpus() -> Vec<u8> {
     out
 }
 
-fn load_external_corpus() -> Option<(String, Vec<u8>)> {
-    let path = std::env::var("TERM41_BENCH_CORPUS").ok()?;
-    let bytes = std::fs::read(&path).ok()?;
+fn load_external_corpus() -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let path = std::path::PathBuf::from(std::env::var_os("TERM41_BENCH_CORPUS")?);
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "could not read TERM41_BENCH_CORPUS {}: {error}",
+            path.display()
+        )
+    });
     Some((path, bytes))
 }
 
@@ -114,6 +119,7 @@ fn bench_terminal_corpus(
 }
 
 fn bench_all(c: &mut Criterion) {
+    let external = load_external_corpus();
     let ascii = ascii_heavy_corpus();
     bench_corpus(c, "ascii_heavy", &ascii);
     bench_terminal_corpus(c, "ascii_heavy", &ascii);
@@ -123,10 +129,10 @@ fn bench_all(c: &mut Criterion) {
     bench_terminal_corpus(c, "mixed", &mixed);
     bench_slow_states(c);
 
-    if let Some((path, bytes)) = load_external_corpus() {
+    if let Some((path, bytes)) = external {
         eprintln!(
             "bench corpus from TERM41_BENCH_CORPUS={} ({} bytes)",
-            path,
+            path.display(),
             bytes.len()
         );
         bench_corpus(c, "external", &bytes);

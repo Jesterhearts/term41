@@ -5,7 +5,7 @@ edition = "2024"
 license = "Unlicense"
 
 [dependencies]
-atomic-write-file       = "0.3.1"
+atomic-write-file       = { version = "0.3.1", optional = true }
 bytemuck                = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
 commands41.workspace    = true
 config41.workspace      = true
@@ -26,7 +26,7 @@ winit.workspace         = true
 
 [features]
 oxideav = ["image41/oxideav"]
-vulkan  = ["wgpu/vulkan"]
+vulkan  = ["dep:atomic-write-file", "wgpu/vulkan"]
 
 [lints]
 workspace = true

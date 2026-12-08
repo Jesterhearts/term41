@@ -8,7 +8,6 @@ import sys
 import urllib.request
 from html.parser import HTMLParser
 
-
 DEFAULT_URL = "https://unicode.org/emoji/charts/full-emoji-list.html"
 
 

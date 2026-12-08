@@ -31,7 +31,7 @@ info() {
 }
 
 repo_root() {
-    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     dirname -- "$script_dir"
 }
 
@@ -67,6 +67,13 @@ default_exec_command() {
     fi
 
     printf '%s\n' "$app_id"
+}
+
+quote_exec_path() {
+    # Exec quoting is decoded after Desktop Entry string escapes. Percent
+    # characters also need escaping so the launcher does not expand them.
+    escaped=$(printf '%s\n' "$1" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')
+    printf '"%s"\n' "$escaped"
 }
 
 copy_asset() {
@@ -206,7 +213,7 @@ main() {
         exit 0
     fi
 
-    exec_command=${exec_command:-$(default_exec_command "$root")}
+    exec_command=${exec_command:-$(quote_exec_path "$(default_exec_command "$root")")}
     install_desktop_assets "$root" "$data_home" "$exec_command"
 }
 

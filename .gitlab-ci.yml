@@ -42,3 +42,4 @@ lint:
     - cargo clippy --locked --workspace --all-targets -- -D warnings
     - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     - cargo clippy --locked -p term41 --all-targets --no-default-features -- -D warnings
+    - cargo clippy --locked -p term41 --all-targets --no-default-features --features hardware-accelerated -- -D warnings

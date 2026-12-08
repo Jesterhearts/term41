@@ -17,9 +17,9 @@
           "--track",
           "--verbose"
         ],
-        "checkout": ["--branch", "--detach", "--force", "--ours", "--patch", "--theirs"],
+        "checkout": ["-b", "--detach", "--force", "--ours", "--patch", "--theirs"],
         "cherry-pick": ["--abort", "--continue", "--edit", "--mainline", "--no-commit", "--quit"],
-        "clean": ["--directories", "--dry-run", "--exclude", "--force", "--interactive"],
+        "clean": ["-d", "--dry-run", "--exclude", "--force", "--interactive"],
         "clone": ["--branch", "--depth", "--filter", "--origin", "--recurse-submodules", "--single-branch"],
         "commit": ["--all", "--amend", "--message", "--no-edit", "--signoff", "--verbose"],
         "diff": ["--cached", "--check", "--name-only", "--name-status", "--stat", "--staged"],

@@ -56,6 +56,7 @@ use smol_str::ToSmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
+#[cfg(feature = "vulkan")]
 use wgpu::TextureFormat;
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;

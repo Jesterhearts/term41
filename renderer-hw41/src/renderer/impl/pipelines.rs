@@ -326,9 +326,11 @@ pub(super) fn build_pipeline_for_format(
             use std::io::Write;
             if let Err(e) = cache.write_all(&data) {
                 warn!("failed to write pipeline cache: {e}");
+                return;
             }
             if let Err(e) = cache.commit() {
                 warn!("failed to commit pipeline cache: {e}");
+                return;
             }
 
             info!("pipeline cache saved ({} bytes)", data.len());
