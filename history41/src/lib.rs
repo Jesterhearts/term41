@@ -80,6 +80,8 @@ impl Default for HistoryRetention {
 pub struct HistoryQuery {
     pub cwd: PathBuf,
     pub limit: usize,
+    /// Fill remaining recall slots from global history, including older
+    /// commands from `cwd` that have aged out of its per-directory records.
     pub include_global_fallback: bool,
 }
 
@@ -340,7 +342,7 @@ pub fn recent_commands(
     let conn = store.reader.lock();
     let mut entries = recent_cwd_entries(&conn, &cwd.key, query.limit)?;
     if query.include_global_fallback && entries.len() < query.limit {
-        append_global_fallback(&conn, &cwd.key, query.limit, &mut entries)?;
+        append_global_fallback(&conn, query.limit, &mut entries)?;
     }
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
@@ -369,14 +371,43 @@ pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, His
     Ok(out)
 }
 
-pub fn clear_all(store: &HistoryStore) -> Result<usize, HistoryError> {
+#[derive(Debug)]
+pub struct ClearAllOutcome {
+    pub deleted_rows: usize,
+    /// A cleanup failure after the deletion committed.
+    pub cleanup_error: Option<HistoryError>,
+}
+
+pub fn clear_all(store: &HistoryStore) -> Result<ClearAllOutcome, HistoryError> {
+    clear_all_with_cleanup(store, compact_history)
+}
+
+fn clear_all_with_cleanup(
+    store: &HistoryStore,
+    cleanup: impl FnOnce(&Connection) -> Result<(), HistoryError>,
+) -> Result<ClearAllOutcome, HistoryError> {
     let mut conn = store.writer.lock();
     let tx = conn.transaction()?;
-    let deleted = tx.execute("DELETE FROM commands_by_cwd", [])?
+    let deleted_rows = tx.execute("DELETE FROM commands_by_cwd", [])?
         + tx.execute("DELETE FROM commands_global", [])?;
     tx.commit()?;
-    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(deleted)
+    Ok(ClearAllOutcome {
+        deleted_rows,
+        cleanup_error: cleanup(&conn).err(),
+    })
+}
+
+fn compact_history(conn: &Connection) -> Result<(), HistoryError> {
+    conn.execute_batch("VACUUM")?;
+    let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("history WAL checkpoint is busy".to_owned()),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub fn clear_cwd(
@@ -615,38 +646,21 @@ fn recent_cwd_entries(
 
 fn append_global_fallback(
     conn: &Connection,
-    cwd_key: &str,
     limit: usize,
     out: &mut HistoryEntryMap,
 ) -> Result<(), HistoryError> {
     let mut stmt = conn.prepare(
         "\
-        SELECT cwd_key, display_cwd, command, submitted_millis
+        SELECT display_cwd, command, submitted_millis
         FROM commands_global
         ORDER BY submitted_millis DESC, id DESC
         ",
     )?;
     let rows = stmt.query_map([], |row| {
-        let entry_cwd_key: String = row.get(0)?;
-        let display_cwd: String = row.get(1)?;
-        let command: String = row.get(2)?;
-        let submitted_millis: i64 = row.get(3)?;
-        Ok((
-            entry_cwd_key,
-            HistoryEntry {
-                command,
-                cwd: PathBuf::from(display_cwd),
-                submitted_at: sql_millis_to_system_time(submitted_millis),
-                source: HistoryEntrySource::GlobalFallback,
-            },
-        ))
+        history_entry_from_row(row, HistoryEntrySource::GlobalFallback)
     })?;
     for row in rows {
-        let (entry_cwd_key, entry) = row?;
-        if entry_cwd_key == cwd_key {
-            continue;
-        }
-        push_unique_entry(out, entry);
+        push_unique_entry(out, row?);
         if out.len() >= limit {
             return Ok(());
         }
@@ -963,7 +977,7 @@ mod tests {
 
         let retention = HistoryRetention {
             max_entries_per_cwd: 2,
-            max_global_entries: 3,
+            max_global_entries: 4,
         };
         for i in 0..4 {
             store_with_retention(&store, format!("a{i}"), root.join("a"), i, retention);
@@ -981,9 +995,12 @@ mod tests {
         .unwrap();
         let global_entries =
             recent_commands(&store, HistoryQuery::cwd(root.join("b"), 10)).unwrap();
+        let local_with_fallback =
+            recent_commands(&store, HistoryQuery::cwd(root.join("a"), 10)).unwrap();
 
         assert_eq!(commands(cwd_entries), ["a3", "a2"]);
-        assert_eq!(commands(global_entries), ["b4", "a3", "a2"]);
+        assert_eq!(commands(global_entries), ["b4", "a3", "a2", "a1"]);
+        assert_eq!(commands(local_with_fallback), ["a3", "a2", "b4", "a1"]);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1106,7 +1123,9 @@ mod tests {
         store_at(&store, "first", root.join("a"), 1);
         store_at(&store, "second", root.join("b"), 2);
 
-        clear_all(&store).unwrap();
+        let outcome = clear_all(&store).unwrap();
+        assert_eq!(outcome.deleted_rows, 4);
+        assert!(outcome.cleanup_error.is_none());
 
         assert!(all_commands(&store).unwrap().is_empty());
         assert!(
@@ -1115,6 +1134,24 @@ mod tests {
                 .is_empty()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_all_reports_cleanup_failure_after_committing() {
+        let root = temp_root("clear_all_cleanup_failed");
+        fs::create_dir_all(&root).unwrap();
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        store_at(&store, "one", root.clone(), 1);
+        let outcome = clear_all_with_cleanup(&store, |conn| {
+            conn.execute_batch("VACUUM nonexistent_schema")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(outcome.deleted_rows, 2);
+        assert!(outcome.cleanup_error.is_some());
+        assert!(all_commands(&store).unwrap().is_empty());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

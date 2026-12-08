@@ -482,6 +482,8 @@ vsync = "auto"
 # Maximum entries loaded into the command editor history list.
 # max_history = 200
 # Maximum persisted command-editor entries retained per working directory.
+# Recall can fill remaining slots from global history, including older
+# commands from the current directory.
 # max_persistent_history_per_dir = 200
 
 [colors.status_line]

@@ -406,9 +406,14 @@ fn mutate_history(
     confirmation: HistoryConfirmation,
 ) -> Result<String, String> {
     let result = match confirmation {
-        HistoryConfirmation::ClearAll => {
-            history41::clear_all(store).map(|_| "History cleared".to_owned())
-        }
+        HistoryConfirmation::ClearAll => history41::clear_all(store).map(|outcome| {
+            if let Some(error) = outcome.cleanup_error {
+                debug!("persistent history cleanup failed after deletion: {error}");
+                "History cleared, but database cleanup failed".to_owned()
+            } else {
+                "History cleared".to_owned()
+            }
+        }),
         HistoryConfirmation::ClearDirectory(cwd) => {
             history41::clear_cwd(store, &cwd).map(|_| "History cleared".to_owned())
         }
