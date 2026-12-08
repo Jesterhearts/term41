@@ -97,6 +97,7 @@ impl TerminalSession {
         &mut self,
         demo_id: DemoId,
         capabilities: &CapabilityReport,
+        disposable: bool,
     ) -> io::Result<()> {
         if demo_id == DemoId::PasteFocus {
             return self.run_paste_focus_demo();
@@ -104,23 +105,46 @@ impl TerminalSession {
         if demo_id == DemoId::MouseReporting {
             return self.run_mouse_reporting_demo();
         }
-        self.suspend_tui()?;
+        let uses_primary = matches!(
+            demo_id,
+            DemoId::ResetReports
+                | DemoId::SixelLifecycle
+                | DemoId::HyperlinkLifecycle
+                | DemoId::AltScreen
+        );
+        let uses_disposable = uses_primary
+            || matches!(
+                demo_id,
+                DemoId::Tabs | DemoId::OscShell | DemoId::Drcs | DemoId::Macros
+            );
+        self.suspend_tui(uses_primary && disposable)?;
         {
             let out = self.terminal.backend_mut();
-            let mut read_reply = |timeout: Duration| read_reply_bytes(timeout);
-            demo::run_demo(out, demo_id, capabilities, &mut read_reply)?;
+            if uses_disposable && !disposable {
+                demo::clear_visible_screen(out)?;
+                write!(
+                    out,
+                    "Run selftest41 --disposable-terminal in a fresh terminal for this \
+                     demo.\r\nPress any key to return."
+                )?;
+                out.flush()?;
+            } else {
+                let mut read_reply = |timeout: Duration| read_reply_bytes(timeout);
+                demo::run_demo(
+                    out,
+                    demo_id,
+                    capabilities,
+                    terminal::size()?.0,
+                    &mut read_reply,
+                )?;
+            }
         }
         wait_for_keypress()?;
-        {
-            let out = self.terminal.backend_mut();
-            write!(out, "\x1bc")?;
-            out.flush()?;
-        }
-        self.resume_tui()
+        self.resume_tui(uses_primary && disposable)
     }
 
     fn run_paste_focus_demo(&mut self) -> io::Result<()> {
-        self.suspend_tui()?;
+        self.suspend_tui(false)?;
         {
             let out = self.terminal.backend_mut();
             render_paste_focus_demo(out, &[])?;
@@ -132,14 +156,14 @@ impl TerminalSession {
 
         {
             let out = self.terminal.backend_mut();
-            write!(out, "\x1b[?2004l\x1b[?1004l\x1bc")?;
+            write!(out, "\x1b[?2004l\x1b[?1004l")?;
             out.flush()?;
         }
-        self.resume_tui()
+        self.resume_tui(false)
     }
 
     fn run_mouse_reporting_demo(&mut self) -> io::Result<()> {
-        self.suspend_tui()?;
+        self.suspend_tui(false)?;
         {
             let out = self.terminal.backend_mut();
             render_mouse_reporting_demo(out, &[])?;
@@ -155,21 +179,33 @@ impl TerminalSession {
             let out = self.terminal.backend_mut();
             #[cfg(not(unix))]
             execute!(out, DisableMouseCapture)?;
-            write!(out, "\x1b[?1006l\x1b[?1003l\x1bc")?;
+            write!(out, "\x1b[?1006l\x1b[?1003l")?;
             out.flush()?;
         }
-        self.resume_tui()
+        self.resume_tui(false)
     }
 
-    fn suspend_tui(&mut self) -> io::Result<()> {
+    fn suspend_tui(
+        &mut self,
+        uses_primary: bool,
+    ) -> io::Result<()> {
         let out = self.terminal.backend_mut();
-        execute!(out, DisableMouseCapture, LeaveAlternateScreen, cursor::Show)?;
+        execute!(out, DisableMouseCapture, cursor::Show)?;
+        if uses_primary {
+            execute!(out, LeaveAlternateScreen)?;
+        }
         Ok(())
     }
 
-    fn resume_tui(&mut self) -> io::Result<()> {
+    fn resume_tui(
+        &mut self,
+        uses_primary: bool,
+    ) -> io::Result<()> {
         let out = self.terminal.backend_mut();
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+        if uses_primary {
+            execute!(out, EnterAlternateScreen)?;
+        }
+        execute!(out, EnableMouseCapture, cursor::Hide)?;
         self.terminal.autoresize()?;
         self.terminal.clear()?;
         Ok(())

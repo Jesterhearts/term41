@@ -223,6 +223,7 @@ pub fn run_demo(
     out: &mut impl Write,
     demo: DemoId,
     capabilities: &CapabilityReport,
+    cols: u16,
     read_reply: &mut ReadReplyFn<'_>,
 ) -> io::Result<()> {
     clear_screen(out)?;
@@ -242,7 +243,7 @@ pub fn run_demo(
         DemoId::MouseReporting => run_mouse_reporting_placeholder(out),
         DemoId::ModeMatrix => run_mode_matrix_demo(out, read_reply),
         DemoId::StatusCursorReports => run_status_cursor_reports_demo(out, read_reply),
-        DemoId::ScrollWrap => run_scroll_wrap_demo(out),
+        DemoId::ScrollWrap => run_scroll_wrap_demo(out, cols),
         DemoId::Rectangles => run_rectangles_demo(out),
         DemoId::AltScreen => run_alt_screen_demo(out),
         DemoId::OscShell => run_osc_shell_demo(out, read_reply),
@@ -864,7 +865,10 @@ fn run_status_cursor_reports_demo(
     Ok(())
 }
 
-fn run_scroll_wrap_demo(out: &mut impl Write) -> io::Result<()> {
+fn run_scroll_wrap_demo(
+    out: &mut impl Write,
+    cols: u16,
+) -> io::Result<()> {
     heading(out, "Scroll & Wrap")?;
     line(
         out,
@@ -902,7 +906,8 @@ fn run_scroll_wrap_demo(out: &mut impl Write) -> io::Result<()> {
         "Autowrap on: a run at the right edge should continue on the next line.",
     )?;
     write!(out, "\x1b[?7h")?;
-    write!(out, "\x1b[12;36HWRAP-ON-ABCDE")?;
+    let start_col = cols.saturating_sub(7).max(1);
+    write!(out, "\x1b[12;{start_col}HWRAP-ON-ABCDE")?;
     present_step(out)?;
 
     line(out, "")?;
@@ -911,7 +916,7 @@ fn run_scroll_wrap_demo(out: &mut impl Write) -> io::Result<()> {
         "Autowrap off: the rightmost column should be overwritten instead of wrapping.",
     )?;
     write!(out, "\x1b[?7l")?;
-    write!(out, "\x1b[14;36HWRAP-OFF-ABCDE")?;
+    write!(out, "\x1b[14;{start_col}HWRAP-OFF-ABCDE")?;
     write!(out, "\x1b[?7h")?;
     present_step(out)?;
 
@@ -953,7 +958,7 @@ fn run_rectangles_demo(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b#8")?;
     present_step(out)?;
     write!(out, "\x1b[5;5;14;30$z")?;
-    write!(out, "\x1b[5;5;14;30;35$x")?;
+    write!(out, "\x1b[35;5;5;14;30$x")?;
     present_step(out)?;
     out.write_all(b"\x1b[6;6;13;29${")?;
     write!(out, "\x1b[5;5;14;30;7$r")?;

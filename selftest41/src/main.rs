@@ -13,6 +13,17 @@ use app::App;
 use app::AppCommand;
 
 fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let disposable = match args.next().as_deref() {
+        None => false,
+        Some(arg) if arg == "--disposable-terminal" && args.next().is_none() => true,
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: selftest41 [--disposable-terminal]",
+            ));
+        }
+    };
     let mut session = terminal_io::TerminalSession::enter()?;
     let capabilities = session.probe_capabilities()?;
     let demos = demo::catalog();
@@ -30,7 +41,7 @@ fn main() -> io::Result<()> {
             AppCommand::RunSelected => {
                 let demo_id = app.selected_demo().id;
                 let caps = app.capabilities().clone();
-                session.run_demo(demo_id, &caps)?;
+                session.run_demo(demo_id, &caps, disposable)?;
             }
             AppCommand::Reprobe => {
                 let capabilities = session.probe_capabilities()?;
