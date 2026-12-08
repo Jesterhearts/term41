@@ -492,9 +492,9 @@ pub(super) fn build_render_geometry(
         font_system,
         snap,
         layout,
-        &mut geometry.overlay_bg_vertices,
-        &mut geometry.overlay_bg_indices,
-        &mut geometry.overlay_fg,
+        &mut geometry.terminal_overlay_bg_vertices,
+        &mut geometry.terminal_overlay_bg_indices,
+        &mut geometry.terminal_overlay_fg,
     );
 
     let tab_tooltip = render_tab_bar(
@@ -517,9 +517,9 @@ pub(super) fn build_render_geometry(
         font_system,
         renderer41::overlay::search_bar(snap, layout, renderer.surface_config.width as f32),
         layout,
-        &mut geometry.overlay_bg_vertices,
-        &mut geometry.overlay_bg_indices,
-        &mut geometry.overlay_fg,
+        &mut geometry.terminal_overlay_bg_vertices,
+        &mut geometry.terminal_overlay_bg_indices,
+        &mut geometry.terminal_overlay_fg,
     );
     if let Some(preedit) = preedit
         && !snap.search_active
@@ -529,9 +529,9 @@ pub(super) fn build_render_geometry(
             font_system,
             renderer41::overlay::preedit(snap, preedit, layout),
             layout,
-            &mut geometry.overlay_bg_vertices,
-            &mut geometry.overlay_bg_indices,
-            &mut geometry.overlay_fg,
+            &mut geometry.terminal_overlay_bg_vertices,
+            &mut geometry.terminal_overlay_bg_indices,
+            &mut geometry.terminal_overlay_fg,
         );
     }
 
@@ -993,8 +993,8 @@ pub(super) fn append_visual_bell_overlay(
                 surface_w,
                 surface_h,
                 color,
-                &mut geometry.overlay_bg_vertices,
-                &mut geometry.overlay_bg_indices,
+                &mut geometry.terminal_overlay_bg_vertices,
+                &mut geometry.terminal_overlay_bg_indices,
             );
         } else {
             renderer.bell_started = None;
@@ -1052,6 +1052,14 @@ pub(super) fn upload_render_geometry(
         &geometry.bg_vertices,
         &geometry.bg_indices,
     );
+    renderer.uploads.terminal_overlay_bg.upload(
+        device,
+        queue,
+        "terminal_overlay_bg_verts",
+        "terminal_overlay_bg_idx",
+        &geometry.terminal_overlay_bg_vertices,
+        &geometry.terminal_overlay_bg_indices,
+    );
     renderer.uploads.overlay_bg.upload(
         device,
         queue,
@@ -1075,6 +1083,12 @@ pub(super) fn upload_render_geometry(
         &geometry.terminal_fg,
     );
     upload_fg_geometry(device, queue, &mut renderer.uploads.fg, &geometry.fg);
+    upload_fg_geometry(
+        device,
+        queue,
+        &mut renderer.uploads.terminal_overlay_fg,
+        &geometry.terminal_overlay_fg,
+    );
     upload_fg_geometry(
         device,
         queue,
@@ -1196,10 +1210,22 @@ pub(super) fn submit_render_passes(
 
     submit_image_pass(renderer, &mut encoder, &view, &renderer.uploads.over_image);
 
-    if renderer.uploads.overlay_bg.has_indices
-        || renderer.uploads.overlay_fg.is_drawable()
-        || renderer.uploads.top_overlay_bg.has_indices
-        || renderer.uploads.top_overlay_fg.is_drawable()
+    // Finish drawing each layer's text before the next layer's backgrounds
+    // so an opaque popup can cover a terminal overlay completely.
+    let overlay_layers = [
+        (
+            &renderer.uploads.terminal_overlay_bg,
+            &renderer.uploads.terminal_overlay_fg,
+        ),
+        (&renderer.uploads.overlay_bg, &renderer.uploads.overlay_fg),
+        (
+            &renderer.uploads.top_overlay_bg,
+            &renderer.uploads.top_overlay_fg,
+        ),
+    ];
+    if overlay_layers
+        .iter()
+        .any(|(bg, fg)| bg.has_indices || fg.is_drawable())
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay_pass"),
@@ -1215,32 +1241,21 @@ pub(super) fn submit_render_passes(
             ..Default::default()
         });
 
-        draw_bg_upload(
-            &mut pass,
-            &renderer.bg_pipeline.overlay,
-            &renderer.screen_size_bind_group,
-            &renderer.uploads.overlay_bg,
-        );
-        draw_fg_upload(
-            &mut pass,
-            &renderer.fg_pipeline,
-            &renderer.screen_size_bind_group,
-            &renderer.glyph_atlas,
-            &renderer.uploads.overlay_fg,
-        );
-        draw_bg_upload(
-            &mut pass,
-            &renderer.bg_pipeline.overlay,
-            &renderer.screen_size_bind_group,
-            &renderer.uploads.top_overlay_bg,
-        );
-        draw_fg_upload(
-            &mut pass,
-            &renderer.fg_pipeline,
-            &renderer.screen_size_bind_group,
-            &renderer.glyph_atlas,
-            &renderer.uploads.top_overlay_fg,
-        );
+        for (bg, fg) in overlay_layers {
+            draw_bg_upload(
+                &mut pass,
+                &renderer.bg_pipeline.overlay,
+                &renderer.screen_size_bind_group,
+                bg,
+            );
+            draw_fg_upload(
+                &mut pass,
+                &renderer.fg_pipeline,
+                &renderer.screen_size_bind_group,
+                &renderer.glyph_atlas,
+                fg,
+            );
+        }
     }
 
     renderer.queue.submit(Some(encoder.finish()));
