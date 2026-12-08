@@ -521,6 +521,19 @@ pub(super) fn build_render_geometry(
         &mut geometry.overlay_bg_indices,
         &mut geometry.overlay_fg,
     );
+    if let Some(preedit) = preedit
+        && !snap.search_active
+    {
+        render_overlay(
+            renderer,
+            font_system,
+            renderer41::overlay::preedit(snap, preedit, layout),
+            layout,
+            &mut geometry.overlay_bg_vertices,
+            &mut geometry.overlay_bg_indices,
+            &mut geometry.overlay_fg,
+        );
+    }
 
     let surface_size = (
         renderer.surface_config.width as f32,
@@ -639,19 +652,6 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(preedit) = preedit
-        && !snap.search_active
-    {
-        render_overlay(
-            renderer,
-            font_system,
-            renderer41::overlay::preedit(snap, preedit, layout),
-            layout,
-            &mut geometry.bg_vertices,
-            &mut geometry.bg_indices,
-            &mut geometry.fg,
-        );
-    }
     if let Some(command_editor) = command_editor
         && !snap.search_active
     {

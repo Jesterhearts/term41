@@ -849,7 +849,8 @@ impl Renderer {
 
     /// Acquire the next swapchain image. This is where vsync blocks - call
     /// it BEFORE locking the terminal so the lock isn't held during the wait.
-    /// Returns `None` on surface errors (reconfigures automatically).
+    /// Returns `None` when a frame is unavailable. Outdated surfaces are
+    /// reconfigured here; an unusable surface triggers the software fallback.
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
         self.frame_retry_at = None;
         self.surface_occluded = false;
@@ -861,7 +862,9 @@ impl Renderer {
                 self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
                 None
             }
-            wgpu::CurrentSurfaceTexture::Lost => {
+            failure @ (wgpu::CurrentSurfaceTexture::Lost
+            | wgpu::CurrentSurfaceTexture::Validation) => {
+                error!("surface error: {failure:?}");
                 self.surface_failed = true;
                 std::thread::current().unpark();
                 None
@@ -872,10 +875,6 @@ impl Renderer {
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
                 self.surface_occluded = true;
-                None
-            }
-            other => {
-                error!("surface error: {other:?}");
                 None
             }
         };
