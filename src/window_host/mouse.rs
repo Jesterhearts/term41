@@ -201,16 +201,24 @@ pub(crate) fn handle_cursor_moved(
             return;
         }
         host.mouse.last_motion_position = Some(motion_position);
-        let button = [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
-            .into_iter()
-            .find(|button| {
-                host.mouse
+        let buttons = &host.mouse.mouse_buttons;
+        let button = [
+            (MouseButton::Left, buttons.left),
+            (MouseButton::Middle, buttons.middle),
+            (MouseButton::Right, buttons.right),
+        ]
+        .into_iter()
+        .find_map(|(button, held)| {
+            (held
+                && host
+                    .mouse
                     .reported_presses
-                    .get(button)
-                    .is_some_and(|(id, _)| Some(*id) == host.input.active_tab)
-            })
-            .and_then(terminal_mouse_button)
-            .unwrap_or(TermMouseButton::None);
+                    .get(&button)
+                    .is_some_and(|(id, _)| Some(*id) == host.input.active_tab))
+            .then_some(button)
+        })
+        .and_then(terminal_mouse_button)
+        .unwrap_or(TermMouseButton::None);
         let mods = mouse_modifiers(&host.keyboard);
         let Some(target) = active_input_target(&mut host.input) else {
             return;
@@ -1147,7 +1155,7 @@ pub(crate) fn handle_mouse_wheel(
         }
         return;
     }
-    if owner.is_some() {
+    if owner.is_some() || is_in_tab_bar(&host.mouse, &host.render) {
         return;
     }
     close_gutter_popup(&host.render, &mut host.input);
@@ -1550,10 +1558,17 @@ pub(crate) fn app_mouse_report_position_at(
     {
         return None;
     }
-    drop(terminal);
-    let pos = mouse_report_position_at(host, x, y);
-    let target = active_input_target(&mut host.input)?;
-    let terminal = target.terminal.lock();
+    let pos = mouse_report_position_from_pixels(
+        x as u32,
+        y as u32,
+        cell_w,
+        cell_h,
+        gutter_w,
+        viewport.cols,
+        viewport.rows,
+        0,
+        host.metrics.window_size.1,
+    );
     app_mouse_report_position_for_terminal(&terminal, pos, cell_h)
 }
 

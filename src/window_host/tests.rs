@@ -163,7 +163,7 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     let (mut host, _) = headless_host();
     let id = TabId(1);
     let mut terminal = TestTerm::new_80x24();
-    terminal.process(b"\x1b[?1003h\x1b[?1006h");
+    terminal.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     let (endpoint, _pty, mut reader) =
         test_pty(id, terminal.inner, "stty raw -echo; printf ready; exec cat");
     let timeout = Duration::from_secs(5);
@@ -194,7 +194,7 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
         .write(b"!")
         .unwrap();
     let reported = read_pty_until(&mut reader, b"!", timeout);
-    assert!(reported.starts_with(b"\x1b[<64;"), "{reported:?}");
+    assert_eq!(reported, b"\x1b[<65;3;1M!");
 }
 
 #[cfg(unix)]

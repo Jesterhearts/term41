@@ -1610,6 +1610,8 @@ impl RenderHost {
 #[cfg(all(test, unix))]
 #[test]
 fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
+    use std::time::Duration;
+
     use terminal41::test_support::TestTerm;
 
     use crate::app::AppEvent;

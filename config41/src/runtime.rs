@@ -266,7 +266,7 @@ fn watch_config_events(
                 paths
                     .config_target
                     .as_ref()
-                    .is_some_and(|file| file.starts_with(path))
+                    .is_some_and(|file| file != path && file.starts_with(path))
             });
         if touches_link || touches_target_parent {
             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
@@ -288,7 +288,7 @@ fn watch_config_events(
                     .iter()
                     .any(|file| file != path && file.starts_with(path))
             });
-        if completion_parent_changed {
+        if touches_target_parent || completion_parent_changed {
             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
             pending_config = true;
             deadline = Some(Instant::now() + DEBOUNCE);
