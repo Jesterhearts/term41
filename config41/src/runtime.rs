@@ -425,6 +425,53 @@ impl WatchPaths {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn reloads_when_the_external_target_of_a_dangling_config_link_is_created() {
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "term41-dangling-config-{}-{stamp}",
+            std::process::id()
+        ));
+        let base = root.join("config");
+        let external = root.join("external");
+        let path = base.join("config.toml");
+        let target = external.join("missing/config.toml");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let current = Mutex::new(Some(Config::default()));
+        std::thread::scope(|scope| {
+            let (sender, events) = mpsc::channel();
+            let keep_events_open = std::sync::Arc::new(sender);
+            let event_sender = std::sync::Arc::downgrade(&keep_events_open);
+            let mut watcher = watch_config_dir(&base, move |event| {
+                if let Some(sender) = event_sender.upgrade() {
+                    let _ = sender.send(event);
+                }
+            })
+            .unwrap();
+            let mut paths = WatchPaths::default();
+            paths.refresh(&mut watcher, &path, current.lock().as_ref());
+            assert!(
+                paths
+                    .external_dirs
+                    .contains(&external.canonicalize().unwrap())
+            );
+            let (changed, changes) = mpsc::channel();
+            scope.spawn(|| {
+                watch_config_events(watcher, events, &path, &current, paths, move || {
+                    let _ = changed.send(());
+                });
+            });
+            std::fs::create_dir(target.parent().unwrap()).unwrap();
+            std::fs::write(target, "font_size = 33").unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 33.0);
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn reloads_config_created_after_startup_without_a_config_directory() {
         use std::thread;

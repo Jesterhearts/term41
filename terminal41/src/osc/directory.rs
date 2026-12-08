@@ -102,11 +102,11 @@ fn normalize_file_uri_path(
         } else {
             path
         };
-        return if _local_uri {
+        if _local_uri {
             Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
         } else {
             Some(PathBuf::from(std::str::from_utf8(path).ok()?))
-        };
+        }
     }
 
     #[cfg(not(unix))]

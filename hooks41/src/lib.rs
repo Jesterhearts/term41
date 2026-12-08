@@ -1351,6 +1351,11 @@ __term41_precmd
             $line = PSConsoleHostReadLine
             if ($line -cne 'echo sample') {{ throw 'Hook changed the input line' }}
             [Console]::Write((prompt))
+            $line = PSConsoleHostReadLine
+            $ErrorActionPreference = 'SilentlyContinue'
+            $global:LASTEXITCODE = 0
+            Get-Item -LiteralPath 'term41-path-that-does-not-exist'
+            [Console]::Write((prompt))
             "#
         );
         let output = std::process::Command::new("pwsh")
@@ -1367,7 +1372,10 @@ __term41_precmd
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains("test prompt> \x1b]133;B\x07"));
-        assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0", "A", "B"]);
+        assert_eq!(
+            osc133_markers(&stdout),
+            ["A", "B", "C", "D;0", "A", "B", "C", "D;1", "A", "B"]
+        );
         assert!(stdout.split('\x07').any(|part| {
             part.contains("\x1b]7;file://localhost") && part.ends_with("/hooks41")
         }));

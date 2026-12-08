@@ -2101,3 +2101,25 @@ mod process_tests {
         assert!(!any_marks, "ED 2 must drop marks on visible rows");
     }
 }
+#[cfg(unix)]
+#[test]
+fn local_file_uri_preserves_a_non_utf8_directory() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.inner.set_shell_prompt_token(Some("directory-token"));
+    term.process(
+        b"\x1b]7;file://localhost/old\x07\x1b]133;A\x07\x1b]133;B;term41=directory-token\x07",
+    );
+    term.process(
+        b"\x1b]7;file://localhost/work/%FF\x07\x1b]133;A\x07\x1b]133;B;term41=directory-token\x07",
+    );
+    assert_eq!(
+        term.inner
+            .local_reported_directory()
+            .unwrap()
+            .as_os_str()
+            .as_bytes(),
+        b"/work/\xff"
+    );
+}

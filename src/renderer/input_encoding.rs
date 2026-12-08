@@ -1360,6 +1360,32 @@ mod kitty_encode_tests {
     }
 
     #[test]
+    fn advertised_f3_matches_legacy_key_encoding() {
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process(b"\x1bP+q6b6633\x1b\\");
+        let output = terminal.take_pending_output();
+        let value = output
+            .strip_prefix(b"\x1bP1+r6b6633=")
+            .unwrap()
+            .strip_suffix(b"\x1b\\")
+            .unwrap();
+        let encoded = legacy_encode_named(
+            NamedKey::F3,
+            KeyLocation::Standard,
+            ModifiersState::empty(),
+            false,
+            false,
+            C1Mode::SevenBit,
+        )
+        .unwrap();
+        let hex = encoded
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(value.eq_ignore_ascii_case(hex.as_bytes()));
+    }
+
+    #[test]
     fn legacy_modified_direct_keys_follow_kitty_compatibility_table() {
         assert_eq!(
             legacy_encode_named(

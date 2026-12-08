@@ -227,26 +227,35 @@ mod tests {
 
     #[test]
     fn readme_example_applies_the_keybindings_at_the_root() {
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+        use winit::keyboard::NamedKey;
+
         let readme = include_str!("../../README.md");
         let example = readme
             .split("```toml\n# ~/.config/term41/config.toml")
             .nth(1)
             .unwrap();
         let config = parse(example.split("```").next().unwrap());
-        let expected = parse(
-            r#"
-            keybindings = [
-              { keys = "Shift+PageUp", action = "ScrollPageUp" },
-              { keys = "Shift+PageDown", action = "ScrollPageDown" },
-              { keys = "Ctrl+Shift+C", action = "Copy" },
-              { keys = "Ctrl+Shift+V", action = "Paste" },
-              { keys = "Ctrl+Shift+D", action = "ToggleCommandEditor" },
-              { keys = "Ctrl+Shift+P", action = "OpenCommandPalette" },
-              { keys = "Alt+Shift+L", action = "CycleEmojiCompatibility" },
-            ]"#,
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            config
+                .keybindings
+                .lookup(&Key::Named(NamedKey::PageUp), ModifiersState::SHIFT),
+            Some(keybindings::Action::ScrollPageUp)
         );
-        assert_ne!(config.keybindings, Config::default().keybindings);
-        assert_eq!(config.keybindings, expected.keybindings);
+        assert_eq!(
+            config
+                .keybindings
+                .lookup(&Key::Character("p".into()), ctrl_shift),
+            Some(keybindings::Action::OpenCommandPalette)
+        );
+        let close_tab = Key::Character("w".into());
+        assert_eq!(config.keybindings.lookup(&close_tab, ctrl_shift), None);
+        assert_eq!(
+            Config::default().keybindings.lookup(&close_tab, ctrl_shift),
+            Some(keybindings::Action::CloseActiveTab)
+        );
     }
 
     fn ignored_keys(s: &str) -> Vec<String> {

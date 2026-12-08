@@ -82,6 +82,7 @@ struct PathCompletionWord {
     start: usize,
     raw: String,
     decoded: String,
+    raw_dir_end: usize,
     quote: Option<char>,
     escape_character: char,
     syntax: PathCompletionSyntax,
@@ -194,10 +195,12 @@ fn current_path_completion_word(
         if has_unescaped_char(inner, escape, |ch| ch == quote) {
             return None;
         }
+        let (decoded, raw_dir_end) = decode_path_spelling(inner, escape, Some(quote), syntax)?;
         return Some(PathCompletionWord {
             start: start + quote_len,
             raw: inner.to_owned(),
-            decoded: inner.to_owned(),
+            decoded,
+            raw_dir_end,
             quote: Some(quote),
             escape_character,
             syntax,
@@ -208,13 +211,12 @@ fn current_path_completion_word(
     if has_unescaped_char(raw, escape, |ch| matches!(ch, '\'' | '"')) {
         return None;
     }
+    let (decoded, raw_dir_end) = decode_path_spelling(raw, escape, None, syntax)?;
     Some(PathCompletionWord {
         start,
         raw: raw.to_owned(),
-        decoded: match syntax {
-            PathCompletionSyntax::ShellEscapes => decode_unquoted_path_word(raw, escape_character),
-            PathCompletionSyntax::Nushell => raw.to_owned(),
-        },
+        decoded,
+        raw_dir_end,
         quote: None,
         escape_character,
         syntax,
@@ -237,28 +239,38 @@ fn has_unescaped_char(
     false
 }
 
-fn decode_unquoted_path_word(
+fn decode_path_spelling(
     raw: &str,
-    escape_character: char,
-) -> String {
+    escape: Option<char>,
+    quote: Option<char>,
+    syntax: PathCompletionSyntax,
+) -> Option<(String, usize)> {
     let mut out = String::new();
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != escape_character {
-            out.push(ch);
-            continue;
+    let mut raw_dir_end = 0;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((mut offset, mut ch)) = chars.next() {
+        if Some(ch) == escape {
+            let &(_, next) = chars.peek()?;
+            let escapes_next = match (syntax, quote, ch) {
+                (PathCompletionSyntax::Nushell, Some('"'), _) => matches!(next, '\\' | '"'),
+                (_, Some('"'), '\\') => {
+                    next == '\n' || double_quoted_path_char_needs_escape(next, ch)
+                }
+                _ => true,
+            };
+            if escapes_next {
+                (offset, ch) = chars.next()?;
+                if ch == '\n' {
+                    continue;
+                }
+            }
         }
-
-        let Some(&next) = chars.peek() else {
-            out.push(escape_character);
-            break;
-        };
-        chars.next();
-        if next != '\n' {
-            out.push(next);
+        if is_path_separator(ch) {
+            raw_dir_end = offset + ch.len_utf8();
         }
+        out.push(ch);
     }
-    out
+    Some((out, raw_dir_end))
 }
 
 pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
@@ -307,14 +319,11 @@ fn path_completion_request(
         return None;
     }
     let (decoded_dir, entry_prefix) = split_path_completion_word(&word.decoded);
-    let raw_dir = if decoded_dir.is_empty() {
-        ""
-    } else {
-        raw_path_directory(word)
-    };
+    let raw_dir = &word.raw[..word.raw_dir_end];
     let expand_tilde = word.quote.is_none()
-        && (raw_dir.starts_with("~/")
-            || (cfg!(windows) || word.escape_character == '`') && raw_dir.starts_with("~\\"));
+        && raw_dir
+            .strip_prefix('~')
+            .is_some_and(|rest| rest.starts_with(is_path_separator));
     let directory = path_completion_directory(current_dir, decoded_dir, expand_tilde, home)?;
     let typed_entry_prefix = word.raw[raw_dir.len()..].to_owned();
     if word.quote.is_none() && raw_dir.is_empty() && typed_entry_prefix.starts_with('#') {
@@ -349,26 +358,6 @@ fn path_has_active_glob(word: &PathCompletionWord) -> bool {
     let escape =
         (word.syntax == PathCompletionSyntax::ShellEscapes).then_some(word.escape_character);
     has_unescaped_char(&word.raw, escape, is_glob_char)
-}
-
-fn raw_path_directory(word: &PathCompletionWord) -> &str {
-    if word.quote.is_some() || word.syntax == PathCompletionSyntax::Nushell {
-        return split_path_completion_word(&word.raw).0;
-    }
-    let mut chars = word.raw.char_indices().peekable();
-    let mut end = 0;
-    while let Some((mut idx, mut ch)) = chars.next() {
-        if ch == word.escape_character
-            && let Some((escaped_idx, escaped)) = chars.next()
-        {
-            idx = escaped_idx;
-            ch = escaped;
-        }
-        if is_path_separator(ch) {
-            end = idx + ch.len_utf8();
-        }
-    }
-    &word.raw[..end]
 }
 
 fn split_path_completion_word(word: &str) -> (&str, &str) {

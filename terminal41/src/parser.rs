@@ -971,6 +971,17 @@ mod integration_tests {
     }
 
     #[test]
+    fn designated_graphics_set_resolves_unchanged_positions_in_gr() {
+        let mut term = TestTerm::new(20, 3, 0, 16, 8);
+        term.process(b"\x1b%@\x1b)0\x0e\x1b~Aq\xc1\xf1\x1b%G");
+        term.process("\u{00c1}".as_bytes());
+        assert_eq!(
+            term.visible_row(0).cells[..5].concat(),
+            "A\u{2500}A\u{2500}\u{00c1}"
+        );
+    }
+
+    #[test]
     fn da1_with_zero_param_also_replies() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[0c");
