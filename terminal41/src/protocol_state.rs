@@ -37,6 +37,7 @@ pub struct TerminalProtocolState {
 #[derive(Debug, Default)]
 pub struct TerminalImageState {
     pub(crate) next_image_id: u64,
+    pub(crate) screen_epoch: u64,
     /// Kitty graphics protocol image store. Images transmitted via `a=t`
     /// live here until placed or deleted.
     pub kitty_images: image41::kitty::KittyImageStore,

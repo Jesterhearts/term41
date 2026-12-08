@@ -58,7 +58,7 @@ pub(super) fn rendered_row_ref(
     screen.grid.rows.get(local)
 }
 
-fn rendered_selection_point(
+pub(crate) fn rendered_selection_point(
     screen: &Screen,
     rendered_row: u64,
     col: u32,

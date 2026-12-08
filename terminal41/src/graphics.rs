@@ -112,6 +112,7 @@ pub(crate) fn handle_kitty_graphics(
         None
     };
     let terminal = access.terminal();
+    let screen_epoch = terminal.images.screen_epoch;
     let store = &mut terminal.images.kitty_images;
     let chunked = &mut terminal.images.kitty_chunked;
     let next_image_id = &mut terminal.images.next_image_id;
@@ -158,6 +159,7 @@ pub(crate) fn handle_kitty_graphics(
             file_requests,
             file_permission,
             palette,
+            screen_epoch,
         ),
         b't' => handle_kitty_transmit(
             &cmd,
@@ -214,19 +216,7 @@ pub(crate) fn handle_kitty_graphics(
     for request in auto_approved {
         let decoded = access.without_lock(|| decode_kitty_file_request(&request));
         let terminal = access.terminal();
-        apply_decoded_kitty_file_request(
-            request,
-            decoded,
-            &mut terminal.images.kitty_images,
-            &mut terminal.active,
-            &mut terminal.stash,
-            &terminal.viewport,
-            &terminal.palette,
-            &mut terminal.images.next_image_id,
-            terminal.cell_height,
-            terminal.cell_width,
-            pending_output,
-        );
+        apply_decoded_kitty_file_request(terminal, request, decoded, pending_output);
     }
 }
 
@@ -294,7 +284,30 @@ enum KittyFileAction {
         target: Option<image41::kitty::KittyFrameIdentity>,
         base: Option<image41::kitty::KittyFrameIdentity>,
     },
-    TransmitDisplay,
+    TransmitDisplay(KittyDisplayTarget),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KittyDisplayTarget {
+    screen_epoch: u64,
+    document_base: u64,
+    grid_size: (u32, u32),
+    anchor: (usize, u32, bool),
+}
+
+fn display_target(
+    screen_epoch: u64,
+    cmd: &image41::kitty::KittyCommand,
+    screen: &Screen,
+    viewport: &Viewport,
+    store: &image41::kitty::KittyImageStore,
+) -> Result<KittyDisplayTarget, &'static str> {
+    Ok(KittyDisplayTarget {
+        screen_epoch,
+        document_base: screen::active_block_document_base(screen),
+        grid_size: (viewport.cols, viewport.rows),
+        anchor: placement_anchor(cmd, screen, viewport, store)?,
+    })
 }
 
 fn make_file_request(
@@ -349,7 +362,9 @@ fn handle_file_request(
 }
 
 fn unsupported_transmission(cmd: &image41::kitty::KittyCommand) -> Option<&'static str> {
-    if cmd.transmission == b's' {
+    if cmd.transmission == b's'
+        || cmd.transmission == b't' && !image41::kitty::TEMPORARY_FILE_TRANSMISSION_SUPPORTED
+    {
         Some("ENOTSUP")
     } else {
         None
@@ -419,18 +434,18 @@ fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::Deco
 }
 
 pub(crate) fn apply_decoded_kitty_file_request(
+    terminal: &mut crate::Terminal,
     request: KittyFileRequest,
     decoded: Option<image41::DecodedImage>,
-    store: &mut image41::kitty::KittyImageStore,
-    screen: &mut Screen,
-    stash: &mut Screen,
-    viewport: &Viewport,
-    palette: &ColorPalette,
-    next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
     pending_output: &mut Vec<u8>,
 ) {
+    let screen = &mut terminal.active;
+    let stash = &mut terminal.stash;
+    let viewport = &terminal.viewport;
+    let palette = &terminal.palette;
+    let store = &mut terminal.images.kitty_images;
+    let next_image_id = &mut terminal.images.next_image_id;
+    let (cell_width, cell_height) = (terminal.cell_width, terminal.cell_height);
     let cmd = request.cmd;
     match (request.action, decoded) {
         (
@@ -514,21 +529,21 @@ pub(crate) fn apply_decoded_kitty_file_request(
             let id = store.resolve_transmission_id(&cmd);
             send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
         }
-        (KittyFileAction::TransmitDisplay, Some(image)) => {
-            let (row, col, move_cursor) = match placement_anchor(&cmd, screen, viewport, store) {
-                Ok(anchor) => anchor,
-                Err(message) => {
-                    send_kitty_response(
-                        &cmd,
-                        response_image_id(&cmd),
-                        false,
-                        message,
-                        request.c1_mode,
-                        pending_output,
-                    );
-                    return;
-                }
-            };
+        (KittyFileAction::TransmitDisplay(target), Some(image)) => {
+            if display_target(terminal.images.screen_epoch, &cmd, screen, viewport, store).as_ref()
+                != Ok(&target)
+            {
+                send_kitty_response(
+                    &cmd,
+                    response_image_id(&cmd),
+                    false,
+                    "ENOENT",
+                    request.c1_mode,
+                    pending_output,
+                );
+                return;
+            }
+            let (row, col, move_cursor) = target.anchor;
             let id = store.resolve_transmission_id(&cmd);
             if let Err(message) = store_kitty_image(
                 store,
@@ -586,7 +601,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 }
             }
         }
-        (KittyFileAction::TransmitDisplay, None) => {
+        (KittyFileAction::TransmitDisplay(_), None) => {
             let id = store.resolve_transmission_id(&cmd);
             send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
         }
@@ -1003,7 +1018,7 @@ fn send_kitty_feature_reply(
             if matches!(cmd.format, 24 | 100) {
                 let _ = write!(options, ",f={}", cmd.format);
             }
-            if matches!(cmd.transmission, b't' | b'f') {
+            if matches!(cmd.transmission, b't' | b'f') && unsupported_transmission(cmd).is_none() {
                 let _ = write!(options, ",t={}", char::from(cmd.transmission));
             }
             if cmd.compression == b'z' {
@@ -1173,6 +1188,7 @@ fn handle_kitty_transmit_display(
     file_requests: &mut Vec<KittyFileRequest>,
     file_permission: PermissionPolicy,
     palette: &ColorPalette,
+    screen_epoch: u64,
 ) {
     if command_has_conflicting_ids(cmd) {
         send_kitty_response(
@@ -1196,9 +1212,14 @@ fn handle_kitty_transmit_display(
         );
         return;
     }
-    match placement_anchor(cmd, screen, viewport, store)
-        .and_then(|_| make_file_request(cmd, KittyFileAction::TransmitDisplay, c1_mode, limits))
-    {
+    match display_target(screen_epoch, cmd, screen, viewport, store).and_then(|target| {
+        make_file_request(
+            cmd,
+            KittyFileAction::TransmitDisplay(target),
+            c1_mode,
+            limits,
+        )
+    }) {
         Ok(Some(request)) => {
             handle_file_request(request, file_permission, pending_output, file_requests);
             return;
@@ -1770,6 +1791,38 @@ mod tests {
         format!("\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;{encoded_path}\x1b\\").into_bytes()
     }
 
+    #[test]
+    fn deferred_file_display_does_not_reach_the_next_screen() {
+        let payload = write_temp_payload("stale-screen", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(payload.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        term.process(b"prompt\x1b[?1049h");
+        term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
+        let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+        term.process(b"\x1b[?1049l");
+        let before = term.active.cursor;
+        let effects = crate::apply::apply_prepared_kitty_file(&mut term.inner, file);
+        assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
+        assert!(term.active.images.is_empty());
+        assert_eq!(
+            (term.active.cursor.row, term.active.cursor.col),
+            (before.row, before.col)
+        );
+        std::fs::remove_file(payload).unwrap();
+    }
+
+    #[test]
+    fn hard_reset_discards_the_previous_kitty_upload() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=41,m=1;/wAA\x1b\\\x1bc");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=42;AP8A/w==\x1b\\");
+        let store = term.inner.kitty_images();
+        assert!(store.get(41).is_none());
+        assert_eq!(
+            store.get(42).unwrap().frames[0].pixels.as_slice(),
+            &[0, 255, 0, 255]
+        );
+    }
     fn kitty_virtual_rgba(
         image_id: u32,
         rgba: &[u8],

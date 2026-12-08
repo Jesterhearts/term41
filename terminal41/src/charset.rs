@@ -340,7 +340,14 @@ pub fn translate_gr_byte(
     if !(0xA0..=0xFF).contains(&byte) {
         return None;
     }
-    translate_ascii_byte(byte - 0x80, charset, nrc_mode, upss)
+    let position = byte - 0x80;
+    translate_ascii_byte(position, charset, nrc_mode, upss).or_else(|| match charset {
+        CharacterSet::Ascii
+        | CharacterSet::DecSpecialGraphics
+        | CharacterSet::DecTechnical
+        | CharacterSet::NationalReplacement(_) => Some(single_char(char::from(position))),
+        _ => None,
+    })
 }
 
 pub fn parse_upss_assignment(

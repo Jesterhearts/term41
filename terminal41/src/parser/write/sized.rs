@@ -207,6 +207,12 @@ impl SizedWriter<'_> {
         let col = screen.cursor.col as usize;
         let columns = col..col + width;
         if self.insert_mode {
+            let end_col = if (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col)
+            {
+                screen.right_margin + 1
+            } else {
+                view.cols
+            };
             for offset in 0..height {
                 let mut cursor = screen.cursor;
                 cursor.row += offset;
@@ -216,6 +222,7 @@ impl SizedWriter<'_> {
                     &view,
                     &mut screen.images,
                     width as u16,
+                    end_col,
                 );
             }
         }

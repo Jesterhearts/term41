@@ -202,7 +202,7 @@ mod tests {
             b"\x1b[48;24;80;432;720t"
         );
         let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
-        assert_eq!(effects.host_bytes, b"\x1b[20;5R");
+        assert_eq!(effects.host_bytes, b"\x1b[17;5R");
 
         resize_tab_to_grid(&tab, 100, 30, &fonts);
         assert_eq!(

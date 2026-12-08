@@ -231,6 +231,7 @@ pub(crate) fn apply(
     };
     let terminal = access.terminal();
     if terminal.on_alt_screen != was_on_alt_screen {
+        terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
         terminal.selection = None;
         terminal.shell_prompt_trust.authenticated = false;
     }
@@ -371,16 +372,9 @@ pub fn apply_prepared_kitty_file(
     let popped_before = terminal.active.grid.total_popped;
     let mut effects = TerminalEffects::default();
     graphics::apply_decoded_kitty_file_request(
+        terminal,
         file.request,
         file.image,
-        &mut terminal.images.kitty_images,
-        &mut terminal.active,
-        &mut terminal.stash,
-        &terminal.viewport,
-        &terminal.palette,
-        &mut terminal.images.next_image_id,
-        terminal.cell_height,
-        terminal.cell_width,
         &mut effects.host_bytes,
     );
     terminal.track_scroll(popped_before);

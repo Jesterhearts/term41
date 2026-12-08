@@ -49,6 +49,17 @@ fn cursor_report_position(
     viewport: &Viewport,
     on_alt_screen: bool,
 ) -> (u32, u32) {
+    if screen.origin_mode {
+        return (
+            screen.cursor.row.saturating_sub(screen.scroll_top) + 1,
+            screen
+                .cursor
+                .col
+                .min(screen.right_margin)
+                .saturating_sub(screen.left_margin)
+                + 1,
+        );
+    }
     let row = screen::cursor_report_row(screen, viewport, on_alt_screen);
     let col = screen
         .cursor
@@ -492,7 +503,7 @@ fn apply_main_csi(
             conformance::write_csi(
                 pending_output,
                 modes.c1_mode,
-                format_args!("?{level};7{udk_feature};21;22;28;29{macro_feature}c"),
+                format_args!("?{level};4;7{udk_feature};21;22;28;29{macro_feature}c"),
             );
         }
         MainCsiAction::DeviceStatusReport { selector } => {
@@ -769,6 +780,9 @@ fn apply_main_csi(
             }
         }
         MainCsiAction::DeleteChars { count } => {
+            if !(screen.left_margin..=screen.right_margin).contains(&screen.cursor.col) {
+                return;
+            }
             screen::ensure_cursor_row_exists(screen, &viewport);
             grid::delete_chars(
                 &mut screen.grid,
@@ -776,9 +790,13 @@ fn apply_main_csi(
                 &viewport,
                 &mut screen.images,
                 count.max(1),
+                screen.right_margin + 1,
             );
         }
         MainCsiAction::InsertChars { count } => {
+            if !(screen.left_margin..=screen.right_margin).contains(&screen.cursor.col) {
+                return;
+            }
             screen::ensure_cursor_row_exists(screen, &viewport);
             grid::shift_chars(
                 &mut screen.grid,
@@ -786,6 +804,7 @@ fn apply_main_csi(
                 &viewport,
                 &mut screen.images,
                 count.max(1),
+                screen.right_margin + 1,
             );
         }
         MainCsiAction::EraseChars { count } => {
@@ -800,7 +819,18 @@ fn apply_main_csi(
         }
         MainCsiAction::ScrollUp { count } => {
             let n = u32::from(count.max(1)).min(screen.scroll_bottom - screen.scroll_top + 1);
-            if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
+            if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
+                grid::scroll_up_in_rect(
+                    &mut screen.grid,
+                    &viewport,
+                    &mut screen.images,
+                    screen.scroll_top,
+                    screen.scroll_bottom,
+                    screen.left_margin,
+                    screen.right_margin,
+                    n,
+                );
+            } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
                 screen::scroll_full_viewport_up(screen, &viewport, n);
             } else if screen::page_can_scroll_down(screen, &viewport) {
                 screen::scroll_page_down(screen, &viewport, n);
@@ -817,18 +847,35 @@ fn apply_main_csi(
             }
         }
         MainCsiAction::ScrollDown { count } => {
-            grid::scroll_down_in_region(
-                &mut screen.grid,
-                &viewport,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                count.max(1) as u32,
-            );
+            let n = u32::from(count.max(1));
+            if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
+                grid::scroll_down_in_rect(
+                    &mut screen.grid,
+                    &viewport,
+                    &mut screen.images,
+                    screen.scroll_top,
+                    screen.scroll_bottom,
+                    screen.left_margin,
+                    screen.right_margin,
+                    n,
+                );
+            } else {
+                grid::scroll_down_in_region(
+                    &mut screen.grid,
+                    &viewport,
+                    &mut screen.images,
+                    screen.scroll_top,
+                    screen.scroll_bottom,
+                    n,
+                );
+            }
         }
         MainCsiAction::SetScrollRegion { top, bottom } => {
             let top = top.max(1) as u32 - 1;
-            let bottom = bottom.unwrap_or(viewport.rows as u16).max(1) as u32 - 1;
+            let bottom = bottom
+                .filter(|&bottom| bottom != 0)
+                .map_or(viewport.rows, u32::from)
+                - 1;
             screen.scroll_top = top.min(viewport.rows - 1);
             screen.scroll_bottom = bottom.min(viewport.rows - 1).max(screen.scroll_top);
             screen.cursor.row = if screen.origin_mode {

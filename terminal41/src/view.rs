@@ -307,6 +307,28 @@ pub fn hyperlink_at<'a>(
     hyperlink_in_row(row, hyperlinks, screen_col)
 }
 
+/// Resolve a link in the rendered document, including completed command output.
+pub fn rendered_hyperlink_at<'a>(
+    screen: &Screen,
+    viewport: &Viewport,
+    hyperlinks: &'a HyperlinkRegistry,
+    on_alt_screen: bool,
+    viewport_row: u32,
+    col: u32,
+) -> Option<&'a str> {
+    if col >= viewport.cols {
+        return None;
+    }
+    let row = selection::rendered_document_row_at_viewport_row(
+        screen,
+        viewport,
+        on_alt_screen,
+        viewport_row,
+    )?;
+    let (point, row) = selection::rendered_selection_point(screen, row, col)?;
+    hyperlinks.get(row.links.get(point.col as usize).copied().flatten()?)
+}
+
 /// Find the hyperlink under a displayed column in a known row.
 pub fn hyperlink_in_row<'a>(
     row: &Row,

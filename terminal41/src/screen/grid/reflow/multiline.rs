@@ -11,7 +11,7 @@ use super::move_markers_in_copied_range;
 pub(super) fn reflow(
     grid: &mut Grid,
     width: u32,
-    cursor: &mut Option<Position>,
+    positions: &mut [Position],
 ) {
     let mut source = std::mem::take(&mut grid.rows);
     let source = source.make_contiguous();
@@ -24,8 +24,7 @@ pub(super) fn reflow(
         text_end: 0,
     };
     let mut continued = true;
-    let source_cursor = *cursor;
-    let mut mapped = None;
+    let mut mapped = vec![None; positions.len()];
 
     for index in 0..source.len() {
         let (row, below) = source[index..].split_first_mut().unwrap();
@@ -38,31 +37,24 @@ pub(super) fn reflow(
             }
         }
         continued = row.wrapped;
-        let cursor = source_cursor.and_then(|p| {
-            Some(Position {
-                row: p.row.checked_sub(index)?,
-                col: p.col,
-            })
-        });
-        if let Some(position) = reflow_row(row, below, &mut dest, cursor)
-            && (mapped.is_none() || cursor.is_some_and(|p| p.row != 0))
-        {
-            mapped = Some(position);
-        }
+        reflow_row(row, below, &mut dest, index, positions, &mut mapped);
     }
-    *cursor = mapped.or(source_cursor);
+    for (original, mapped) in positions.iter_mut().zip(mapped) {
+        *original = mapped.unwrap_or(*original);
+    }
 }
 
 fn reflow_row(
     source: &mut Row,
     below: &[Row],
     dest: &mut Destination<'_>,
-    cursor: Option<Position>,
-) -> Option<Position> {
+    source_row: usize,
+    positions: &[Position],
+    mapped: &mut [Option<Position>],
+) {
     let limit = source_text_end(source);
     let mut col = 0;
     let mut first = None;
-    let mut mapped = None;
     while col < limit {
         let slice = source.sized_text_at(col);
         let (end, height) = if let Some(slice) = slice {
@@ -80,11 +72,16 @@ fn reflow_row(
         let width = (end - col).min(dest.width as usize);
         dest.fit(width);
         first.get_or_insert(dest.row);
-        if let Some(p) = cursor.filter(|p| p.row < height && (col..end).contains(&p.col)) {
-            mapped = Some(Position {
-                row: dest.row + p.row,
-                col: dest.col + (p.col - col).min(width - 1),
-            });
+        for (p, mapped) in positions.iter().zip(mapped.iter_mut()) {
+            if (source_row..source_row + height).contains(&p.row)
+                && (col..end).contains(&p.col)
+                && (mapped.is_none() || p.row != source_row)
+            {
+                *mapped = Some(Position {
+                    row: dest.row + p.row - source_row,
+                    col: dest.col + (p.col - col).min(width - 1),
+                });
+            }
         }
         dest.copy_block(source, &below[..height - 1], col..col + width);
         move_markers_in_copied_range(
@@ -116,12 +113,14 @@ fn reflow_row(
         end.output_start = true;
         end.output_start_col = Some(dest.col as u32);
     }
-    mapped.or_else(|| {
-        cursor.filter(|p| p.row == 0).map(|p| Position {
-            row: dest.row,
-            col: dest.col + p.col.saturating_sub(limit),
-        })
-    })
+    for (p, mapped) in positions.iter().zip(mapped) {
+        if p.row == source_row {
+            mapped.get_or_insert(Position {
+                row: dest.row,
+                col: dest.col + p.col.saturating_sub(limit),
+            });
+        }
+    }
 }
 
 fn source_text_end(row: &Row) -> usize {

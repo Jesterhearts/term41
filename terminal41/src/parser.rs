@@ -967,14 +967,14 @@ mod integration_tests {
     fn da1_reports_lower_conformance_by_default() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?63;7;21;22;28;29c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?63;4;7;21;22;28;29c");
     }
 
     #[test]
     fn da1_with_zero_param_also_replies() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[0c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?63;7;21;22;28;29c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?63;4;7;21;22;28;29c");
     }
 
     #[test]
@@ -992,7 +992,7 @@ mod integration_tests {
         assert_eq!(term.modes.c1_mode, crate::C1Mode::SevenBit);
         assert!(term.modes.focus_reporting);
         term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?61;7;21;22;28;29c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?61;4;7;21;22;28;29c");
         let row_text: String = term
             .visible_row(0)
             .cells
@@ -1041,7 +1041,7 @@ mod integration_tests {
             },
         );
         term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?64;7;8;21;22;28;29c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?64;4;7;8;21;22;28;29c");
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub use rendered::extend_document_selection;
 pub use rendered::extend_rendered_selection;
 pub use rendered::is_rendered_cell_selected;
 pub use rendered::rendered_document_row_at_viewport_row;
+pub(crate) use rendered::rendered_selection_point;
 pub use rendered::start_document_selection;
 pub use rendered::start_rendered_selection;
 pub use search::close_search;

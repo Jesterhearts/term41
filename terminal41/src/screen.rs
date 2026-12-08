@@ -14,9 +14,9 @@ use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
 use crate::image::PlacedImage;
-use crate::image::anchor_images;
 use crate::image::clear_in_range;
-use crate::image::restore_images;
+use crate::image::restore_image_positions;
+use crate::image::track_image_positions;
 use crate::mode;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
@@ -1165,7 +1165,11 @@ pub(super) fn restore_cursor_slot(
     match screen.saved_cursor {
         Some(saved) => {
             screen.cursor.row = saved.cursor.row.min(viewport.rows.saturating_sub(1));
-            screen.cursor.col = saved.cursor.col.min(viewport.cols.saturating_sub(1));
+            let row = screen.grid.rows.get(active_row_index(screen, viewport));
+            let cols = row.map_or(viewport.cols, |row| {
+                row.line_attr.display_cols(viewport.cols)
+            });
+            screen.cursor.col = insertion_column(saved.cursor.col, cols, row);
             screen.fg = saved.fg;
             screen.fg_index = saved.fg_index;
             screen.bg = saved.bg;
@@ -1422,6 +1426,10 @@ fn resize_page_grid(
         screen.cursor.col = screen.cursor.col.min(new_cols.saturating_sub(1));
     }
     screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
+    if let Some(saved) = &mut screen.saved_cursor {
+        saved.cursor.row = saved.cursor.row.min(new_rows.saturating_sub(1));
+        saved.cursor.col = saved.cursor.col.min(new_cols.saturating_sub(1));
+    }
     screen.offset = 0;
 }
 
@@ -1444,7 +1452,18 @@ fn resize_scrolling_grid(
     // alt-screen transitions can shrink the backing grid before a later
     // resize observes the new logical height.
     let cursor_abs = visible_start + clamped_cursor_row;
-    while grid.rows.len() > cursor_abs + 1 {
+    let saved = screen.saved_cursor.as_mut().map(|saved| &mut saved.cursor);
+    let saved_abs = saved.as_ref().map(|saved| {
+        visible_start + (saved.row as usize).min(effective_old_rows.saturating_sub(1))
+    });
+    let last_cursor_row = saved_abs.unwrap_or(cursor_abs).max(cursor_abs);
+    let last_image_row = images
+        .values()
+        .filter(|image| image.relative_to.is_none())
+        .map(|image| image.row)
+        .max();
+    let last_used_row = last_image_row.unwrap_or(0).max(last_cursor_row);
+    while grid.rows.len() > last_used_row + 1 {
         if grid
             .rows
             .back()
@@ -1455,56 +1474,51 @@ fn resize_scrolling_grid(
             break;
         }
     }
-    let visible_start = grid.rows.len().saturating_sub(effective_old_rows);
-    cursor.row = cursor_abs.saturating_sub(visible_start) as u32;
-
     let max_rows = new_rows as usize + grid.scrollback_limit as usize;
+    let mut positions = vec![grid::ReflowPosition {
+        row: cursor_abs,
+        col: cursor.col as usize,
+    }];
+    if let (Some(row), Some(saved)) = (saved_abs, &saved) {
+        positions.push(grid::ReflowPosition {
+            row,
+            col: saved.col as usize,
+        });
+    }
+    let popped_before = grid.total_popped;
 
     if new_cols != old_cols {
-        let anchors = anchor_images(&grid.rows, images);
-
-        let popped_before = grid.total_popped;
-        let (new_abs, new_col) =
-            self::grid::reflow_cursor(grid, new_cols, cursor_abs, cursor.col, max_rows);
+        let cursor_count = positions.len();
+        let ids = track_image_positions(images, &mut positions);
+        grid::reflow_rows(grid, new_cols, &mut positions, max_rows);
 
         while grid.rows.len() > max_rows {
             grid.pop_front_row();
         }
         let popped = grid.total_popped - popped_before;
-
-        restore_images(&grid.rows, &anchors, images);
-
-        let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
-        cursor.row = new_abs
-            .saturating_sub(popped + visible_start)
-            .min(new_rows as usize - 1) as u32;
-        let row = grid.rows.get(visible_start + cursor.row as usize);
-        let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
-        // Keep an insertion point at the right edge in pending-wrap state.
-        cursor.col = if new_col == cols && row.is_some_and(|row| row.content_len() >= cols) {
-            new_col
-        } else {
-            new_col.min(cols.saturating_sub(1))
-        };
+        restore_image_positions(grid, ids, &positions[cursor_count..], popped, images);
     } else {
-        let old_len = grid.rows.len();
-        let old_abs = grid.rows.len().saturating_sub(effective_old_rows) + cursor.row as usize;
-
         while grid.rows.len() > max_rows {
             grid.pop_front_row();
         }
-
-        let popped = old_len - grid.rows.len();
-
+        let popped = grid.total_popped - popped_before;
         if popped > 0 {
             crate::image::rebase_images_after_front_trim(images, popped);
         }
+    }
 
-        let new_abs = old_abs.saturating_sub(popped);
-        let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
-        cursor.row = new_abs
-            .saturating_sub(visible_start)
+    let popped = grid.total_popped - popped_before;
+    let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
+    for (cursor, position) in std::iter::once(cursor).chain(saved).zip(positions) {
+        cursor.row = position
+            .row
+            .saturating_sub(popped + visible_start)
             .min(new_rows as usize - 1) as u32;
+        if new_cols != old_cols {
+            let row = grid.rows.get(visible_start + cursor.row as usize);
+            let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
+            cursor.col = insertion_column(position.col as u32, cols, row);
+        }
     }
 
     if screen.offset != 0 {
@@ -1519,14 +1533,28 @@ fn resize_scrolling_grid(
     }
 }
 
+fn insertion_column(
+    col: u32,
+    cols: u32,
+    row: Option<&Row>,
+) -> u32 {
+    // A full row can retain its insertion point in pending-wrap state.
+    if col == cols && row.is_some_and(|row| row.content_len() >= cols) {
+        col
+    } else {
+        col.min(cols.saturating_sub(1))
+    }
+}
+
 fn reflow_command_blocks(
     blocks: &mut [CommandBlock],
     new_cols: u32,
 ) {
     for block in blocks {
-        let anchors = anchor_images(&block.grid.rows, &block.images);
-        self::grid::reflow(&mut block.grid, new_cols);
-        restore_images(&block.grid.rows, &anchors, &mut block.images);
+        let mut positions = Vec::new();
+        let ids = track_image_positions(&block.images, &mut positions);
+        grid::reflow_rows(&mut block.grid, new_cols, &mut positions, usize::MAX);
+        restore_image_positions(&block.grid, ids, &positions, 0, &mut block.images);
     }
 }
 
@@ -2460,6 +2488,53 @@ mod integration_tests {
         );
         assert_eq!(term.viewport.cols, 12);
         assert_eq!(term.viewport.rows, 5);
+
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"abcdef\x1b[?1049hALT");
+        term.resize(4, 3);
+        term.process(b"\x1b[?1049lX");
+        assert_eq!(visible_row_text(&term, 0), "abcd");
+        assert_eq!(visible_row_text(&term, 1), "efX ");
+    }
+
+    #[test]
+    fn character_edits_and_explicit_scroll_stay_inside_side_margins() {
+        for (edit, top, bottom) in [
+            (&b"\x1b[1;2H\x1b[P"[..], "ACD E", "12345"),
+            (&b"\x1b[1;4H\x1b[P"[..], "ABC E", "12345"),
+            (&b"\x1b[1;2H\x1b[@"[..], "A BCE", "12345"),
+            (&b"\x1b[1;4H\x1b[@"[..], "ABC E", "12345"),
+            (&b"\x1b[S"[..], "A234E", "1   5"),
+            (&b"\x1b[T"[..], "A   E", "1BCD5"),
+        ] {
+            let mut term = TestTerm::new(5, 2, 100, 16, 8);
+            term.process(b"ABCDE\x1b[2;1H12345\x1b[?69h\x1b[2;4s");
+            term.process(edit);
+            assert_eq!(visible_row_text(&term, 0), top);
+            assert_eq!(visible_row_text(&term, 1), bottom);
+        }
+    }
+
+    #[test]
+    fn omitted_scroll_bottom_keeps_the_rest_of_the_viewport_in_the_region() {
+        for margin in [&b"\x1b[3r"[..], b"\x1b[3;r", b"\x1b[3;0r"] {
+            let mut term = TestTerm::new(8, 5, 10, 16, 8);
+            term.process(b"outside");
+            term.process(margin);
+            term.process(b"\x1b[3;1Hthird\r\nfourth");
+            assert_eq!(visible_row_text(&term, 0), "outside ");
+            assert_eq!(visible_row_text(&term, 2), "third   ");
+            assert_eq!(visible_row_text(&term, 3), "fourth  ");
+        }
+    }
+
+    #[test]
+    fn both_cursor_reports_use_the_origin_mode_coordinates() {
+        let mut term = TestTerm::new(10, 7, 0, 16, 8);
+        term.process(b"\x1b[?69h\x1b[4;9s\x1b[3;6r\x1b[?6h\x1b[2;3H\x1b[6n\x1b[?6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[2;3R\x1b[?2;3;1R");
+        term.process(b"\x1b[2;3HX");
+        assert_eq!(visible_row_text(&term, 3), "     X    ");
     }
 
     #[test]

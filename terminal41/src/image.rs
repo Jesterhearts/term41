@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -11,7 +10,6 @@ use image41::DecodedImage;
 use crate::screen;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
-use crate::screen::row::Row;
 
 pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
 
@@ -876,69 +874,40 @@ pub(super) fn shift_anchored_cells_down(
     });
 }
 
-/// Save image positions as logical-line anchors that survive reflow.
-///
-/// Each image is mapped to (id, logical_lines_below, row_offset_in_line).
-/// The count of hard line boundaries between the image and the grid end is
-/// invariant through reflow, so it can be used to relocate the image after.
-pub(super) fn anchor_images(
-    rows: &VecDeque<Row>,
+/// Register physical roots with the same cell mapping as the cursor.
+pub(super) fn track_image_positions(
     images: &BTreeMap<u64, PlacedImage>,
-) -> Vec<(u64, usize, usize)> {
+    positions: &mut Vec<crate::screen::grid::ReflowPosition>,
+) -> Vec<u64> {
     images
         .values()
         .filter(|img| img.relative_to.is_none())
         .map(|img| {
-            let lines_below = (img.row + 1..rows.len())
-                .filter(|&r| !rows[r].wrapped)
-                .count();
-
-            let mut row_offset = 0;
-            let mut r = img.row;
-            while r > 0 && rows.get(r).is_some_and(|row| row.wrapped) {
-                row_offset += 1;
-                r -= 1;
-            }
-
-            (img.id, lines_below, row_offset)
+            positions.push(crate::screen::grid::ReflowPosition {
+                row: img.row,
+                col: img.col as usize,
+            });
+            img.id
         })
         .collect()
 }
 
-/// Restore image row positions from logical-line anchors produced by
-/// [`anchor_images`]. Images whose logical line was trimmed away are removed.
-pub(super) fn restore_images(
-    rows: &VecDeque<Row>,
-    anchors: &[(u64, usize, usize)],
+pub(super) fn restore_image_positions(
+    grid: &crate::screen::grid::Grid,
+    ids: Vec<u64>,
+    positions: &[crate::screen::grid::ReflowPosition],
+    popped: usize,
     images: &mut BTreeMap<u64, PlacedImage>,
 ) {
-    for &(id, lines_below, row_offset) in anchors {
-        let mut count = 0;
-        let mut found = None;
-        for r in (0..rows.len()).rev() {
-            if r == 0 || !rows[r].wrapped {
-                if count == lines_below {
-                    found = Some(r);
-                    break;
-                }
-                count += 1;
-            }
-        }
-
-        match found {
-            Some(start) => {
-                let mut end = start + 1;
-                while end < rows.len() && rows[end].wrapped {
-                    end += 1;
-                }
-                let new_row = start + row_offset.min(end - start - 1);
-                if let Some(img) = images.get_mut(&id) {
-                    img.row = new_row;
-                }
-            }
-            None => {
-                images.remove(&id);
-            }
+    for (id, position) in ids.into_iter().zip(positions) {
+        if let Some(row) = position.row.checked_sub(popped)
+            && let Some(line) = grid.rows.get(row)
+        {
+            let image = images.get_mut(&id).expect("tracked image");
+            image.row = row;
+            image.col = (position.col as u32).min(line.len().saturating_sub(1));
+        } else {
+            images.remove(&id);
         }
     }
     prune_missing_parents(images);
@@ -948,6 +917,33 @@ pub(super) fn restore_images(
 mod tests {
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn physical_images_follow_their_text_cells_when_rewrapped() {
+        for archive in [false, true] {
+            let mut term = TestTerm::new(8, 6, 50, 16, 8);
+            if archive {
+                term.process(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07");
+            }
+            term.process(b"abcdefgh");
+            let left = place_image(&mut term, 0, 1, 16);
+            let right = place_image(&mut term, 0, 5, 16);
+            if archive {
+                term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07");
+            }
+            for (width, right_anchor) in [(4, (1, 1)), (8, (0, 5))] {
+                term.resize(width, 6);
+                let images = if archive {
+                    &term.active.scrollback_blocks[0].images
+                } else {
+                    &term.active.images
+                };
+                let anchor = |id| (images[&id].row, images[&id].col);
+                assert_eq!(anchor(left), (0, 1));
+                assert_eq!(anchor(right), right_anchor);
+            }
+        }
+    }
 
     #[test]
     fn sixel_can_replace_an_image_at_the_inline_budget_limit() {

@@ -241,9 +241,10 @@ pub(crate) fn delete_chars(
     viewport: &Viewport,
     images: &mut BTreeMap<u64, PlacedImage>,
     n: u16,
+    end_col: u32,
 ) {
     let active = grid.active_row_index(cursor, viewport);
-    let cols = grid.rows[active].cells.len();
+    let cols = (end_col as usize).min(grid.rows[active].cells.len());
     let col = cursor.col as usize;
     let count = (n as usize).min(cols.saturating_sub(col));
     if count == 0 {
@@ -260,11 +261,11 @@ pub(crate) fn shift_chars(
     viewport: &Viewport,
     images: &mut BTreeMap<u64, PlacedImage>,
     n: u16,
+    end_col: u32,
 ) {
     let active = grid.active_row_index(cursor, viewport);
-    let cols = grid.rows[active].cells.len();
+    let cols = (end_col as usize).min(grid.rows[active].cells.len());
     let col = cursor.col as usize;
-    cursor.col = col as u32;
     let count = (n as usize).min(cols.saturating_sub(col));
     if count == 0 {
         return;

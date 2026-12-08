@@ -441,6 +441,8 @@ fn open_regular_kitty_file(
     (before.st_dev == after.st_dev && before.st_ino == after.st_ino).then_some(file)
 }
 
+pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool = cfg!(unix);
+
 #[cfg(not(unix))]
 fn read_file_payload(
     path: &Path,

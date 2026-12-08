@@ -6,38 +6,23 @@ use crate::screen::row::cells_contain_wide;
 mod multiline;
 
 #[derive(Clone, Copy)]
-struct Position {
-    row: usize,
-    col: usize,
+pub(crate) struct Position {
+    pub row: usize,
+    pub col: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn reflow(
     grid: &mut Grid,
     new_width: u32,
 ) {
-    reflow_rows(grid, new_width, &mut None, usize::MAX);
+    reflow_rows(grid, new_width, &mut [], usize::MAX);
 }
 
-pub(crate) fn reflow_cursor(
+pub(crate) fn reflow_rows(
     grid: &mut Grid,
     new_width: u32,
-    row: usize,
-    col: u32,
-    max_rows: usize,
-) -> (usize, u32) {
-    let mut cursor = Some(Position {
-        row,
-        col: col as usize,
-    });
-    reflow_rows(grid, new_width, &mut cursor, max_rows);
-    let cursor = cursor.unwrap();
-    (cursor.row, cursor.col as u32)
-}
-
-fn reflow_rows(
-    grid: &mut Grid,
-    new_width: u32,
-    cursor: &mut Option<Position>,
+    positions: &mut [Position],
     max_rows: usize,
 ) {
     if grid.rows.is_empty() || grid.rows[0].len() == new_width {
@@ -49,16 +34,16 @@ fn reflow_rows(
         .iter()
         .any(|row| row.sized_text.iter().any(|slice| slice.size.rows() > 1))
     {
-        reflow_mixed_rows(grid, new_width, cursor);
+        reflow_mixed_rows(grid, new_width, positions);
     } else {
-        reflow_linear_rows(grid, new_width, cursor, max_rows);
+        reflow_linear_rows(grid, new_width, positions, max_rows);
     }
 }
 
 fn reflow_linear_rows(
     grid: &mut Grid,
     new_width: u32,
-    cursor: &mut Option<Position>,
+    positions: &mut [Position],
     max_rows: usize,
 ) {
     let Some(first) = grid.rows.front() else {
@@ -67,16 +52,16 @@ fn reflow_linear_rows(
     let old_width = first.len();
     super::sized::erase_unfit_for_reflow(grid, new_width as usize);
     if new_width > old_width {
-        grow(grid, new_width as usize, cursor);
+        grow(grid, new_width as usize, positions);
     } else {
-        shrink(grid, new_width, cursor, max_rows);
+        shrink(grid, new_width, positions, max_rows);
     }
 }
 
 fn reflow_mixed_rows(
     grid: &mut Grid,
     new_width: u32,
-    cursor: &mut Option<Position>,
+    positions: &mut [Position],
 ) {
     // Do not split a soft-wrapped line or the rows occupied by a rectangle.
     // Unrelated lines can still use the ordinary row reflow.
@@ -105,23 +90,32 @@ fn reflow_mixed_rows(
     let mut source = std::mem::take(&mut grid.rows).into_iter();
     let mut output = std::collections::VecDeque::new();
     let mut start = 0;
-    let source_cursor = *cursor;
+    let source_positions = positions.to_vec();
     for (end, has_multiline) in segments {
         grid.rows.extend(source.by_ref().take(end - start));
-        let mut segment_cursor = source_cursor
-            .filter(|p| (start..end).contains(&p.row))
-            .map(|p| Position {
-                row: p.row - start,
-                col: p.col,
-            });
+        let segment_indices = source_positions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, p)| (start..end).contains(&p.row).then_some(index))
+            .collect::<Vec<_>>();
+        let mut segment_positions = segment_indices
+            .iter()
+            .map(|&index| {
+                let p = source_positions[index];
+                Position {
+                    row: p.row - start,
+                    col: p.col,
+                }
+            })
+            .collect::<Vec<_>>();
         if has_multiline {
-            multiline::reflow(grid, new_width, &mut segment_cursor);
+            multiline::reflow(grid, new_width, &mut segment_positions);
         } else {
-            reflow_linear_rows(grid, new_width, &mut segment_cursor, usize::MAX);
+            reflow_linear_rows(grid, new_width, &mut segment_positions, usize::MAX);
         }
-        if let Some(mut position) = segment_cursor {
+        for (index, mut position) in segment_indices.into_iter().zip(segment_positions) {
             position.row += output.len();
-            *cursor = Some(position);
+            positions[index] = position;
         }
         output.append(&mut grid.rows);
         start = end;
@@ -132,7 +126,7 @@ fn reflow_mixed_rows(
 fn grow(
     grid: &mut Grid,
     new_width: usize,
-    cursor: &mut Option<Position>,
+    positions: &mut [Position],
 ) {
     let fg = grid.default_fg;
     let fg_source = grid.default_fg_source;
@@ -164,7 +158,15 @@ fn grow(
         let limit = (src_col + new_width - dst_col).min(s_content);
         let boundary = s.block_boundary(limit);
         let n = d.copy_from(s, src_col..boundary, dst_col);
-        move_cursor_in_copied_range(cursor, src, src_col, src_col + n, dst, dst_col, s_content);
+        move_positions_in_copied_range(
+            positions,
+            src,
+            src_col,
+            src_col + n,
+            dst,
+            dst_col,
+            s_content,
+        );
         move_markers_in_copied_range(
             d,
             s,
@@ -196,7 +198,7 @@ fn grow(
             dst_col = 0;
             if dst == src {
                 let content = grid.rows[dst].content_len() as usize;
-                if let Some(p) = cursor.as_mut().filter(|p| p.row == src) {
+                for p in positions.iter_mut().filter(|p| p.row == src) {
                     p.col = p.col.saturating_sub(src_col);
                 }
                 grid.rows[dst].copy_within(src_col.., 0);
@@ -225,7 +227,7 @@ fn grow(
 fn shrink(
     grid: &mut Grid,
     new_width: u32,
-    cursor: &mut Option<Position>,
+    positions: &mut [Position],
     max_rows: usize,
 ) {
     let mut source = std::mem::take(&mut grid.rows);
@@ -242,14 +244,14 @@ fn shrink(
                     line.truncate(new_width);
                     line.wrap_end = None;
                     line.has_wide_cells = false;
-                    if let Some(p) = cursor.as_mut().filter(|p| p.row == row) {
+                    for p in positions.iter_mut().filter(|p| p.row == row) {
                         p.col = usize::from(p.col >= split);
                     }
                     push_reflowed_row(grid, line, max_rows);
                     row += 1;
                     continue;
                 }
-                if let Some(p) = cursor {
+                for p in positions.iter_mut() {
                     if p.row == row && p.col >= split {
                         p.row += 1;
                         p.col -= split;
@@ -333,7 +335,15 @@ fn shrink(
                 let next = row + 1;
                 let next_content = continuation.content_len() as usize;
                 let to_copy = continuation.block_boundary(room.min(next_content));
-                move_cursor_in_copied_range(cursor, next, 0, to_copy, row, content, next_content);
+                move_positions_in_copied_range(
+                    positions,
+                    next,
+                    0,
+                    to_copy,
+                    row,
+                    content,
+                    next_content,
+                );
 
                 if to_copy > 0 {
                     line.copy_from(continuation, 0..to_copy, content);
@@ -351,11 +361,11 @@ fn shrink(
                 if to_copy >= next_content {
                     line.wrapped = continuation.wrapped;
                     source.pop_front();
-                    if let Some(p) = cursor.as_mut().filter(|p| p.row > next) {
+                    for p in positions.iter_mut().filter(|p| p.row > next) {
                         p.row -= 1;
                     }
                 } else {
-                    if let Some(p) = cursor.as_mut().filter(|p| p.row == next) {
+                    for p in positions.iter_mut().filter(|p| p.row == next) {
                         p.col -= to_copy;
                     }
                     continuation.copy_within(to_copy.., 0);
@@ -384,8 +394,8 @@ fn push_reflowed_row(
     }
 }
 
-fn move_cursor_in_copied_range(
-    cursor: &mut Option<Position>,
+fn move_positions_in_copied_range(
+    positions: &mut [Position],
     src_row: usize,
     src_start: usize,
     src_end: usize,
@@ -393,10 +403,9 @@ fn move_cursor_in_copied_range(
     dst_start: usize,
     src_content: usize,
 ) {
-    if let Some(p) = cursor.as_mut().filter(|p| p.row == src_row)
-        && p.col >= src_start
-        && (p.col < src_end || src_end == src_content)
-    {
+    for p in positions.iter_mut().filter(|p| {
+        p.row == src_row && p.col >= src_start && (p.col < src_end || src_end == src_content)
+    }) {
         p.row = dst_row;
         p.col = dst_start + p.col - src_start;
     }

@@ -30,6 +30,7 @@ struct SixelRow {
 struct RasterExtent {
     width: usize,
     declared_height: usize,
+    band: usize,
 }
 
 impl SixelRow {
@@ -77,7 +78,12 @@ pub fn parse_sixel(
     }
 
     let width = extent.width;
-    let height = (rows.len() * 6).max(extent.declared_height);
+    let bands = if extent.band == 0 {
+        rows.len()
+    } else {
+        extent.band + 1
+    };
+    let height = (bands * 6).max(extent.declared_height);
     if width == 0 || height == 0 {
         return None;
     }
@@ -129,7 +135,7 @@ fn process_data(
     max_bytes: usize,
     paint_remaining: &mut usize,
 ) -> Option<usize> {
-    let height = (rows.len().max(1) * 6).max(extent.declared_height);
+    let height = ((extent.band + 1) * 6).max(extent.declared_height);
     let row_color = if transparent {
         Srgba::new(0, 0, 0, 0)
     } else {
@@ -146,10 +152,10 @@ fn process_data(
             } else {
                 (string[0], 1, 1)
             };
-            if rows.is_empty() {
+            if rows.len() == extent.band {
                 rows.push(SixelRow::new(row_color));
             }
-            let row = rows.last_mut().unwrap();
+            let row = &mut rows[extent.band];
             let end = row.cursor.checked_add(count)?;
             if end > MAX_AXIS {
                 return None;
@@ -169,7 +175,7 @@ fn process_data(
         b'"' => Some(1 + process_raster(extent, height, &string[1..], max_bytes)?),
         b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
         b'$' => {
-            if let Some(row) = rows.last_mut() {
+            if let Some(row) = rows.get_mut(extent.band) {
                 row.cursor = 0;
             }
             Some(1)
@@ -177,10 +183,13 @@ fn process_data(
         b'-' => {
             checked_size(
                 extent.width.max(1),
-                height.max((rows.len() + 1) * 6),
+                height.max((extent.band + 2) * 6),
                 max_bytes,
             )?;
-            rows.push(SixelRow::new(row_color));
+            if rows.len() == extent.band {
+                rows.push(SixelRow::new(row_color));
+            }
+            extent.band += 1;
             Some(1)
         }
         _ => Some(1),
@@ -261,6 +270,7 @@ fn process_raster(
     *extent = RasterExtent {
         width,
         declared_height,
+        ..*extent
     };
 
     Some(processed)
@@ -382,6 +392,15 @@ const fn default_palette() -> [Srgba<u8>; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_blank_band_keeps_the_first_pixel_on_row_six() {
+        let image = parse_sixel(default_sixel_params(), b"-#1;2;100;0;0@", 1024).unwrap();
+        assert_eq!(image.height, 12);
+        let pixels = &image.frames[0].pixels;
+        assert_ne!(&pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[6 * 4..7 * 4], &[255, 0, 0, 255]);
+    }
 
     fn default_sixel_params() -> Params {
         let mut parser = vtepp::Parser::new();

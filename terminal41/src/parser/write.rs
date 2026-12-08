@@ -1191,12 +1191,19 @@ fn target_shift_chars(
 ) {
     match target {
         WriteTarget::Main { .. } => {
+            let end_col = if (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col)
+            {
+                screen.right_margin + 1
+            } else {
+                viewport.cols
+            };
             grid::shift_chars(
                 &mut screen.grid,
                 &mut screen.cursor,
                 viewport,
                 &mut screen.images,
                 count as u16,
+                end_col,
             );
         }
         WriteTarget::Status => {

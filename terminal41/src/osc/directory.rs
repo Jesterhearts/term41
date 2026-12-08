@@ -28,11 +28,17 @@ pub(super) fn parse_file_uri(rest: &[u8]) -> Option<DirectoryAction> {
     }
 
     let decoded = percent_decode(encoded_path.as_bytes()).collect::<Vec<u8>>();
-    let path = std::str::from_utf8(&decoded).ok()?;
-    absolute_directory_action(
-        normalize_file_uri_path(authority, path),
-        authority.is_empty() || authority.eq_ignore_ascii_case("localhost"),
-    )
+    let local_uri = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
+    if decoded.len() > MAX_DIRECTORY_BYTES
+        || !decoded
+            .utf8_chunks()
+            .all(|chunk| chunk.valid().chars().all(super::is_metadata_character))
+    {
+        return None;
+    }
+    let path = normalize_file_uri_path(authority, &decoded, local_uri)?;
+    path.is_absolute()
+        .then_some(DirectoryAction::Set { path, local_uri })
 }
 
 pub(super) fn parse_absolute_or_file(value: &[u8]) -> Option<DirectoryAction> {
@@ -72,14 +78,17 @@ fn absolute_directory_action(
 }
 
 fn normalize_file_uri_path(
-    authority: &str,
-    path: &str,
-) -> PathBuf {
+    _authority: &str,
+    path: &[u8],
+    _local_uri: bool,
+) -> Option<PathBuf> {
+    #[cfg(not(unix))]
+    let path = std::str::from_utf8(path).ok()?;
     #[cfg(windows)]
     if let Some(drive_path) = path.strip_prefix('/')
         && drive_path.as_bytes().get(1..3) == Some(b":/")
     {
-        return PathBuf::from(drive_path);
+        return Some(PathBuf::from(drive_path));
     }
     #[cfg(unix)]
     {
@@ -87,10 +96,19 @@ fn normalize_file_uri_path(
         // `file://$hostName/$escapedPath`. On Unix, `$escapedPath` already
         // starts with `/`, producing `file://host//home/...`. Treat that as
         // the local absolute path the shell intended to report.
-        if !authority.is_empty() && path.starts_with("//") {
-            return PathBuf::from(&path[1..]);
-        }
+        use std::os::unix::ffi::OsStrExt;
+        let path = if !_authority.is_empty() && path.starts_with(b"//") {
+            &path[1..]
+        } else {
+            path
+        };
+        return if _local_uri {
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+        } else {
+            Some(PathBuf::from(std::str::from_utf8(path).ok()?))
+        };
     }
 
-    PathBuf::from(path)
+    #[cfg(not(unix))]
+    Some(PathBuf::from(path))
 }
