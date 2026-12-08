@@ -48,31 +48,39 @@ impl AppHost {
         if let Some(top) = windows_window_at(&self.windows, point) {
             return top.and_then(|id| bar_at(id, &self.windows[&id]));
         }
+        #[cfg(target_os = "macos")]
+        {
+            let top = macos_window_at(&self.windows, source, point)?;
+            bar_at(top, &self.windows[&top])
+        }
 
         // Some backends provide window positions without a native hit test.
-        let _ = source;
-        self.windows
-            .iter()
-            .filter_map(|(&id, host)| {
-                let window = host.window.as_ref()?;
-                if window.is_minimized() == Some(true) || window.is_visible() == Some(false) {
-                    return None;
-                }
-                let origin = window.inner_position().ok()?;
-                let size = window.inner_size();
-                let x = f64::from(point.x) - f64::from(origin.x);
-                let y = f64::from(point.y) - f64::from(origin.y);
-                ((0.0..f64::from(size.width)).contains(&x)
-                    && (0.0..f64::from(size.height)).contains(&y))
-                .then_some((id, host))
-            })
-            .max_by_key(|(id, host)| {
-                (
-                    self.last_focused == Some(*id),
-                    host.render.event_proxy.address.generation,
-                )
-            })
-            .and_then(|(id, host)| bar_at(id, host))
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = source;
+            self.windows
+                .iter()
+                .filter_map(|(&id, host)| {
+                    let window = host.window.as_ref()?;
+                    if window.is_minimized() == Some(true) || window.is_visible() == Some(false) {
+                        return None;
+                    }
+                    let origin = window.inner_position().ok()?;
+                    let size = window.inner_size();
+                    let x = f64::from(point.x) - f64::from(origin.x);
+                    let y = f64::from(point.y) - f64::from(origin.y);
+                    ((0.0..f64::from(size.width)).contains(&x)
+                        && (0.0..f64::from(size.height)).contains(&y))
+                    .then_some((id, host))
+                })
+                .max_by_key(|(id, host)| {
+                    (
+                        self.last_focused == Some(*id),
+                        host.render.event_proxy.address.generation,
+                    )
+                })
+                .and_then(|(id, host)| bar_at(id, host))
+        }
     }
 
     pub(super) fn overlapping_tab_bar(
@@ -120,6 +128,56 @@ impl AppHost {
         };
         self.begin_tab_move(source, id, destination);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_view(window: &winit::window::Window) -> Option<&objc2_app_kit::NSView> {
+    use winit::raw_window_handle::HasWindowHandle;
+    use winit::raw_window_handle::RawWindowHandle;
+    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // The live winit window owns this view. The result borrows that window
+    // and is used only on the AppKit thread.
+    Some(unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_window_at(
+    windows: &std::collections::HashMap<WindowId, WindowHost>,
+    source: WindowId,
+    point: PhysicalPosition<i32>,
+) -> Option<WindowId> {
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::MainThreadMarker;
+    use objc2_foundation::NSPoint;
+    let mtm = MainThreadMarker::new()?;
+    let source = windows.get(&source)?.window.as_ref()?;
+    let view = macos_view(source)?;
+    let ns_window = view.window()?;
+    let origin = source.inner_position().ok()?;
+    let scale = source.scale_factor();
+    let x = (f64::from(point.x) - f64::from(origin.x)) / scale;
+    let y = (f64::from(point.y) - f64::from(origin.y)) / scale;
+    let bounds = view.bounds();
+    let y = if view.isFlipped() {
+        y
+    } else {
+        bounds.size.height - y
+    };
+    let local = NSPoint::new(bounds.origin.x + x, bounds.origin.y + y);
+    // Both conversions use the view and its owning window on the main thread.
+    // Zero asks AppKit to include windows from other apps in the hit test.
+    let target = unsafe {
+        let in_window = view.convertPoint_toView(local, None);
+        let screen = ns_window.convertPointToScreen(in_window);
+        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen, 0, mtm)
+    };
+    windows.iter().find_map(|(&id, host)| {
+        let ns_window = macos_view(host.window.as_ref()?)?.window()?;
+        // The live window keeps the native number valid for this comparison.
+        (unsafe { ns_window.windowNumber() } == target).then_some(id)
+    })
 }
 
 fn bar_position(

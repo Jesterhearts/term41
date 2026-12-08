@@ -4671,6 +4671,8 @@ dependencies = [
  "mio",
  "mlua",
  "nucleo-matcher",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "open",
  "parking_lot 0.13.0",
  "png",

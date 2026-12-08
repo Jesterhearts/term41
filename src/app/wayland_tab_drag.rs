@@ -96,6 +96,7 @@ struct ActiveDrag {
     seat: u32,
     data: wl_data_source::WlDataSource,
     icon: Option<DragIcon>,
+    released: bool,
 }
 
 struct CompletedDrag {
@@ -208,6 +209,7 @@ impl WaylandTabDrag {
             seat: name,
             data,
             icon,
+            released: false,
         });
         let _ = self.connection.flush();
         true
@@ -328,7 +330,15 @@ impl AppHost {
             return false;
         }
         match event {
-            WindowEvent::MouseInput { .. } => true,
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state == ElementState::Released
+                    && *button == winit::event::MouseButton::Left
+                    && let Some(drag) = &mut dnd.state.active
+                {
+                    drag.released = true;
+                }
+                true
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && event.logical_key == Key::Named(NamedKey::Escape) =>
@@ -620,17 +630,15 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DragState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|drag| drag.data == *proxy)
-            && matches!(
-                event,
-                wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished
-            )
-        {
-            // A release without an accepting surface ends as Cancelled.
-            state.complete(None);
+        let Some(drag) = state.active.as_mut().filter(|drag| drag.data == *proxy) else {
+            return;
+        };
+        match event {
+            wl_data_source::Event::DndDropPerformed => drag.released = true,
+            wl_data_source::Event::DndFinished => state.complete(None),
+            wl_data_source::Event::Cancelled if drag.released => state.complete(None),
+            wl_data_source::Event::Cancelled => state.cancel(),
+            _ => {}
         }
     }
 }
