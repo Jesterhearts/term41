@@ -261,6 +261,22 @@ fn watch_config_events(
             .paths
             .iter()
             .any(|path| paths.completions.contains(path));
+        let completion_parent_changed = matches!(
+            event.kind,
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) && event.paths.iter().any(|path| {
+            paths
+                .completions
+                .iter()
+                .any(|file| file != path && file.starts_with(path))
+        });
+        if completion_parent_changed {
+            paths.refresh(&mut watcher, config_path, current);
+            pending_config = true;
+            deadline = Some(Instant::now() + DEBOUNCE);
+        }
         let touches_script = event
             .paths
             .iter()
@@ -335,12 +351,14 @@ impl WatchPaths {
         self.completions = files
             .iter()
             .flat_map(|path| {
-                let normalized = path
-                    .parent()
-                    .and_then(|parent| parent.canonicalize().ok())
-                    .zip(path.file_name())
-                    .map(|(parent, name)| parent.join(name));
-                normalized.into_iter().chain(path.canonicalize().ok())
+                let normalized = path.parent().and_then(|parent| {
+                    let ancestor = parent.ancestors().find(|dir| dir.is_dir())?;
+                    let suffix = path.strip_prefix(ancestor).ok()?;
+                    Some(ancestor.canonicalize().ok()?.join(suffix))
+                });
+                [Some(path.clone()), normalized, path.canonicalize().ok()]
+                    .into_iter()
+                    .flatten()
             })
             .collect();
 
@@ -353,8 +371,9 @@ impl WatchPaths {
             .iter()
             .chain(self.config_target.iter())
             .filter_map(|path| path.parent())
+            .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
+            .filter_map(|dir| dir.canonicalize().ok())
             .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
-            .map(Path::to_path_buf)
             .collect();
         for dir in self.external_dirs.difference(&dirs) {
             let _ = watcher.unwatch(dir);

@@ -444,16 +444,20 @@ fn load_atuin_history(
     program: &Path,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    let limit = options.max_entries.clamp(1, i64::MAX as usize).to_string();
+    // Search selects newest entries first and prints the selected set
+    // oldest first. Its --reverse flag would limit the oldest entries.
     let output = run_command(
         context,
         program,
         [
-            "history",
-            "list",
-            "--reverse",
+            "search",
+            "--limit",
+            &limit,
             "--print0",
             "--format",
             "{command}",
+            "",
         ],
         options.timeout,
     )?;
@@ -918,6 +922,37 @@ mod tests {
             parse_null_or_line_separated_history(b"cargo check\0cargo test\0"),
             ["cargo check", "cargo test"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atuin_limits_the_provider_before_reading_its_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let program = env::temp_dir().join(format!("term41-atuin-provider-{}", std::process::id()));
+        fs::write(&program, r#"#!/bin/sh
+if [ "$1 $2 $3" != "search --limit 20" ]; then
+    exec head -c 5000000 /dev/zero
+fi
+shift 3
+while [ "$#" -gt 0 ]; do
+    [ "$1" != "--reverse" ] || exit 1
+    shift
+done
+i=81
+while [ "$i" -le 100 ]; do
+    printf 'entry %s\000' "$i"
+    i=$((i + 1))
+done
+"#).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let actual = load_atuin_history(
+            ShellHistoryContext::default(),
+            &program,
+            &ShellHistoryOptions { max_entries: 20, ..Default::default() },
+        );
+        fs::remove_file(program).unwrap();
+        let commands: Vec<_> = actual.unwrap().into_iter().map(|entry| entry.command).collect();
+        assert_eq!(commands, (81..=100).map(|n| format!("entry {n}")).collect::<Vec<_>>());
     }
 
     #[test]

@@ -320,12 +320,28 @@ fn store_command_once(
     // A deferred read transaction can get SQLITE_BUSY when promoted to a
     // write transaction even when a busy timeout is set.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if most_recent_cwd_command(&tx, &cwd.key)?.as_deref() != Some(request.command.as_str()) {
+    if let Some((id, command, previous_time)) = most_recent_cwd_command(&tx, &cwd.key)?
+        && command == request.command
+    {
+        // Keep the local and global copies of a record in agreement for
+        // history listing and deletion. Reinsert globally for same-ms ties.
+        let time = submitted_at_sql.max(previous_time);
+        tx.execute(
+            "UPDATE commands_by_cwd SET submitted_millis = ?1 WHERE id = ?2",
+            params![time, id],
+        )?;
+        tx.execute(
+            "DELETE FROM commands_global WHERE cwd_key = ?1 AND command = ?2 AND submitted_millis \
+             = ?3",
+            params![cwd.key, request.command, previous_time],
+        )?;
+        insert_global_record(&tx, cwd, &request.command, time)?;
+    } else {
         insert_cwd_record(&tx, cwd, &request.command, submitted_at_sql)?;
         insert_global_record(&tx, cwd, &request.command, submitted_at_sql)?;
         trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
-        trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
     }
+    trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
     tx.commit()?;
     Ok(())
 }
@@ -575,18 +591,18 @@ fn path_to_string(path: &Path) -> String {
 fn most_recent_cwd_command(
     tx: &Transaction<'_>,
     cwd_key: &str,
-) -> Result<Option<String>, HistoryError> {
+) -> Result<Option<(i64, String, i64)>, HistoryError> {
     Ok(tx
         .query_row(
             "\
-            SELECT command
+            SELECT id, command, submitted_millis
             FROM commands_by_cwd
             WHERE cwd_key = ?1
             ORDER BY submitted_millis DESC, id DESC
             LIMIT 1
             ",
             params![cwd_key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?)
 }
@@ -978,6 +994,34 @@ mod tests {
 
         assert_eq!(commands(entries), ["cargo test"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_repeated_local_command_refreshes_global_recency_even_after_eviction() {
+        for global_limit in [1, 10] {
+            let root = temp_root("repeat_refreshes_global_recency");
+            let store = open(&root.join("history.sqlite3")).unwrap();
+            let retention = HistoryRetention {
+                max_entries_per_cwd: 10,
+                max_global_entries: global_limit,
+            };
+            for (command, dir, time) in [("alpha", "a", 1), ("beta", "b", 2), ("alpha", "a", 2)] {
+                store_with_retention(&store, command, root.join(dir), time, retention);
+            }
+            let entries =
+                commands(recent_commands(&store, HistoryQuery::cwd(root.join("c"), 10)).unwrap());
+            assert_eq!(entries.first().map(String::as_str), Some("alpha"));
+            assert_eq!(
+                all_commands(&store)
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| entry.command == "alpha")
+                    .count(),
+                1
+            );
+            drop(store);
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]

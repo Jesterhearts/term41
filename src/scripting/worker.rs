@@ -40,6 +40,7 @@ pub(crate) fn supervise(
     permissions: ScriptPermissions,
     updates: &mpsc::Receiver<ScriptInput>,
     report: &impl Fn(ScriptOutput),
+    input_consumed: &impl Fn(),
 ) -> io::Result<()> {
     let mut command = Command::new(executable);
     command
@@ -85,12 +86,19 @@ pub(crate) fn supervise(
     let mut next = None;
     let mut deadline = Instant::now() + WORKER_DEADLINE;
     loop {
+        let mut received = false;
         loop {
             match updates.try_recv() {
-                Ok(input) => next = Some(input),
+                Ok(input) => {
+                    next = Some(input);
+                    received = true;
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
+        }
+        if received {
+            input_consumed();
         }
         if let Some(input) = next.take()
             && let Err(mpsc::TrySendError::Full(input)) = input_tx.try_send(input)

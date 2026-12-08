@@ -71,9 +71,48 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
                 send.borrow_mut().take();
             }
         },
+        &|| {},
     )
     .unwrap();
     assert!(send.into_inner().is_none());
+}
+
+#[test]
+fn lua_top_level_sees_the_first_real_tab_snapshot() {
+    let dir = WorkerDir::new();
+    let script = dir.0.join("test.lua");
+    for suffix in ["", "function update() end"] {
+        fs::write(
+            &script,
+            format!(
+                "local t = require('terminal'); \
+                 t.set_current_tab_title(tostring(t.active_tab_index())); {suffix}"
+            ),
+        )
+        .unwrap();
+        let (send, updates) = mpsc::channel();
+        send.send(scripting::ScriptInput {
+            active_tab_index: 2,
+            tab_count: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        let send = RefCell::new(Some(send));
+        scripting::worker::supervise(
+            Path::new(TERM41),
+            &script,
+            ScriptPermissions::default(),
+            &updates,
+            &|output| {
+                assert_eq!(output.error, None);
+                assert_eq!(output.title.as_deref(), Some("2"));
+                send.borrow_mut().take();
+            },
+            &|| {},
+        )
+        .unwrap();
+        assert!(send.into_inner().is_none());
+    }
 }
 
 #[cfg(unix)]
@@ -86,6 +125,7 @@ fn lua_supervisor_reports_worker_exit_without_a_final_message() {
         ScriptPermissions::default(),
         &updates,
         &|_| panic!("unexpected reply"),
+        &|| {},
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
@@ -106,7 +146,8 @@ fn lua_timeout_terminates_the_workers_running_shell_command() {
         pid_file.display().to_string().replace('\'', "''"),
     );
     fs::write(&script, format!("os.execute([=[{command}]=])")).unwrap();
-    let (_send, updates) = mpsc::channel();
+    let (send, updates) = mpsc::channel();
+    send.send(scripting::ScriptInput::default()).unwrap();
     let error = scripting::worker::supervise(
         Path::new(TERM41),
         &script,
@@ -116,6 +157,7 @@ fn lua_timeout_terminates_the_workers_running_shell_command() {
         },
         &updates,
         &|output| panic!("shell exited early: {output:?}"),
+        &|| {},
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

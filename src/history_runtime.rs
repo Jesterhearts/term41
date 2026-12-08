@@ -24,12 +24,13 @@ impl HistoryWriter {
         &mut self,
         request: StoreCommandRequest,
     ) {
-        if !self.submit(move |store| {
-            if let Some(store) = store
-                && let Err(error) = history41::store_command(store, request)
-            {
-                warn!("persistent command history write failed: {error}");
+        if !self.submit(move |store| match store {
+            Some(store) => {
+                if let Err(error) = history41::store_command(store, request) {
+                    warn!("persistent command history write failed: {error}");
+                }
             }
+            None => warn!("persistent command history dropped a write: database unavailable"),
         }) {
             self.record_drop();
         }
@@ -73,17 +74,25 @@ pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
         .spawn(move || {
             let mut store = None;
             let mut retry_at = std::time::Instant::now();
+            let retry_delay = std::time::Duration::from_secs(1);
             while let Ok(job) = rx.recv() {
                 if store.is_none() && std::time::Instant::now() >= retry_at {
-                    match history41::open_recovering(&path) {
+                    let opened = history41::open_recovering(&path).or_else(|error| {
+                        warn!(
+                            "persistent command history: retrying {}: {error}",
+                            path.display()
+                        );
+                        thread::sleep(retry_delay);
+                        history41::open_recovering(&path)
+                    });
+                    match opened {
                         Ok(opened) => store = Some(opened),
                         Err(error) => {
                             warn!(
                                 "persistent command history: failed to open {}: {error}",
                                 path.display()
                             );
-                            retry_at =
-                                std::time::Instant::now() + std::time::Duration::from_secs(1);
+                            retry_at = std::time::Instant::now() + retry_delay;
                         }
                     }
                 }

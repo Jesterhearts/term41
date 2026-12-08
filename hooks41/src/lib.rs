@@ -322,12 +322,12 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         if ($term41Path -match '^[A-Za-z]:/') {
             $term41Path = "/$term41Path"
         }
-        [Console]::Write("`e]7;file://localhost$(__term41PercentEncodePath $term41Path)`a")
+        [Console]::Write("$([char]27)]7;file://localhost$(__term41PercentEncodePath $term41Path)`a")
     }
 
     function global:__term41EmitCommandStart {
         if (-not $global:__term41CommandRunning) {
-            [Console]::Write("`e]133;C`a")
+            [Console]::Write("$([char]27)]133;C`a")
             $global:__term41CommandRunning = $true
         }
     }
@@ -357,14 +357,14 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         }
 
         if ($global:__term41PromptSeen -and $global:__term41CommandRunning) {
-            [Console]::Write("`e]133;D;$term41Exit`a")
+            [Console]::Write("$([char]27)]133;D;$term41Exit`a")
         }
         $global:__term41PromptSeen = $true
         $global:__term41CommandRunning = $false
         __term41EmitCwd
-        [Console]::Write("`e]133;A`a")
+        [Console]::Write("$([char]27)]133;A`a")
         $term41PromptText = (& $global:__term41OriginalPrompt) -join ""
-        "$term41PromptText`e]133;B`a"
+        "$term41PromptText$([char]27)]133;B`a"
     }
 
 }
@@ -879,6 +879,7 @@ fn install_fish_hooks(
     Ok(HookedCommand {
         program: shell_path,
         args: vec![
+            OsString::from("--login"),
             OsString::from("--init-command"),
             OsString::from(format!("source {}", fish_quote(&hook_path))),
         ],
@@ -1369,7 +1370,7 @@ __term41_precmd
         assert!(!POWERSHELL_HOOK.contains("-AddToHistoryHandler"));
         assert!(POWERSHELL_HOOK.contains("__term41EmitCommandStart"));
         assert!(!POWERSHELL_HOOK.contains(
-            r#"[Console]::Write("`e]133;C`a")
+            r#"[Console]::Write("$([char]27)]133;C`a")
                 $global:__term41CommandRunning = $true"#
         ));
     }

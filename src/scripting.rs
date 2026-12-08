@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
@@ -39,6 +41,20 @@ const MAX_LUA_BYTES: usize = 16 * 1024 * 1024;
 const INSTRUCTION_CHECK_INTERVAL: u32 = 1000;
 const INSTRUCTION_CHECKS_PER_CALL: u32 = 1000;
 const SCRIPT_IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+
+static LIVE_SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn script_cleanup_pending() -> bool {
+    LIVE_SUPERVISORS.load(Ordering::Acquire) != 0
+}
+
+struct SupervisorLifetime;
+
+impl Drop for SupervisorLifetime {
+    fn drop(&mut self) {
+        LIVE_SUPERVISORS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScriptInput {
@@ -178,7 +194,10 @@ fn spawn_script(
     let handle_name = script.name.clone();
     let thread_name = format!("lua-script-{}", script.name);
     let builder = thread::Builder::new().name(thread_name);
+    LIVE_SUPERVISORS.fetch_add(1, Ordering::AcqRel);
+    let lifetime = SupervisorLifetime;
     if let Err(e) = builder.spawn(move || {
+        let _lifetime = lifetime;
         let report = |message| {
             if publish_script_output_if_changed(&thread_output, message)
                 && let Some(thread) = render_thread_handle.get()
@@ -187,7 +206,18 @@ fn spawn_script(
             }
         };
         if let Err(error) = std::env::current_exe().and_then(|executable| {
-            worker::supervise(&executable, &script.path, permissions, &rx, &report)
+            worker::supervise(
+                &executable,
+                &script.path,
+                permissions,
+                &rx,
+                &report,
+                &|| {
+                    if let Some(thread) = render_thread_handle.get() {
+                        thread.unpark();
+                    }
+                },
+            )
         }) {
             report(ScriptOutput {
                 error: Some(error.to_string()),
@@ -244,7 +274,13 @@ fn run_script(
             return;
         }
     };
-    let context = Arc::new(Mutex::new(ScriptContext::default()));
+    let Ok(input) = rx.recv() else {
+        return;
+    };
+    let context = Arc::new(Mutex::new(ScriptContext {
+        input,
+        ..ScriptContext::default()
+    }));
     if let Err(e) = install_terminal_module(&lua, context.clone()) {
         publish(ScriptOutput {
             error: Some(format!("failed to install terminal module: {e}")),

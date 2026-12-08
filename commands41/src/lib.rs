@@ -214,6 +214,10 @@ impl Default for CommandEditor {
 }
 
 impl CommandEditor {
+    pub fn selection(&self) -> Option<EditorSelection> {
+        self.selection
+    }
+
     /// Describe the directory lookup without touching the filesystem.
     pub fn path_completion_request(
         &self,

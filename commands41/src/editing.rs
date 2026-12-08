@@ -415,37 +415,57 @@ fn history_previous(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    let Some(command) = history::previous(
+    let navigation = history::previous(
         &mut editor.history,
         &editor.buffer,
         &settings.history_entries,
-    ) else {
-        return EditOutcome::Ignored;
-    };
-    completion::clear_completion_state(editor);
-    editor.undo = undo::UndoHistory::default();
-    editor.buffer = command;
-    editor.cursor = editor.buffer.len();
-    editor.selection = None;
-    EditOutcome::Updated
+    );
+    apply_history_navigation(editor, navigation)
 }
 
 fn history_next(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    let Some(command) = history::next(
+    let navigation = history::next(
         &mut editor.history,
         &editor.buffer,
         &settings.history_entries,
-    ) else {
+    );
+    apply_history_navigation(editor, navigation)
+}
+
+fn apply_history_navigation(
+    editor: &mut CommandEditor,
+    navigation: Option<history::HistoryNavigation>,
+) -> EditOutcome {
+    let Some(navigation) = navigation else {
         return EditOutcome::Ignored;
     };
     completion::clear_completion_state(editor);
-    editor.undo = undo::UndoHistory::default();
-    editor.buffer = command;
-    editor.cursor = editor.buffer.len();
-    editor.selection = None;
+    match navigation {
+        history::HistoryNavigation::Command(command) => {
+            undo::end_typing_group(editor);
+            if editor.history.draft.is_none() {
+                editor.history.draft = Some(history::Draft {
+                    buffer: std::mem::take(&mut editor.buffer),
+                    cursor: editor.cursor,
+                    selection: editor.selection,
+                    undo: std::mem::take(&mut editor.undo),
+                });
+            }
+            editor.undo = undo::UndoHistory::default();
+            editor.buffer = command;
+            editor.cursor = editor.buffer.len();
+            editor.selection = None;
+        }
+        history::HistoryNavigation::Draft(draft) => {
+            editor.buffer = draft.buffer;
+            editor.cursor = draft.cursor;
+            editor.selection = draft.selection;
+            editor.undo = draft.undo;
+        }
+    }
     EditOutcome::Updated
 }
 

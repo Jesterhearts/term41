@@ -1,3 +1,6 @@
+use crate::EditorSelection;
+use crate::undo::UndoHistory;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistorySource {
     External,
@@ -21,8 +24,21 @@ impl HistoryEntry {
 #[derive(Debug, Clone, Default)]
 pub(super) struct EditorHistory {
     local: Vec<String>,
-    draft: Option<String>,
+    pub(super) draft: Option<Draft>,
     candidates: std::cell::RefCell<Option<CachedHistory>>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Draft {
+    pub(super) buffer: String,
+    pub(super) cursor: usize,
+    pub(super) selection: Option<EditorSelection>,
+    pub(super) undo: UndoHistory,
+}
+
+pub(super) enum HistoryNavigation {
+    Command(String),
+    Draft(Draft),
 }
 
 #[derive(Debug, Clone)]
@@ -44,34 +60,35 @@ pub(super) fn previous(
     history: &mut EditorHistory,
     current_buffer: &str,
     external: &[HistoryEntry],
-) -> Option<String> {
+) -> Option<HistoryNavigation> {
     let commands = commands(history, external);
     if is_navigating(history) {
         return match commands
             .iter()
             .position(|command| command == current_buffer)
         {
-            Some(pos) => pos.checked_sub(1).map(|pos| commands[pos].clone()),
-            None => history.draft.take(),
+            Some(pos) => pos
+                .checked_sub(1)
+                .map(|pos| HistoryNavigation::Command(commands[pos].clone())),
+            None => history.draft.take().map(HistoryNavigation::Draft),
         };
     }
-    let command = commands.last()?.clone();
-    history.draft = Some(current_buffer.to_owned());
-    Some(command)
+    commands.last().cloned().map(HistoryNavigation::Command)
 }
 
 pub(super) fn next(
     history: &mut EditorHistory,
     current_buffer: &str,
     external: &[HistoryEntry],
-) -> Option<String> {
+) -> Option<HistoryNavigation> {
     history.draft.as_ref()?;
     let commands = commands(history, external);
     commands
         .iter()
         .position(|command| command == current_buffer)
         .and_then(|pos| commands.get(pos + 1).cloned())
-        .or_else(|| history.draft.take())
+        .map(HistoryNavigation::Command)
+        .or_else(|| history.draft.take().map(HistoryNavigation::Draft))
 }
 
 pub(super) fn push(
@@ -166,6 +183,22 @@ fn ensure_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommandEditor;
+    use crate::EditorInput;
+    use crate::EditorSettings;
+    use crate::apply_input;
+
+    fn navigate(
+        editor: &mut CommandEditor,
+        input: EditorInput,
+        entries: &[HistoryEntry],
+    ) {
+        let settings = EditorSettings {
+            history_entries: entries.to_vec(),
+            ..Default::default()
+        };
+        apply_input(editor, input, &settings);
+    }
 
     #[test]
     fn previous_merges_external_and_local_with_local_as_newest() {
@@ -173,25 +206,18 @@ mod tests {
             HistoryEntry::external("cargo check"),
             HistoryEntry::external("cargo test"),
         ];
-        let mut history = EditorHistory::default();
-        push(&mut history, "cargo clippy", 20);
-
-        assert_eq!(
-            previous(&mut history, "draft", &external),
-            Some("cargo clippy".to_owned())
-        );
-        assert_eq!(
-            previous(&mut history, "cargo clippy", &external),
-            Some("cargo test".to_owned())
-        );
-        assert_eq!(
-            next(&mut history, "cargo test", &external),
-            Some("cargo clippy".to_owned())
-        );
-        assert_eq!(
-            next(&mut history, "cargo clippy", &external),
-            Some("draft".to_owned())
-        );
+        let mut editor = CommandEditor::new();
+        push(&mut editor.history, "cargo clippy", 20);
+        navigate(&mut editor, EditorInput::Insert("draft".into()), &external);
+        for (input, expected) in [
+            (EditorInput::HistoryPrevious, "cargo clippy"),
+            (EditorInput::HistoryPrevious, "cargo test"),
+            (EditorInput::HistoryNext, "cargo clippy"),
+            (EditorInput::HistoryNext, "draft"),
+        ] {
+            navigate(&mut editor, input, &external);
+            assert_eq!(editor.buffer, expected);
+        }
     }
 
     #[test]
@@ -216,23 +242,39 @@ mod tests {
             HistoryEntry::external("older"),
             HistoryEntry::external("newest"),
         ];
-        let mut history = EditorHistory::default();
-        assert_eq!(
-            previous(&mut history, "draft", &external).as_deref(),
-            Some("newest")
-        );
-        assert_eq!(previous(&mut history, "newest", &external[2..]), None);
-        assert_eq!(
-            next(&mut history, "newest", &external[2..]).as_deref(),
-            Some("draft")
-        );
-        assert_eq!(
-            previous(&mut history, "draft", &external).as_deref(),
-            Some("newest")
-        );
-        assert_eq!(
-            previous(&mut history, "newest", &external[..2]).as_deref(),
-            Some("draft")
-        );
+        let mut editor = CommandEditor::new();
+        navigate(&mut editor, EditorInput::Insert("draft".into()), &external);
+        for (input, entries, expected) in [
+            (EditorInput::HistoryPrevious, &external[..], "newest"),
+            (EditorInput::HistoryPrevious, &external[2..], "newest"),
+            (EditorInput::HistoryNext, &external[2..], "draft"),
+            (EditorInput::HistoryPrevious, &external[..], "newest"),
+            (EditorInput::HistoryPrevious, &external[..2], "draft"),
+        ] {
+            navigate(&mut editor, input, entries);
+            assert_eq!(editor.buffer, expected);
+        }
+    }
+
+    #[test]
+    fn navigation_restores_draft_cursor_and_undo() {
+        let mut editor = CommandEditor::new();
+        let entries = [HistoryEntry::external("history")];
+        for input in [
+            EditorInput::Insert("first".into()),
+            EditorInput::Insert(" second".into()),
+            EditorInput::MoveLeft,
+            EditorInput::HistoryPrevious,
+            EditorInput::HistoryNext,
+        ] {
+            navigate(&mut editor, input, &entries);
+        }
+        assert_eq!(editor.buffer, "first second");
+        assert_eq!(editor.cursor, 11);
+        navigate(&mut editor, EditorInput::Undo, &entries);
+        assert_eq!(editor.buffer, "first");
+        navigate(&mut editor, EditorInput::Redo, &entries);
+        assert_eq!(editor.buffer, "first second");
+        assert_eq!(editor.cursor, 11);
     }
 }

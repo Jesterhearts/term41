@@ -159,6 +159,19 @@ pub(crate) fn complete_current_prefix(
         }
         offer => offer,
     };
+    if let CompletionOffer::Ranked(matches) = &offer
+        && let Some(candidate) = matches.candidates.first()
+        && candidate.literal_executable
+        && !candidate.is_fuzzy()
+    {
+        begin_text_edit(editor);
+        editor
+            .buffer
+            .replace_range(matches.replacement_start..editor.cursor, &candidate.text);
+        editor.cursor = matches.replacement_start + candidate.text.len();
+        editor.selection = None;
+        return EditOutcome::Updated;
+    }
     let Some(suffix) = offer.suffix() else {
         return EditOutcome::Ignored;
     };
@@ -289,7 +302,10 @@ fn command_history_completion_candidates(
 ) -> Vec<CompletionCandidate> {
     prefix_then_fuzzy_completion_candidates(
         query,
-        history::command_candidates(&editor.history, &settings.history_entries),
+        history::command_candidates(&editor.history, &settings.history_entries)
+            .into_iter()
+            .map(CommandWord::authored)
+            .collect(),
     )
 }
 
@@ -298,7 +314,36 @@ fn command_word_completion_matches(
     settings: &EditorSettings,
     query: &str,
 ) -> Vec<CompletionCandidate> {
-    prefix_then_fuzzy_completion_candidates(query, command_completion_candidates(editor, settings))
+    let mut candidates = prefix_then_fuzzy_completion_candidates(
+        query,
+        command_completion_candidates(editor, settings),
+    );
+    for candidate in &mut candidates {
+        if candidate.literal_executable {
+            candidate.text = encode_executable_name(&candidate.text, settings);
+        }
+    }
+    candidates
+}
+
+fn encode_executable_name(
+    name: &str,
+    settings: &EditorSettings,
+) -> String {
+    let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+');
+    if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell
+        && !name.chars().all(plain)
+    {
+        return format!("^\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+    }
+    let mut word = String::new();
+    for ch in name.chars() {
+        if !plain(ch) {
+            word.push(settings.escape_character);
+        }
+        word.push(ch);
+    }
+    word
 }
 
 fn word_completion_matches(
@@ -322,13 +367,17 @@ fn prefix_completion_candidates(
 
 fn prefix_then_fuzzy_completion_candidates(
     query: &str,
-    candidates: Vec<String>,
+    candidates: Vec<CommandWord>,
 ) -> Vec<CompletionCandidate> {
     let mut out = candidates
         .iter()
-        .filter(|candidate| candidate.as_str() != query && candidate.starts_with(query))
+        .filter(|candidate| candidate.text != query && candidate.text.starts_with(query))
         .take(MAX_COMPLETION_CANDIDATES)
-        .map(|candidate| CompletionCandidate::prefix(candidate.clone()))
+        .map(|candidate| {
+            candidate
+                .clone()
+                .into_candidate(CompletionCandidateKind::Prefix)
+        })
         .collect::<Vec<_>>();
     let missing = MAX_COMPLETION_CANDIDATES - out.len();
     if missing != 0 {
@@ -339,7 +388,7 @@ fn prefix_then_fuzzy_completion_candidates(
 
 fn fuzzy_completion_candidates(
     query: &str,
-    candidates: Vec<String>,
+    candidates: Vec<CommandWord>,
     limit: usize,
 ) -> Vec<CompletionCandidate> {
     if query.is_empty() {
@@ -356,11 +405,11 @@ fn fuzzy_completion_candidates(
     let mut utf32_buf = Vec::new();
     let mut matches = candidates
         .into_iter()
-        .filter(|candidate| candidate != query && !candidate.starts_with(query))
+        .filter(|candidate| candidate.text != query && !candidate.text.starts_with(query))
         .filter_map(|candidate| {
             pattern
                 .score(
-                    Utf32Str::new(candidate.as_str(), &mut utf32_buf),
+                    Utf32Str::new(candidate.text.as_str(), &mut utf32_buf),
                     &mut matcher,
                 )
                 .map(|score| ScoredCompletionCandidate { candidate, score })
@@ -373,7 +422,11 @@ fn fuzzy_completion_candidates(
     matches.sort_unstable_by(fuzzy_completion_match_order);
     matches
         .into_iter()
-        .map(|matched| CompletionCandidate::fuzzy(matched.candidate))
+        .map(|matched| {
+            matched
+                .candidate
+                .into_candidate(CompletionCandidateKind::Fuzzy)
+        })
         .collect()
 }
 
@@ -390,12 +443,15 @@ fn fuzzy_completion_match_order(
     right
         .score
         .cmp(&left.score)
-        .then_with(|| left.candidate.cmp(&right.candidate))
+        .then_with(|| left.candidate.text.cmp(&right.candidate.text))
 }
 
 fn visible_completion_candidates(matches: CompletionMatches) -> Vec<CompletionCandidate> {
     let candidates = dedupe_completion_candidates(matches.candidates);
-    if candidates.len() <= 1 && !candidates.iter().any(CompletionCandidate::is_fuzzy) {
+    if candidates.len() == 1
+        && !candidates[0].is_fuzzy()
+        && candidates[0].text.starts_with(&matches.query)
+    {
         return Vec::new();
     }
     candidates
@@ -422,7 +478,7 @@ pub(crate) struct CommandCatalog {
 fn command_completion_candidates(
     editor: &CommandEditor,
     settings: &EditorSettings,
-) -> Vec<String> {
+) -> Vec<CommandWord> {
     let mut out = history::command_word_candidates(&editor.history, &settings.history_entries);
     out.extend(settings.completion_words.iter().cloned());
     out.extend(
@@ -439,10 +495,22 @@ fn command_completion_candidates(
             .sorted
             .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     }
-    out.extend(catalog.sorted.iter().cloned());
     let mut seen = std::collections::HashSet::new();
-    out.retain(|word| !word.is_empty() && seen.insert(word.clone()));
-    out
+    out.into_iter()
+        .map(CommandWord::authored)
+        .chain(
+            catalog
+                .sorted
+                .iter()
+                .filter(|name| !name.chars().any(char::is_control))
+                .cloned()
+                .map(|text| CommandWord {
+                    text,
+                    literal_executable: true,
+                }),
+        )
+        .filter(|word| !word.text.is_empty() && seen.insert(word.text.clone()))
+        .collect()
 }
 
 fn structured_completion_candidates(
@@ -506,6 +574,7 @@ pub(crate) struct CompletionMatches {
 struct CompletionCandidate {
     text: String,
     kind: CompletionCandidateKind,
+    literal_executable: bool,
 }
 
 impl CompletionCandidate {
@@ -513,18 +582,38 @@ impl CompletionCandidate {
         Self {
             text,
             kind: CompletionCandidateKind::Prefix,
-        }
-    }
-
-    fn fuzzy(text: String) -> Self {
-        Self {
-            text,
-            kind: CompletionCandidateKind::Fuzzy,
+            literal_executable: false,
         }
     }
 
     fn is_fuzzy(&self) -> bool {
         self.kind == CompletionCandidateKind::Fuzzy
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CommandWord {
+    text: String,
+    literal_executable: bool,
+}
+
+impl CommandWord {
+    fn authored(text: String) -> Self {
+        Self {
+            text,
+            literal_executable: false,
+        }
+    }
+
+    fn into_candidate(
+        self,
+        kind: CompletionCandidateKind,
+    ) -> CompletionCandidate {
+        CompletionCandidate {
+            text: self.text,
+            kind,
+            literal_executable: self.literal_executable,
+        }
     }
 }
 
@@ -536,7 +625,7 @@ enum CompletionCandidateKind {
 
 #[derive(Debug)]
 struct ScoredCompletionCandidate {
-    candidate: String,
+    candidate: CommandWord,
     score: u32,
 }
 
@@ -659,7 +748,8 @@ fn accept_selected_completion_step(editor: &mut CommandEditor) -> bool {
     if selection.cursor != editor.cursor || selection.base != editor.buffer {
         return false;
     }
-    if let Some(suffix) = selection.current_suffix()
+    if !selection.candidates[selection.index].literal_executable
+        && let Some(suffix) = selection.current_suffix()
         && let Some(end) = next_completion_step_end(&suffix)
     {
         begin_text_edit(editor);

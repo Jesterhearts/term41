@@ -1178,6 +1178,31 @@ fn command_words_complete_initial_command() {
 }
 
 #[test]
+fn executable_names_are_inserted_as_one_word_for_prefix_and_fuzzy_matches() {
+    for (syntax, escape, expected) in [
+        (PathCompletionSyntax::ShellEscapes, '\\', "report\\ tool"),
+        (PathCompletionSyntax::ShellEscapes, '`', "report` tool"),
+        (PathCompletionSyntax::Nushell, '\\', "^\"report tool\""),
+    ] {
+        let settings = EditorSettings {
+            path_completion_syntax: syntax,
+            escape_character: escape,
+            ..command_settings(&["report tool"])
+        };
+        for (query, fuzzy) in [("rep", false), ("rtool", true)] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(query.into()), &settings);
+            if fuzzy {
+                assert_eq!(editor.view(&settings).candidates, [expected]);
+                apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+            }
+            apply_input(&mut editor, EditorInput::Complete, &settings);
+            assert_eq!(editor.view(&settings).text, expected);
+        }
+    }
+}
+
+#[test]
 fn right_arrow_accepts_a_command_word_offer() {
     let settings = command_settings(&["cargo"]);
     for publish_view in [false, true] {
