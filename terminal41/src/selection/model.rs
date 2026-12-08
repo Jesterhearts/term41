@@ -16,8 +16,11 @@ impl SelectionPoint {
 /// How an in-progress selection expands around the anchor/head points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionMode {
-    /// Cell-granular - one cell per pointer move.
+    /// Cell-granular mouse drag. A click without a drag is empty.
     Char,
+    /// Inclusive cell range, such as a search match. Equal endpoints select one
+    /// cell.
+    Exact,
     /// Expanded to word boundaries at each endpoint (double-click).
     Word,
     /// Whole row, end to end (triple-click).

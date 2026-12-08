@@ -41,7 +41,7 @@ pub fn start_selection(
     let SelectionPoint { row: abs_row, col } = origin;
 
     let (anchor, head) = match mode {
-        SelectionMode::Char => (origin, origin),
+        SelectionMode::Char | SelectionMode::Exact => (origin, origin),
         SelectionMode::Word => {
             let (s, e) = expand_to_word(row, col);
             (
@@ -96,7 +96,7 @@ pub fn extend_selection(
     let forward = (new_point.row, new_point.col) >= (selection.origin.row, selection.origin.col);
 
     let (anchor, head) = match selection.mode {
-        SelectionMode::Char => (selection.origin, new_point),
+        SelectionMode::Char | SelectionMode::Exact => (selection.origin, new_point),
         SelectionMode::Word => {
             let (o_start, o_end) = expand_to_word(origin_row, selection.origin.col);
             let (h_start, h_end) = expand_to_word(head_row, col);

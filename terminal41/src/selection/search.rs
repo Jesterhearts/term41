@@ -223,7 +223,7 @@ pub fn close_search(
         *selection = Some(Selection {
             anchor,
             head,
-            mode: SelectionMode::Char,
+            mode: SelectionMode::Exact,
             rendered: !search.on_alt_screen,
             origin: anchor,
         });

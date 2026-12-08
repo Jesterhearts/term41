@@ -74,6 +74,49 @@ fn selection_and_search_changes_publish_highlights_without_manual_invalidation()
 }
 
 #[test]
+fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
+    use clip41::Clipboard;
+    use clip41::ClipboardKind;
+
+    for alternate in [false, true] {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.clipboard = Clipboard::in_memory();
+        if alternate {
+            term.process(b"\x1b[?1049h");
+        }
+        term.process(b"abc");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("b"));
+        term.update_search(SearchAction::Close);
+        assert!(term.has_selection());
+        term.copy_selection(ClipboardKind::Clipboard);
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("b")
+        );
+
+        let row = if alternate { 0 } else { 2 };
+        let click = start_rendered_selection(
+            term.active(),
+            term.viewport(),
+            alternate,
+            1,
+            row,
+            SelectionMode::Char,
+        );
+        assert!(click.is_some());
+        term.set_selection(click);
+        assert!(!term.has_selection());
+        term.clipboard.set(ClipboardKind::Clipboard, "unchanged");
+        term.copy_selection(ClipboardKind::Clipboard);
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("unchanged")
+        );
+    }
+}
+
+#[test]
 fn search_navigation_publishes_visible_matches_and_bounded_offsets() {
     let mut term = TestTerm::new(10, 3, 100, 16, 8);
     term.process(b"hit0\r\nblank1\r\nblank2\r\nhit3\r\nblank4\r\nblank5\r\nhit6");
