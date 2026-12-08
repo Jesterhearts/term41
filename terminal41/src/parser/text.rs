@@ -36,11 +36,11 @@ pub(crate) fn execute_with_scrollback_policy(
         | AsciiControlBytes::VerticalTab
         | AsciiControlBytes::FormFeed => {
             clamp_cursor_to_row_width(screen, viewport);
-            advance_line(screen, viewport, preserve_top_origin_scrollback);
-            screen.last_char = None;
             if newline_mode {
                 screen.cursor.col = carriage_return_column(screen);
             }
+            advance_line(screen, viewport, preserve_top_origin_scrollback);
+            screen.last_char = None;
         }
         AsciiControlBytes::CarriageReturn => {
             screen.cursor.col = carriage_return_column(screen);
@@ -74,11 +74,10 @@ pub(super) fn advance_line(
     viewport: &Viewport,
     preserve_top_origin_scrollback: bool,
 ) {
-    let col = screen.cursor.col;
-    let inside_margins = col >= screen.left_margin
-        && (col <= screen.right_margin
-            || (col == screen.right_margin + 1 && screen.last_char.is_some()));
-    if screen.cursor.row == screen.scroll_bottom && inside_margins {
+    if screen.cursor.row == screen.scroll_bottom {
+        if !screen::cursor_within_horizontal_margins(screen) {
+            return;
+        }
         if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
             screen::scroll_up_in_margin_rectangle(screen, viewport);
         } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {

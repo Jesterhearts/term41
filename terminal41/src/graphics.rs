@@ -1410,6 +1410,9 @@ fn handle_kitty_delete(
                 store.remove_virtual_placements(id, Some(cmd.placement_id));
             } else {
                 crate::screen::retain_images(screen, |img| img.kitty_image_id != Some(id));
+                if uppercase {
+                    crate::screen::retain_images(stash, |img| img.kitty_image_id != Some(id));
+                }
                 store.remove_virtual_placements(id, None);
             }
         }
@@ -1988,6 +1991,20 @@ mod tests {
         term.process(b"\x1b_Ga=d,d=P,x=1,y=2\x1b\\");
         assert!(visible_images(&term).is_empty());
         assert!(term.kitty_images().get(42).is_none());
+    }
+
+    #[test]
+    fn uppercase_kitty_delete_by_image_id_removes_placements_on_both_screens() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b[?1049h\x1b_Ga=p,i=42,C=1,q=2\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b_Ga=d,d=I,i=42\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.kitty_images().get(42).is_none());
+        term.process(b"\x1b[?1049l");
+        assert!(visible_images(&term).is_empty());
     }
 
     #[test]

@@ -708,6 +708,13 @@ pub(super) fn cursor_report_row(
     cursor_viewport_row(screen, viewport, on_alt_screen)
 }
 
+pub(super) fn cursor_within_horizontal_margins(screen: &Screen) -> bool {
+    let col = screen.cursor.col;
+    col >= screen.left_margin
+        && (col <= screen.right_margin
+            || (col == screen.right_margin + 1 && screen.last_char.is_some()))
+}
+
 pub(super) fn scroll_up_in_margin_rectangle(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -2221,6 +2228,31 @@ mod integration_tests {
             assert_eq!(visible_row_text(&term, 1), "Aab34567hA");
             assert_eq!(visible_row_text(&term, 2), "B12     8B");
         }
+    }
+
+    #[test]
+    fn index_outside_side_margins_does_not_cross_the_bottom_margin() {
+        for control in [b"\n".as_slice(), b"\x0b", b"\x0c", b"\x1bD", b"\x1bE"] {
+            let mut term = TestTerm::new(10, 5, 10, 16, 8);
+            term.process(b"\x1b[2;1HAabcdefghA\x1b[3;1HB12345678B");
+            term.process(b"\x1b[2;3r\x1b[?69h\x1b[4;8s\x1b[3;1H");
+            term.process(control);
+            assert_eq!(term.cursor(), (2, 0));
+            assert_eq!(visible_row_text(&term, 1), "AabcdefghA");
+            assert_eq!(visible_row_text(&term, 2), "B12345678B");
+        }
+    }
+
+    #[test]
+    fn reverse_index_scrolls_only_inside_the_margin_rectangle() {
+        let mut term = TestTerm::new(10, 5, 10, 16, 8);
+        term.process(b"\x1b[2;1HAabcdefghA\x1b[3;1HB12345678B");
+        term.process(b"\x1b[2;3r\x1b[?69h\x1b[4;8s\x1b[2;9H\x1bM");
+        assert_eq!(term.cursor(), (1, 8));
+        assert_eq!(visible_row_text(&term, 1), "AabcdefghA");
+        term.process(b"\x1b[2;4H\x1bM");
+        assert_eq!(visible_row_text(&term, 1), "Aab     hA");
+        assert_eq!(visible_row_text(&term, 2), "B12cdefg8B");
     }
 
     #[test]

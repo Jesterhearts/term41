@@ -274,8 +274,8 @@ fn apply_esc_next_line(
     screen_view: &Viewport,
     preserve_top_origin_scrollback: bool,
 ) {
-    super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
     screen.cursor.col = super::text::carriage_return_column(screen);
+    super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
     clamp_cursor_to_row_width(screen, screen_view);
 }
 
@@ -284,14 +284,30 @@ fn apply_esc_reverse_index(
     screen_view: &Viewport,
 ) {
     if screen.cursor.row == screen.scroll_top {
-        grid::scroll_down_in_region(
-            &mut screen.grid,
-            screen_view,
-            &mut screen.images,
-            screen.scroll_top,
-            screen.scroll_bottom,
-            1,
-        );
+        if !screen::cursor_within_horizontal_margins(screen) {
+            return;
+        }
+        if screen.left_margin != 0 || screen.right_margin < screen_view.cols - 1 {
+            grid::scroll_down_in_rect(
+                &mut screen.grid,
+                screen_view,
+                &mut screen.images,
+                screen.scroll_top,
+                screen.scroll_bottom,
+                screen.left_margin,
+                screen.right_margin,
+                1,
+            );
+        } else {
+            grid::scroll_down_in_region(
+                &mut screen.grid,
+                screen_view,
+                &mut screen.images,
+                screen.scroll_top,
+                screen.scroll_bottom,
+                1,
+            );
+        }
     } else if screen.cursor.row > 0 {
         screen.cursor.row -= 1;
     }
