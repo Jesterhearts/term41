@@ -2100,26 +2100,61 @@ mod process_tests {
             .any(|r| r.prompt_start || r.output_start || r.exit_status.is_some());
         assert!(!any_marks, "ED 2 must drop marks on visible rows");
     }
-}
-#[cfg(unix)]
-#[test]
-fn local_file_uri_preserves_a_non_utf8_directory() {
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    #[test]
+    fn local_file_uri_preserves_a_non_utf8_directory() {
+        use std::os::unix::ffi::OsStrExt;
 
-    let mut term = crate::test_support::TestTerm::new_80x24();
-    term.inner.set_shell_prompt_token(Some("directory-token"));
-    term.process(
-        b"\x1b]7;file://localhost/old\x07\x1b]133;A\x07\x1b]133;B;term41=directory-token\x07",
-    );
-    term.process(
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.inner.set_shell_prompt_token(Some("directory-token"));
+        term.process(
+            b"\x1b]7;file://localhost/old\x07\x1b]133;A\x07\x1b]133;B;term41=directory-token\x07",
+        );
+        term.process(
         b"\x1b]7;file://localhost/work/%FF\x07\x1b]133;A\x07\x1b]133;B;term41=directory-token\x07",
     );
-    assert_eq!(
-        term.inner
-            .local_reported_directory()
-            .unwrap()
-            .as_os_str()
-            .as_bytes(),
-        b"/work/\xff"
-    );
+        assert_eq!(
+            term.inner
+                .local_reported_directory()
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"/work/\xff"
+        );
+    }
+
+    #[test]
+    fn links_remain_hit_testable_after_command_output_is_archived() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(
+            b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]8;;https://example.com\x07L\x1b]8;;\x07",
+        );
+        let find_link = |term: &TestTerm| {
+            (0..term.viewport.rows).find(|&row| {
+                crate::view::rendered_hyperlink_at(
+                    &term.active,
+                    &term.viewport,
+                    &term.hyperlinks,
+                    false,
+                    row,
+                    0,
+                ) == Some("https://example.com")
+            })
+        };
+        assert!(find_link(&term).is_some());
+        term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        let link_row = find_link(&term).expect("archived output link");
+        assert!(
+            crate::view::rendered_hyperlink_at(
+                &term.active,
+                &term.viewport,
+                &term.hyperlinks,
+                false,
+                link_row + 1,
+                0,
+            )
+            .is_none()
+        );
+        assert_eq!(term.active.scrollback_blocks.len(), 1);
+    }
 }

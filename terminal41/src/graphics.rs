@@ -1792,22 +1792,27 @@ mod tests {
     }
 
     #[test]
-    fn deferred_file_display_does_not_reach_the_next_screen() {
+    fn deferred_file_display_does_not_use_a_stale_screen_or_grid_position() {
         let payload = write_temp_payload("stale-screen", &[255, 0, 0, 255]);
         let encoded = BASE64.encode(payload.to_string_lossy().as_bytes());
-        let mut term = TestTerm::new_80x24();
-        term.process(b"prompt\x1b[?1049h");
-        term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
-        let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
-        term.process(b"\x1b[?1049l");
-        let before = term.active.cursor;
-        let effects = crate::apply::apply_prepared_kitty_file(&mut term.inner, file);
-        assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
-        assert!(term.active.images.is_empty());
-        assert_eq!(
-            (term.active.cursor.row, term.active.cursor.col),
-            (before.row, before.col)
-        );
+        for (start, update) in [
+            (&b"prompt\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
+            (&b"\x1b[24;2H"[..], &b"\n"[..]),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(start);
+            term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
+            let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+            term.process(update);
+            let before = term.active.cursor;
+            let effects = crate::apply::apply_prepared_kitty_file(&mut term.inner, file);
+            assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
+            assert!(term.active.images.is_empty());
+            assert_eq!(
+                (term.active.cursor.row, term.active.cursor.col),
+                (before.row, before.col)
+            );
+        }
         std::fs::remove_file(payload).unwrap();
     }
 
@@ -1823,6 +1828,7 @@ mod tests {
             &[0, 255, 0, 255]
         );
     }
+
     fn kitty_virtual_rgba(
         image_id: u32,
         rgba: &[u8],

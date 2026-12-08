@@ -2042,6 +2042,40 @@ mod tests {
         };
         assert_eq!(window_dir, Some(PathBuf::from("/tmp")));
         assert_eq!(window_dir, tab_dir);
+
+        let home = std::env::temp_dir().join(format!("term41-palette-home-{}", std::process::id()));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        host.input.new_tab_input = None;
+        host.input.active_tab = Some(tab);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .shell_history
+            .environment = Some(vec![("HOME".into(), home.clone().into_os_string())].into());
+        for action in [Action::OpenWindow, Action::NewTab] {
+            assert!(run_local_command_palette_invocation(
+                &mut host,
+                CommandPaletteInvocation {
+                    action,
+                    argument: Some(CommandPaletteArgument::WorkingDirectory("~/work".into())),
+                },
+                tab,
+            ));
+        }
+        let AppEvent::Window(_, WindowMessage::OpenWindow(window_dir)) =
+            replies.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected a window launch in the session home");
+        };
+        let RenderEvent::SpawnNewTab { cwd: tab_dir } = actions.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected a tab launch in the session home");
+        };
+        assert_eq!(window_dir, Some(work));
+        assert_eq!(tab_dir, window_dir);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]

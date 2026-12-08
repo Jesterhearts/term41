@@ -107,20 +107,15 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
 fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> String {
     let var = |name| get(name).filter(|value| !value.is_empty());
     let mut hash = std::hash::DefaultHasher::new();
-    if let Some(socket) = var("WAYLAND_SOCKET") {
-        // An inherited Wayland connection takes precedence over the named
-        // display.
-        "wayland-socket".hash(&mut hash);
-        let identity = socket
-            .to_str()
-            .and_then(|fd| fd.parse::<u32>().ok())
-            .and_then(|fd| fs::read_link(format!("/proc/self/fd/{fd}")).ok());
-        identity
-            .map_or(socket, PathBuf::into_os_string)
-            .hash(&mut hash);
-    } else if let Some(display) = var("WAYLAND_DISPLAY") {
+    if let Some(display) = var("WAYLAND_DISPLAY") {
+        // The inherited FD identifies a connection, even when multiple
+        // launches connect to this same named display.
         "wayland".hash(&mut hash);
         display.hash(&mut hash);
+    } else if var("WAYLAND_SOCKET").is_some() {
+        // Without a display name, the FD number cannot identify the compositor.
+        "unnamed-wayland".hash(&mut hash);
+        std::process::id().hash(&mut hash);
     } else if let Some(display) = var("DISPLAY") {
         "x11".hash(&mut hash);
         display.hash(&mut hash);
@@ -559,6 +554,20 @@ mod tests {
         let second = elect_in(&dir.0.join(scope("wayland-2")), &launch(2)).unwrap();
         assert!(matches!(first, Election::Master(_)));
         assert!(matches!(second, Election::Master(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_wayland_display_has_one_scope_for_distinct_connections() {
+        let scope = |socket: Option<&str>| {
+            display_scope(|name| match name {
+                "WAYLAND_DISPLAY" => Some("wayland-2".into()),
+                "WAYLAND_SOCKET" => socket.map(OsString::from),
+                _ => None,
+            })
+        };
+        assert_eq!(scope(Some("4")), scope(Some("9")));
+        assert_eq!(scope(None), scope(Some("4")));
     }
 
     #[test]

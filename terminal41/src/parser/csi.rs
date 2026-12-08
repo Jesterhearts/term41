@@ -49,22 +49,19 @@ fn cursor_report_position(
     viewport: &Viewport,
     on_alt_screen: bool,
 ) -> (u32, u32) {
+    let col = screen
+        .cursor
+        .col
+        .min(current_row_display_cols(screen, viewport) - 1);
     if screen.origin_mode {
         return (
             screen.cursor.row.saturating_sub(screen.scroll_top) + 1,
-            screen
-                .cursor
-                .col
-                .min(screen.right_margin)
+            col.min(screen.right_margin)
                 .saturating_sub(screen.left_margin)
                 + 1,
         );
     }
     let row = screen::cursor_report_row(screen, viewport, on_alt_screen);
-    let col = screen
-        .cursor
-        .col
-        .min(current_row_display_cols(screen, viewport) - 1);
     (row + 1, col + 1)
 }
 
