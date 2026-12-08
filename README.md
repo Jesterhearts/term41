@@ -114,7 +114,8 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | OSC 1337 inline images                               | Supported | Includes multipart image payloads.                                                                        |
 | OSC 1337 `ReportCellSize`                            | Supported | Used by image-aware tools to size output.                                                                 |
 | OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
-| iTerm2 upload / download / silent file placement     | Unplanned | Host-triggered local file transfer is outside the trust model.                                            |
+| iTerm2 downloads                                     | Supported | Each file needs approval and a destination chosen in the system save dialog.                              |
+| iTerm2 upload / silent file placement                | Unplanned | Terminal output cannot read local files for upload or choose where to save a download.                    |
 | iTerm2 terminal chrome controls                      | Unplanned | Profile switching, focus stealing, cursor guides, attention effects, and similar trusted-UI manipulation. |
 | iTerm2 custom buttons                                | Unplanned | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
 | OSC 1337 current-directory / user-var style metadata | Supported | `CurrentDir` and `SetUserVar` record untrusted session metadata.                                          |

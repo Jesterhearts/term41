@@ -76,6 +76,7 @@ pub(crate) fn request_permission(
     }
     let modal = host.modals.permission_modal.as_ref();
     if modal.is_some()
+        || host.modals.pending_download.is_some()
         || matches!(
             host.modals.confirmation,
             Some(super::Confirmation::CloseWindow(_))
@@ -91,6 +92,14 @@ pub(crate) fn request_permission(
             return;
         }
         if pending.len() >= 3 {
+            if matches!(
+                request,
+                PermissionRequest::ItermDownload(_) | PermissionRequest::ReplaceDownload { .. }
+            ) {
+                tracing::debug!(
+                    "Discarded an iTerm2 download because the permission queue is full"
+                );
+            }
             resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
         } else {
             pending.push_back((tab_id, request));
@@ -108,6 +117,17 @@ fn show_permission_modal(
     let detail = match &request {
         PermissionRequest::Clipboard(request, _) => request.permission_feature(),
         PermissionRequest::KittyFile(request) => request.permission_feature(),
+        PermissionRequest::ItermDownload(download) => {
+            super::downloads::permission_details(download)
+        }
+        PermissionRequest::ReplaceDownload { path, .. } => {
+            let path: String = path
+                .to_string_lossy()
+                .chars()
+                .flat_map(char::escape_debug)
+                .collect();
+            format!("Replace existing file?\n{path}")
+        }
         PermissionRequest::OpenLink(url) => {
             let escaped: String = url.chars().flat_map(char::escape_debug).collect();
             format!("Open link in browser\n{escaped}")
@@ -156,6 +176,7 @@ pub(crate) fn settle_permission_modal(
 
 pub(crate) fn show_next_permission(host: &mut WindowHost) {
     if host.modals.permission_modal.is_none()
+        && host.modals.pending_download.is_none()
         && !matches!(
             host.modals.confirmation,
             Some(super::Confirmation::CloseWindow(_))
@@ -170,6 +191,9 @@ pub(crate) fn discard_tab_permissions(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
+    if let Some(download) = &mut host.modals.pending_download {
+        download.cancel_for_tab(tab_id);
+    }
     let mut queued = std::mem::take(&mut host.modals.queued_permission_requests);
     while let Some((tab, request)) = queued.pop_front() {
         if tab == tab_id {

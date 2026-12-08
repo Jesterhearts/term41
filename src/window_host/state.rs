@@ -106,6 +106,7 @@ pub(crate) enum WindowMessage {
     DismissRecordingPopup(u64),
     ShowCloseWindowConfirmation(Vec<TabId>),
     ShowToast(String),
+    DownloadFinished(std::io::Result<super::downloads::SaveOutcome>),
 }
 
 /// Worker replies addressed to a session follow it across window moves.
@@ -246,6 +247,8 @@ pub(crate) enum PermissionDecision {
 pub(crate) enum PermissionRequest {
     Clipboard(ClipboardRequest, Option<u32>),
     KittyFile(Box<KittyFileRequest>),
+    ItermDownload(terminal41::ItermDownload),
+    ReplaceDownload { path: PathBuf, bytes: Vec<u8> },
     OpenLink(String),
 }
 
@@ -502,6 +505,7 @@ pub(crate) struct WindowMetrics {
 pub(crate) struct ModalRuntime {
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
+    pub(crate) pending_download: Option<super::downloads::PendingDownload>,
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,

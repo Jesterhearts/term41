@@ -354,6 +354,9 @@ impl WindowHost {
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
             }
+            WindowMessage::DownloadFinished(result) => {
+                super::downloads::finish_save(self, result);
+            }
             WindowMessage::ShowCloseWindowConfirmation(tabs) => {
                 super::open_close_window_confirmation(self, tabs);
             }

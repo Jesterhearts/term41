@@ -41,6 +41,7 @@ pub(crate) struct ControlState<'a> {
     pub keyboard: &'a mut crate::KittyKeyboardState,
     pub metadata: &'a mut TerminalMetadata,
     pub protocol: &'a mut TerminalProtocolState,
+    iterm_chunked: &'a mut image41::iterm::ChunkedTransmission,
     pub saved_modes: &'a mut HashMap<PrivateMode, bool>,
     pub vt52_cursor_addr: &'a mut crate::Vt52CursorAddr,
 }
@@ -73,6 +74,7 @@ impl<'a> ControlState<'a> {
             keyboard: &mut terminal.kitty_keyboard,
             metadata: &mut terminal.metadata,
             protocol: &mut terminal.protocol,
+            iterm_chunked: &mut terminal.images.iterm_chunked,
             saved_modes: &mut terminal.saved_private_modes,
             vt52_cursor_addr: &mut terminal.vt52_cursor_addr,
         }
@@ -82,6 +84,7 @@ impl<'a> ControlState<'a> {
         self,
         bell: &mut bool,
     ) {
+        self.iterm_chunked.cancel();
         crate::parser::apply_hard_reset_state()
             .screen(self.screens.active)
             .stash(self.screens.stash)

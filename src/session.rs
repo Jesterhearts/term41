@@ -76,7 +76,7 @@ pub(crate) struct SessionRoute {
 #[derive(Default)]
 pub(crate) struct PendingPermissions {
     pub(crate) clipboard: Vec<(ClipboardRequest, Option<u32>)>,
-    pub(crate) kitty: TerminalEffects,
+    pub(crate) files: TerminalEffects,
 }
 
 impl PendingPermissions {
@@ -93,7 +93,7 @@ impl PendingPermissions {
                 self.clipboard.push(request);
             }
         }
-        self.kitty.extend(requests);
+        self.files.extend(requests);
     }
 }
 
@@ -237,11 +237,12 @@ pub(crate) fn spawn_session(
                 let requests = TerminalEffects {
                     clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
                     kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),
+                    iterm_downloads: std::mem::take(&mut effects.iterm_downloads),
                     ..TerminalEffects::default()
                 };
                 if !requests.is_empty() {
                     let mut pending = effects_route.pending_permissions.lock();
-                    let notify = pending.clipboard.is_empty() && pending.kitty.is_empty();
+                    let notify = pending.clipboard.is_empty() && pending.files.is_empty();
                     let process_group = (!requests.clipboard_requests.is_empty())
                         .then(|| worker_foreground.process_group())
                         .flatten();

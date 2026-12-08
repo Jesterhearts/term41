@@ -2,6 +2,7 @@ mod actions;
 mod command_editor;
 mod command_palette;
 mod command_runtime;
+mod downloads;
 mod events;
 mod history_actions;
 mod history_deletion;

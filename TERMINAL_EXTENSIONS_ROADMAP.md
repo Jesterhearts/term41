@@ -20,10 +20,28 @@ that improve real terminal applications while preserving `term41`'s trust bounda
 
 ## Status Legend
 
+- `Supported`: implemented in `term41`.
 - `Watch`: promising, but either new, unstable, or not yet clearly adopted.
 - `Not implemented`: a known gap with no roadmap decision recorded.
 - `Explicitly not planned`: the compatibility value does not justify the security or complexity
   cost.
+
+## Supported
+
+### iTerm2 Downloads
+
+`term41` receives [iTerm2 OSC 1337 downloads][iterm-files] from tools such as `it2dl`. It accepts
+both `File` and multipart transfers. Downloads use the configured `inline_graphics_payload_bytes`
+limit, including the sum of all encoded parts.
+
+Each completed transfer from the active tab needs approval. The permission popup shows a suggested
+filename and the decoded byte count. Approving opens the system save dialog, where the user chooses
+the destination. To replace an existing file, `term41` shows a second popup with the selected path.
+Closing or leaving the tab cancels a pending save. The terminal output cannot choose a destination
+or grant permission for future downloads.
+
+Completed downloads wait in memory for approval. Each window queues at most three permission
+requests behind the current prompt or save.
 
 ## Watch
 
@@ -201,7 +219,7 @@ Includes:
 
 - kitty file transfer over the TTY
 - iTerm2 `RequestUpload`
-- iTerm2 download/silent file-placement behavior
+- silent file placement from iTerm2 escape sequences
 - local file reads from image or graphics protocols without a permission policy
 
 Kitty graphics file and temp-file reads are supported with the `[security.kitty_graphics]` file
@@ -372,6 +390,7 @@ Security:
 [capture]: https://contour-terminal.org/vt-extensions/buffer-capture/
 [color-scheme]: https://contour-terminal.org/vt-extensions/color-palette-update-notifications/
 [context]: https://uapi-group.org/specifications/specs/osc_context/
+[iterm-files]: https://iterm2.com/documentation-images.html
 [passive-mouse]: https://github.com/contour-terminal/vt-extensions/blob/master/passive-mouse-tracking.md
 [program-resume]: https://www.superlogical.com/rex/docs/build/program-resume
 [program-status]: https://www.superlogical.com/rex/docs/build/program-status

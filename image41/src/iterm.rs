@@ -1,4 +1,4 @@
-//! iTerm2 inline image protocol parser.
+//! iTerm2 inline image and download protocol parser.
 //!
 //! Wire format (OSC 1337):
 //!
@@ -16,8 +16,8 @@
 //! OSC 1337 ; FileEnd                   BEL
 //! ```
 //!
-//! This module only parses and accumulates - placement onto the grid is
-//! wired from `terminal.rs` alongside the other graphics protocols.
+//! This module only parses and accumulates file bytes. The terminal decides
+//! whether to display them inline or offer to save them.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -70,13 +70,12 @@ pub struct ItermCommand {
     pub height: Dimension,
     /// Preserve aspect ratio when only one dimension constrains the image.
     pub preserve_aspect_ratio: bool,
-    /// iTerm2 defaults `inline` to 0 ("download silently"). Terminals that
-    /// can't offer a download UI use this flag to decide whether to render
-    /// - most senders explicitly set `inline=1`.
+    /// Display an inline image instead of offering a download. Defaults to
+    /// false.
     pub inline: bool,
     /// Leave the cursor in place after displaying the image.
     pub do_not_move_cursor: bool,
-    /// Raw image bytes post-base64. Populated by `parse_file` and by
+    /// Raw file bytes post-base64. Populated by `parse_file` and by
     /// [`ChunkedTransmission::finish`]; empty for a bare `MultipartFile=`.
     pub payload: Vec<u8>,
 }
@@ -113,9 +112,6 @@ pub fn parse_file(
     }
 
     let mut cmd = parse_args(args);
-    if !cmd.inline {
-        return None;
-    }
     cmd.payload = decode_base64(b64)?;
     Some(cmd)
 }
@@ -245,7 +241,7 @@ impl ChunkedTransmission {
         header: ItermCommand,
     ) {
         self.cancel();
-        self.header = header.inline.then_some(header);
+        self.header = Some(header);
     }
 
     pub fn cancel(&mut self) {
@@ -321,12 +317,10 @@ mod tests {
     }
 
     #[test]
-    fn download_only_transfers_are_ignored() {
-        assert!(parse_file(b"File=inline=0:AAAA", PAYLOAD_LIMIT).is_none());
-        let mut chunks = ChunkedTransmission::new();
-        chunks.begin(parse_multipart_start(b"MultipartFile=inline=0").unwrap());
-        chunks.push(b"AAAA", PAYLOAD_LIMIT);
-        assert!(chunks.finish(PAYLOAD_LIMIT).is_none());
+    fn parse_file_defaults_to_download() {
+        let cmd = parse_file(b"File=:AAAA", PAYLOAD_LIMIT).unwrap();
+        assert!(!cmd.inline);
+        assert_eq!(cmd.payload, [0, 0, 0]);
     }
 
     #[test]

@@ -4,6 +4,13 @@ use crate::io::clipboard::ClipboardRequest;
 /// Maximum queued requests of each permission kind in a terminal batch.
 pub const MAX_PERMISSION_REQUESTS: usize = 4;
 
+/// A completed OSC 1337 transfer awaiting a user-selected destination.
+#[derive(Debug)]
+pub struct ItermDownload {
+    pub suggested_name: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
 pub(crate) fn push_permission<T: PartialEq>(
     pending: &mut Vec<T>,
     request: T,
@@ -30,6 +37,8 @@ pub struct TerminalEffects {
     pub clipboard_requests: Vec<ClipboardRequest>,
     /// Host-driven kitty graphics file reads that need app-level approval.
     pub kitty_file_requests: Vec<KittyFileRequest>,
+    /// Host-driven downloads that need app-level approval.
+    pub iterm_downloads: Vec<ItermDownload>,
 }
 
 impl TerminalEffects {
@@ -41,6 +50,7 @@ impl TerminalEffects {
             && !self.bell
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
+            && self.iterm_downloads.is_empty()
     }
 
     /// Merge another batch into this one, preserving the latest resize
@@ -68,5 +78,13 @@ impl TerminalEffects {
                 self.kitty_file_requests.push(request);
             }
         }
+        let available = MAX_PERMISSION_REQUESTS.saturating_sub(self.iterm_downloads.len());
+        if other.iterm_downloads.len() > available {
+            tracing::debug!(
+                "Discarded iTerm2 downloads because the pending request limit was reached"
+            );
+        }
+        self.iterm_downloads
+            .extend(other.iterm_downloads.into_iter().take(available));
     }
 }

@@ -93,6 +93,12 @@ pub(crate) fn apply(
     effects: &mut TerminalEffects,
 ) -> dispatch::PendingApplication {
     let terminal = access.terminal();
+    if matches!(action, Action::CancelOsc) {
+        // A discarded OSC could have been a FilePart. Never offer a partial
+        // download.
+        terminal.images.iterm_chunked.cancel();
+        return dispatch::PendingApplication::None;
+    }
     let trusted_prompt_before = terminal.trusted_shell_prompt();
     if let Action::OscDispatch(bytes) = &action {
         terminal.shell_prompt_trust.observe(
@@ -110,7 +116,12 @@ pub(crate) fn apply(
         &mut terminal.vt52_cursor_addr,
         &mut action,
     );
-    if !private_prompt_marker {
+    if !private_prompt_marker
+        && !matches!(
+            action,
+            dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_))
+        )
+    {
         trace!("Classified action: {:?}", action);
     }
     let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
@@ -174,6 +185,7 @@ pub(crate) fn apply(
             graphics::handle_iterm_graphics(
                 data.strip_prefix(b"1337;").expect("OSC 1337 prefix"),
                 access,
+                effects,
             );
             dispatch::PendingApplication::None
         }

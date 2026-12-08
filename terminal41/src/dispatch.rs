@@ -172,9 +172,11 @@ where
         Action::ApcDispatch(data) => {
             TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))
         }
-        Action::Hook { .. } | Action::Put(_) | Action::Unhook | Action::CancelDcs => {
-            TerminalAction::Ignore
-        }
+        Action::Hook { .. }
+        | Action::Put(_)
+        | Action::Unhook
+        | Action::CancelDcs
+        | Action::CancelOsc => TerminalAction::Ignore,
     }
 }
 

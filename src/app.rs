@@ -384,6 +384,7 @@ impl AppHost {
             modals: ModalRuntime {
                 recording_popup: None,
                 permission_modal: None,
+                pending_download: None,
                 confirmation: None,
                 pending_close_confirmation: None,
                 queued_permission_requests: VecDeque::new(),

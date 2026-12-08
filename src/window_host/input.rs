@@ -429,6 +429,7 @@ pub(crate) fn apply_terminal_effects(
         bell,
         clipboard_requests,
         kitty_file_requests,
+        iterm_downloads,
     } = effects;
     let _ = target.writer.write_reply(&host_bytes);
     if let Some((cols, rows)) = resize_request
@@ -440,7 +441,11 @@ pub(crate) fn apply_terminal_effects(
         host.render.input_state.lock().pending_bell = Some(tab_id);
         unpark_thread_if_started(&host.render.thread_handle);
     }
-    debug_assert!(clipboard_requests.is_empty() && kitty_file_requests.is_empty());
+    debug_assert!(
+        clipboard_requests.is_empty()
+            && kitty_file_requests.is_empty()
+            && iterm_downloads.is_empty()
+    );
     let has_cached_editor_view = {
         let state = host.render.input_state.lock();
         state.command_editor_views.contains_key(&tab_id)
@@ -464,10 +469,17 @@ pub(crate) fn receive_permission_requests(
         .map(|(request, group)| PermissionRequest::Clipboard(request, group))
         .chain(
             pending
-                .kitty
+                .files
                 .kitty_file_requests
                 .into_iter()
                 .map(|request| PermissionRequest::KittyFile(Box::new(request))),
+        )
+        .chain(
+            pending
+                .files
+                .iterm_downloads
+                .into_iter()
+                .map(PermissionRequest::ItermDownload),
         )
     {
         request_permission(host, tab_id, request);
@@ -480,12 +492,14 @@ pub(crate) fn resolve_permission_request(
     request: PermissionRequest,
     decision: PermissionDecision,
 ) {
-    if !host
-        .input
-        .endpoints
-        .get(&tab_id)
-        .is_some_and(|target| !target.route.exited.load(Ordering::Acquire))
-    {
+    if !host.input.endpoints.get(&tab_id).is_some_and(|target| {
+        // A completed download can still be saved in a retained tab after its
+        // command exits.
+        matches!(
+            &request,
+            PermissionRequest::ItermDownload(_) | PermissionRequest::ReplaceDownload { .. }
+        ) || !target.route.exited.load(Ordering::Acquire)
+    }) {
         return;
     }
     match request {
@@ -495,6 +509,16 @@ pub(crate) fn resolve_permission_request(
         PermissionRequest::KittyFile(request) => {
             resolve_kitty_file_request(host, tab_id, *request, decision)
         }
+        PermissionRequest::ItermDownload(download) if decision == PermissionDecision::Allow => {
+            super::downloads::start_save(host, tab_id, download);
+        }
+        PermissionRequest::ItermDownload(_) => {}
+        PermissionRequest::ReplaceDownload { path, bytes }
+            if decision == PermissionDecision::Allow =>
+        {
+            super::downloads::replace_file(host, tab_id, path, bytes);
+        }
+        PermissionRequest::ReplaceDownload { .. } => {}
         PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
             drop(open::that_in_background(&url));
         }

@@ -80,6 +80,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         modals: ModalRuntime {
             recording_popup: None,
             permission_modal: None,
+            pending_download: None,
             confirmation: None,
             pending_close_confirmation: None,
             queued_permission_requests: Default::default(),
@@ -259,6 +260,38 @@ fn unverified_clipboard_reads_do_not_open_permission_prompts() {
         host.render.input_state.lock().toast.as_ref().unwrap().text,
         UNVERIFIED_CLIPBOARD_READ,
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn downloads_use_the_permission_queue_only_for_the_active_tab() {
+    let (mut host, _) = headless_host();
+    let id = TabId(1);
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    term.process(b"\x1b]1337;File=name=YS50eHQ=:YQ==\x07");
+    let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+    let route = endpoint.route.clone();
+    host.input.endpoints.insert(id, endpoint);
+
+    route.pending_permissions.lock().files = std::mem::take(&mut term.effects);
+    super::receive_permission_requests(&mut host, id);
+    assert!(host.modals.permission_modal.is_none());
+
+    host.input.active_tab = Some(id);
+    route.pending_permissions.lock().files.iterm_downloads = vec![terminal41::ItermDownload {
+        suggested_name: Some("a.txt".to_owned()),
+        bytes: b"a".to_vec(),
+    }];
+    super::receive_permission_requests(&mut host, id);
+    let state = host.render.input_state.lock();
+    let modal = state.permission_modal.as_ref().unwrap();
+    assert!(modal.feature.contains("Save incoming file?"));
+    assert!(modal.feature.contains("a.txt (1 byte)"));
+    drop(state);
+
+    super::settle_permission_modal(&mut host, PermissionDecision::Deny);
+    assert!(host.modals.permission_modal.is_none());
+    assert!(host.modals.pending_download.is_none());
 }
 
 #[cfg(all(unix, feature = "hardware-accelerated"))]

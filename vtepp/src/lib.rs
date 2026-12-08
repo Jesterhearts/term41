@@ -156,6 +156,8 @@ pub enum Action<'d> {
     /// `parse()` calls (clipboard/image payloads are large) and are reassembled
     /// inside the parser.
     OscDispatch(Vec<u8>),
+    /// An OSC was canceled or exceeded the string size limit.
+    CancelOsc,
     /// A complete APC (Application Program Command) string.
     ///
     /// Used by the kitty graphics protocol (`ESC _ G ...`). Payload contains
@@ -204,6 +206,7 @@ enum RawAction {
         byte: u8,
     },
     OscDispatch(Vec<u8>),
+    CancelOsc,
     ApcDispatch(Vec<u8>),
     Hook {
         params: Params,
@@ -609,7 +612,11 @@ impl Parser {
             State::DcsPassthrough => Some(RawAction::CancelDcs),
             State::OscString => {
                 let data = std::mem::take(&mut self.osc_buf);
-                (complete && !overflow).then_some(RawAction::OscDispatch(data))
+                if complete && !overflow {
+                    Some(RawAction::OscDispatch(data))
+                } else {
+                    Some(RawAction::CancelOsc)
+                }
             }
             State::ApcString => {
                 let data = std::mem::take(&mut self.apc_buf);
@@ -1427,6 +1434,7 @@ impl<'a> ParseIter<'a> {
                 byte,
             },
             RawAction::OscDispatch(data) => Action::OscDispatch(data),
+            RawAction::CancelOsc => Action::CancelOsc,
             RawAction::ApcDispatch(data) => Action::ApcDispatch(data),
             RawAction::Hook {
                 params,
@@ -1482,6 +1490,7 @@ mod tests {
         Csi(Vec<u8>, char),
         Esc(Vec<u8>, u8),
         Osc(Vec<u8>),
+        CancelOsc,
         Apc(Vec<u8>),
         Hook(char),
         Put(Vec<u8>),
@@ -1509,6 +1518,7 @@ mod tests {
                     byte,
                 } => Owned::Esc(intermediates.as_slice().to_vec(), byte),
                 Action::OscDispatch(d) => Owned::Osc(d),
+                Action::CancelOsc => Owned::CancelOsc,
                 Action::ApcDispatch(d) => Owned::Apc(d),
                 Action::Hook { action, .. } => Owned::Hook(action),
                 Action::Put(b) => Owned::Put(b.to_vec()),
@@ -1578,8 +1588,7 @@ mod tests {
         input.extend_from_slice(b"\x1b]");
         input.resize(input.len() + MAX_OSC_LEN + 8, b'a');
         input.push(0x07);
-        let out = osc_payloads(&input);
-        assert!(out.is_empty());
+        assert_eq!(collect(&input), [Owned::CancelOsc]);
     }
 
     #[test]
@@ -1887,7 +1896,7 @@ mod tests {
     #[test]
     fn sub_discards_an_unterminated_osc() {
         let out = collect(b"\x1b]0;title\x1a");
-        assert_eq!(out, [Owned::Execute(0x1A)]);
+        assert_eq!(out, [Owned::CancelOsc, Owned::Execute(0x1A)]);
     }
 
     #[test]

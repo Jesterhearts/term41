@@ -82,6 +82,7 @@ pub(crate) use crate::dispatch::CsiAction;
 pub(crate) use crate::drcs::DrcsStore;
 #[doc(hidden)]
 pub use crate::dynamic_color::RuntimeColorOverrides;
+pub use crate::effects::ItermDownload;
 pub use crate::effects::MAX_PERMISSION_REQUESTS;
 pub use crate::effects::TerminalEffects;
 pub(crate) use crate::feature::apply_status_display_mode;

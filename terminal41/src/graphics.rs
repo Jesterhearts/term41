@@ -1595,6 +1595,7 @@ pub(crate) fn is_iterm_image_cmd(rest: &[u8]) -> bool {
 pub(crate) fn handle_iterm_graphics(
     rest: &[u8],
     access: &mut crate::processing::TerminalAccess<'_, '_>,
+    effects: &mut crate::TerminalEffects,
 ) {
     let terminal = access.terminal();
     let limits = terminal.protocol.limits;
@@ -1615,11 +1616,23 @@ pub(crate) fn handle_iterm_graphics(
     } else {
         image41::iterm::parse_file(rest, payload_limit)
     };
-    if let Some(cmd) = cmd
-        && let Some(image) = access.without_lock(|| {
-            image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
-        })
-    {
+    let Some(cmd) = cmd else {
+        return;
+    };
+    if !cmd.inline {
+        if effects.iterm_downloads.len() < crate::MAX_PERMISSION_REQUESTS {
+            effects.iterm_downloads.push(crate::ItermDownload {
+                suggested_name: cmd.name,
+                bytes: cmd.payload,
+            });
+        } else {
+            tracing::debug!("Discarded an iTerm2 download because the terminal batch is full");
+        }
+        return;
+    }
+    if let Some(image) = access.without_lock(|| {
+        image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
+    }) {
         let terminal = access.terminal();
         place_iterm_image(
             cmd,
@@ -1830,6 +1843,49 @@ mod tests {
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].display_width, images[0].display_height), (2, 6));
+    }
+
+    #[test]
+    fn iterm_downloads_offer_bytes_without_displaying_them() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]1337;File=name=YS50eHQ=;size=999:YQ==\x07");
+        term.process(b"\x1b]1337;MultipartFile=name=Yi50eHQ=;inline=0\x1b\\");
+        term.process(b"\x1b]1337;FilePart=Y\x1b\\\x1b]1337;FilePart=mM=\x1b\\");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        term.process(b"\x1b]1337;FileEnd\x1b\\");
+
+        let downloads = &term.effects.iterm_downloads;
+        assert_eq!(downloads.len(), 2);
+        assert_eq!(downloads[0].suggested_name.as_deref(), Some("a.txt"));
+        assert_eq!(downloads[0].bytes, b"a");
+        assert_eq!(downloads[1].suggested_name.as_deref(), Some("b.txt"));
+        assert_eq!(downloads[1].bytes, b"bc");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn iterm_does_not_offer_invalid_or_partial_downloads() {
+        let mut term = TestTerm::new_80x24();
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                inline_graphics_payload_bytes: 4,
+                ..TerminalLimits::default()
+            },
+        );
+        term.process(b"\x1b]1337;File=:%%%%\x07\x1b]1337;File=:YWJjZA==\x07");
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(b"\x1b]1337;FilePart=x\x07\x1b]1337;FileEnd\x07");
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(b"\x1b]1337;FilePart=Yg==\x18\x1b]1337;FileEnd\x07");
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(b"\x1bc\x1b]1337;FileEnd\x07");
+        assert!(term.effects.iterm_downloads.is_empty());
+
+        term.process(b"\x1b]1337;File=:\x07");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        assert!(term.effects.iterm_downloads[0].bytes.is_empty());
     }
 
     #[test]
