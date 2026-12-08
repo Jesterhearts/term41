@@ -547,6 +547,8 @@ fn parse_powershell_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut command = String::new();
     for line in raw.lines() {
+        // PSReadLine adds exactly one marker before each embedded newline,
+        // even if the command already ends that line with a backtick.
         if let Some(part) = line.strip_suffix('`') {
             command.push_str(part);
             command.push('\n');
@@ -850,6 +852,27 @@ mod tests {
                 parse_powershell_history(&raw),
                 ["Get-Date\nGet-Location", "echo next"]
             );
+        }
+    }
+
+    #[test]
+    fn capped_powershell_history_skips_every_partial_record_boundary() {
+        for newline in ["\n", "\r\n"] {
+            let first = ["Get-Date``", "Get-Location", ""].join(newline);
+            let next = format!("next{newline}");
+            let raw = format!("{first}{next}");
+            assert_eq!(
+                parse_powershell_history(&raw),
+                ["Get-Date`\nGet-Location", "next"]
+            );
+            // Include a cutoff exactly at the start of the continuation,
+            // where the marker and the newline are both before the cutoff.
+            for cutoff in 1..=first.len() {
+                let read_from = cutoff.saturating_sub(3);
+                let tail = &raw.as_bytes()[read_from..];
+                let start = complete_history_start(tail, cutoff - read_from, Some(b'`'));
+                assert_eq!(&tail[start..], next.as_bytes(), "cutoff {cutoff}");
+            }
         }
     }
 
