@@ -29,9 +29,19 @@ pub struct Regions {
     pub reprobe_button: Rect,
 }
 
+#[derive(Default)]
+pub(crate) struct HitTargets {
+    pub(crate) menu: Rect,
+    pub(crate) first_demo: usize,
+    pub(crate) run_button: Rect,
+    pub(crate) reprobe_button: Rect,
+}
+
+const DEMO_HEIGHT: u16 = 2;
+
 pub fn draw(
     frame: &mut Frame<'_>,
-    app: &App,
+    app: &mut App,
 ) {
     let regions = layout_regions(frame.area());
     frame.render_widget(Clear, frame.area());
@@ -52,8 +62,10 @@ pub fn draw(
             ])
         })
         .collect();
+    let menu = Block::default().title("Feature Menu").borders(Borders::ALL);
+    let inner = menu.inner(regions.menu);
     let list = List::new(list_items)
-        .block(Block::default().title("Feature Menu").borders(Borders::ALL))
+        .block(menu)
         .highlight_style(
             Style::default()
                 .fg(Color::Black)
@@ -61,9 +73,16 @@ pub fn draw(
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
-    let mut list_state = ListState::default();
-    list_state.select(Some(app.selected_index()));
+    let mut list_state = ListState::default()
+        .with_offset(app.hit_targets.first_demo)
+        .with_selected(Some(app.selected_index()));
     frame.render_stateful_widget(list, regions.menu, &mut list_state);
+    app.hit_targets = HitTargets {
+        menu: inner,
+        first_demo: list_state.offset(),
+        run_button: regions.run_button,
+        reprobe_button: regions.reprobe_button,
+    };
 
     let selected = app.selected_demo();
     let detail = Paragraph::new(vec![
@@ -151,16 +170,18 @@ pub fn layout_regions(area: Rect) -> Regions {
 }
 
 pub fn hit_test_demo_list(
-    menu: Rect,
+    targets: &HitTargets,
+    column: u16,
     row: u16,
     demo_count: usize,
 ) -> Option<usize> {
-    if row <= menu.y || row >= menu.y + menu.height.saturating_sub(1) {
+    let menu = targets.menu;
+    if !point_in_rect(column, row, menu) {
         return None;
     }
-    let body_row = row - menu.y - 1;
-    let item = usize::from(body_row / 2);
-    (item < demo_count).then_some(item)
+    let offset = (row - menu.y) / DEMO_HEIGHT;
+    let item = targets.first_demo + usize::from(offset);
+    (offset < menu.height / DEMO_HEIGHT && item < demo_count).then_some(item)
 }
 
 pub fn point_in_rect(

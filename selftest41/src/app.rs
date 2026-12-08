@@ -3,13 +3,13 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEventKind;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
-use ratatui::layout::Rect;
 
 use crate::capabilities::CapabilityReport;
 use crate::demo::Demo;
 use crate::ui;
 
 pub struct App {
+    pub(crate) hit_targets: ui::HitTargets,
     demos: Vec<Demo>,
     selected: usize,
     capabilities: CapabilityReport,
@@ -30,6 +30,7 @@ impl App {
         capabilities: CapabilityReport,
     ) -> Self {
         Self {
+            hit_targets: ui::HitTargets::default(),
             demos,
             selected: 0,
             capabilities,
@@ -73,7 +74,6 @@ impl App {
     pub fn handle_event(
         &mut self,
         event: Event,
-        size: Rect,
     ) -> AppCommand {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
@@ -101,7 +101,7 @@ impl App {
                 KeyCode::Char('r') => AppCommand::Reprobe,
                 _ => AppCommand::None,
             },
-            Event::Mouse(mouse) => self.handle_mouse(mouse.kind, mouse.column, mouse.row, size),
+            Event::Mouse(mouse) => self.handle_mouse(mouse.kind, mouse.column, mouse.row),
             _ => AppCommand::None,
         }
     }
@@ -111,31 +111,30 @@ impl App {
         kind: MouseEventKind,
         column: u16,
         row: u16,
-        size: Rect,
     ) -> AppCommand {
-        let regions = ui::layout_regions(size);
+        let targets = &self.hit_targets;
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(index) = ui::hit_test_demo_list(regions.menu, row, self.demos.len()) {
-                    self.selected = index;
-                    return AppCommand::None;
-                }
-                if ui::point_in_rect(column, row, regions.run_button) {
+                if ui::point_in_rect(column, row, targets.run_button) {
                     return AppCommand::RunSelected;
                 }
-                if ui::point_in_rect(column, row, regions.reprobe_button) {
+                if ui::point_in_rect(column, row, targets.reprobe_button) {
                     return AppCommand::Reprobe;
+                }
+                if let Some(index) = ui::hit_test_demo_list(targets, column, row, self.demos.len())
+                {
+                    self.selected = index;
                 }
                 AppCommand::None
             }
             MouseEventKind::ScrollDown => {
-                if ui::point_in_rect(column, row, regions.menu) {
+                if ui::point_in_rect(column, row, targets.menu) {
                     self.select_next();
                 }
                 AppCommand::None
             }
             MouseEventKind::ScrollUp => {
-                if ui::point_in_rect(column, row, regions.menu) {
+                if ui::point_in_rect(column, row, targets.menu) {
                     self.select_prev();
                 }
                 AppCommand::None
@@ -154,5 +153,51 @@ impl App {
         } else {
             self.selected - 1
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyEvent;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    #[test]
+    fn buttons_and_scrolled_menu_hit_the_rendered_targets() {
+        let mut app = App::new(
+            crate::demo::catalog(),
+            crate::capabilities::fallback_report(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let button = app.hit_targets.run_button;
+        assert!(matches!(
+            app.handle_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                button.x + 1,
+                button.y + 1
+            ),
+            AppCommand::RunSelected
+        ));
+        let button = app.hit_targets.reprobe_button;
+        assert!(matches!(
+            app.handle_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                button.x + 1,
+                button.y + 1
+            ),
+            AppCommand::Reprobe
+        ));
+        assert_eq!(app.selected_index(), 0);
+
+        app.handle_event(Event::Key(KeyEvent::from(KeyCode::End)));
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let first = app.hit_targets.first_demo;
+        assert!(first > 0);
+        let menu = app.hit_targets.menu;
+        app.handle_mouse(MouseEventKind::Down(MouseButton::Left), menu.x, menu.y + 1);
+        assert_eq!(app.selected_index(), first);
     }
 }

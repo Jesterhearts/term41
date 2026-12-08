@@ -32,11 +32,27 @@ use crate::demo::DemoId;
 
 pub struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    _restore: RestoreTerminal,
+}
+
+struct RestoreTerminal;
+
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            cursor::Show,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+    }
 }
 
 impl TerminalSession {
     pub fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
+        let restore = RestoreTerminal;
         let mut stdout = io::stdout();
         execute!(
             stdout,
@@ -46,7 +62,10 @@ impl TerminalSession {
         )?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            _restore: restore,
+        })
     }
 
     pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
@@ -109,23 +128,7 @@ impl TerminalSession {
             out.flush()?;
         }
 
-        let mut chunks = Vec::new();
-        loop {
-            let bytes = read_reply_bytes(Duration::from_millis(250))?;
-            if !bytes.is_empty() {
-                if bytes == b"q" || bytes == b"Q" {
-                    break;
-                }
-                chunks.push(demo::format_bytes(&bytes));
-                if chunks.len() > 12 {
-                    let excess = chunks.len() - 12;
-                    chunks.drain(0..excess);
-                }
-                let out = self.terminal.backend_mut();
-                render_paste_focus_demo(out, &chunks)?;
-                out.flush()?;
-            }
-        }
+        capture_demo_input(self.terminal.backend_mut(), render_paste_focus_demo)?;
 
         {
             let out = self.terminal.backend_mut();
@@ -140,30 +143,18 @@ impl TerminalSession {
         {
             let out = self.terminal.backend_mut();
             render_mouse_reporting_demo(out, &[])?;
+            #[cfg(not(unix))]
+            execute!(out, EnableMouseCapture)?;
             write!(out, "\x1b[?1003h\x1b[?1006h")?;
             out.flush()?;
         }
 
-        let mut chunks = Vec::new();
-        loop {
-            let bytes = read_reply_bytes(Duration::from_millis(250))?;
-            if !bytes.is_empty() {
-                if bytes == b"q" || bytes == b"Q" {
-                    break;
-                }
-                chunks.push(demo::format_bytes(&bytes));
-                if chunks.len() > 12 {
-                    let excess = chunks.len() - 12;
-                    chunks.drain(0..excess);
-                }
-                let out = self.terminal.backend_mut();
-                render_mouse_reporting_demo(out, &chunks)?;
-                out.flush()?;
-            }
-        }
+        capture_demo_input(self.terminal.backend_mut(), render_mouse_reporting_demo)?;
 
         {
             let out = self.terminal.backend_mut();
+            #[cfg(not(unix))]
+            execute!(out, DisableMouseCapture)?;
             write!(out, "\x1b[?1006l\x1b[?1003l\x1bc")?;
             out.flush()?;
         }
@@ -234,15 +225,35 @@ fn read_reply_bytes_from_events(deadline: Instant) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-impl Drop for TerminalSession {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            cursor::Show,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
+fn capture_demo_input<W: Write>(
+    out: &mut W,
+    render: fn(&mut W, &[String]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut chunks = Vec::new();
+    loop {
+        #[cfg(unix)]
+        let chunk = {
+            let bytes = read_reply_bytes(Duration::from_millis(250))?;
+            if bytes == b"q" || bytes == b"Q" {
+                return Ok(());
+            }
+            if bytes.is_empty() {
+                continue;
+            }
+            demo::format_bytes(&bytes)
+        };
+        #[cfg(not(unix))]
+        let chunk = match event::read()? {
+            Event::Key(key) if matches!(key.code, KeyCode::Char('q' | 'Q')) => return Ok(()),
+            Event::Resize(..) => continue,
+            event => format!("{event:?}"),
+        };
+        if chunks.len() == 12 {
+            chunks.remove(0);
+        }
+        chunks.push(chunk);
+        render(out, &chunks)?;
+        out.flush()?;
     }
 }
 
@@ -267,7 +278,8 @@ fn render_paste_focus_demo(
     )?;
     write!(
         out,
-        "Paste text, switch focus away and back, then inspect the raw bytes below.\r\n"
+        "Paste text, switch focus away and back, then inspect the {} below.\r\n",
+        demo::INPUT_CAPTURE_KIND
     )?;
     write!(out, "Press q to return to selftest41.\r\n\r\n")?;
     write!(out, "Recent input chunks:\r\n")?;
@@ -293,8 +305,8 @@ fn render_mouse_reporting_demo(
     )?;
     write!(
         out,
-        "Click, drag, release, and scroll inside the terminal, then inspect the raw bytes \
-         below.\r\n"
+        "Click, drag, release, and scroll inside the terminal, then inspect the {} below.\r\n",
+        demo::INPUT_CAPTURE_KIND
     )?;
     write!(out, "Press q to return to selftest41.\r\n\r\n")?;
     write!(out, "Recent input chunks:\r\n")?;

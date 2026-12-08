@@ -19,12 +19,13 @@ fn main() -> io::Result<()> {
     let mut app = App::new(demos, capabilities);
 
     while !app.should_quit() {
-        session.terminal_mut().draw(|frame| ui::draw(frame, &app))?;
+        session
+            .terminal_mut()
+            .draw(|frame| ui::draw(frame, &mut app))?;
         let Some(event) = session.poll_event(Duration::from_millis(100))? else {
             continue;
         };
-        let size = session.terminal_mut().size()?;
-        match app.handle_event(event, size.into()) {
+        match app.handle_event(event) {
             AppCommand::None | AppCommand::Quit => {}
             AppCommand::RunSelected => {
                 let demo_id = app.selected_demo().id;

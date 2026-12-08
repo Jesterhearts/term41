@@ -127,17 +127,16 @@ pub fn catalog() -> Vec<Demo> {
         },
         Demo {
             title: "Paste & Focus",
-            summary: "Bracketed paste and focus in/out reporting, with raw byte capture.",
-            detail: "Enables focus reporting and bracketed paste, then shows the exact bytes \
-                     received from the terminal as you paste or switch focus.",
+            summary: "Bracketed paste and focus in/out reporting.",
+            detail: "Enables focus reporting and bracketed paste, then shows input as you paste \
+                     or switch focus.",
             id: DemoId::PasteFocus,
         },
         Demo {
             title: "Mouse Reporting",
-            summary: "Enables SGR mouse reporting and shows the exact bytes for clicks, drags, \
-                      and scroll.",
-            detail: "Exercises the live mouse-reporting path with raw byte capture so it is easy \
-                     to see what the terminal emits for pointer activity.",
+            summary: "Shows clicks, drags, releases, and scrolling.",
+            detail: "Enables SGR mouse reporting and shows the input received for pointer \
+                     activity.",
             id: DemoId::MouseReporting,
         },
         Demo {
@@ -1126,3 +1125,7 @@ fn run_vt52_demo(out: &mut impl Write) -> io::Result<()> {
     )?;
     Ok(())
 }
+#[cfg(unix)]
+pub(crate) const INPUT_CAPTURE_KIND: &str = "raw bytes";
+#[cfg(not(unix))]
+pub(crate) const INPUT_CAPTURE_KIND: &str = "decoded input events";
