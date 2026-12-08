@@ -112,9 +112,9 @@ impl PreparedRecording {
                 // The session accepted this recording. Keep the quota lock
                 // through eviction, on the worker so filesystem work cannot
                 // block either the window or the terminal's output thread.
-                let eviction = quota
-                    .as_ref()
-                    .map_or(Ok(()), |(_, directory)| prune_recordings(directory));
+                let eviction = quota.as_ref().map_or(Ok(()), |(_, directory)| {
+                    prune_recordings(directory, &worker_path)
+                });
                 let end = match eviction {
                     Ok(()) => {
                         drop(quota);
@@ -317,15 +317,21 @@ fn write_recording(
     }
 }
 
-fn prune_recordings(directory: &Path) -> io::Result<()> {
-    let mut total = 0_u64;
-    let mut count = 0;
-    let mut reserved = 0_u64;
+fn prune_recordings(
+    directory: &Path,
+    starting: &Path,
+) -> io::Result<()> {
+    let mut total = MAX_RECORDING_BYTES as u64;
+    let mut count = 1;
+    let mut reserved = total;
     let mut completed = Vec::new();
     for entry in directory.read_dir()? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "rec") || !entry.file_type()?.is_file() {
+        if path == starting
+            || path.extension().is_none_or(|ext| ext != "rec")
+            || !entry.file_type()?.is_file()
+        {
             continue;
         }
         count += 1;
