@@ -29,7 +29,6 @@ use super::apply_terminal_effects;
 use super::discard_tab_permissions;
 use super::dismiss_recording_popup;
 use super::handle_cursor_moved;
-use super::handle_focus_event;
 use super::handle_ime_commit;
 use super::handle_key_event;
 use super::handle_key_release;
@@ -40,6 +39,7 @@ use super::notify_interaction_changed;
 use super::present_startup_frame;
 use super::receive_permission_requests;
 use super::refresh_command_editor_view;
+use super::report_terminal_focus;
 use super::request_due_startup_redraw;
 use super::request_window_size_for_tab;
 use super::run_selection_autoscroll;
@@ -362,7 +362,13 @@ impl WindowHost {
         &mut self,
         tab_id: TabId,
     ) -> Option<super::InputEndpoint> {
-        let endpoint = self.input.endpoints.remove(&tab_id);
+        let mut endpoint = self.input.endpoints.remove(&tab_id);
+        if self.input.window_focused
+            && self.input.active_tab == Some(tab_id)
+            && let Some(endpoint) = endpoint.as_mut()
+        {
+            report_terminal_focus(endpoint, false);
+        }
         discard_tab_permissions(self, tab_id);
         self.render
             .input_state
@@ -471,12 +477,12 @@ impl WindowHost {
                         }
                     }
                 }
-                handle_focus_event(
-                    &mut self.input,
+                set_window_focus(&mut self.input, f);
+                notify_interaction_changed(
+                    &self.input,
                     &mut self.render,
                     &self.startup,
                     self.window.as_ref(),
-                    f,
                 );
                 return;
             }
@@ -627,9 +633,15 @@ pub(crate) fn activate_input_tab(
 ) {
     let previous = host.input.active_tab;
     host.input.active_tab = tab_id;
-    if let Some(previous) = previous.filter(|previous| Some(*previous) != tab_id) {
-        discard_tab_permissions(host, previous);
-        sync_tab_visibility(&host.input, previous);
+    if previous != tab_id {
+        if host.input.window_focused {
+            report_tab_focus(&mut host.input, previous, false);
+            report_tab_focus(&mut host.input, tab_id, true);
+        }
+        if let Some(previous) = previous {
+            discard_tab_permissions(host, previous);
+            sync_tab_visibility(&host.input, previous);
+        }
     }
     if let Some(tab_id) = tab_id {
         sync_tab_visibility(&host.input, tab_id);
@@ -640,6 +652,26 @@ pub(crate) fn activate_input_tab(
         }
     }
     refresh_command_editor_view(host);
+}
+
+fn set_window_focus(
+    input: &mut InputRuntime,
+    focused: bool,
+) {
+    if input.window_focused != focused {
+        input.window_focused = focused;
+        report_tab_focus(input, input.active_tab, focused);
+    }
+}
+
+fn report_tab_focus(
+    input: &mut InputRuntime,
+    tab_id: Option<TabId>,
+    focused: bool,
+) {
+    if let Some(endpoint) = tab_id.and_then(|id| input.endpoints.get_mut(&id)) {
+        report_terminal_focus(endpoint, focused);
+    }
 }
 
 fn sync_window_visibility(host: &mut WindowHost) {

@@ -49,6 +49,7 @@ pub(super) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             endpoints: HashMap::new(),
             active_tab: None,
             window_hidden: false,
+            window_focused: false,
             launch_directory: None,
             launch_environment: None,
         },
@@ -170,6 +171,69 @@ pub(super) fn read_pty_until(
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let attach = |host: &mut WindowHost, id| {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        for _ in 0..12 {
+            term.process(b"history\r\n");
+        }
+        term.process(b"\x1b[?1004h");
+        assert_eq!(term.scroll_viewport_up(6), 6);
+        let (endpoint, pty, mut reader) =
+            test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
+        assert_eq!(
+            read_pty_until(&mut reader, b"ready", Duration::from_secs(5)),
+            b"ready"
+        );
+        host.input.endpoints.insert(id, endpoint);
+        (pty, reader)
+    };
+    let a = TabId(1);
+    let b = TabId(2);
+    let (_pty_a, mut reader_a) = attach(&mut host, a);
+    let (_pty_b, mut reader_b) = attach(&mut host, b);
+
+    let check = |host: &mut WindowHost, id, reader: &mut pty_pipe41::PtyReader, expected: &[u8]| {
+        let endpoint = host.input.endpoints.get_mut(&id).unwrap();
+        // The echoed marker arrives after all reports already sent to this PTY.
+        endpoint.writer.write(b"|").unwrap();
+        assert_eq!(
+            read_pty_until(reader, b"|", Duration::from_secs(5)),
+            expected
+        );
+        assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 6);
+    };
+
+    activate_input_tab(&mut host, Some(a));
+    activate_input_tab(&mut host, Some(b));
+    check(&mut host, a, &mut reader_a, b"|");
+    check(&mut host, b, &mut reader_b, b"|");
+
+    host.handle_window_event(WindowEvent::Focused(true), false);
+    check(&mut host, b, &mut reader_b, b"\x1b[I|");
+    activate_input_tab(&mut host, Some(a));
+    activate_input_tab(&mut host, Some(a));
+    check(&mut host, a, &mut reader_a, b"\x1b[I|");
+    check(&mut host, b, &mut reader_b, b"\x1b[O|");
+
+    host.handle_window_event(WindowEvent::Focused(false), false);
+    host.handle_window_event(WindowEvent::Focused(false), false);
+    activate_input_tab(&mut host, Some(b));
+    check(&mut host, a, &mut reader_a, b"\x1b[O|");
+    check(&mut host, b, &mut reader_b, b"|");
+    host.handle_window_event(WindowEvent::Focused(true), false);
+    check(&mut host, a, &mut reader_a, b"|");
+    check(&mut host, b, &mut reader_b, b"\x1b[I|");
 }
 
 #[cfg(test)]

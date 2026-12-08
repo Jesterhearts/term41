@@ -343,6 +343,7 @@ impl AppHost {
                 endpoints,
                 active_tab,
                 window_hidden: false,
+                window_focused: false,
                 launch_directory: cwd.clone(),
                 launch_environment: environment.clone(),
             },

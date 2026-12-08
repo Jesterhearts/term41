@@ -392,6 +392,7 @@ pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) active_tab: Option<TabId>,
     pub(crate) window_hidden: bool,
+    pub(crate) window_focused: bool,
     pub(crate) launch_directory: Option<PathBuf>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
 }

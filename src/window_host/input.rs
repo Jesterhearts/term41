@@ -27,7 +27,6 @@ use winit::keyboard::KeyCode;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
-use winit::window::Window;
 
 use super::ActionOwner;
 use super::CommandPaletteArgument;
@@ -44,8 +43,6 @@ use super::PendingLocalPaste;
 use super::PermissionDecision;
 use super::PermissionRequest;
 use super::RecordingPopupState;
-use super::RenderRuntime;
-use super::StartupState;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
@@ -608,17 +605,11 @@ pub(crate) fn apply_approved_kitty_file(
     let _ = target.writer.write_reply(&effects.host_bytes);
 }
 
-pub(crate) fn handle_focus_event(
-    input: &mut InputRuntime,
-    render: &mut RenderRuntime,
-    startup: &StartupState,
-    window: Option<&Arc<Window>>,
+pub(crate) fn report_terminal_focus(
+    target: &mut InputEndpoint,
     focused: bool,
 ) {
-    if let Some(target) = active_input_target(input) {
-        emit_host_input(target, HostInput::FocusChanged { focused }, true);
-    }
-    notify_interaction_changed(input, render, startup, window);
+    emit_host_input(target, HostInput::FocusChanged { focused }, false);
 }
 
 fn handle_search_key(
