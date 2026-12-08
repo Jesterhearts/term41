@@ -77,7 +77,7 @@ pub fn permission_panel_rect(
     let visible_lines = lines
         .len()
         .min(permission_text_height(cell_h, surface_h, tab_bar_h));
-    let max_chars = lines
+    let max_cells = lines
         .iter()
         .map(|line| {
             line.graphemes(true)
@@ -87,7 +87,7 @@ pub fn permission_panel_rect(
         .max()
         .unwrap_or_default()
         .max(19);
-    let panel_w = ((max_chars as f32 + 4.0) * cell_w).min(surface_w);
+    let panel_w = ((max_cells as f32 + 4.0) * cell_w).min(surface_w);
     let panel_h = (visible_lines as f32 + 4.0) * cell_h;
     let panel_x = ((surface_w - panel_w) * 0.5).max(0.0);
     let panel_y = ((surface_h - panel_h + tab_bar_h) * 0.5).max(tab_bar_h);
@@ -102,7 +102,9 @@ pub fn permission_details_fit(
     surface_h: f32,
     tab_bar_h: f32,
 ) -> bool {
-    surface_w >= 23.0 * cell_w
+    cell_w > 0.0
+        && cell_h > 0.0
+        && surface_w >= 23.0 * cell_w
         && permission_lines(feature, permission_text_width(cell_w, surface_w)).len()
             <= permission_text_height(cell_h, surface_h, tab_bar_h)
 }

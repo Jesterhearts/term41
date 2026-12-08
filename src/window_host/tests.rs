@@ -898,6 +898,54 @@ mod permission_tests {
     use super::*;
 
     #[test]
+    fn mouse_and_keyboard_fit_checks_agree_for_localized_details() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 10;
+            state.cell_height = 20;
+            state.tab_count = 1;
+            state.tab_order = vec![tab];
+        }
+        request_permission(
+            &mut host,
+            tab,
+            PermissionRequest::ReplaceDownload {
+                path: format!("/{}", "\u{754c}".repeat(18)).into(),
+                bytes: Vec::new(),
+            },
+        );
+        let feature = host
+            .render
+            .input_state
+            .lock()
+            .permission_modal
+            .as_ref()
+            .unwrap()
+            .feature
+            .clone();
+        for (height, can_allow) in [(170, false), (190, true)] {
+            host.metrics.window_size = (230, height);
+            let (x, y, _, _) = renderer41::permissions::permission_button_layout(
+                &feature,
+                10.0,
+                20.0,
+                230.0,
+                height as f32,
+                30.0,
+            )
+            .yes;
+            assert_eq!(
+                permission_choice_at(&host.render, &host.metrics, f64::from(x), f64::from(y)),
+                can_allow.then_some(renderer41::PermissionChoice::Allow),
+            );
+            assert_eq!(permission_details_fit(&host), can_allow);
+        }
+    }
+
+    #[test]
     fn permission_keys_accept_y_only() {
         assert_eq!(
             permission_key_decision(&Key::Character("y".into()), ModifiersState::empty()),
