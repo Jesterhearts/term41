@@ -719,6 +719,22 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_pending_search_replaces_its_partial_results() {
+        let mut term = TestTerm::new(24, 4, 128, 16, 8);
+        term.process("hit one hit two\r\n".repeat(60).as_bytes());
+        term.inner.update_search(SearchAction::Open);
+        edit_query(&mut term.inner.search, |query| query.push_str("hit"));
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        assert!(term.search.results_pending());
+
+        term.inner.update_search(SearchAction::Append(" two"));
+        term.inner.refresh_search_matches(None);
+        assert!(!term.search.results_pending());
+        assert_eq!(term.search.matches.len(), 60);
+        assert!(term.search.matches.iter().all(|span| span.start_col == 8));
+    }
+
+    #[test]
     fn partial_scan_hides_highlights_and_defers_navigation_from_the_focused_match() {
         let mut term = TestTerm::new(24, 4, 128, 16, 8);
         term.process("hit first\r\n".repeat(60).as_bytes());
@@ -804,6 +820,28 @@ mod tests {
         term.inner.refresh_search_matches(None);
 
         assert!(term.search.matches.iter().any(|span| span.row == 1));
+    }
+
+    #[test]
+    fn wrapping_at_a_side_margin_updates_scrolled_rows_and_search_matches() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b[2;3r\x1b[?69h\x1b[4;8s\x1b[3;4Hhit\x1b[3;8H");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("hit"));
+        assert_eq!(term.search.matches[0].row, 2);
+        let (mut publisher, mut output) = crate::terminal_snapshot_buffer(&mut term.inner);
+        crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        output.update();
+        let generation = output.read().rows[1].generation;
+
+        term.process(b"XY");
+        crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        output.update();
+        let snapshot = output.read();
+        assert_ne!(snapshot.rows[1].generation, generation);
+        assert_eq!(&snapshot.rows[1].cells[3..6], ["h", "i", "t"]);
+        assert_eq!(term.search.matches[0].row, 1);
+        assert_eq!(term.search.matches.len(), 1);
     }
 
     #[test]
