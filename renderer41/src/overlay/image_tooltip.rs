@@ -16,16 +16,11 @@ pub fn image_tooltip(
     layout: &FrameLayout,
     style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
+    content: ClipRect,
 ) -> Option<Overlay> {
     if !images.iter().any(|image| image.name.is_some()) {
         return None;
     }
-    let content = ClipRect {
-        left: layout.gutter_px,
-        top: layout.tab_bar_h,
-        right: surface_w,
-        bottom: surface_h,
-    };
     let (x, y) = pointer;
     let image = images
         .iter()

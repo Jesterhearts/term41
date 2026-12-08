@@ -50,6 +50,7 @@ use renderer41::paint::visible_row_cols;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
 use renderer41::text::glyph_x;
+#[cfg(test)]
 use renderer41::text::glyph_y;
 use smol_str::SmolStr;
 use smol_str::ToSmolStr;
@@ -198,6 +199,7 @@ pub struct Renderer {
     /// Materialized terminal rows reconstructed from dirty row snapshots.
     terminal_rows: Vec<Arc<RowSnapshot>>,
     terminal_row_generations: Vec<u64>,
+    terminal_snapshot_applied: Option<(TabId, u64)>,
     terminal_block_y_offset_rows: u32,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
     cursor_blink_deadline: Instant,
@@ -516,12 +518,9 @@ impl Renderer {
             .copied()
             .unwrap_or(surface_caps.formats[0]);
 
-        let has_surface_alpha = surface_caps.alpha_modes.iter().any(|mode| {
-            matches!(
-                mode,
-                wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied
-            )
-        });
+        let has_surface_alpha = surface_caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
         if opacity < 1.0 && !has_surface_alpha {
             warn!(
                 "Window transparency is unavailable on this graphics surface; using opaque colors"
@@ -529,18 +528,14 @@ impl Renderer {
         }
         let opacity = if has_surface_alpha { opacity } else { 1.0 };
         let alpha_mode = if opacity < 1.0 {
-            let preferred = [
-                wgpu::CompositeAlphaMode::PreMultiplied,
-                wgpu::CompositeAlphaMode::PostMultiplied,
-                wgpu::CompositeAlphaMode::Inherit,
-                wgpu::CompositeAlphaMode::Auto,
-            ];
-            preferred
-                .into_iter()
-                .find(|m| surface_caps.alpha_modes.contains(m))
-                .unwrap_or(surface_caps.alpha_modes[0])
+            wgpu::CompositeAlphaMode::PreMultiplied
         } else {
-            surface_caps.alpha_modes[0]
+            surface_caps
+                .alpha_modes
+                .iter()
+                .copied()
+                .find(|mode| *mode == wgpu::CompositeAlphaMode::Opaque)
+                .unwrap_or(surface_caps.alpha_modes[0])
         };
 
         let surface_config = wgpu::SurfaceConfiguration {
@@ -629,6 +624,7 @@ impl Renderer {
             gutter_enabled,
             terminal_rows: Vec::new(),
             terminal_row_generations: Vec::new(),
+            terminal_snapshot_applied: None,
             terminal_block_y_offset_rows: 0,
             row_geometry_cache: Vec::new(),
             cursor_blink_deadline: app_started,
@@ -924,7 +920,7 @@ impl Renderer {
         if suspend_terminal_area {
             frame::apply_terminal_snapshot_status_row(self, snap);
         } else {
-            frame::apply_terminal_snapshot_rows(self, snap, block_y_offset_rows);
+            frame::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
         self.glyph_atlas
@@ -978,6 +974,10 @@ impl Renderer {
     pub fn reset_glyph_atlas(&mut self) {
         self.glyph_atlas.clear();
         self.row_geometry_cache.clear();
+    }
+
+    pub fn invalidate_terminal_rows(&mut self) {
+        self.terminal_snapshot_applied = None;
     }
 
     /// Trigger a visual bell flash. Idempotent within the flash window:

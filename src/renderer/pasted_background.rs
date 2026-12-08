@@ -145,13 +145,15 @@ pub(super) fn read_wallpaper_paste() -> std::io::Result<WallpaperPaste> {
     Ok(paste)
 }
 
-fn clipboard_wallpaper() -> Option<(&'static str, Vec<u8>)> {
+fn clipboard_wallpaper() -> Option<(&'static str, std::sync::Arc<[u8]>)> {
     const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
     if let Some(bytes) = clip41::get_raw_image_bytes()
         && let Some(kind) = infer::get(&bytes)
-        && image41::decode_image_bounded(&bytes, MAX_DECODED_BYTES).is_some()
     {
-        return Some((kind.extension(), bytes));
+        let bytes = std::sync::Arc::<[u8]>::from(bytes);
+        if image41::background::supports_wallpaper(bytes.clone()) {
+            return Some((kind.extension(), bytes));
+        }
     }
     let image = clip41::Clipboard::new().get_image()?;
     if image.rgba.len() > MAX_DECODED_BYTES {
@@ -159,5 +161,5 @@ fn clipboard_wallpaper() -> Option<(&'static str, Vec<u8>)> {
     }
     let mut data = Vec::new();
     encode_png_rgba(&mut data, image.width, image.height, &image.rgba).ok()?;
-    Some(("png", data))
+    Some(("png", data.into()))
 }

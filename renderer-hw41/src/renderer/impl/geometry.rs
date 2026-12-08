@@ -95,11 +95,66 @@ pub(super) struct RowGeometry {
     pub(super) incomplete_glyphs: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct LayerRect {
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) w: f32,
     pub(super) h: f32,
+}
+
+pub(super) fn subtract_rects(
+    rectangles: impl IntoIterator<Item = LayerRect>,
+    exclusions: &[LayerRect],
+) -> Vec<LayerRect> {
+    let mut kept = rectangles.into_iter().collect::<Vec<_>>();
+    let mut next = Vec::new();
+    for clip in exclusions {
+        for rect in kept.drain(..) {
+            let right = rect.x + rect.w;
+            let bottom = rect.y + rect.h;
+            let x0 = rect.x.max(clip.x);
+            let x1 = right.min(clip.x + clip.w);
+            let y0 = rect.y.max(clip.y);
+            let y1 = bottom.min(clip.y + clip.h);
+            if x0 >= x1 || y0 >= y1 {
+                next.push(rect);
+                continue;
+            }
+            next.extend(
+                [
+                    LayerRect {
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: y0 - rect.y,
+                    },
+                    LayerRect {
+                        x: rect.x,
+                        y: y1,
+                        w: rect.w,
+                        h: bottom - y1,
+                    },
+                    LayerRect {
+                        x: rect.x,
+                        y: y0,
+                        w: x0 - rect.x,
+                        h: y1 - y0,
+                    },
+                    LayerRect {
+                        x: x1,
+                        y: y0,
+                        w: right - x1,
+                        h: y1 - y0,
+                    },
+                ]
+                .into_iter()
+                .filter(|rect| rect.w > 0.0 && rect.h > 0.0),
+            );
+        }
+        std::mem::swap(&mut kept, &mut next);
+    }
+    kept
 }
 
 pub(super) fn append_bg_geometry(

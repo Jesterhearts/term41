@@ -43,6 +43,7 @@ pub(crate) fn shape_row(
     font_system: &mut FontSystem,
     cells: &[SmolStr],
     attrs: &[CellAttrs],
+    foregrounds: Option<&[u32]>,
     drcs: Option<drcs::Context<'_>>,
 ) -> Vec<ShapedGlyph> {
     if cells.is_empty() {
@@ -101,6 +102,8 @@ pub(crate) fn shape_row(
             preferred: &preferred,
             wants_color: &wants_color,
             wants_nerd_symbol: &wants_nerd_symbol,
+            attrs,
+            foregrounds,
         },
         ShapeFallbackState {
             has_glyph: &mut has_glyph,
@@ -119,6 +122,8 @@ struct ShapeFallbackInputs<'a> {
     preferred: &'a [Option<usize>],
     wants_color: &'a [bool],
     wants_nerd_symbol: &'a [bool],
+    attrs: &'a [CellAttrs],
+    foregrounds: Option<&'a [u32]>,
 }
 
 struct ShapeFallbackState<'a> {
@@ -245,7 +250,12 @@ fn shape_with_font_fallback(
     state: ShapeFallbackState<'_>,
 ) {
     let final_font_index = inputs.font_faces.len();
-    let runs = script_runs(inputs.row_text, inputs.col_map);
+    let runs = script_runs(
+        inputs.row_text,
+        inputs.col_map,
+        inputs.attrs,
+        inputs.foregrounds,
+    );
     let mut preferred_shapes = HashMap::new();
     let mut partial = BTreeMap::new();
     for pass in 0..2 {
@@ -300,10 +310,12 @@ fn shape_with_font_fallback(
                 let buffer = if let Some(buffer) = preferred_shapes.remove(&cache_key) {
                     buffer
                 } else {
-                    // Shape the entire script run for viable fonts so joining,
-                    // positioning and ligature context survive fallback.
+                    // Keep joining context without forming a ligature across
+                    // a face or foreground boundary.
                     let mut buffer = Buffer::new();
                     buffer.push_str(&inputs.row_text[run.clone()]);
+                    buffer.set_pre_context(&inputs.row_text[..run.start]);
+                    buffer.set_post_context(&inputs.row_text[run.end..]);
                     buffer.guess_segment_properties();
 
                     let direction = buffer.direction();
@@ -392,6 +404,8 @@ fn may_supply_glyph(
 fn script_runs(
     text: &str,
     col_map: &[u16],
+    attrs: &[CellAttrs],
+    foregrounds: Option<&[u32]>,
 ) -> Vec<Range<usize>> {
     let scripts = icu_properties::CodePointMapData::<UnicodeScript>::new();
     let mut ranges = Vec::new();
@@ -400,6 +414,22 @@ fn script_runs(
     for (offset, ch) in text.char_indices() {
         if offset != 0 && col_map[offset] == col_map[offset - 1] {
             continue;
+        }
+        let attr_mask = CellAttrs::BOLD
+            | CellAttrs::ITALIC
+            | CellAttrs::HIDDEN
+            | CellAttrs::BLINK
+            | CellAttrs::RAPID_BLINK;
+        if offset != 0 {
+            let previous = col_map[offset - 1] as usize;
+            let col = col_map[offset] as usize;
+            if (attrs[previous] ^ attrs[col]).intersects(attr_mask)
+                || foregrounds.is_some_and(|colors| colors[previous] != colors[col])
+            {
+                ranges.push(start..offset);
+                start = offset;
+                current = None;
+            }
         }
         let script = scripts.get(ch);
         if matches!(
@@ -610,7 +640,31 @@ mod tests {
     fn shaping_runs_split_at_a_script_change_between_cells() {
         let row = "a \u{05D0}\u{05B0}\u{05D1}";
         let columns = [0, 1, 2, 2, 2, 2, 3, 3];
-        assert_eq!(script_runs(row, &columns), [0..2, 2..row.len()]);
+        assert_eq!(
+            script_runs(row, &columns, &[CellAttrs::empty(); 4], None),
+            [0..2, 2..row.len()]
+        );
+    }
+
+    #[test]
+    fn a_ligature_cannot_take_cells_from_another_face_or_foreground() {
+        let mut fonts = FontSystem::new(Some("Noto Serif".into()), 18.0, 1);
+        let cells = [SmolStr::new("f"), SmolStr::new("i")];
+        let plain = [CellAttrs::empty(); 2];
+        for (attrs, colors) in [
+            ([CellAttrs::empty(), CellAttrs::ITALIC], None),
+            (plain, Some([0xff0000, 0x0000ff])),
+        ] {
+            let split = fonts.shape_styled_row(
+                &cells,
+                &attrs,
+                colors.as_ref().map(<[_; 2]>::as_slice),
+                None,
+            );
+            assert!(split.iter().any(|glyph| glyph.col == 0));
+            assert!(split.iter().any(|glyph| glyph.col == 1));
+            assert!(split.iter().all(|glyph| glyph.cells_wide == 1));
+        }
     }
 
     #[test]
@@ -642,6 +696,8 @@ mod tests {
                     preferred: &preferred,
                     wants_color: &[false; 3],
                     wants_nerd_symbol: &[false; 3],
+                    attrs: &[CellAttrs::empty(); 3],
+                    foregrounds: None,
                 },
                 ShapeFallbackState {
                     has_glyph: &mut covered,

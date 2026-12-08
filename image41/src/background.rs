@@ -18,6 +18,20 @@ use std::time::SystemTime;
 static SOURCES: LazyLock<Mutex<HashMap<SourceKey, Weak<PlaybackLease>>>> =
     LazyLock::new(Mutex::default);
 const DECODE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
+const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+/// Probe an encoded wallpaper using the same limits and decoder as playback.
+pub fn supports_wallpaper(bytes: Arc<[u8]>) -> bool {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return false;
+    }
+    #[cfg(feature = "oxideav")]
+    if is_animated_format(&bytes) {
+        return crate::oxideav_decoder::FrameReader::open_shared(bytes).is_some();
+    }
+    crate::decode_image_bounded(&bytes, MAX_DECODED_BYTES).is_some()
+}
 
 pub struct BackgroundFrame {
     pub pixels: Vec<u8>,
@@ -76,7 +90,12 @@ impl BackgroundPlayback {
         if self.seen != state.sequence {
             return Some(Duration::ZERO);
         }
-        if state.finished {
+        if state.finished
+            || state
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.delay.is_none())
+        {
             return None;
         }
         Some(
@@ -226,7 +245,6 @@ fn decode_background(
     file: File,
     path: &Path,
 ) {
-    const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
     let mut bytes = Vec::new();
     if let Err(error) = file
         .take((MAX_SOURCE_BYTES + 1) as u64)
@@ -249,7 +267,21 @@ fn decode_background(
             return;
         };
         let (width, height) = (reader.width, reader.height);
-        while let Some((pixels, delay)) = reader.next_frame_looping() {
+        let Some((pixels, delay)) = reader.next_frame() else {
+            return;
+        };
+        let second = reader.next_frame();
+        let first = BackgroundFrame {
+            pixels,
+            width,
+            height,
+            delay: second.as_ref().map(|_| delay.max(Duration::from_millis(1))),
+        };
+        if !publish_frame(&worker.0, first) || second.is_none() {
+            return;
+        }
+        let mut next = second;
+        while let Some((pixels, delay)) = next {
             let frame = BackgroundFrame {
                 pixels,
                 width,
@@ -259,6 +291,7 @@ fn decode_background(
             if !publish_frame(&worker.0, frame) {
                 return;
             }
+            next = reader.next_frame_looping();
         }
         log::warn!(
             "background image: could not continue decoding {}",
@@ -267,7 +300,7 @@ fn decode_background(
         return;
     }
 
-    let Some(image) = crate::decode_image_bounded(&bytes, 128 * 1024 * 1024) else {
+    let Some(image) = crate::decode_image_bounded(&bytes, MAX_DECODED_BYTES) else {
         log::warn!("background image: could not decode {}", path.display());
         return;
     };

@@ -131,7 +131,7 @@ mod geometry_tests {
 
     #[test]
     fn surface_cutout_clears_only_translucent_cell_backgrounds() {
-        let cutout = cell_background_cutout(false, 128, Some(48.0), 20.0, 16.0)
+        let cutout = cell_background_cutout(false, 128, 0.0, 48.0, 20.0, 16.0)
             .expect("translucent cell background");
         let (vertices, indices) = dirty_rect_clear_geometry(std::iter::once(&cutout));
         assert_eq!(vertices[0].pos, [0.0, 20.0]);
@@ -139,10 +139,10 @@ mod geometry_tests {
         assert!(vertices.iter().all(|vertex| vertex.color == 0));
         assert_eq!(indices.len(), 6);
 
-        assert!(cell_background_cutout(false, 128, None, 20.0, 16.0).is_none());
-        assert!(cell_background_cutout(true, 128, Some(48.0), 20.0, 16.0).is_none());
-        assert!(cell_background_cutout(false, 255, Some(48.0), 20.0, 16.0).is_none());
-        assert!(cell_background_cutout(false, 0, Some(48.0), 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(false, 128, 48.0, 48.0, 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(true, 128, 0.0, 48.0, 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(false, 255, 0.0, 48.0, 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(false, 0, 0.0, 48.0, 20.0, 16.0).is_none());
     }
 
     #[test]

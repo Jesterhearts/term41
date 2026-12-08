@@ -424,6 +424,17 @@ fn upload_tile(
     let row_stride = image_width * bytes_per_pixel;
     let offset = (src_y + tile.src_y) as usize * row_stride as usize
         + (src_x + tile.src_x) as usize * bytes_per_pixel as usize;
+    let tile_stride = tile.alloc.width * bytes_per_pixel;
+    let mut premultiplied = Vec::with_capacity(tile_stride as usize * tile.alloc.height as usize);
+    for row in pixels[offset..]
+        .chunks(row_stride as usize)
+        .take(tile.alloc.height as usize)
+    {
+        for &[r, g, b, alpha] in row[..tile_stride as usize].as_chunks::<4>().0 {
+            let multiply = |channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+            premultiplied.extend_from_slice(&[multiply(r), multiply(g), multiply(b), alpha]);
+        }
+    }
 
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -436,10 +447,10 @@ fn upload_tile(
             },
             aspect: wgpu::TextureAspect::All,
         },
-        &pixels[offset..],
+        &premultiplied,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(row_stride),
+            bytes_per_row: Some(tile_stride),
             rows_per_image: None,
         },
         wgpu::Extent3d {

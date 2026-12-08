@@ -151,6 +151,24 @@ pub fn glyph_y(
     glyph_axis(y, scale, texture, row_top..row_top + cell_h)
 }
 
+pub fn terminal_glyph_y(
+    font_index: usize,
+    row_top: f32,
+    cell_h: f32,
+    layout: GlyphLayout,
+    offset: f32,
+    texture: Range<f32>,
+) -> Option<(Range<f32>, Range<f32>)> {
+    if font41::is_cell_graphic(font_index)
+        && layout.columns.is_none()
+        && layout.size.vertical_layout(layout.row_offset) == (0.0, 1.0)
+    {
+        Some((row_top..row_top + cell_h, texture))
+    } else {
+        glyph_y(row_top, cell_h, layout, offset, texture)
+    }
+}
+
 pub fn glyph_x(
     cell_left: f32,
     cell_w: f32,
@@ -250,7 +268,14 @@ pub fn collect_row_glyphs(
         }
         &plain_cells
     };
-    let shaped = font_system.shape_row_with_drcs(cells, attrs, drcs);
+    let foregrounds = (0..cells.len())
+        .map(|col| {
+            let color =
+                resolve_painted_cell(snap, snap_row, row, col as u32, block_cursor, false).fg;
+            u32::from_be_bytes([0, color.red, color.green, color.blue])
+        })
+        .collect::<Vec<_>>();
+    let shaped = font_system.shape_styled_row(cells, attrs, Some(&foregrounds), drcs);
     let mut collected = Vec::with_capacity(shaped.len());
 
     let mut collect =

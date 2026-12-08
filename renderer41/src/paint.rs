@@ -1081,6 +1081,25 @@ pub fn cell_background_width(
     }
 }
 
+pub fn terminal_base_background(snap: &TermSnapshot) -> Srgb<u8> {
+    if snap.screen_reverse {
+        snap.palette.fg
+    } else {
+        snap.palette.bg
+    }
+}
+
+pub fn block_separator_foreground(
+    snap: &TermSnapshot,
+    has_wallpaper: bool,
+) -> Srgb<u8> {
+    if snap.screen_reverse && !has_wallpaper {
+        snap.palette.bg
+    } else {
+        snap.palette.fg
+    }
+}
+
 pub fn resolve_painted_cell(
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,

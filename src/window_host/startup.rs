@@ -125,6 +125,9 @@ pub(crate) fn present_startup_frame(
     }
     let (sticky_prompt_row, visible_images) = {
         let terminal = tab.terminal.lock();
+        if !terminal.matches_render_snapshot(&snap) {
+            return false;
+        }
         let sticky_prompt = renderer::sticky_prompt::row_snapshot(&terminal, &snap);
         let images = terminal41::view::visible_image_sources(
             terminal.active(),
@@ -171,9 +174,12 @@ pub(crate) fn present_startup_frame(
         &overlays,
         maximized,
     );
-    host.startup.next_redraw =
-        delay.map(|delay| Instant::now() + delay.max(Duration::from_millis(1)));
-    true
+    let success = delay.is_ok();
+    host.startup.next_redraw = match delay {
+        Ok(delay) => delay.map(|delay| Instant::now() + delay.max(Duration::from_millis(1))),
+        Err(_) => Some(Instant::now() + Duration::from_millis(16)),
+    };
+    success
 }
 
 pub(crate) fn request_due_startup_redraw(

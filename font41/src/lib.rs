@@ -24,6 +24,9 @@ mod colr;
 mod drcs;
 mod families;
 mod legacy;
+pub fn is_cell_graphic(font_index: usize) -> bool {
+    font_index == legacy::FONT_INDEX
+}
 mod loader;
 mod metrics;
 mod outline;
@@ -439,7 +442,18 @@ impl FontSystem {
         attrs: &[CellAttrs],
         drcs: Option<DrcsContext<'_>>,
     ) -> Vec<ShapedGlyph> {
-        shape::shape_row(self, cells, attrs, drcs)
+        self.shape_styled_row(cells, attrs, None, drcs)
+    }
+
+    /// Shape while keeping glyphs within runs of the same foreground style.
+    pub fn shape_styled_row(
+        &mut self,
+        cells: &[SmolStr],
+        attrs: &[CellAttrs],
+        foregrounds: Option<&[u32]>,
+        drcs: Option<DrcsContext<'_>>,
+    ) -> Vec<ShapedGlyph> {
+        shape::shape_row(self, cells, attrs, foregrounds, drcs)
     }
 
     /// Rasterize a glyph from a specific font in the chain.

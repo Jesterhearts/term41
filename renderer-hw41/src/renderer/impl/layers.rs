@@ -16,7 +16,7 @@ pub(super) struct TerminalLayer {
     pub(super) height: u32,
     pub(super) format: TextureFormat,
     // Keep the painted bounds while synchronized updates freeze rows.
-    pub(super) cell_background_rects: Vec<Option<LayerRect>>,
+    pub(super) cell_background_rects: Vec<Vec<LayerRect>>,
     pub(super) surface_clear_color: wgpu::Color,
     pub(super) needs_full_repaint: bool,
 }

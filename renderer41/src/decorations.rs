@@ -80,12 +80,15 @@ fn underline_spans(
                 // the vertex count.
                 let segments = 4u32;
                 let seg_w = cell_w / segments as f32;
-                let amplitude = (cell_h * 0.08).max(1.5);
+                let amplitude = (cell_h * 0.08)
+                    .max(1.5)
+                    .min((cell_h - thickness).max(0.0) * 0.5);
+                let center = uy - amplitude;
                 for s in 0..segments {
                     let t0 = s as f32 / segments as f32;
                     let t1 = (s + 1) as f32 / segments as f32;
-                    let y0 = uy - amplitude * (t0 * std::f32::consts::TAU).sin();
-                    let y1 = uy - amplitude * (t1 * std::f32::consts::TAU).sin();
+                    let y0 = center - amplitude * (t0 * std::f32::consts::TAU).sin();
+                    let y1 = center - amplitude * (t1 * std::f32::consts::TAU).sin();
                     let sx = x + s as f32 * seg_w;
                     let (top, bot) = if y0 < y1 {
                         (y0, y1 + thickness)

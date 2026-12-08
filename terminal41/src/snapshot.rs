@@ -127,6 +127,10 @@ pub(crate) struct SnapshotState {
 }
 
 impl SnapshotState {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn next_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.generation

@@ -535,6 +535,19 @@ impl Terminal {
         self.snapshot.mark_all();
     }
 
+    /// Whether live image and sticky-prompt geometry still belongs to this
+    /// snapshot.
+    pub fn matches_render_snapshot(
+        &self,
+        snapshot: &crate::TermSnapshot,
+    ) -> bool {
+        self.snapshot.generation() == snapshot.generation
+            && self.viewport.cols == snapshot.viewport_cols
+            && self.viewport.rows == snapshot.viewport_rows
+            && self.active.offset == snapshot.viewport_offset
+            && self.on_alt_screen == snapshot.on_alt_screen
+    }
+
     /// Update scrollback before checking whether the search selection survived
     /// output.
     pub(crate) fn track_scroll(

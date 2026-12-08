@@ -18,6 +18,7 @@ use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::next_text_blink_deadline;
+use renderer41::text::terminal_glyph_y;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -61,7 +62,6 @@ use super::dirty_rect_clear_geometry;
 use super::drcs_geometry_class;
 use super::geometry::LayerRect;
 use super::glyph_x;
-use super::glyph_y;
 use super::gutter_fill_bg_for_col0;
 use super::image_batch_for_page;
 use super::image_render_order;
@@ -87,6 +87,7 @@ use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
 
 pub(super) fn apply_terminal_snapshot_rows(
     renderer: &mut Renderer,
+    tab_id: TabId,
     snap: &TermSnapshot,
     block_y_offset_rows: u32,
 ) {
@@ -96,8 +97,12 @@ pub(super) fn apply_terminal_snapshot_rows(
         .map(|row| row.screen_row as usize + 1)
         .max()
         .unwrap_or(0);
-    if snap.reset_cached_rows
-        || renderer.terminal_rows.len() != total_rows
+    let previous = renderer
+        .terminal_snapshot_applied
+        .replace((tab_id, snap.generation));
+    if previous.is_none_or(|(tab, generation)| {
+        tab != tab_id || (snap.reset_cached_rows && generation != snap.generation)
+    }) || renderer.terminal_rows.len() != total_rows
         || renderer.terminal_block_y_offset_rows != block_y_offset_rows
         || !cached_rows_match_snapshot_shape(&renderer.terminal_rows, snap)
     {
@@ -278,11 +283,7 @@ pub(super) fn surface_clear_color(
     if has_background_image {
         return wgpu::Color::TRANSPARENT;
     }
-    let background = if snap.screen_reverse {
-        &snap.palette.fg
-    } else {
-        &snap.palette.bg
-    };
+    let background = renderer41::paint::terminal_base_background(snap);
     let alpha = f64::from(bg_alpha) / 255.0;
     wgpu::Color {
         r: f64::from(background.red) / 255.0 * alpha,
@@ -295,17 +296,18 @@ pub(super) fn surface_clear_color(
 pub(super) fn cell_background_cutout(
     has_background_image: bool,
     bg_alpha: u8,
-    right: Option<f32>,
+    left: f32,
+    right: f32,
     y: f32,
     height: f32,
 ) -> Option<LayerRect> {
-    if has_background_image || !(1..255).contains(&bg_alpha) {
+    if has_background_image || !(1..255).contains(&bg_alpha) || left >= right {
         return None;
     }
     Some(LayerRect {
-        x: 0.0,
+        x: left,
         y,
-        w: right?,
+        w: right - left,
         h: height,
     })
 }
@@ -362,7 +364,7 @@ pub(super) fn build_render_geometry(
     renderer
         .terminal_layer
         .cell_background_rects
-        .resize_with(rows.len(), || None);
+        .resize_with(rows.len(), Vec::new);
 
     for snap_row in rows {
         if row_suspended_by_terminal_area(snap_row, snap, suspend_terminal_area) {
@@ -390,7 +392,7 @@ pub(super) fn build_render_geometry(
             _ => CursorRenderState::Hidden,
         };
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
-            renderer.terminal_layer.cell_background_rects[row as usize] = None;
+            renderer.terminal_layer.cell_background_rects[row as usize].clear();
             push_terminal_dirty_rect(
                 &mut geometry,
                 snap,
@@ -405,7 +407,7 @@ pub(super) fn build_render_geometry(
             continue;
         }
         if snap.search_active && row == snap.viewport_rows - 1 {
-            renderer.terminal_layer.cell_background_rects[row as usize] = None;
+            renderer.terminal_layer.cell_background_rects[row as usize].clear();
             push_terminal_dirty_rect(
                 &mut geometry,
                 snap,
@@ -576,6 +578,7 @@ pub(super) fn build_render_geometry(
             layout,
             &card_style,
             surface_size,
+            layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
         )
     {
         render_overlay(
@@ -749,17 +752,17 @@ pub(super) fn append_row_geometry(
     rapid_blink_off: bool,
     layout: &FrameLayout,
     geometry: &mut RowGeometry,
-) -> Option<LayerRect> {
+) -> Vec<LayerRect> {
     let y = snapshot_row_y(row, snap, layout);
     if snap_row.block_separator {
         append_block_separator_row(snap, y, layout, renderer.background.is_some(), geometry);
-        return None;
+        return Vec::new();
     }
     let effective_cell_w =
         layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
     let show_behind_cells = renderer.background.is_some() || renderer.under_text_images_visible;
     let visible_cols = visible_row_cols(snap, snap_row);
-    let mut cell_background_right = None;
+    let mut cutouts: Vec<LayerRect> = Vec::new();
 
     for col in 0..visible_cols {
         let x = col as f32 * effective_cell_w + layout.gutter_px;
@@ -768,11 +771,13 @@ pub(super) fn append_row_geometry(
             resolve_painted_cell(snap, snap_row, row, col, block_cursor, show_behind_cells);
         if let Some(fill_bg) = painted.fill_bg {
             let bg_color = pack_color(&fill_bg, renderer.bg_alpha);
+            let mut left = x;
             if col == 0
                 && layout.gutter_px > 0.0
                 && let Some(gutter_bg) =
                     gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
             {
+                left = 0.0;
                 push_rect(
                     0.0,
                     y,
@@ -788,8 +793,21 @@ pub(super) fn append_row_geometry(
                 effective_cell_w,
                 renderer.surface_config.width as f32,
             );
-            if col + 1 == visible_cols {
-                cell_background_right = Some(right);
+            if let Some(cutout) = cell_background_cutout(
+                renderer.background.is_some(),
+                renderer.bg_alpha,
+                left,
+                right,
+                y,
+                layout.cell_h,
+            ) {
+                if let Some(previous) = cutouts.last_mut()
+                    && previous.x + previous.w >= left
+                {
+                    previous.w = right - previous.x;
+                } else {
+                    cutouts.push(cutout);
+                }
             }
             let bi = geometry.bg.vertices.len() as u32;
             geometry.bg.vertices.extend_from_slice(&[
@@ -868,13 +886,7 @@ pub(super) fn append_row_geometry(
         layout,
         geometry,
     );
-    cell_background_cutout(
-        show_behind_cells,
-        renderer.bg_alpha,
-        cell_background_right,
-        y,
-        layout.cell_h,
-    )
+    cutouts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -947,7 +959,8 @@ pub(super) fn append_row_glyphs(
         };
 
         let glyph_offset = layout.baseline - slot.bearing_y as f32 - glyph.y_offset;
-        let Some((glyph_y, atlas_y)) = glyph_y(
+        let Some((glyph_y, atlas_y)) = terminal_glyph_y(
+            glyph.font_index,
             y,
             layout.cell_h,
             glyph.layout,
@@ -1021,13 +1034,28 @@ pub(super) fn upload_render_geometry(
         &terminal_clear_vertices,
         &terminal_clear_indices,
     );
-    let (surface_clear_vertices, surface_clear_indices) = dirty_rect_clear_geometry(
-        renderer
-            .terminal_layer
-            .cell_background_rects
-            .iter()
-            .flatten(),
-    );
+    let image_rects = under_text_image_geometry
+        .batches
+        .iter()
+        .flat_map(|batch| batch.vertices.as_chunks::<4>().0)
+        .map(|quad| LayerRect {
+            x: quad[0].pos[0],
+            y: quad[0].pos[1],
+            w: quad[3].pos[0] - quad[0].pos[0],
+            h: quad[3].pos[1] - quad[0].pos[1],
+        })
+        .collect::<Vec<_>>();
+    let cutouts = renderer
+        .terminal_layer
+        .cell_background_rects
+        .iter()
+        .flatten();
+    let (surface_clear_vertices, surface_clear_indices) = if image_rects.is_empty() {
+        dirty_rect_clear_geometry(cutouts)
+    } else {
+        let outside_images = super::geometry::subtract_rects(cutouts.copied(), &image_rects);
+        dirty_rect_clear_geometry(outside_images.iter())
+    };
     renderer.uploads.surface_clear.upload(
         device,
         queue,
@@ -1379,17 +1407,13 @@ pub(super) fn append_block_separator_row(
     geometry: &mut RowGeometry,
 ) {
     let (x, y, width, thickness) = renderer41::decorations::block_separator_span(snap, y, layout);
-    let foreground = if snap.screen_reverse && !has_background_image {
-        &snap.palette.bg
-    } else {
-        &snap.palette.fg
-    };
+    let foreground = renderer41::paint::block_separator_foreground(snap, has_background_image);
     push_rect(
         x,
         y,
         width,
         thickness,
-        pack_color(foreground, 72),
+        pack_color(&foreground, 72),
         &mut geometry.bg.vertices,
         &mut geometry.bg.indices,
     );

@@ -65,7 +65,11 @@ struct Picture {
 
 impl FrameReader {
     pub fn open(data: Vec<u8>) -> Option<Self> {
-        Self::from_source(data.into(), None)
+        Self::open_shared(data.into())
+    }
+
+    pub(crate) fn open_shared(data: Arc<[u8]>) -> Option<Self> {
+        Self::from_source(data, None)
             .inspect_err(|e| log::warn!("media open: {e}"))
             .ok()
     }
