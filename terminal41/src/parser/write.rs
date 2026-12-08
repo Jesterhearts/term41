@@ -1146,7 +1146,14 @@ fn fit_char_to_target(
             let width = width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
-                    soft_wrap(screen, viewport, preserve_top_origin_scrollback, None);
+                    let wrap_end = (screen.cursor.col < cols).then(|| {
+                        let row = screen::active_row_index(screen, viewport);
+                        // Exclude the unused space before the wide glyph, but
+                        // keep written cells if the cursor was moved back into
+                        // this row.
+                        screen.cursor.col.max(screen.grid.rows[row].content_len()) as usize
+                    });
+                    soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
                     let width = width.min(
                         main_print_cols(screen, viewport).saturating_sub(screen.cursor.col)
                             as usize,

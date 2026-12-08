@@ -91,6 +91,41 @@ mod integration_tests {
     }
 
     #[test]
+    fn copying_a_wrapped_wide_glyph_skips_padding_but_keeps_printed_spaces() {
+        for prefix in ["abc", "ab ", "abc "] {
+            let text = format!("{prefix}\u{754c}x");
+            let mut term = TestTerm::new(4, 4, 100, 16, 8);
+            term.process(text.as_bytes());
+            term.clipboard = Clipboard::in_memory();
+
+            for (width, end_col, end_row) in [(4, 2, 1), (8, prefix.len() as u32 + 2, 0)] {
+                term.inner.resize(width, 4);
+                let selection = start_selection(
+                    &term.inner.active,
+                    &term.inner.viewport,
+                    0,
+                    0,
+                    SelectionMode::Char,
+                )
+                .unwrap();
+                let selection = extend_selection(
+                    &selection,
+                    &term.inner.active,
+                    &term.inner.viewport,
+                    end_col,
+                    end_row,
+                );
+                term.set_selection(selection);
+                term.copy_selection(ClipboardKind::Clipboard);
+                assert_eq!(
+                    term.clipboard.get(ClipboardKind::Clipboard),
+                    Some(text.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn start_selection_char_mode_is_empty_initially() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.inner.selection = start_selection(
