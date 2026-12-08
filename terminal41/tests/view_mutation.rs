@@ -7,6 +7,40 @@ use terminal41::test_support::TestTerm;
 use terminal41::view::SearchAction;
 
 #[test]
+fn height_only_resize_keeps_the_view_in_completed_command_history() {
+    let mut term = TestTerm::new(20, 4, 100, 16, 8);
+    for id in 0..12 {
+        term.process(
+            format!(
+                "\x1b]133;A\x07$ \
+                 run{id}\x1b]133;B\x07\r\n\x1b]133;C\x07out{id}!\r\n\x1b]133;D;0\x07"
+            )
+            .as_bytes(),
+        );
+    }
+    term.process(b"\x1b]133;A\x07$ new prompt");
+    assert_eq!(term.scroll_viewport_up(6), 6);
+
+    term.resize(20, 5);
+    let (_, mut output) = terminal_snapshot_buffer(&mut term);
+    output.update();
+    let snapshot = output.read();
+    assert_eq!(snapshot.viewport_offset, 6);
+    assert!(
+        snapshot
+            .rows
+            .iter()
+            .any(|row| row.cells.concat().contains("out"))
+    );
+    assert!(
+        snapshot
+            .rows
+            .iter()
+            .all(|row| !row.cells.concat().contains("new prompt"))
+    );
+}
+
+#[test]
 fn selection_and_search_changes_publish_highlights_without_manual_invalidation() {
     let mut term = TestTerm::new(10, 3, 100, 16, 8);
     term.process(b"\x1b[?1049hhello");

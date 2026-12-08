@@ -595,6 +595,9 @@ pub(super) fn trim_scrollback_blocks(
     screen.completed_block_rows -= evicted_rows as usize;
     *screen.archived_kitty_anchors.get_mut() = None;
     screen.rendered_row_base += evicted_rows;
+    if screen.offset != 0 {
+        screen.offset = screen.offset.min(rendered_scrollback_len(screen, viewport));
+    }
 }
 
 /// Rows the screen is holding on to: every completed block's rows and
@@ -1479,12 +1482,16 @@ fn resize_scrolling_grid(
             .min(new_rows as usize - 1) as u32;
     }
 
-    let scrollback = grid.scrollback_len(&Viewport {
-        rows: new_rows,
-        cols: new_cols,
-        top: 0,
-    });
-    screen.offset = screen.offset.min(scrollback);
+    if screen.offset != 0 {
+        let viewport = Viewport {
+            rows: new_rows,
+            cols: new_cols,
+            top: 0,
+        };
+        screen.offset = screen
+            .offset
+            .min(rendered_scrollback_len(screen, &viewport));
+    }
 }
 
 fn reflow_command_blocks(

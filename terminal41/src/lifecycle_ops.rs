@@ -1229,7 +1229,14 @@ pub(crate) fn resize(
     // Reflowing to a narrower window turns one stored row into several, so the
     // retained blocks can land over budget even though no new output arrived.
     screen::trim_scrollback_blocks(active, viewport);
-    screen::trim_scrollback_blocks(stash, viewport);
+    screen::trim_scrollback_blocks(
+        stash,
+        &Viewport {
+            rows: new_stash_rows,
+            cols,
+            top: 0,
+        },
+    );
 
     ResizeOutcome {
         active: active_outcome,

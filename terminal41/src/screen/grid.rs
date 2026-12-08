@@ -127,6 +127,7 @@ impl Grid {
     }
 
     /// Number of rows currently above the visible viewport.
+    #[cfg(test)]
     pub fn scrollback_len(
         &self,
         viewport: &Viewport,
