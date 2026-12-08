@@ -124,3 +124,23 @@ fn underline_spans(
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn curly_underline_does_not_damage_the_next_row() {
+    for height in [4.0, 16.0, 17.5] {
+        let thickness = (height * 0.06_f32).max(1.0);
+        let top = 32.0;
+        underline_spans(
+            CellAttrs::CURLY_UNDERLINE,
+            0.0,
+            top + height - thickness,
+            8.0,
+            thickness,
+            height,
+            |(_, y, _, h)| {
+                assert!(y >= top && y + h <= top + height);
+            },
+        );
+    }
+}

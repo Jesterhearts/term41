@@ -541,6 +541,8 @@ impl Terminal {
         &self,
         snapshot: &crate::TermSnapshot,
     ) -> bool {
+        // Mutations mark rows dirty before the producer publishes their next
+        // snapshot. Checking the live generation also covers that interval.
         self.snapshot.generation() == snapshot.generation
             && self.viewport.cols == snapshot.viewport_cols
             && self.viewport.rows == snapshot.viewport_rows

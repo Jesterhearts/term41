@@ -405,6 +405,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cell_graphic_covers_the_fitted_row_band() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let glyph = fonts
+            .shape_row(&["\u{2588}".into()], &[CellAttrs::empty()])
+            .remove(0);
+        let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
+        let texture = 0.0..raster.height as f32;
+        let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
+        for top in [0.0, 17.0] {
+            assert_eq!(
+                terminal_glyph_y(glyph.font_index, top, 17.0, layout, 0.0, texture.clone()),
+                Some((top..top + 17.0, texture.clone()))
+            );
+        }
+    }
+
+    #[test]
     fn concealed_text_emits_no_ink_in_shared_row_geometry() {
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         term.process("A\x1b[8mB\u{1f600}\x1b[28mZ".as_bytes());

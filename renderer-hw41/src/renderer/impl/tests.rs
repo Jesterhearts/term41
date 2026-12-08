@@ -126,7 +126,23 @@ mod geometry_tests {
                 surface_clear_color(&snap, 85, true),
                 wgpu::Color::TRANSPARENT
             );
+            assert_eq!(surface_clear_color(&snap, 255, true).a, 1.0);
         }
+    }
+
+    #[test]
+    fn postmultiplied_only_surface_gets_opaque_pixels() {
+        use wgpu::CompositeAlphaMode::PostMultiplied;
+        use wgpu::CompositeAlphaMode::PreMultiplied;
+
+        assert_eq!(
+            super::surface_alpha_config(&[PostMultiplied], 0.5),
+            (PostMultiplied, 1.0)
+        );
+        assert_eq!(
+            super::surface_alpha_config(&[PostMultiplied, PreMultiplied], 0.5),
+            (PreMultiplied, 0.5)
+        );
     }
 
     #[test]

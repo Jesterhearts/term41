@@ -518,25 +518,13 @@ impl Renderer {
             .copied()
             .unwrap_or(surface_caps.formats[0]);
 
-        let has_surface_alpha = surface_caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
-        if opacity < 1.0 && !has_surface_alpha {
+        let (alpha_mode, effective_opacity) =
+            surface_alpha_config(&surface_caps.alpha_modes, opacity);
+        if opacity < effective_opacity {
             warn!(
                 "Window transparency is unavailable on this graphics surface; using opaque colors"
             );
         }
-        let opacity = if has_surface_alpha { opacity } else { 1.0 };
-        let alpha_mode = if opacity < 1.0 {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else {
-            surface_caps
-                .alpha_modes
-                .iter()
-                .copied()
-                .find(|mode| *mode == wgpu::CompositeAlphaMode::Opaque)
-                .unwrap_or(surface_caps.alpha_modes[0])
-        };
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -617,7 +605,7 @@ impl Renderer {
             bg_image_layout,
             background: None,
             background_load,
-            bg_alpha: (opacity * 255.0) as u8,
+            bg_alpha: (effective_opacity * 255.0) as u8,
             bell_started: None,
             frame_retry_at: None,
             surface_occluded: false,
@@ -986,5 +974,24 @@ impl Renderer {
     /// each one rather than a single blended pulse).
     pub fn notify_bell(&mut self) {
         self.bell_started = Some(Instant::now());
+    }
+}
+
+fn surface_alpha_config(
+    modes: &[wgpu::CompositeAlphaMode],
+    opacity: f32,
+) -> (wgpu::CompositeAlphaMode, f32) {
+    use wgpu::CompositeAlphaMode::Opaque;
+    use wgpu::CompositeAlphaMode::PreMultiplied;
+
+    if opacity < 1.0 && modes.contains(&PreMultiplied) {
+        (PreMultiplied, opacity)
+    } else {
+        let mode = if modes.contains(&Opaque) {
+            Opaque
+        } else {
+            modes[0]
+        };
+        (mode, 1.0)
     }
 }

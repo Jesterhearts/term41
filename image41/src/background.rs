@@ -348,6 +348,33 @@ mod tests {
     use super::is_animated_format;
     use super::publish_frame;
 
+    #[cfg(feature = "oxideav")]
+    #[test]
+    fn only_gifs_with_multiple_frames_schedule_animation() {
+        use base64::Engine;
+
+        let single = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/\
+                      C05FVFNDQVBFMi4wAwEAAAAh+QQAGQAAACwAAAAAAgACAAAIBgABCAQQEAA7";
+        let multiple = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAGQAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBGQABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7";
+        for (encoded, animated) in [(single, false), (multiple, true)] {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            assert!(super::supports_wallpaper(bytes.clone().into()));
+            let path = std::env::temp_dir().join(format!(
+                "term41-wallpaper-{}-{animated}.gif",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            let mut playback = BackgroundPlayback::open(&path).unwrap();
+            let first = playback.first_frame().unwrap();
+            assert_eq!(first.delay.is_some(), animated);
+            assert_eq!(playback.next_frame_in().is_some(), animated);
+            drop(playback);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     #[test]
     fn concurrent_static_opens_share_pixels_and_reload_starts_a_new_generation() {
         let path = Path::new(concat!(

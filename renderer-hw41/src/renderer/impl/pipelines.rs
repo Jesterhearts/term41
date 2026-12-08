@@ -287,12 +287,9 @@ pub(super) fn build_pipeline_for_format(
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                // `blend: None` so the image's own alpha lands on the
-                // framebuffer directly. The bg pass clears at
-                // `bg_alpha` and the image quad covers the whole
-                // window; cell quads draw on top with `blend: None`
-                // too, overwriting the image where they paint.
-                blend: None,
+                // Transparent surfaces clear to zero; opaque surfaces keep
+                // their terminal base color under transparent image pixels.
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),

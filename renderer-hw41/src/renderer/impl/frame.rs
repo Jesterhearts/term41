@@ -280,7 +280,7 @@ pub(super) fn surface_clear_color(
     bg_alpha: u8,
     has_background_image: bool,
 ) -> wgpu::Color {
-    if has_background_image {
+    if has_background_image && bg_alpha != u8::MAX {
         return wgpu::Color::TRANSPARENT;
     }
     let background = renderer41::paint::terminal_base_background(snap);

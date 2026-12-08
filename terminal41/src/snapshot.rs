@@ -864,6 +864,21 @@ mod tests {
     use crate::selection::start_rendered_selection;
     use crate::selection::start_selection;
 
+    #[test]
+    fn an_alternate_screen_scroll_invalidates_live_geometry_before_publication() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 3, 0, 16, 8);
+        term.process(b"\x1b[?1049h\x1bPq#1;2;100;0;0@\x1b\\");
+        let (_, mut output) = terminal_snapshot_buffer(&mut term.inner);
+        let published = output.read().clone();
+        assert!(term.inner.matches_render_snapshot(&published));
+        term.process(b"\x1b[3;1H\n");
+        assert_eq!(term.viewport.rows, published.viewport_rows);
+        assert_eq!(term.active.offset, published.viewport_offset);
+        assert!(!term.inner.matches_render_snapshot(&published));
+    }
+
     fn terminal() -> Terminal {
         Terminal::new(
             5,
