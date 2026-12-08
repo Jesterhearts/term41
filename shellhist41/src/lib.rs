@@ -102,7 +102,13 @@ impl ShellHistoryContext<'_> {
         if self.environment.is_none() {
             return env::current_dir().ok();
         }
+        self.home_directory()
+    }
+
+    /// Home directory from the session environment.
+    pub fn home_directory(self) -> Option<PathBuf> {
         self.var("HOME")
+            .filter(|home| !home.is_empty())
             .or_else(|| {
                 if cfg!(windows) {
                     self.var("USERPROFILE")
@@ -283,35 +289,60 @@ fn read_history_tail(
 ) -> Result<Vec<u8>, ShellHistoryError> {
     fn read(
         path: &Path,
-        zsh: bool,
+        provider: ShellHistorySource,
     ) -> io::Result<Vec<u8>> {
         let mut file = fs::File::open(path)?;
         let start = file.metadata()?.len().saturating_sub(MAX_HISTORY_BYTES - 1);
-        // Keep enough lookbehind to check for a Zsh continuation even when
+        let timestamped_bash = if start != 0 && provider == ShellHistorySource::Bash {
+            // An oversized entry can start before the entire tail. Sample
+            // the start for evidence of timestamped history without scanning
+            // the unbounded part of the file.
+            let mut prefix = Vec::new();
+            (&mut file).take(4096).read_to_end(&mut prefix)?;
+            prefix
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .is_some_and(|end| bash_timestamp_offset(&prefix[..=end]).is_some())
+        } else {
+            false
+        };
+        // Keep enough lookbehind to check for a continuation even when
         // the cutoff lands just after its newline.
-        let read_from = start.saturating_sub(if zsh { 3 } else { 1 });
+        let continuation = match provider {
+            ShellHistorySource::Zsh => Some(b'\\'),
+            ShellHistorySource::PowerShell => Some(b'`'),
+            _ => None,
+        };
+        let read_from = start.saturating_sub(if continuation.is_some() { 3 } else { 1 });
         file.seek(SeekFrom::Start(read_from))?;
         let mut bytes = Vec::new();
         file.take(MAX_HISTORY_BYTES - 1 + start - read_from)
             .read_to_end(&mut bytes)?;
         if start != 0 {
-            let first_complete = complete_history_start(&bytes, (start - read_from) as usize, zsh);
+            let mut first_complete =
+                complete_history_start(&bytes, (start - read_from) as usize, continuation);
+            if provider == ShellHistorySource::Bash {
+                let tail = &bytes[first_complete..];
+                if let Some(offset) = bash_timestamp_offset(tail) {
+                    first_complete += offset;
+                } else if timestamped_bash {
+                    first_complete = bytes.len();
+                }
+            }
             bytes.drain(..first_complete);
         }
         Ok(bytes)
     }
-    read(path, provider == ShellHistorySource::Zsh).map_err(|error| {
-        ShellHistoryError::HistoryFileRead {
-            path: path.to_owned(),
-            error,
-        }
+    read(path, provider).map_err(|error| ShellHistoryError::HistoryFileRead {
+        path: path.to_owned(),
+        error,
     })
 }
 
 fn complete_history_start(
     bytes: &[u8],
     cutoff: usize,
-    zsh: bool,
+    continuation: Option<u8>,
 ) -> usize {
     bytes
         .iter()
@@ -321,9 +352,22 @@ fn complete_history_start(
         .find(|&newline| {
             let before = &bytes[..newline];
             let before = before.strip_suffix(b"\r").unwrap_or(before);
-            !zsh || !before.ends_with(b"\\")
+            continuation.is_none_or(|marker| before.last() != Some(&marker))
         })
         .map_or(bytes.len(), |newline| newline + 1)
+}
+
+fn bash_timestamp_offset(bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for raw_line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if std::str::from_utf8(line).is_ok_and(is_bash_timestamp) {
+            return Some(offset);
+        }
+        offset += raw_line.len();
+    }
+    None
 }
 
 fn decode_zsh_metafied(raw: &[u8]) -> String {
@@ -500,11 +544,19 @@ fn zsh_command_start(line: &str) -> &str {
 }
 
 fn parse_powershell_history(raw: &str) -> Vec<String> {
-    raw.lines()
-        .map(str::trim_end)
-        .filter(|command| !command.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut out = Vec::new();
+    let mut command = String::new();
+    for line in raw.lines() {
+        if let Some(part) = line.strip_suffix('`') {
+            command.push_str(part);
+            command.push('\n');
+        } else {
+            command.push_str(line.trim_end());
+            push_history_command(&mut out, &command);
+            command.clear();
+        }
+    }
+    out
 }
 
 fn parse_null_or_line_separated_history(raw: &[u8]) -> Vec<String> {
@@ -768,7 +820,7 @@ mod tests {
         for cutoff in 1..=raw.len() - b"next\n".len() {
             let read_from = cutoff.saturating_sub(3);
             let tail = &raw[read_from..];
-            let start = complete_history_start(tail, cutoff - read_from, true);
+            let start = complete_history_start(tail, cutoff - read_from, Some(b'\\'));
             assert_eq!(&tail[start..], b"next\n", "cutoff {cutoff}");
         }
     }
@@ -792,6 +844,49 @@ mod tests {
             parse_powershell_history("Get-ChildItem\r\ncargo test  \r\n\n"),
             ["Get-ChildItem", "cargo test"]
         );
+        for newline in ["\n", "\r\n"] {
+            let raw = ["Get-Date`", "Get-Location", "echo next", "unfinished`"].join(newline);
+            assert_eq!(
+                parse_powershell_history(&raw),
+                ["Get-Date\nGet-Location", "echo next"]
+            );
+        }
+    }
+
+    #[test]
+    fn capped_history_drops_multiline_fragments_but_keeps_plain_bash_lines() {
+        let path = env::temp_dir().join(format!("term41-history-tail-{}", std::process::id()));
+        for (provider, head, tail, expected) in [
+            (
+                ShellHistorySource::Bash,
+                "#1700000000\nif ",
+                "\nfi\n#1700000001\nnext\n",
+                "#1700000001\nnext\n",
+            ),
+            (ShellHistorySource::Bash, "echo ", "\nnext\n", "next\n"),
+            (
+                ShellHistorySource::Bash,
+                "plain prefix\n#1700000000\nif ",
+                "\nfi\n",
+                "",
+            ),
+            (
+                ShellHistorySource::PowerShell,
+                "echo ",
+                "`\r\n  continued`\r\nlast\r\nnext\r\n",
+                "next\r\n",
+            ),
+        ] {
+            let mut raw = String::from(head);
+            raw.push_str(&"x".repeat(MAX_HISTORY_BYTES as usize));
+            raw.push_str(tail);
+            fs::write(&path, raw).unwrap();
+            assert_eq!(
+                read_history_tail(&path, provider).unwrap(),
+                expected.as_bytes()
+            );
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

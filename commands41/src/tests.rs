@@ -7,6 +7,7 @@ fn settings(words: &[&str]) -> EditorSettings {
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: None,
+        home_dir: None,
         max_history: 20,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
@@ -21,6 +22,7 @@ fn command_settings(words: &[&str]) -> EditorSettings {
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: None,
+        home_dir: None,
         max_history: 20,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
@@ -35,6 +37,7 @@ fn path_settings(current_dir: PathBuf) -> EditorSettings {
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: Some(current_dir),
+        home_dir: None,
         max_history: 20,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
@@ -47,6 +50,58 @@ fn powershell_path_settings(current_dir: PathBuf) -> EditorSettings {
         escape_character: '`',
         ..path_settings(current_dir)
     }
+}
+
+#[test]
+fn tilde_completion_uses_the_supplied_home() {
+    let root = unique_test_dir("session-home");
+    for (name, completion) in [("first", "sample"), ("second", "subject")] {
+        let home = root.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(completion), []).unwrap();
+        let settings = EditorSettings {
+            home_dir: Some(home),
+            ..powershell_path_settings(root.clone())
+        };
+        for word in ["cat ~/s", "cat ~\\s", "cat ~//s"] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(word.into()), &settings);
+            assert_eq!(
+                editor.view(&settings).completion.as_deref(),
+                completion.get(1..)
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn undo_a_small_edit_after_a_paste_larger_than_the_undo_budget() {
+    let settings = EditorSettings::default();
+    let mut editor = CommandEditor::new();
+    let pasted = "x".repeat(4 * 1024 * 1024 + 1);
+    apply_input(&mut editor, EditorInput::Insert("draft".into()), &settings);
+    apply_input(&mut editor, EditorInput::Insert(pasted.clone()), &settings);
+    apply_input(&mut editor, EditorInput::Insert("é".into()), &settings);
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Undo, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.buffer.strip_prefix("draft"), Some(pasted.as_str()));
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Redo, &settings),
+        EditOutcome::Updated
+    );
+    assert!(editor.buffer.ends_with('é'));
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Undo, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Undo, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.buffer, "draft");
 }
 
 #[test]

@@ -41,14 +41,16 @@ pub(crate) fn command_palette_is_open(render: &RenderRuntime) -> bool {
     render.input_state.lock().command_palette.is_some()
 }
 
-pub(crate) fn open_command_palette(
-    input: &InputRuntime,
-    render: &mut RenderRuntime,
-    startup: &StartupState,
-    window: Option<&Arc<Window>>,
-) {
-    render.input_state.lock().command_palette = Some(command_palette_view());
-    notify_interaction_changed(input, render, startup, window);
+pub(crate) fn open_command_palette(host: &mut WindowHost) {
+    super::stop_selection_drag(&mut host.mouse);
+    host.mouse.palette_pressed_row = None;
+    host.render.input_state.lock().command_palette = Some(command_palette_view());
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
 }
 
 pub(crate) fn close_command_palette(
@@ -235,6 +237,7 @@ pub(crate) fn command_editor_view_for_tab(
         &config,
         target.hooked_shell,
         context.current_dir,
+        session_completion_home(target),
         command_words,
         history_entries,
         host.command.path_completions.source(tab_id),
@@ -277,6 +280,7 @@ pub(crate) fn command_editor_settings(
     config: &CommandEditorConfig,
     shell: Option<hooks41::Shell>,
     current_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
     command_words: Arc<[String]>,
     history_entries: Vec<HistoryEntry>,
     path_completion: PathCompletionSource,
@@ -287,11 +291,20 @@ pub(crate) fn command_editor_settings(
         command_completions: command_completion_settings(config),
         history_entries,
         current_dir,
+        home_dir,
         max_history: config.max_history,
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: path_completion_syntax(shell),
         path_completion,
     }
+}
+
+pub(crate) fn session_completion_home(target: &super::InputEndpoint) -> Option<PathBuf> {
+    shellhist41::ShellHistoryContext {
+        environment: target.shell_history.environment.as_deref(),
+        cwd: None,
+    }
+    .home_directory()
 }
 
 fn path_completion_syntax(shell: Option<hooks41::Shell>) -> commands41::PathCompletionSyntax {
@@ -309,6 +322,7 @@ fn path_completion_request(
     let context = command_editor_view_context(&target.terminal.lock())?;
     let settings = EditorSettings {
         current_dir: context.current_dir,
+        home_dir: session_completion_home(target),
         escape_character: target
             .hooked_shell
             .map_or('\\', hooks41::Shell::escape_character),
@@ -493,7 +507,15 @@ mod tests {
         std::fs::write(second_dir.join("bravo.txt"), []).unwrap();
         let config = CommandEditorConfig::default();
         let settings = |cwd, source| {
-            command_editor_settings(&config, None, Some(cwd), Arc::default(), Vec::new(), source)
+            command_editor_settings(
+                &config,
+                None,
+                Some(cwd),
+                None,
+                Arc::default(),
+                Vec::new(),
+                source,
+            )
         };
         let mut paths = PathCompletions::default();
         let mut first = CommandEditor::new();

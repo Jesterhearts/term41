@@ -64,6 +64,16 @@ pub fn apply_input(
     input: EditorInput,
     settings: &EditorSettings,
 ) -> EditOutcome {
+    let outcome = apply_editor_input(editor, input, settings);
+    undo::finish_edit(editor);
+    outcome
+}
+
+fn apply_editor_input(
+    editor: &mut CommandEditor,
+    input: EditorInput,
+    settings: &EditorSettings,
+) -> EditOutcome {
     completion::discard_paths_for_other_directory(editor, settings);
     if !matches!(&input, EditorInput::Insert(text) if undo::can_group_insert(text))
         && !matches!(&input, EditorInput::Vim(crate::VimKey::Text(_)))

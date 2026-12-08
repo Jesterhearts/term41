@@ -14,6 +14,9 @@ use super::update_tab_context_menu;
 use crate::renderer::PermissionChoice;
 use crate::renderer::PermissionModal;
 
+pub(crate) const UNVERIFIED_CLIPBOARD_READ: &str =
+    "Clipboard read canceled: could not verify the foreground process";
+
 pub(crate) fn permission_modal_ready(
     shown_at: Instant,
     window: Option<&winit::window::Window>,
@@ -62,6 +65,13 @@ pub(crate) fn request_permission(
 ) {
     if host.input.active_tab != Some(tab_id) {
         resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
+        return;
+    }
+    if matches!(
+        request,
+        PermissionRequest::Clipboard(terminal41::ClipboardRequest::Read { .. }, None)
+    ) {
+        super::show_toast(host, UNVERIFIED_CLIPBOARD_READ);
         return;
     }
     let modal = host.modals.permission_modal.as_ref();

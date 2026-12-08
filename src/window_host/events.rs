@@ -197,6 +197,9 @@ impl WindowHost {
                 );
                 self.startup.presenter = None;
                 self.startup.next_redraw = None;
+                for endpoint in self.input.endpoints.values() {
+                    endpoint.route.view.lock().startup_redraw = None;
+                }
                 if let Some(tx) = self.startup.release_tx.take() {
                     let _ = tx.send(std::mem::take(&mut self.startup.tabs));
                 }
@@ -466,13 +469,15 @@ impl WindowHost {
                 sync_window_visibility(self);
                 if !f {
                     super::stop_selection_drag(&mut self.mouse);
+                    self.mouse.palette_pressed_row = None;
+                    self.mouse.last_motion_position = None;
                     update_hovered_tab_bar_button(&self.render, None);
                     self.render.input_state.lock().image_hover_pointer = None;
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     self.keyboard.forwarded_keys.clear();
                     if !x11_tab_drag_has_pointer_grab(self) {
                         self.render.input_state.lock().tab_drag = None;
-                        self.mouse.mouse_buttons.left = false;
+                        self.mouse.mouse_buttons = Default::default();
                         if let Some(window) = &self.window {
                             window.set_cursor(winit::window::CursorIcon::Default);
                         }
@@ -512,7 +517,7 @@ impl WindowHost {
                     event.state,
                 );
                 if event.state == ElementState::Released {
-                    handle_key_release(self, event);
+                    handle_key_release(self, event.physical_key, &event.logical_key);
                     return;
                 }
                 match &event.logical_key {

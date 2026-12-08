@@ -23,6 +23,7 @@ use pty_pipe41::Pty;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
+use terminal41::io::clipboard::ClipboardRequest;
 use terminal41::settings;
 
 use crate::app::WindowProxy;
@@ -74,8 +75,26 @@ pub(crate) struct SessionRoute {
 
 #[derive(Default)]
 pub(crate) struct PendingPermissions {
-    pub(crate) effects: TerminalEffects,
-    pub(crate) clipboard_groups: Vec<Option<u32>>,
+    pub(crate) clipboard: Vec<(ClipboardRequest, Option<u32>)>,
+    pub(crate) kitty: TerminalEffects,
+}
+
+impl PendingPermissions {
+    fn extend(
+        &mut self,
+        mut requests: TerminalEffects,
+        group: Option<u32>,
+    ) {
+        for request in std::mem::take(&mut requests.clipboard_requests) {
+            let request = (request, group);
+            if self.clipboard.len() < terminal41::MAX_PERMISSION_REQUESTS
+                && !self.clipboard.contains(&request)
+            {
+                self.clipboard.push(request);
+            }
+        }
+        self.kitty.extend(requests);
+    }
 }
 
 pub(crate) struct SessionView {
@@ -219,13 +238,11 @@ pub(crate) fn spawn_session(
                 };
                 if !requests.is_empty() {
                     let mut pending = effects_route.pending_permissions.lock();
-                    let notify = pending.effects.is_empty();
+                    let notify = pending.clipboard.is_empty() && pending.kitty.is_empty();
                     let process_group = (!requests.clipboard_requests.is_empty())
                         .then(|| worker_foreground.process_group())
                         .flatten();
-                    pending.effects.extend(requests);
-                    let count = pending.effects.clipboard_requests.len();
-                    pending.clipboard_groups.resize(count, process_group);
+                    pending.extend(requests, process_group);
                     drop(pending);
                     if notify {
                         proxy.send_tab_event(id, TabMessage::PermissionRequestsReady);
@@ -278,4 +295,32 @@ pub(crate) fn spawn_session(
             route,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_reads_coalesce_only_within_each_foreground_group() {
+        let request = ClipboardRequest::Read {
+            kind: clip41::ClipboardKind::Clipboard,
+            response_selector: b"c".to_vec(),
+            c1_mode: terminal41::C1Mode::SevenBit,
+        };
+        let mut pending = PendingPermissions::default();
+        for group in [3, 3, 9, 9] {
+            pending.extend(
+                TerminalEffects {
+                    clipboard_requests: vec![request.clone()],
+                    ..Default::default()
+                },
+                Some(group),
+            );
+        }
+        assert_eq!(
+            pending.clipboard,
+            [(request.clone(), Some(3)), (request, Some(9))]
+        );
+    }
 }

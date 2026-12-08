@@ -251,6 +251,7 @@ pub(crate) fn command_editor_settings_for_mouse(
         return None;
     }
     let shell = target.hooked_shell;
+    let home = super::session_completion_home(target);
     let context = {
         let terminal = target.terminal.lock();
         command_editor_view_context(&terminal)
@@ -263,6 +264,7 @@ pub(crate) fn command_editor_settings_for_mouse(
             &config,
             shell,
             context.current_dir,
+            home,
             command_words,
             history_entries,
             host.command.path_completions.source(tab_id),
@@ -377,6 +379,12 @@ pub(crate) fn handle_mouse_input(
     }
     if let Some(owner) = super::modal_input_owner(host) {
         stop_selection_drag(&mut host.mouse);
+        if !pressed && button == MouseButton::Left {
+            let drag = host.render.input_state.lock().tab_drag.take();
+            if drag.is_some() {
+                finish_tab_drag(host);
+            }
+        }
         handle_modal_mouse_input(host, owner, pressed, button);
         return;
     }
@@ -461,42 +469,40 @@ fn handle_modal_mouse_input(
         }
     } else if owner == ModalInput::WindowPicker {
         super::handle_window_picker_mouse(host, pressed, button);
-    } else if owner == ModalInput::CommandPalette {
-        if button == MouseButton::Left {
-            let row = {
-                let state = host.render.input_state.lock();
-                let cell = (state.cell_width as f32, state.cell_height as f32);
-                let size = host.metrics.window_size;
-                let bar_height = renderer41::layout::tab_bar_height(state.cell_height) as f32;
-                state.command_palette.as_ref().and_then(|palette| {
-                    renderer41::overlay::command_palette_row_at(
-                        &palette.render_view(),
-                        cell,
-                        (size.0 as f32, size.1 as f32),
-                        bar_height,
-                        (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
-                    )
-                })
-            };
-            if pressed {
-                host.mouse.palette_pressed_row = row;
-            } else if let Some(row) = host
-                .mouse
-                .palette_pressed_row
-                .take()
-                .filter(|&start| Some(start) == row)
-                && let Some(tab_id) = host.input.active_tab
-            {
-                if let Some(palette) = &mut host.render.input_state.lock().command_palette {
-                    palette.selected = row;
-                }
-                super::handle_command_palette_key(
-                    host,
-                    tab_id,
-                    &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
-                    winit::keyboard::ModifiersState::empty(),
-                );
+    } else if owner == ModalInput::CommandPalette && button == MouseButton::Left {
+        let row = {
+            let state = host.render.input_state.lock();
+            let cell = (state.cell_width as f32, state.cell_height as f32);
+            let size = host.metrics.window_size;
+            let bar_height = renderer41::layout::tab_bar_height(state.cell_height) as f32;
+            state.command_palette.as_ref().and_then(|palette| {
+                renderer41::overlay::command_palette_row_at(
+                    &palette.render_view(),
+                    cell,
+                    (size.0 as f32, size.1 as f32),
+                    bar_height,
+                    (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
+                )
+            })
+        };
+        if pressed {
+            host.mouse.palette_pressed_row = row;
+        } else if let Some(row) = host
+            .mouse
+            .palette_pressed_row
+            .take()
+            .filter(|&start| Some(start) == row)
+            && let Some(tab_id) = host.input.active_tab
+        {
+            if let Some(palette) = &mut host.render.input_state.lock().command_palette {
+                palette.selected = row;
             }
+            super::handle_command_palette_key(
+                host,
+                tab_id,
+                &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+                winit::keyboard::ModifiersState::empty(),
+            );
         }
     }
 }

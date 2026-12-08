@@ -15,11 +15,32 @@ struct EditorSnapshot {
     selection: Option<EditorSelection>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UndoPoint {
+    Snapshot(EditorSnapshot),
+    Replace {
+        range: std::ops::Range<usize>,
+        text: String,
+        cursor: usize,
+        selection: Option<EditorSelection>,
+    },
+}
+
+impl UndoPoint {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.buffer.len(),
+            Self::Replace { text, .. } => text.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UndoHistory {
-    undo: Vec<EditorSnapshot>,
-    redo: Vec<EditorSnapshot>,
+    undo: Vec<UndoPoint>,
+    redo: Vec<UndoPoint>,
     typing: Option<(usize, std::time::Instant)>,
+    before_large_edit: Option<EditorSnapshot>,
 }
 
 pub(crate) fn can_group_insert(text: &str) -> bool {
@@ -35,7 +56,9 @@ pub(crate) fn begin_insert(
     editor: &mut CommandEditor,
     text: &str,
 ) {
-    let groupable = can_group_insert(text) && editor.selection.is_none();
+    let groupable = editor.buffer.len() <= MAX_UNDO_BYTES
+        && can_group_insert(text)
+        && editor.selection.is_none();
     let now = std::time::Instant::now();
     let continues = groupable
         && editor.undo.typing.is_some_and(|(cursor, last_key)| {
@@ -49,14 +72,61 @@ pub(crate) fn begin_insert(
 
 pub(crate) fn push_undo_snapshot(editor: &mut CommandEditor) {
     end_typing_group(editor);
-    let snapshot = editor_snapshot(editor);
-    if editor.undo.undo.last() == Some(&snapshot) {
-        editor.undo.redo.clear();
+    editor.undo.redo.clear();
+    if editor.undo.before_large_edit.is_some() {
         return;
     }
-    editor.undo.undo.push(snapshot);
-    trim_snapshot_stack(&mut editor.undo.undo);
-    editor.undo.redo.clear();
+    let snapshot = editor_snapshot(editor);
+    if snapshot.buffer.len() > MAX_UNDO_BYTES {
+        editor.undo.before_large_edit = Some(snapshot);
+    } else {
+        let point = UndoPoint::Snapshot(snapshot);
+        if editor.undo.undo.last() != Some(&point) {
+            push_point(&mut editor.undo.undo, point);
+        }
+    }
+}
+
+pub(crate) fn finish_edit(editor: &mut CommandEditor) {
+    let Some(before) = editor.undo.before_large_edit.take() else {
+        return;
+    };
+    let after = &editor.buffer;
+    let prefix = before
+        .buffer
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let prefix = before.buffer.floor_char_boundary(prefix);
+    let suffix = before.buffer[prefix..]
+        .bytes()
+        .rev()
+        .zip(after[prefix..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let before_end = before
+        .buffer
+        .ceil_char_boundary(before.buffer.len() - suffix);
+    let suffix = before.buffer.len() - before_end;
+    let after_end = after.len() - suffix;
+    if before_end - prefix > MAX_UNDO_BYTES {
+        // Relative edits before this gap no longer apply. An older full
+        // snapshot, such as the state before the paste, is still usable.
+        while matches!(editor.undo.undo.last(), Some(UndoPoint::Replace { .. })) {
+            editor.undo.undo.pop();
+        }
+        return;
+    }
+    push_point(
+        &mut editor.undo.undo,
+        UndoPoint::Replace {
+            range: prefix..after_end,
+            text: before.buffer[prefix..before_end].to_owned(),
+            cursor: before.cursor,
+            selection: before.selection,
+        },
+    );
 }
 
 fn editor_snapshot(editor: &CommandEditor) -> EditorSnapshot {
@@ -67,14 +137,22 @@ fn editor_snapshot(editor: &CommandEditor) -> EditorSnapshot {
     }
 }
 
-fn trim_snapshot_stack(stack: &mut Vec<EditorSnapshot>) {
+fn push_point(
+    stack: &mut Vec<UndoPoint>,
+    point: UndoPoint,
+) {
+    if point.bytes() > MAX_UNDO_BYTES {
+        stack.clear();
+        return;
+    }
+    stack.push(point);
     let mut bytes = 0usize;
     let keep = stack
         .iter()
         .rev()
         .take(MAX_UNDO_STEPS)
         .take_while(|snapshot| {
-            bytes = bytes.saturating_add(snapshot.buffer.len());
+            bytes = bytes.saturating_add(snapshot.bytes());
             bytes <= MAX_UNDO_BYTES
         })
         .count();
@@ -82,33 +160,51 @@ fn trim_snapshot_stack(stack: &mut Vec<EditorSnapshot>) {
 }
 
 pub(crate) fn undo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
-    let Some(snapshot) = editor.undo.undo.pop() else {
+    let Some(point) = editor.undo.undo.pop() else {
         return EditOutcome::Ignored;
     };
-    editor.undo.redo.push(editor_snapshot(editor));
-    trim_snapshot_stack(&mut editor.undo.redo);
-    restore_editor_snapshot(editor, snapshot);
+    let inverse = apply_point(editor, point);
+    push_point(&mut editor.undo.redo, inverse);
     EditOutcome::Updated
 }
 
 pub(crate) fn redo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
-    let Some(snapshot) = editor.undo.redo.pop() else {
+    let Some(point) = editor.undo.redo.pop() else {
         return EditOutcome::Ignored;
     };
-    editor.undo.undo.push(editor_snapshot(editor));
-    trim_snapshot_stack(&mut editor.undo.undo);
-    restore_editor_snapshot(editor, snapshot);
+    let inverse = apply_point(editor, point);
+    push_point(&mut editor.undo.undo, inverse);
     EditOutcome::Updated
 }
 
-fn restore_editor_snapshot(
+fn apply_point(
     editor: &mut CommandEditor,
-    snapshot: EditorSnapshot,
-) {
+    point: UndoPoint,
+) -> UndoPoint {
     completion::clear_completion_state(editor);
-    editor.buffer = snapshot.buffer;
-    editor.cursor = snapshot.cursor;
-    editor.selection = snapshot.selection;
+    let inverse = match point {
+        UndoPoint::Snapshot(snapshot) => UndoPoint::Snapshot(EditorSnapshot {
+            buffer: std::mem::replace(&mut editor.buffer, snapshot.buffer),
+            cursor: std::mem::replace(&mut editor.cursor, snapshot.cursor),
+            selection: std::mem::replace(&mut editor.selection, snapshot.selection),
+        }),
+        UndoPoint::Replace {
+            range,
+            text,
+            cursor,
+            selection,
+        } => {
+            let inverse = UndoPoint::Replace {
+                range: range.start..range.start + text.len(),
+                text: editor.buffer[range.clone()].to_owned(),
+                cursor: std::mem::replace(&mut editor.cursor, cursor),
+                selection: std::mem::replace(&mut editor.selection, selection),
+            };
+            editor.buffer.replace_range(range, &text);
+            inverse
+        }
+    };
     editor.vim_pending = None;
     editing::replace_history_edit_with_draft(editor);
+    inverse
 }

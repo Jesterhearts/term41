@@ -50,6 +50,7 @@ pub struct EditorSettings {
     pub command_completions: Vec<CommandCompletion>,
     pub history_entries: Vec<HistoryEntry>,
     pub current_dir: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub max_history: usize,
     pub escape_character: char,
     pub path_completion_syntax: PathCompletionSyntax,
@@ -74,6 +75,14 @@ impl Default for EditorSettings {
             command_completions: Vec::new(),
             history_entries: Vec::new(),
             current_dir: None,
+            home_dir: std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .or_else(|| {
+                    cfg!(windows)
+                        .then(|| std::env::var_os("USERPROFILE"))
+                        .flatten()
+                })
+                .map(PathBuf::from),
             max_history: DEFAULT_MAX_HISTORY,
             escape_character: '\\',
             path_completion_syntax: PathCompletionSyntax::default(),

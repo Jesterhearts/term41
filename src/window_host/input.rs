@@ -24,6 +24,7 @@ use winit::event::ElementState;
 use winit::event::KeyEvent;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
+use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
@@ -458,14 +459,12 @@ pub(crate) fn receive_permission_requests(
     };
     let pending = std::mem::take(&mut *target.route.pending_permissions.lock());
     for request in pending
-        .effects
-        .clipboard_requests
+        .clipboard
         .into_iter()
-        .zip(pending.clipboard_groups)
         .map(|(request, group)| PermissionRequest::Clipboard(request, group))
         .chain(
             pending
-                .effects
+                .kitty
                 .kitty_file_requests
                 .into_iter()
                 .map(|request| PermissionRequest::KittyFile(Box::new(request))),
@@ -519,10 +518,7 @@ fn resolve_clipboard_request(
     if matches!(request, ClipboardRequest::Read { .. })
         && (process_group.is_none() || target.foreground.process_group() != process_group)
     {
-        show_toast(
-            host,
-            "Clipboard read canceled: could not verify the foreground process",
-        );
+        show_toast(host, super::UNVERIFIED_CLIPBOARD_READ);
         return;
     }
     let host_bytes = {
@@ -686,6 +682,7 @@ fn handle_command_editor_input(
             &config,
             target.hooked_shell,
             context.current_dir,
+            super::session_completion_home(target),
             command_words,
             history_entries,
             host.command.path_completions.source(tab_id),
@@ -1046,13 +1043,7 @@ pub(crate) fn run_local_action(
         stop_selection_drag(&mut host.mouse);
     }
     if action == Action::OpenCommandPalette {
-        stop_selection_drag(&mut host.mouse);
-        open_command_palette(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        open_command_palette(host);
         return true;
     }
     if action == Action::ToggleCommandEditor {
@@ -1262,6 +1253,26 @@ pub(crate) fn handle_key_event(
         repeat,
         ..
     } = event;
+    handle_key_press(
+        host,
+        key,
+        location,
+        physical,
+        repeat,
+        key_without_modifiers,
+        text_with_all_modifiers,
+    );
+}
+
+fn handle_key_press(
+    host: &mut WindowHost,
+    key: Key,
+    location: KeyLocation,
+    physical: PhysicalKey,
+    repeat: bool,
+    key_without_modifiers: Key,
+    text_with_all_modifiers: Option<smol_str::SmolStr>,
+) {
     let modal = super::modal_input_owner(host);
     if repeat
         && matches!(
@@ -1271,17 +1282,16 @@ pub(crate) fn handle_key_event(
     {
         return;
     }
-    if repeat
-        && modal.is_none()
-        && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned()
-    {
-        forward_recorded_repeat(
-            host,
-            physical,
-            &key,
-            text_with_all_modifiers.as_deref(),
-            forwarded,
-        );
+    if repeat && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
+        if modal.is_none() {
+            forward_recorded_repeat(
+                host,
+                physical,
+                &key,
+                text_with_all_modifiers.as_deref(),
+                forwarded,
+            );
+        }
         return;
     }
     let modifiers = host.keyboard.modifiers;
@@ -1480,9 +1490,10 @@ pub(crate) fn handle_key_event(
 
 pub(crate) fn handle_key_release(
     host: &mut WindowHost,
-    event: KeyEvent,
+    physical: PhysicalKey,
+    logical: &Key,
 ) {
-    let Some(forwarded) = host.keyboard.forwarded_keys.remove(&event.physical_key) else {
+    let Some(forwarded) = host.keyboard.forwarded_keys.remove(&physical) else {
         return;
     };
     let ForwardedKeyEncoding::Terminal {
@@ -1508,7 +1519,7 @@ pub(crate) fn handle_key_release(
     if !flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES) {
         return;
     }
-    let key = forwarded_logical_key(&press_key, &event.logical_key);
+    let key = forwarded_logical_key(&press_key, logical);
     let modifiers = kitty_event_modifiers(key, &host.keyboard);
     let Some(bytes) = kitty_encode_input(
         KittyInput {
@@ -1516,7 +1527,7 @@ pub(crate) fn handle_key_release(
             key_without_modifiers: &key_without_modifiers,
             text: None,
             location,
-            physical: event.physical_key,
+            physical,
             modifiers,
             lock_keys: host.keyboard.lock_keys,
             event_type: KittyKeyEventType::Release,
@@ -1809,7 +1820,18 @@ fn route_local_input(
 ) -> Option<TabId> {
     use super::ModalInput;
     let modifiers = source.modifiers(&host.keyboard);
-    if let Some(owner) = super::modal_input_owner(host) {
+    let owner = super::modal_input_owner(host);
+    if source == InputSource::Keyboard
+        && host.keyboard.ime_preedit_active
+        && matches!(key, Key::Character(_))
+        && !matches!(
+            owner,
+            Some(ModalInput::Permission | ModalInput::Confirmation)
+        )
+    {
+        return None;
+    }
+    if let Some(owner) = owner {
         match owner {
             ModalInput::Permission if source == InputSource::Keyboard => {
                 handle_permission_modal_key(host, key);
@@ -1835,13 +1857,6 @@ fn route_local_input(
         }
         return None;
     }
-    if source == InputSource::Keyboard
-        && host.keyboard.ime_preedit_active
-        && matches!(key, Key::Character(_))
-    {
-        return None;
-    }
-
     let tab_id = host.input.active_tab?;
 
     let target = host.input.endpoints.get(&tab_id)?;
@@ -1905,6 +1920,95 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn close_shortcut_ignores_repeats_after_the_active_tab_changes() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let (send, actions) = mpsc::channel();
+        host.render.event_tx = send;
+        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+        let mut ptys = Vec::new();
+        let timeout = Duration::from_secs(5);
+        for id in [TabId(1), TabId(2)] {
+            let (endpoint, pty, mut reader) = test_pty(
+                id,
+                TestTerm::new_80x24().inner,
+                "stty raw -echo; printf ready; exec cat",
+            );
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(id, endpoint);
+            ptys.push((pty, reader));
+        }
+        host.input.active_tab = Some(TabId(1));
+        host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let press = |host: &mut WindowHost, repeat| {
+            handle_key_press(
+                host,
+                Key::Character("W".into()),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyW),
+                repeat,
+                Key::Character("w".into()),
+                None,
+            );
+        };
+        press(&mut host, false);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::Action(Action::CloseActiveTab))
+        ));
+        host.input.active_tab = Some(TabId(2));
+        for _ in 0..3 {
+            press(&mut host, true);
+        }
+        handle_key_release(
+            &mut host,
+            PhysicalKey::Code(KeyCode::KeyW),
+            &Key::Character("W".into()),
+        );
+        assert!(actions.try_recv().is_err());
+        assert!(host.keyboard.forwarded_keys.is_empty());
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::PageDown),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::PageDown),
+            true,
+            Key::Named(NamedKey::PageDown),
+            None,
+        );
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::Action(Action::NextTab))
+        ));
+
+        host.keyboard.modifiers = ModifiersState::empty();
+        for repeat in [false, true, true] {
+            handle_key_press(
+                &mut host,
+                Key::Character("x".into()),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyX),
+                repeat,
+                Key::Character("x".into()),
+                Some("x".into()),
+            );
+        }
+        host.input
+            .endpoints
+            .get_mut(&TabId(2))
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"xxx|");
+    }
 
     #[cfg(unix)]
     #[test]

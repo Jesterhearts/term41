@@ -236,6 +236,91 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
     check(&mut host, b, &mut reader_b, b"\x1b[I|");
 }
 
+#[test]
+fn unverified_clipboard_reads_do_not_open_permission_prompts() {
+    let (mut host, _) = headless_host();
+    let tab_id = TabId(1);
+    host.input.active_tab = Some(tab_id);
+    request_permission(
+        &mut host,
+        tab_id,
+        PermissionRequest::Clipboard(
+            terminal41::ClipboardRequest::Read {
+                kind: ClipboardKind::Clipboard,
+                response_selector: b"c".to_vec(),
+                c1_mode: terminal41::C1Mode::SevenBit,
+            },
+            None,
+        ),
+    );
+    assert!(host.modals.permission_modal.is_none());
+    assert!(host.modals.queued_permission_requests.is_empty());
+    assert_eq!(
+        host.render.input_state.lock().toast.as_ref().unwrap().text,
+        UNVERIFIED_CLIPBOARD_READ,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let tab_id = TabId(1);
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+    term.metadata.shell_integration_phase = terminal41::ShellIntegrationPhase::Output;
+    let (endpoint, _pty, mut reader) =
+        test_pty(tab_id, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab_id, endpoint);
+    host.input.active_tab = Some(tab_id);
+    {
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+    }
+    host.mouse.mouse_buttons.left = true;
+    host.mouse.left_drag_active = true;
+    host.mouse.selection_drag_moved = true;
+    host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());
+    open_command_palette(&mut host);
+    assert!(!host.mouse.left_drag_active);
+    handle_cursor_moved(&mut host, 48.0, 80.0, false);
+    handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(!host.mouse.mouse_buttons.left);
+    assert!(!host.mouse.left_drag_active);
+    assert!(host.mouse.selection_autoscroll_next.is_none());
+    host.input
+        .endpoints
+        .get_mut(&tab_id)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+
+    close_command_palette(&host.input, &mut host.render, &host.startup, None);
+    handle_cursor_moved(&mut host, 48.0, 80.0, false);
+    host.input
+        .endpoints
+        .get_mut(&tab_id)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert!(read_pty_until(&mut reader, b"|", timeout).starts_with(b"\x1b[<35;"));
+
+    host.mouse.left_drag_active = true;
+    host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());
+    host.handle_window_event(winit::event::WindowEvent::Focused(false), false);
+    assert!(!host.mouse.left_drag_active);
+    assert!(host.mouse.selection_autoscroll_next.is_none());
+}
+
 #[cfg(test)]
 mod selection_autoscroll_tests {
     use super::*;

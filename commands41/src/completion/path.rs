@@ -164,7 +164,13 @@ pub(crate) fn editor_path_completion_request(
         return None;
     }
 
-    path_completion_request(buffer, cursor, current_dir, &word)
+    path_completion_request(
+        buffer,
+        cursor,
+        current_dir,
+        settings.home_dir.as_deref(),
+        &word,
+    )
 }
 
 fn current_path_completion_word(
@@ -294,6 +300,7 @@ fn path_completion_request(
     buffer: &str,
     cursor: usize,
     current_dir: &Path,
+    home: Option<&Path>,
     word: &PathCompletionWord,
 ) -> Option<PathCompletionRequest> {
     if path_has_active_glob(word) {
@@ -305,8 +312,10 @@ fn path_completion_request(
     } else {
         raw_path_directory(word)
     };
-    let expand_tilde = word.quote.is_none() && raw_dir.starts_with("~/");
-    let directory = path_completion_directory(current_dir, decoded_dir, expand_tilde)?;
+    let expand_tilde = word.quote.is_none()
+        && (raw_dir.starts_with("~/")
+            || (cfg!(windows) || word.escape_character == '`') && raw_dir.starts_with("~\\"));
+    let directory = path_completion_directory(current_dir, decoded_dir, expand_tilde, home)?;
     let typed_entry_prefix = word.raw[raw_dir.len()..].to_owned();
     if word.quote.is_none() && raw_dir.is_empty() && typed_entry_prefix.starts_with('#') {
         return None;
@@ -376,24 +385,21 @@ fn path_completion_directory(
     current_dir: &Path,
     typed_dir: &str,
     expand_tilde: bool,
+    home: Option<&Path>,
 ) -> Option<PathBuf> {
     if typed_dir.is_empty() {
         return Some(current_dir.to_owned());
     }
-    if expand_tilde && let Some(rest) = typed_dir.strip_prefix("~/") {
-        return home_dir().map(|home| home.join(rest));
-    }
     let normalized_dir = typed_dir.replace('\\', "/");
+    if expand_tilde && let Some(rest) = normalized_dir.strip_prefix("~/") {
+        return home.map(|home| home.join(rest.trim_start_matches('/')));
+    }
     let typed_path = Path::new(&normalized_dir);
     if typed_path.is_absolute() {
         Some(typed_path.to_owned())
     } else {
         Some(current_dir.join(typed_path))
     }
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 fn path_completion_candidates(
