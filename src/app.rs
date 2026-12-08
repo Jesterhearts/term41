@@ -85,17 +85,48 @@ pub(crate) struct WindowAddress {
 #[derive(Clone)]
 pub(crate) struct WindowProxy {
     address: WindowAddress,
-    proxy: EventLoopProxy<AppEvent>,
+    proxy: WindowEventSender,
+}
+
+#[derive(Clone)]
+enum WindowEventSender {
+    Native(EventLoopProxy<AppEvent>),
+    #[cfg(test)]
+    Headless(mpsc::Sender<AppEvent>),
 }
 
 impl WindowProxy {
+    #[cfg(test)]
+    pub(crate) fn headless(sender: mpsc::Sender<AppEvent>) -> Self {
+        Self {
+            address: WindowAddress {
+                id: WindowId::dummy(),
+                generation: 0,
+            },
+            proxy: WindowEventSender::Headless(sender),
+        }
+    }
+
+    fn send_app_event(
+        &self,
+        event: AppEvent,
+    ) {
+        match &self.proxy {
+            WindowEventSender::Native(proxy) => {
+                let _ = proxy.send_event(event);
+            }
+            #[cfg(test)]
+            WindowEventSender::Headless(sender) => {
+                let _ = sender.send(event);
+            }
+        }
+    }
+
     pub(crate) fn send_event(
         &self,
         message: WindowMessage,
     ) {
-        let _ = self
-            .proxy
-            .send_event(AppEvent::Window(self.address, message));
+        self.send_app_event(AppEvent::Window(self.address, message));
     }
 
     pub(crate) fn send_tab_event(
@@ -103,7 +134,7 @@ impl WindowProxy {
         id: TabId,
         message: TabMessage,
     ) {
-        let _ = self.proxy.send_event(AppEvent::Tab(id, message));
+        self.send_app_event(AppEvent::Tab(id, message));
     }
 }
 
@@ -238,7 +269,7 @@ impl AppHost {
         self.next_window_generation += 1;
         let proxy = WindowProxy {
             address,
-            proxy: self.proxy.clone(),
+            proxy: WindowEventSender::Native(self.proxy.clone()),
         };
 
         let (event_tx, event_rx) = mpsc::channel::<RenderEvent>();

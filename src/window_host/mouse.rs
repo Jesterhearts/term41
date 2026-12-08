@@ -310,6 +310,10 @@ pub(crate) fn insert_command_editor_text(
     let (settings, vim_mode) =
         command_editor_settings_for_mouse(host, tab_id).ok_or(unavailable)?;
     let target = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
+    if let Some(actions) = super::pending_editor_actions(target) {
+        actions.push(super::DeferredEditorAction::Paste(text));
+        return Ok(());
+    }
 
     apply_input(
         &mut target.command_editor,

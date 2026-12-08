@@ -29,6 +29,151 @@ use crate::reset_viewport_and_invalidate;
 use crate::selection_autoscroll_direction;
 use crate::selection_copy_source;
 
+pub(super) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::app::AppEvent>) {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let (app_tx, app_rx) = mpsc::channel();
+    let host = WindowHost {
+        window: None,
+        window_occluded: false,
+        startup: StartupState {
+            presenter: None,
+            tabs: Vec::new(),
+            next_redraw: None,
+            release_tx: None,
+            script_output: None,
+            start_time: Instant::now(),
+        },
+        input: InputRuntime {
+            endpoints: HashMap::new(),
+            active_tab: None,
+            window_hidden: false,
+            launch_directory: None,
+            launch_environment: None,
+        },
+        command: CommandRuntime {
+            path_completions: Default::default(),
+            catalog: Default::default(),
+            catalog_updated: None,
+            catalog_loading: false,
+            history_writer: Default::default(),
+            shell_history_entries: Vec::new(),
+            shell_history_limit: None,
+            shell_history_loading: false,
+            recent_history: None,
+            recent_history_loading: false,
+        },
+        render: RenderRuntime {
+            input_state: Default::default(),
+            event_tx: mpsc::channel().0,
+            transfer_tx: mpsc::channel().0,
+            thread_handle: Default::default(),
+            event_proxy: crate::app::WindowProxy::headless(app_tx),
+            config_reload: Default::default(),
+        },
+        keyboard: KeyboardRuntime::default(),
+        mouse: MouseRuntime::default(),
+        metrics: WindowMetrics {
+            window_size: (640, 384),
+            initial_size: None,
+            new_tab_text: Default::default(),
+        },
+        modals: ModalRuntime {
+            recording_popup: None,
+            permission_modal: None,
+            confirmation: None,
+            pending_close_confirmation: None,
+            queued_permission_requests: Default::default(),
+            next_recording_popup_token: 1,
+            toast_deadline: None,
+        },
+    };
+    (host, app_rx)
+}
+
+#[cfg(unix)]
+pub(super) fn test_pty(
+    id: TabId,
+    mut terminal: Terminal,
+    script: &str,
+) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+
+    let thread = Arc::new(OnceLock::from(std::thread::current()));
+    let (pty, writer, reader) = pty_pipe41::Pty::spawn(
+        id,
+        terminal.viewport().cols,
+        terminal.viewport().rows,
+        8,
+        16,
+        None,
+        Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
+        None,
+        false,
+        None,
+        thread.clone(),
+        |_, _| {},
+    )
+    .unwrap();
+    let (_, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+    let endpoint = InputEndpoint {
+        snapshot_output: Arc::new(snapshot_output.into()),
+        terminal: Arc::new(terminal.into()),
+        terminal_thread: thread,
+        writer,
+        foreground: pty.foreground(),
+        recorder: crate::output_recording::RecorderControl::new(),
+        recording_start_pending: false,
+        command_editor: CommandEditor::new(),
+        hooked_shell: None,
+        shell_editing: Default::default(),
+        pending_local_paste: None,
+        route: Arc::new(crate::session::SessionRoute {
+            view: crate::session::SessionView {
+                renderer: Default::default(),
+                startup_redraw: None,
+            }
+            .into(),
+            exited: Default::default(),
+            output_drained: Default::default(),
+            retain_on_exit: false,
+            exit_status: Default::default(),
+            reported_exit: Default::default(),
+            pending_permissions: Default::default(),
+        }),
+    };
+    (endpoint, pty, reader)
+}
+
+#[cfg(unix)]
+pub(super) fn read_pty_until(
+    reader: &mut pty_pipe41::PtyReader,
+    expected: &[u8],
+    timeout: std::time::Duration,
+) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut output = Vec::new();
+    let mut buffer = [0; 512];
+    loop {
+        reader.clear_pending();
+        let len = reader.read(&mut buffer);
+        output.extend_from_slice(&buffer[..len]);
+        if output.ends_with(expected) && !expected.is_empty()
+            || reader.output_ended()
+            || deadline <= std::time::Instant::now()
+        {
+            return output;
+        }
+        if len == 0 {
+            std::thread::park_timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod selection_autoscroll_tests {
     use super::*;

@@ -141,6 +141,21 @@ pub(crate) struct LocalPasteTarget {
     pub(crate) prompt: Option<u64>,
 }
 
+pub(crate) struct PendingLocalPaste {
+    pub(crate) requested_at: Instant,
+    pub(crate) destination: LocalPasteDestination,
+    pub(crate) editor_actions: Vec<DeferredEditorAction>,
+}
+
+pub(crate) enum DeferredEditorAction {
+    Key {
+        key: Key,
+        modifiers: ModifiersState,
+        ime: bool,
+    },
+    Paste(String),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TabDestination {
     NewWindow(Option<winit::dpi::PhysicalPosition<i32>>),
@@ -182,7 +197,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) command_editor: CommandEditor,
     pub(crate) hooked_shell: Option<hooks41::Shell>,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
-    pub(crate) pending_local_paste: Option<Instant>,
+    pub(crate) pending_local_paste: Option<PendingLocalPaste>,
     pub(crate) route: Arc<SessionRoute>,
 }
 
