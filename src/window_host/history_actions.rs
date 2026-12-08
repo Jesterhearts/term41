@@ -405,25 +405,28 @@ fn mutate_history(
     store: &history41::HistoryStore,
     confirmation: HistoryConfirmation,
 ) -> Result<String, String> {
-    let result = match confirmation {
-        HistoryConfirmation::ClearAll => history41::clear_all(store).map(|outcome| {
-            if let Some(error) = outcome.cleanup_error {
-                debug!("persistent history cleanup failed after deletion: {error}");
-                "History cleared, but database cleanup failed".to_owned()
-            } else {
-                "History cleared".to_owned()
-            }
-        }),
-        HistoryConfirmation::ClearDirectory(cwd) => {
-            history41::clear_cwd(store, &cwd).map(|_| "History cleared".to_owned())
+    let (result, message) = match confirmation {
+        HistoryConfirmation::ClearAll => {
+            (history41::clear_all(store), "History cleared".to_owned())
         }
-        HistoryConfirmation::DeleteEntries(keys) => history41::delete_entries(store, &keys)
-            .map(|_| format!("Deleted {} history entries", keys.len())),
+        HistoryConfirmation::ClearDirectory(cwd) => (
+            history41::clear_cwd(store, &cwd),
+            "History cleared".to_owned(),
+        ),
+        HistoryConfirmation::DeleteEntries(keys) => (
+            history41::delete_entries(store, &keys),
+            format!("Deleted {} history entries", keys.len()),
+        ),
     };
-    result.map_err(|error| {
+    let outcome = result.map_err(|error| {
         debug!("persistent command history change failed: {error}");
         "Could not change persistent history".to_owned()
-    })
+    })?;
+    if let Some(error) = outcome.cleanup_error {
+        debug!("persistent history cleanup failed after deletion: {error}");
+        return Ok(format!("{message}, but database cleanup failed"));
+    }
+    Ok(message)
 }
 
 pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {

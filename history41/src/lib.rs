@@ -371,27 +371,32 @@ pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, His
     Ok(out)
 }
 
-#[derive(Debug)]
-pub struct ClearAllOutcome {
+#[derive(Debug, Default)]
+pub struct DeletionOutcome {
     pub deleted_rows: usize,
     /// A cleanup failure after the deletion committed.
     pub cleanup_error: Option<HistoryError>,
 }
 
-pub fn clear_all(store: &HistoryStore) -> Result<ClearAllOutcome, HistoryError> {
-    clear_all_with_cleanup(store, compact_history)
+pub fn clear_all(store: &HistoryStore) -> Result<DeletionOutcome, HistoryError> {
+    delete_with_cleanup(store, delete_all_rows, compact_history)
 }
 
-fn clear_all_with_cleanup(
+fn delete_all_rows(tx: &Transaction<'_>) -> Result<usize, HistoryError> {
+    Ok(tx.execute("DELETE FROM commands_by_cwd", [])?
+        + tx.execute("DELETE FROM commands_global", [])?)
+}
+
+fn delete_with_cleanup(
     store: &HistoryStore,
+    delete_rows: impl FnOnce(&Transaction<'_>) -> Result<usize, HistoryError>,
     cleanup: impl FnOnce(&Connection) -> Result<(), HistoryError>,
-) -> Result<ClearAllOutcome, HistoryError> {
+) -> Result<DeletionOutcome, HistoryError> {
     let mut conn = store.writer.lock();
     let tx = conn.transaction()?;
-    let deleted_rows = tx.execute("DELETE FROM commands_by_cwd", [])?
-        + tx.execute("DELETE FROM commands_global", [])?;
+    let deleted_rows = delete_rows(&tx)?;
     tx.commit()?;
-    Ok(ClearAllOutcome {
+    Ok(DeletionOutcome {
         deleted_rows,
         cleanup_error: cleanup(&conn).err(),
     })
@@ -399,6 +404,10 @@ fn clear_all_with_cleanup(
 
 fn compact_history(conn: &Connection) -> Result<(), HistoryError> {
     conn.execute_batch("VACUUM")?;
+    checkpoint_history(conn)
+}
+
+fn checkpoint_history(conn: &Connection) -> Result<(), HistoryError> {
     let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
     if busy {
         return Err(rusqlite::Error::SqliteFailure(
@@ -413,33 +422,39 @@ fn compact_history(conn: &Connection) -> Result<(), HistoryError> {
 pub fn clear_cwd(
     store: &HistoryStore,
     cwd: &Path,
-) -> Result<usize, HistoryError> {
+) -> Result<DeletionOutcome, HistoryError> {
     let cwd = resolve_cwd(cwd);
-    clear_cwd_key(store, &cwd.key)
+    delete_with_cleanup(
+        store,
+        |tx| delete_directory_rows(tx, &cwd.key),
+        checkpoint_history,
+    )
 }
 
 pub fn delete_entries(
     store: &HistoryStore,
     keys: &[HistoryEntryKey],
-) -> Result<usize, HistoryError> {
+) -> Result<DeletionOutcome, HistoryError> {
     if keys.is_empty() {
-        return Ok(0);
+        return Ok(DeletionOutcome::default());
     }
 
     let mut keys = keys.to_vec();
     keys.sort();
     keys.dedup();
 
-    let mut conn = store.writer.lock();
-    let tx = conn.transaction()?;
-    let mut deleted = 0;
-    for key in keys {
-        deleted += delete_cwd_command_rows(&tx, &key.cwd_key, &key.command)?;
-        deleted += delete_global_command_rows(&tx, &key.cwd_key, &key.command)?;
-    }
-    tx.commit()?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(deleted)
+    delete_with_cleanup(
+        store,
+        |tx| {
+            let mut deleted = 0;
+            for key in keys {
+                deleted += delete_cwd_command_rows(tx, &key.cwd_key, &key.command)?;
+                deleted += delete_global_command_rows(tx, &key.cwd_key, &key.command)?;
+            }
+            Ok(deleted)
+        },
+        checkpoint_history,
+    )
 }
 
 fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
@@ -727,22 +742,17 @@ fn trim_cwd_table(
     Ok(())
 }
 
-fn clear_cwd_key(
-    store: &HistoryStore,
+fn delete_directory_rows(
+    tx: &Transaction<'_>,
     cwd_key: &str,
 ) -> Result<usize, HistoryError> {
-    let mut conn = store.writer.lock();
-    let tx = conn.transaction()?;
-    let deleted = tx.execute(
+    Ok(tx.execute(
         "DELETE FROM commands_by_cwd WHERE cwd_key = ?1",
         params![cwd_key],
     )? + tx.execute(
         "DELETE FROM commands_global WHERE cwd_key = ?1",
         params![cwd_key],
-    )?;
-    tx.commit()?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    Ok(deleted)
+    )?)
 }
 
 fn delete_cwd_command_rows(
@@ -903,7 +913,7 @@ mod tests {
                 commands(recent_commands(&store, query.clone()).unwrap()),
                 [expected]
             );
-            assert_eq!(clear_cwd(&store, cwd).unwrap(), 2);
+            assert_eq!(clear_cwd(&store, cwd).unwrap().deleted_rows, 2);
             assert!(recent_commands(&store, query).unwrap().is_empty());
         }
         assert!(all_commands(&store).unwrap().is_empty());
@@ -942,11 +952,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(clear_cwd(&store, &ambiguous).unwrap(), 0);
+        assert_eq!(clear_cwd(&store, &ambiguous).unwrap().deleted_rows, 0);
         let entries = all_commands(&store).unwrap();
         assert_eq!(stored_commands(&entries), ["ambiguous", "ordinary"]);
         assert_eq!(
-            delete_entries(&store, &[entries[0].key.clone()]).unwrap(),
+            delete_entries(&store, &[entries[0].key.clone()])
+                .unwrap()
+                .deleted_rows,
             2
         );
         drop(store);
@@ -1103,7 +1115,9 @@ mod tests {
         assert_eq!(entries[1].cwd, root);
         assert_eq!(entries[1].submitted_at, UNIX_EPOCH + Duration::from_secs(3));
         assert_eq!(
-            delete_entries(&store, &[entries[1].key.clone()]).unwrap(),
+            delete_entries(&store, &[entries[1].key.clone()])
+                .unwrap()
+                .deleted_rows,
             2
         );
         assert_eq!(
@@ -1142,7 +1156,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let store = open(&root.join("history.sqlite3")).unwrap();
         store_at(&store, "one", root.clone(), 1);
-        let outcome = clear_all_with_cleanup(&store, |conn| {
+        let outcome = delete_with_cleanup(&store, delete_all_rows, |conn| {
             conn.execute_batch("VACUUM nonexistent_schema")?;
             Ok(())
         })
@@ -1150,6 +1164,39 @@ mod tests {
         assert_eq!(outcome.deleted_rows, 2);
         assert!(outcome.cleanup_error.is_some());
         assert!(all_commands(&store).unwrap().is_empty());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scoped_deletions_report_a_busy_checkpoint_after_committing() {
+        let root = temp_root("scoped_deletions_checkpoint_busy");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let db = root.join("history.sqlite3");
+        let store = open(&db).unwrap();
+        store_at(&store, "first", root.join("a"), 1);
+        store_at(&store, "second", root.join("b"), 2);
+        let key = all_commands(&store).unwrap()[0].key.clone();
+        store.writer.lock().busy_timeout(Duration::ZERO).unwrap();
+
+        let mut reader = Connection::open(&db).unwrap();
+        let read = reader.transaction().unwrap();
+        let count: u32 = read
+            .query_row("SELECT count(*) FROM commands_global", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        for outcome in [
+            clear_cwd(&store, &root.join("a")),
+            delete_entries(&store, &[key]),
+        ] {
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.deleted_rows, 2);
+            assert!(outcome.cleanup_error.is_some());
+        }
+        assert!(all_commands(&store).unwrap().is_empty());
+        drop(read);
+        drop(reader);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
