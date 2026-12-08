@@ -273,7 +273,7 @@ fn shrink(
                     underline_index: line.underline_index.split_off(split),
                     links: line.links.split_off(split),
                     wrapped: line.wrapped,
-                    wrap_end: line.wrap_end.map(|end| end.saturating_sub(split)),
+                    wrap_end: line.wrap_end,
                     prompt_start: false,
                     command_start_col: None,
                     output_start: false,

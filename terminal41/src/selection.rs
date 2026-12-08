@@ -64,6 +64,33 @@ mod integration_tests {
     }
 
     #[test]
+    fn repeated_width_changes_preserve_the_full_logical_line() {
+        let mut term = TestTerm::new(8, 9, 100, 16, 8);
+        let text = "abcdefghijklmnopqrstu";
+        term.process(text.as_bytes());
+
+        for width in [8, 11, 6, 4, 24] {
+            term.inner.resize(width, 9);
+            let screen = &term.inner.active;
+            let mut selection =
+                start_selection(screen, &term.inner.viewport, 0, 0, SelectionMode::Char).unwrap();
+            selection = extend_selection(
+                &selection,
+                screen,
+                &term.inner.viewport,
+                20 % width,
+                20 / width,
+            )
+            .unwrap();
+            assert_eq!(
+                selection_text(Some(&selection), screen).as_deref(),
+                Some(text),
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
     fn start_selection_char_mode_is_empty_initially() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.inner.selection = start_selection(
