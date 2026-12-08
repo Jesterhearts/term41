@@ -15,6 +15,21 @@ workspace:
     - cargo test --locked -p hooks41 -- --ignored --skip powershell_hook_reports_prompt_and_command_lifecycle
     - cargo test --locked -p term41 --no-default-features
 
+minimum-rust:
+  stage: test
+  image: rust:1.95.0-bookworm
+  script:
+    - cargo check --locked --workspace --all-targets
+
+graphics-and-clipboard:
+  stage: test
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
+  script:
+    - WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored
+    - xvfb-run -a cargo test --locked -p term41 --test worker_processes clipboard_worker_answers_ping_and_exits_on_input_close -- --ignored
+
 powershell:
   stage: test
   before_script:
