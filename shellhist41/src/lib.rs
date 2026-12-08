@@ -130,10 +130,28 @@ impl ShellHistoryContext<'_> {
         program: &str,
     ) -> Option<PathBuf> {
         let paths = self.var("PATH")?;
+        let program = if cfg!(windows) && Path::new(program).extension().is_none() {
+            OsString::from(format!("{program}.exe"))
+        } else {
+            OsString::from(program)
+        };
         env::split_paths(&paths)
-            .filter_map(|path| self.resolve(&path.join(program)))
-            .find(|path| path.is_file())
+            .filter_map(|path| self.resolve(&path.join(&program)))
+            .find(|path| is_executable(path))
     }
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
 }
 
 #[derive(Debug)]
@@ -810,6 +828,29 @@ mod tests {
         assert_eq!(
             detect_shell_provider(Some(OsStr::new("powershell.exe"))),
             Some(ShellHistorySource::PowerShell)
+        );
+    }
+
+    #[test]
+    fn explicit_path_finds_a_bare_program_name() {
+        let executable = env::current_exe().unwrap();
+        let paths = env::join_paths([executable.parent().unwrap()]).unwrap();
+        let key = if cfg!(windows) { "Path" } else { "PATH" };
+        let environment = [(key.into(), paths)];
+        let context = ShellHistoryContext {
+            environment: Some(&environment),
+            cwd: None,
+        };
+        let name = if cfg!(windows) {
+            executable.file_stem()
+        } else {
+            executable.file_name()
+        };
+        assert_eq!(
+            context
+                .find_on_path(name.unwrap().to_str().unwrap())
+                .as_deref(),
+            Some(executable.as_path())
         );
     }
 }
