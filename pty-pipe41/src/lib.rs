@@ -690,9 +690,13 @@ impl PtyWriter {
         Ok(())
     }
 
-    /// Release a reservation, sending `data` before held writes. Pass an
-    /// empty slice to cancel. Held writes still go through if `data` does
-    /// not fit; in that case only `data` is rejected with `WouldBlock`.
+    /// Discard held user input without affecting queued protocol replies.
+    pub fn cancel_deferred_write(&mut self) -> bool {
+        self.deferred.take().is_some_and(|data| !data.is_empty())
+    }
+
+    /// Send the paste followed by held user input, or discard both if
+    /// the transaction no longer fits.
     pub fn finish_deferred_write(
         &mut self,
         data: &[u8],
@@ -709,21 +713,17 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         // Replies also account for the bytes reserved by deferred writes.
-        let accepted = data.len() <= self.capacity - queue.bytes - deferred.len();
-        if accepted {
-            queue.push(data);
+        if data.len() > self.capacity - queue.bytes - deferred.len() {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
+        queue.push(data);
         if !deferred.is_empty() {
             queue.bytes += deferred.len();
             queue.chunks.push_back(deferred);
         }
         drop(queue);
         self.pump.unpark();
-        if accepted {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::WouldBlock.into())
-        }
+        Ok(())
     }
 }
 
@@ -992,13 +992,13 @@ mod tests {
     }
 
     #[test]
-    fn rejected_or_canceled_deferred_write_releases_later_input() {
+    fn rejected_or_canceled_deferred_write_discards_later_input() {
         let (send, received) = mpsc::channel();
         let mut writer = PtyWriter::spawn_with_capacity(SendBytes(send), 4096).unwrap();
         let too_large_with_held_input = vec![0; writer.capacity];
 
         writer.begin_deferred_write().unwrap();
-        writer.write(b"first").unwrap();
+        writer.write(b"\r").unwrap();
         assert_eq!(
             writer
                 .finish_deferred_write(&too_large_with_held_input)
@@ -1006,12 +1006,13 @@ mod tests {
                 .kind(),
             io::ErrorKind::WouldBlock
         );
-        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"first");
-
         writer.begin_deferred_write().unwrap();
-        writer.write(b"second").unwrap();
-        writer.finish_deferred_write(&[]).unwrap();
-        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"second");
+        writer.write(b"\r").unwrap();
+        writer.write_reply(b"reply").unwrap();
+        assert!(writer.cancel_deferred_write());
+        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"reply");
+        writer.write(b"next").unwrap();
+        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b"next");
     }
 
     #[test]
@@ -1082,7 +1083,7 @@ mod tests {
             writer.write(b"d").unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        writer.finish_deferred_write(&[]).unwrap();
+        writer.cancel_deferred_write();
     }
 
     #[test]

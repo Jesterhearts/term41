@@ -860,7 +860,7 @@ pub(crate) fn expire_local_pastes(
 ) -> Option<Instant> {
     let mut next_deadline = None;
     let mut active_timed_out = false;
-    let mut canceled_editor_actions = false;
+    let mut canceled_input = false;
     for (&tab_id, endpoint) in &mut host.input.endpoints {
         let Some(pending) = &endpoint.pending_local_paste else {
             continue;
@@ -868,19 +868,15 @@ pub(crate) fn expire_local_pastes(
         let deadline = pending.requested_at + LOCAL_PASTE_TIMEOUT;
         if now >= deadline {
             let pending = endpoint.pending_local_paste.take().unwrap();
-            canceled_editor_actions |= cancel_pending_paste(endpoint, &pending);
+            canceled_input |= cancel_pending_paste(endpoint, &pending);
             active_timed_out |= host.input.active_tab == Some(tab_id);
         } else {
             next_deadline =
                 Some(next_deadline.map_or(deadline, |next: Instant| next.min(deadline)));
         }
     }
-    if active_timed_out || canceled_editor_actions {
-        show_paste_cancellation(
-            host,
-            "Clipboard paste request expired",
-            canceled_editor_actions,
-        );
+    if active_timed_out || canceled_input {
+        show_paste_cancellation(host, "Clipboard paste request expired", canceled_input);
     }
     next_deadline
 }
@@ -889,20 +885,20 @@ fn cancel_pending_paste(
     endpoint: &mut InputEndpoint,
     pending: &PendingLocalPaste,
 ) -> bool {
-    if pending.destination == LocalPasteDestination::Terminal {
-        let _ = endpoint.writer.finish_deferred_write(&[]);
-    }
     // The queued input may submit a command that depended on the pasted text.
-    !pending.editor_actions.is_empty()
+    match pending.destination {
+        LocalPasteDestination::Terminal => endpoint.writer.cancel_deferred_write(),
+        LocalPasteDestination::Editor => !pending.editor_actions.is_empty(),
+    }
 }
 
 fn show_paste_cancellation(
     host: &mut WindowHost,
     reason: &str,
-    canceled_editor_actions: bool,
+    canceled_input: bool,
 ) {
-    if canceled_editor_actions {
-        show_toast(host, format!("{reason}; queued editor actions canceled"));
+    if canceled_input {
+        show_toast(host, format!("{reason}; queued input canceled"));
     } else {
         show_toast(host, reason);
     }
@@ -962,9 +958,8 @@ pub(crate) fn finish_local_paste(
         return;
     }
     let Some(text) = text.filter(|text| !text.is_empty()) else {
-        if cancel_pending_paste(endpoint, &pending) {
-            show_paste_cancellation(host, "Clipboard paste returned no text", true);
-        }
+        let canceled = cancel_pending_paste(endpoint, &pending);
+        show_paste_cancellation(host, "Clipboard paste returned no text", canceled);
         return;
     };
     match target.destination {
@@ -986,8 +981,12 @@ pub(crate) fn finish_local_paste(
                 let mut terminal = endpoint.terminal.lock();
                 if local_paste_target(&terminal, target.destination) != target {
                     drop(terminal);
-                    let _ = endpoint.writer.finish_deferred_write(&[]);
-                    show_toast(host, "Paste canceled because the terminal state changed");
+                    let canceled = cancel_pending_paste(endpoint, &pending);
+                    show_paste_cancellation(
+                        host,
+                        "Paste canceled because the terminal state changed",
+                        canceled,
+                    );
                     return;
                 }
                 apply_host_input(
@@ -1000,9 +999,15 @@ pub(crate) fn finish_local_paste(
                 .host_bytes
             };
             super::suspend_shell_editing(endpoint);
-            if endpoint.writer.finish_deferred_write(&bytes).is_err() {
-                show_toast(host, "Could not paste: terminal input is full or closed");
-            } else if !bytes.is_empty() {
+            if bytes.is_empty() {
+                let canceled = cancel_pending_paste(endpoint, &pending);
+                show_paste_cancellation(host, "Clipboard paste contained no usable text", canceled);
+            } else if endpoint.writer.finish_deferred_write(&bytes).is_err() {
+                show_toast(
+                    host,
+                    "Could not paste: terminal input is full or closed; queued input canceled",
+                );
+            } else {
                 reset_viewport_and_invalidate(&mut endpoint.terminal.lock());
                 unpark_thread_if_started(&endpoint.terminal_thread);
             }
@@ -2111,7 +2116,7 @@ mod tests {
         deliver_clipboard_reply(&mut host);
         expect_toast(
             &host,
-            "Clipboard paste request expired; queued editor actions canceled",
+            "Clipboard paste request expired; queued input canceled",
         );
 
         assert!(request_editor_paste(
@@ -2129,7 +2134,7 @@ mod tests {
         deliver_clipboard_reply(&mut host);
         expect_toast(
             &host,
-            "Paste canceled because the terminal state changed; queued editor actions canceled",
+            "Paste canceled because the terminal state changed; queued input canceled",
         );
         process(&mut processor, &host, b"\x1b[?2004l");
 
