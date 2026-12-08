@@ -315,6 +315,7 @@ fn format_reply(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(unix)]
 pub(crate) fn format_bytes(bytes: &[u8]) -> String {
     format_reply(bytes)
 }
