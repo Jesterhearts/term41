@@ -82,7 +82,11 @@ pub(crate) enum WindowMessage {
         generation: u64,
         result: commands41::PathCompletionResult,
     },
-    SetActiveInputTab(Option<TabId>),
+    SetActiveInputTab {
+        tab_id: Option<TabId>,
+        requested: bool,
+    },
+    NewInputTabFailed(Option<TabId>),
     UseSoftwareRenderer,
     #[cfg(feature = "hardware-accelerated")]
     RestoreSoftwareRenderer(Box<font41::FontSystem>),
@@ -103,7 +107,6 @@ pub(crate) enum WindowMessage {
         cell_height: u32,
         gutter: bool,
     },
-    DismissRecordingPopup(u64),
     ShowCloseWindowConfirmation(Vec<TabId>),
     ShowToast(String),
     DownloadFinished(std::io::Result<super::downloads::SaveOutcome>),
@@ -116,6 +119,10 @@ pub(crate) enum TabMessage {
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
     RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
     RecordingFinished(crate::output_recording::RecordingResult),
+    SelectionCopied {
+        success: bool,
+        clear: Option<(super::selection::CopySelection, String)>,
+    },
     ShellHistoryLoaded {
         limit: usize,
         entries: Vec<HistoryEntry>,
@@ -276,8 +283,7 @@ pub(crate) struct PermissionModalState {
 }
 
 pub(crate) enum RecordingPopupState {
-    PendingStart { path: PathBuf },
-    Completed { token: u64 },
+    PendingStart { tab_id: TabId, path: PathBuf },
 }
 
 #[derive(Default)]
@@ -394,10 +400,38 @@ pub(crate) struct StartupState {
 pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) active_tab: Option<TabId>,
+    pub(crate) pending_tab_changes: usize,
+    pub(crate) new_tab_input: Option<NewTabInput>,
     pub(crate) window_hidden: bool,
     pub(crate) window_focused: bool,
     pub(crate) launch_directory: Option<PathBuf>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
+}
+
+#[derive(Default)]
+pub(crate) struct NewTabInput {
+    pub(crate) events: Vec<NewTabEvent>,
+    pub(crate) overflowed: bool,
+}
+
+pub(crate) enum NewTabEvent {
+    Input(winit::event::WindowEvent, ModifiersState),
+    Open(Option<PathBuf>),
+}
+
+impl NewTabInput {
+    pub(crate) fn push(
+        &mut self,
+        event: NewTabEvent,
+    ) {
+        if self.events.len() == 128 {
+            self.overflowed = true;
+            self.events.clear();
+        }
+        if !self.overflowed {
+            self.events.push(event);
+        }
+    }
 }
 
 pub(crate) struct CommandRuntime {
@@ -509,7 +543,6 @@ pub(crate) struct ModalRuntime {
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
-    pub(crate) next_recording_popup_token: u64,
     pub(crate) toast_deadline: Option<Instant>,
 }
 

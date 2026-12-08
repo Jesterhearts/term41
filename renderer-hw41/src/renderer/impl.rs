@@ -185,6 +185,8 @@ pub struct Renderer {
     /// Cleared back to `None` once the flash is past its fade-out window;
     /// `notify_bell` re-arms it.
     bell_started: Option<Instant>,
+    frame_retry_at: Option<Instant>,
+    surface_occluded: bool,
 
     /// Show the OSC 133 shell-integration gutter on the left edge. When
     /// `true`, a thin strip reserves pixels to the left of col 0 and
@@ -301,9 +303,6 @@ async fn load_pipeline_cache(
     }
     None
 }
-
-/// How long the visual bell stays on screen, fading out linearly.
-use renderer41::frame_state::BELL_FLASH_DURATION;
 
 impl Renderer {
     pub fn prepare(
@@ -625,6 +624,8 @@ impl Renderer {
             background_load,
             bg_alpha: (opacity * 255.0) as u8,
             bell_started: None,
+            frame_retry_at: None,
+            surface_occluded: false,
             gutter_enabled,
             terminal_rows: Vec::new(),
             terminal_row_generations: Vec::new(),
@@ -797,9 +798,17 @@ impl Renderer {
             .is_some_and(Background::is_animated)
     }
 
-    pub fn visual_bell_active(&self) -> bool {
-        self.bell_started
-            .is_some_and(|start| start.elapsed() < BELL_FLASH_DURATION)
+    pub fn visual_bell_needs_frame(&self) -> bool {
+        self.bell_started.is_some()
+    }
+
+    pub fn frame_retry_wait(&self) -> Option<Duration> {
+        self.frame_retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn surface_occluded(&self) -> bool {
+        self.surface_occluded
     }
 
     pub fn cursor_blink_wait(&self) -> Duration {
@@ -842,11 +851,14 @@ impl Renderer {
     /// it BEFORE locking the terminal so the lock isn't held during the wait.
     /// Returns `None` on surface errors (reconfigures automatically).
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
+        self.frame_retry_at = None;
+        self.surface_occluded = false;
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.surface_config);
+                self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
                 None
             }
             wgpu::CurrentSurfaceTexture::Lost => {
@@ -854,7 +866,14 @@ impl Renderer {
                 std::thread::current().unpark();
                 None
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.surface_occluded = true;
+                None
+            }
             other => {
                 error!("surface error: {other:?}");
                 None
@@ -912,10 +931,15 @@ impl Renderer {
         self.glyph_atlas
             .begin_frame(font_system.font_generation(), &snap.drcs_glyphs);
         self.image_atlas.begin_frame();
+        let image_clip = layout.terminal_image_clip(
+            snap,
+            self.surface_config.width as f32,
+            self.surface_config.height as f32,
+        );
         let under_text_image_geometry =
-            frame::build_image_geometry(self, tab_id, visible_images, &layout, true);
+            frame::build_image_geometry(self, tab_id, visible_images, &layout, image_clip, true);
         let over_text_image_geometry =
-            frame::build_image_geometry(self, tab_id, visible_images, &layout, false);
+            frame::build_image_geometry(self, tab_id, visible_images, &layout, image_clip, false);
         self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
         let geometry = frame::build_render_geometry(
             self,

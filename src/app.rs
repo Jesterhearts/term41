@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
 
 use font41::FontSystem;
@@ -350,6 +351,8 @@ impl AppHost {
                 start_time,
             },
             input: InputRuntime {
+                pending_tab_changes: 0,
+                new_tab_input: None,
                 endpoints,
                 active_tab,
                 window_hidden: false,
@@ -388,7 +391,6 @@ impl AppHost {
                 confirmation: None,
                 pending_close_confirmation: None,
                 queued_permission_requests: VecDeque::new(),
-                next_recording_popup_token: 1,
                 toast_deadline: None,
             },
         };
@@ -705,8 +707,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(keyboard) = &mut self.wayland_lock_keys {
             keyboard.dispatch();
         }
-        if self.initial_launch.is_none()
-            && self.running_renderers.is_empty()
+        let finishing_windows = self.initial_launch.is_none() && self.running_renderers.is_empty();
+        let cleanup_pending =
+            pty_pipe41::child_cleanup_pending() || crate::scripting::script_cleanup_pending();
+        if finishing_windows
+            && !cleanup_pending
             && !crate::output_recording::recordings_in_progress()
             && self.server.close_if_idle()
         {
@@ -715,6 +720,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
         }
         let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
         let deadline = deadline.into_iter().chain(self.show_pending_toast()).min();
+        let deadline = deadline
+            .into_iter()
+            .chain(
+                (finishing_windows && cleanup_pending)
+                    .then(|| Instant::now() + Duration::from_millis(20)),
+            )
+            .min();
         #[cfg(target_os = "linux")]
         let deadline = deadline
             .into_iter()

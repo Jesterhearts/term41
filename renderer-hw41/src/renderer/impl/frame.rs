@@ -197,15 +197,10 @@ pub(super) fn build_image_geometry(
     tab_id: TabId,
     visible_images: &[VisibleImage],
     layout: &FrameLayout,
+    content_clip: ClipRect,
     under_text: bool,
 ) -> ImageGeometry {
     let mut geometry = ImageGeometry::default();
-    let content_clip = ClipRect {
-        left: layout.gutter_px,
-        top: layout.tab_bar_h,
-        right: renderer.surface_config.width as f32,
-        bottom: renderer.surface_config.height as f32,
-    };
     let mut ordered_images: Vec<&VisibleImage> = visible_images
         .iter()
         .filter(|vis| (vis.z_index < 0) == under_text)
@@ -374,6 +369,13 @@ pub(super) fn build_render_geometry(
             continue;
         }
         let row = snap_row.screen_row;
+        if snap.status_line_row != Some(row)
+            && row.saturating_add(renderer.terminal_block_y_offset_rows) >= snap.viewport_rows
+            && !snap_row.sticky_prompt
+        {
+            // Padding for sparse snapshots must never share status-row damage.
+            continue;
+        }
         let cursor_state = match (cursor, &text_cursor) {
             (CursorRenderState::Visible { shape, .. }, Some(cursor))
                 if cursor.rows.contains(&(row as i32))
@@ -483,16 +485,16 @@ pub(super) fn build_render_geometry(
     renderer.text_blink_deadline =
         next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
 
-    append_visual_bell_overlay(renderer, &mut geometry, snap, layout);
+    append_visual_bell_overlay(renderer, &mut geometry);
 
     render_status_line_chrome(
         renderer,
         font_system,
         snap,
         layout,
-        &mut geometry.bg_vertices,
-        &mut geometry.bg_indices,
-        &mut geometry.fg,
+        &mut geometry.overlay_bg_vertices,
+        &mut geometry.overlay_bg_indices,
+        &mut geometry.overlay_fg,
     );
 
     let tab_tooltip = render_tab_bar(
@@ -515,9 +517,9 @@ pub(super) fn build_render_geometry(
         font_system,
         renderer41::overlay::search_bar(snap, layout, renderer.surface_config.width as f32),
         layout,
-        &mut geometry.bg_vertices,
-        &mut geometry.bg_indices,
-        &mut geometry.fg,
+        &mut geometry.overlay_bg_vertices,
+        &mut geometry.overlay_bg_indices,
+        &mut geometry.overlay_fg,
     );
 
     let surface_size = (
@@ -957,11 +959,7 @@ pub(super) fn append_row_glyphs(
 
         let (top, scale) = glyph.layout.size.vertical_layout(glyph.layout.row_offset);
         let baseline_y = y + top * layout.cell_h + layout.baseline * scale;
-        let shear = if glyph.synth_italic && glyph.layout.columns.is_none() {
-            0.2126_f32
-        } else {
-            0.0
-        };
+        let shear = renderer41::text::italic_shear(glyph.synth_italic, glyph.layout);
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
         let fg_color = pack_color(&glyph.fg, 255);
         push_fg_quad(
@@ -983,8 +981,6 @@ pub(super) fn append_row_glyphs(
 pub(super) fn append_visual_bell_overlay(
     renderer: &mut Renderer,
     geometry: &mut RenderGeometry,
-    _snap: &TermSnapshot,
-    _layout: &FrameLayout,
 ) {
     if let Some(start) = renderer.bell_started {
         let elapsed = start.elapsed();
@@ -992,28 +988,15 @@ pub(super) fn append_visual_bell_overlay(
             let surface_w = renderer.surface_config.width as f32;
             let surface_h = renderer.surface_config.height as f32;
             let color = u32::from_be_bytes([255, 255, 255, alpha]);
-            let bi = geometry.bg_vertices.len() as u32;
-            geometry.bg_vertices.extend_from_slice(&[
-                BgVertex {
-                    pos: [0.0, 0.0],
-                    color,
-                },
-                BgVertex {
-                    pos: [surface_w, 0.0],
-                    color,
-                },
-                BgVertex {
-                    pos: [0.0, surface_h],
-                    color,
-                },
-                BgVertex {
-                    pos: [surface_w, surface_h],
-                    color,
-                },
-            ]);
-            geometry
-                .bg_indices
-                .extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
+            push_rect(
+                0.0,
+                0.0,
+                surface_w,
+                surface_h,
+                color,
+                &mut geometry.overlay_bg_vertices,
+                &mut geometry.overlay_bg_indices,
+            );
         } else {
             renderer.bell_started = None;
         }

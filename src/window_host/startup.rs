@@ -161,7 +161,7 @@ pub(crate) fn present_startup_frame(
         tab_id,
         snap,
         sticky_prompt_row,
-        terminal41::view::crop_visible_images(visible_images.into_iter()).collect(),
+        visible_images,
         &tabs,
         host.metrics.new_tab_text.clone(),
         hovered_button,

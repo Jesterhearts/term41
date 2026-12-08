@@ -14,6 +14,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::mpsc;
@@ -43,6 +44,21 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 // Allocate this space only when there is input to queue.
 const MAX_QUEUED_INPUT: usize = 128 * 1024 * 1024;
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+
+static LIVE_CHILD_WATCHERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a PTY child watcher still owns process cleanup.
+pub fn child_cleanup_pending() -> bool {
+    LIVE_CHILD_WATCHERS.load(Ordering::Acquire) != 0
+}
+
+struct ChildWatcherLifetime;
+
+impl Drop for ChildWatcherLifetime {
+    fn drop(&mut self) {
+        LIVE_CHILD_WATCHERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Read half of a PTY connection. Owns the cueue ring-buffer consumer and the
@@ -364,9 +380,12 @@ impl Pty {
 
         let stop_child = Arc::new(AtomicBool::new(false));
         let stop = stop_child.clone();
+        LIVE_CHILD_WATCHERS.fetch_add(1, Ordering::AcqRel);
+        let lifetime = ChildWatcherLifetime;
         let child_watcher = thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
+                let _lifetime = lifetime;
                 let status = watch_child(child, &stop);
                 child_exited(tab_id, status);
                 let _ = watcher_exited_at.set(Instant::now());

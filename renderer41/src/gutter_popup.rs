@@ -20,6 +20,7 @@ pub const POPUP_WIDTH_CELLS: f32 = 20.0;
 /// State of the gutter popup while it is open.
 #[derive(Clone)]
 pub struct GutterPopup {
+    pub tab_id: crate::TabId,
     /// Prompt whose marker was clicked.
     pub prompt: terminal41::prompt::PromptRef,
     /// Mouse X position where the popup was opened, in window pixels.

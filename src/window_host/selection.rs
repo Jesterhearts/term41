@@ -10,6 +10,7 @@ use super::MouseRuntime;
 use super::SelectionAutoscroll;
 use super::SelectionCopySource;
 use super::TabId;
+use super::TabMessage;
 use super::WindowHost;
 use super::active_input_target;
 use super::cell_at;
@@ -65,35 +66,109 @@ pub(crate) fn copy_active_selection_to_clipboard(
         editor_open,
     )?;
 
-    let started = match source {
-        SelectionCopySource::Terminal => {
-            let mut terminal = target.terminal.lock();
-            let started = selection_text(terminal.selection(), terminal.active())
-                .is_some_and(|text| terminal.clipboard.begin_write(vec![kind], text));
-            if started && clear_after_copy {
-                terminal.clear_selection();
-            }
-            started
-        }
-        SelectionCopySource::Editor => {
-            let text = editor_selection.expect("source requires editor selection");
-            let started = {
-                let mut terminal = target.terminal.lock();
-                terminal.clipboard.begin_write(vec![kind], text)
-            };
-            if started && clear_after_copy {
-                clear_editor_selection(&mut target.command_editor);
-            }
-            started
-        }
+    let mut terminal = target.terminal.lock();
+    let payload =
+        match source {
+            SelectionCopySource::Terminal => terminal.selection().cloned().and_then(|selection| {
+                let text = selection_text(Some(&selection), terminal.active())?;
+                Some((
+                    CopySelection::Terminal {
+                        selection,
+                        revision: terminal.selection_revision(),
+                    },
+                    text,
+                ))
+            }),
+            SelectionCopySource::Editor => target
+                .command_editor
+                .selection()
+                .zip(editor_selection)
+                .map(|(selection, text)| {
+                    (
+                        CopySelection::Editor {
+                            selection,
+                            revision: target.command_editor.selection_revision(),
+                        },
+                        text,
+                    )
+                }),
+        };
+    let Some((selection, text)) = payload else {
+        drop(terminal);
+        show_toast(host, "Could not copy the selection");
+        return Some(source);
     };
-
+    let clear = clear_after_copy.then(|| (selection, text.clone()));
+    let proxy = host.render.event_proxy.clone();
+    let started = terminal
+        .clipboard
+        .write_text_async(vec![kind], text, move |success| {
+            proxy.send_tab_event(tab_id, TabMessage::SelectionCopied { success, clear });
+        });
+    drop(terminal);
     if !started {
         show_toast(host, "Could not copy the selection");
-    } else if clear_after_copy && source == SelectionCopySource::Editor {
-        refresh_command_editor_view(host);
     }
     Some(source)
+}
+
+pub(crate) enum CopySelection {
+    Terminal {
+        selection: terminal41::selection::Selection,
+        revision: u64,
+    },
+    Editor {
+        selection: commands41::EditorSelection,
+        revision: u64,
+    },
+}
+
+pub(crate) fn finish_copy_selection(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    success: bool,
+    clear: Option<(CopySelection, String)>,
+) {
+    if !success {
+        show_toast(host, "Could not copy the selection");
+        return;
+    }
+    let Some((selection, text)) = clear else {
+        return;
+    };
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    let cleared = match selection {
+        CopySelection::Terminal {
+            selection,
+            revision,
+        } => {
+            let mut terminal = target.terminal.lock();
+            terminal.selection_revision() == revision
+                && terminal.selection() == Some(&selection)
+                && selection_text(terminal.selection(), terminal.active()).as_deref() == Some(&text)
+                && terminal.clear_selection()
+        }
+        CopySelection::Editor {
+            selection,
+            revision,
+        } => {
+            target.command_editor.selection_revision() == revision
+                && target.command_editor.selection() == Some(selection)
+                && selected_text(&target.command_editor).as_deref() == Some(&text)
+                && clear_editor_selection(&mut target.command_editor) == EditOutcome::Updated
+        }
+    };
+    if cleared && host.input.active_tab == Some(tab_id) {
+        refresh_command_editor_view(host);
+        notify_interaction_changed(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            host.window.as_ref(),
+        );
+    }
 }
 
 pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {

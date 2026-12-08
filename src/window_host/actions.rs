@@ -37,6 +37,9 @@ pub(crate) fn action_owner(action: Action) -> ActionOwner {
         | Action::JumpToPreviousCommand
         | Action::JumpToPreviousSuccessful
         | Action::OpenWindow
+        | Action::NewTab
+        | Action::NextTab
+        | Action::PrevTab
         | Action::MoveTabToNewWindow
         | Action::MoveTabToWindow
         | Action::ToggleOutputRecording
@@ -47,11 +50,8 @@ pub(crate) fn action_owner(action: Action) -> ActionOwner {
         | Action::ClearDirectoryHistory
         | Action::ClearHistoryEntries => ActionOwner::Window,
 
-        Action::NewTab
-        | Action::CloseActiveTab
+        Action::CloseActiveTab
         | Action::CloseWindow
-        | Action::NextTab
-        | Action::PrevTab
         | Action::PasteAsBackground
         | Action::ClearPastedBackground => ActionOwner::Render,
     }
@@ -87,14 +87,11 @@ mod tests {
     }
 
     #[test]
-    fn tab_lifecycle_is_render_owned() {
-        for action in [
-            Action::NewTab,
-            Action::CloseActiveTab,
-            Action::CloseWindow,
-            Action::NextTab,
-            Action::PrevTab,
-        ] {
+    fn tab_selection_is_window_owned_and_closing_is_render_owned() {
+        for action in [Action::NewTab, Action::NextTab, Action::PrevTab] {
+            assert_eq!(action_owner(action), ActionOwner::Window, "{action:?}");
+        }
+        for action in [Action::CloseActiveTab, Action::CloseWindow] {
             assert_eq!(action_owner(action), ActionOwner::Render, "{action:?}");
         }
     }

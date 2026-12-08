@@ -88,6 +88,23 @@ impl ClipRect {
 }
 
 impl FrameLayout {
+    pub fn terminal_image_clip(
+        &self,
+        snap: &TermSnapshot,
+        width: f32,
+        height: f32,
+    ) -> ClipRect {
+        let rows = snap
+            .viewport_rows
+            .saturating_sub(u32::from(snap.search_active));
+        ClipRect {
+            left: self.gutter_px,
+            top: self.tab_bar_h,
+            right: width.min(self.gutter_px + snap.viewport_cols as f32 * self.cell_w),
+            bottom: height.min(self.tab_bar_h + rows as f32 * self.cell_h),
+        }
+    }
+
     pub fn image_origin(
         &self,
         image: &VisibleImage,
@@ -134,13 +151,30 @@ pub fn ime_cursor_rect(
 ) -> (f32, f32, f32, f32) {
     let mut layout = FrameLayout::new(fonts, gutter, tab_bar_visible, window_height);
     apply_terminal_layout_offsets(&mut layout, snap);
+    cursor_cell_rect(snap, cursor, &layout)
+}
+
+pub(crate) fn cursor_cell_rect(
+    snap: &TermSnapshot,
+    cursor: (u32, u32),
+    layout: &FrameLayout,
+) -> (f32, f32, f32, f32) {
     let (row, col) = cursor;
+    let row_snapshot = snap.rows.iter().find(|item| item.screen_row == row);
+    let cell_w = row_snapshot.map_or(layout.cell_w, |row| physical_cell_width(row, layout));
     (
-        col as f32 * layout.cell_w + layout.gutter_px,
-        snapshot_row_y(row, snap, &layout),
-        layout.cell_w,
+        col as f32 * cell_w + layout.gutter_px,
+        snapshot_row_y(row, snap, layout),
+        cell_w,
         layout.cell_h,
     )
+}
+
+pub(crate) fn physical_cell_width(
+    row: &RowSnapshot,
+    layout: &FrameLayout,
+) -> f32 {
+    layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell())
 }
 
 #[derive(Clone, Copy)]

@@ -23,12 +23,13 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
+pub(super) type WriteCallback = Box<dyn FnOnce(bool) + Send>;
 
 enum Request {
     GetText(ClipboardKind, Reply<String>, Option<thread::Thread>),
     ReadText(ClipboardKind, TextCallback),
     SetText(ClipboardKind, String, Reply<()>),
-    SetSelections(Vec<ClipboardKind>, String),
+    SetSelections(Vec<ClipboardKind>, String, WriteCallback),
     GetImage(Reply<ClipboardImage>),
 }
 
@@ -182,13 +183,16 @@ fn run(
                 let result = backend.set(kind, &text);
                 complete(&idle, reply, result);
             }
-            Request::SetSelections(kinds, text) => {
+            Request::SetSelections(kinds, text, callback) => {
+                let mut success = true;
                 for kind in kinds {
                     if let Err(error) = backend.set(kind, &text) {
                         log::warn!("clipboard set failed: {error}");
+                        success = false;
                     }
                 }
                 let _ = idle.send(());
+                callback(success);
             }
             Request::GetImage(reply) => {
                 let result = backend.get_image();
@@ -278,8 +282,9 @@ pub(super) fn begin_set_selections(
     worker: &ClipboardWorker,
     kinds: Vec<ClipboardKind>,
     text: String,
+    callback: WriteCallback,
 ) -> Result<(), String> {
-    send(worker, Request::SetSelections(kinds, text))
+    send(worker, Request::SetSelections(kinds, text, callback))
 }
 
 pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, String> {

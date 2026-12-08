@@ -19,15 +19,14 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::Window;
 
 use super::InputRuntime;
+use super::NewTabEvent;
 use super::PhysicalModifierState;
-use super::RecordingPopupState;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::apply_terminal_effects;
 use super::discard_tab_permissions;
-use super::dismiss_recording_popup;
 use super::handle_cursor_moved;
 use super::handle_ime_commit;
 use super::handle_key_event;
@@ -93,6 +92,9 @@ impl WindowHost {
             TabMessage::RecordingReady(result) => super::finish_recording_start(self, id, result),
             TabMessage::RecordingFinished(result) => {
                 super::recording::finish_recording(self, result)
+            }
+            TabMessage::SelectionCopied { success, clear } => {
+                super::selection::finish_copy_selection(self, id, success, clear);
             }
             TabMessage::ShellHistoryLoaded { limit, entries } => {
                 if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
@@ -288,8 +290,25 @@ impl WindowHost {
                 start_terminal,
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
-                activate_input_tab(self, Some(tab_id));
+                let input = self.finish_tab_change(Some(tab_id));
                 start_terminal();
+                if let Some(input) = input {
+                    if input.overflowed {
+                        show_toast(self, "Input canceled: too many keys while opening the tab");
+                    } else {
+                        let modifiers = self.keyboard.modifiers;
+                        for event in input.events {
+                            match event {
+                                NewTabEvent::Input(event, queued_modifiers) => {
+                                    self.keyboard.modifiers = queued_modifiers;
+                                    self.handle_window_event(event, false);
+                                }
+                                NewTabEvent::Open(cwd) => open_input_tab(self, cwd),
+                            }
+                        }
+                        self.keyboard.modifiers = modifiers;
+                    }
+                }
             }
             WindowMessage::RemoveInputEndpoint(tab_id) => {
                 self.take_input_endpoint(tab_id);
@@ -333,23 +352,22 @@ impl WindowHost {
             } => {
                 super::finish_path_completion(self, tab_id, generation, result);
             }
-            WindowMessage::SetActiveInputTab(tab_id) => {
-                activate_input_tab(self, tab_id);
-            }
-            WindowMessage::DismissRecordingPopup(token) => {
-                let dismiss = matches!(
-                    self.modals.recording_popup,
-                    Some(RecordingPopupState::Completed { token: current }) if current == token
-                );
-                if dismiss {
-                    dismiss_recording_popup(
-                        &mut self.modals,
-                        &self.input,
-                        &mut self.render,
-                        &self.startup,
-                        self.window.as_ref(),
-                    );
+            WindowMessage::SetActiveInputTab { tab_id, requested } => {
+                if requested {
+                    let already_active = self.input.active_tab == tab_id;
+                    self.finish_tab_change(tab_id);
+                    if already_active
+                        && self.input.pending_tab_changes == 0
+                        && let Some(id) = tab_id
+                    {
+                        request_window_size_for_tab(self, id);
+                    }
+                } else if self.input.pending_tab_changes == 0 {
+                    activate_input_tab(self, tab_id);
                 }
+            }
+            WindowMessage::NewInputTabFailed(tab_id) => {
+                self.finish_tab_change(tab_id);
             }
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
@@ -362,6 +380,19 @@ impl WindowHost {
             }
         }
         Ok(())
+    }
+
+    fn finish_tab_change(
+        &mut self,
+        tab_id: Option<TabId>,
+    ) -> Option<super::NewTabInput> {
+        self.input.pending_tab_changes -= 1;
+        if self.input.pending_tab_changes != 0 {
+            return None;
+        }
+        let input = self.input.new_tab_input.take();
+        activate_input_tab(self, tab_id);
+        input
     }
 
     pub(crate) fn take_input_endpoint(
@@ -450,6 +481,14 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
+        if matches!(
+            &event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(Ime::Commit(_))
+        ) && let Some(input) = &mut self.input.new_tab_input
+        {
+            input.push(NewTabEvent::Input(event, self.keyboard.modifiers));
+            return;
+        }
         let ev = match event {
             WindowEvent::CloseRequested => {
                 send(&mut self.render, RenderEvent::Action(Action::CloseWindow));
@@ -465,12 +504,20 @@ impl WindowHost {
                 if let Some(window) = self.window.clone() {
                     present_startup_frame(self, &window);
                 }
+                if self.startup.presenter.is_none() {
+                    unpark_thread_if_started(&self.render.thread_handle);
+                }
                 return;
             }
 
             WindowEvent::Focused(f) => {
                 sync_window_visibility(self);
                 if !f {
+                    if let Some(input) = &mut self.input.new_tab_input {
+                        input
+                            .events
+                            .retain(|event| matches!(event, NewTabEvent::Open(_)));
+                    }
                     super::stop_selection_drag(&mut self.mouse);
                     self.mouse.palette_pressed_row = None;
                     self.mouse.last_motion_position = None;
@@ -499,6 +546,9 @@ impl WindowHost {
             WindowEvent::Occluded(occluded) => {
                 self.window_occluded = occluded;
                 sync_window_visibility(self);
+                if !occluded {
+                    unpark_thread_if_started(&self.render.thread_handle);
+                }
                 return;
             }
 
@@ -641,6 +691,26 @@ pub(crate) fn activate_input_tab(
     tab_id: Option<TabId>,
 ) {
     let previous = host.input.active_tab;
+    set_input_tab(host, tab_id);
+    // The renderer reaffirms the active tab at startup. Fitting its grid
+    // again would drop any pixels left over after fitting whole cells.
+    if let Some(tab_id) = host.input.active_tab
+        && previous != Some(tab_id)
+    {
+        request_window_size_for_tab(host, tab_id);
+    }
+}
+
+fn set_input_tab(
+    host: &mut WindowHost,
+    tab_id: Option<TabId>,
+) {
+    let previous = host.input.active_tab;
+    let tab_id = tab_id.filter(|id| host.input.endpoints.contains_key(id));
+    if previous != tab_id {
+        super::close_gutter_popup(&host.render, &mut host.input);
+        super::stop_selection_drag(&mut host.mouse);
+    }
     host.input.active_tab = tab_id;
     if previous != tab_id {
         if host.input.window_focused {
@@ -654,13 +724,40 @@ pub(crate) fn activate_input_tab(
     }
     if let Some(tab_id) = tab_id {
         sync_tab_visibility(&host.input, tab_id);
-        // The renderer reaffirms the active tab at startup. Fitting its grid
-        // again would drop any pixels left over after fitting whole cells.
-        if previous != Some(tab_id) {
-            request_window_size_for_tab(host, tab_id);
-        }
     }
     refresh_command_editor_view(host);
+}
+
+pub(crate) fn select_input_tab(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    if !host.input.endpoints.contains_key(&tab_id) {
+        return;
+    }
+    if host.input.active_tab == Some(tab_id) && host.input.pending_tab_changes == 0 {
+        return;
+    }
+    host.input.new_tab_input = None;
+    host.input.pending_tab_changes += 1;
+    // Route keys now, but fit the window only after the renderer reconciles
+    // the selected tab's grid with any intervening resize.
+    set_input_tab(host, Some(tab_id));
+    send(&mut host.render, RenderEvent::SetActiveTab(tab_id));
+}
+
+pub(crate) fn open_input_tab(
+    host: &mut WindowHost,
+    cwd: Option<std::path::PathBuf>,
+) {
+    if let Some(input) = &mut host.input.new_tab_input {
+        input.push(NewTabEvent::Open(cwd));
+    } else {
+        host.input.new_tab_input = Some(super::NewTabInput::default());
+        host.input.pending_tab_changes += 1;
+        activate_input_tab(host, None);
+        send(&mut host.render, RenderEvent::SpawnNewTab { cwd });
+    }
 }
 
 fn set_window_focus(

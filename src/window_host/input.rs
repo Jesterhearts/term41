@@ -119,25 +119,12 @@ pub(crate) fn handle_recording_popup_key(
         return false;
     };
     match popup {
-        RecordingPopupState::PendingStart { path } => match key {
+        RecordingPopupState::PendingStart { tab_id, path } => match key {
             Key::Named(NamedKey::Enter) => {
-                super::prepare_recording_start(host, path.clone());
+                super::prepare_recording_start(host, *tab_id, path.clone());
                 true
             }
             Key::Named(NamedKey::Escape) => {
-                dismiss_recording_popup(
-                    &mut host.modals,
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
-                true
-            }
-            _ => false,
-        },
-        RecordingPopupState::Completed { .. } => match key {
-            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
                 dismiss_recording_popup(
                     &mut host.modals,
                     &host.input,
@@ -407,10 +394,13 @@ pub(crate) fn emit_host_input(
         let mut terminal = target.terminal.lock();
         apply_host_input(&mut terminal, input)
     };
-    if !effects.host_bytes.is_empty() && !matches!(input, HostInput::FocusChanged { .. }) {
+    unpark_thread_if_started(&target.terminal_thread);
+    if matches!(input, HostInput::FocusChanged { .. }) {
+        return target.writer.write_reply(&effects.host_bytes).is_ok();
+    }
+    if !effects.host_bytes.is_empty() {
         super::suspend_shell_editing(target);
     }
-    unpark_thread_if_started(&target.terminal_thread);
     write_host_bytes(target, effects.host_bytes, reset_viewport)
 }
 
@@ -493,11 +483,13 @@ pub(crate) fn resolve_permission_request(
     decision: PermissionDecision,
 ) {
     if !host.input.endpoints.get(&tab_id).is_some_and(|target| {
-        // A completed download can still be saved in a retained tab after its
-        // command exits.
+        // Displayed links and completed downloads remain usable in retained
+        // output after the child exits.
         matches!(
             &request,
-            PermissionRequest::ItermDownload(_) | PermissionRequest::ReplaceDownload { .. }
+            PermissionRequest::OpenLink(_)
+                | PermissionRequest::ItermDownload(_)
+                | PermissionRequest::ReplaceDownload { .. }
         ) || !target.route.exited.load(Ordering::Acquire)
     }) {
         return;
@@ -998,7 +990,6 @@ pub(crate) fn finish_local_paste(
                 )
                 .host_bytes
             };
-            super::suspend_shell_editing(endpoint);
             if bytes.is_empty() {
                 let canceled = cancel_pending_paste(endpoint, &pending);
                 show_paste_cancellation(host, "Clipboard paste contained no usable text", canceled);
@@ -1008,6 +999,7 @@ pub(crate) fn finish_local_paste(
                     "Could not paste: terminal input is full or closed; queued input canceled",
                 );
             } else {
+                super::suspend_shell_editing(endpoint);
                 reset_viewport_and_invalidate(&mut endpoint.terminal.lock());
                 unpark_thread_if_started(&endpoint.terminal_thread);
             }
@@ -1067,6 +1059,28 @@ pub(crate) fn run_local_action(
     // cannot silently land in a do-nothing arm on both threads.
     if action_owner(action) == ActionOwner::Render {
         return false;
+    }
+    if action == Action::NewTab {
+        open_tab_in_current_directory(host);
+        return true;
+    }
+    if matches!(action, Action::NextTab | Action::PrevTab) {
+        let destination = {
+            let state = host.render.input_state.lock();
+            let tabs = &state.tab_order;
+            tabs.iter().position(|id| *id == tab_id).map(|idx| {
+                let offset = if action == Action::NextTab {
+                    1
+                } else {
+                    tabs.len() - 1
+                };
+                tabs[(idx + offset) % tabs.len()]
+            })
+        };
+        if let Some(id) = destination.filter(|id| *id != tab_id) {
+            super::events::select_input_tab(host, id);
+        }
+        return true;
     }
     if matches!(action, Action::Copy) {
         stop_selection_drag(&mut host.mouse);
@@ -1167,11 +1181,7 @@ pub(crate) fn run_local_action(
             true
         }
         Action::OpenWindow => {
-            let cwd = target
-                .foreground
-                .working_directory()
-                .filter(|dir| dir.is_dir())
-                .or_else(|| host.input.launch_directory.clone());
+            let cwd = local_launch_directory(host, tab_id);
             host.render
                 .event_proxy
                 .send_event(WindowMessage::OpenWindow(cwd));
@@ -1188,7 +1198,7 @@ pub(crate) fn run_local_action(
             {
                 show_toast(host, "Terminal output has closed");
             } else if let Some(path) = next_recording_path() {
-                show_recording_start_popup(host, path);
+                show_recording_start_popup(host, tab_id, path);
             } else {
                 show_toast(host, "No cache directory is available for the recording");
             }
@@ -1219,12 +1229,7 @@ pub(crate) fn run_local_command_palette_invocation(
         Some(CommandPaletteArgument::WorkingDirectory(argument))
             if invocation.action == Action::OpenWindow =>
         {
-            let base = host
-                .input
-                .endpoints
-                .get(&tab_id)
-                .and_then(|target| target.foreground.working_directory())
-                .or_else(|| host.input.launch_directory.clone());
+            let base = local_launch_directory(host, tab_id);
             let cwd = resolve_command_palette_working_directory(base, &argument);
             host.render
                 .event_proxy
@@ -1234,14 +1239,17 @@ pub(crate) fn run_local_command_palette_invocation(
         Some(CommandPaletteArgument::WorkingDirectory(argument))
             if invocation.action == Action::NewTab =>
         {
-            let cwd = host_command_palette_working_directory(host, tab_id, &argument);
+            let cwd = resolve_command_palette_working_directory(
+                local_launch_directory(host, tab_id),
+                &argument,
+            );
             if let Some(dir) = cwd.as_ref()
                 && !dir.is_dir()
             {
                 show_toast(host, format!("No such directory: {}", dir.display()));
                 return true;
             }
-            send(&mut host.render, RenderEvent::SpawnNewTab { cwd });
+            super::events::open_input_tab(host, cwd);
             true
         }
         None => run_local_action(host, invocation.action, tab_id),
@@ -1255,18 +1263,36 @@ pub(crate) fn run_local_command_palette_invocation(
     }
 }
 
-fn host_command_palette_working_directory(
+pub(crate) fn open_tab_in_current_directory(host: &mut WindowHost) {
+    let cwd = host
+        .input
+        .active_tab
+        .and_then(|id| local_launch_directory(host, id));
+    super::events::open_input_tab(host, cwd);
+}
+
+fn local_launch_directory(
     host: &WindowHost,
     tab_id: TabId,
-    argument: &str,
 ) -> Option<PathBuf> {
-    let current_dir = host
-        .input
+    host.input
         .endpoints
         .get(&tab_id)
-        .and_then(|target| target.terminal.lock().metadata.current_directory.clone())
-        .or_else(|| host.input.launch_directory.clone());
-    resolve_command_palette_working_directory(current_dir, argument)
+        .and_then(|target| {
+            target
+                .foreground
+                .working_directory()
+                .filter(|dir| dir.is_dir())
+                .or_else(|| {
+                    let directory = target
+                        .terminal
+                        .lock()
+                        .local_reported_directory()
+                        .map(std::path::Path::to_owned);
+                    directory.filter(|dir| dir.is_dir())
+                })
+        })
+        .or_else(|| host.input.launch_directory.clone())
 }
 
 pub(crate) fn handle_key_event(
@@ -1952,6 +1978,72 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn raw_paste_commits_before_enter_or_cancels_the_enter() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        for (clipboard, expire, expected) in [
+            ("", false, b"|".as_slice()),
+            ("arg", true, b"|"),
+            ("arg", false, b"arg\r|"),
+        ] {
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, clipboard);
+            request_local_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard,
+                LocalPasteDestination::Terminal,
+            );
+            handle_key_press(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::Enter),
+                false,
+                Key::Named(NamedKey::Enter),
+                None,
+            );
+            if expire {
+                expire_local_pastes(&mut host, Instant::now() + LOCAL_PASTE_TIMEOUT);
+            }
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn close_shortcut_ignores_repeats_after_the_active_tab_changes() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
@@ -1961,6 +2053,7 @@ mod tests {
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
         host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+        host.render.input_state.lock().tab_order = vec![TabId(1), TabId(2)];
         let mut ptys = Vec::new();
         let timeout = Duration::from_secs(5);
         for id in [TabId(1), TabId(2)] {
@@ -2014,10 +2107,19 @@ mod tests {
         );
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::Action(Action::NextTab))
+            Ok(RenderEvent::SetActiveTab(TabId(1)))
         ));
 
         host.keyboard.modifiers = ModifiersState::empty();
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::Enter),
+            false,
+            Key::Named(NamedKey::Enter),
+            None,
+        );
         for repeat in [false, true, true] {
             handle_key_press(
                 &mut host,
@@ -2031,12 +2133,20 @@ mod tests {
         }
         host.input
             .endpoints
+            .get_mut(&TabId(1))
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut ptys[0].1, b"|", timeout), b"\rxxx|");
+        host.input
+            .endpoints
             .get_mut(&TabId(2))
             .unwrap()
             .writer
             .write(b"|")
             .unwrap();
-        assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"xxx|");
+        assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"|");
     }
 
     #[cfg(unix)]

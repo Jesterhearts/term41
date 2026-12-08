@@ -165,16 +165,16 @@ pub fn preedit(
     let Some((row, col)) = snap.cursor else {
         return overlay;
     };
+    let (x, y, cell_width, _) = crate::layout::cursor_cell_rect(snap, (row, col), layout);
+    let physical_col = col.saturating_mul((cell_width / layout.cell_w) as u32);
     let cells = crate::text::chrome_cells(
         &preedit.text,
-        snap.viewport_cols.saturating_sub(col) as usize,
+        snap.viewport_cols.saturating_sub(physical_col) as usize,
     );
     if cells.is_empty() {
         return overlay;
     }
 
-    let x = col as f32 * layout.cell_w + layout.gutter_px;
-    let y = crate::layout::snapshot_row_y(row, snap, layout);
     let width = cells.len() as f32 * layout.cell_w;
     let bottom = y + layout.cell_h;
     let underline = Srgb::new(180, 180, 220);

@@ -350,6 +350,11 @@ pub(crate) fn permission_choice_at(
 
 pub(crate) fn permission_details_fit(host: &WindowHost) -> bool {
     let state = host.render.input_state.lock();
+    let tab_bar_h = if state.tab_count > 0 {
+        renderer41::layout::tab_bar_height(state.cell_height) as f32
+    } else {
+        0.0
+    };
     state.permission_modal.as_ref().is_some_and(|modal| {
         renderer41::permissions::permission_details_fit(
             &modal.feature,
@@ -357,7 +362,7 @@ pub(crate) fn permission_details_fit(host: &WindowHost) -> bool {
             state.cell_height as f32,
             host.metrics.window_size.0 as f32,
             host.metrics.window_size.1 as f32,
-            renderer41::layout::tab_bar_height(state.cell_height) as f32,
+            tab_bar_h,
         )
     })
 }
@@ -555,7 +560,7 @@ fn handle_tab_bar_mouse_input(
     {
         close_gutter_popup(&host.render, &mut host.input);
         update_tab_context_menu(&host.render, None);
-        send(&mut host.render, RenderEvent::Action(Action::NewTab));
+        super::input::open_tab_in_current_directory(host);
         notify_interaction_changed(
             &host.input,
             &mut host.render,
@@ -602,7 +607,7 @@ fn handle_tab_bar_mouse_input(
                     left,
                     in_bar: true,
                 });
-                send(&mut host.render, RenderEvent::SetActiveTab(idx));
+                super::events::select_input_tab(host, tab_id);
             }
             notify_interaction_changed(
                 &host.input,
@@ -1235,7 +1240,7 @@ pub(crate) fn execute_tab_menu_action(
     tab_id: TabId,
 ) {
     match action {
-        TabMenuAction::NewTab => send(&mut host.render, RenderEvent::Action(Action::NewTab)),
+        TabMenuAction::NewTab => super::input::open_tab_in_current_directory(host),
         TabMenuAction::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
         TabMenuAction::CloseOtherTabs => {
             send(&mut host.render, RenderEvent::CloseOtherTabs(tab_id));
@@ -1255,8 +1260,10 @@ pub(crate) fn close_gutter_popup(
     render: &RenderRuntime,
     input: &mut InputRuntime,
 ) {
-    let had_popup = render.input_state.lock().gutter_popup.take().is_some();
-    if had_popup && let Some(target) = active_input_target(input) {
+    let popup = render.input_state.lock().gutter_popup.take();
+    if let Some(popup) = popup
+        && let Some(target) = input.endpoints.get_mut(&popup.tab_id)
+    {
         let mut terminal = target.terminal.lock();
         terminal.clear_selection();
     }
@@ -1266,7 +1273,10 @@ pub(crate) fn open_gutter_popup(
     host: &mut WindowHost,
     screen_row: u32,
 ) {
-    let Some(target) = active_input_target(&mut host.input) else {
+    let Some(tab_id) = host.input.active_tab else {
+        return;
+    };
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
     let mut guard = target.terminal.lock();
@@ -1282,12 +1292,11 @@ pub(crate) fn open_gutter_popup(
     terminal.select_command_for_prompt(block.prompt);
     let duration_text = block.duration.map(format_duration);
     drop(guard);
-    if let Some(tab_id) = host.input.active_tab {
-        clear_command_editor_selection_for_tab(host, tab_id);
-    }
+    clear_command_editor_selection_for_tab(host, tab_id);
     update_gutter_popup(
         &host.render,
         Some(renderer::GutterPopup {
+            tab_id,
             prompt: block.prompt,
             anchor_x: host.mouse.pos.0.max(0.0) as f32,
             anchor_y: host.mouse.pos.1.max(0.0) as f32,
@@ -1325,9 +1334,10 @@ pub(crate) fn execute_popup_action(
     let Some(popup) = popup else {
         return;
     };
-    let Some(tab_id) = host.input.active_tab else {
+    let tab_id = popup.tab_id;
+    if host.input.active_tab != Some(tab_id) {
         return;
-    };
+    }
     match item_idx {
         0 => {
             let Some((cmd, bracketed_paste_enabled)) =
@@ -1428,10 +1438,7 @@ pub(crate) fn forward_mouse_to_app(
     let is_shift = effective_mouse_modifiers(keyboard).shift_key();
     active_input_target(input).is_some_and(|target| {
         let terminal = target.terminal.lock();
-        host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
-            && !is_shift
-            && terminal.metadata.shell_integration_phase
-                == terminal41::ShellIntegrationPhase::Output
+        host::mouse_tracking_enabled(terminal.modes.mouse_tracking) && !is_shift
     })
 }
 

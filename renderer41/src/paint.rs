@@ -1218,7 +1218,7 @@ pub fn bar_cursor_rect(
     if row.block_separator || row.sticky_prompt {
         return None;
     }
-    let cell_width = layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
+    let cell_width = crate::layout::physical_cell_width(row, layout);
     let x = layout.gutter_px + column as f32 * cell_width;
     let y = snapshot_row_y(row.screen_row, snap, layout);
     let height = layout.cell_h;

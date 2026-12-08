@@ -34,6 +34,7 @@ struct ImageKey {
     tab_id: TabId,
     image_id: u64,
     frame_index: usize,
+    source: [u32; 4],
 }
 
 /// A single rectangular tile of an image in the atlas.
@@ -159,7 +160,12 @@ impl ImageAtlas {
         {
             return None;
         }
-        let key = atlas_key(tab_id, image_id, frame_index);
+        let key = ImageKey {
+            tab_id,
+            image_id,
+            frame_index,
+            source: [src_x, src_y, width, height],
+        };
         if self.cache.contains_key(&key) {
             self.frame_pins.insert(key);
             return self.cache.get(&key);
@@ -318,6 +324,7 @@ fn create_page(
     }
 }
 
+#[cfg(test)]
 fn atlas_key(
     tab_id: TabId,
     image_id: u64,
@@ -327,6 +334,7 @@ fn atlas_key(
         tab_id,
         image_id,
         frame_index,
+        source: [0, 0, 1, 1],
     }
 }
 

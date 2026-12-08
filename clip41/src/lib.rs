@@ -232,18 +232,34 @@ impl Clipboard {
         kinds: Vec<ClipboardKind>,
         text: String,
     ) -> bool {
+        self.write_text_async(kinds, text, |_| {})
+    }
+
+    /// Run the callback when the accepted write completes. An in-memory
+    /// write can complete inline. Rejected requests do not call the callback.
+    pub fn write_text_async(
+        &mut self,
+        kinds: Vec<ClipboardKind>,
+        text: String,
+        callback: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
         match self.backend.as_ref() {
             Backend::Real(worker) => {
-                if let Err(error) = worker::begin_set_selections(worker, kinds, text) {
+                if let Err(error) =
+                    worker::begin_set_selections(worker, kinds, text, Box::new(callback))
+                {
                     warn!("clipboard set failed: {error}");
                     return false;
                 }
             }
             Backend::InMemory(selections) => {
-                let mut selections = selections.lock().unwrap();
-                for kind in kinds {
-                    selections.set(kind, &text);
+                {
+                    let mut selections = selections.lock().unwrap();
+                    for kind in kinds {
+                        selections.set(kind, &text);
+                    }
                 }
+                callback(true);
             }
         }
         true

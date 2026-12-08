@@ -186,6 +186,7 @@ pub struct CommandEditor {
     kill_buffer: String,
     undo: undo::UndoHistory,
     selection: Option<EditorSelection>,
+    selection_revision: u64,
     vim_mode: VimMode,
     vim_pending: Option<vim::VimPending>,
     path_cycle: Option<completion::path::PathCompletionCycle>,
@@ -203,6 +204,7 @@ impl Default for CommandEditor {
             kill_buffer: String::new(),
             undo: undo::UndoHistory::default(),
             selection: None,
+            selection_revision: 0,
             vim_mode: VimMode::Normal,
             vim_pending: None,
             path_cycle: None,
@@ -216,6 +218,10 @@ impl Default for CommandEditor {
 impl CommandEditor {
     pub fn selection(&self) -> Option<EditorSelection> {
         self.selection
+    }
+
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
     }
 
     /// Describe the directory lookup without touching the filesystem.
@@ -286,7 +292,7 @@ impl CommandEditor {
         self.cursor = 0;
         history::clear(&mut self.history);
         self.undo = undo::UndoHistory::default();
-        self.selection = None;
+        editing::clear_selection(self);
         self.vim_mode = VimMode::Normal;
         self.vim_pending = None;
         completion::clear_completion_state(self);

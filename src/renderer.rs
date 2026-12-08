@@ -106,7 +106,7 @@ pub enum RenderEvent {
     SpawnNewTab {
         cwd: Option<PathBuf>,
     },
-    SetActiveTab(usize),
+    SetActiveTab(TabId),
     ReorderTab {
         tab_id: TabId,
         to_idx: usize,
@@ -150,13 +150,16 @@ pub struct RenderHost {
 
     applied_title: AppliedTitle,
     scripts: ScriptRuntime,
-    last_script_input: Option<ScriptInput>,
     last_script_status_text: Option<StatusText>,
     script_status_generation: u64,
     last_script_error: Option<String>,
     last_software_script: Option<SoftwareScriptOutput>,
     #[cfg(feature = "hardware-accelerated")]
     last_rendered_tab_id: Option<TabId>,
+    #[cfg(feature = "hardware-accelerated")]
+    last_terminal_snapshot: Option<Arc<terminal41::TermSnapshot>>,
+    #[cfg(feature = "hardware-accelerated")]
+    terminal_area_suspended: bool,
     #[cfg(feature = "hardware-accelerated")]
     last_visible_images: Vec<VisibleImage>,
 
@@ -226,13 +229,16 @@ impl RenderHost {
             config,
             applied_title: AppliedTitle::default(),
             scripts,
-            last_script_input: None,
             last_script_status_text: None,
             script_status_generation: 1,
             last_script_error: None,
             last_software_script: None,
             #[cfg(feature = "hardware-accelerated")]
             last_rendered_tab_id: None,
+            #[cfg(feature = "hardware-accelerated")]
+            last_terminal_snapshot: None,
+            #[cfg(feature = "hardware-accelerated")]
+            terminal_area_suspended: false,
             #[cfg(feature = "hardware-accelerated")]
             last_visible_images: Vec::new(),
             window_size: (0, 0),
@@ -600,8 +606,11 @@ impl RenderHost {
         let Some(renderer) = self.renderer.as_ref() else {
             return Some(Duration::ZERO);
         };
+        if renderer.surface_occluded() || renderer.frame_retry_wait().is_some() {
+            return renderer.frame_retry_wait();
+        }
         let text_blink_wait = renderer.text_blink_wait();
-        if renderer.visual_bell_active() || renderer.has_animated_background() {
+        if renderer.visual_bell_needs_frame() || renderer.has_animated_background() {
             return text_blink_wait
                 .into_iter()
                 .chain(Some(FRAME_DURATION.saturating_sub(last_frame_duration)))
@@ -661,7 +670,15 @@ impl RenderHost {
                 self.run_action(*action);
             }
             RenderEvent::SpawnNewTab { cwd } => self.spawn_new_tab_in_dir(cwd.clone()),
-            RenderEvent::SetActiveTab(tab_idx) => self.set_active_tab(*tab_idx),
+            RenderEvent::SetActiveTab(tab_id) => {
+                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
+                    self.activate_tab_idx(idx);
+                }
+                self.proxy.send_event(WindowMessage::SetActiveInputTab {
+                    tab_id: self.active_tab().map(|tab| tab.id),
+                    requested: true,
+                });
+            }
             RenderEvent::ReorderTab { tab_id, to_idx } => {
                 let Some(from_idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) else {
                     return;
@@ -742,19 +759,10 @@ impl RenderHost {
         }
 
         match action {
-            Action::NewTab => {
-                self.spawn_new_tab();
-            }
             Action::CloseActiveTab => {
                 self.close_active_tab();
             }
             Action::CloseWindow => self.request_close_window(&[]),
-            Action::NextTab => {
-                self.switch_tab(1);
-            }
-            Action::PrevTab => {
-                self.switch_tab(-1);
-            }
             Action::PasteAsBackground => {
                 self.handle_paste_as_background();
             }
@@ -938,15 +946,6 @@ impl RenderHost {
         self.tabs.iter().find(|t| t.id == self.active_tab_id)
     }
 
-    fn spawn_new_tab(&mut self) {
-        let cwd = if let Some(tab) = self.active_tab() {
-            tab.terminal.lock().metadata.current_directory.clone()
-        } else {
-            None
-        };
-        self.spawn_new_tab_in_dir(cwd);
-    }
-
     fn spawn_new_tab_in_dir(
         &mut self,
         cwd: Option<PathBuf>,
@@ -982,6 +981,9 @@ impl RenderHost {
         ) {
             Ok(session) => session,
             Err(e) => {
+                self.proxy.send_event(WindowMessage::NewInputTabFailed(
+                    self.active_tab().map(|tab| tab.id),
+                ));
                 self.proxy
                     .send_event(WindowMessage::ShowToast(format!("Could not open tab: {e}")));
                 return;
@@ -1007,23 +1009,6 @@ impl RenderHost {
         };
 
         self.close_tab(idx);
-    }
-
-    fn switch_tab(
-        &mut self,
-        delta: i32,
-    ) {
-        if self.tabs.len() <= 1 {
-            return;
-        }
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == self.active_tab_id)
-            .unwrap_or(0);
-        let n = self.tabs.len() as i32;
-        let new_idx = ((idx as i32 + delta).rem_euclid(n)) as usize;
-        self.activate_tab_idx(new_idx);
     }
 
     fn handle_child_exited(
@@ -1089,7 +1074,6 @@ impl RenderHost {
             &cfg.script_permissions,
             self.render_thread_handle.clone(),
         );
-        self.last_script_input = None;
         self.last_script_status_text = None;
         self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
         self.last_script_error = None;
@@ -1101,8 +1085,13 @@ impl RenderHost {
         self.config.script_permissions = cfg.script_permissions.clone();
         self.config.compatibility = cfg.compatibility;
         self.config.shell_integration = cfg.shell_integration;
+        let editor_sync = if self.config.command_editor.enabled != cfg.command_editor.enabled {
+            CommandEditorConfigSync::ApplyConfiguredEnabled
+        } else {
+            CommandEditorConfigSync::PreserveRuntimeEnabled
+        };
         self.config.command_editor = cfg.command_editor.clone();
-        self.sync_input_state_from_config();
+        self.sync_input_state_from_config(editor_sync);
 
         if cfg.gutter != self.config.gutter {
             self.config.gutter = cfg.gutter;
@@ -1214,9 +1203,19 @@ impl RenderHost {
             active_tab_id,
             self.last_rendered_tab_id,
             snap.synchronized_update_active,
-            snap.reset_cached_rows,
             renderer.terminal_layer_needs_repaint(),
         );
+        let was_suspended =
+            std::mem::replace(&mut self.terminal_area_suspended, suspend_terminal_area);
+        if suspend_terminal_area {
+            let presented = self
+                .last_terminal_snapshot
+                .as_ref()
+                .expect("presented terminal");
+            snap = std::borrow::Cow::Owned(renderer41::frame_state::suspended_terminal_snapshot(
+                presented, &snap,
+            ));
+        }
 
         let (tab_drag, slot) = {
             let state = self.input_state.lock();
@@ -1284,7 +1283,9 @@ impl RenderHost {
             self.last_visible_images = images;
             sticky_prompt_row
         };
-        if self.last_rendered_tab_id != Some(active_tab_id) {
+        if !suspend_terminal_area
+            && (was_suspended || self.last_rendered_tab_id != Some(active_tab_id))
+        {
             snap.to_mut().reset_cached_rows = true;
         }
         if sticky_prompt_row.is_some() {
@@ -1318,6 +1319,12 @@ impl RenderHost {
             command_editor.as_ref(),
             suspend_terminal_area,
         );
+        if !suspend_terminal_area {
+            self.last_terminal_snapshot = Some(match snap {
+                std::borrow::Cow::Borrowed(_) => snapshots[active_idx].clone(),
+                std::borrow::Cow::Owned(value) => Arc::new(value),
+            });
+        }
     }
 
     fn update_script_status(
@@ -1396,13 +1403,7 @@ impl RenderHost {
             return ScriptOutput::default();
         }
 
-        let input = self.script_input(active_idx);
-        if self.last_script_input.as_ref() != Some(&input) {
-            let delivered = self.scripts.send_input(input.clone());
-            if delivered {
-                self.last_script_input = Some(input);
-            }
-        }
+        self.scripts.send_input(self.script_input(active_idx));
 
         let output = self.scripts.output();
         self.report_script_error(&output);
@@ -1489,12 +1490,15 @@ impl RenderHost {
         };
     }
 
-    fn sync_input_state_from_config(&mut self) {
+    fn sync_input_state_from_config(
+        &mut self,
+        sync: CommandEditorConfigSync,
+    ) {
         let mut input_state = self.input_state.lock();
         input_state.command_editor_config = synced_command_editor_config(
             &self.config.command_editor,
             &input_state.command_editor_config,
-            CommandEditorConfigSync::ApplyConfiguredEnabled,
+            sync,
         );
         if !input_state.command_editor_config.enabled {
             input_state.command_editor_views.clear();
@@ -1513,16 +1517,10 @@ impl RenderHost {
     }
 
     fn sync_active_input_tab(&self) {
-        self.proxy.send_event(WindowMessage::SetActiveInputTab(
-            self.active_tab().map(|tab| tab.id),
-        ));
-    }
-
-    fn set_active_tab(
-        &mut self,
-        tab_idx: usize,
-    ) {
-        self.activate_tab_idx(tab_idx);
+        self.proxy.send_event(WindowMessage::SetActiveInputTab {
+            tab_id: self.active_tab().map(|tab| tab.id),
+            requested: false,
+        });
     }
 
     fn activate_tab_idx(
@@ -1533,7 +1531,6 @@ impl RenderHost {
             if let Some(tab) = self.tabs.get(tab_idx) {
                 self.active_tab_id = tab.id;
                 self.sync_input_state();
-                self.sync_active_input_tab();
             }
             return;
         };
@@ -1548,7 +1545,6 @@ impl RenderHost {
         }
         self.active_tab_id = tab.id;
         self.sync_input_state();
-        self.sync_active_input_tab();
     }
 
     fn close_other_tabs(
@@ -1600,14 +1596,8 @@ impl RenderHost {
         if tab_idx >= self.tabs.len() {
             return;
         }
-        self.take_tab(tab_idx, true);
-        if self.tabs.is_empty() {
-            self.sync_input_state();
-            self.sync_active_input_tab();
-            self.should_exit = self.pending_departures == 0;
-            return;
-        }
-        self.activate_tab_idx(tab_idx.min(self.tabs.len() - 1));
+        let removed = self.take_tab(tab_idx, true);
+        self.sync_after_tab_removed(removed.id, tab_idx);
     }
 
     fn take_tab(

@@ -210,7 +210,7 @@ mod tests {
             b"\x1b[48;30;100;540;900t"
         );
         let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
-        assert_eq!(effects.host_bytes, b"\x1b[30;9R");
+        assert_eq!(effects.host_bytes, b"\x1b[30;5R");
 
         // A settings reload also runs for tabs that have not been activated.
         let config = config41::Config {

@@ -7,12 +7,16 @@ use commands41::CommandLineView;
 use commands41::EditorInput;
 use commands41::EditorSettings;
 use commands41::VimKey;
+#[cfg(unix)]
+use commands41::selected_text;
 use config41::StatusLineMode;
 use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::host;
 use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::CommandTextSource;
+#[cfg(unix)]
+use terminal41::test_support::TestTerm;
 use terminal41::view;
 use winit::event::ElementState;
 use winit::event::MouseButton;
@@ -46,6 +50,8 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             start_time: Instant::now(),
         },
         input: InputRuntime {
+            pending_tab_changes: 0,
+            new_tab_input: None,
             endpoints: HashMap::new(),
             active_tab: None,
             window_hidden: false,
@@ -84,11 +90,152 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             confirmation: None,
             pending_close_confirmation: None,
             queued_permission_requests: Default::default(),
-            next_recording_popup_token: 1,
             toast_deadline: None,
         },
     };
     (host, app_rx)
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
+    use std::time::Duration;
+
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let (send, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = send;
+    let original = TabId(1);
+    let new = TabId(2);
+    let spawn = |id| {
+        test_pty(
+            id,
+            TestTerm::new_80x24().inner,
+            "stty raw -echo; printf ready; exec cat",
+        )
+    };
+    let timeout = Duration::from_secs(5);
+    let (endpoint, _original_pty, mut original_reader) = spawn(original);
+    assert_eq!(
+        read_pty_until(&mut original_reader, b"ready", timeout),
+        b"ready"
+    );
+    host.input.endpoints.insert(original, endpoint);
+    host.input.active_tab = Some(original);
+    super::events::open_input_tab(&mut host, None);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(crate::renderer::RenderEvent::SpawnNewTab { .. })
+    ));
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+    host.input
+        .endpoints
+        .get_mut(&original)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut original_reader, b"|", timeout), b"|");
+
+    let (endpoint, _new_pty, mut new_reader) = spawn(new);
+    assert_eq!(read_pty_until(&mut new_reader, b"ready", timeout), b"ready");
+    host.handle_message(WindowMessage::OpenInputTab {
+        tab_id: new,
+        endpoint: Box::new(endpoint),
+        start_terminal: Box::new(|| {}),
+    })
+    .unwrap();
+    assert_eq!(host.input.active_tab, Some(new));
+    assert_eq!(
+        read_pty_until(&mut new_reader, b"queued", timeout),
+        b"queued"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recording_confirmation_cannot_start_on_the_replacement_tab() {
+    let (mut host, _) = headless_host();
+    let original = TabId(1);
+    let replacement = TabId(2);
+    let (endpoint, _pty, _reader) = test_pty(replacement, TestTerm::new_80x24().inner, "exec cat");
+    host.input.endpoints.insert(replacement, endpoint);
+    host.input.active_tab = Some(original);
+    show_recording_start_popup(&mut host, original, "original.rec".into());
+    activate_input_tab(&mut host, Some(replacement));
+    assert!(handle_recording_popup_key(
+        &mut host,
+        &Key::Named(NamedKey::Enter)
+    ));
+    let endpoint = &host.input.endpoints[&replacement];
+    assert!(!endpoint.recording_start_pending);
+    assert!(!endpoint.recorder.is_busy());
+    assert!(host.modals.recording_popup.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
+    use std::time::Duration;
+
+    use crate::app::AppEvent;
+
+    let (mut host, replies) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.clipboard = clip41::Clipboard::in_memory();
+    let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+    commands41::apply_input(
+        &mut endpoint.command_editor,
+        EditorInput::Insert("copy me".into()),
+        &EditorSettings::default(),
+    );
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+
+    for (success, reselect) in [(false, false), (true, true), (true, false)] {
+        commands41::select_range(
+            &mut host.input.endpoints.get_mut(&tab).unwrap().command_editor,
+            0,
+            4,
+        );
+        assert!(
+            copy_active_selection_to_clipboard(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard,
+                true,
+                true
+            )
+            .is_some()
+        );
+        assert_eq!(
+            selected_text(&host.input.endpoints[&tab].command_editor).as_deref(),
+            Some("copy")
+        );
+        let clear = loop {
+            if let AppEvent::Tab(id, TabMessage::SelectionCopied { clear, .. }) =
+                replies.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                assert_eq!(id, tab);
+                break clear;
+            }
+        };
+        if reselect {
+            commands41::select_range(
+                &mut host.input.endpoints.get_mut(&tab).unwrap().command_editor,
+                0,
+                4,
+            );
+        }
+        host.handle_tab_message(tab, TabMessage::SelectionCopied { success, clear });
+        assert_eq!(
+            selected_text(&host.input.endpoints[&tab].command_editor).as_deref(),
+            (!success || reselect).then_some("copy"),
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -342,7 +489,6 @@ fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
     let tab_id = TabId(1);
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
-    term.metadata.shell_integration_phase = terminal41::ShellIntegrationPhase::Output;
     let (endpoint, _pty, mut reader) =
         test_pty(tab_id, term.inner, "stty raw -echo; printf ready; exec cat");
     let timeout = Duration::from_secs(5);

@@ -125,8 +125,9 @@ impl crate::Terminal {
                         self.viewport.cols,
                     )
                 {
-                    self.search_selection_cells = Some(cells.to_vec());
-                    self.selection = Some(selection);
+                    let cells = cells.to_vec();
+                    self.set_selection(Some(selection));
+                    self.search_selection_cells = Some(cells);
                 }
                 self.active.offset
             }

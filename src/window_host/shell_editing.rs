@@ -13,7 +13,17 @@ pub(crate) struct ShellEditing {
     confirmed: Option<commands41::CommandEditor>,
 }
 
+fn terminal_paste_pending(target: &InputEndpoint) -> bool {
+    target
+        .pending_local_paste
+        .as_ref()
+        .is_some_and(|paste| paste.destination == super::LocalPasteDestination::Terminal)
+}
+
 pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
+    if terminal_paste_pending(target) {
+        return;
+    }
     let terminal = target.terminal.lock();
     prepare_shell_input(
         &terminal,
@@ -60,7 +70,9 @@ fn prepare_shell_input(
 }
 
 pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
-    !target.shell_editing.suspended && target.shell_editing.sent.is_some()
+    !terminal_paste_pending(target)
+        && !target.shell_editing.suspended
+        && target.shell_editing.sent.is_some()
 }
 
 pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {

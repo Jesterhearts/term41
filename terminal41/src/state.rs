@@ -86,6 +86,7 @@ pub struct Terminal {
     /// Active text selection, if any. Positions use absolute row indices so
     /// the selection stays locked to content across scrollback trimming.
     pub(crate) selection: Option<Selection>,
+    selection_revision: u64,
     /// Original cell text for a selection created by closing search.
     pub(crate) search_selection_cells: Option<Vec<smol_str::SmolStr>>,
 
@@ -178,12 +179,17 @@ impl Terminal {
         self.selection.as_ref()
     }
 
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
     /// Replace the selection and invalidate its published highlights together.
     pub fn set_selection(
         &mut self,
         selection: Option<Selection>,
     ) {
         self.selection = selection;
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.search_selection_cells = None;
         self.snapshot.mark_all();
     }
@@ -194,6 +200,7 @@ impl Terminal {
         if self.selection.take().is_none() {
             return false;
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.snapshot.mark_all();
         true
     }
@@ -253,6 +260,7 @@ impl Terminal {
             view_hidden: false,
             pending_visibility_reports: Vec::new(),
             selection: None,
+            selection_revision: 0,
             search_selection_cells: None,
             search: SearchState::new(),
             hyperlinks: HyperlinkRegistry::new(),

@@ -57,13 +57,29 @@ pub fn should_suspend_terminal_area(
     active_tab_id: TabId,
     last_rendered_tab_id: Option<TabId>,
     synchronized_update_active: bool,
-    reset_cached_rows: bool,
     terminal_layer_needs_repaint: bool,
 ) -> bool {
     synchronized_update_active
-        && !reset_cached_rows
         && !terminal_layer_needs_repaint
         && last_rendered_tab_id == Some(active_tab_id)
+}
+
+/// Keep the last painted terminal geometry and paint settings, with a live
+/// status row when it still occupies the same space.
+pub fn suspended_terminal_snapshot(
+    presented: &TermSnapshot,
+    incoming: &TermSnapshot,
+) -> TermSnapshot {
+    let mut snap = presented.clone();
+    if presented.viewport_cols == incoming.viewport_cols
+        && let Some(status) = presented.status_line_row
+        && incoming.status_line_row == Some(status)
+        && let Some(new_row) = incoming.rows.iter().find(|row| row.screen_row == status)
+        && let Some(old_row) = snap.rows.iter_mut().find(|row| row.screen_row == status)
+    {
+        old_row.clone_from(new_row);
+    }
+    snap
 }
 
 /// Apply the pinned prompt after deciding whether to reuse the terminal area.
@@ -109,7 +125,6 @@ mod tests {
             TabId(7),
             Some(TabId(7)),
             true,
-            false,
             false
         ));
     }
@@ -120,7 +135,6 @@ mod tests {
             TabId(7),
             Some(TabId(6)),
             true,
-            false,
             false
         ));
     }
@@ -131,18 +145,6 @@ mod tests {
             TabId(7),
             Some(TabId(7)),
             false,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn terminal_area_not_suspended_when_cached_rows_must_reset() {
-        assert!(!should_suspend_terminal_area(
-            TabId(7),
-            Some(TabId(7)),
-            true,
-            true,
             false
         ));
     }
@@ -153,7 +155,6 @@ mod tests {
             TabId(7),
             Some(TabId(7)),
             true,
-            false,
             true
         ));
     }

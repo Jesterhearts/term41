@@ -21,7 +21,7 @@ pub fn set_cursor(
     };
     completion::clear_completion_state(editor);
     editor.cursor = cursor;
-    editor.selection = None;
+    clear_selection(editor);
     EditOutcome::Updated
 }
 
@@ -39,6 +39,7 @@ pub fn select_range(
     completion::clear_completion_state(editor);
     editor.cursor = head;
     editor.selection = Some(EditorSelection { anchor, head });
+    editor.selection_revision = editor.selection_revision.wrapping_add(1);
     EditOutcome::Updated
 }
 
@@ -53,6 +54,7 @@ pub fn selected_text(editor: &CommandEditor) -> Option<String> {
 
 pub fn clear_selection(editor: &mut CommandEditor) -> EditOutcome {
     if editor.selection.take().is_some() {
+        editor.selection_revision = editor.selection_revision.wrapping_add(1);
         EditOutcome::Updated
     } else {
         EditOutcome::Ignored
@@ -64,8 +66,12 @@ pub fn apply_input(
     input: EditorInput,
     settings: &EditorSettings,
 ) -> EditOutcome {
+    let before = editor.selection;
     let outcome = apply_editor_input(editor, input, settings);
     undo::finish_edit(editor);
+    if editor.selection != before {
+        editor.selection_revision = editor.selection_revision.wrapping_add(1);
+    }
     outcome
 }
 
