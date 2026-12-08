@@ -1,0 +1,8 @@
+: 1796691366:0;if true; then\
+  print hello\
+fi
+: 1796691366:0;print one \\
+ two\
+\
+ three
+: 1796691366:0;next

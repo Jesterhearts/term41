@@ -233,7 +233,7 @@ fn load_file_history(
     let history_file = history_file_path(context, provider)
         .and_then(|path| context.resolve(&path))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    let raw = read_history_tail(&history_file)?;
+    let raw = read_history_tail(&history_file, provider)?;
     let commands = match provider {
         ShellHistorySource::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
         ShellHistorySource::Zsh => parse_zsh_history(&decode_zsh_metafied(&raw)),
@@ -259,26 +259,53 @@ fn history_file_path(
     }
 }
 
-fn read_history_tail(path: &Path) -> Result<Vec<u8>, ShellHistoryError> {
-    fn read(path: &Path) -> io::Result<Vec<u8>> {
+fn read_history_tail(
+    path: &Path,
+    provider: ShellHistorySource,
+) -> Result<Vec<u8>, ShellHistoryError> {
+    fn read(
+        path: &Path,
+        zsh: bool,
+    ) -> io::Result<Vec<u8>> {
         let mut file = fs::File::open(path)?;
         let start = file.metadata()?.len().saturating_sub(MAX_HISTORY_BYTES - 1);
-        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        // Keep enough lookbehind to check for a Zsh continuation even when
+        // the cutoff lands just after its newline.
+        let read_from = start.saturating_sub(if zsh { 3 } else { 1 });
+        file.seek(SeekFrom::Start(read_from))?;
         let mut bytes = Vec::new();
-        file.take(MAX_HISTORY_BYTES).read_to_end(&mut bytes)?;
+        file.take(MAX_HISTORY_BYTES - 1 + start - read_from)
+            .read_to_end(&mut bytes)?;
         if start != 0 {
-            let first_complete = bytes
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |end| end + 1);
+            let first_complete = complete_history_start(&bytes, (start - read_from) as usize, zsh);
             bytes.drain(..first_complete);
         }
         Ok(bytes)
     }
-    read(path).map_err(|error| ShellHistoryError::HistoryFileRead {
-        path: path.to_owned(),
-        error,
+    read(path, provider == ShellHistorySource::Zsh).map_err(|error| {
+        ShellHistoryError::HistoryFileRead {
+            path: path.to_owned(),
+            error,
+        }
     })
+}
+
+fn complete_history_start(
+    bytes: &[u8],
+    cutoff: usize,
+    zsh: bool,
+) -> usize {
+    bytes
+        .iter()
+        .enumerate()
+        .skip(cutoff.saturating_sub(1))
+        .filter_map(|(index, &byte)| (byte == b'\n').then_some(index))
+        .find(|&newline| {
+            let before = &bytes[..newline];
+            let before = before.strip_suffix(b"\r").unwrap_or(before);
+            !zsh || !before.ends_with(b"\\")
+        })
+        .map_or(bytes.len(), |newline| newline + 1)
 }
 
 fn decode_zsh_metafied(raw: &[u8]) -> String {
@@ -342,7 +369,7 @@ fn load_powershell_history(
         .rfind(|line| !line.is_empty())
         .and_then(|line| context.resolve(Path::new(line)))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    let raw = read_history_tail(&history_file)?;
+    let raw = read_history_tail(&history_file, ShellHistorySource::PowerShell)?;
     Ok(entries(
         ShellHistorySource::PowerShell,
         parse_powershell_history(&String::from_utf8_lossy(&raw)),
@@ -413,14 +440,39 @@ fn parse_bash_history(raw: &str) -> Vec<String> {
 
 fn parse_zsh_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in raw.lines() {
-        let command = line
-            .strip_prefix(": ")
-            .and_then(|line| line.split_once(';').map(|(_, command)| command))
-            .unwrap_or(line);
-        push_history_command(&mut out, command);
+    let mut command = String::new();
+    for physical_line in raw.split_inclusive('\n') {
+        let line = physical_line
+            .strip_suffix('\n')
+            .map_or(physical_line, |line| {
+                line.strip_suffix('\r').unwrap_or(line)
+            });
+        let line = if command.is_empty() {
+            zsh_command_start(line)
+        } else {
+            line
+        };
+        if physical_line.ends_with('\n')
+            && let Some(part) = line.strip_suffix('\\')
+        {
+            command.push_str(part);
+            command.push('\n');
+        } else {
+            command.push_str(line);
+            push_history_command(&mut out, &command);
+            command.clear();
+        }
     }
     out
+}
+
+fn zsh_command_start(line: &str) -> &str {
+    if line.starts_with("\\:") {
+        return &line[1..];
+    }
+    line.strip_prefix(": ")
+        .and_then(|line| line.split_once(';').map(|(_, command)| command))
+        .unwrap_or(line)
 }
 
 fn parse_powershell_history(raw: &str) -> Vec<String> {
@@ -656,6 +708,45 @@ mod tests {
             parse_zsh_history(": 1710000000:0;cargo check\ncargo test\n"),
             ["cargo check", "cargo test"]
         );
+    }
+
+    #[test]
+    fn zsh_fc_fixture_preserves_multiline_entries() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zsh-fc.history");
+        let environment = [
+            ("SHELL".into(), "zsh".into()),
+            ("HISTFILE".into(), fixture.into_os_string()),
+        ];
+        let entries = load_shell_history(
+            ShellHistoryContext {
+                environment: Some(&environment),
+                cwd: None,
+            },
+            &ShellHistoryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "if true; then\n  print hello\nfi",
+                "print one \\\n two\n\n three",
+                "next"
+            ]
+        );
+    }
+
+    #[test]
+    fn capped_zsh_history_skips_the_first_partial_command() {
+        let raw = b"abbreviated\\\n: not a header;\\\nlast line\nnext\n";
+        for cutoff in 1..=raw.len() - b"next\n".len() {
+            let read_from = cutoff.saturating_sub(3);
+            let tail = &raw[read_from..];
+            let start = complete_history_start(tail, cutoff - read_from, true);
+            assert_eq!(&tail[start..], b"next\n", "cutoff {cutoff}");
+        }
     }
 
     #[test]
