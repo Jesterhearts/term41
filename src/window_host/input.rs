@@ -1867,7 +1867,6 @@ mod tests {
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
         term.clipboard = clip41::Clipboard::in_memory();
-        term.clipboard.set(ClipboardKind::Clipboard, "one");
         let tab_id = TabId(1);
         let (endpoint, _pty, mut reader) = test_pty(
             tab_id,
@@ -1887,7 +1886,32 @@ mod tests {
         let type_key = |host: &mut WindowHost, key: Key| {
             assert_eq!(route_local_input(host, &key, InputSource::Keyboard), None);
         };
+        let deliver_clipboard_reply = |host: &mut WindowHost| loop {
+            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
+        };
+
         type_key(&mut host, Key::Character("echo ".into()));
+        // An empty clipboard must not cause Enter to submit a partial command.
+        assert!(request_editor_paste(
+            &mut host,
+            tab_id,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+        deliver_clipboard_reply(&mut host);
+        let endpoint = &host.input.endpoints[&tab_id];
+        assert!(super::super::shell_editing_active(endpoint));
+        endpoint
+            .terminal
+            .lock()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "one");
+
         assert!(request_editor_paste(
             &mut host,
             tab_id,
@@ -1902,14 +1926,7 @@ mod tests {
         ));
         assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
 
-        loop {
-            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
-                replies.recv_timeout(timeout).unwrap()
-            {
-                host.handle_tab_message(id, reply);
-                break;
-            }
-        }
+        deliver_clipboard_reply(&mut host);
         assert_eq!(
             read_pty_until(&mut reader, b"\r\n", timeout),
             b"<echo one two>\r\n"
