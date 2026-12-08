@@ -840,32 +840,51 @@ pub(crate) fn expire_local_pastes(
 ) -> Option<Instant> {
     let mut next_deadline = None;
     let mut active_timed_out = false;
+    let mut canceled_editor_actions = false;
     for (&tab_id, endpoint) in &mut host.input.endpoints {
         let Some(pending) = &endpoint.pending_local_paste else {
             continue;
         };
         let deadline = pending.requested_at + LOCAL_PASTE_TIMEOUT;
         if now >= deadline {
-            cancel_pending_paste(endpoint, pending.destination);
-            endpoint.pending_local_paste = None;
+            let pending = endpoint.pending_local_paste.take().unwrap();
+            canceled_editor_actions |= cancel_pending_paste(endpoint, &pending);
             active_timed_out |= host.input.active_tab == Some(tab_id);
         } else {
             next_deadline =
                 Some(next_deadline.map_or(deadline, |next: Instant| next.min(deadline)));
         }
     }
-    if active_timed_out {
-        show_toast(host, "Clipboard paste request expired");
+    if active_timed_out || canceled_editor_actions {
+        show_paste_cancellation(
+            host,
+            "Clipboard paste request expired",
+            canceled_editor_actions,
+        );
     }
     next_deadline
 }
 
 fn cancel_pending_paste(
     endpoint: &mut InputEndpoint,
-    destination: LocalPasteDestination,
-) {
-    if destination == LocalPasteDestination::Terminal {
+    pending: &PendingLocalPaste,
+) -> bool {
+    if pending.destination == LocalPasteDestination::Terminal {
         let _ = endpoint.writer.finish_deferred_write(&[]);
+    }
+    // The queued input may submit a command that depended on the pasted text.
+    !pending.editor_actions.is_empty()
+}
+
+fn show_paste_cancellation(
+    host: &mut WindowHost,
+    reason: &str,
+    canceled_editor_actions: bool,
+) {
+    if canceled_editor_actions {
+        show_toast(host, format!("{reason}; queued editor actions canceled"));
+    } else {
+        show_toast(host, reason);
     }
 }
 
@@ -899,35 +918,45 @@ pub(crate) fn finish_local_paste(
     }
     let pending = endpoint.pending_local_paste.take().unwrap();
     if endpoint.route.exited.load(Ordering::Acquire) {
-        cancel_pending_paste(endpoint, target.destination);
+        if cancel_pending_paste(endpoint, &pending) {
+            show_paste_cancellation(
+                host,
+                "Paste canceled because the child process exited",
+                true,
+            );
+        }
         return;
     }
     if host.input.active_tab != Some(tab_id) {
-        cancel_pending_paste(endpoint, target.destination);
-        show_toast(host, "Paste canceled because the tab is no longer active");
+        let canceled = cancel_pending_paste(endpoint, &pending);
+        show_paste_cancellation(
+            host,
+            "Paste canceled because the tab is no longer active",
+            canceled,
+        );
         return;
     }
     if requested_at.elapsed() >= LOCAL_PASTE_TIMEOUT {
-        cancel_pending_paste(endpoint, target.destination);
-        show_toast(host, "Clipboard paste request expired");
+        let canceled = cancel_pending_paste(endpoint, &pending);
+        show_paste_cancellation(host, "Clipboard paste request expired", canceled);
         return;
     }
     let Some(text) = text.filter(|text| !text.is_empty()) else {
-        cancel_pending_paste(endpoint, target.destination);
-        if !pending.editor_actions.is_empty() {
-            show_toast(
-                host,
-                "Clipboard paste returned no text; queued editor actions canceled",
-            );
+        if cancel_pending_paste(endpoint, &pending) {
+            show_paste_cancellation(host, "Clipboard paste returned no text", true);
         }
         return;
     };
     match target.destination {
         LocalPasteDestination::Editor => {
             if local_paste_target(&endpoint.terminal.lock(), target.destination) != target {
-                show_toast(host, "Paste canceled because the terminal state changed");
+                show_paste_cancellation(
+                    host,
+                    "Paste canceled because the terminal state changed",
+                    !pending.editor_actions.is_empty(),
+                );
             } else if let Err(error) = super::insert_command_editor_text(host, tab_id, text) {
-                show_toast(host, error);
+                show_paste_cancellation(host, error, !pending.editor_actions.is_empty());
             } else {
                 replay_editor_actions(host, tab_id, pending.editor_actions);
             }
@@ -972,7 +1001,8 @@ fn replay_editor_actions(
     tab_id: TabId,
     actions: Vec<DeferredEditorAction>,
 ) {
-    for action in actions {
+    let mut actions = actions.into_iter();
+    while let Some(action) = actions.next() {
         let result = match action {
             DeferredEditorAction::Key {
                 key,
@@ -985,9 +1015,17 @@ fn replay_editor_actions(
         };
         match result {
             Ok(true) if super::shell_editing_active(&host.input.endpoints[&tab_id]) => {}
-            Ok(_) => break,
+            Ok(handled) => {
+                if !handled || actions.len() != 0 {
+                    show_toast(
+                        host,
+                        "Queued editor actions canceled after leaving the editor",
+                    );
+                }
+                break;
+            }
             Err(error) => {
-                show_toast(host, error);
+                show_paste_cancellation(host, error, actions.len() != 0);
                 break;
             }
         }
@@ -1912,6 +1950,48 @@ mod tests {
             .clipboard
             .set(ClipboardKind::Clipboard, "one");
 
+        let expect_toast = |host: &WindowHost, expected: &str| {
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                expected
+            );
+        };
+        assert!(request_editor_paste(
+            &mut host,
+            tab_id,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Character(" discarded".into()));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+        assert_eq!(
+            expire_local_pastes(&mut host, Instant::now() + LOCAL_PASTE_TIMEOUT),
+            None
+        );
+        deliver_clipboard_reply(&mut host);
+        expect_toast(
+            &host,
+            "Clipboard paste request expired; queued editor actions canceled",
+        );
+
+        assert!(request_editor_paste(
+            &mut host,
+            tab_id,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+        let mut processor = terminal41::TerminalProcessor::new();
+        let process =
+            |processor: &mut terminal41::TerminalProcessor, host: &WindowHost, bytes: &[u8]| {
+                processor.process_bytes(&mut host.input.endpoints[&tab_id].terminal.lock(), bytes);
+            };
+        process(&mut processor, &host, b"\x1b[?2004h");
+        deliver_clipboard_reply(&mut host);
+        expect_toast(
+            &host,
+            "Paste canceled because the terminal state changed; queued editor actions canceled",
+        );
+        process(&mut processor, &host, b"\x1b[?2004l");
+
         assert!(request_editor_paste(
             &mut host,
             tab_id,
@@ -1921,12 +2001,17 @@ mod tests {
         // Hold the clipboard reply while the host processes later input.
         type_key(&mut host, Key::Character(" two".into()));
         type_key(&mut host, Key::Named(NamedKey::Enter));
+        type_key(&mut host, Key::Character("after enter".into()));
         assert!(super::super::shell_editing_active(
             &host.input.endpoints[&tab_id]
         ));
         assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
 
         deliver_clipboard_reply(&mut host);
+        expect_toast(
+            &host,
+            "Queued editor actions canceled after leaving the editor",
+        );
         assert_eq!(
             read_pty_until(&mut reader, b"\r\n", timeout),
             b"<echo one two>\r\n"
