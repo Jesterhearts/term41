@@ -8,8 +8,6 @@ use super::CompletionDirection;
 use crate::CommandEditor;
 use crate::EditorSettings;
 use crate::PathCompletionSyntax;
-use crate::editing::begin_text_edit;
-use crate::editing::replace_selection_or_insert;
 use crate::shell_words::current_completion_word;
 use crate::shell_words::is_command_completion_word;
 use crate::shell_words::is_path_separator;
@@ -284,8 +282,7 @@ pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
     let Some(suffix) = cycle.current_suffix() else {
         return false;
     };
-    begin_text_edit(editor);
-    replace_selection_or_insert(editor, suffix);
+    super::insert_completion_suffix(editor, suffix);
     true
 }
 

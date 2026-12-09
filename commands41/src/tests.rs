@@ -902,6 +902,29 @@ fn right_arrow_accepts_full_visible_history_completion() {
 }
 
 #[test]
+fn accepting_a_completion_does_not_replace_selected_text_with_only_the_suffix() {
+    let settings = EditorSettings {
+        history_entries: vec![HistoryEntry::external("cargo test")],
+        ..EditorSettings::default()
+    };
+    for input in [EditorInput::Complete, EditorInput::MoveRight] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cargo tes".to_owned()),
+            &settings,
+        );
+        assert_eq!(select_range(&mut editor, 0, 9), EditOutcome::Updated);
+        assert_eq!(
+            apply_input(&mut editor, input, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo test");
+        assert!(editor.selection().is_none());
+    }
+}
+
+#[test]
 fn right_and_tab_use_the_history_offer_that_was_displayed() {
     let original = EditorSettings {
         history_entries: vec![HistoryEntry::external("cat src/main.rs")],

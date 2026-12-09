@@ -12,7 +12,6 @@ use crate::CommandEditor;
 use crate::EditOutcome;
 use crate::EditorSettings;
 use crate::editing::begin_text_edit;
-use crate::editing::replace_selection_or_insert;
 use crate::history;
 use crate::shell_words::current_completion_word;
 use crate::shell_words::is_command_completion_word;
@@ -180,8 +179,7 @@ pub(crate) fn complete_current_prefix(
     } else {
         suffix
     };
-    begin_text_edit(editor);
-    replace_selection_or_insert(editor, suffix);
+    insert_completion_suffix(editor, suffix);
     EditOutcome::Updated
 }
 
@@ -761,8 +759,7 @@ fn accept_selected_completion_step(editor: &mut CommandEditor) -> bool {
         && let Some(suffix) = selection.current_suffix()
         && let Some(end) = next_completion_step_end(&suffix)
     {
-        begin_text_edit(editor);
-        replace_selection_or_insert(editor, &suffix[..end]);
+        insert_completion_suffix(editor, &suffix[..end]);
         return true;
     }
     let Some(text) = selection.current_text() else {
@@ -798,7 +795,16 @@ pub(crate) fn accept_displayed_completion(
     let Some(suffix) = offer.as_ref().and_then(CompletionOffer::suffix) else {
         return false;
     };
-    begin_text_edit(editor);
-    replace_selection_or_insert(editor, suffix);
+    insert_completion_suffix(editor, suffix);
     true
+}
+
+fn insert_completion_suffix(
+    editor: &mut CommandEditor,
+    suffix: &str,
+) {
+    begin_text_edit(editor);
+    editor.selection = None;
+    editor.buffer.insert_str(editor.cursor, suffix);
+    editor.cursor += suffix.len();
 }
