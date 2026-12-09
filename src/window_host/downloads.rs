@@ -400,5 +400,17 @@ mod tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let first_copy = dir.path().join("download (1)");
+        let second_copy = dir.path().join("download (2)");
+        fs::write(&path, b"intervening edit").unwrap();
+        fs::write(&first_copy, b"existing copy").unwrap();
+        assert!(matches!(
+            save(b"new", true, true).unwrap(),
+            SaveOutcome::Saved(saved) if saved == second_copy
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"intervening edit");
+        assert_eq!(fs::read(first_copy).unwrap(), b"existing copy");
+        assert_eq!(fs::read(second_copy).unwrap(), b"new");
     }
 }
