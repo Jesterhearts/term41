@@ -1178,11 +1178,6 @@ impl RenderHost {
         let Some(ref mut renderer) = self.renderer else {
             return;
         };
-        // Vsync can block here. Acquire before taking any snapshot or terminal
-        // locks.
-        let Some(acquired) = renderer.acquire_frame() else {
-            return;
-        };
         let snapshots: Vec<_> = self
             .tabs
             .iter()
@@ -1248,7 +1243,7 @@ impl RenderHost {
             tab_menu: tab_context_menu.as_ref().map(|m| (m.x, m.hovered_item)),
         };
 
-        let sticky_prompt_row = if suspend_terminal_area {
+        let terminal_geometry = if suspend_terminal_area {
             None
         } else {
             let geometry = debug_span!("reading terminal state").in_scope(|| {
@@ -1271,12 +1266,22 @@ impl RenderHost {
                 let sticky_prompt_row = sticky_prompt::row_snapshot(&terminal, &snap);
                 Some((images, sticky_prompt_row))
             });
-            let Some((images, sticky_prompt_row)) = geometry else {
+            let Some(geometry) = geometry else {
                 return;
             };
+            Some(geometry)
+        };
+
+        // Reject stale snapshots before acquiring a swapchain image. Vulkan
+        // can retain an acquired image if we drop it without presenting it.
+        // Acquire without holding any locks because vsync can block here.
+        let Some(acquired) = renderer.acquire_frame() else {
+            return;
+        };
+        let sticky_prompt_row = terminal_geometry.and_then(|(images, sticky_prompt_row)| {
             self.last_visible_images = images;
             sticky_prompt_row
-        };
+        });
         self.terminal_area_suspended = suspend_terminal_area;
         if !suspend_terminal_area && was_suspended {
             renderer.invalidate_terminal_rows();
