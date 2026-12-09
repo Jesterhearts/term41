@@ -46,6 +46,25 @@ mod tests {
         output.read().as_ref().clone()
     }
 
+    fn open_search_and_finish_scan(
+        terminal: &mut Terminal,
+        query: &str,
+    ) {
+        terminal.update_search(view::SearchAction::Open);
+        terminal.update_search(view::SearchAction::Append(query));
+
+        // Finishing the scan can recenter the viewport. Each snapshot scans at
+        // least one remaining row.
+        let rendered_rows = view::rendered_rows_len(terminal.active(), terminal.viewport());
+        for _ in 0..=rendered_rows {
+            let snap = terminal_snapshot(terminal);
+            if !snap.search.as_ref().expect("open search").pending {
+                return;
+            }
+        }
+        panic!("search did not finish for {query:?}");
+    }
+
     fn terminal_with_completed_block() -> Terminal {
         terminal_with_completed_block_rows(4)
     }
@@ -94,8 +113,7 @@ mod tests {
     #[test]
     fn sticky_prompt_does_not_cover_search_results() {
         let mut terminal = terminal_with_completed_block();
-        terminal.update_search(view::SearchAction::Open);
-        terminal.update_search(view::SearchAction::Append("out"));
+        open_search_and_finish_scan(&mut terminal, "out");
         let max_top = (view::rendered_rows_len(terminal.active(), terminal.viewport()) as u32)
             .saturating_sub(terminal.viewport().rows);
         terminal.set_viewport_offset(max_top.saturating_sub(4));
@@ -111,8 +129,7 @@ mod tests {
     #[test]
     fn sticky_prompt_highlights_its_own_search_match() {
         let mut terminal = terminal_with_completed_block();
-        terminal.update_search(view::SearchAction::Open);
-        terminal.update_search(view::SearchAction::Append("abc"));
+        open_search_and_finish_scan(&mut terminal, "abc");
         let max_top = (view::rendered_rows_len(terminal.active(), terminal.viewport()) as u32)
             .saturating_sub(terminal.viewport().rows);
         terminal.set_viewport_offset(max_top.saturating_sub(4));
@@ -192,8 +209,7 @@ mod tests {
             ("hit", [false, false, true, true, true, false, false, false]),
             ("out4", [false; 8]),
         ] {
-            terminal.update_search(view::SearchAction::Open);
-            terminal.update_search(view::SearchAction::Append(query));
+            open_search_and_finish_scan(&mut terminal, query);
             terminal.update_search(view::SearchAction::Close);
             terminal.set_viewport_offset(0);
             let mut snap = terminal_snapshot(&mut terminal);
