@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::io::Stdout;
 use std::io::Write;
+use std::ops::Range;
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::time::Duration;
@@ -38,6 +39,35 @@ pub struct TerminalSession {
 }
 
 struct RestoreTerminal;
+
+struct RestoreDemoModes {
+    reset: Option<&'static str>,
+    mouse: bool,
+}
+
+impl RestoreDemoModes {
+    fn restore(&mut self) -> io::Result<()> {
+        let Some(reset) = self.reset else {
+            return Ok(());
+        };
+        let mut out = io::stdout().lock();
+        let mouse_result = if self.mouse {
+            execute!(out, DisableMouseCapture)
+        } else {
+            Ok(())
+        };
+        let mode_result = out.write_all(reset.as_bytes()).and_then(|()| out.flush());
+        mouse_result.and(mode_result)?;
+        self.reset = None;
+        Ok(())
+    }
+}
+
+impl Drop for RestoreDemoModes {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
 
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
@@ -147,7 +177,10 @@ impl TerminalSession {
                 )?;
                 out.flush()?;
             } else {
-                let mut read_reply = |timeout: Duration| read_reply_bytes(timeout);
+                let pending = &mut self.pending_input;
+                let mut read_reply = |request: &[u8], timeout| {
+                    read_terminal_reply(request, Instant::now() + timeout, pending)
+                };
                 demo::run_demo(
                     out,
                     demo_id,
@@ -157,7 +190,10 @@ impl TerminalSession {
                 )?;
             }
         }
-        wait_for_keypress()?;
+        while !matches!(
+            self.poll_event(Duration::from_secs(1))?,
+            Some(Event::Key(_) | Event::Mouse(_))
+        ) {}
         let reset = uses_disposable && disposable;
         if reset {
             let out = self.terminal.backend_mut();
@@ -169,28 +205,36 @@ impl TerminalSession {
 
     fn run_paste_focus_demo(&mut self) -> io::Result<()> {
         self.suspend_tui(false)?;
+        let mut restore = RestoreDemoModes {
+            reset: None,
+            mouse: false,
+        };
         {
             let out = self.terminal.backend_mut();
             render_paste_focus_demo(out, &[])?;
-            write!(out, "\x1b[?1004;2004s\x1b[?1004h\x1b[?2004h")?;
+            write!(out, "\x1b[?1004;2004s")?;
+            restore.reset = Some("\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r");
+            write!(out, "\x1b[?1004h\x1b[?2004h")?;
             out.flush()?;
         }
 
         capture_demo_input(self.terminal.backend_mut(), render_paste_focus_demo)?;
 
-        {
-            let out = self.terminal.backend_mut();
-            write!(out, "\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r")?;
-            out.flush()?;
-        }
+        restore.restore()?;
         self.resume_tui(false)
     }
 
     fn run_mouse_reporting_demo(&mut self) -> io::Result<()> {
         self.suspend_tui(false)?;
+        let mut restore = RestoreDemoModes {
+            reset: None,
+            mouse: cfg!(not(unix)),
+        };
         {
             let out = self.terminal.backend_mut();
             render_mouse_reporting_demo(out, &[])?;
+            write!(out, "\x1b[?1003;1006;2004s")?;
+            restore.reset = Some("\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1003;1006;2004r");
             #[cfg(not(unix))]
             execute!(out, EnableMouseCapture)?;
             write!(out, "\x1b[?1003h\x1b[?1006h\x1b[?2004h")?;
@@ -199,13 +243,7 @@ impl TerminalSession {
 
         capture_demo_input(self.terminal.backend_mut(), render_mouse_reporting_demo)?;
 
-        {
-            let out = self.terminal.backend_mut();
-            #[cfg(not(unix))]
-            execute!(out, DisableMouseCapture)?;
-            write!(out, "\x1b[?2004l\x1b[?1006l\x1b[?1003l")?;
-            out.flush()?;
-        }
+        restore.restore()?;
         self.resume_tui(false)
     }
 
@@ -435,18 +473,8 @@ fn read_da1_from_events(
     Ok(reply.and_then(|range| capabilities::parse_da1_reply(&bytes[range])))
 }
 
-pub fn read_reply_bytes(timeout: Duration) -> io::Result<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        return read_reply_bytes_from_stdin(Instant::now() + timeout);
-    }
-
-    #[allow(unreachable_code)]
-    read_reply_bytes_from_events(Instant::now() + timeout)
-}
-
 #[cfg(unix)]
-fn read_reply_bytes_from_stdin(deadline: Instant) -> io::Result<Vec<u8>> {
+fn capture_input_bytes(deadline: Instant) -> io::Result<Vec<u8>> {
     let stdin = io::stdin();
     let stdin = stdin.lock();
     let fd = stdin.as_fd();
@@ -471,17 +499,199 @@ fn read_reply_bytes_from_stdin(deadline: Instant) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_reply_bytes_from_events(deadline: Instant) -> io::Result<Vec<u8>> {
+enum Reply {
+    Da1,
+    Csi {
+        prefix: Vec<u8>,
+        suffix: &'static [u8],
+    },
+    Dcs(&'static [&'static [u8]]),
+    Osc52,
+}
+
+impl Reply {
+    fn for_request(request: &[u8]) -> io::Result<Self> {
+        let csi = |prefix: &[u8], suffix| Self::Csi {
+            prefix: prefix.to_vec(),
+            suffix,
+        };
+        Ok(match request {
+            b"\x1b[c" => Self::Da1,
+            b"\x1b[5n" => csi(b"", b"n"),
+            b"\x1b[6n" => csi(b"", b"R"),
+            b"\x1b[?6n" => csi(b"?", b"R"),
+            b"\x1b[41+p" => csi(b"41", b"*q"),
+            b"\x1bP$q\"p\x1b\\" => Self::Dcs(&[b"0$r", b"1$r"]),
+            b"\x1b[1$w" => Self::Dcs(&[b"1$u"]),
+            b"\x1b[2$w" => Self::Dcs(&[b"2$u"]),
+            b"\x1b[1$u" => Self::Dcs(&[b"1$s"]),
+            b"\x1b[2;2$u" => Self::Dcs(&[b"2$s"]),
+            b"\x1b]52;c;?\x07" => Self::Osc52,
+            request if request.starts_with(b"\x1b[?") && request.ends_with(b"$p") => {
+                let mut prefix = request[2..request.len() - 2].to_vec();
+                prefix.push(b';');
+                Self::Csi {
+                    prefix,
+                    suffix: b"$y",
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Unknown terminal query",
+                ));
+            }
+        })
+    }
+
+    fn range(
+        &self,
+        bytes: &[u8],
+    ) -> Option<Range<usize>> {
+        if matches!(self, Self::Da1) {
+            return capabilities::da1_reply_range(bytes);
+        }
+        let (introducer, c1) = match self {
+            Self::Da1 => unreachable!(),
+            Self::Csi { .. } => (b"\x1b[", 0x9b),
+            Self::Dcs(_) => (b"\x1bP", 0x90),
+            Self::Osc52 => (b"\x1b]", 0x9d),
+        };
+        for (start, &byte) in bytes.iter().enumerate() {
+            let header = if byte == c1 {
+                1
+            } else if bytes[start..].starts_with(introducer) {
+                2
+            } else {
+                continue;
+            };
+            let payload = &bytes[start + header..];
+            if let Some(len) = self.payload_len(payload) {
+                return Some(start..start + header + len);
+            }
+        }
+        None
+    }
+
+    fn payload_len(
+        &self,
+        payload: &[u8],
+    ) -> Option<usize> {
+        match self {
+            Self::Da1 => unreachable!(),
+            Self::Csi { prefix, suffix } => {
+                let rest = payload.strip_prefix(prefix.as_slice())?;
+                let params = rest
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b';')
+                    .count();
+                if *suffix == b"R" && !rest[..params].contains(&b';') {
+                    return None;
+                }
+                rest[params..]
+                    .starts_with(suffix)
+                    .then_some(prefix.len() + params + suffix.len())
+            }
+            Self::Osc52 if !payload.starts_with(b"52;") => None,
+            Self::Dcs(prefixes) if !prefixes.iter().any(|prefix| payload.starts_with(prefix)) => {
+                None
+            }
+            Self::Osc52 | Self::Dcs(_) => {
+                for (i, &byte) in payload.iter().enumerate() {
+                    match byte {
+                        0x9c => return Some(i + 1),
+                        0x07 if matches!(self, Self::Osc52) => return Some(i + 1),
+                        0x1b if payload.get(i + 1) == Some(&b'\\') => return Some(i + 2),
+                        0x18 | 0x1a => return None,
+                        _ => {}
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_replies_leave_unrelated_keys_outside_the_matched_range() {
+    let reply = Reply::for_request(b"\x1b[?1004$p").unwrap();
+    let data = b"a\x1b[A\x1b[?2004;1$y\x1b[?1004;2$yq";
+    assert_eq!(reply.range(&data[..data.len() - 2]), None);
+    assert_eq!(&data[reply.range(data).unwrap()], b"\x1b[?1004;2$y");
+
+    let reply = Reply::for_request(b"\x1b[1$u").unwrap();
+    let data = b"a\x1bP1$s\x1b)B\x1b(B\x1b\\q";
+    assert_eq!(reply.range(&data[..data.len() - 2]), None);
+    assert_eq!(
+        &data[reply.range(data).unwrap()],
+        b"\x1bP1$s\x1b)B\x1b(B\x1b\\"
+    );
+}
+
+#[cfg(unix)]
+fn read_terminal_reply(
+    request: &[u8],
+    deadline: Instant,
+    pending: &mut VecDeque<Event>,
+) -> io::Result<Vec<u8>> {
+    let reply = Reply::for_request(request)?;
+    let stdin = io::stdin().lock();
+    let fd = stdin.as_fd();
     let mut bytes = Vec::new();
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && bytes.len() < 64 * 1024 {
+        let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if !event::poll(remaining.min(Duration::from_millis(25)))? {
-            continue;
+        let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+        if rustix::event::poll(&mut fds, Some(&timeout)).map_err(io::Error::other)? == 0 {
+            break;
+        }
+        let mut chunk = [0; 256];
+        let len = rustix::io::read(fd, &mut chunk).map_err(io::Error::other)?;
+        if len == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..len]);
+        if let Some(range) = reply.range(&bytes) {
+            retain_probe_keys(&bytes[..range.start], pending);
+            retain_probe_keys(&bytes[range.end..], pending);
+            return Ok(bytes[range].to_vec());
+        }
+    }
+    retain_probe_keys(&bytes, pending);
+    Ok(Vec::new())
+}
+
+#[cfg(not(unix))]
+fn read_terminal_reply(
+    request: &[u8],
+    deadline: Instant,
+    pending: &mut VecDeque<Event>,
+) -> io::Result<Vec<u8>> {
+    let reply = Reply::for_request(request)?;
+    let mut bytes = Vec::new();
+    let mut input = Vec::new();
+    let mut range = None;
+    while Instant::now() < deadline && input.len() < 4096 {
+        if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
+            break;
         }
         let event = event::read()?;
+        let start = bytes.len();
         collect_reply_bytes(&mut bytes, &event);
+        input.push((start..bytes.len(), event));
+        range = reply.range(&bytes);
+        if range.is_some() {
+            break;
+        }
     }
-    Ok(bytes)
+    pending.extend(input.into_iter().filter_map(|(event_bytes, event)| {
+        (event_bytes.is_empty()
+            || range.as_ref().is_none_or(|reply| {
+                event_bytes.end <= reply.start || event_bytes.start >= reply.end
+            }))
+        .then_some(event)
+    }));
+    Ok(range.map_or_else(Vec::new, |range| bytes[range].to_vec()))
 }
 
 fn capture_demo_input<W: Write>(
@@ -494,7 +704,7 @@ fn capture_demo_input<W: Write>(
     loop {
         #[cfg(unix)]
         let chunk = {
-            let bytes = read_reply_bytes(Duration::from_millis(250))?;
+            let bytes = capture_input_bytes(Instant::now() + Duration::from_millis(250))?;
             if input.has_quit_key(&bytes) {
                 return Ok(());
             }
@@ -566,15 +776,6 @@ fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
     assert!(input.has_quit_key(b"\x1b[<0;2;3Mq"));
 }
 
-fn wait_for_keypress() -> io::Result<()> {
-    loop {
-        match event::read()? {
-            Event::Key(_) | Event::Mouse(_) => return Ok(()),
-            _ => {}
-        }
-    }
-}
-
 fn render_paste_focus_demo(
     out: &mut impl Write,
     chunks: &[String],
@@ -629,6 +830,7 @@ fn render_mouse_reporting_demo(
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn collect_reply_bytes(
     bytes: &mut Vec<u8>,
     event: &Event,

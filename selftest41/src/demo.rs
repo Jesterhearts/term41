@@ -44,7 +44,7 @@ const DRCS_SAMPLE_SCRIPT: &str = include_str!("../resources/icon.drcs");
 const SIXEL_SAMPLE: &str = include_str!("../resources/icon.six");
 const DEMO_STEP_PAUSE: Duration = Duration::from_millis(1200);
 
-type ReadReplyFn<'a> = dyn FnMut(Duration) -> io::Result<Vec<u8>> + 'a;
+type ReadReplyFn<'a> = dyn FnMut(&[u8], Duration) -> io::Result<Vec<u8>> + 'a;
 
 pub fn catalog() -> Vec<Demo> {
     let mut demos = vec![
@@ -301,7 +301,7 @@ fn query_and_print(
 ) -> io::Result<()> {
     out.write_all(request)?;
     out.flush()?;
-    let reply = read_reply(timeout)?;
+    let reply = read_reply(request, timeout)?;
     line(out, &format!("{label}: {}", format_reply(&reply)))
 }
 
@@ -420,7 +420,7 @@ fn run_reset_reports_demo(
     line(out, "Now issuing DECSR with confirmation parameter 41.")?;
     out.write_all(b"\x1b[41+p")?;
     present_step(out)?;
-    let reply = read_reply(Duration::from_millis(200))?;
+    let reply = read_reply(b"\x1b[41+p", Duration::from_millis(200))?;
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;
     line(out, "DECSR reset the terminal state and returned:")?;
