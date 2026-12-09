@@ -150,13 +150,16 @@ impl WorkerBackend {
 
     fn get_image(&mut self) -> Result<ClipboardImage, arboard::Error> {
         let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Direct(clipboard)) => {
-                clipboard.get_image().map(|image| ClipboardImage {
+            Some(PlatformClipboard::Direct(clipboard)) => clipboard.get_image().and_then(|image| {
+                if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
+                    return Err(super::worker_process::image_too_large());
+                }
+                Ok(ClipboardImage {
                     width: image.width as u32,
                     height: image.height as u32,
                     rgba: image.bytes.into_owned(),
                 })
-            }
+            }),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(),
             None => Err(arboard::Error::ContentNotAvailable),
         };

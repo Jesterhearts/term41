@@ -114,8 +114,7 @@ impl Drop for WallpaperPaste {
 }
 
 pub(super) fn read_wallpaper_paste() -> std::io::Result<WallpaperPaste> {
-    let (extension, bytes) = clipboard_wallpaper()
-        .ok_or_else(|| std::io::Error::other("clipboard does not hold a supported image"))?;
+    let (extension, bytes) = clipboard_wallpaper()?;
     let destination = pasted_background_path(extension)
         .ok_or_else(|| std::io::Error::other("no data directory is available"))?;
     let dir = destination
@@ -145,21 +144,19 @@ pub(super) fn read_wallpaper_paste() -> std::io::Result<WallpaperPaste> {
     Ok(paste)
 }
 
-fn clipboard_wallpaper() -> Option<(&'static str, std::sync::Arc<[u8]>)> {
-    const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
+fn clipboard_wallpaper() -> std::io::Result<(&'static str, std::sync::Arc<[u8]>)> {
     if let Some(bytes) = clip41::get_raw_image_bytes()
         && let Some(kind) = infer::get(&bytes)
     {
         let bytes = std::sync::Arc::<[u8]>::from(bytes);
         if image41::background::supports_wallpaper(bytes.clone()) {
-            return Some((kind.extension(), bytes));
+            return Ok((kind.extension(), bytes));
         }
     }
-    let image = clip41::Clipboard::new().get_image()?;
-    if image.rgba.len() > MAX_DECODED_BYTES {
-        return None;
-    }
+    let image = clip41::Clipboard::new()
+        .read_image()
+        .map_err(std::io::Error::other)?;
     let mut data = Vec::new();
-    encode_png_rgba(&mut data, image.width, image.height, &image.rgba).ok()?;
-    Some(("png", data.into()))
+    encode_png_rgba(&mut data, image.width, image.height, &image.rgba)?;
+    Ok(("png", data.into()))
 }

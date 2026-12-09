@@ -10,7 +10,10 @@ use std::process::Child;
 use std::process::Command;
 use std::process::ExitCode;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::mpsc;
 
 use arboard::Clipboard as ArboardClipboard;
@@ -22,14 +25,52 @@ use crate::get_real;
 use crate::set_real;
 
 const WORKER_ARG: &str = "--internal-clipboard-worker";
-const FRAME_LIMIT: usize = 64 * 1024 * 1024;
+const TEXT_FRAME_LIMIT: usize = 64 * 1024 * 1024;
+const FRAME_LIMIT: usize = crate::MAX_CLIPBOARD_IMAGE_BYTES + 9;
 const PING: u8 = 0;
 const READ_TEXT: u8 = 1;
 const WRITE_TEXT: u8 = 2;
 const READ_IMAGE: u8 = 3;
 const OK: u8 = 0;
 const UNAVAILABLE: u8 = 1;
+const BACKEND_FAILED: u8 = 2;
+const IMAGE_TOO_LARGE: u8 = 3;
+const OCCUPIED: u8 = 4;
+const CONVERSION_FAILED: u8 = 5;
+const UNSUPPORTED: u8 = 6;
 static WORKER: OnceLock<PathBuf> = OnceLock::new();
+static CHILDREN: Mutex<WorkerChildren> = Mutex::new(WorkerChildren {
+    closed: false,
+    children: Vec::new(),
+});
+
+type WorkerChild = Mutex<Option<Child>>;
+
+struct WorkerChildren {
+    closed: bool,
+    children: Vec<Weak<WorkerChild>>,
+}
+
+/// Terminate and reap platform workers independently of outstanding requests.
+/// Once called, this process cannot start another platform clipboard worker.
+pub fn shutdown_platform_workers() {
+    let mut registry = CHILDREN.lock().unwrap();
+    registry.closed = true;
+    for child in registry
+        .children
+        .drain(..)
+        .filter_map(|child| child.upgrade())
+    {
+        stop_child(&child);
+    }
+}
+
+fn stop_child(child: &WorkerChild) {
+    if let Some(mut child) = child.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
 
 /// Use a subprocess of the application to enforce clipboard deadlines.
 /// The executable must dispatch its internal worker invocation to
@@ -45,13 +86,17 @@ pub(crate) fn worker_executable() -> Option<&'static Path> {
 type Exchange = (Vec<u8>, mpsc::SyncSender<io::Result<Vec<u8>>>);
 
 pub(crate) struct ProcessClipboard {
-    child: Child,
+    child: Arc<WorkerChild>,
     exchanges: mpsc::SyncSender<Exchange>,
     failed: bool,
 }
 
 impl ProcessClipboard {
     pub(crate) fn open(executable: &Path) -> Result<Self, Error> {
+        let mut registry = CHILDREN.lock().unwrap();
+        if registry.closed {
+            return Err(platform_error("Clipboard worker is shutting down"));
+        }
         let mut child = Command::new(executable)
             .arg(WORKER_ARG)
             .stdin(Stdio::piped())
@@ -61,6 +106,10 @@ impl ProcessClipboard {
             .map_err(platform_error)?;
         let input = child.stdin.take().expect("piped clipboard worker input");
         let output = child.stdout.take().expect("piped clipboard worker output");
+        let child = Arc::new(Mutex::new(Some(child)));
+        registry.children.retain(|child| child.strong_count() != 0);
+        registry.children.push(Arc::downgrade(&child));
+        drop(registry);
         let (exchanges, requests) = mpsc::sync_channel(1);
         let mut clipboard = Self {
             child,
@@ -88,7 +137,7 @@ impl ProcessClipboard {
         kind: ClipboardKind,
         text: &str,
     ) -> Result<(), Error> {
-        if text.len() > FRAME_LIMIT - 2 {
+        if text.len() > TEXT_FRAME_LIMIT - 2 {
             return Err(platform_error("Clipboard text is too large"));
         }
         let mut request = Vec::with_capacity(2 + text.len());
@@ -136,6 +185,18 @@ impl ProcessClipboard {
                 Ok(frame)
             }
             Ok(Ok(frame)) if frame.first() == Some(&UNAVAILABLE) => Err(Error::ContentNotAvailable),
+            Ok(Ok(frame)) if frame.first() == Some(&IMAGE_TOO_LARGE) => Err(image_too_large()),
+            Ok(Ok(frame)) if frame.first() == Some(&OCCUPIED) => Err(Error::ClipboardOccupied),
+            Ok(Ok(frame)) if frame.first() == Some(&CONVERSION_FAILED) => {
+                Err(Error::ConversionFailure)
+            }
+            Ok(Ok(frame)) if frame.first() == Some(&UNSUPPORTED) => {
+                Err(Error::ClipboardNotSupported)
+            }
+            Ok(Ok(frame)) if frame.first() == Some(&BACKEND_FAILED) => {
+                self.failed = true;
+                Err(platform_error(String::from_utf8_lossy(&frame[1..])))
+            }
             Ok(Ok(_)) => {
                 self.failed = true;
                 Err(platform_error("Invalid clipboard worker reply"))
@@ -154,8 +215,7 @@ impl ProcessClipboard {
 
 impl Drop for ProcessClipboard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        stop_child(&self.child);
     }
 }
 
@@ -189,12 +249,28 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     while let Ok(request) = read_frame(&mut input) {
-        let response = run_request(&mut clipboard, &request).unwrap_or_else(|_| vec![UNAVAILABLE]);
+        let response = run_request(&mut clipboard, &request).unwrap_or_else(error_reply);
         if write_frame(&mut output, &response).is_err() {
             break;
         }
     }
     Some(ExitCode::SUCCESS)
+}
+
+fn error_reply(error: Error) -> Vec<u8> {
+    match error {
+        Error::ContentNotAvailable => vec![UNAVAILABLE],
+        Error::ClipboardOccupied => vec![OCCUPIED],
+        Error::ClipboardNotSupported => vec![UNSUPPORTED],
+        Error::ConversionFailure => vec![CONVERSION_FAILED],
+        error => {
+            let message = error.to_string();
+            let bytes = &message.as_bytes()[..message.floor_char_boundary(1024)];
+            let mut response = vec![BACKEND_FAILED];
+            response.extend_from_slice(bytes);
+            response
+        }
+    }
 }
 
 fn run_request(
@@ -206,8 +282,8 @@ fn run_request(
         [PING] => {}
         [READ_TEXT, selection] => {
             let text = get_real(clipboard, decode_selection(*selection))?;
-            if text.len() > FRAME_LIMIT - 1 {
-                return Err(platform_error("Clipboard text is too large"));
+            if text.len() > TEXT_FRAME_LIMIT - 1 {
+                return Err(Error::ConversionFailure);
             }
             response.extend(text.into_bytes());
         }
@@ -217,8 +293,8 @@ fn run_request(
         }
         [READ_IMAGE] => {
             let image = clipboard.get_image()?;
-            if image.bytes.len() > FRAME_LIMIT - 9 {
-                return Err(platform_error("Clipboard image is too large"));
+            if image.bytes.len() > crate::MAX_CLIPBOARD_IMAGE_BYTES {
+                return Ok(vec![IMAGE_TOO_LARGE]);
             }
             response.extend(
                 u32::try_from(image.width)
@@ -283,6 +359,10 @@ fn platform_error(error: impl std::fmt::Display) -> Error {
     }
 }
 
+pub(super) fn image_too_large() -> Error {
+    platform_error("Clipboard image exceeds the 128 MiB limit")
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::fs;
@@ -307,8 +387,12 @@ mod tests {
         assert!(worker.get(ClipboardKind::Clipboard).is_err());
         assert!(worker.failed());
 
-        let pid = worker.child.id();
-        assert!(worker.child.try_wait().unwrap().is_none());
+        let pid = {
+            let mut child = worker.child.lock().unwrap();
+            let child = child.as_mut().unwrap();
+            assert!(child.try_wait().unwrap().is_none());
+            child.id()
+        };
         drop(worker);
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }

@@ -21,6 +21,9 @@ mod worker;
 mod worker_process;
 
 pub use worker_process::configure_platform_worker;
+pub use worker_process::shutdown_platform_workers;
+
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 pub use worker_process::run_platform_worker;
 
 #[macro_use]
@@ -274,16 +277,18 @@ impl Clipboard {
     /// rather than `warn!` because "no image on the clipboard" lands here
     /// too, and that's the expected path for a regular paste.
     pub fn get_image(&mut self) -> Option<ClipboardImage> {
+        self.read_image()
+            .inspect_err(|e| debug!("clipboard image not available: {e}"))
+            .ok()
+    }
+
+    /// Read the image, retaining the platform or size error for callers that
+    /// need to explain why the operation failed.
+    pub fn read_image(&mut self) -> Result<ClipboardImage, String> {
         let Backend::Real(cb) = self.backend.as_ref() else {
-            return None;
+            return Err("clipboard does not hold a supported image".to_owned());
         };
-        match worker::get_image(cb) {
-            Ok(img) => Some(img),
-            Err(e) => {
-                debug!("clipboard image not available: {e}");
-                None
-            }
-        }
+        worker::get_image(cb)
     }
 }
 
