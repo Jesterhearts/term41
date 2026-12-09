@@ -445,16 +445,15 @@ pub(super) fn active_row_index(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
-    if page_memory_active(screen) {
-        return viewport.top_index(screen.grid.rows.len()) + screen.cursor.row as usize;
-    }
+    visible_row_index(screen, viewport, screen.cursor.row)
+}
 
-    screen
-        .grid
-        .rows
-        .len()
-        .saturating_sub(viewport.rows as usize)
-        + screen.cursor.row as usize
+pub(super) fn visible_row_index(
+    screen: &Screen,
+    viewport: &Viewport,
+    row: u32,
+) -> usize {
+    screen_viewport(screen, viewport).top_index(screen.grid.rows.len()) + row as usize
 }
 
 /// Start a command block. Return whether the old grid's prompt metadata is
@@ -2671,6 +2670,7 @@ mod integration_tests {
             crate::PlacedImage {
                 image,
                 placement_charge: None,
+                kitty_geometry: None,
                 name: None,
                 id,
                 kitty_image_id: None,

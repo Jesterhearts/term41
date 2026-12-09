@@ -114,6 +114,7 @@ pub struct PlacedImage {
     /// Inline pixels or a reference to shared Kitty frame data.
     pub image: PlacedImageData,
     pub(crate) placement_charge: Option<Arc<PlacementCharge>>,
+    pub(crate) kitty_geometry: Option<KittyPlacementGeometry>,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
     /// Terminal-local image id used for storage and renderer diffing.
@@ -148,6 +149,22 @@ pub struct PlacedImage {
     /// Placement time for inline GIF/video playback. Kitty placements use the
     /// shared image clock instead.
     pub placed_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KittyPlacementGeometry {
+    pub(crate) source_size: (u32, u32),
+    pub(crate) cell_span: (u32, u32),
+    pub(crate) offsets: (u32, u32),
+}
+
+impl KittyPlacementGeometry {
+    pub(crate) fn layout(
+        self,
+        cell_size: (u32, u32),
+    ) -> Option<ImageLayout> {
+        kitty_image_layout(self.source_size, self.cell_span, cell_size, self.offsets)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +386,21 @@ pub(crate) fn positioned_anchor(
 }
 
 impl PlacedImage {
+    pub(crate) fn update_cell_size(
+        &mut self,
+        cell_size: (u32, u32),
+    ) {
+        if let Some(layout) = self
+            .kitty_geometry
+            .and_then(|geometry| geometry.layout(cell_size))
+        {
+            self.display_width = layout.width;
+            self.display_height = layout.height;
+            self.cell_x_offset = layout.x;
+            self.cell_y_offset = layout.y;
+        }
+    }
+
     pub(crate) fn rows_from_anchor(
         &self,
         cell_height: u32,
@@ -465,7 +497,7 @@ impl Drop for PlacementCharge {
     }
 }
 
-fn decoded_bytes(image: &DecodedImage) -> Option<usize> {
+pub(crate) fn decoded_bytes(image: &DecodedImage) -> Option<usize> {
     image
         .frames
         .iter()
@@ -499,6 +531,8 @@ pub struct VisibleImage {
     pub id: u64,
     /// Kitty protocol image id, when available.
     pub kitty_image_id: Option<u32>,
+    /// Shared pixel identity for Kitty placements of the same source frame.
+    pub kitty_pixel_revision: Option<u64>,
     /// Row of the image's top edge relative to the top of the viewport.
     /// Negative when the image's top is scrolled above the viewport; the
     /// renderer clips the image to the terminal content rectangle so only the
@@ -996,6 +1030,7 @@ mod tests {
             PlacedImage {
                 image,
                 placement_charge: None,
+                kitty_geometry: None,
                 name: None,
                 id,
                 kitty_image_id: None,

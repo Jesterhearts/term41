@@ -1,5 +1,38 @@
 use super::*;
 
+#[test]
+fn device_loss_wakes_every_registered_render_host() {
+    let failure = Arc::new(DeviceFailure::default());
+    let (registered, registrations) = std::sync::mpsc::channel();
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let failure = failure.clone();
+            let registered = registered.clone();
+            let woke = woke.clone();
+            std::thread::spawn(move || {
+                let owner = Arc::new(OnceLock::from(std::thread::current()));
+                failure.subscribe(&owner);
+                registered.send(()).unwrap();
+                while !failure.failed() {
+                    std::thread::park();
+                }
+                woke.send(()).unwrap();
+            })
+        })
+        .collect();
+    for _ in 0..threads.len() {
+        registrations.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(failure.notify());
+    for _ in 0..threads.len() {
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
 mod geometry_tests {
     use std::sync::Arc;
 
@@ -92,6 +125,7 @@ mod geometry_tests {
             viewport_cols: cols,
             viewport_offset: 0,
             status_line_row: None,
+            status_display: terminal41::StatusDisplayKind::None,
             drcs_glyphs: Arc::new(std::collections::HashMap::new()),
             drcs_generation: 0,
             dec_color: terminal41::dec_color_state_from_palette(&palette),
@@ -184,10 +218,11 @@ mod geometry_tests {
             snap.screen_reverse = reverse;
             let mut geometry = RowGeometry::default();
             append_block_separator_row(&snap, 0.0, &layout, has_image, &mut geometry);
-            assert_eq!(geometry.bg.vertices.len(), 4);
+            assert!(geometry.bg.vertices.is_empty());
+            assert_eq!(geometry.decorations.vertices.len(), 4);
             assert!(
                 geometry
-                    .bg
+                    .decorations
                     .vertices
                     .iter()
                     .all(|vertex| vertex.color.to_be_bytes() == expected)
@@ -698,6 +733,7 @@ mod geometry_tests {
             image: image41::DecodedImage::single_frame(1, 1, vec![0, 0, 0, 255]),
             id,
             kitty_image_id: None,
+            kitty_pixel_revision: None,
             screen_row,
             screen_col: screen_col as i32,
             clip_cell: None,

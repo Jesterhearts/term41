@@ -43,6 +43,9 @@ pub struct ClipRect {
     pub bottom: f32,
 }
 
+/// Kitty images below this value are behind explicit cell backgrounds.
+pub const IMAGE_CELL_BACKGROUND_Z: i32 = -1_073_741_824;
+
 pub fn image_render_order(
     left: &VisibleImage,
     right: &VisibleImage,

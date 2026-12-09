@@ -279,6 +279,15 @@ impl KittyFileRequest {
         }
     }
 
+    /// Read using the current budget, obtained just before the worker runs.
+    pub fn prepare_with_limits(
+        mut self,
+        limits: TerminalLimits,
+    ) -> PreparedKittyFile {
+        self.limits = limits;
+        self.prepare()
+    }
+
     /// Complete the request with a permission error without opening the file.
     pub fn reject(self) -> PreparedKittyFile {
         PreparedKittyFile {
@@ -543,6 +552,21 @@ pub(crate) fn apply_decoded_kitty_file_request(
         }
         terminal.images.pending_kitty_roots.remove(&key);
     }
+    let limits = terminal.protocol.limits;
+    if decoded.as_ref().is_some_and(|image| {
+        crate::image::decoded_bytes(image)
+            .is_none_or(|bytes| bytes > limits.kitty_graphics_storage_bytes)
+    }) {
+        send_kitty_response(
+            &request.cmd,
+            response_image_id(&request.cmd),
+            false,
+            "ENOSPC",
+            request.c1_mode,
+            pending_output,
+        );
+        return;
+    }
     let screen = &mut terminal.active;
     let stash = &mut terminal.stash;
     let viewport = &terminal.viewport;
@@ -585,7 +609,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                     image_id,
                     decoded,
                     store,
-                    request.limits,
+                    limits,
                     request.c1_mode,
                     pending_output,
                 );
@@ -613,16 +637,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
         }
         (KittyFileAction::Transmit, Some(image)) => {
             let id = store.resolve_transmission_id(&cmd);
-            match store_kitty_image(
-                store,
-                &cmd,
-                id,
-                image,
-                request.limits,
-                screen,
-                stash,
-                palette,
-            ) {
+            match store_kitty_image(store, &cmd, id, image, limits, screen, stash, palette) {
                 Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
                 Err(message) => {
                     send_kitty_response(&cmd, id, false, message, request.c1_mode, pending_output)
@@ -654,7 +669,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 &cmd,
                 id,
                 image.clone(),
-                request.limits,
+                limits,
                 screen,
                 stash,
                 palette,
@@ -697,7 +712,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 row,
                 col,
                 move_cursor && !cmd.no_move_cursor,
-                request.limits.inline_graphics_decoded_bytes,
+                limits.inline_graphics_decoded_bytes,
             ) {
                 Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
                 Err(message) => {
@@ -825,13 +840,12 @@ fn place_kitty_image_at(
 
     let source_rect = [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h];
     let [_, _, width, height] = image41::kitty::source_rect(&image, source_rect);
-    let layout = crate::image::kitty_image_layout(
-        (width, height),
-        (cmd.columns, cmd.rows),
-        (cell_width, cell_height),
-        (cmd.cell_x_offset, cmd.cell_y_offset),
-    )
-    .ok_or("EINVAL")?;
+    let geometry = crate::image::KittyPlacementGeometry {
+        source_size: (width, height),
+        cell_span: (cmd.columns, cmd.rows),
+        offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
+    };
+    let layout = geometry.layout((cell_width, cell_height)).ok_or("EINVAL")?;
 
     let (image, placement_charge) = if kitty_image_id == 0 {
         crate::image::retain_inline_kitty(
@@ -894,6 +908,7 @@ fn place_kitty_image_at(
         PlacedImage {
             image,
             placement_charge: Some(placement_charge),
+            kitty_geometry: Some(geometry),
             name: None,
             id,
             kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
@@ -1837,6 +1852,7 @@ fn place_iterm_image(
         PlacedImage {
             image,
             placement_charge: None,
+            kitty_geometry: None,
             name: cmd
                 .name
                 .as_deref()
@@ -1914,6 +1930,53 @@ mod tests {
     fn kitty_file_query(path: &std::path::Path) -> Vec<u8> {
         let encoded_path = BASE64.encode(path.to_string_lossy().as_bytes());
         format!("\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;{encoded_path}\x1b\\").into_bytes()
+    }
+
+    #[test]
+    fn interrupted_kitty_chunk_does_not_capture_the_next_upload() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=11,m=1;/wAA\x1b\\");
+        term.process(b"\x1b_Gm=0;/w==\x18");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=12;AP8A/w==\x1b\\");
+        assert!(term.kitty_images().get(11).is_none());
+        assert_eq!(
+            term.kitty_images().get(12).unwrap().frames[0].pixels,
+            [0, 255, 0, 255]
+        );
+    }
+
+    #[test]
+    fn physical_kitty_placements_scale_and_share_a_frame_revision() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,p=1,c=2,r=1,C=1;AP8A/w==\x1b\\");
+        term.process(b"\x1b[1;10H\x1b_Ga=p,i=47,p=2,c=2,r=1,C=1\x1b\\");
+        let old = visible_images(&term);
+        assert_eq!(old.len(), 2);
+        assert_ne!(old[0].id, old[1].id);
+        assert_eq!(old[0].kitty_pixel_revision, old[1].kitty_pixel_revision);
+        term.set_cell_dimensions(16, 32);
+        let zoomed = visible_images(&term);
+        assert_eq!(zoomed.len(), 2);
+        for (old, new) in old.iter().zip(zoomed) {
+            assert_eq!(new.display_width, old.display_width * 2);
+            assert_eq!(new.display_height, old.display_height * 2);
+            assert_eq!(new.kitty_pixel_revision, old.kitty_pixel_revision);
+        }
+    }
+
+    #[test]
+    fn a_decoded_kitty_file_cannot_commit_after_the_budget_is_reduced() {
+        let path = write_temp_payload("budget", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        term.process(format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
+        let request = term.effects.kitty_file_requests.pop().unwrap();
+        let file = request.prepare();
+        term.inner.protocol.limits.kitty_graphics_storage_bytes = 1;
+        let effects = term.inner.apply_prepared_kitty_file(file);
+        assert!(effects.host_bytes.ends_with(b";ENOSPC\x1b\\"));
+        assert!(term.kitty_images().get(47).is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -32,9 +32,24 @@ const CACHE_CAPACITY: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ImageKey {
     tab_id: TabId,
-    image_id: u64,
+    image_id: ImageSourceId,
     frame_index: usize,
     source: [u32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ImageSourceId {
+    Inline(u64),
+    Kitty { id: u32, revision: u64 },
+}
+
+impl From<&terminal41::VisibleImage> for ImageSourceId {
+    fn from(image: &terminal41::VisibleImage) -> Self {
+        match image.kitty_image_id.zip(image.kitty_pixel_revision) {
+            Some((id, revision)) => Self::Kitty { id, revision },
+            None => Self::Inline(image.id),
+        }
+    }
 }
 
 /// A single rectangular tile of an image in the atlas.
@@ -144,7 +159,7 @@ impl ImageAtlas {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tab_id: TabId,
-        image_id: u64,
+        image_id: ImageSourceId,
         frame_index: usize,
         image: &DecodedImage,
         [src_x, src_y, width, height]: [u32; 4],
@@ -175,7 +190,7 @@ impl ImageAtlas {
             && !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins)
         {
             warn!(
-                "image {image_id} frame {frame_index} cannot be cached; all atlas entries are \
+                "image {image_id:?} frame {frame_index} cannot be cached; all atlas entries are \
                  already used by this frame"
             );
             return None;
@@ -194,7 +209,7 @@ impl ImageAtlas {
                     // reached, and no unpinned cached entry exists to evict.
                     free_tiles(&mut self.pages, &tiles);
                     warn!(
-                        "image {image_id} frame {frame_index} tile {}x{} does not fit in atlas",
+                        "image {image_id:?} frame {frame_index} tile {}x{} does not fit in atlas",
                         region.width, region.height
                     );
                     return None;
@@ -216,7 +231,7 @@ impl ImageAtlas {
         {
             free_tiles(&mut self.pages, &tiles);
             warn!(
-                "image {image_id} frame {frame_index} cannot be cached; all atlas entries are \
+                "image {image_id:?} frame {frame_index} cannot be cached; all atlas entries are \
                  already used by this frame"
             );
             return None;
@@ -333,7 +348,7 @@ fn atlas_key(
 ) -> ImageKey {
     ImageKey {
         tab_id,
-        image_id,
+        image_id: ImageSourceId::Inline(image_id),
         frame_index,
         source: [0, 0, 1, 1],
     }
@@ -594,7 +609,7 @@ mod tests {
                 device,
                 queue,
                 tab_id,
-                image.id,
+                image.into(),
                 image.frame_index,
                 &image.image,
                 image.source_bounds(),

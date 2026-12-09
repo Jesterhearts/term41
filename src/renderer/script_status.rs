@@ -21,6 +21,9 @@ pub(crate) fn apply_script_status_line(
     let Some(status_text) = status_text else {
         return;
     };
+    if snap.status_display != terminal41::StatusDisplayKind::Indicator {
+        return;
+    }
     let Some(screen_row) = snap.status_line_row else {
         return;
     };
@@ -108,6 +111,7 @@ mod tests {
             viewport_cols: 8,
             viewport_offset: 0,
             status_line_row: Some(2),
+            status_display: terminal41::StatusDisplayKind::Indicator,
             drcs_glyphs: Default::default(),
             drcs_generation: 0,
             dec_color: terminal41::dec_color_state_from_palette(&palette),
@@ -124,6 +128,21 @@ mod tests {
             activity: None,
             reset_cached_rows: false,
         }
+    }
+
+    #[test]
+    fn script_status_is_applied_only_to_the_indicator() {
+        let status = StatusText::Replace("script".to_owned());
+        let mut snap = snapshot_with_status_row(1);
+        apply_script_status_line(&mut snap, Some(&status), 1);
+        assert_eq!(snap.rows[0].cells.concat(), "script  ");
+        let mut snap = snapshot_with_status_row(2);
+        snap.status_display = terminal41::StatusDisplayKind::HostWritable;
+        apply_script_status_line(&mut snap, Some(&status), 1);
+        assert_eq!(snap.rows[0].cells.concat(), "/dir    ");
+        snap.status_display = terminal41::StatusDisplayKind::Indicator;
+        apply_script_status_line(&mut snap, Some(&status), 1);
+        assert_eq!(snap.rows[0].cells.concat(), "script  ");
     }
 
     #[test]

@@ -448,42 +448,52 @@ fn append_visible_physical_images(
         if rendered_row >= viewport_bottom as i64 || img_bottom <= viewport_top as i64 {
             continue;
         }
-        let (image, source_rect, id, frame_index, next_frame_in) = match &img.image {
-            crate::PlacedImageData::Inline(image) => {
-                let image = &image.image;
-                let elapsed = now.saturating_duration_since(img.placed_at);
-                let (frame_index, next_frame_in) = image.frame_timing(elapsed);
-                (image.clone(), None, img.id, frame_index, next_frame_in)
-            }
-            crate::PlacedImageData::Kitty {
-                generation,
-                source_rect,
-            } => {
-                let Some(image_id) = img.kitty_image_id else {
-                    continue;
-                };
-                if kitty_images.image_generation(image_id) != *generation {
-                    continue;
+        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
+            match &img.image {
+                crate::PlacedImageData::Inline(image) => {
+                    let image = &image.image;
+                    let elapsed = now.saturating_duration_since(img.placed_at);
+                    let (frame_index, next_frame_in) = image.frame_timing(elapsed);
+                    (
+                        image.clone(),
+                        None,
+                        img.id,
+                        None,
+                        frame_index,
+                        next_frame_in,
+                    )
                 }
-                let Some(presentation) = kitty_images.presentation(image_id, now) else {
-                    continue;
-                };
-                let id = physical_visible_image_id(image_id, presentation.revision, img.id);
-                (
-                    presentation.image.clone(),
-                    Some(*source_rect),
-                    id,
-                    0,
-                    presentation.next_frame_in,
-                )
-            }
-        };
+                crate::PlacedImageData::Kitty {
+                    generation,
+                    source_rect,
+                } => {
+                    let Some(image_id) = img.kitty_image_id else {
+                        continue;
+                    };
+                    if kitty_images.image_generation(image_id) != *generation {
+                        continue;
+                    }
+                    let Some(presentation) = kitty_images.presentation(image_id, now) else {
+                        continue;
+                    };
+                    let id = physical_visible_image_id(image_id, presentation.revision, img.id);
+                    (
+                        presentation.image.clone(),
+                        Some(*source_rect),
+                        id,
+                        Some(presentation.revision),
+                        0,
+                        presentation.next_frame_in,
+                    )
+                }
+            };
         visible.push(VisibleImage {
             image,
             source_rect,
             name: img.name.clone(),
             id,
             kitty_image_id: img.kitty_image_id,
+            kitty_pixel_revision,
             screen_row: (rendered_row - viewport_top as i64) as i32,
             screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             clip_cell: None,
@@ -856,6 +866,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                     name: None,
                     id: image.id,
                     kitty_image_id: Some(image_id),
+                    kitty_pixel_revision: Some(image.pixel_revision),
                     screen_row: screen_row - cell.row as i32,
                     screen_col: col as i32 - cell.col as i32,
                     clip_cell: Some((screen_row as u32, col as u32)),
@@ -1059,6 +1070,7 @@ struct VirtualImage {
     source: image41::DecodedImage,
     source_rect: [u32; 4],
     id: u64,
+    pixel_revision: u64,
     layout: crate::image::ImageLayout,
     next_frame_in: Option<std::time::Duration>,
 }
@@ -1095,6 +1107,7 @@ fn virtual_image(
             placement.placement_id,
         ),
         layout,
+        pixel_revision: presentation.revision,
         next_frame_in: presentation.next_frame_in,
     })
 }
@@ -1317,6 +1330,7 @@ mod tests {
             source_rect: None,
             id,
             kitty_image_id: None,
+            kitty_pixel_revision: None,
             screen_row,
             screen_col: screen_col as i32,
             clip_cell: None,
@@ -1349,6 +1363,7 @@ mod tests {
             PlacedImage {
                 image,
                 placement_charge: None,
+                kitty_geometry: None,
                 name: None,
                 id,
                 kitty_image_id: None,

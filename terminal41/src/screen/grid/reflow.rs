@@ -154,6 +154,9 @@ fn grow(
         }
 
         let (d, s) = split_current_next(grid, dst, src);
+        if dst_col == 0 {
+            d.line_attr = s.line_attr;
+        }
         let s_content = s.content_len() as usize;
         let limit = (src_col + new_width - dst_col).min(s_content);
         let boundary = s.block_boundary(limit);
@@ -182,6 +185,7 @@ fn grow(
             d.wrapped = s.wrapped;
             d.wrap_end = d.wrapped.then_some(dst_col);
             s.clear_styled(fg, fg_source, bg, bg_source);
+            s.line_attr = LineAttr::Normal;
             s.wrapped = true;
             src += 1;
             src_col = 0;

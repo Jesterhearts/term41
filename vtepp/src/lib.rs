@@ -163,6 +163,8 @@ pub enum Action<'d> {
     /// Used by the kitty graphics protocol (`ESC _ G ...`). Payload contains
     /// the raw bytes between the APC introducer and its terminator (ST).
     ApcDispatch(Vec<u8>),
+    /// An APC was canceled or exceeded the string size limit.
+    CancelApc,
     /// Start of a DCS (Device Control String) - parameters and intermediates
     /// are available, mirroring CSI dispatch.
     Hook {
@@ -208,6 +210,7 @@ enum RawAction {
     OscDispatch(Vec<u8>),
     CancelOsc,
     ApcDispatch(Vec<u8>),
+    CancelApc,
     Hook {
         params: Params,
         intermediates: Intermediates,
@@ -469,6 +472,14 @@ impl Parser {
         self.text_mode
     }
 
+    /// Start a parser with this encoding and no pending escape or text bytes.
+    pub fn with_text_mode(text_mode: TextMode) -> Self {
+        Self {
+            text_mode,
+            ..Self::new()
+        }
+    }
+
     // -- snapshots ----------------------------------------------------------
 
     fn snapshot_params(&self) -> Params {
@@ -622,7 +633,11 @@ impl Parser {
             }
             State::ApcString => {
                 let data = std::mem::take(&mut self.apc_buf);
-                (complete && !overflow).then_some(RawAction::ApcDispatch(data))
+                if complete && !overflow {
+                    Some(RawAction::ApcDispatch(data))
+                } else {
+                    Some(RawAction::CancelApc)
+                }
             }
             _ => None,
         }
@@ -1459,6 +1474,7 @@ impl<'a> ParseIter<'a> {
             RawAction::OscDispatch(data) => Action::OscDispatch(data),
             RawAction::CancelOsc => Action::CancelOsc,
             RawAction::ApcDispatch(data) => Action::ApcDispatch(data),
+            RawAction::CancelApc => Action::CancelApc,
             RawAction::Hook {
                 params,
                 intermediates,
@@ -1515,6 +1531,7 @@ mod tests {
         Osc(Vec<u8>),
         CancelOsc,
         Apc(Vec<u8>),
+        CancelApc,
         Hook(char),
         Put(Vec<u8>),
         Unhook,
@@ -1543,6 +1560,7 @@ mod tests {
                 Action::OscDispatch(d) => Owned::Osc(d),
                 Action::CancelOsc => Owned::CancelOsc,
                 Action::ApcDispatch(d) => Owned::Apc(d),
+                Action::CancelApc => Owned::CancelApc,
                 Action::Hook { action, .. } => Owned::Hook(action),
                 Action::Put(b) => Owned::Put(b.to_vec()),
                 Action::Unhook => Owned::Unhook,

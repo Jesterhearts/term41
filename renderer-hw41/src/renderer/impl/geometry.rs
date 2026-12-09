@@ -91,6 +91,7 @@ pub(super) fn push_label_quad(
 #[derive(Clone, Default)]
 pub(super) struct RowGeometry {
     pub(super) bg: BgGeometry,
+    pub(super) decorations: BgGeometry,
     pub(super) fg: FgGeometry,
     pub(super) incomplete_glyphs: bool,
 }
@@ -193,6 +194,11 @@ pub(super) fn append_cached_row_geometry(
         &row.bg,
     );
     append_fg_geometry(&mut target.terminal_fg, &row.fg);
+    append_bg_geometry(
+        &mut target.terminal_decoration_vertices,
+        &mut target.terminal_decoration_indices,
+        &row.decorations,
+    );
 }
 
 pub(super) fn push_terminal_dirty_rect(
@@ -244,6 +250,8 @@ pub(super) struct RenderGeometry {
     pub(super) terminal_bg_vertices: Vec<BgVertex>,
     pub(super) terminal_bg_indices: Vec<u32>,
     pub(super) terminal_fg: FgGeometry,
+    pub(super) terminal_decoration_vertices: Vec<BgVertex>,
+    pub(super) terminal_decoration_indices: Vec<u32>,
     pub(super) bg_vertices: Vec<BgVertex>,
     pub(super) bg_indices: Vec<u32>,
     pub(super) fg: FgGeometry,

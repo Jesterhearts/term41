@@ -55,6 +55,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let baseline = font_system.baseline_offset();
     let cell_w = font_system.cell_width as f32;
     let marker_x = ((layout.gutter_px - cell_w) * 0.5).max(0.0);
+    let [red, green, blue, _] = border.to_be_bytes();
 
     for sg in &shaped {
         let slot = match renderer.glyph_atlas.ensure_cached(
@@ -66,6 +67,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
             sg.cells_wide,
             false,
             None,
+            [red, green, blue],
         ) {
             Some(e) => e,
             None => continue,

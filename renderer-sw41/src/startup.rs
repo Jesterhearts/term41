@@ -76,7 +76,14 @@ use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use winit::window::Window;
 
-type StartupGlyphKey = (usize, u16, u8, bool, Option<font41::DrcsGeometryClass>);
+type StartupGlyphKey = (
+    usize,
+    u16,
+    u8,
+    bool,
+    Option<font41::DrcsGeometryClass>,
+    Option<[u8; 3]>,
+);
 
 struct CachedBackground {
     path: PathBuf,
@@ -306,6 +313,9 @@ impl StartupPresenter {
             .visible_images
             .partition_point(|image| image.z_index < 0);
         let (under_text, over_text) = frame.visible_images.split_at(first_over_text);
+        let first_over_background = under_text
+            .partition_point(|image| image.z_index < renderer41::layout::IMAGE_CELL_BACKGROUND_Z);
+        let (under_background, over_background) = under_text.split_at(first_over_background);
 
         let width = width.get() as usize;
         let height = height.get() as usize;
@@ -330,7 +340,7 @@ impl StartupPresenter {
             .background
             .as_ref()
             .is_some_and(|bg| bg.frame.is_some());
-        let has_background = has_wallpaper || !under_text.is_empty();
+        let has_background = has_wallpaper || !under_background.is_empty();
         let tab_tooltip = paint_tab_bar(
             &mut self.font_system,
             &frame.snap,
@@ -349,7 +359,7 @@ impl StartupPresenter {
             buffer.as_mut(),
             width,
             height,
-            under_text,
+            under_background,
             &layout,
             image_clip,
         );
@@ -366,14 +376,14 @@ impl StartupPresenter {
             snapshot_row_y(row, &frame.snap, &layout)
         });
 
-        for row in &frame.snap.rows {
+        let drawable_rows = frame.snap.rows.iter().filter_map(|row| {
             let row_idx = row.screen_row;
             let block_cursor = block_cursor
                 .as_ref()
                 .filter(|cursor| cursor.rows.contains(&(row_idx as i32)))
                 .map(|cursor| (row_idx, cursor.col));
             if row_hidden_by_sticky_prompt(row, &frame.snap, &layout) {
-                continue;
+                return None;
             }
             let row_top = snapshot_row_y(row_idx, &frame.snap, &layout);
             let bottom = if frame.snap.status_line_row == Some(row_idx) {
@@ -383,8 +393,41 @@ impl StartupPresenter {
             };
             if pixel_edge(row_top) >= pixel_edge(bottom) {
                 // Shifted rows can fall below the status row.
-                continue;
+                return None;
             }
+            let cell_w =
+                layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
+            Some((row, row_idx, row_top, cell_w, block_cursor))
+        });
+
+        for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows.clone() {
+            if !row.block_separator {
+                paint_row_backgrounds(
+                    buffer.as_mut(),
+                    width,
+                    height,
+                    &frame.snap,
+                    row,
+                    row_idx,
+                    row_top,
+                    effective_cell_w,
+                    layout.cell_h,
+                    gutter_w,
+                    block_cursor,
+                    has_background,
+                );
+            }
+        }
+        paint_visible_images(
+            buffer.as_mut(),
+            width,
+            height,
+            over_background,
+            &layout,
+            image_clip,
+        );
+
+        for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows {
             if row.block_separator {
                 let (x, y, w, h) =
                     renderer41::decorations::block_separator_span(&frame.snap, row_top, &layout);
@@ -398,11 +441,9 @@ impl StartupPresenter {
                 );
                 continue;
             }
-            let effective_cell_w =
-                layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
             let visible_cols = visible_row_cols(&frame.snap, row);
 
-            paint_row_backgrounds(
+            paint_row_decorations(
                 buffer.as_mut(),
                 width,
                 height,
@@ -438,6 +479,7 @@ impl StartupPresenter {
                     glyph.synth_bold,
                     drcs_geometry_class(&frame.snap)
                         .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
+                    [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
                 );
                 if raster.width == 0 || raster.height == 0 {
                     continue;
@@ -1126,6 +1168,7 @@ fn paint_shaped_label(
             glyph.cells_wide,
             false,
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
+            [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
@@ -1212,6 +1255,28 @@ fn paint_row_backgrounds(
                 pack_rgb(bg),
             );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_row_decorations(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+    row_idx: u32,
+    row_top: f32,
+    cell_w: f32,
+    cell_h: f32,
+    gutter_w: i32,
+    block_cursor: Option<(u32, u32)>,
+    has_background_image: bool,
+) {
+    for col in 0..visible_row_cols(snap, row) {
+        let cell_x = gutter_w as f32 + col as f32 * cell_w;
+        let painted =
+            resolve_painted_cell(snap, row, row_idx, col, block_cursor, has_background_image);
         renderer41::decorations::cell_decoration_spans(
             snap,
             row,
@@ -1612,6 +1677,7 @@ fn cached_glyph(
     cells_wide: u8,
     synthetic_bold: bool,
     drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
+    foreground: [u8; 3],
 ) -> Arc<RasterizedGlyph> {
     let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
     let synthetic_bold = synthetic_bold && font_system.font_is_color(font_index);
@@ -1621,6 +1687,7 @@ fn cached_glyph(
         cells_wide,
         synthetic_bold,
         drcs.as_ref().map(|(geometry, _)| *geometry),
+        font_system.colr_foreground(font_index, foreground),
     );
     if let Some(glyph) = cache.get(&key) {
         return glyph.clone();
@@ -1630,8 +1697,13 @@ fn cached_glyph(
         geometry: *geometry,
         glyphs,
     });
-    let mut glyph =
-        font_system.rasterize_glyph_with_drcs(font_index, glyph_id, cells_wide as u32, context);
+    let mut glyph = font_system.rasterize_glyph_with_color(
+        font_index,
+        glyph_id,
+        cells_wide as u32,
+        context,
+        foreground,
+    );
     if synthetic_bold {
         dilate_alpha(&mut glyph);
     }
@@ -1937,6 +2009,7 @@ mod tests {
             image: image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
             id: 1,
             kitty_image_id: Some(1),
+            kitty_pixel_revision: Some(1),
             screen_row: 0,
             screen_col: 0,
             clip_cell: None,
@@ -2306,6 +2379,7 @@ mod tests {
             image: image41::DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]),
             id: 7,
             kitty_image_id: None,
+            kitty_pixel_revision: None,
             screen_row: 1,
             screen_col: 0,
             clip_cell: None,
@@ -2388,6 +2462,7 @@ mod tests {
             viewport_cols: cols,
             viewport_offset: 0,
             status_line_row: None,
+            status_display: terminal41::StatusDisplayKind::None,
             drcs_glyphs: std::sync::Arc::new(std::collections::HashMap::new()),
             drcs_generation: 0,
             dec_color: terminal41::dec_color_state_from_palette(&palette),

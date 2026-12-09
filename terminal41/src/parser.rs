@@ -64,29 +64,12 @@ const fn ascii_cell(byte: u8) -> SmolStr {
     }
 }
 
-fn visible_row_index(
-    screen: &Screen,
-    viewport: &Viewport,
-    row: u32,
-) -> usize {
-    if screen::page_memory_active(screen) {
-        viewport.top_index(screen.grid.rows.len()) + row as usize
-    } else {
-        screen
-            .grid
-            .rows
-            .len()
-            .saturating_sub(viewport.rows as usize)
-            + row as usize
-    }
-}
-
 fn row_display_cols(
     screen: &Screen,
     viewport: &Viewport,
     row: u32,
 ) -> u32 {
-    let row_index = visible_row_index(screen, viewport, row);
+    let row_index = screen::visible_row_index(screen, viewport, row);
     let line_attr = screen
         .grid
         .rows
@@ -1161,6 +1144,26 @@ mod integration_tests {
         term.process(b"\x1bc");
         term.process(b"\x1b[1*z");
         assert!(visible_text(&term).trim().is_empty());
+    }
+
+    #[test]
+    fn macro_replay_inherits_the_callers_text_encoding() {
+        for mode in *b"@G" {
+            let mut term = TestTerm::new(20, 3, 100, 16, 8);
+            settings::set_feature_permissions(
+                &mut term.inner.protocol,
+                FeaturePermissions {
+                    macros: ProgramAllowlist::AllowAll,
+                    ..FeaturePermissions::default()
+                },
+            );
+            term.process(b"\x1bP1;1;1!zC3A9\x1b\\");
+            term.process(&[b'\x1b', b'%', mode]);
+            term.process(b"\xc3\xa9");
+            let direct = term.row_text(0);
+            term.process(b"\r\x1b[K\x1b[1*z");
+            assert_eq!(term.row_text(0), direct);
+        }
     }
 
     #[test]

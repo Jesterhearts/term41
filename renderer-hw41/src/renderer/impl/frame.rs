@@ -203,12 +203,12 @@ pub(super) fn build_image_geometry(
     visible_images: &[VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
-    under_text: bool,
+    z_indices: std::ops::RangeInclusive<i32>,
 ) -> ImageGeometry {
     let mut geometry = ImageGeometry::default();
     let mut ordered_images: Vec<&VisibleImage> = visible_images
         .iter()
-        .filter(|vis| (vis.z_index < 0) == under_text)
+        .filter(|vis| z_indices.contains(&vis.z_index))
         .collect();
     ordered_images.sort_by(|left, right| image_render_order(left, right, layout));
     let draw_count = ordered_images.len();
@@ -225,7 +225,7 @@ pub(super) fn build_image_geometry(
             &renderer.device,
             &renderer.queue,
             tab_id,
-            vis.id,
+            vis.into(),
             vis.frame_index,
             &vis.image,
             bounds,
@@ -848,8 +848,8 @@ pub(super) fn append_row_geometry(
                     w,
                     h,
                     pack_color(&color, 255),
-                    &mut geometry.bg.vertices,
-                    &mut geometry.bg.indices,
+                    &mut geometry.decorations.vertices,
+                    &mut geometry.decorations.indices,
                 )
             },
         );
@@ -867,8 +867,8 @@ pub(super) fn append_row_geometry(
             w,
             h,
             pack_color(&color, 255),
-            &mut geometry.bg.vertices,
-            &mut geometry.bg.indices,
+            &mut geometry.decorations.vertices,
+            &mut geometry.decorations.indices,
         );
     }
 
@@ -934,6 +934,7 @@ pub(super) fn append_row_glyphs(
             glyph.cells_wide,
             glyph.synth_bold && font_system.font_is_color(glyph.font_index),
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
+            [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
         ) {
             Some(e) => e,
             None => {
@@ -1020,6 +1021,7 @@ pub(super) fn upload_render_geometry(
     renderer: &mut Renderer,
     geometry: &RenderGeometry,
     under_text_image_geometry: &ImageGeometry,
+    middle_image_geometry: &ImageGeometry,
     over_text_image_geometry: &ImageGeometry,
 ) {
     let device = &renderer.device;
@@ -1072,6 +1074,14 @@ pub(super) fn upload_render_geometry(
         "terminal_bg_idx",
         &geometry.terminal_bg_vertices,
         &geometry.terminal_bg_indices,
+    );
+    renderer.uploads.terminal_decorations.upload(
+        device,
+        queue,
+        "terminal_decorations_verts",
+        "terminal_decorations_idx",
+        &geometry.terminal_decoration_vertices,
+        &geometry.terminal_decoration_indices,
     );
     renderer.uploads.bg.upload(
         device,
@@ -1139,6 +1149,12 @@ pub(super) fn upload_render_geometry(
     upload_image_geometry(
         device,
         queue,
+        &mut renderer.uploads.middle_image,
+        middle_image_geometry,
+    );
+    upload_image_geometry(
+        device,
+        queue,
         &mut renderer.uploads.over_image,
         over_text_image_geometry,
     );
@@ -1149,12 +1165,14 @@ pub(super) fn submit_render_passes(
     acquired: (wgpu::SurfaceTexture, wgpu::TextureView),
     geometry: RenderGeometry,
     under_text_image_geometry: ImageGeometry,
+    middle_image_geometry: ImageGeometry,
     over_text_image_geometry: ImageGeometry,
 ) {
     upload_render_geometry(
         renderer,
         &geometry,
         &under_text_image_geometry,
+        &middle_image_geometry,
         &over_text_image_geometry,
     );
     let (frame, view) = acquired;
@@ -1201,27 +1219,46 @@ pub(super) fn submit_render_passes(
 
     submit_image_pass(renderer, &mut encoder, &view, &renderer.uploads.under_image);
 
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("main_content_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
-
+    let draw_middle_image =
+        renderer.terminal_layer.ink.is_some() && renderer.uploads.middle_image.is_drawable();
+    if draw_middle_image {
+        let mut pass = surface_content_pass(&mut encoder, &view);
         draw_terminal_layer_quad(
             &mut pass,
             &renderer.layer_pipeline,
             &renderer.screen_size_bind_group,
             &renderer.terminal_layer,
+            &renderer.terminal_layer.background.bind_group,
         );
+        drop(pass);
+        submit_image_pass(
+            renderer,
+            &mut encoder,
+            &view,
+            &renderer.uploads.middle_image,
+        );
+    }
+
+    {
+        let mut pass = surface_content_pass(&mut encoder, &view);
+        if !draw_middle_image {
+            draw_terminal_layer_quad(
+                &mut pass,
+                &renderer.layer_pipeline,
+                &renderer.screen_size_bind_group,
+                &renderer.terminal_layer,
+                &renderer.terminal_layer.background.bind_group,
+            );
+        }
+        if let Some(ink) = &renderer.terminal_layer.ink {
+            draw_terminal_layer_quad(
+                &mut pass,
+                &renderer.layer_pipeline,
+                &renderer.screen_size_bind_group,
+                &renderer.terminal_layer,
+                &ink.bind_group,
+            );
+        }
         draw_bg_upload(
             &mut pass,
             &renderer.bg_pipeline.replace,
@@ -1298,29 +1335,18 @@ pub(super) fn update_terminal_layer(
     if !renderer.terminal_layer.needs_full_repaint
         && !renderer.uploads.terminal_clear.has_indices
         && !renderer.uploads.terminal_bg.has_indices
+        && !renderer.uploads.terminal_decorations.has_indices
         && !renderer.uploads.terminal_fg.is_drawable()
     {
         return;
     }
 
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("terminal_layer_update"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &renderer.terminal_layer.view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if renderer.terminal_layer.needs_full_repaint {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    } else {
-                        wgpu::LoadOp::Load
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
+        let mut pass = terminal_texture_pass(
+            encoder,
+            &renderer.terminal_layer.background.view,
+            renderer.terminal_layer.needs_full_repaint,
+        );
 
         draw_bg_upload(
             &mut pass,
@@ -1334,16 +1360,86 @@ pub(super) fn update_terminal_layer(
             &renderer.screen_size_bind_group,
             &renderer.uploads.terminal_bg,
         );
-        draw_fg_upload(
-            &mut pass,
-            &renderer.fg_pipeline,
-            &renderer.screen_size_bind_group,
-            &renderer.glyph_atlas,
-            &renderer.uploads.terminal_fg,
+        if renderer.terminal_layer.ink.is_none() {
+            draw_terminal_ink(&mut pass, renderer);
+        }
+    }
+    if let Some(ink) = &renderer.terminal_layer.ink {
+        let mut pass = terminal_texture_pass(
+            encoder,
+            &ink.view,
+            renderer.terminal_layer.needs_full_repaint,
         );
+        draw_bg_upload(
+            &mut pass,
+            &renderer.bg_pipeline.replace,
+            &renderer.screen_size_bind_group,
+            &renderer.uploads.terminal_clear,
+        );
+        draw_terminal_ink(&mut pass, renderer);
     }
 
     renderer.terminal_layer.needs_full_repaint = false;
+}
+
+fn draw_terminal_ink<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    renderer: &'a Renderer,
+) {
+    draw_bg_upload(
+        pass,
+        &renderer.bg_pipeline.replace,
+        &renderer.screen_size_bind_group,
+        &renderer.uploads.terminal_decorations,
+    );
+    draw_fg_upload(
+        pass,
+        &renderer.fg_pipeline,
+        &renderer.screen_size_bind_group,
+        &renderer.glyph_atlas,
+        &renderer.uploads.terminal_fg,
+    );
+}
+
+fn terminal_texture_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    repaint: bool,
+) -> wgpu::RenderPass<'a> {
+    let load = if repaint {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    } else {
+        wgpu::LoadOp::Load
+    };
+    color_pass(encoder, view, "terminal_layer_update", load)
+}
+
+fn surface_content_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+) -> wgpu::RenderPass<'a> {
+    color_pass(encoder, view, "main_content_pass", wgpu::LoadOp::Load)
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    label: &str,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        ..Default::default()
+    })
 }
 
 pub(super) fn submit_image_pass(
@@ -1415,8 +1511,8 @@ pub(super) fn append_block_separator_row(
         width,
         thickness,
         pack_color(&foreground, 72),
-        &mut geometry.bg.vertices,
-        &mut geometry.bg.indices,
+        &mut geometry.decorations.vertices,
+        &mut geometry.decorations.indices,
     );
 }
 
@@ -1425,10 +1521,11 @@ fn draw_terminal_layer_quad<'pass>(
     layer_pipeline: &'pass wgpu::RenderPipeline,
     screen_size_bind_group: &'pass wgpu::BindGroup,
     terminal_layer: &'pass TerminalLayer,
+    texture: &'pass wgpu::BindGroup,
 ) {
     pass.set_pipeline(layer_pipeline);
     pass.set_bind_group(0, screen_size_bind_group, &[]);
-    pass.set_bind_group(1, &terminal_layer.bind_group, &[]);
+    pass.set_bind_group(1, texture, &[]);
     pass.set_vertex_buffer(0, terminal_layer.vertex_buffer.slice(..));
     pass.set_index_buffer(
         terminal_layer.index_buffer.slice(..),

@@ -22,15 +22,15 @@ pub fn selection_text(
         return rendered_selection_text(selection, screen, start, end);
     }
     let popped = screen.grid.total_popped as u64;
-    let last_idx = screen.grid.rows.len().saturating_sub(1);
+    let first = usize::try_from(start.row.checked_sub(popped)?).ok()?;
+    let last = usize::try_from(end.row.checked_sub(popped)?).ok()?;
+    if last >= screen.grid.rows.len() {
+        return None;
+    }
 
     let mut out = String::new();
-    for abs_row in start.row..=end.row {
-        let local = abs_row.checked_sub(popped)? as usize;
-        if local > last_idx {
-            break;
-        }
-        let row = &screen.grid.rows[local];
+    for (local, row) in (first..=last).zip(screen.grid.rows.range(first..=last)) {
+        let abs_row = popped + local as u64;
         append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
     }
 
@@ -43,15 +43,27 @@ fn rendered_selection_text(
     start: SelectionPoint,
     end: SelectionPoint,
 ) -> Option<String> {
+    // Copy only while both selected endpoints are retained.
+    rendered_row_ref(screen, start.row)?;
+    rendered_row_ref(screen, end.row)?;
+
     let mut out = String::new();
-    for abs_row in start.row..=end.row {
-        let Some(row) = rendered_row_ref(screen, abs_row) else {
-            if abs_row < end.row {
-                out.push('\n');
+    for (base, block) in crate::screen::completed_document_blocks(screen) {
+        let separator = base + crate::screen::command_block_rendered_rows_len(block) as u64;
+        for abs_row in start.row.max(base)..=end.row.min(separator.saturating_sub(1)) {
+            if let Some(row) = block.grid.rows.get((abs_row - base) as usize) {
+                append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
             }
-            continue;
-        };
-        append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
+        }
+        if (start.row..end.row).contains(&separator) {
+            out.push('\n');
+        }
+    }
+    let base = crate::screen::active_block_document_base(screen);
+    for abs_row in start.row.max(base)..=end.row {
+        if let Some(row) = screen.grid.rows.get((abs_row - base) as usize) {
+            append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
+        }
     }
     Some(out)
 }

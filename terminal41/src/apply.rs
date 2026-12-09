@@ -197,6 +197,10 @@ pub(crate) fn apply(
             graphics::handle_kitty_graphics(&data, access, effects);
             dispatch::PendingApplication::None
         }
+        dispatch::TerminalAction::Apc(dispatch::ApcAction::Cancel) => {
+            terminal.images.kitty_chunked.clear();
+            dispatch::PendingApplication::None
+        }
     };
     let terminal = access.terminal();
     if terminal.on_alt_screen != was_on_alt_screen {
@@ -301,6 +305,7 @@ pub fn place_sixel_image(
         PlacedImage {
             image,
             placement_charge: None,
+            kitty_geometry: None,
             name: None,
             id,
             kitty_image_id: None,

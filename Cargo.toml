@@ -76,6 +76,11 @@ winit                = "0.30.13"
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 
+[[test]]
+harness           = false
+name              = "macos_gpu_startup"
+required-features = ["hardware-accelerated"]
+
 [[bench]]
 harness = false
 name    = "vte_parse"

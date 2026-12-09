@@ -7,9 +7,8 @@ use super::geometry::LayerRect;
 pub(super) const IMAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 pub(super) struct TerminalLayer {
-    pub(super) _texture: wgpu::Texture,
-    pub(super) view: wgpu::TextureView,
-    pub(super) bind_group: wgpu::BindGroup,
+    pub(super) background: TerminalTexture,
+    pub(super) ink: Option<TerminalTexture>,
     pub(super) vertex_buffer: wgpu::Buffer,
     pub(super) index_buffer: wgpu::Buffer,
     pub(super) width: u32,
@@ -21,6 +20,42 @@ pub(super) struct TerminalLayer {
     pub(super) needs_full_repaint: bool,
 }
 
+pub(super) struct TerminalTexture {
+    pub(super) view: wgpu::TextureView,
+    pub(super) bind_group: wgpu::BindGroup,
+}
+
+fn terminal_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+) -> TerminalTexture {
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let texture = create_terminal_layer_texture(device, format, width, height);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("terminal_layer"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    TerminalTexture { view, bind_group }
+}
+
 impl TerminalLayer {
     pub(super) fn new(
         device: &wgpu::Device,
@@ -29,33 +64,12 @@ impl TerminalLayer {
         width: u32,
         height: u32,
     ) -> Self {
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let texture = create_terminal_layer_texture(device, format, width, height);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terminal_layer_bg"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let background = terminal_texture(device, layout, format, width, height);
         let (vertex_buffer, index_buffer) = create_terminal_layer_quad(device, width, height);
 
         Self {
-            _texture: texture,
-            view,
-            bind_group,
+            background,
+            ink: None,
             vertex_buffer,
             index_buffer,
             width,
@@ -65,6 +79,22 @@ impl TerminalLayer {
             surface_clear_color: wgpu::Color::TRANSPARENT,
             needs_full_repaint: true,
         }
+    }
+
+    /// Keep text in a second texture only once a middle-layer image needs it.
+    pub(super) fn separate_ink(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) {
+        self.ink = Some(terminal_texture(
+            device,
+            layout,
+            self.format,
+            self.width,
+            self.height,
+        ));
+        self.needs_full_repaint = true;
     }
 
     pub(super) fn resize(
@@ -77,7 +107,11 @@ impl TerminalLayer {
         if self.width == width && self.height == height {
             return;
         }
+        let has_separate_ink = self.ink.is_some();
         *self = Self::new(device, layout, self.format, width, height);
+        if has_separate_ink {
+            self.separate_ink(device, layout);
+        }
     }
 }
 

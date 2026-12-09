@@ -148,11 +148,12 @@ pub(super) fn paint_tab_label(
     let mut bottom = f32::NEG_INFINITY;
     let mut glyphs = Vec::with_capacity(shaped.len());
     for glyph in shaped {
-        let mut raster = font_system.rasterize_glyph_with_drcs(
+        let mut raster = font_system.rasterize_glyph_with_color(
             glyph.font_index,
             glyph.glyph_id,
             u32::from(glyph.cells_wide),
             None,
+            [color.red, color.green, color.blue],
         );
         if raster.width == 0 || raster.height == 0 {
             continue;

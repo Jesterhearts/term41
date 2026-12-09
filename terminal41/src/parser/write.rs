@@ -1471,6 +1471,7 @@ fn soft_wrap(
     preserve_top_origin_scrollback: bool,
     wrap_end: Option<usize>,
 ) {
+    let viewport = &screen::screen_viewport(screen, viewport);
     let within_margins = screen.cursor.col <= screen.right_margin.saturating_add(1);
     screen.cursor.col = if within_margins {
         screen.left_margin
@@ -1494,6 +1495,8 @@ fn soft_wrap(
         } else if screen::page_can_scroll_down(screen, viewport) {
             screen::scroll_page_down(screen, viewport, 1);
         } else {
+            let preserve_top_origin_scrollback =
+                preserve_top_origin_scrollback && !screen::page_memory_active(screen);
             grid::scroll_up_in_region_with_scrollback_policy(
                 &mut screen.grid,
                 viewport,

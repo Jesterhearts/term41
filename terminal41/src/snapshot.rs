@@ -89,6 +89,7 @@ pub struct TermSnapshot {
     /// Non-zero when the viewport is scrolled back from the live bottom.
     pub viewport_offset: u32,
     pub status_line_row: Option<u32>,
+    pub status_display: StatusDisplayKind,
     pub drcs_glyphs: font41::DrcsGlyphMap,
     /// Identity of the glyph definitions, shared by snapshots with the same
     /// map.
@@ -216,6 +217,8 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
     let status_line_row = view::status_line_row(&terminal.active).map(|_| vp_rows);
+    let page_view = crate::screen::page_memory_active(&terminal.active)
+        .then(|| crate::screen::screen_viewport(&terminal.active, &terminal.viewport));
     let rendered_len = if terminal.on_alt_screen {
         vp_rows
     } else {
@@ -223,7 +226,9 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
             .max(1)
     };
     let rendered_terminal_rows = rendered_len.min(vp_rows);
-    let rendered_view_top = if terminal.on_alt_screen {
+    let rendered_view_top = if let Some(page) = &page_view {
+        active_block_rendered_top(terminal) + page.top as u32
+    } else if terminal.on_alt_screen {
         0
     } else {
         rendered_len
@@ -256,7 +261,10 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
             if terminal.on_alt_screen {
-                rows.push(Arc::new(snapshot_alternate_row(terminal, row, generation)));
+                let view = page_view.as_ref().unwrap_or(&terminal.viewport);
+                rows.push(Arc::new(snapshot_alternate_row(
+                    terminal, view, row, generation,
+                )));
                 continue;
             }
             let document_row =
@@ -303,7 +311,11 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
             view::status_line_cursor_col(&terminal.active).map(|col| (terminal_rows, col))
         } else {
             Some((
-                active_cursor_snapshot_row(terminal, rendered_view_top),
+                if page_view.is_some() {
+                    terminal.active.cursor.row
+                } else {
+                    active_cursor_snapshot_row(terminal, rendered_view_top)
+                },
                 terminal.active.cursor.col,
             ))
         }
@@ -319,6 +331,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         viewport_cols: vp_cols,
         viewport_offset: terminal.active.offset,
         status_line_row,
+        status_display: view::status_display_kind(&terminal.active),
         drcs_glyphs: terminal.drcs_render_glyphs(),
         drcs_generation: terminal.protocol.drcs.render_generation(),
         dec_color: terminal.dec_color_state().clone(),
@@ -368,12 +381,13 @@ fn row_generation(
 
 fn snapshot_alternate_row(
     terminal: &Terminal,
+    viewport: &crate::Viewport,
     row: u32,
     generation: u64,
 ) -> RowSnapshot {
-    match visible_grid_row(terminal, row) {
+    let base = viewport.top_index(terminal.active.grid.rows.len());
+    match terminal.active.grid.rows.get(base + row as usize) {
         Some(grid_row) => {
-            let base = terminal.viewport.top_index(terminal.active.grid.rows.len());
             let absolute_row = (terminal.active.grid.total_popped + base) as u64 + u64::from(row);
             snapshot_grid_row(
                 terminal,
@@ -422,14 +436,6 @@ fn snapshot_rendered_row(
             Some(rendered_row),
         ),
     }
-}
-
-fn visible_grid_row(
-    terminal: &Terminal,
-    row: u32,
-) -> Option<&crate::Row> {
-    let base = terminal.viewport.top_index(terminal.active.grid.rows.len());
-    terminal.active.grid.rows.get(base + row as usize)
 }
 
 fn snapshot_grid_row(
@@ -1017,6 +1023,176 @@ mod tests {
         assert_ne!(snap.rows[0].generation, first.rows[0].generation);
         for row in 1..snap.rows.len() {
             assert_eq!(snap.rows[row].generation, first.rows[row].generation);
+        }
+    }
+
+    #[test]
+    fn expired_rendered_selections_do_not_copy_row_separators() {
+        use crate::selection::SelectionMode;
+        use crate::selection::extend_document_selection;
+        use crate::selection::selection_text;
+        use crate::selection::start_document_selection;
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(5, 2, 2, 16, 8);
+        term.process(b"alpha\r\nbeta");
+        let selection = start_document_selection(&term.active, 0, 0, SelectionMode::Char)
+            .and_then(|selection| extend_document_selection(&selection, &term.active, 1, 3))
+            .unwrap();
+        assert_eq!(
+            selection_text(Some(&selection), &term.active).as_deref(),
+            Some("alpha\nbeta")
+        );
+        term.process(b"\r\n1\r\n2\r\n3");
+        assert_eq!(selection_text(Some(&selection), &term.active), None);
+        term.process(b"\r\n4");
+        assert_eq!(selection_text(Some(&selection), &term.active), None);
+    }
+
+    #[test]
+    fn applying_unchanged_cursor_defaults_preserves_application_style() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new_80x24();
+        let config = config41::Config::default();
+        term.apply_settings(crate::settings::RuntimeSettings::from(&config));
+        term.process(b"\x1b[6 q");
+        let beam = crate::CursorStyle {
+            shape: config41::CursorShape::Beam,
+            blink: false,
+        };
+        assert_eq!(snapshot_terminal(&mut term.inner).cursor_style, beam);
+        term.apply_settings(crate::settings::RuntimeSettings::from(&config));
+        assert_eq!(snapshot_terminal(&mut term.inner).cursor_style, beam);
+        term.process(b"\x1b[0 q");
+        assert_eq!(
+            snapshot_terminal(&mut term.inner).cursor_style,
+            config.cursor_style
+        );
+    }
+
+    #[test]
+    fn dec_page_navigation_preserves_tall_pages_and_publishes_the_active_page() {
+        use crate::test_support::TestTerm;
+
+        for alternate in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            term.allow_host_resize();
+            if alternate {
+                term.process(b"\x1b[?1049h");
+            }
+            term.process(b"\x1b[1 P\x1b[48t\x1b[1;1HA\x1b[2 P\x1b[1;1HB");
+            for (command, text) in [
+                (b"\x1b[2 P", "B"),
+                (b"\x1b[1 R", "A"),
+                (b"\x1b[1 Q", "B"),
+                (b"\x1b[1 P", "A"),
+            ] {
+                term.process(command);
+                assert_eq!(term.viewport.rows, 24);
+                assert_eq!(crate::screen::page_rows(&term.active), Some(48));
+                assert_eq!(term.row_text(0).trim_end(), text);
+                let snap = snapshot_terminal(&mut term.inner);
+                assert_eq!(snapshot_row_text(&snap.rows[0]).trim_end(), text);
+                assert_eq!(snap.cursor, Some((0, 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_through_a_tall_dec_page_is_independent_of_pty_read_boundaries() {
+        use crate::test_support::TestTerm;
+
+        let input: Vec<_> = (b'A'..=b'E')
+            .flat_map(|byte| std::iter::repeat_n(byte, 80))
+            .collect();
+        for chunk_size in [1, 80, input.len()] {
+            let mut term = TestTerm::new_80x24();
+            term.allow_host_resize();
+            term.process(b"\x1b[1 P\x1b[48t\x1b[24;1H");
+            for chunk in input.chunks(chunk_size) {
+                term.process(chunk);
+            }
+            let snap = snapshot_terminal(&mut term.inner);
+            for (row, byte) in snap.rows[19..24].iter().zip(b'A'..=b'E') {
+                assert_eq!(
+                    snapshot_row_text(row),
+                    char::from(byte).to_string().repeat(80)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn widening_a_wrapped_line_preserves_the_following_headings_width() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(4, 3, 10, 16, 8);
+        term.process(b"abcdef\r\n\x1b#6HD");
+        term.resize(8, 3);
+        let snap = snapshot_terminal(&mut term.inner);
+        let heading = snap
+            .rows
+            .iter()
+            .find(|row| row.cells.concat().starts_with("HD"))
+            .unwrap();
+        assert_eq!(heading.line_attr, crate::LineAttr::DoubleWidth);
+        assert!(
+            snap.rows
+                .iter()
+                .any(|row| row.cells.concat().starts_with("abcdef"))
+        );
+    }
+
+    #[test]
+    fn cursor_motion_stops_at_margins_only_when_started_inside() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[4;9r");
+        for (motion, row) in [
+            (b"\x1b[6;1H\x1b[20A".as_slice(), 3),
+            (b"\x1b[6;1H\x1b[20B", 8),
+            (b"\x1b[2;1H\x1b[20A", 0),
+            (b"\x1b[20;1H\x1b[20B", 23),
+        ] {
+            term.process(motion);
+            assert_eq!(term.cursor_row(), row);
+        }
+    }
+
+    #[test]
+    fn wrapping_above_a_footer_is_independent_of_pty_read_boundaries() {
+        use crate::test_support::TestTerm;
+
+        for (limit, expected_history) in [(1, vec!["BBBB"]), (4, vec!["AAAA", "BBBB"])] {
+            for chunk_size in 1..=16 {
+                let mut term = TestTerm::new(4, 3, limit, 16, 8);
+                term.process(b"\x1b[3;1HFOOT\x1b[1;2r");
+                for chunk in b"AAAABBBBCCCCDDDD".chunks(chunk_size) {
+                    term.process(chunk);
+                }
+                let snap = snapshot_terminal(&mut term.inner);
+                assert_eq!(
+                    snap.rows
+                        .iter()
+                        .map(|row| snapshot_row_text(row))
+                        .collect::<Vec<_>>(),
+                    ["CCCC", "DDDD", "FOOT"],
+                    "scrollback limit {limit}, chunk size {chunk_size}"
+                );
+                let grid = &term.inner.active.grid;
+                let history = grid.rows.len() - 3;
+                assert_eq!(
+                    grid.rows
+                        .iter()
+                        .take(history)
+                        .map(|row| row.cells.concat())
+                        .collect::<Vec<_>>(),
+                    expected_history,
+                    "scrollback limit {limit}, chunk size {chunk_size}"
+                );
+            }
         }
     }
 

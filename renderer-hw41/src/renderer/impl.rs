@@ -1,8 +1,12 @@
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -148,7 +152,7 @@ pub struct WindowControls {
 pub struct Renderer {
     app_started: Instant,
     device: wgpu::Device,
-    device_lost: Arc<AtomicBool>,
+    device_lost: Arc<DeviceFailure>,
     surface_failed: bool,
     under_text_images_visible: bool,
     queue: wgpu::Queue,
@@ -229,7 +233,7 @@ pub struct PreparedRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
-    device_lost: Arc<AtomicBool>,
+    device_lost: Arc<DeviceFailure>,
     queue: wgpu::Queue,
     screen_size_buffer: wgpu::Buffer,
     screen_size_bind_group: wgpu::BindGroup,
@@ -246,7 +250,58 @@ struct SharedGpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    failed: Arc<AtomicBool>,
+    failed: Arc<DeviceFailure>,
+}
+
+#[derive(Default)]
+struct DeviceFailure {
+    failed: AtomicBool,
+    hosts: Mutex<Vec<Weak<OnceLock<Thread>>>>,
+}
+
+impl DeviceFailure {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn notify(&self) -> bool {
+        if self.failed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        for host in self.hosts.lock().expect("GPU host registry").drain(..) {
+            if let Some(host) = host.upgrade()
+                && let Some(thread) = host.get()
+            {
+                thread.unpark();
+            }
+        }
+        true
+    }
+
+    fn subscribe(
+        &self,
+        host: &Arc<OnceLock<Thread>>,
+    ) {
+        let mut hosts = self.hosts.lock().expect("GPU host registry");
+        if self.failed() {
+            if let Some(thread) = host.get() {
+                thread.unpark();
+            }
+        } else {
+            hosts.retain(|host| host.strong_count() != 0);
+            hosts.push(Arc::downgrade(host));
+        }
+    }
+}
+
+impl PreparedRenderer {
+    /// Wake this render host when a callback reports an unusable device.
+    pub fn subscribe_device_loss(
+        &self,
+        host: &Arc<OnceLock<Thread>>,
+    ) {
+        self.device_lost.subscribe(host);
+    }
 }
 
 #[cfg(feature = "vulkan")]
@@ -277,6 +332,9 @@ async fn load_pipeline_cache(
     adapter: &wgpu::AdapterInfo,
     format: TextureFormat,
 ) -> Option<(wgpu::PipelineCache, PathBuf)> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
     let path = pipeline_cache_path(adapter, format)?;
     let data = std::fs::read(&path).ok();
 
@@ -379,7 +437,7 @@ fn shared_gpu(
     static DEVICES: std::sync::Mutex<Vec<(PowerPreference, SharedGpu)>> =
         std::sync::Mutex::new(Vec::new());
     let mut devices = DEVICES.lock().expect("GPU initialization lock");
-    devices.retain(|(_, gpu)| !gpu.failed.load(Ordering::Acquire));
+    devices.retain(|(_, gpu)| !gpu.failed.failed());
     if let Some((_, gpu)) = devices.iter().find(|(key, _)| *key == preference) {
         return Some(gpu.clone());
     }
@@ -392,17 +450,18 @@ async fn open_gpu(
     display: OwnedDisplayHandle,
     power_preference: PowerPreference,
 ) -> Option<SharedGpu> {
+    let backend = cfg_select! {
+        target_os = "macos" => wgpu::Backends::METAL,
+        feature = "vulkan" => wgpu::Backends::VULKAN,
+        _ => wgpu::Backends::GL,
+    };
+    if !wgpu::Instance::enabled_backend_features().contains(backend) {
+        error!("gpu: {backend:?} backend is not compiled in");
+        return None;
+    }
     let instance = tracing::debug_span!("create_instance").in_scope(|| {
         let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
-        #[cfg(not(feature = "vulkan"))]
-        {
-            desc.backends = wgpu::Backends::GL;
-        }
-        #[cfg(feature = "vulkan")]
-        {
-            desc.backends = wgpu::Backends::VULKAN;
-        }
-
+        desc.backends = backend;
         wgpu::Instance::new(desc)
     });
 
@@ -426,12 +485,9 @@ async fn open_gpu(
     let (device, queue) = {
         let _s = tracing::debug_span!("request_device").entered();
 
-        let descriptor = cfg_select! {
-            feature = "vulkan" => wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::PIPELINE_CACHE,
-                ..Default::default()
-            },
-            _ => wgpu::DeviceDescriptor::default(),
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
         };
 
         adapter
@@ -440,17 +496,17 @@ async fn open_gpu(
             .inspect_err(|err| error!("gpu: adapter refused a device: {err}"))
             .ok()?
     };
-    let device_lost = Arc::new(AtomicBool::new(false));
+    let device_lost = Arc::new(DeviceFailure::default());
     let failed = device_lost.clone();
     device.on_uncaptured_error(Arc::new(move |error| {
-        if !failed.swap(true, Ordering::AcqRel) {
+        if failed.notify() {
             error!("GPU rendering error: {error}");
         }
     }));
 
     let failed = device_lost.clone();
     device.set_device_lost_callback(move |reason, message| {
-        if reason != wgpu::DeviceLostReason::Destroyed && !failed.swap(true, Ordering::AcqRel) {
+        if reason != wgpu::DeviceLostReason::Destroyed && failed.notify() {
             error!("GPU device lost: {message}");
         }
     });
@@ -490,7 +546,7 @@ impl Renderer {
         } = prepared;
 
         let size = window.inner_size();
-        if device_lost.load(Ordering::Acquire) || !surface_size_supported(&device, size) {
+        if device_lost.failed() || !surface_size_supported(&device, size) {
             return None;
         }
         let surface = tracing::debug_span!("create_surface").in_scope(|| {
@@ -750,7 +806,7 @@ impl Renderer {
                             &self.device,
                             &self.queue,
                             &self.bg_image_layout,
-                            pending.path,
+                            pending.path.clone(),
                             pending.dim,
                             (self.surface_config.width, self.surface_config.height),
                             playback,
@@ -877,7 +933,7 @@ impl Renderer {
     }
 
     pub fn lost_device_or_surface(&self) -> bool {
-        self.surface_failed || self.device_lost.load(Ordering::Acquire)
+        self.surface_failed || self.device_lost.failed()
     }
 
     pub fn render(
@@ -918,10 +974,41 @@ impl Renderer {
             self.surface_config.width as f32,
             self.surface_config.height as f32,
         );
-        let under_text_image_geometry =
-            frame::build_image_geometry(self, tab_id, visible_images, &layout, image_clip, true);
-        let over_text_image_geometry =
-            frame::build_image_geometry(self, tab_id, visible_images, &layout, image_clip, false);
+        let background_boundary = renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
+        let under_text_image_geometry = frame::build_image_geometry(
+            self,
+            tab_id,
+            visible_images,
+            &layout,
+            image_clip,
+            i32::MIN..=background_boundary - 1,
+        );
+        let middle_image_geometry = frame::build_image_geometry(
+            self,
+            tab_id,
+            visible_images,
+            &layout,
+            image_clip,
+            background_boundary..=-1,
+        );
+        if !suspend_terminal_area
+            && !middle_image_geometry.batches.is_empty()
+            && self.terminal_layer.ink.is_none()
+        {
+            self.terminal_layer
+                .separate_ink(&self.device, self.image_atlas.bind_group_layout());
+            self.row_geometry_cache
+                .iter_mut()
+                .for_each(|row| *row = None);
+        }
+        let over_text_image_geometry = frame::build_image_geometry(
+            self,
+            tab_id,
+            visible_images,
+            &layout,
+            image_clip,
+            0..=i32::MAX,
+        );
         self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
         let geometry = frame::build_render_geometry(
             self,
@@ -950,6 +1037,7 @@ impl Renderer {
             (acquired.0, acquired.1),
             geometry,
             under_text_image_geometry,
+            middle_image_geometry,
             over_text_image_geometry,
         );
         self.image_atlas.end_frame();

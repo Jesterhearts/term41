@@ -62,6 +62,14 @@ pub(crate) struct BackgroundLoad {
     pub(crate) path: PathBuf,
     pub(crate) dim: f32,
     pub(crate) result: mpsc::Receiver<Option<(BackgroundPlayback, Arc<BackgroundFrame>)>>,
+    canceled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for BackgroundLoad {
+    fn drop(&mut self) {
+        self.canceled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub(crate) fn start_load(
@@ -72,9 +80,14 @@ pub(crate) fn start_load(
     let (sender, result) = mpsc::sync_channel(1);
     let source = path.clone();
     let render_thread = std::thread::current();
+    let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_load = canceled.clone();
     std::thread::Builder::new()
         .name("background-loader".into())
         .spawn(move || {
+            if cancel_load.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let playback = if reload {
                 BackgroundPlayback::reload(&source)
             } else {
@@ -84,14 +97,19 @@ pub(crate) fn start_load(
                 .inspect_err(|error| warn!("Cannot open background {}: {error}", source.display()))
                 .ok()
                 .and_then(|mut playback| {
-                    let frame = playback.first_frame()?;
+                    let frame = playback.first_frame_until_canceled(&cancel_load)?;
                     Some((playback, frame))
                 });
             let _ = sender.send(loaded);
             render_thread.unpark();
         })
         .ok()?;
-    Some(BackgroundLoad { path, dim, result })
+    Some(BackgroundLoad {
+        path,
+        dim,
+        result,
+        canceled,
+    })
 }
 
 impl Background {

@@ -57,11 +57,13 @@ impl crate::Terminal {
         &mut self,
         settings: RuntimeSettings<'_>,
     ) {
-        set_default_cursor_style(
-            &mut self.default_cursor_style,
-            &mut self.cursor_style,
-            settings.cursor_style,
-        );
+        if self.default_cursor_style != settings.cursor_style {
+            set_default_cursor_style(
+                &mut self.default_cursor_style,
+                &mut self.cursor_style,
+                settings.cursor_style,
+            );
+        }
         set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);
         if self.default_status_display != settings.status_display {
             set_default_status_display(
@@ -112,8 +114,20 @@ impl crate::Terminal {
         width: u32,
         height: u32,
     ) {
-        self.cell_width = width.max(1);
-        self.cell_height = height.max(1);
+        let cell_size = (width.max(1), height.max(1));
+        if (self.cell_width, self.cell_height) != cell_size {
+            for screen in [&mut self.active, &mut self.stash] {
+                for placement in screen.images.values_mut().chain(
+                    screen
+                        .scrollback_blocks
+                        .iter_mut()
+                        .flat_map(|block| block.images.values_mut()),
+                ) {
+                    placement.update_cell_size(cell_size);
+                }
+            }
+        }
+        (self.cell_width, self.cell_height) = cell_size;
         self.invalidate_snapshot_rows();
     }
 }

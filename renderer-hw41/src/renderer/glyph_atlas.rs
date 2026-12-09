@@ -33,9 +33,16 @@ const Y_OFFSET: u32 = PADDING / 2;
 /// cluster's visual footprint - the same `glyph_id` rendered at width 1
 /// versus width 2 yields different bitmaps. The trailing bool distinguishes
 /// the synthetic-bold variant of a colour glyph (dilated coverage) from
-/// the unmodified raster, so the same glyph can live twice in the atlas
-/// without colliding under the same key.
-pub type GlyphKey = (usize, u16, u8, bool, Option<font41::DrcsGeometryClass>);
+/// the unmodified raster. The foreground is part of the key for COLR
+/// fonts, where a glyph paint can use the resolved text color.
+pub type GlyphKey = (
+    usize,
+    u16,
+    u8,
+    bool,
+    Option<font41::DrcsGeometryClass>,
+    Option<[u8; 3]>,
+);
 
 /// A cached glyph: its atlas region plus the font metrics needed to position
 /// the quad. Empty glyphs (zero-size whitespace) carry no allocation.
@@ -265,6 +272,7 @@ impl GlyphAtlas {
         cells_wide: u8,
         synthetic_bold: bool,
         drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
+        foreground: [u8; 3],
     ) -> Option<GlyphSlot> {
         let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
         let key = (
@@ -273,6 +281,7 @@ impl GlyphAtlas {
             cells_wide,
             synthetic_bold,
             drcs.as_ref().map(|(g, _)| *g),
+            font_system.colr_foreground(font_index, foreground),
         );
 
         if let Some(slot) = self.cache.get(&key).copied() {
@@ -289,8 +298,13 @@ impl GlyphAtlas {
             geometry: *geometry,
             glyphs,
         });
-        let mut glyph =
-            font_system.rasterize_glyph_with_drcs(font_index, glyph_id, cells_wide as u32, context);
+        let mut glyph = font_system.rasterize_glyph_with_color(
+            font_index,
+            glyph_id,
+            cells_wide as u32,
+            context,
+            foreground,
+        );
         if synthetic_bold {
             dilate_alpha(&mut glyph);
         }
@@ -592,6 +606,7 @@ mod tests {
             1,
             false,
             Some((geometry, glyphs.clone())),
+            [0; 3],
         )
     }
 

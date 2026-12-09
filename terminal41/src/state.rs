@@ -445,7 +445,7 @@ impl Terminal {
         request: crate::KittyFileRequest,
     ) -> crate::TerminalEffects {
         if request.allowed_by(self) {
-            self.apply_prepared_kitty_file(request.prepare())
+            self.apply_prepared_kitty_file(request.prepare_with_limits(self.protocol.limits))
         } else {
             self.deny_kitty_file_request(request)
         }

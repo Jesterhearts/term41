@@ -1255,6 +1255,7 @@ mod tests {
             viewport_cols: 1,
             viewport_offset: 0,
             status_line_row: None,
+            status_display: terminal41::StatusDisplayKind::None,
             drcs_glyphs: Default::default(),
             drcs_generation: 0,
             dec_color,

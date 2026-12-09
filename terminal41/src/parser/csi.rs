@@ -557,7 +557,9 @@ fn apply_main_csi(
         }
         MainCsiAction::CursorUp { count } => {
             let n = count.max(1) as u32;
-            let top = if screen.origin_mode {
+            let top = if screen.origin_mode
+                || (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
+            {
                 screen.scroll_top
             } else {
                 0
@@ -567,7 +569,9 @@ fn apply_main_csi(
         }
         MainCsiAction::CursorDown { count } => {
             let n = count.max(1) as u32;
-            let bottom = if screen.origin_mode {
+            let bottom = if screen.origin_mode
+                || (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
+            {
                 screen.scroll_bottom
             } else {
                 viewport.rows - 1
@@ -888,7 +892,7 @@ fn apply_main_csi(
         }
         MainCsiAction::NextPage { count } => {
             let n = count.max(1) as u32;
-            screen::activate_page_memory(screen, &viewport, viewport.rows);
+            screen::ensure_page_memory(screen, &viewport);
             if let Some(page) = screen.page_memory.as_mut() {
                 page.active_page = (page.active_page + n).min(page.page_count().saturating_sub(1));
                 page.display_top = 0;
@@ -898,7 +902,7 @@ fn apply_main_csi(
         }
         MainCsiAction::PrevPage { count } => {
             let n = count.max(1) as u32;
-            screen::activate_page_memory(screen, &viewport, viewport.rows);
+            screen::ensure_page_memory(screen, &viewport);
             if let Some(page) = screen.page_memory.as_mut() {
                 page.active_page = page.active_page.saturating_sub(n);
                 page.display_top = 0;
@@ -1597,8 +1601,7 @@ pub(crate) fn csi_apply(
             );
         }
         ParsedCsiAction::SelectPage { page } => {
-            let view = screen::screen_viewport(screen, viewport);
-            screen::activate_page_memory(screen, &view, view.rows);
+            screen::ensure_page_memory(screen, viewport);
             if let Some(page_memory) = screen.page_memory.as_mut() {
                 page_memory.active_page = u32::from(page.saturating_sub(1))
                     .min(page_memory.page_count().saturating_sub(1));
@@ -1606,8 +1609,7 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::NextPage { count } => {
             let n = count.max(1) as u32;
-            let view = screen::screen_viewport(screen, viewport);
-            screen::activate_page_memory(screen, &view, view.rows);
+            screen::ensure_page_memory(screen, viewport);
             if let Some(page_memory) = screen.page_memory.as_mut() {
                 page_memory.active_page =
                     (page_memory.active_page + n).min(page_memory.page_count().saturating_sub(1));
@@ -1615,8 +1617,7 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::PrevPage { count } => {
             let n = count.max(1) as u32;
-            let view = screen::screen_viewport(screen, viewport);
-            screen::activate_page_memory(screen, &view, view.rows);
+            screen::ensure_page_memory(screen, viewport);
             if let Some(page_memory) = screen.page_memory.as_mut() {
                 page_memory.active_page = page_memory.active_page.saturating_sub(n);
             }

@@ -95,6 +95,7 @@ fn render_label_cells(
 ) {
     let attrs = vec![CellAttrs::default(); cells.len()];
     let shaped = font_system.shape_row(cells, &attrs);
+    let [red, green, blue, _] = color.to_be_bytes();
 
     for sg in &shaped {
         let slot = match glyph_atlas.ensure_cached(
@@ -106,6 +107,7 @@ fn render_label_cells(
             sg.cells_wide,
             false,
             None,
+            [red, green, blue],
         ) {
             Some(e) => e,
             None => continue,

@@ -426,7 +426,11 @@ impl TerminalProcessor {
                     {
                         self.remaining_macro_invocations -= 1;
                         self.remaining_macro_bytes -= bytes.len();
-                        self.frames.push(ParserFrame::default());
+                        let text_mode = frame.parser.text_mode();
+                        self.frames.push(ParserFrame {
+                            parser: vtepp::Parser::with_text_mode(text_mode),
+                            dcs: dcs::HookAccumulator::default(),
+                        });
                         self.macro_inputs.push(MacroInput {
                             bytes: bytes.to_owned(),
                             offset: 0,
@@ -451,7 +455,11 @@ impl TerminalProcessor {
         // honor the accompanying window-size request.
         if viewport_before != (terminal.viewport.cols, terminal.viewport.rows) {
             effects.text_area_changed = true;
-            if let Some(size) = terminal.record_text_area_resize() {
+            // A live session publishes mode 2048 only after the PTY confirms
+            // the new size. Standalone parser users have no PTY to synchronize.
+            if budget.is_none()
+                && let Some(size) = terminal.record_text_area_resize()
+            {
                 size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
             }
         }

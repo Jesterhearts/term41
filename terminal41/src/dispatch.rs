@@ -108,6 +108,7 @@ pub(super) enum OscAction {
 #[derive(Debug)]
 pub(super) enum ApcAction {
     KittyGraphics(Vec<u8>),
+    Cancel,
 }
 
 pub(crate) enum PendingApplication {
@@ -168,6 +169,7 @@ where
         Action::ApcDispatch(data) => {
             TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))
         }
+        Action::CancelApc => TerminalAction::Apc(ApcAction::Cancel),
         Action::Hook { .. }
         | Action::Put(_)
         | Action::Unhook

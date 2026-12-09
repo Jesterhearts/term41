@@ -209,6 +209,7 @@ pub(super) struct RendererUploads {
     pub(super) surface_clear: GeometryUpload,
     pub(super) terminal_clear: GeometryUpload,
     pub(super) terminal_bg: GeometryUpload,
+    pub(super) terminal_decorations: GeometryUpload,
     pub(super) bg: GeometryUpload,
     pub(super) terminal_overlay_bg: GeometryUpload,
     pub(super) overlay_bg: GeometryUpload,
@@ -219,5 +220,6 @@ pub(super) struct RendererUploads {
     pub(super) overlay_fg: PageGeometryUpload<FgVertex>,
     pub(super) top_overlay_fg: PageGeometryUpload<FgVertex>,
     pub(super) under_image: PageGeometryUpload<ImageVertex>,
+    pub(super) middle_image: PageGeometryUpload<ImageVertex>,
     pub(super) over_image: PageGeometryUpload<ImageVertex>,
 }

@@ -19,6 +19,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
 ) {
     let shaped = shape_chrome_label(font_system, text, attrs);
     let mut glyphs = Vec::with_capacity(shaped.len());
+    let [red, green, blue, _] = color.to_be_bytes();
 
     for sg in &shaped {
         let slot = match renderer.glyph_atlas.ensure_cached(
@@ -30,6 +31,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             sg.cells_wide,
             attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(sg.font_index),
             None,
+            [red, green, blue],
         ) {
             Some(e) => e,
             None => continue,

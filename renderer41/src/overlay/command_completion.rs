@@ -45,6 +45,11 @@ pub fn command_completion(
     }
 
     let visible_rows = editor.candidates.len().min(snap.viewport_rows as usize);
+    let first_index = editor
+        .candidate_index
+        .saturating_add(1)
+        .saturating_sub(visible_rows)
+        .min(editor.candidates.len() - visible_rows);
     let list_cells = editor
         .candidates
         .iter()
@@ -64,9 +69,12 @@ pub fn command_completion(
         (list_x, list_y, list_w, list_h),
         style,
     )));
-    for (index, candidate) in editor.candidates.iter().take(visible_rows).enumerate() {
-        let y = list_y + index as f32 * layout.cell_h;
-        let color = if index == editor.candidate_index {
+    for (row, candidate) in editor.candidates[first_index..first_index + visible_rows]
+        .iter()
+        .enumerate()
+    {
+        let y = list_y + row as f32 * layout.cell_h;
+        let color = if first_index + row == editor.candidate_index {
             paint.push(CompletionPaint::Rects(card_item_paint(
                 (list_x, y, list_w, layout.cell_h),
                 style,

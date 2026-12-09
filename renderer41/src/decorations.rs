@@ -15,6 +15,9 @@ pub fn cell_decoration_spans(
     mut emit: impl FnMut((f32, f32, f32, f32), Srgb<u8>),
 ) {
     let attrs = row.attrs[col];
+    if attrs.contains(CellAttrs::HIDDEN) {
+        return;
+    }
     let mut underline = underline_style_for_render(snap, attrs) & CellAttrs::UNDERLINE_MASK;
     if underline.is_empty() && row.has_link[col] {
         underline = CellAttrs::SINGLE_UNDERLINE;

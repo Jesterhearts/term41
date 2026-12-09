@@ -50,6 +50,7 @@ windows:
     - cargo check --locked -p term41 --all-targets
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
+    - cargo test --locked -p term41 --no-default-features --bin term41 output_recording::tests
     - cargo test --locked -p term41 --no-default-features --test worker_processes
 
 macos:
@@ -59,6 +60,7 @@ macos:
     default: false
   script:
     - cargo check --locked -p term41 --all-targets
+    - cargo test --locked -p term41 --test macos_gpu_startup
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
     - cargo test --locked -p term41 --no-default-features --test worker_processes
