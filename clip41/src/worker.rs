@@ -115,6 +115,9 @@ impl WorkerBackend {
         &mut self,
         kind: ClipboardKind,
     ) -> Result<String, arboard::Error> {
+        if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
+            return Ok(self.fallback.slot(kind).clone());
+        }
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind),
@@ -129,6 +132,10 @@ impl WorkerBackend {
         kind: ClipboardKind,
         text: &str,
     ) -> Result<(), arboard::Error> {
+        if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
+            self.fallback.set(kind, text);
+            return Ok(());
+        }
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => set_real(clipboard, kind, text),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.set(kind, text),

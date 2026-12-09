@@ -604,7 +604,9 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(command_palette) = command_palette {
+    if let Some(command_palette) = command_palette
+        && history_confirmation.is_none()
+    {
         render_overlay(
             renderer,
             font_system,
@@ -621,7 +623,9 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(history_deletion) = history_deletion {
+    if let Some(history_deletion) = history_deletion
+        && history_confirmation.is_none()
+    {
         render_overlay(
             renderer,
             font_system,

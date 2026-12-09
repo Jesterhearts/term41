@@ -31,8 +31,6 @@ fn vs_main(in: VsInput) -> VsOutput {
 @fragment
 fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
     let color = textureSample(bg_tex, bg_sampler, in.uv);
-    // Dim the RGB by `dim` (the configured background_opacity), preserve
-    // the image's own alpha. Pre-multiply for compositor-friendly blending.
-    let rgb = color.rgb * in.dim;
-    return vec4<f32>(rgb * color.a, color.a);
+    // The texture was premultiplied before filtering.
+    return vec4<f32>(color.rgb * in.dim, color.a);
 }

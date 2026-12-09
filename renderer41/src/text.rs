@@ -275,6 +275,17 @@ pub fn collect_row_glyphs(
             u32::from_be_bytes([0, color.red, color.green, color.blue])
         })
         .collect::<Vec<_>>();
+    let bold_enabled = bold_glyph_enabled(snap);
+    let shape_attrs;
+    let attrs = if bold_enabled {
+        attrs
+    } else {
+        shape_attrs = attrs
+            .iter()
+            .map(|&attr| attr - CellAttrs::BOLD)
+            .collect::<Vec<_>>();
+        &shape_attrs
+    };
     let shaped = font_system.shape_styled_row(cells, attrs, Some(&foregrounds), drcs);
     let mut collected = Vec::with_capacity(shaped.len());
 
@@ -297,7 +308,7 @@ pub fn collect_row_glyphs(
                 return;
             }
 
-            let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_glyph_enabled(snap);
+            let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_enabled;
             let wants_italic = cell_attrs.contains(CellAttrs::ITALIC);
             let synth_bold = wants_bold && !font_system.font_is_bold(sg.font_index);
             let synth_italic = wants_italic && !font_system.font_is_italic(sg.font_index);
@@ -350,7 +361,7 @@ pub fn collect_row_glyphs(
                 cells.push(SmolStr::default());
             }
         }
-        let attrs = vec![snap_row.attrs[slice.col]; cells.len()];
+        let attrs = vec![attrs[slice.col]; cells.len()];
         let shaped = font_system.shape_row_with_drcs(&cells, &attrs, drcs);
         let horizontal_fit = if single_grapheme {
             fit_kitty_grapheme(font_system, &shaped, slice.size, slice.width)

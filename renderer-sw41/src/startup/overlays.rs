@@ -76,13 +76,17 @@ impl OverlayPainter<'_> {
         if let Some(toast) = &overlays.toast {
             self.paint(overlay::toast(toast, layout, &style, size), layout);
         }
-        if let Some(palette) = &overlays.command_palette {
+        if let Some(palette) = &overlays.command_palette
+            && overlays.history_confirmation.is_none()
+        {
             self.paint(
                 overlay::command_palette(palette, layout, &style, size),
                 layout,
             );
         }
-        if let Some(history) = &overlays.history_deletion {
+        if let Some(history) = &overlays.history_deletion
+            && overlays.history_confirmation.is_none()
+        {
             self.paint(
                 overlay::history_deletion(history, layout, &style, size),
                 layout,

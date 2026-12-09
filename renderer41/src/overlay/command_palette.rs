@@ -1,5 +1,6 @@
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::Label;
 use super::Overlay;
 use crate::CommandPaletteView;
 use crate::card::CardStyle;
@@ -12,6 +13,12 @@ struct PaletteLayout {
     text_cells: usize,
     first_row: usize,
     visible_rows: usize,
+}
+
+fn display_width(text: &str) -> usize {
+    text.graphemes(true)
+        .map(crate::text::chrome_grapheme_width)
+        .sum()
 }
 
 pub fn command_palette_row_at(
@@ -43,10 +50,10 @@ fn palette_layout(
     let max_label_cells = palette_view
         .labels
         .iter()
-        .map(|label| label.graphemes(true).count())
+        .map(|label| display_width(label))
         .max()
         .unwrap_or(0);
-    let width_cells = (max_label_cells.max(palette_view.query.graphemes(true).count()) + 2)
+    let width_cells = (max_label_cells.max(display_width(&palette_view.query)) + 2)
         .clamp(28, 64)
         .min(surface_cols);
     let width = width_cells as f32 * cell_w;
@@ -113,19 +120,16 @@ pub fn command_palette(
         style.control,
     );
 
-    let query: String = palette_view
-        .query
-        .graphemes(true)
-        .take(text_cells)
-        .collect();
-    overlay.label(
-        &query,
-        panel_x + layout.cell_w,
-        panel_y + layout.cell_h,
-        text_fg,
-    );
+    let query = crate::text::chrome_cells(&palette_view.query, text_cells);
+    let query_cells = query.len();
+    overlay.labels.push(Label {
+        cells: query,
+        x: panel_x + layout.cell_w,
+        y: panel_y + layout.cell_h,
+        color: text_fg,
+        round_y_up: false,
+    });
     if palette_view.show_cursor {
-        let query_cells = palette_view.query.graphemes(true).count().min(text_cells);
         overlay.rect(
             (
                 panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
@@ -154,8 +158,13 @@ pub fn command_palette(
             );
         }
 
-        let text: String = label.graphemes(true).take(text_cells).collect();
-        overlay.label(&text, panel_x + layout.cell_w, row_y, text_fg);
+        overlay.labels.push(Label {
+            cells: crate::text::chrome_cells(label, text_cells),
+            x: panel_x + layout.cell_w,
+            y: row_y,
+            color: text_fg,
+            round_y_up: false,
+        });
     }
     overlay
 }

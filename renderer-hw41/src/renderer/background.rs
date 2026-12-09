@@ -245,7 +245,11 @@ impl Background {
     }
 
     pub(crate) fn is_animated(&self) -> bool {
-        self.playback.next_frame_in().is_some()
+        self.next_frame_in().is_some()
+    }
+
+    pub(crate) fn next_frame_in(&self) -> Option<std::time::Duration> {
+        self.playback.next_frame_in()
     }
 
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
@@ -317,6 +321,20 @@ fn upload_frame(
     height: u32,
     pixels: &[u8],
 ) {
+    let premultiplied;
+    let pixels = if pixels.chunks_exact(4).any(|pixel| pixel[3] != 255) {
+        premultiplied = pixels
+            .chunks_exact(4)
+            .flat_map(|pixel| {
+                let alpha = u16::from(pixel[3]);
+                let scale = |channel: u8| ((u16::from(channel) * alpha + 127) / 255) as u8;
+                [scale(pixel[0]), scale(pixel[1]), scale(pixel[2]), pixel[3]]
+            })
+            .collect::<Vec<_>>();
+        &premultiplied
+    } else {
+        pixels
+    };
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,

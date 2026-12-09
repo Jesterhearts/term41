@@ -777,9 +777,11 @@ impl Renderer {
     }
 
     pub fn has_animated_background(&self) -> bool {
-        self.background
-            .as_ref()
-            .is_some_and(Background::is_animated)
+        self.background_frame_wait().is_some()
+    }
+
+    pub fn background_frame_wait(&self) -> Option<Duration> {
+        self.background.as_ref().and_then(Background::next_frame_in)
     }
 
     pub fn visual_bell_needs_frame(&self) -> bool {

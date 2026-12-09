@@ -459,21 +459,28 @@ fn get_real(
     cb.get().clipboard(linux_kind).text()
 }
 
-// On non-Linux targets arboard has only one clipboard; primary degrades to it.
+// Primary selection stays in the application worker on single-clipboard
+// platforms.
 #[cfg(not(target_os = "linux"))]
 fn set_real(
     cb: &mut ArboardClipboard,
-    _kind: ClipboardKind,
+    kind: ClipboardKind,
     text: &str,
 ) -> Result<(), arboard::Error> {
+    if kind == ClipboardKind::Primary {
+        return Err(arboard::Error::ClipboardNotSupported);
+    }
     cb.set_text(text.to_owned())
 }
 
 #[cfg(not(target_os = "linux"))]
 fn get_real(
     cb: &mut ArboardClipboard,
-    _kind: ClipboardKind,
+    kind: ClipboardKind,
 ) -> Result<String, arboard::Error> {
+    if kind == ClipboardKind::Primary {
+        return Err(arboard::Error::ClipboardNotSupported);
+    }
     cb.get_text()
 }
 
