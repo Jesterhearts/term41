@@ -1298,9 +1298,10 @@ __term41_precmd
             r#"
             set -e __TERM41_SHELL_INTEGRATION_INSTALLED
             function fish_prompt
-                printf 'test prompt> '
+                printf 'test prompt (status %s)> ' $status
             end
             {FISH_HOOK}
+            false
             fish_prompt
             emit fish_preexec 'true'
             true
@@ -1315,7 +1316,7 @@ __term41_precmd
             .expect("run fish prompt hook test");
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("test prompt> \x1b]133;B\x07"));
+        assert!(stdout.contains("test prompt (status 1)> \x1b]133;B\x07"));
         assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0", "A", "B"]);
         assert!(stdout.split('\x07').any(|part| {
             part.contains("\x1b]7;file://localhost") && part.ends_with("/hooks41")
