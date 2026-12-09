@@ -30,6 +30,7 @@ pub(crate) fn rasterize_glyph(
     glyph_index: u16,
     cells_wide: u32,
     drcs: Option<drcs::Context<'_>>,
+    foreground: [u8; 3],
 ) -> RasterizedGlyph {
     // Legacy shapes (block elements, braille, sextants, SFLC 1/8 blocks)
     // bypass the font entirely -- they render as cell-filling solid tiles
@@ -81,6 +82,7 @@ pub(crate) fn rasterize_glyph(
         target_w,
         font_system.cell_height,
         font_system.supersample,
+        foreground,
     ) {
         debug!("rasterized COLR glyph {glyph_index} for cell span {cells_wide}");
         return position_color_bitmap(glyph, font_system.ascent);

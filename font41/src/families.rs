@@ -298,10 +298,15 @@ fn is_private_use_codepoint(ch: char) -> bool {
 /// True when a cluster is likely meant to render as a colour emoji. Covers the
 /// two common routes: explicit `VS16` selector and default emoji presentation.
 pub(crate) fn cluster_prefers_color(cell: &str) -> bool {
-    if cell.ends_with('\u{FE0F}') {
-        return true;
+    match cell
+        .chars()
+        .rev()
+        .find(|ch| matches!(ch, '\u{FE0E}' | '\u{FE0F}'))
+    {
+        Some('\u{FE0E}') => false,
+        Some('\u{FE0F}') => true,
+        _ => cell.chars().any(has_default_emoji_presentation),
     }
-    cell.chars().any(has_default_emoji_presentation)
 }
 
 fn has_default_emoji_presentation(c: char) -> bool {

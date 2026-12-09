@@ -99,6 +99,7 @@ pub(crate) fn shape_row(
             row_text: &row_text,
             col_map: &col_map,
             font_faces,
+            family_variants,
             preferred: &preferred,
             wants_color: &wants_color,
             wants_nerd_symbol: &wants_nerd_symbol,
@@ -119,6 +120,7 @@ struct ShapeFallbackInputs<'a> {
     row_text: &'a str,
     col_map: &'a [u16],
     font_faces: &'a [Arc<LazyFontFace>],
+    family_variants: &'a [FamilyVariants],
     preferred: &'a [Option<usize>],
     wants_color: &'a [bool],
     wants_nerd_symbol: &'a [bool],
@@ -259,7 +261,12 @@ fn shape_with_font_fallback(
     let mut preferred_shapes = HashMap::new();
     let mut partial = BTreeMap::new();
     for pass in 0..2 {
-        for font_idx in 0..=final_font_index {
+        let candidates = if pass == 0 {
+            (0..=final_font_index).map(|idx| (idx, None)).collect()
+        } else {
+            fallback_font_order(inputs.family_variants, final_font_index)
+        };
+        for (font_idx, styled_family) in candidates {
             if pass == 0
                 && !font_is_useful_for_preferred_pass(
                     font_idx,
@@ -292,6 +299,18 @@ fn shape_with_font_fallback(
                 let Some((&first, &last)) = col_map.first().zip(col_map.last()) else {
                     continue;
                 };
+                if let Some(family) = styled_family {
+                    let attrs = inputs.attrs[first as usize];
+                    let (preferred, _, _) = families::pick_variant(
+                        std::slice::from_ref(&family),
+                        final_font_index,
+                        attrs.contains(CellAttrs::BOLD),
+                        attrs.contains(CellAttrs::ITALIC),
+                    );
+                    if font_idx != preferred {
+                        continue;
+                    }
+                }
                 if !(usize::from(first)..=usize::from(last)).any(|col| {
                     let cell = &inputs.cells[col];
                     !state.has_glyph[col]
@@ -382,6 +401,34 @@ fn shape_with_font_fallback(
             covered.fill(true);
         }
     }
+}
+
+fn fallback_font_order(
+    families: &[FamilyVariants],
+    final_font: usize,
+) -> Vec<(usize, Option<FamilyVariants>)> {
+    let mut order = Vec::new();
+    let mut in_family = vec![false; final_font + 1];
+    for family in families {
+        let members = [
+            Some(family.regular),
+            family.bold,
+            family.italic,
+            family.bold_italic,
+        ];
+        let indices = members.into_iter().flatten();
+        order.extend(indices.clone().map(|idx| (idx, Some(*family))));
+        for index in indices {
+            order.push((index, None));
+            in_family[index] = true;
+        }
+    }
+    order.extend(
+        (0..=final_font)
+            .filter(|&idx| !in_family[idx])
+            .map(|idx| (idx, None)),
+    );
+    order
 }
 
 fn may_supply_glyph(
@@ -700,6 +747,7 @@ mod tests {
                     wants_nerd_symbol: &[false; 3],
                     attrs: &[CellAttrs::empty(); 3],
                     foregrounds: None,
+                    family_variants: &[],
                 },
                 ShapeFallbackState {
                     has_glyph: &mut covered,

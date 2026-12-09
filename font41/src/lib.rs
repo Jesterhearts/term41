@@ -392,6 +392,19 @@ impl FontSystem {
             .unwrap_or(self.final_font.is_color)
     }
 
+    /// Foreground to include in raster cache keys for fonts with COLR paints.
+    pub fn colr_foreground(
+        &self,
+        font_index: usize,
+        rgb: [u8; 3],
+    ) -> Option<[u8; 3]> {
+        if matches!(font_index, legacy::FONT_INDEX | drcs::FONT_INDEX) {
+            return None;
+        }
+        let font = loader::load_font_candidate(font_index, &self.fonts.faces, &self.final_font)?;
+        font.as_loaded().has_colr.then_some(rgb)
+    }
+
     /// Convert a pixel viewport into terminal grid dimensions.
     pub fn grid_dimensions(
         &self,
@@ -477,7 +490,19 @@ impl FontSystem {
         cells_wide: u32,
         drcs: Option<DrcsContext<'_>>,
     ) -> RasterizedGlyph {
-        rasterize::rasterize_glyph(self, font_index, glyph_index, cells_wide, drcs)
+        self.rasterize_glyph_with_color(font_index, glyph_index, cells_wide, drcs, [0; 3])
+    }
+
+    /// Rasterize COLR foreground layers with the resolved cell foreground.
+    pub fn rasterize_glyph_with_color(
+        &self,
+        font_index: usize,
+        glyph_index: u16,
+        cells_wide: u32,
+        drcs: Option<DrcsContext<'_>>,
+        foreground: [u8; 3],
+    ) -> RasterizedGlyph {
+        rasterize::rasterize_glyph(self, font_index, glyph_index, cells_wide, drcs, foreground)
     }
 }
 

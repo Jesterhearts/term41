@@ -56,11 +56,16 @@ pub fn rasterize_colr(
     cell_width: u32,
     cell_height: u32,
     supersample: u32,
+    foreground: [u8; 3],
 ) -> Option<RasterizedGlyph> {
     let colr = font.colr().ok()?;
     let loca = font.loca(None).ok()?;
     let glyf = font.glyf().ok()?;
-    let palette = load_palette(font)?;
+    let [red, green, blue] = foreground;
+    let palette = ColrPalette {
+        entries: load_palette(font)?,
+        foreground: [red, green, blue, 255],
+    };
     let layout = colr_layout(font, cell_width, cell_height, supersample)?;
 
     rasterize_colr_v1(
@@ -121,7 +126,7 @@ fn colr_layout(
 
 fn rasterize_colr_v1<'a>(
     colr: Colr<'a>,
-    palette: Vec<[u8; 4]>,
+    palette: ColrPalette,
     loca: Loca<'a>,
     glyf: read_fonts::tables::glyf::Glyf<'a>,
     glyph_id: u16,
@@ -153,7 +158,7 @@ fn rasterize_colr_v1<'a>(
 
 fn rasterize_colr_v0<'a>(
     colr: Colr<'a>,
-    palette: Vec<[u8; 4]>,
+    palette: ColrPalette,
     loca: Loca<'a>,
     glyf: read_fonts::tables::glyf::Glyf<'a>,
     glyph_id: u16,
@@ -198,7 +203,7 @@ fn finish_colr(
 
 struct Painter<'a> {
     colr: Colr<'a>,
-    palette: Vec<[u8; 4]>,
+    palette: ColrPalette,
     loca: Loca<'a>,
     glyf: read_fonts::tables::glyf::Glyf<'a>,
     dt: DrawTarget,
@@ -883,16 +888,21 @@ fn load_palette(font: &FontRef) -> Option<Vec<[u8; 4]>> {
     Some(entries)
 }
 
+#[derive(Clone)]
+struct ColrPalette {
+    entries: Vec<[u8; 4]>,
+    foreground: [u8; 4],
+}
+
 fn palette_color(
-    palette: &[[u8; 4]],
+    palette: &ColrPalette,
     index: u16,
 ) -> [u8; 4] {
-    // 0xFFFF is the spec-defined "use fg color" sentinel. We don't have a fg
-    // colour for emoji (they're self-coloured), so fall back to opaque black.
     if index == 0xFFFF {
-        return [0, 0, 0, 0xFF];
+        return palette.foreground;
     }
     palette
+        .entries
         .get(index as usize)
         .copied()
         .unwrap_or([0, 0, 0, 0xFF])
@@ -915,7 +925,7 @@ struct ColrStop {
 
 fn color_line_stops(
     line: &ColorLine,
-    palette: &[[u8; 4]],
+    palette: &ColrPalette,
 ) -> Vec<ColrStop> {
     line.color_stops()
         .iter()
@@ -934,7 +944,7 @@ fn color_line_stops(
 
 fn var_color_line_stops(
     line: &VarColorLine,
-    palette: &[[u8; 4]],
+    palette: &ColrPalette,
 ) -> Vec<ColrStop> {
     line.color_stops()
         .iter()
