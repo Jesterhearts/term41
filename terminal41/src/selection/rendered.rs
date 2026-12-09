@@ -1,11 +1,11 @@
 use super::active::extend_selection;
 use super::active::start_selection;
 use super::coords::rendered_screen_row_at_viewport_row;
+use super::endpoints::extend_to_hit;
+use super::endpoints::start_at_hit;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::word::expand_to_line;
-use super::word::expand_to_word;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -103,44 +103,8 @@ pub fn start_document_selection(
     col: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let (origin, row) = rendered_selection_point(screen, rendered_row, col)?;
-    let col = origin.col;
-    let (anchor, head) = match mode {
-        SelectionMode::Char | SelectionMode::Exact => (origin, origin),
-        SelectionMode::Word => {
-            let (s, e) = expand_to_word(row, col);
-            (
-                SelectionPoint {
-                    row: origin.row,
-                    col: s,
-                },
-                SelectionPoint {
-                    row: origin.row,
-                    col: e,
-                },
-            )
-        }
-        SelectionMode::Line => {
-            let (s, e) = expand_to_line(row);
-            (
-                SelectionPoint {
-                    row: origin.row,
-                    col: s,
-                },
-                SelectionPoint {
-                    row: origin.row,
-                    col: e,
-                },
-            )
-        }
-    };
-    Some(Selection {
-        anchor,
-        head,
-        mode,
-        rendered: true,
-        origin,
-    })
+    let hit = rendered_selection_point(screen, rendered_row, col)?;
+    Some(start_at_hit(hit, mode, true))
 }
 
 #[must_use]
@@ -172,74 +136,9 @@ pub fn extend_document_selection(
     if !selection.rendered {
         return None;
     }
-    let (new_point, head_row) = rendered_selection_point(screen, rendered_row, col)?;
-    let col = new_point.col;
+    let hit = rendered_selection_point(screen, rendered_row, col)?;
     let origin_row = rendered_row_ref(screen, selection.origin.row)?;
-    let forward = (new_point.row, new_point.col) >= (selection.origin.row, selection.origin.col);
-    let (anchor, head) = match selection.mode {
-        SelectionMode::Char | SelectionMode::Exact => (selection.origin, new_point),
-        SelectionMode::Word => {
-            let (o_start, o_end) = expand_to_word(origin_row, selection.origin.col);
-            let (h_start, h_end) = expand_to_word(head_row, col);
-            if forward {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_start,
-                    },
-                    SelectionPoint {
-                        row: new_point.row,
-                        col: h_end,
-                    },
-                )
-            } else {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_end,
-                    },
-                    SelectionPoint {
-                        row: new_point.row,
-                        col: h_start,
-                    },
-                )
-            }
-        }
-        SelectionMode::Line => {
-            let (o_start, o_end) = expand_to_line(origin_row);
-            let (h_start, h_end) = expand_to_line(head_row);
-            if forward {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_start,
-                    },
-                    SelectionPoint {
-                        row: new_point.row,
-                        col: h_end,
-                    },
-                )
-            } else {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_end,
-                    },
-                    SelectionPoint {
-                        row: new_point.row,
-                        col: h_start,
-                    },
-                )
-            }
-        }
-    };
-    Some(Selection {
-        anchor,
-        head,
-        mode: selection.mode,
-        rendered: true,
-        origin: selection.origin,
-    })
+    Some(extend_to_hit(selection, origin_row, hit))
 }
 
 pub fn is_rendered_cell_selected(

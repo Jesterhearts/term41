@@ -5,6 +5,7 @@
 
 mod active;
 mod coords;
+mod endpoints;
 mod model;
 mod rendered;
 pub mod search;
@@ -305,6 +306,24 @@ mod integration_tests {
         assert_eq!(
             selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
             Some("one\n\ntwo")
+        );
+    }
+
+    #[test]
+    fn backward_word_drag_copies_across_completed_block_separator() {
+        let mut term = TestTerm::new(12, 5, 100, 16, 8);
+        term.process(b"first word\x1b]133;A\x07");
+        term.process(b"second word\x1b]133;A\x07third");
+
+        let screen = &term.active;
+        let origin = start_document_selection(screen, 2, 2, SelectionMode::Word).unwrap();
+        let selection = extend_document_selection(&origin, screen, 0, 8).unwrap();
+
+        assert_eq!(selection.anchor, SelectionPoint { row: 2, col: 5 });
+        assert_eq!(selection.head, SelectionPoint { row: 0, col: 6 });
+        assert_eq!(
+            selection_text(Some(&selection), screen).as_deref(),
+            Some("word\n\nsecond")
         );
     }
 

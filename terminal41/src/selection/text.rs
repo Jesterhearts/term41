@@ -5,6 +5,7 @@ use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
 use super::rendered::rendered_row_ref;
+use crate::Row;
 use crate::Screen;
 
 /// Extract selected text from the screen.
@@ -30,38 +31,7 @@ pub fn selection_text(
             break;
         }
         let row = &screen.grid.rows[local];
-        let row_len_cols = row.cells.len() as u32;
-        if row_len_cols == 0 {
-            if abs_row < end.row && !row.wrapped {
-                out.push('\n');
-            }
-            continue;
-        }
-
-        let (col_start, col_end, trim) = match selection.mode {
-            SelectionMode::Line => (0, row_len_cols - 1, abs_row == end.row || !row.wrapped),
-            _ => {
-                let is_first = abs_row == start.row;
-                let is_last = abs_row == end.row;
-                let cs = if is_first { start.col } else { 0 };
-                let ce = if is_last { end.col } else { row_len_cols - 1 };
-                let trim = !is_last && !row.wrapped;
-                (cs, ce, trim)
-            }
-        };
-        let col_end = col_end.min(copy_end(row, abs_row < end.row));
-        if col_start > col_end {
-            if abs_row < end.row && !row.wrapped {
-                out.push('\n');
-            }
-            continue;
-        }
-
-        row.append_text(&mut out, col_start as usize..col_end as usize + 1, trim);
-
-        if abs_row < end.row && !row.wrapped {
-            out.push('\n');
-        }
+        append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
     }
 
     Some(out)
@@ -81,38 +51,43 @@ fn rendered_selection_text(
             }
             continue;
         };
-        let row_len_cols = row.cells.len() as u32;
-        if row_len_cols == 0 {
-            if abs_row < end.row && !row.wrapped {
-                out.push('\n');
-            }
-            continue;
-        }
-
-        let (col_start, col_end, trim) = match selection.mode {
-            SelectionMode::Line => (0, row_len_cols - 1, abs_row == end.row || !row.wrapped),
-            _ => {
-                let is_first = abs_row == start.row;
-                let is_last = abs_row == end.row;
-                let cs = if is_first { start.col } else { 0 };
-                let ce = if is_last { end.col } else { row_len_cols - 1 };
-                let trim = !is_last && !row.wrapped;
-                (cs, ce, trim)
-            }
-        };
-        let col_end = col_end.min(copy_end(row, abs_row < end.row));
-        if col_start <= col_end {
-            row.append_text(&mut out, col_start as usize..col_end as usize + 1, trim);
-        }
-        if abs_row < end.row && !row.wrapped {
-            out.push('\n');
-        }
+        append_selected_row(&mut out, row, selection.mode, abs_row, start, end);
     }
     Some(out)
 }
 
+fn append_selected_row(
+    out: &mut String,
+    row: &Row,
+    mode: SelectionMode,
+    abs_row: u64,
+    start: SelectionPoint,
+    end: SelectionPoint,
+) {
+    let continues = abs_row < end.row;
+    let newline = continues && !row.wrapped;
+    if !row.cells.is_empty() {
+        let last_col = row.cells.len() as u32 - 1;
+        let (first, last, trim) = match mode {
+            SelectionMode::Line => (0, last_col, !continues || newline),
+            _ => {
+                let first = if abs_row == start.row { start.col } else { 0 };
+                let last = if continues { last_col } else { end.col };
+                (first, last, newline)
+            }
+        };
+        let last = last.min(copy_end(row, continues));
+        if first <= last {
+            row.append_text(out, first as usize..last as usize + 1, trim);
+        }
+    }
+    if newline {
+        out.push('\n');
+    }
+}
+
 fn copy_end(
-    row: &crate::screen::row::Row,
+    row: &Row,
     continues: bool,
 ) -> u32 {
     let width = if continues && row.wrapped {

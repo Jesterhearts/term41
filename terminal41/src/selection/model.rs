@@ -8,7 +8,7 @@ pub struct SelectionPoint {
 }
 
 impl SelectionPoint {
-    fn as_tuple(self) -> (u64, u32) {
+    pub(super) fn as_tuple(self) -> (u64, u32) {
         (self.row, self.col)
     }
 }

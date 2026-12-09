@@ -1,10 +1,10 @@
 use super::coords::absolute_row_to_local;
 use super::coords::screen_row_to_absolute;
+use super::endpoints::extend_to_hit;
+use super::endpoints::start_at_hit;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::word::expand_to_line;
-use super::word::expand_to_word;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -37,46 +37,8 @@ pub fn start_selection(
     screen_row: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let (origin, row) = selection_hit(screen, viewport, screen_row, col)?;
-    let SelectionPoint { row: abs_row, col } = origin;
-
-    let (anchor, head) = match mode {
-        SelectionMode::Char | SelectionMode::Exact => (origin, origin),
-        SelectionMode::Word => {
-            let (s, e) = expand_to_word(row, col);
-            (
-                SelectionPoint {
-                    row: abs_row,
-                    col: s,
-                },
-                SelectionPoint {
-                    row: abs_row,
-                    col: e,
-                },
-            )
-        }
-        SelectionMode::Line => {
-            let (s, e) = expand_to_line(row);
-            (
-                SelectionPoint {
-                    row: abs_row,
-                    col: s,
-                },
-                SelectionPoint {
-                    row: abs_row,
-                    col: e,
-                },
-            )
-        }
-    };
-
-    Some(Selection {
-        anchor,
-        head,
-        mode,
-        rendered: false,
-        origin,
-    })
+    let hit = selection_hit(screen, viewport, screen_row, col)?;
+    Some(start_at_hit(hit, mode, false))
 }
 
 #[must_use]
@@ -88,78 +50,10 @@ pub fn extend_selection(
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
-    let (new_point, head_row) = selection_hit(screen, viewport, screen_row, col)?;
-    let SelectionPoint { row: abs_row, col } = new_point;
+    let hit = selection_hit(screen, viewport, screen_row, col)?;
     let origin_local = absolute_row_to_local(screen, selection.origin.row)?;
     let origin_row = &screen.grid.rows[origin_local];
-
-    let forward = (new_point.row, new_point.col) >= (selection.origin.row, selection.origin.col);
-
-    let (anchor, head) = match selection.mode {
-        SelectionMode::Char | SelectionMode::Exact => (selection.origin, new_point),
-        SelectionMode::Word => {
-            let (o_start, o_end) = expand_to_word(origin_row, selection.origin.col);
-            let (h_start, h_end) = expand_to_word(head_row, col);
-            if forward {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_start,
-                    },
-                    SelectionPoint {
-                        row: abs_row,
-                        col: h_end,
-                    },
-                )
-            } else {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_end,
-                    },
-                    SelectionPoint {
-                        row: abs_row,
-                        col: h_start,
-                    },
-                )
-            }
-        }
-        SelectionMode::Line => {
-            let (o_start, o_end) = expand_to_line(origin_row);
-            let (h_start, h_end) = expand_to_line(head_row);
-            if forward {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_start,
-                    },
-                    SelectionPoint {
-                        row: abs_row,
-                        col: h_end,
-                    },
-                )
-            } else {
-                (
-                    SelectionPoint {
-                        row: selection.origin.row,
-                        col: o_end,
-                    },
-                    SelectionPoint {
-                        row: abs_row,
-                        col: h_start,
-                    },
-                )
-            }
-        }
-    };
-
-    Some(Selection {
-        anchor,
-        head,
-        mode: selection.mode,
-        rendered: selection.rendered,
-        origin: selection.origin,
-    })
+    Some(extend_to_hit(selection, origin_row, hit))
 }
 
 #[must_use]
