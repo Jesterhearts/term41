@@ -737,7 +737,7 @@ pub(super) fn row_render_key(
         bg_alpha: renderer.bg_alpha,
         viewport_cols: snap.viewport_cols,
         total_rows: snap.total_rows,
-        drcs_generation: Arc::as_ptr(&snap.drcs_glyphs) as usize,
+        drcs_generation: snap.drcs_generation,
         font_generation,
     }
 }

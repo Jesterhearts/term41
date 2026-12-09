@@ -579,19 +579,7 @@ mod tests {
         );
     }
 
-    fn graphics_device() -> (wgpu::Device, wgpu::Queue) {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::default();
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions::default())
-                .await
-                .expect("graphics adapter");
-            adapter
-                .request_device(&wgpu::DeviceDescriptor::default())
-                .await
-                .expect("graphics device")
-        })
-    }
+    use crate::graphics_device;
 
     fn cached_tile(
         atlas: &mut ImageAtlas,

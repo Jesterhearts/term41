@@ -109,6 +109,7 @@ mod tests {
             viewport_offset: 0,
             status_line_row: Some(2),
             drcs_glyphs: Default::default(),
+            drcs_generation: 0,
             dec_color: terminal41::dec_color_state_from_palette(&palette),
             palette,
             search_active: false,

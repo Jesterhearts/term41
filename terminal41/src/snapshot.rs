@@ -90,6 +90,9 @@ pub struct TermSnapshot {
     pub viewport_offset: u32,
     pub status_line_row: Option<u32>,
     pub drcs_glyphs: font41::DrcsGlyphMap,
+    /// Identity of the glyph definitions, shared by snapshots with the same
+    /// map.
+    pub drcs_generation: u64,
     pub dec_color: crate::DecColorState,
     pub palette: ColorPalette,
     pub search_active: bool,
@@ -317,6 +320,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         viewport_offset: terminal.active.offset,
         status_line_row,
         drcs_glyphs: terminal.drcs_render_glyphs(),
+        drcs_generation: terminal.protocol.drcs.render_generation(),
         dec_color: terminal.dec_color_state().clone(),
         palette: terminal.palette.clone(),
         search_active,

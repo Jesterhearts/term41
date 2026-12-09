@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use config41::TerminalLimits;
 use font41::DRCS_GLYPHS_PER_SET;
@@ -13,6 +15,7 @@ use crate::charset::CharacterSet;
 
 const MAX_DRCS_GLYPHS_PER_LOAD: usize = 96;
 const MAX_DRCS_BUFFERS: usize = 256;
+static NEXT_GLYPH_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharsetSize {
@@ -49,6 +52,7 @@ pub struct DrcsStore {
     next_serial: u64,
     total_storage_bytes: usize,
     render_glyphs: std::sync::OnceLock<DrcsGlyphMap>,
+    render_generation: u64,
 }
 
 impl Default for DrcsStore {
@@ -58,6 +62,7 @@ impl Default for DrcsStore {
             next_serial: 1,
             total_storage_bytes: 0,
             render_glyphs: Default::default(),
+            render_generation: 0,
         }
     }
 }
@@ -67,6 +72,11 @@ impl DrcsStore {
         self.buffers.fill(None);
         self.total_storage_bytes = 0;
         self.render_glyphs.take();
+        self.render_generation = 0;
+    }
+
+    pub(crate) fn render_generation(&self) -> u64 {
+        self.render_generation
     }
 
     pub fn render_glyphs(&self) -> DrcsGlyphMap {
@@ -213,6 +223,8 @@ impl DrcsStore {
         self.next_serial += 1;
         self.buffers[buffer_idx] = Some(buffer);
         self.render_glyphs.take();
+        // Snapshots from different tabs can reach the same renderer.
+        self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
     fn build_render_glyphs(&self) -> DrcsGlyphMap {
@@ -506,7 +518,10 @@ fn glyph_storage_bytes(glyph: &GlyphPattern) -> usize {
 
 #[cfg(test)]
 mod integration_tests {
+    use std::sync::Arc;
+
     use config41::TerminalLimits;
+    use font41::DrcsGeometryClass;
 
     use crate::test_support::TestTerm;
 
@@ -530,6 +545,36 @@ mod integration_tests {
         let expected = font41::encode_drcs_char(0).unwrap();
         let actual = term.visible_row(0).cells[0].chars().next().unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn snapshots_publish_live_glyph_redefinitions_but_reject_oversized_loads() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
+        let before = crate::snapshot::snapshot_terminal(&mut term.inner);
+        let key = (DrcsGeometryClass::Col80Line24, 0);
+        assert!(
+            before.drcs_glyphs[&key]
+                .pixels
+                .iter()
+                .any(|&pixel| pixel != 0)
+        );
+
+        term.inner.protocol.limits.drcs_payload_bytes = 4;
+        term.process(b"\x1bP1;0;1;6;0;2;16;0{ @??????\x1b\\");
+        let rejected = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(rejected.drcs_generation, before.drcs_generation);
+        assert!(Arc::ptr_eq(&rejected.drcs_glyphs, &before.drcs_glyphs));
+
+        term.inner.protocol.limits.drcs_payload_bytes = 128;
+        term.process(b"\x1bP1;0;1;6;0;2;16;0{ @??????\x1b\\");
+        let after = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(after.rows[0].cells, before.rows[0].cells);
+        assert_ne!(after.drcs_generation, before.drcs_generation);
+        assert_ne!(
+            after.drcs_glyphs[&key].pixels,
+            before.drcs_glyphs[&key].pixels
+        );
     }
 
     #[test]

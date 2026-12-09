@@ -2389,6 +2389,7 @@ mod tests {
             viewport_offset: 0,
             status_line_row: None,
             drcs_glyphs: std::sync::Arc::new(std::collections::HashMap::new()),
+            drcs_generation: 0,
             dec_color: terminal41::dec_color_state_from_palette(&palette),
             palette,
             search_active: false,

@@ -322,17 +322,7 @@ mod tests {
     #[test]
     #[ignore = "requires a graphics adapter"]
     fn floating_card_shadow_blends_over_the_scene() {
-        let (device, queue) = pollster::block_on(async {
-            let instance = wgpu::Instance::default();
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions::default())
-                .await
-                .expect("graphics adapter");
-            adapter
-                .request_device(&wgpu::DeviceDescriptor::default())
-                .await
-                .expect("graphics device")
-        });
+        let (device, queue) = crate::graphics_device();
         let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {

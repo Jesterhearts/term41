@@ -27,7 +27,7 @@ pub(super) struct RowRenderKey {
     pub(super) bg_alpha: u8,
     pub(super) viewport_cols: u32,
     pub(super) total_rows: u32,
-    pub(super) drcs_generation: usize,
+    pub(super) drcs_generation: u64,
     pub(super) font_generation: u64,
 }
 

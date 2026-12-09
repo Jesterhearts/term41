@@ -1256,6 +1256,7 @@ mod tests {
             viewport_offset: 0,
             status_line_row: None,
             drcs_glyphs: Default::default(),
+            drcs_generation: 0,
             dec_color,
             palette,
             search_active: false,

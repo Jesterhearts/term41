@@ -545,20 +545,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-
-    fn graphics_device() -> (wgpu::Device, wgpu::Queue) {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::default();
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions::default())
-                .await
-                .expect("graphics adapter");
-            adapter
-                .request_device(&wgpu::DeviceDescriptor::default())
-                .await
-                .expect("graphics device")
-        })
-    }
+    use crate::graphics_device;
 
     fn downloadable_glyphs(coverage: u8) -> font41::DrcsGlyphMap {
         Arc::new(
@@ -638,6 +625,52 @@ mod tests {
             (first.page_index, first.x(), first.y())
         );
         assert_ne!(atlas.generation(), generation);
+        queue.submit([]);
+        atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn a_terminal_snapshot_refreshes_a_glyph_already_on_screen() {
+        use terminal41::test_support::TestTerm;
+
+        let (device, queue) = graphics_device();
+        let mut atlas = GlyphAtlas::new(&device);
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut terminal = TestTerm::new_80x24();
+        terminal.process(b"\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let before = output.read().clone();
+        atlas.begin_frame(fonts.font_generation(), &before.drcs_glyphs);
+        cache_glyph(
+            &mut atlas,
+            &device,
+            &queue,
+            &mut fonts,
+            &before.drcs_glyphs,
+            0,
+        )
+        .unwrap();
+        queue.submit([]);
+        atlas.end_frame();
+        let generation = atlas.generation();
+
+        terminal.process(b"\x1bP1;0;1;6;0;2;16;0{ @??????\x1b\\");
+        terminal41::publish_terminal_snapshot(&mut terminal.inner, &mut publisher);
+        let after = output.read();
+        assert_eq!(after.rows[0].cells, before.rows[0].cells);
+        assert_ne!(after.drcs_generation, before.drcs_generation);
+        atlas.begin_frame(fonts.font_generation(), &after.drcs_glyphs);
+        assert_ne!(atlas.generation(), generation);
+        cache_glyph(
+            &mut atlas,
+            &device,
+            &queue,
+            &mut fonts,
+            &after.drcs_glyphs,
+            0,
+        )
+        .unwrap();
         queue.submit([]);
         atlas.end_frame();
     }
