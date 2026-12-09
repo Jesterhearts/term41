@@ -334,10 +334,7 @@ fn run_identity_demo(
 ) -> io::Result<()> {
     heading(out, "Identity & Queries")?;
     if let Some(raw) = &capabilities.raw_reply {
-        line(
-            out,
-            &format!("Captured DA1 reply: {}", raw.escape_default()),
-        )?;
+        line(out, &format!("Captured DA1 reply: {}", raw.escape_ascii()))?;
     } else {
         line(out, "No startup DA1 reply captured.")?;
     }

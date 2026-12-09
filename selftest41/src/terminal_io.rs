@@ -16,6 +16,8 @@ use crossterm::event::DisableMouseCapture;
 use crossterm::event::EnableMouseCapture;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
+use crossterm::event::KeyEventKind;
+use crossterm::event::MouseEventKind;
 use crossterm::execute;
 use crossterm::terminal;
 use crossterm::terminal::EnterAlternateScreen;
@@ -193,10 +195,13 @@ impl TerminalSession {
                 )?;
             }
         }
-        while !matches!(
-            self.poll_event(Duration::from_secs(1))?,
-            Some(Event::Key(_) | Event::Mouse(_))
-        ) {}
+        loop {
+            match self.poll_event(Duration::from_secs(1))? {
+                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => break,
+                Some(Event::Mouse(mouse)) if matches!(mouse.kind, MouseEventKind::Down(_)) => break,
+                _ => {}
+            }
+        }
         let reset = uses_disposable && disposable;
         if reset {
             let out = self.terminal.backend_mut();
@@ -413,7 +418,7 @@ fn probe_keeps_menu_navigation_and_mouse_input_before_the_reply() {
 }
 
 #[cfg(unix)]
-fn capture_input_bytes(deadline: Instant) -> io::Result<Vec<u8>> {
+fn capture_input_bytes(deadline: Instant) -> io::Result<Option<Vec<u8>>> {
     let stdin = io::stdin();
     let stdin = stdin.lock();
     let fd = stdin.as_fd();
@@ -431,11 +436,11 @@ fn capture_input_bytes(deadline: Instant) -> io::Result<Vec<u8>> {
         let mut buf = [0u8; 256];
         let read = rustix::io::read(fd, &mut buf).map_err(io::Error::other)?;
         if read == 0 {
-            continue;
+            return Ok(None);
         }
         bytes.extend_from_slice(&buf[..read]);
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 enum Reply {
@@ -690,7 +695,13 @@ fn capture_demo_input<W: Write>(
     loop {
         #[cfg(unix)]
         let chunk = {
-            let bytes = capture_input_bytes(Instant::now() + Duration::from_millis(250))?;
+            let Some(bytes) = capture_input_bytes(Instant::now() + Duration::from_millis(250))?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "terminal input closed",
+                ));
+            };
             if input.has_quit_key(&bytes) {
                 return Ok(());
             }

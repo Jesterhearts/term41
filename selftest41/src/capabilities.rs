@@ -2,14 +2,16 @@ use std::fmt::Write as _;
 
 #[derive(Clone, Debug, Default)]
 pub struct CapabilityReport {
-    pub raw_reply: Option<String>,
+    pub raw_reply: Option<Vec<u8>>,
     pub level: Option<u16>,
     pub features: Vec<u16>,
     pub query_ok: bool,
 }
 
 pub fn parse_da1_reply(bytes: &[u8]) -> Option<CapabilityReport> {
-    let payload = da1_payload(bytes)?;
+    let reply = &bytes[da1_reply_range(bytes)?];
+    let prefix = if reply[0] == 0x9b { 2 } else { 3 };
+    let payload = &reply[prefix..reply.len() - 1];
     let payload = std::str::from_utf8(payload).ok()?;
     let mut parts = payload.split(';');
     let level = parts.next()?.parse().ok()?;
@@ -20,18 +22,11 @@ pub fn parse_da1_reply(bytes: &[u8]) -> Option<CapabilityReport> {
         }
     }
     Some(CapabilityReport {
-        raw_reply: Some(format!("\u{1b}[?{payload}c")),
+        raw_reply: Some(reply.to_vec()),
         level: Some(level),
         features,
         query_ok: true,
     })
-}
-
-fn da1_payload(bytes: &[u8]) -> Option<&[u8]> {
-    let range = da1_reply_range(bytes)?;
-    let reply = &bytes[range];
-    let prefix = if reply[0] == 0x9b { 2 } else { 3 };
-    Some(&reply[prefix..reply.len() - 1])
 }
 
 pub(crate) fn da1_reply_range(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
@@ -139,7 +134,7 @@ pub fn format_status(
 pub fn describe(report: &CapabilityReport) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(raw) = &report.raw_reply {
-        lines.push(format!("Raw DA1 reply: {}", raw.escape_default()));
+        lines.push(format!("Raw DA1 reply: {}", raw.escape_ascii()));
     } else {
         lines.push(String::from("Raw DA1 reply: unavailable"));
     }
