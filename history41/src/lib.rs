@@ -215,6 +215,7 @@ fn prepare_parent(
 /// Preserve a corrupt database and its sidecars, then open a fresh database.
 /// On Unix, restrict access to the database directory as well as the file.
 /// Call this only for a dedicated directory owned by the application.
+/// Returns a `WouldBlock` I/O error if another process is opening the database.
 pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
     prepare_parent(path, true)?;
     let mut lock_name = path.as_os_str().to_owned();
@@ -226,7 +227,10 @@ pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
         .truncate(false)
         .open(lock_name)?;
     // The lock outlives a rename of the database and its sidecars.
-    lock.lock()?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::ErrorKind::WouldBlock.into(),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
     match open_store(path, true) {
         Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
             if matches!(

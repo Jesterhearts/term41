@@ -38,6 +38,7 @@ pub struct CommandBlock {
     pub grid: Grid,
     pub images: BTreeMap<u64, PlacedImage>,
     pub duration: Option<std::time::Duration>,
+    pub(crate) prompt_markers: Vec<(usize, Option<i32>)>,
 }
 
 /// Snapshot of cursor position and active colors, used by DECSC/DECRC
@@ -510,10 +511,12 @@ pub(super) fn start_command_block(
     grid::sized::erase_split_at(&mut completed, completed_rows);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
+    let prompt_markers = command_block_prompt_markers(&completed);
     screen.scrollback_blocks.push(CommandBlock {
         grid: completed,
         images,
         duration,
+        prompt_markers,
     });
     screen.completed_block_rows += completed_rows + 1;
     *screen.archived_kitty_anchors.get_mut() = None;
@@ -1559,8 +1562,18 @@ fn reflow_command_blocks(
         let mut positions = Vec::new();
         let ids = track_image_positions(&block.images, &mut positions);
         grid::reflow_rows(&mut block.grid, new_cols, &mut positions, usize::MAX);
+        block.prompt_markers = command_block_prompt_markers(&block.grid);
         restore_image_positions(&block.grid, ids, &positions, 0, &mut block.images);
     }
+}
+
+fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
+    grid.rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.prompt_start)
+        .map(|(index, row)| (index, row.exit_status))
+        .collect()
 }
 
 #[cfg(test)]

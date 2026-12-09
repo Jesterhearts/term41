@@ -536,6 +536,16 @@ mod tests {
 
     #[test]
     fn loads_completion_file_created_below_a_missing_external_directory() {
+        check_completion_file_creation(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loads_completions_when_an_external_symlink_target_is_created() {
+        check_completion_file_creation(true);
+    }
+
+    fn check_completion_file_creation(dangling_symlink: bool) {
         let timestamp = std::time::SystemTime::UNIX_EPOCH
             .elapsed()
             .unwrap()
@@ -560,11 +570,23 @@ mod tests {
                 }
             })
             .unwrap();
+            let configured_path = if dangling_symlink {
+                #[cfg(unix)]
+                {
+                    let link = dir.join("commands.json");
+                    std::os::unix::fs::symlink(&completion, &link).unwrap();
+                    link
+                }
+                #[cfg(not(unix))]
+                unreachable!("only Unix runs the dangling symlink test");
+            } else {
+                completion.clone()
+            };
             std::fs::write(
                 &path,
                 format!(
                     "[command_editor]\ncompletion_files = ['{}']\n",
-                    completion.display()
+                    configured_path.display()
                 ),
             )
             .unwrap();

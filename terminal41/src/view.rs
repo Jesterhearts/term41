@@ -79,15 +79,17 @@ impl crate::Terminal {
         target: ScrollTarget,
     ) {
         let top = lifecycle_ops::document_viewport_top(&self.active, &self.viewport);
-        let rows = prompt::navigation_prompt_rows(&self.active, |exit| match target {
-            ScrollTarget::PreviousFailedCommand => exit.is_some_and(|code| code != 0),
-            ScrollTarget::PreviousSuccessfulCommand => exit == Some(0),
-            _ => true,
-        });
-        let row = if matches!(target, ScrollTarget::NextPrompt) {
-            rows.skip_while(|&row| row <= top).next()
-        } else {
-            rows.take_while(|&row| row < top).last()
+        let row = {
+            let mut rows = prompt::navigation_prompt_rows(&self.active, |exit| match target {
+                ScrollTarget::PreviousFailedCommand => exit.is_some_and(|code| code != 0),
+                ScrollTarget::PreviousSuccessfulCommand => exit == Some(0),
+                _ => true,
+            });
+            if matches!(target, ScrollTarget::NextPrompt) {
+                rows.find(|&row| row > top)
+            } else {
+                rows.take_while(|&row| row < top).last()
+            }
         };
         if let Some(row) = row {
             lifecycle_ops::scroll_document_row_to_viewport_top(

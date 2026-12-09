@@ -976,12 +976,11 @@ pub(crate) fn navigation_prompt_rows<'a>(
 ) -> impl Iterator<Item = u64> + 'a {
     screen::completed_document_blocks(screen)
         .flat_map(move |(base, block)| {
-            navigation_rows(
-                base,
-                &block.grid.rows,
-                screen::command_block_rendered_rows_len(block),
-                keep,
-            )
+            block
+                .prompt_markers
+                .iter()
+                .filter(move |&&(_, status)| keep(status))
+                .map(move |&(row, _)| base + row as u64)
         })
         .chain(navigation_rows(
             screen::active_block_document_base(screen),
