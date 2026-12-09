@@ -307,7 +307,6 @@ mod tests {
             host.render.thread_handle.clone(),
             first_tab,
             None,
-            None,
         );
         (host, renderer, events)
     }

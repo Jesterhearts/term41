@@ -83,10 +83,13 @@ pub(crate) enum StatusText {
 }
 
 struct ScriptHandle {
-    name: String,
+    script: ScriptFile,
+    source: Option<String>,
+    permissions: ScriptPermissions,
     tx: mpsc::SyncSender<ScriptInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
     delivered: std::cell::RefCell<Option<ScriptInput>>,
+    last_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -101,23 +104,39 @@ impl ScriptRuntime {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<OnceLock<Thread>>,
     ) -> Self {
-        let Some(scripts_dir) = scripts_dir else {
-            return Self::default();
-        };
-        let scripts = discover_script_files(&scripts_dir);
-        let scripts = scripts
+        let mut runtime = Self::default();
+        runtime.reload(scripts_dir, permissions, render_thread_handle);
+        runtime
+    }
+
+    pub(crate) fn reload(
+        &mut self,
+        scripts_dir: Option<PathBuf>,
+        permissions: &BTreeMap<String, ScriptPermissions>,
+        render_thread_handle: Arc<OnceLock<Thread>>,
+    ) {
+        let scripts = scripts_dir
+            .as_deref()
+            .map(discover_script_files)
+            .unwrap_or_default();
+        let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.scripts)
             .into_iter()
-            .map(|script| {
-                spawn_script(
-                    script.clone(),
-                    permissions.get(&script.name).copied().unwrap_or_default(),
-                    render_thread_handle.clone(),
-                )
-            })
+            .map(|handle| (handle.script.path.clone(), handle))
             .collect();
-        Self {
-            scripts,
-            latest_input: None,
+        for script in scripts {
+            let source = read_script(&script.path).ok();
+            let permissions = permissions.get(&script.name).copied().unwrap_or_default();
+            let handle = match previous.remove(&script.path) {
+                Some(handle)
+                    if source.is_some()
+                        && source == handle.source
+                        && permissions == handle.permissions =>
+                {
+                    handle
+                }
+                _ => spawn_script(script, source, permissions, render_thread_handle.clone()),
+            };
+            self.scripts.push(handle);
         }
     }
 
@@ -162,12 +181,12 @@ impl ScriptRuntime {
     }
 
     fn output_for(
-        &self,
+        &mut self,
         tab_id: u64,
         generation: u64,
     ) -> ScriptOutput {
         let mut merged = ScriptOutput::default();
-        for script in &self.scripts {
+        for script in &mut self.scripts {
             let output = script.output.load_full();
             if output.tab_id == tab_id && output.generation == generation {
                 if merged.title.is_none() {
@@ -177,18 +196,18 @@ impl ScriptRuntime {
                     merged.status_text = output.status_text.clone();
                 }
             }
-            if merged.error.is_none() {
-                merged.error = output
-                    .error
-                    .clone()
-                    .map(|error| format!("{}: {error}", script.name));
+            if output.error != script.last_error {
+                if let Some(error) = &output.error {
+                    log::warn!("lua script error in {}: {error}", script.script.name);
+                }
+                script.last_error.clone_from(&output.error);
             }
         }
         merged
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ScriptFile {
     name: String,
     path: PathBuf,
@@ -202,7 +221,8 @@ fn discover_script_files(scripts_dir: &Path) -> Vec<ScriptFile> {
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path();
-            (path.extension().and_then(|ext| ext.to_str()) == Some("lua")).then_some(path)
+            (path.extension().and_then(|ext| ext.to_str()) == Some("lua") && path.is_file())
+                .then_some(path)
         })
         .filter_map(|path| {
             let name = path.file_stem()?.to_str()?.to_owned();
@@ -215,13 +235,14 @@ fn discover_script_files(scripts_dir: &Path) -> Vec<ScriptFile> {
 
 fn spawn_script(
     script: ScriptFile,
+    source: Option<String>,
     permissions: ScriptPermissions,
     render_thread_handle: Arc<OnceLock<Thread>>,
 ) -> ScriptHandle {
     let (tx, rx) = mpsc::sync_channel(1);
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
     let thread_output = output.clone();
-    let handle_name = script.name.clone();
+    let script_path = script.path.clone();
     let thread_name = format!("lua-script-{}", script.name);
     let builder = thread::Builder::new().name(thread_name);
     LIVE_SUPERVISORS.fetch_add(1, Ordering::AcqRel);
@@ -238,7 +259,7 @@ fn spawn_script(
         if let Err(error) = std::env::current_exe().and_then(|executable| {
             worker::supervise(
                 &executable,
-                &script.path,
+                &script_path,
                 permissions,
                 &rx,
                 &report,
@@ -264,7 +285,10 @@ fn spawn_script(
         );
     }
     ScriptHandle {
-        name: handle_name,
+        script,
+        source,
+        permissions,
+        last_error: None,
         tx,
         output,
         delivered: Default::default(),
@@ -1010,7 +1034,13 @@ terminal.set_status_text(terminal.current_cwd())
         tx.try_send(ScriptInput::default()).unwrap();
         let runtime = ScriptRuntime {
             scripts: vec![ScriptHandle {
-                name: "status".to_owned(),
+                script: ScriptFile {
+                    name: "status".to_owned(),
+                    ..ScriptFile::default()
+                },
+                source: None,
+                permissions: ScriptPermissions::default(),
+                last_error: None,
                 tx,
                 output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
                 delivered: Default::default(),
@@ -1033,7 +1063,13 @@ terminal.set_status_text(terminal.current_cwd())
         let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
         let mut runtime = ScriptRuntime {
             scripts: vec![ScriptHandle {
-                name: "project".into(),
+                script: ScriptFile {
+                    name: "project".to_owned(),
+                    ..ScriptFile::default()
+                },
+                source: None,
+                permissions: ScriptPermissions::default(),
+                last_error: None,
                 tx,
                 output: output.clone(),
                 delivered: Default::default(),

@@ -15,6 +15,8 @@ mod disabled {
         _bytes: &[u8],
     ) {
     }
+
+    pub(crate) fn forget_tab(_tab_id: TabId) {}
 }
 
 #[cfg(not(feature = "testonly-perf-ctrl-c"))]
@@ -52,6 +54,9 @@ mod enabled {
         ) {
             self.pending_hits
                 .retain(|start| now.saturating_duration_since(*start) < ECHO_TIMEOUT);
+            if self.pending_hits.is_empty() {
+                self.previous_byte_was_caret = false;
+            }
         }
 
         fn take_observation(
@@ -108,8 +113,19 @@ mod enabled {
             return;
         };
         let tab = tab_entry.get_mut();
+        let now = Instant::now();
+        tab.expire_hits(now);
+        if tab.pending_hits.is_empty() {
+            tab_entry.remove();
+            return;
+        }
         let ctrl_c_count = ctrl_c_markers_in_output(tab, bytes);
-        if let Some(elapsed) = tab.take_observation(Instant::now(), ctrl_c_count) {
+        let observation = tab.take_observation(now, ctrl_c_count);
+        if tab.pending_hits.is_empty() {
+            tab_entry.remove();
+        }
+        drop(tabs);
+        if let Some(elapsed) = observation {
             log::info!(
                 target: "term41::perf",
                 "perf ctrl-c: PTY echo observed after {} us ({:.3} ms)",
@@ -117,6 +133,10 @@ mod enabled {
                 elapsed.as_secs_f64() * 1000.0,
             );
         }
+    }
+
+    pub(crate) fn forget_tab(tab_id: TabId) {
+        CTRL_C_HITS.lock().remove(&tab_id);
     }
 
     fn ctrl_c_markers_in_output(
@@ -158,6 +178,23 @@ mod enabled {
             record_ctrl_c_write(id, Some(start), || Ok::<_, ()>(())).unwrap();
             let tab = CTRL_C_HITS.lock().remove(&id).unwrap();
             assert_eq!(tab.pending_hits, [start]);
+        }
+
+        #[test]
+        fn completed_expired_and_closed_tabs_leave_no_probe_state() {
+            let id = TabId(u64::MAX - 2);
+            let press = |start| record_ctrl_c_write(id, Some(start), || Ok::<_, ()>(())).unwrap();
+            press(Instant::now());
+            observe_pty_output(id, b"^C");
+            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            press(Instant::now() - ECHO_TIMEOUT);
+            observe_pty_output(id, b"^");
+            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            press(Instant::now());
+            observe_pty_output(id, b"C");
+            assert!(CTRL_C_HITS.lock().contains_key(&id));
+            forget_tab(id);
+            assert!(!CTRL_C_HITS.lock().contains_key(&id));
         }
 
         #[test]
@@ -220,14 +257,7 @@ mod enabled {
             let reply = read_pty_until(&mut reader, b"press-2:\x03", wait);
             assert_eq!(reply, b"press-2:\x03");
             observe_pty_output(id, &reply);
-            assert!(
-                CTRL_C_HITS
-                    .lock()
-                    .remove(&id)
-                    .unwrap()
-                    .pending_hits
-                    .is_empty()
-            );
+            assert!(!CTRL_C_HITS.lock().contains_key(&id));
         }
     }
 }

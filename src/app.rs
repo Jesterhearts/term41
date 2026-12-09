@@ -442,7 +442,6 @@ impl AppHost {
                         render_thread_handle,
                         tab_id,
                         cwd,
-                        environment,
                     );
                     renderer.run(window, display, startup_release_rx, start_time)
                 }))
@@ -655,14 +654,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     return;
                 };
                 match message {
-                    WindowMessage::OpenWindow(cwd) => {
-                        let environment = host.input.launch_environment.clone();
+                    WindowMessage::OpenWindow(launch) => {
                         let proxy = host.render.event_proxy.clone();
                         if let Err(error) = self.open_window(
                             event_loop,
-                            cwd,
+                            launch.cwd,
                             WindowStart::Session(None),
-                            environment,
+                            launch.environment,
                             Instant::now(),
                         ) {
                             proxy.send_event(WindowMessage::ShowToast(format!(
@@ -748,6 +746,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             && !cleanup_pending
             && self.server.as_ref().is_none_or(Server::close_if_idle)
         {
+            clip41::shutdown_platform_workers();
             event_loop.exit();
             return;
         }

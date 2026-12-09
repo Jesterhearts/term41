@@ -568,13 +568,14 @@ fn resolve_kitty_file_request(
                 .upgrade()
                 .is_some_and(|route| !route.exited.load(Ordering::Acquire))
             {
+                let config = config41::config();
                 let permitted = terminal.upgrade().is_some_and(|terminal| {
                     approved.allowed_by(&terminal.lock())
-                        && config41::config().feature_permissions.kitty_graphics_files
+                        && config.feature_permissions.kitty_graphics_files
                             != config41::PermissionPolicy::Deny
                 });
                 let file = if permitted {
-                    approved.prepare()
+                    approved.prepare_with_limits(config.limits)
                 } else {
                     approved.reject()
                 };
@@ -860,6 +861,7 @@ pub(crate) fn request_local_paste(
             requested_at,
             destination,
             editor_actions: Vec::new(),
+            search_keys: Vec::new(),
         });
     } else {
         show_toast(host, "Could not paste: clipboard is busy or unavailable");
@@ -904,7 +906,10 @@ fn cancel_pending_paste(
     match pending.destination {
         LocalPasteDestination::Terminal => endpoint.writer.cancel_deferred_write(),
         LocalPasteDestination::Editor => !pending.editor_actions.is_empty(),
-        LocalPasteDestination::Search => false,
+        LocalPasteDestination::Search => {
+            apply_search_paste(endpoint, None, pending);
+            false
+        }
     }
 }
 
@@ -982,13 +987,7 @@ pub(crate) fn finish_local_paste(
     };
     match target.destination {
         LocalPasteDestination::Search => {
-            {
-                let mut terminal = endpoint.terminal.lock();
-                if !search_active(&terminal.search) {
-                    return;
-                }
-                terminal.update_search(SearchAction::Append(&text));
-            }
+            apply_search_paste(endpoint, Some(&text), &pending);
             notify_interaction_changed(
                 &host.input,
                 &mut host.render,
@@ -1051,6 +1050,23 @@ pub(crate) fn finish_local_paste(
                 host.window.as_ref(),
             );
         }
+    }
+}
+
+fn apply_search_paste(
+    endpoint: &InputEndpoint,
+    text: Option<&str>,
+    pending: &PendingLocalPaste,
+) {
+    let mut terminal = endpoint.terminal.lock();
+    if !search_active(&terminal.search) {
+        return;
+    }
+    if let Some(text) = text {
+        terminal.update_search(SearchAction::Append(text));
+    }
+    for (key, modifiers) in &pending.search_keys {
+        handle_search_key(&mut terminal, key, *modifiers);
     }
 }
 
@@ -1173,7 +1189,14 @@ pub(crate) fn run_local_action(
     }
     if action == Action::Paste {
         let kind = ClipboardKind::Clipboard;
-        if !request_editor_paste(host, tab_id, kind) {
+        let find_open = host
+            .input
+            .endpoints
+            .get(&tab_id)
+            .is_some_and(|endpoint| search_active(&endpoint.terminal.lock().search));
+        if find_open {
+            request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
+        } else if !request_editor_paste(host, tab_id, kind) {
             request_local_paste(host, tab_id, kind, LocalPasteDestination::Terminal);
         }
         return true;
@@ -1226,10 +1249,14 @@ pub(crate) fn run_local_action(
             true
         }
         Action::OpenWindow => {
+            let environment = target.shell_history.environment.clone();
             let cwd = local_launch_directory(host, tab_id);
             host.render
                 .event_proxy
-                .send_event(WindowMessage::OpenWindow(cwd));
+                .send_event(WindowMessage::OpenWindow(crate::session::SessionLaunch {
+                    cwd,
+                    environment,
+                }));
             true
         }
         Action::ToggleOutputRecording => {
@@ -1272,32 +1299,13 @@ pub(crate) fn run_local_command_palette_invocation(
 ) -> bool {
     match invocation.argument {
         Some(CommandPaletteArgument::WorkingDirectory(argument))
-            if invocation.action == Action::OpenWindow =>
+            if matches!(invocation.action, Action::NewTab | Action::OpenWindow) =>
         {
-            let base = local_launch_directory(host, tab_id);
-            let home = host
-                .input
-                .endpoints
-                .get(&tab_id)
-                .and_then(super::session_completion_home);
-            let cwd = resolve_command_palette_working_directory(base, home.as_deref(), &argument);
-            if cwd.is_none() {
-                show_toast(host, "No working directory for this argument");
+            let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
                 return true;
-            }
-            host.render
-                .event_proxy
-                .send_event(WindowMessage::OpenWindow(cwd));
-            true
-        }
-        Some(CommandPaletteArgument::WorkingDirectory(argument))
-            if invocation.action == Action::NewTab =>
-        {
-            let home = host
-                .input
-                .endpoints
-                .get(&tab_id)
-                .and_then(super::session_completion_home);
+            };
+            let home = super::session_completion_home(endpoint);
+            let environment = endpoint.shell_history.environment.clone();
             let cwd = resolve_command_palette_working_directory(
                 local_launch_directory(host, tab_id),
                 home.as_deref(),
@@ -1313,7 +1321,14 @@ pub(crate) fn run_local_command_palette_invocation(
                 show_toast(host, format!("No such directory: {}", dir.display()));
                 return true;
             }
-            super::events::open_input_tab(host, cwd);
+            let launch = crate::session::SessionLaunch { cwd, environment };
+            if invocation.action == Action::OpenWindow {
+                host.render
+                    .event_proxy
+                    .send_event(WindowMessage::OpenWindow(launch));
+            } else {
+                super::events::queue_input_tab(host, launch);
+            }
             true
         }
         None => run_local_action(host, invocation.action, tab_id),
@@ -1332,7 +1347,7 @@ pub(crate) fn open_tab_in_current_directory(host: &mut WindowHost) {
         .input
         .active_tab
         .and_then(|id| local_launch_directory(host, id))
-        .or_else(|| host.input.new_tab_input.as_ref()?.directory.clone());
+        .or_else(|| host.input.new_tab_input.as_ref()?.launch.cwd.clone());
     super::events::open_input_tab(host, cwd);
 }
 
@@ -1392,18 +1407,6 @@ fn handle_key_press(
     text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
     let modal = super::modal_input_owner(host);
-    if repeat && let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
-        if modal.is_none() && host.input.active_tab == Some(forwarded.tab_id) {
-            forward_recorded_repeat(
-                host,
-                physical,
-                &key,
-                text_with_all_modifiers.as_deref(),
-                forwarded,
-            );
-        }
-        return;
-    }
     let find_tab = host.input.active_tab.filter(|id| {
         modal.is_none()
             && host
@@ -1414,10 +1417,41 @@ fn handle_key_press(
     });
     let owner = modal
         .map(super::LocalKeyOwner::Modal)
-        .or_else(|| find_tab.map(super::LocalKeyOwner::Find));
+        .or_else(|| find_tab.map(super::LocalKeyOwner::Find))
+        .or_else(|| {
+            let tab = host.input.active_tab?;
+            let editor_enabled = command_editor_config(&host.render).enabled;
+            let endpoint = host.input.endpoints.get_mut(&tab)?;
+            if editor_enabled {
+                super::adopt_shell_input(endpoint);
+                if pending_editor_actions(endpoint).is_some()
+                    || (super::shell_editing_active(endpoint)
+                        && command_editor_input_context(&endpoint.terminal.lock()).is_some())
+                {
+                    return Some(super::LocalKeyOwner::Editor(tab));
+                }
+            }
+            Some(super::LocalKeyOwner::Terminal(tab))
+        });
     if repeat {
-        if host.keyboard.local_keys.get(&physical).copied() != owner
-            || (owner.is_none() && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)))
+        if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
+            if owner == Some(super::LocalKeyOwner::Terminal(forwarded.tab_id)) {
+                forward_recorded_repeat(
+                    host,
+                    physical,
+                    &key,
+                    text_with_all_modifiers.as_deref(),
+                    forwarded,
+                );
+            }
+            return;
+        }
+        if owner.is_none()
+            || host.keyboard.local_keys.get(&physical).copied() != owner
+            || (matches!(
+                owner,
+                Some(super::LocalKeyOwner::Editor(_) | super::LocalKeyOwner::Terminal(_))
+            ) && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)))
             || matches!(
                 modal,
                 Some(
@@ -1451,24 +1485,11 @@ fn handle_key_press(
         }
         None
     });
-    if binding == Some(Action::Paste)
-        && let Some(tab_id) = find_tab
-    {
-        if !repeat {
-            request_local_paste(
-                host,
-                tab_id,
-                ClipboardKind::Clipboard,
-                LocalPasteDestination::Search,
-            );
-        }
-        return;
-    }
     // Find owns query editing and navigation keys. Other configured
     // shortcuts belong to the app, and unbound keys never reach the PTY.
     let active_tab_id = if binding.is_some()
         && find_tab.is_some()
-        && search_query_key(local_key, modifiers).is_none()
+        && (binding == Some(Action::Paste) || search_query_key(local_key, modifiers).is_none())
     {
         find_tab
     } else {
@@ -1590,6 +1611,7 @@ fn handle_key_press(
     }
 
     let ctrl_c_started = (cfg!(feature = "testonly-perf-ctrl-c")
+        && !target.route.output_drained.load(Ordering::Acquire)
         && host.keyboard.modifiers.control_key()
         && match &key {
             Key::Character(c) => ctrl_byte(c).or_else(|| {
@@ -1601,12 +1623,13 @@ fn handle_key_press(
         } == Some(0x03))
     .then(Instant::now);
 
-    let (app_cursor_keys, app_keypad, c1_mode) = {
+    let (app_cursor_keys, app_keypad, c1_mode, newline_mode) = {
         let terminal = target.terminal.lock();
         (
             view::app_cursor_keys(terminal.active()),
             view::app_keypad(terminal.active()),
             terminal.modes.c1_mode,
+            terminal.modes.newline_mode,
         )
     };
 
@@ -1621,6 +1644,7 @@ fn handle_key_press(
             .lock_keys
             .contains(terminal41::KittyKeys::NUM_LOCK),
         c1_mode,
+        newline_mode,
     );
 
     if let Some(bytes) = bytes {
@@ -1742,13 +1766,14 @@ fn forward_recorded_repeat(
             location,
             ..
         } => {
-            let (flags, app_cursor_keys, app_keypad, c1_mode) = {
+            let (flags, app_cursor_keys, app_keypad, c1_mode, newline_mode) = {
                 let terminal = target.terminal.lock();
                 (
                     terminal.kitty_keyboard.current(),
                     view::app_cursor_keys(terminal.active()),
                     view::app_keypad(terminal.active()),
                     terminal.modes.c1_mode,
+                    terminal.modes.newline_mode,
                 )
             };
             let key = forwarded_logical_key(press_key, current_key);
@@ -1779,6 +1804,7 @@ fn forward_recorded_repeat(
                         .lock_keys
                         .contains(terminal41::KittyKeys::NUM_LOCK),
                     c1_mode,
+                    newline_mode,
                 )
             })
         }
@@ -1817,6 +1843,7 @@ fn legacy_encode_key(
     app_keypad: bool,
     num_lock: bool,
     c1_mode: terminal41::C1Mode,
+    newline_mode: bool,
 ) -> Option<Vec<u8>> {
     if modifiers.control_key() {
         let byte = match key {
@@ -1849,14 +1876,20 @@ fn legacy_encode_key(
                 Some(c.as_bytes().to_vec())
             }
         }),
-        Key::Named(named) => legacy_encode_named(
-            *named,
-            location,
-            modifiers,
-            app_cursor_keys,
-            app_keypad,
-            c1_mode,
-        ),
+        Key::Named(named) => {
+            let mut bytes = legacy_encode_named(
+                *named,
+                location,
+                modifiers,
+                app_cursor_keys,
+                app_keypad,
+                c1_mode,
+            )?;
+            if newline_mode && *named == NamedKey::Enter && location != KeyLocation::Numpad {
+                bytes.push(b'\n');
+            }
+            Some(bytes)
+        }
         _ => None,
     }
 }
@@ -2027,6 +2060,19 @@ fn route_local_input(
     let tab_id = host.input.active_tab?;
 
     let target = host.input.endpoints.get_mut(&tab_id)?;
+    if search_active(&target.terminal.lock().search)
+        && let Some(action) = search_query_key(key, modifiers)
+        && let Some(pending) = target.pending_local_paste.as_mut()
+        && pending.destination == LocalPasteDestination::Search
+    {
+        if matches!(action, SearchAction::Close) {
+            let pending = target.pending_local_paste.take().unwrap();
+            apply_search_paste(target, None, &pending);
+        } else {
+            pending.search_keys.push((key.clone(), modifiers));
+            return None;
+        }
+    }
     let search_handled = handle_search_key(&mut target.terminal.lock(), key, modifiers);
     if search_handled {
         if matches!(key, Key::Named(NamedKey::Escape)) {
@@ -2138,12 +2184,11 @@ mod tests {
         else {
             panic!("expected a window launch")
         };
-        let RenderEvent::SpawnNewTab { cwd: tab_dir } = actions.recv_timeout(timeout).unwrap()
-        else {
+        let RenderEvent::SpawnNewTab(tab_launch) = actions.recv_timeout(timeout).unwrap() else {
             panic!("expected a tab launch")
         };
-        assert_eq!(window_dir, Some(PathBuf::from("/tmp")));
-        assert_eq!(window_dir, tab_dir);
+        assert_eq!(window_dir.cwd, Some(PathBuf::from("/tmp")));
+        assert_eq!(window_dir.cwd, tab_launch.cwd);
 
         let home = std::env::temp_dir().join(format!("term41-palette-home-{}", std::process::id()));
         let work = home.join("work");
@@ -2171,12 +2216,13 @@ mod tests {
         else {
             panic!("expected a window launch in the session home");
         };
-        let RenderEvent::SpawnNewTab { cwd: tab_dir } = actions.recv_timeout(timeout).unwrap()
-        else {
+        let RenderEvent::SpawnNewTab(tab_launch) = actions.recv_timeout(timeout).unwrap() else {
             panic!("expected a tab launch in the session home");
         };
-        assert_eq!(window_dir, Some(work));
-        assert_eq!(tab_dir, window_dir);
+        assert_eq!(window_dir.cwd, Some(work));
+        assert_eq!(tab_launch.cwd, window_dir.cwd);
+        assert_eq!(tab_launch.environment, window_dir.environment);
+        assert_eq!(window_dir.environment.unwrap()[0].1, home.as_os_str());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2306,6 +2352,16 @@ mod tests {
             KeyLocation::Standard,
             PhysicalKey::Code(KeyCode::PageDown),
             true,
+            Key::Named(NamedKey::PageDown),
+            None,
+        );
+        assert!(actions.try_recv().is_err());
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::PageDown),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::PageDown),
+            false,
             Key::Named(NamedKey::PageDown),
             None,
         );
@@ -2481,6 +2537,53 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn legacy_return_and_repeat_follow_ansi_newline_mode() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[20h");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let key = Key::Named(NamedKey::Enter);
+        let physical = PhysicalKey::Code(KeyCode::Enter);
+        let press = |host: &mut WindowHost, repeat| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                repeat,
+                key.clone(),
+                None,
+            );
+        };
+        press(&mut host, false);
+        assert_eq!(read_pty_until(&mut reader, b"\r\n", timeout), b"\r\n");
+        press(&mut host, true);
+        assert_eq!(read_pty_until(&mut reader, b"\r\n", timeout), b"\r\n");
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[20l");
+        press(&mut host, true);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"\r|");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn find_paste_never_reaches_the_child() {
         use winit::event::MouseButton;
 
@@ -2540,6 +2643,31 @@ mod tests {
         assert_eq!(
             host.input.endpoints[&tab].terminal.lock().search.query,
             "needleneedle"
+        );
+        let mut palette = super::super::command_palette_view();
+        super::super::set_command_palette_query(&mut palette, "Paste".into());
+        host.render.input_state.lock().command_palette = Some(palette);
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::Enter),
+            false,
+            Key::Named(NamedKey::Enter),
+            None,
+        );
+        assert_eq!(
+            route_local_input(
+                &mut host,
+                &Key::Character("X".into()),
+                InputSource::Keyboard
+            ),
+            None
+        );
+        handle_reply(&mut host);
+        assert_eq!(
+            host.input.endpoints[&tab].terminal.lock().search.query,
+            "needleneedleneedleX"
         );
 
         super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
@@ -2675,7 +2803,7 @@ mod tests {
         );
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::SpawnNewTab { .. })
+            Ok(RenderEvent::SpawnNewTab(_))
         ));
         assert!(actions.try_recv().is_err());
         assert!(

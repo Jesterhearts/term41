@@ -309,6 +309,7 @@ impl WindowHost {
                     self.keyboard.ime_owner = Some(ImeOwner::Tab(tab_id));
                 }
                 let input = self.finish_tab_change(Some(tab_id));
+                sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
                     send(&mut self.render, RenderEvent::CloseTab(tab_id));
                     show_tab_open_error(self, "Could not start terminal", error, input);
@@ -327,7 +328,7 @@ impl WindowHost {
                                     self.keyboard.lock_keys = queued_lock_keys;
                                     self.handle_window_event(event, false);
                                 }
-                                NewTabEvent::Open(cwd) => open_input_tab(self, cwd),
+                                NewTabEvent::Open(launch) => queue_input_tab(self, launch),
                             }
                         }
                         self.keyboard.modifiers = modifiers;
@@ -521,7 +522,10 @@ impl WindowHost {
         }
         if matches!(
             &event,
-            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(Ime::Commit(_))
+            WindowEvent::KeyboardInput {
+                is_synthetic: false,
+                ..
+            } | WindowEvent::Ime(Ime::Commit(_))
         ) && let Some(input) = &mut self.input.new_tab_input
         {
             input.push(NewTabEvent::Input(
@@ -599,17 +603,11 @@ impl WindowHost {
                 return;
             }
 
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && event.logical_key == Key::Named(winit::keyboard::NamedKey::Escape)
-                    && self.render.input_state.lock().tab_drag.is_some()
-                {
-                    super::finish_tab_drag(self);
-                    return;
-                }
-                let key_without_modifiers = event.key_without_modifiers();
-                let text_with_all_modifiers =
-                    event.text_with_all_modifiers().map(smol_str::SmolStr::new);
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
                 sync_modifier_key_from_keyboard_event(
                     &mut self.keyboard,
                     event.physical_key,
@@ -620,6 +618,18 @@ impl WindowHost {
                     handle_key_release(self, event.physical_key, &event.logical_key);
                     return;
                 }
+                if is_synthetic {
+                    return;
+                }
+                if event.logical_key == Key::Named(winit::keyboard::NamedKey::Escape)
+                    && self.render.input_state.lock().tab_drag.is_some()
+                {
+                    super::finish_tab_drag(self);
+                    return;
+                }
+                let key_without_modifiers = event.key_without_modifiers();
+                let text_with_all_modifiers =
+                    event.text_with_all_modifiers().map(smol_str::SmolStr::new);
                 match &event.logical_key {
                     Key::Character(_) | Key::Named(_) => handle_key_event(
                         self,
@@ -845,16 +855,35 @@ pub(crate) fn open_input_tab(
     host: &mut WindowHost,
     cwd: Option<std::path::PathBuf>,
 ) {
+    let environment = host
+        .input
+        .active_tab
+        .and_then(|id| host.input.endpoints.get(&id))
+        .map(|endpoint| endpoint.shell_history.environment.clone())
+        .or_else(|| {
+            host.input
+                .new_tab_input
+                .as_ref()
+                .map(|input| input.launch.environment.clone())
+        })
+        .unwrap_or_else(|| host.input.launch_environment.clone());
+    queue_input_tab(host, crate::session::SessionLaunch { cwd, environment });
+}
+
+pub(crate) fn queue_input_tab(
+    host: &mut WindowHost,
+    launch: crate::session::SessionLaunch,
+) {
     if let Some(input) = &mut host.input.new_tab_input {
-        input.push(NewTabEvent::Open(cwd));
+        input.push(NewTabEvent::Open(launch));
     } else {
         host.input.new_tab_input = Some(super::NewTabInput {
-            directory: cwd.clone(),
+            launch: launch.clone(),
             ..Default::default()
         });
         host.input.pending_tab_changes += 1;
         activate_input_tab(host, None);
-        send(&mut host.render, RenderEvent::SpawnNewTab { cwd });
+        send(&mut host.render, RenderEvent::SpawnNewTab(launch));
     }
 }
 

@@ -412,6 +412,9 @@ pub(crate) fn handle_mouse_input(
     }
     if let Some(owner) = super::modal_input_owner(host) {
         stop_selection_drag(&mut host.mouse);
+        if handle_window_resize(host, pressed, button) == MouseHandling::Handled {
+            return;
+        }
         if !pressed && button == MouseButton::Left {
             let drag = host.render.input_state.lock().tab_drag.take();
             if drag.is_some() {
@@ -548,7 +551,7 @@ fn handle_modal_mouse_input(
     }
 }
 
-fn handle_window_mouse_input(
+fn handle_window_resize(
     host: &mut WindowHost,
     pressed: bool,
     button: MouseButton,
@@ -562,7 +565,17 @@ fn handle_window_mouse_input(
         }
         return MouseHandling::Handled;
     }
+    MouseHandling::Unhandled
+}
 
+fn handle_window_mouse_input(
+    host: &mut WindowHost,
+    pressed: bool,
+    button: MouseButton,
+) -> MouseHandling {
+    if handle_window_resize(host, pressed, button) == MouseHandling::Handled {
+        return MouseHandling::Handled;
+    }
     if pressed
         && button == MouseButton::Left
         && let Some(btn) = window_button_at(&host.mouse, &host.render, &host.metrics)

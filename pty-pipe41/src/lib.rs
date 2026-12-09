@@ -192,6 +192,7 @@ impl Drop for PtyReader {
 /// PTY resize and child lifetime control, owned by the render thread.
 pub struct Pty {
     master: Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>,
+    sent_size: Arc<parking_lot::Mutex<PtySize>>,
     stop_child: Arc<AtomicBool>,
     child_watcher: Thread,
     _hooks: Option<hooks41::InstalledHooks>,
@@ -334,9 +335,8 @@ impl Pty {
         }
 
         let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(pty_size(cols, rows, cell_width, cell_height))
-            .map_err(io::Error::other)?;
+        let size = pty_size(cols, rows, cell_width, cell_height);
+        let pair = pty_system.openpty(size).map_err(io::Error::other)?;
 
         let (mut cmd, hooks) = shell_command(command, shell_hooks, environment)?;
         cmd.env("TERM", "xterm-256color");
@@ -454,6 +454,7 @@ impl Pty {
         Ok((
             Self {
                 master: Arc::new(parking_lot::Mutex::new(pair.master)),
+                sent_size: Arc::new(parking_lot::Mutex::new(size)),
                 stop_child,
                 child_watcher,
                 _hooks: hooks,
@@ -470,16 +471,35 @@ impl Pty {
         rows: u32,
         cell_width: u32,
         cell_height: u32,
-    ) {
-        resize_master(&self.master, cols, rows, cell_width, cell_height);
+    ) -> io::Result<()> {
+        resize_master(
+            &self.master,
+            &self.sent_size,
+            pty_size(cols, rows, cell_width, cell_height),
+        )
     }
 
     /// Resize from the terminal worker when a VT command changes the text area.
-    pub fn resize_handle(&self) -> impl Fn(u32, u32, u32, u32) + Send + use<> {
+    pub fn resize_handle(&self) -> impl Fn(u32, u32, u32, u32) -> io::Result<()> + Send + use<> {
         let master = self.master.clone();
+        let sent_size = self.sent_size.clone();
         move |cols, rows, cell_width, cell_height| {
-            resize_master(&master, cols, rows, cell_width, cell_height);
+            resize_master(
+                &master,
+                &sent_size,
+                pty_size(cols, rows, cell_width, cell_height),
+            )
         }
+    }
+
+    pub fn is_current_size(
+        &self,
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
+    ) -> bool {
+        *self.sent_size.lock() == pty_size(cols, rows, cell_width, cell_height)
     }
 
     pub fn foreground(&self) -> PtyForeground {
@@ -506,14 +526,24 @@ impl Pty {
 
 fn resize_master(
     master: &parking_lot::Mutex<Box<dyn MasterPty + Send>>,
-    cols: u32,
-    rows: u32,
-    cell_width: u32,
-    cell_height: u32,
-) {
-    let _ = master
-        .lock()
-        .resize(pty_size(cols, rows, cell_width, cell_height));
+    sent_size: &parking_lot::Mutex<PtySize>,
+    size: PtySize,
+) -> io::Result<()> {
+    send_pty_size(&mut sent_size.lock(), size, |size| {
+        master.lock().resize(size).map_err(io::Error::other)
+    })
+}
+
+fn send_pty_size(
+    last_sent: &mut PtySize,
+    size: PtySize,
+    resize: impl FnOnce(PtySize) -> io::Result<()>,
+) -> io::Result<()> {
+    if *last_sent != size {
+        resize(size)?;
+        *last_sent = size;
+    }
+    Ok(())
 }
 
 fn pty_size(
@@ -1382,11 +1412,28 @@ mod tests {
         .unwrap();
 
         assert_eq!(native_size(&pty), (80, 24, 640, 384));
-        pty.resize(100, 30, 8, 16);
+        pty.resize(100, 30, 8, 16).unwrap();
         assert_eq!(native_size(&pty), (100, 30, 800, 480));
-        pty.resize(100, 30, 9, 18);
+        pty.resize(100, 30, 9, 18).unwrap();
         assert_eq!(native_size(&pty), (100, 30, 900, 540));
-        pty.resize(100, 30, u32::MAX, 18);
+        pty.resize(100, 30, u32::MAX, 18).unwrap();
         assert_eq!(native_size(&pty), (100, 30, u16::MAX, 540));
+    }
+
+    #[test]
+    fn a_failed_native_resize_leaves_the_size_eligible_for_retry() {
+        let mut last_sent = pty_size(80, 24, 8, 16);
+        let requested = pty_size(81, 25, 8, 16);
+        assert!(
+            send_pty_size(&mut last_sent, requested, |_| Err(io::Error::other("busy"))).is_err()
+        );
+        assert_eq!(last_sent, pty_size(80, 24, 8, 16));
+        send_pty_size(&mut last_sent, requested, |size| {
+            assert_eq!(size, requested);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(last_sent, requested);
+        send_pty_size(&mut last_sent, requested, |_| panic!("size already sent")).unwrap();
     }
 }

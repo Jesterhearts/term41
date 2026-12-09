@@ -173,7 +173,7 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     super::events::open_input_tab(&mut host, None);
     assert!(matches!(
         actions.try_recv(),
-        Ok(crate::renderer::RenderEvent::SpawnNewTab { .. })
+        Ok(crate::renderer::RenderEvent::SpawnNewTab(_))
     ));
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);

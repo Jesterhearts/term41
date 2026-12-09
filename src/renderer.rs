@@ -66,7 +66,6 @@ use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
 use crate::session;
-use crate::session::LaunchEnvironment;
 use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
@@ -98,15 +97,13 @@ const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
 /// Ordered window actions sent to the rendering thread. Terminal bells use
 /// a separate coalesced notification because the PTY can generate them.
 #[derive(Debug)]
-pub enum RenderEvent {
+pub(crate) enum RenderEvent {
     Resized {
         width: u32,
         height: u32,
     },
     Action(Action),
-    SpawnNewTab {
-        cwd: Option<PathBuf>,
-    },
+    SpawnNewTab(session::SessionLaunch),
     SetActiveTab(TabId),
     ReorderTab {
         tab_id: TabId,
@@ -144,7 +141,6 @@ pub struct RenderHost {
     startup_complete: bool,
     active_tab_id: TabId,
     launch_directory: Option<PathBuf>,
-    launch_environment: Option<LaunchEnvironment>,
     font_system: FontSystem,
 
     config: Config,
@@ -154,7 +150,6 @@ pub struct RenderHost {
     scripts: ScriptRuntime,
     last_script_status_text: Option<StatusText>,
     script_status_generation: u64,
-    last_script_error: Option<String>,
     last_software_script: Option<SoftwareScriptOutput>,
     #[cfg(feature = "hardware-accelerated")]
     last_rendered_tab_id: Option<TabId>,
@@ -206,7 +201,6 @@ impl RenderHost {
         render_thread_handle: Arc<OnceLock<Thread>>,
         initial_tab_id: TabId,
         launch_directory: Option<PathBuf>,
-        launch_environment: Option<LaunchEnvironment>,
     ) -> Self {
         let scripts = ScriptRuntime::discover(
             config41::scripts_dir_path(),
@@ -225,7 +219,6 @@ impl RenderHost {
             startup_complete: false,
             active_tab_id: initial_tab_id,
             launch_directory,
-            launch_environment,
             font_system,
             requested_dpi_scale: config.dpi_scale,
             config,
@@ -233,7 +226,6 @@ impl RenderHost {
             scripts,
             last_script_status_text: None,
             script_status_generation: 1,
-            last_script_error: None,
             last_software_script: None,
             #[cfg(feature = "hardware-accelerated")]
             last_rendered_tab_id: None,
@@ -340,6 +332,7 @@ impl RenderHost {
                     return Ok(());
                 };
 
+                prepared_renderer.subscribe_device_loss(&self.render_thread_handle);
                 self.proxy.send_event(WindowMessage::ReleaseStartupSurface);
                 let Ok(startup_tabs) = startup_release_rx.recv() else {
                     return Ok(());
@@ -672,7 +665,7 @@ impl RenderHost {
             RenderEvent::Action(action) => {
                 self.run_action(*action);
             }
-            RenderEvent::SpawnNewTab { cwd } => self.spawn_new_tab_in_dir(cwd.clone()),
+            RenderEvent::SpawnNewTab(launch) => self.spawn_new_tab_in_dir(launch.clone()),
             RenderEvent::SetActiveTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.activate_tab_idx(idx);
@@ -947,7 +940,7 @@ impl RenderHost {
 
     fn spawn_new_tab_in_dir(
         &mut self,
-        cwd: Option<PathBuf>,
+        launch: session::SessionLaunch,
     ) {
         let id = session::next_tab_id();
 
@@ -967,9 +960,9 @@ impl RenderHost {
                 cols,
                 rows,
                 scrollback_lines: self.config.scrollback_lines,
-                cwd: cwd.or_else(|| self.launch_directory.clone()),
+                cwd: launch.cwd.or_else(|| self.launch_directory.clone()),
                 command: None,
-                environment: self.launch_environment.clone(),
+                environment: launch.environment,
                 window_sync_epoch: self.window_resize_epoch,
             },
             &self.config,
@@ -1060,14 +1053,13 @@ impl RenderHost {
         self.config.palette = cfg.palette.clone();
         self.config.feature_permissions = cfg.feature_permissions.clone();
         self.config.limits = cfg.limits;
-        self.scripts = ScriptRuntime::discover(
+        self.scripts.reload(
             config41::scripts_dir_path(),
             &cfg.script_permissions,
             self.render_thread_handle.clone(),
         );
         self.last_script_status_text = None;
         self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
-        self.last_script_error = None;
         #[cfg(feature = "hardware-accelerated")]
         {
             self.last_rendered_tab_id = None;
@@ -1402,9 +1394,7 @@ impl RenderHost {
             return ScriptOutput::default();
         }
 
-        let output = self.scripts.update(self.script_input(active_idx));
-        self.report_script_error(&output);
-        output
+        self.scripts.update(self.script_input(active_idx))
     }
 
     fn script_input(
@@ -1424,19 +1414,6 @@ impl RenderHost {
             active_tab_index: active_idx + 1,
             ..ScriptInput::default()
         }
-    }
-
-    fn report_script_error(
-        &mut self,
-        output: &ScriptOutput,
-    ) {
-        if self.last_script_error == output.error {
-            return;
-        }
-        if let Some(error) = output.error.as_ref() {
-            warn!("lua script error: {error}");
-        }
-        self.last_script_error = output.error.clone();
     }
 
     fn handle_bell(
@@ -1541,6 +1518,8 @@ impl RenderHost {
         if tab.window_sync_epoch < epoch {
             resize_tab_to_grid(tab, cols, rows, &self.font_system);
             tab.window_sync_epoch = epoch;
+        } else {
+            grid::retry_tab_pty_size(tab);
         }
         self.active_tab_id = tab.id;
         self.sync_input_state();
@@ -1677,7 +1656,6 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
         window.render.input_state.clone(),
         Default::default(),
         first,
-        None,
         None,
     );
     let timeout = Duration::from_secs(5);

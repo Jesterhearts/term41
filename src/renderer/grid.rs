@@ -25,6 +25,8 @@ pub(crate) fn fit_startup_tab(
     };
     if needs_resize {
         resize_tab_to_grid(tab, cols, rows, fonts);
+    } else {
+        retry_tab_pty_size(tab);
     }
     (cols, rows)
 }
@@ -77,14 +79,30 @@ fn finish_tab_resize(
     terminal: &mut Terminal,
 ) {
     let viewport = terminal.viewport();
-    tab.pty.resize(
+    if let Err(error) = tab.pty.resize(
         viewport.cols,
         viewport.rows,
         terminal.cell_width(),
         terminal.cell_height(),
-    );
+    ) {
+        warn!("could not resize PTY for tab {}: {error}", tab.id.0);
+        return;
+    }
     terminal.queue_resize_report();
     crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+}
+
+pub(super) fn retry_tab_pty_size(tab: &Tab) {
+    let mut terminal = tab.terminal.lock();
+    let viewport = terminal.viewport();
+    if !tab.pty.is_current_size(
+        viewport.cols,
+        viewport.rows,
+        terminal.cell_width(),
+        terminal.cell_height(),
+    ) {
+        finish_tab_resize(tab, &mut terminal);
+    }
 }
 
 pub(super) fn apply_tab_settings(

@@ -50,7 +50,7 @@ use crate::session::SessionRoute;
 
 /// Messages addressed to one window on the event loop thread.
 pub(crate) enum WindowMessage {
-    OpenWindow(Option<PathBuf>),
+    OpenWindow(crate::session::SessionLaunch),
     MoveTab(TabId, TabDestination),
     DropTab(TabId, (f64, f64)),
     PickTabDestination(TabId),
@@ -156,6 +156,7 @@ pub(crate) struct PendingLocalPaste {
     pub(crate) requested_at: Instant,
     pub(crate) destination: LocalPasteDestination,
     pub(crate) editor_actions: Vec<DeferredEditorAction>,
+    pub(crate) search_keys: Vec<(Key, ModifiersState)>,
 }
 
 pub(crate) enum DeferredEditorAction {
@@ -195,6 +196,12 @@ pub(crate) struct Tab {
     pub(crate) pty: Pty,
     pub(crate) window_sync_epoch: u64,
     pub(crate) route: Arc<SessionRoute>,
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        crate::perf_ctrl_c::forget_tab(self.id);
+    }
 }
 
 pub(crate) struct InputEndpoint {
@@ -415,7 +422,7 @@ pub(crate) struct InputRuntime {
 pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
     pub(crate) overflowed: bool,
-    pub(crate) directory: Option<PathBuf>,
+    pub(crate) launch: crate::session::SessionLaunch,
 }
 
 pub(crate) enum NewTabEvent {
@@ -424,7 +431,7 @@ pub(crate) enum NewTabEvent {
         ModifiersState,
         terminal41::KittyKeys,
     ),
-    Open(Option<PathBuf>),
+    Open(crate::session::SessionLaunch),
 }
 
 impl NewTabInput {
@@ -490,6 +497,8 @@ pub(crate) struct KeyboardRuntime {
 pub(crate) enum LocalKeyOwner {
     Modal(ModalInput),
     Find(TabId),
+    Editor(TabId),
+    Terminal(TabId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

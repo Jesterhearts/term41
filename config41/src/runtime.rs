@@ -217,6 +217,7 @@ fn watch_config_events(
     let scripts_dir = config_path.with_file_name("scripts");
     paths.refresh(&mut watcher, config_path, current.lock().as_ref());
     let mut pending_config = false;
+    let mut pending_path_change = false;
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
     loop {
@@ -234,7 +235,9 @@ fn watch_config_events(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let changed = match std::mem::take(&mut pending_config) {
+                let reload_needed =
+                    std::mem::take(&mut pending_config) | std::mem::take(&mut pending_path_change);
+                let changed = match reload_needed {
                     true => match reload_from(current, config_path) {
                         Ok(()) => {
                             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
@@ -288,7 +291,7 @@ fn watch_config_events(
             });
         if touches_target_parent || completion_parent_changed {
             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
-            pending_config = true;
+            pending_path_change = true;
             deadline = Some(Instant::now() + DEBOUNCE);
         }
         let touches_script = event.paths.iter().any(|path| {

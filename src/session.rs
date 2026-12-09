@@ -39,6 +39,12 @@ use crate::window_host::WindowMessage;
 
 pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionLaunch {
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) environment: Option<LaunchEnvironment>,
+}
+
 pub(crate) fn next_tab_id() -> TabId {
     static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(0);
     TabId(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed))
@@ -241,13 +247,16 @@ pub(crate) fn spawn_session(
                 if std::mem::take(&mut effects.text_area_changed) {
                     // Read under the same lock as window-driven resizes so an
                     // older VT update cannot overwrite newer PTY dimensions.
-                    let terminal = resize_terminal.lock();
-                    resize_pty(
+                    let mut terminal = resize_terminal.lock();
+                    match resize_pty(
                         terminal.viewport().cols,
                         terminal.viewport().rows,
                         terminal.cell_width(),
                         terminal.cell_height(),
-                    );
+                    ) {
+                        Ok(()) => terminal.queue_resize_report(),
+                        Err(error) => warn!("could not resize PTY for tab {}: {error}", id.0),
+                    }
                 }
                 let requests = TerminalEffects {
                     clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
@@ -272,6 +281,7 @@ pub(crate) fn spawn_session(
                 }
             }),
             Box::new(move |end| {
+                crate::perf_ctrl_c::forget_tab(id);
                 finish_recording.finish_session(RecordingEnd::from(end));
                 drain_route.output_drained.store(true, Ordering::Release);
                 unpark_thread_if_started(&drain_route.view.lock().renderer);
