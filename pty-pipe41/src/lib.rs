@@ -60,6 +60,7 @@ impl Drop for ChildWatcherLifetime {
     }
 }
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 
 /// Read half of a PTY connection. Owns the cueue ring-buffer consumer and the
 /// coalesce flag shared with the pump thread. Lives on the terminal thread so
@@ -127,6 +128,29 @@ impl PtyReader {
             _ => return,
         };
         self.pump_thread.unpark();
+    }
+
+    /// Stop accepting new PTY reads and consume the ring and any staged chunk.
+    /// The pump gets a short deadline to finish writing its staged chunk.
+    pub fn drain_buffered(
+        &mut self,
+        mut consume: impl FnMut(&[u8]),
+    ) {
+        self.stop_reading();
+        let deadline = Instant::now() + STAGED_OUTPUT_WAIT;
+        let mut buf = [0; MAX_READ_CHUNK];
+        loop {
+            self.clear_pending();
+            let ended = self.output_ended();
+            let read = self.read(&mut buf);
+            if read != 0 {
+                consume(&buf[..read]);
+            } else if ended || Instant::now() >= deadline {
+                break;
+            } else {
+                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
     }
 
     /// Release the coalesce flag so the reader thread is free to unpark us
@@ -1267,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn full_pump_flushes_its_staged_chunk_after_the_drain_deadline() {
+    fn closing_a_full_pump_drains_its_staged_chunk() {
         struct ObservedReads(mpsc::Sender<()>);
 
         impl Read for ObservedReads {
@@ -1290,16 +1314,18 @@ mod tests {
         let pump_stop = stop_pump.clone();
         let output = Arc::new(parking_lot::Mutex::new(PumpOutput::Reading));
         let pump_output = output.clone();
+        let consumer = thread::current();
         let pump = thread::spawn(move || {
             pump_reader(
                 Instant::now(),
                 Box::new(ObservedReads(started_tx)),
                 read_tx,
-                Arc::new(OnceLock::new()),
+                Arc::new(OnceLock::from(consumer.clone())),
                 pump_pending_read,
                 pump_stop,
                 &pump_output,
             );
+            consumer.unpark();
             done_tx.send(()).unwrap();
         });
         let mut reader = PtyReader {
@@ -1320,21 +1346,11 @@ mod tests {
             assert!(Instant::now() < deadline, "pump did not stage its read");
             thread::yield_now();
         }
-        reader.stop_reading();
-        assert!(!reader.output_ended());
-        let mut buf = [0; MAX_READ_CHUNK];
         let mut bytes = 0;
-        loop {
-            let ended = reader.output_ended();
-            let count = reader.read(&mut buf);
-            assert!(buf[..count].iter().all(|&byte| byte == b'x'));
-            bytes += count;
-            if ended && count == 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "pump did not finish draining");
-            thread::yield_now();
-        }
+        reader.drain_buffered(|chunk| {
+            assert!(chunk.iter().all(|&byte| byte == b'x'));
+            bytes += chunk.len();
+        });
         assert_eq!(bytes, MAX_BUFFER + MAX_READ_CHUNK);
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
         done_rx.recv_timeout(TEST_TIMEOUT).unwrap();

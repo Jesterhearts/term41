@@ -84,7 +84,8 @@ impl TerminalThread {
     }
 
     /// Also report once when PTY output has been processed, with a flag
-    /// indicating whether the post-exit drain timed out.
+    /// indicating whether the post-exit drain timed out. Dropping the handle
+    /// or a worker failure does not invoke this callback.
     pub fn spawn_with_drain(
         &self,
         name: String,
@@ -111,6 +112,7 @@ impl TerminalThread {
     }
 
     /// Start the worker and report the reason PTY output ended after draining.
+    /// Dropping the handle or a worker failure does not invoke this callback.
     pub fn spawn_with_output_end(
         &self,
         name: String,

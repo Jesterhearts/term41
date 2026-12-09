@@ -150,14 +150,7 @@ pub(crate) fn run_terminal_thread(
     if let Some(notify) = output_drained.take() {
         // Stop accepting new PTY reads. Save buffered bytes without parsing
         // more terminal actions for a tab that is already gone.
-        pty_reader.stop_reading();
-        loop {
-            let read = pty_reader.read(&mut buf);
-            if read == 0 {
-                break;
-            }
-            tee_read(&buf[..read]);
-        }
+        pty_reader.drain_buffered(tee_read);
         notify(TerminalOutputEnd::Closed);
     }
 }
