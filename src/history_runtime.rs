@@ -246,7 +246,9 @@ mod tests {
                         ));
                         failures_left -= 1;
                         if failures_left == 0 {
-                            drop(lock.take());
+                            // A concurrent PTY fork can hold a copy of this
+                            // descriptor until it execs.
+                            lock.take().unwrap().unlock().unwrap();
                         }
                     }
                     result
