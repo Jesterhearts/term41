@@ -411,7 +411,7 @@ gutter = true
 status_line = "indicator" # "off" or "indicator"
 
 vsync = "auto"
-# power_preference = "LowPower"
+# power_preference = "low-power"
 
 # background_image = "/path/to/wallpaper.png"
 # background_opacity = 0.3

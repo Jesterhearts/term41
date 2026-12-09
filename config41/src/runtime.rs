@@ -263,14 +263,12 @@ fn watch_config_events(
         );
         let touches_target_parent = path_tree_changed
             && event.paths.iter().any(|path| {
-                paths
-                    .config_target
-                    .as_ref()
-                    .is_some_and(|file| file != path && file.starts_with(path))
+                paths.config_links.contains(path)
+                    || paths
+                        .config_target
+                        .as_ref()
+                        .is_some_and(|file| file != path && file.starts_with(path))
             });
-        if touches_link || touches_target_parent {
-            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
-        }
         let touches_config = touches_link
             || touches_target_parent
             || paths
@@ -293,10 +291,11 @@ fn watch_config_events(
             pending_config = true;
             deadline = Some(Instant::now() + DEBOUNCE);
         }
-        let touches_script = event
-            .paths
-            .iter()
-            .any(|path| path.starts_with(&scripts_dir));
+        let touches_script = event.paths.iter().any(|path| {
+            path == &scripts_dir
+                || (path.parent() == Some(scripts_dir.as_path())
+                    && path.extension().is_some_and(|ext| ext == "lua"))
+        });
         let link = touches_link
             && config_path
                 .symlink_metadata()
@@ -318,7 +317,14 @@ fn watch_config_events(
             }
         }
         if touches_script
-            && (write_complete(event.kind, false) || matches!(event.kind, EventKind::Remove(_)))
+            && (write_complete(event.kind, false)
+                || matches!(
+                    event.kind,
+                    EventKind::Remove(_)
+                        | EventKind::Modify(notify::event::ModifyKind::Name(
+                            notify::event::RenameMode::From
+                        ))
+                ))
         {
             pending_scripts = true;
             deadline = Some(Instant::now() + DEBOUNCE);
@@ -347,8 +353,37 @@ fn write_complete(
 #[derive(Default)]
 struct WatchPaths {
     config_target: Option<PathBuf>,
+    config_links: BTreeSet<PathBuf>,
     completions: BTreeSet<PathBuf>,
     external_dirs: BTreeSet<PathBuf>,
+}
+
+fn collect_link_paths(
+    path: &Path,
+    links: &mut BTreeSet<PathBuf>,
+) {
+    for component in path.ancestors() {
+        let (Some(parent), Some(name)) = (component.parent(), component.file_name()) else {
+            continue;
+        };
+        let Ok(parent) = parent.canonicalize() else {
+            continue;
+        };
+        let entry = parent.join(name);
+        match entry.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => {
+                if links.insert(entry.clone())
+                    && let Ok(target) = entry.read_link()
+                {
+                    collect_link_paths(&parent.join(target), links);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                links.insert(entry);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn watched_file_target(path: &Path) -> Option<PathBuf> {
@@ -372,6 +407,8 @@ impl WatchPaths {
         current: Option<&Config>,
     ) {
         self.config_target = watched_file_target(config_path);
+        self.config_links.clear();
+        collect_link_paths(config_path, &mut self.config_links);
         let files = current.map_or(&[][..], |config| {
             config.command_editor.completion_files.as_slice()
         });
@@ -397,6 +434,7 @@ impl WatchPaths {
             .completions
             .iter()
             .chain(self.config_target.iter())
+            .chain(&self.config_links)
             .filter_map(|path| path.parent())
             .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
             .filter_map(|dir| dir.canonicalize().ok())

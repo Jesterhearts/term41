@@ -110,7 +110,10 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
         .completion_files
         .unwrap_or_default()
         .into_iter()
-        .map(expand_path)
+        .map(|path| {
+            let path = expand_path(path);
+            std::path::absolute(&path).unwrap_or(path)
+        })
         .collect::<Vec<_>>();
     let command_completions = load_command_completion_files(&completion_files);
     CommandEditorConfig {
