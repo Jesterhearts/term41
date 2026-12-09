@@ -350,8 +350,8 @@ fn store_command_once(
         // history listing and deletion. Reinsert globally for same-ms ties.
         let time = submitted_at_sql.max(previous_time);
         tx.execute(
-            "UPDATE commands_by_cwd SET submitted_millis = ?1 WHERE id = ?2",
-            params![time, id],
+            "UPDATE commands_by_cwd SET submitted_millis = ?1, display_cwd = ?2 WHERE id = ?3",
+            params![time, cwd.display, id],
         )?;
         tx.execute(
             "DELETE FROM commands_global WHERE cwd_key = ?1 AND command = ?2 AND submitted_millis \
@@ -1180,6 +1180,38 @@ mod tests {
         assert_eq!(stored_commands(&entries), ["second", "first"]);
         assert_eq!(entries[0].cwd, root.join("b"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletion_list_keeps_the_latest_directory_spelling_after_global_trimming() {
+        let root = temp_root("latest_directory_spelling");
+        let cwd = root.join("real");
+        let alias = root.join("alias");
+        fs::create_dir_all(&cwd).unwrap();
+        std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        store_at(&store, "pwd", cwd.clone(), 1);
+        store_at(&store, "pwd", alias.clone(), 2);
+        assert_eq!(all_commands(&store).unwrap()[0].cwd, alias);
+        let newer = root.join("newer");
+        fs::create_dir(&newer).unwrap();
+        store_with_retention(
+            &store,
+            "newer",
+            newer,
+            3,
+            HistoryRetention {
+                max_global_entries: 1,
+                ..HistoryRetention::default()
+            },
+        );
+        let entries = all_commands(&store).unwrap();
+        let entry = entries.iter().find(|entry| entry.command == "pwd").unwrap();
+        assert_eq!(entry.cwd, alias);
+        delete_entries(&store, std::slice::from_ref(&entry.key)).unwrap();
+        assert_eq!(stored_commands(&all_commands(&store).unwrap()), ["newer"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
