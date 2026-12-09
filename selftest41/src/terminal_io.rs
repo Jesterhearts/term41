@@ -5,6 +5,8 @@ use std::io::Write;
 use std::ops::Range;
 #[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -123,11 +125,8 @@ impl TerminalSession {
         write!(out, "\x1b[c")?;
         out.flush()?;
         let deadline = Instant::now() + Duration::from_millis(250);
-        #[cfg(unix)]
-        let reply = read_da1_from_stdin(deadline, &mut self.pending_input)?;
-        #[cfg(not(unix))]
-        let reply = read_da1_from_events(deadline, &mut self.pending_input)?;
-        Ok(reply.unwrap_or_else(capabilities::fallback_report))
+        let reply = read_terminal_reply(&Reply::Da1, deadline, &mut self.pending_input)?;
+        Ok(capabilities::parse_da1_reply(&reply).unwrap_or_else(capabilities::fallback_report))
     }
 
     pub fn run_demo(
@@ -179,7 +178,11 @@ impl TerminalSession {
             } else {
                 let pending = &mut self.pending_input;
                 let mut read_reply = |request: &[u8], timeout| {
-                    read_terminal_reply(request, Instant::now() + timeout, pending)
+                    read_terminal_reply(
+                        &Reply::for_request(request)?,
+                        Instant::now() + timeout,
+                        pending,
+                    )
                 };
                 demo::run_demo(
                     out,
@@ -275,40 +278,6 @@ impl TerminalSession {
 }
 
 #[cfg(unix)]
-fn read_da1_from_stdin(
-    deadline: Instant,
-    pending: &mut VecDeque<Event>,
-) -> io::Result<Option<CapabilityReport>> {
-    let stdin = io::stdin().lock();
-    let fd = stdin.as_fd();
-    let mut bytes = Vec::new();
-    let mut report = None;
-    while Instant::now() < deadline && bytes.len() < 4096 {
-        let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
-        if rustix::event::poll(&mut fds, Some(&timeout)).map_err(io::Error::other)? == 0 {
-            break;
-        }
-        // Leave input following the reply in the TTY's queue for crossterm.
-        let mut byte = [0];
-        if rustix::io::read(fd, &mut byte).map_err(io::Error::other)? == 0 {
-            break;
-        }
-        bytes.push(byte[0]);
-        if byte[0] == b'c'
-            && let Some(range) = capabilities::da1_reply_range(&bytes)
-        {
-            report = capabilities::parse_da1_reply(&bytes[range.clone()]);
-            bytes.truncate(range.start);
-            break;
-        }
-    }
-    retain_probe_keys(&bytes, pending);
-    Ok(report)
-}
-
-#[cfg(unix)]
 fn retain_probe_keys(
     bytes: &[u8],
     pending: &mut VecDeque<Event>,
@@ -386,8 +355,12 @@ fn probe_sequence_event(
     let key = match (final_byte, first) {
         (b'A', _) => KeyCode::Up,
         (b'B', _) => KeyCode::Down,
+        (b'C', _) => KeyCode::Right,
+        (b'D', _) => KeyCode::Left,
         (b'H', _) | (b'~', "1" | "7") => KeyCode::Home,
         (b'F', _) | (b'~', "4" | "8") => KeyCode::End,
+        (b'~', "5") => KeyCode::PageUp,
+        (b'~', "6") => KeyCode::PageDown,
         (b'M', "") => KeyCode::Enter,
         (b'u', codepoint) => KeyCode::Char(char::from_u32(codepoint.parse().ok()?)?),
         _ => return None,
@@ -437,40 +410,6 @@ fn probe_keeps_menu_navigation_and_mouse_input_before_the_reply() {
     assert!(
         matches!(events.pop_front(), Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::ScrollUp && mouse.column == 2 && mouse.row == 1)
     );
-}
-
-#[cfg(not(unix))]
-fn read_da1_from_events(
-    deadline: Instant,
-    pending: &mut VecDeque<Event>,
-) -> io::Result<Option<CapabilityReport>> {
-    let mut bytes = Vec::new();
-    let mut input = Vec::new();
-    let mut reply = None;
-    while Instant::now() < deadline && input.len() < 4096 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !event::poll(remaining)? {
-            break;
-        }
-        let event = event::read()?;
-        let start = bytes.len();
-        collect_reply_bytes(&mut bytes, &event);
-        input.push((start..bytes.len(), event));
-        if let Some(range) = capabilities::da1_reply_range(&bytes) {
-            reply = Some(range);
-            break;
-        }
-    }
-    for (range, event) in input {
-        if range.is_empty()
-            || reply
-                .as_ref()
-                .is_none_or(|reply| range.end <= reply.start || range.start >= reply.end)
-        {
-            pending.push_back(event);
-        }
-    }
-    Ok(reply.and_then(|range| capabilities::parse_da1_reply(&bytes[range])))
 }
 
 #[cfg(unix)]
@@ -548,11 +487,8 @@ impl Reply {
         &self,
         bytes: &[u8],
     ) -> Option<Range<usize>> {
-        if matches!(self, Self::Da1) {
-            return capabilities::da1_reply_range(bytes);
-        }
         let (introducer, c1) = match self {
-            Self::Da1 => unreachable!(),
+            Self::Da1 => return capabilities::da1_reply_range(bytes),
             Self::Csi { .. } => (b"\x1b[", 0x9b),
             Self::Dcs(_) => (b"\x1bP", 0x90),
             Self::Osc52 => (b"\x1b]", 0x9d),
@@ -571,6 +507,19 @@ impl Reply {
             }
         }
         None
+    }
+
+    #[cfg(unix)]
+    fn could_end_at(
+        &self,
+        byte: u8,
+    ) -> bool {
+        match self {
+            Self::Da1 => byte == b'c',
+            Self::Csi { suffix, .. } => suffix.last() == Some(&byte),
+            Self::Dcs(_) => matches!(byte, b'\\' | 0x9c),
+            Self::Osc52 => matches!(byte, b'\\' | 0x9c | 0x07),
+        }
     }
 
     fn payload_len(
@@ -630,13 +579,21 @@ fn terminal_replies_leave_unrelated_keys_outside_the_matched_range() {
 
 #[cfg(unix)]
 fn read_terminal_reply(
-    request: &[u8],
+    reply: &Reply,
     deadline: Instant,
     pending: &mut VecDeque<Event>,
 ) -> io::Result<Vec<u8>> {
-    let reply = Reply::for_request(request)?;
     let stdin = io::stdin().lock();
-    let fd = stdin.as_fd();
+    read_terminal_reply_from_fd(stdin.as_fd(), reply, deadline, pending)
+}
+
+#[cfg(unix)]
+fn read_terminal_reply_from_fd(
+    fd: BorrowedFd<'_>,
+    reply: &Reply,
+    deadline: Instant,
+    pending: &mut VecDeque<Event>,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while Instant::now() < deadline && bytes.len() < 64 * 1024 {
         let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
@@ -645,15 +602,17 @@ fn read_terminal_reply(
         if rustix::event::poll(&mut fds, Some(&timeout)).map_err(io::Error::other)? == 0 {
             break;
         }
-        let mut chunk = [0; 256];
-        let len = rustix::io::read(fd, &mut chunk).map_err(io::Error::other)?;
-        if len == 0 {
+        // Leave input after the reply in the TTY, including partial key
+        // sequences.
+        let mut byte = [0];
+        if rustix::io::read(fd, &mut byte).map_err(io::Error::other)? == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..len]);
-        if let Some(range) = reply.range(&bytes) {
+        bytes.push(byte[0]);
+        if reply.could_end_at(byte[0])
+            && let Some(range) = reply.range(&bytes)
+        {
             retain_probe_keys(&bytes[..range.start], pending);
-            retain_probe_keys(&bytes[range.end..], pending);
             return Ok(bytes[range].to_vec());
         }
     }
@@ -661,13 +620,40 @@ fn read_terminal_reply(
     Ok(Vec::new())
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn reading_a_complete_reply_leaves_following_keys_in_the_input_stream() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let (mut output, mut input) = UnixStream::pair().unwrap();
+    let after = b"\x1b[D";
+    output.write_all(b"q\x1b[6;11R").unwrap();
+    output.write_all(after).unwrap();
+    let mut pending = VecDeque::new();
+    let reply = read_terminal_reply_from_fd(
+        input.as_fd(),
+        &Reply::for_request(b"\x1b[6n").unwrap(),
+        Instant::now() + Duration::from_secs(1),
+        &mut pending,
+    )
+    .unwrap();
+    assert_eq!(reply, b"\x1b[6;11R");
+    assert_eq!(pending, [Event::Key(KeyCode::Char('q').into())]);
+    let mut remaining = [0; 3];
+    input
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    input.read_exact(&mut remaining).unwrap();
+    assert_eq!(&remaining, after);
+}
+
 #[cfg(not(unix))]
 fn read_terminal_reply(
-    request: &[u8],
+    reply: &Reply,
     deadline: Instant,
     pending: &mut VecDeque<Event>,
 ) -> io::Result<Vec<u8>> {
-    let reply = Reply::for_request(request)?;
     let mut bytes = Vec::new();
     let mut input = Vec::new();
     let mut range = None;
