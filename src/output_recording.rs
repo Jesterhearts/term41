@@ -11,6 +11,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use time::OffsetDateTime;
@@ -25,6 +27,7 @@ const MAX_RECORDINGS: usize = 64;
 static NEXT_RECORDING: AtomicU64 = AtomicU64::new(0);
 static PENDING_RECORDINGS: AtomicUsize = AtomicUsize::new(0);
 const RECORDING_QUEUE_CHUNKS: usize = 16;
+const QUOTA_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
@@ -227,7 +230,7 @@ impl RecorderControl {
             .read(true)
             .write(true)
             .open(parent.join(".quota.lock"))?;
-        quota_lock.lock()?;
+        lock_recording_quota(&quota_lock, QUOTA_LOCK_TIMEOUT)?;
         let quota = RecordingQuota {
             lock: quota_lock,
             directory: parent.to_owned(),
@@ -353,10 +356,38 @@ fn write_recording(
     }
 }
 
+fn lock_recording_quota(
+    lock: &File,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "recording quota is busy",
+                    ));
+                }
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+        }
+    }
+}
+
 fn prune_recordings(
     directory: &Path,
     starting: &Path,
 ) -> io::Result<()> {
+    let staging = directory.join(".evicting");
+    let committed = directory.join(".evicted");
+    restore_recordings(&staging, directory)?;
+    remove_evicted_recordings(&committed)?;
+
     let mut total = MAX_RECORDING_BYTES as u64;
     let mut count = 1;
     let mut reserved = total;
@@ -392,12 +423,56 @@ fn prune_recordings(
             "active recordings exhaust the recording quota",
         ));
     }
+    if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
+        return Ok(());
+    }
     completed.sort_unstable();
+    std::fs::create_dir(&staging)?;
+    let reservation = stage_evictions(completed, total, count, &staging)
+        .and_then(|()| std::fs::rename(&staging, &committed));
+    if let Err(error) = reservation {
+        restore_recordings(&staging, directory).map_err(|restore| {
+            io::Error::other(format!(
+                "{error}; restoring {}: {restore}",
+                staging.display()
+            ))
+        })?;
+        return Err(error);
+    }
+
+    // Once the reservation is committed the new recording can run. Retry
+    // cleanup under the quota lock before admitting another recording.
+    if let Err(error) = remove_evicted_recordings(&committed) {
+        warn!(
+            "could not clean up evicted recordings {}: {error}",
+            committed.display()
+        );
+    }
+    Ok(())
+}
+
+fn stage_evictions(
+    completed: Vec<(std::time::SystemTime, PathBuf, u64)>,
+    mut total: u64,
+    mut count: usize,
+    staging: &Path,
+) -> io::Result<()> {
     for (_, path, size) in completed {
         if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
-            break;
+            return Ok(());
         }
-        match std::fs::remove_file(&path) {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        // Windows can rename a read-only file but cannot remove it.
+        if cfg!(windows)
+            && path
+                .metadata()
+                .is_ok_and(|metadata| metadata.permissions().readonly())
+        {
+            continue;
+        }
+        match std::fs::rename(&path, staging.join(name)) {
             Ok(()) => {
                 total -= size;
                 count -= 1;
@@ -406,7 +481,10 @@ fn prune_recordings(
                 total -= size;
                 count -= 1;
             }
-            Err(error) => warn!("could not remove recording {}: {error}", path.display()),
+            Err(error) => warn!(
+                "could not stage recording {} for removal: {error}",
+                path.display()
+            ),
         }
     }
     if total > MAX_RECORDINGS_BYTES || count > MAX_RECORDINGS {
@@ -415,6 +493,40 @@ fn prune_recordings(
         ));
     }
     Ok(())
+}
+
+fn remove_evicted_recordings(directory: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn restore_recordings(
+    staging: &Path,
+    directory: &Path,
+) -> io::Result<()> {
+    let entries = match staging.read_dir() {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let original = directory.join(entry.file_name());
+        match original.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    original.display().to_string(),
+                ));
+            }
+        }
+        std::fs::rename(entry.path(), original)?;
+    }
+    std::fs::remove_dir(staging)
 }
 
 fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
@@ -456,6 +568,61 @@ mod tests {
     use super::*;
 
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn preparing_a_recording_times_out_while_the_quota_has_another_owner() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-lock-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let prepared = RecorderControl::prepare(directory.join("held.rec")).unwrap();
+        let destination = directory.join("blocked.rec");
+        let Err(error) = RecorderControl::prepare(destination.clone()) else {
+            panic!("preparation acquired a held lock");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!destination.exists());
+        prepared.cancel_and_wait();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn incomplete_eviction_restores_a_completed_recording() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-rollback-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let destination = directory.join("new.rec");
+        let prepared = RecorderControl::prepare(destination.clone()).unwrap();
+        let old = directory.join("old.rec");
+        std::fs::write(&old, b"keep").unwrap();
+        let protected = directory.join("protected.rec");
+        let file = File::create_new(&protected).unwrap();
+        file.set_len(MAX_RECORDINGS_BYTES).unwrap();
+        let original_permissions = file.metadata().unwrap().permissions();
+        let mut read_only = original_permissions.clone();
+        read_only.set_readonly(true);
+        file.set_permissions(read_only).unwrap();
+        drop(file);
+
+        let recorder = RecorderControl::new();
+        let (finished, result) = mpsc::channel();
+        recorder
+            .start(prepared, move |result| finished.send(result).unwrap())
+            .unwrap();
+        assert!(matches!(
+            result.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::StartFailed(_)
+        ));
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(old).unwrap(), b"keep");
+        assert_eq!(protected.metadata().unwrap().len(), MAX_RECORDINGS_BYTES);
+        std::fs::set_permissions(protected, original_permissions).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     fn recording_with_writer(
         writer: impl Write + Send + 'static
