@@ -479,6 +479,14 @@ inline_graphics_decoded_bytes = 65536
     }
 
     #[test]
+    fn documented_low_power_preference_selects_the_low_power_adapter() {
+        assert_eq!(
+            parse(r#"power_preference = "low-power""#).power_preference,
+            PowerPreference::LowPower
+        );
+    }
+
+    #[test]
     fn script_permissions_parse_under_security() {
         let cfg = parse(
             r#"

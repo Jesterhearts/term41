@@ -261,12 +261,17 @@ fn shape_with_font_fallback(
     let mut preferred_shapes = HashMap::new();
     let mut partial = BTreeMap::new();
     for pass in 0..2 {
-        let candidates = if pass == 0 {
-            (0..=final_font_index).map(|idx| (idx, None)).collect()
-        } else {
+        let preferred_fonts = (pass == 0)
+            .then_some(0..=final_font_index)
+            .into_iter()
+            .flatten()
+            .map(|index| (index, None));
+        let fallback_fonts = if pass == 1 {
             fallback_font_order(inputs.family_variants, final_font_index)
+        } else {
+            Vec::new()
         };
-        for (font_idx, styled_family) in candidates {
+        for (font_idx, styled_family) in preferred_fonts.chain(fallback_fonts) {
             if pass == 0
                 && !font_is_useful_for_preferred_pass(
                     font_idx,
@@ -721,6 +726,64 @@ mod tests {
         assert!(is_orphaned_emoji_component('\u{1F3FB}'));
         assert!(!is_orphaned_emoji_component('7'));
         assert!(!is_orphaned_emoji_component('A'));
+    }
+
+    #[test]
+    fn fallback_family_tries_bold_before_regular() {
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let regular = Arc::new(LazyFontFace::new(
+            fontdb::Source::Binary(Arc::new(crate::FAIRFAX_HD)),
+            0,
+            false,
+            false,
+            false,
+            false,
+        ));
+        let bold = Arc::new(LazyFontFace::new(
+            fontdb::Source::Binary(Arc::new(crate::FAIRFAX_HD)),
+            0,
+            false,
+            false,
+            true,
+            false,
+        ));
+        let absent = Arc::new(LazyFontFace::new(
+            fontdb::Source::Binary(Arc::new(Vec::<u8>::new())),
+            0,
+            false,
+            false,
+            false,
+            false,
+        ));
+        let family = |regular, bold| FamilyVariants {
+            regular,
+            bold,
+            italic: None,
+            bold_italic: None,
+        };
+        let cells = [SmolStr::new("A")];
+        let mut glyphs = Vec::new();
+        shape_with_font_fallback(
+            &mut fonts,
+            ShapeFallbackInputs {
+                cells: &cells,
+                row_text: "A",
+                col_map: &[0],
+                font_faces: &[absent, regular, bold],
+                family_variants: &[family(0, None), family(1, Some(2))],
+                preferred: &[Some(0)],
+                wants_color: &[false],
+                wants_nerd_symbol: &[false],
+                attrs: &[CellAttrs::BOLD],
+                foregrounds: None,
+            },
+            ShapeFallbackState {
+                has_glyph: &mut [false],
+                result: &mut glyphs,
+            },
+        );
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].font_index, 2);
     }
 
     #[test]

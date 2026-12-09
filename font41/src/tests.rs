@@ -253,6 +253,9 @@ fn color_preference_uses_emoji_presentation_property() {
     assert!(cluster_prefers_color("😀"));
     assert!(!cluster_prefers_color("♻"));
     assert!(cluster_prefers_color("♻\u{FE0F}"));
+    assert!(cluster_prefers_color("\u{231A}"));
+    assert!(!cluster_prefers_color("\u{231A}\u{FE0E}"));
+    assert!(cluster_prefers_color("\u{231A}\u{FE0F}"));
 }
 
 #[test]

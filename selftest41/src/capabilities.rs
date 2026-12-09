@@ -279,14 +279,18 @@ mod tests {
 
     #[test]
     fn parses_seven_bit_da1_reply() {
-        let report = parse_da1_reply(b"\x1b[?64;7;21;22;28;29c").unwrap();
+        let raw = b"\x1b[?64;7;21;22;28;29c";
+        let report = parse_da1_reply(raw).unwrap();
+        assert_eq!(report.raw_reply.as_deref(), Some(raw.as_slice()));
         assert_eq!(report.level, Some(64));
         assert_eq!(report.features, vec![7, 21, 22, 28, 29]);
     }
 
     #[test]
     fn parses_eight_bit_da1_reply() {
-        let report = parse_da1_reply(b"\x9b?63;7;21;22;28;29;32c").unwrap();
+        let raw = b"\x9b?63;7;21;22;28;29;32c";
+        let report = parse_da1_reply(raw).unwrap();
+        assert_eq!(report.raw_reply.as_deref(), Some(raw.as_slice()));
         assert_eq!(report.level, Some(63));
         assert_eq!(report.features, vec![7, 21, 22, 28, 29, 32]);
     }

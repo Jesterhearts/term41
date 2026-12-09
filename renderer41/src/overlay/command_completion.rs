@@ -161,5 +161,14 @@ mod tests {
         assert_eq!(selected.color, style.text);
         assert!(!highlight.is_empty());
         assert!(highlight.iter().all(|span| span.color == style.highlight));
+
+        snap.viewport_rows = 1;
+        snap.cursor = Some((0, 3));
+        let short_popup = command_completion(&snap, &editor, &layout, &style);
+        let Some(CompletionPaint::Label { label, .. }) = short_popup.last() else {
+            panic!("expected the selected candidate");
+        };
+        assert_eq!(label.cells.concat(), "ne\u{2026}");
+        assert_eq!(label.color, style.text);
     }
 }

@@ -908,6 +908,19 @@ fn palette_color(
         .unwrap_or([0, 0, 0, 0xFF])
 }
 
+#[test]
+fn foreground_changes_only_the_foreground_palette_index() {
+    let entries = vec![[10, 20, 30, 255]];
+    for foreground in [[25, 125, 225, 255], [225, 125, 25, 255]] {
+        let palette = ColrPalette {
+            entries: entries.clone(),
+            foreground,
+        };
+        assert_eq!(palette_color(&palette, 0xFFFF), foreground);
+        assert_eq!(palette_color(&palette, 0), entries[0]);
+    }
+}
+
 fn apply_alpha(
     mut rgba: [u8; 4],
     multiplier: f32,
