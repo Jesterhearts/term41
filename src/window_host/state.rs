@@ -187,10 +187,10 @@ pub(crate) struct Tab {
     pub(crate) id: TabId,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
+    /// Signal the terminal thread to stop before dropping the PTY.
+    pub(crate) terminal_thread: Arc<TerminalThread>,
     pub(crate) pty: Pty,
     pub(crate) window_sync_epoch: u64,
-    /// Kept alive for its Drop impl which signals the thread to stop.
-    pub(crate) terminal_thread: Arc<TerminalThread>,
     pub(crate) route: Arc<SessionRoute>,
 }
 

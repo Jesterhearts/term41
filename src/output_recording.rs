@@ -63,8 +63,25 @@ pub(crate) enum RecordingEnd {
     WriterBehind,
     DrainTimeout,
     PtyReadFailed,
+    TerminalClosed,
+    TerminalWorkerFailed,
     StartFailed(io::Error),
     Io(io::Error),
+}
+
+impl From<terminal41::TerminalOutputEnd> for RecordingEnd {
+    fn from(end: terminal41::TerminalOutputEnd) -> Self {
+        use pty_pipe41::PtyOutputEnd;
+        use terminal41::TerminalOutputEnd;
+
+        match end {
+            TerminalOutputEnd::Pty(PtyOutputEnd::Eof) => Self::Complete,
+            TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout) => Self::DrainTimeout,
+            TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed) => Self::PtyReadFailed,
+            TerminalOutputEnd::Closed => Self::TerminalClosed,
+            TerminalOutputEnd::WorkerFailed => Self::TerminalWorkerFailed,
+        }
+    }
 }
 
 pub(crate) struct RecordingResult {
@@ -240,7 +257,7 @@ impl RecorderControl {
             ));
         }
         let (sender, receiver) = mpsc::sync_channel(RECORDING_QUEUE_CHUNKS);
-        let end = Arc::new(Mutex::new(RecordingEnd::Complete));
+        let end = Arc::new(Mutex::new(RecordingEnd::TerminalWorkerFailed));
         let control = Arc::downgrade(&self.state);
         let job = RecordingJob {
             receiver,
@@ -548,6 +565,88 @@ mod tests {
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::SizeLimit
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_terminal_saves_buffered_output_and_reports_partial_output() {
+        let expected = vec![b'x'; pty_pipe41::MAX_READ_CHUNK + 8];
+        use terminal41::test_support::TestTerm;
+
+        let worker = terminal41::TerminalThread::new();
+        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(
+                [
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("head -c {} /dev/zero | tr '\\000' x", expected.len()).into(),
+                ]
+                .into(),
+            ),
+            None,
+            false,
+            None,
+            worker.thread_handle.clone(),
+            |_, _| {},
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while !reader.output_ended() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PTY output did not reach the buffer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (writing, wait_for_write) = mpsc::sync_channel(0);
+        let (allow_write, writer_gate) = mpsc::channel();
+        let (recorder, completed) = recording_with_writer(BlockedWriter {
+            started: writing,
+            release: writer_gate,
+            bytes: bytes.clone(),
+        });
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let (captured, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(Some(resume));
+        let tee = recorder.clone();
+        worker
+            .spawn_with_shutdown(
+                "recording-close-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |chunk| {
+                    tee.write_chunk(chunk);
+                    if let Some(resume) = resume.lock().take() {
+                        captured.send(()).unwrap();
+                        resume.recv_timeout(TIMEOUT).unwrap();
+                    }
+                }),
+                Box::new(|_| {}),
+                Box::new(move |end| recorder.finish_session(end.into())),
+            )
+            .unwrap();
+        wait.recv_timeout(TIMEOUT).unwrap();
+        wait_for_write.recv_timeout(TIMEOUT).unwrap();
+        drop(worker);
+        release.send(()).unwrap();
+        allow_write.send(()).unwrap();
+        let result = completed.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(result.end, RecordingEnd::TerminalClosed));
+        assert_eq!(*bytes.lock(), expected);
+        assert!(
+            crate::window_host::recording_result_message(&result).contains("Partial recording")
+        );
     }
 
     #[cfg(unix)]

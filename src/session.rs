@@ -210,6 +210,7 @@ pub(crate) fn spawn_session(
 
     let record_output = recorder.clone();
     let finish_recording = recorder.clone();
+    let start_failure = recorder.clone();
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
     let resize_terminal = terminal.clone();
@@ -223,7 +224,7 @@ pub(crate) fn spawn_session(
         let worker = worker
             .upgrade()
             .ok_or_else(|| std::io::Error::other("terminal session was closed"))?;
-        worker.spawn_with_output_end(
+        let result = worker.spawn_with_shutdown(
             format!("terminal-{}", id.0),
             worker_terminal,
             pty_reader,
@@ -270,15 +271,15 @@ pub(crate) fn spawn_session(
                 }
             }),
             Box::new(move |end| {
-                finish_recording.finish_session(match end {
-                    pty_pipe41::PtyOutputEnd::DrainTimeout => RecordingEnd::DrainTimeout,
-                    pty_pipe41::PtyOutputEnd::ReadFailed => RecordingEnd::PtyReadFailed,
-                    pty_pipe41::PtyOutputEnd::Eof => RecordingEnd::Complete,
-                });
+                finish_recording.finish_session(RecordingEnd::from(end));
                 drain_route.output_drained.store(true, Ordering::Release);
                 unpark_thread_if_started(&drain_route.view.lock().renderer);
             }),
-        )
+        );
+        if result.is_err() {
+            start_failure.finish_session(RecordingEnd::TerminalWorkerFailed);
+        }
+        result
     });
 
     Ok(Session {

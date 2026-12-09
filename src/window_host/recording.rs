@@ -150,6 +150,12 @@ pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
         RecordingEnd::PtyReadFailed => {
             format!("PTY output read failed. Partial recording: {path}.")
         }
+        RecordingEnd::TerminalClosed => {
+            format!("Terminal was closed. Partial recording: {path}.")
+        }
+        RecordingEnd::TerminalWorkerFailed => {
+            format!("Terminal worker stopped unexpectedly. Partial recording: {path}.")
+        }
         RecordingEnd::StartFailed(error) => format!("Could not start output recording: {error}"),
         RecordingEnd::Io(error) => {
             format!("Recording I/O failed: {error}. Partial recording: {path}.")

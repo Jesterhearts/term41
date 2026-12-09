@@ -6,13 +6,13 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use pty_pipe41::MAX_READ_CHUNK;
-use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
 
 use crate::SYNCHRONIZED_UPDATE_TIMEOUT;
 use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
+use crate::TerminalOutputEnd;
 use crate::TerminalProcessor;
 use crate::processing::BatchBudget;
 use crate::processing::TerminalAccess;
@@ -30,17 +30,16 @@ pub(crate) fn run_terminal_thread(
     snapshot_ready: &(dyn Fn() + Send + Sync),
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-    output_drained: Box<dyn FnOnce(PtyOutputEnd) + Send>,
+    output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
 ) {
     let consumer_started = std::time::Instant::now();
     let mut processor = TerminalProcessor::new();
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = 0;
     let mut offset = 0;
-    let mut output_drained = Some(output_drained);
     let mut drain_requested = false;
 
-    loop {
+    while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
         let mut hit_budget = false;
         let mut drained = None;
@@ -49,7 +48,7 @@ pub(crate) fn run_terminal_thread(
             start: std::time::Instant::now(),
             remaining_repeats: 4096,
         };
-        loop {
+        while !stop.load(Ordering::Acquire) {
             if offset == read && !processor.has_pending_work() {
                 if output_drained.is_some()
                     && !drain_requested
@@ -91,6 +90,10 @@ pub(crate) fn run_terminal_thread(
             }
         }
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
         if !batch_effects.is_empty() {
             deliver_effects(batch_effects);
         }
@@ -120,7 +123,7 @@ pub(crate) fn run_terminal_thread(
         if let Some(end) = drained
             && let Some(notify) = output_drained.take()
         {
-            notify(end);
+            notify(TerminalOutputEnd::Pty(end));
         }
 
         if stop.load(Ordering::Acquire) {
@@ -143,9 +146,19 @@ pub(crate) fn run_terminal_thread(
         } else {
             std::thread::park();
         }
-        if stop.load(Ordering::Acquire) {
-            break;
+    }
+    if let Some(notify) = output_drained.take() {
+        // Stop accepting new PTY reads. Save buffered bytes without parsing
+        // more terminal actions for a tab that is already gone.
+        pty_reader.stop_reading();
+        loop {
+            let read = pty_reader.read(&mut buf);
+            if read == 0 {
+                break;
+            }
+            tee_read(&buf[..read]);
         }
+        notify(TerminalOutputEnd::Closed);
     }
 }
 
@@ -216,6 +229,51 @@ mod tests {
     fn terminal_batch_budget_trips_on_time_limit() {
         let start = std::time::Instant::now() - super::TERMINAL_BATCH_TIME_BUDGET;
         assert!(super::terminal_batch_budget_exhausted(start));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_failure_reports_an_incomplete_output_end() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let worker = crate::TerminalThread::new();
+        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(["/bin/sh", "-c", "printf output"].map(Into::into).into()),
+            None,
+            false,
+            None,
+            worker.thread_handle.clone(),
+            |_, _| {},
+        )
+        .unwrap();
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (done, end) = mpsc::channel();
+        worker
+            .spawn_with_shutdown(
+                "terminal-failure-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(|_| panic!("output consumer failed")),
+                Box::new(|_| {}),
+                Box::new(move |end| done.send(end).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            end.recv_timeout(Duration::from_secs(5)).unwrap(),
+            crate::TerminalOutputEnd::WorkerFailed
+        );
+        assert!(worker.has_failed());
     }
 
     #[cfg(unix)]

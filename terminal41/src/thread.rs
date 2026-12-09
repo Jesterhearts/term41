@@ -26,6 +26,13 @@ pub struct TerminalThread {
     pub thread_handle: Arc<OnceLock<Thread>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalOutputEnd {
+    Pty(PtyOutputEnd),
+    Closed,
+    WorkerFailed,
+}
+
 impl Default for TerminalThread {
     fn default() -> Self {
         Self::new()
@@ -99,8 +106,7 @@ impl TerminalThread {
         }
     }
 
-    /// Start the worker, reporting startup errors and the reason PTY output
-    /// ended.
+    /// Start the worker and report the reason PTY output ended after draining.
     pub fn spawn_with_output_end(
         &self,
         name: String,
@@ -111,6 +117,35 @@ impl TerminalThread {
         tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
         output_drained: Box<dyn FnOnce(PtyOutputEnd) + Send>,
+    ) -> std::io::Result<()> {
+        self.spawn_with_shutdown(
+            name,
+            terminal,
+            pty_reader,
+            snapshot_publisher,
+            snapshot_ready,
+            tee_read,
+            deliver_effects,
+            Box::new(move |end| {
+                if let TerminalOutputEnd::Pty(end) = end {
+                    output_drained(end);
+                }
+            }),
+        )
+    }
+
+    /// Report PTY output completion, explicit closure, or worker failure.
+    /// Startup errors are returned to the caller rather than reported here.
+    pub fn spawn_with_shutdown(
+        &self,
+        name: String,
+        terminal: Arc<Mutex<Terminal>>,
+        pty_reader: PtyReader,
+        snapshot_publisher: TermSnapshotPublisher,
+        snapshot_ready: Box<dyn Fn() + Send + Sync>,
+        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
+        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
+        output_drained: Box<dyn FnOnce(TerminalOutputEnd) + Send>,
     ) -> std::io::Result<()> {
         if self.thread_handle.get().is_some() {
             return Err(std::io::Error::other("terminal thread already running"));
@@ -126,6 +161,7 @@ impl TerminalThread {
                 handle_
                     .set(thread::current())
                     .expect("set terminal thread handle");
+                let mut output_drained = Some(output_drained);
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     runtime::run_terminal_thread(
                         terminal,
@@ -135,12 +171,15 @@ impl TerminalThread {
                         &*snapshot_ready,
                         tee_read,
                         deliver_effects,
-                        output_drained,
+                        &mut output_drained,
                     );
                 }));
                 if result.is_err() {
                     failed.store(true, Ordering::Release);
                     error!(target: "term41::user_notification", "{name} stopped after an unexpected failure");
+                    if let Some(notify) = output_drained.take() {
+                        let _ = catch_unwind(AssertUnwindSafe(|| notify(TerminalOutputEnd::WorkerFailed)));
+                    }
                     let _ = catch_unwind(AssertUnwindSafe(snapshot_ready));
                 }
             });
