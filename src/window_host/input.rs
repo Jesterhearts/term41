@@ -632,6 +632,24 @@ pub(crate) fn report_terminal_focus(
     emit_host_input(target, HostInput::FocusChanged { focused }, false);
 }
 
+fn search_query_key(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<SearchAction<'_>> {
+    if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) {
+        return None;
+    }
+    Some(match key {
+        Key::Named(NamedKey::Escape) => SearchAction::Close,
+        Key::Named(NamedKey::Backspace) => SearchAction::Backspace,
+        Key::Named(NamedKey::Enter) if modifiers.shift_key() => SearchAction::Previous,
+        Key::Named(NamedKey::Enter) => SearchAction::Next,
+        Key::Named(NamedKey::Space) => SearchAction::Append(" "),
+        Key::Character(s) => SearchAction::Append(s),
+        _ => return None,
+    })
+}
+
 fn handle_search_key(
     terminal: &mut terminal41::Terminal,
     key: &Key,
@@ -640,19 +658,9 @@ fn handle_search_key(
     if !search_active(&terminal.search) {
         return false;
     }
-    if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) {
-        return true;
+    if let Some(action) = search_query_key(key, modifiers) {
+        terminal.update_search(action);
     }
-    let action = match key {
-        Key::Named(NamedKey::Escape) => SearchAction::Close,
-        Key::Named(NamedKey::Backspace) => SearchAction::Backspace,
-        Key::Named(NamedKey::Enter) if modifiers.shift_key() => SearchAction::Previous,
-        Key::Named(NamedKey::Enter) => SearchAction::Next,
-        Key::Named(NamedKey::Space) => SearchAction::Append(" "),
-        Key::Character(s) => SearchAction::Append(s),
-        _ => return true,
-    };
-    terminal.update_search(action);
     true
 }
 
@@ -1456,9 +1464,12 @@ fn handle_key_press(
         }
         return;
     }
-    // A configured shortcut still belongs to the application while Find is
-    // open. Unbound keys stay with Find and never reach the PTY.
-    let active_tab_id = if binding.is_some() && find_tab.is_some() {
+    // Find owns query editing and navigation keys. Other configured
+    // shortcuts belong to the app, and unbound keys never reach the PTY.
+    let active_tab_id = if binding.is_some()
+        && find_tab.is_some()
+        && search_query_key(local_key, modifiers).is_none()
+    {
         find_tab
     } else {
         route_local_input(host, local_key, InputSource::Keyboard)
@@ -2579,6 +2590,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn find_dispatches_application_shortcuts_without_editing_the_query() {
+        use config41::keybindings::Keybinding;
+        use config41::keybindings::KeybindingConfig;
+        use config41::keybindings::Keybindings;
+
         let (mut host, _) = super::super::tests::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
@@ -2595,7 +2610,7 @@ mod tests {
         {
             let mut state = host.render.input_state.lock();
             state.tab_order = vec![tab, other];
-            state.keybindings = config41::keybindings::Keybindings::defaults();
+            state.keybindings = Keybindings::defaults();
         }
 
         for (key, physical, modifiers) in [
@@ -2627,6 +2642,26 @@ mod tests {
             .terminal
             .lock()
             .update_search(SearchAction::Open);
+        host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
+            Keybinding::from_config_entry(KeybindingConfig {
+                keys: "t".into(),
+                action: Action::CloseActiveTab,
+            })
+            .unwrap(),
+        ]);
+        host.keyboard.modifiers = ModifiersState::empty();
+        let key = Key::Character("t".into());
+        handle_key_press(
+            &mut host,
+            key.clone(),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::KeyT),
+            false,
+            key,
+            None,
+        );
+        assert!(actions.try_recv().is_err());
+        host.render.input_state.lock().keybindings = Keybindings::defaults();
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let key = Key::Character("T".into());
         handle_key_press(
@@ -2643,16 +2678,18 @@ mod tests {
             Ok(RenderEvent::SpawnNewTab { .. })
         ));
         assert!(actions.try_recv().is_err());
-        for id in [tab, other] {
-            assert!(
-                host.input.endpoints[&id]
-                    .terminal
-                    .lock()
-                    .search
-                    .query
-                    .is_empty()
-            );
-        }
+        assert!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .search
+                .query
+                .is_empty()
+        );
+        assert_eq!(
+            host.input.endpoints[&other].terminal.lock().search.query,
+            "t"
+        );
     }
 
     #[test]

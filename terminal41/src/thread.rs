@@ -26,10 +26,14 @@ pub struct TerminalThread {
     pub thread_handle: Arc<OnceLock<Thread>>,
 }
 
+/// How the terminal worker stopped delivering PTY output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalOutputEnd {
+    /// The worker consumed the remaining buffered output from the PTY reader.
     Pty(PtyOutputEnd),
+    /// The terminal thread handle was dropped before normal output completion.
     Closed,
+    /// The worker failed before it could finish delivering output.
     WorkerFailed,
 }
 
