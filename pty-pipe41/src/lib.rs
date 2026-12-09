@@ -1027,7 +1027,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn removed_working_directory_is_rejected_before_spawn() {
+    fn invalid_working_directory_is_rejected_before_spawn() {
         let cwd =
             std::env::temp_dir().join(format!("term41-removed-pty-cwd-{}", std::process::id()));
         std::fs::create_dir(&cwd).unwrap();
@@ -1035,25 +1035,31 @@ mod tests {
         std::fs::remove_dir(&cwd).unwrap();
         let environment = [
             ("HOME".into(), std::env::temp_dir().into_os_string()),
-            ("SHELL".into(), "/bin/sh".into()),
+            ("SHELL".into(), "/bin/bash".into()),
         ];
-        for command in [None, Some(vec!["/bin/pwd".into()])] {
-            let result = Pty::spawn(
-                1_u64,
-                80,
-                24,
-                8,
-                16,
-                None,
-                command,
-                Some(&environment),
-                false,
-                Some(cwd.clone()),
-                Arc::default(),
-                |_, _| {},
-            );
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
+        for expected in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+            if expected == io::ErrorKind::NotADirectory {
+                std::fs::File::create_new(&cwd).unwrap();
+            }
+            for command in [None, Some(vec!["/bin/pwd".into()])] {
+                let result = Pty::spawn(
+                    1_u64,
+                    80,
+                    24,
+                    8,
+                    16,
+                    None,
+                    command,
+                    Some(&environment),
+                    true,
+                    Some(cwd.clone()),
+                    Arc::default(),
+                    |_, _| {},
+                );
+                assert!(matches!(result, Err(error) if error.kind() == expected));
+            }
         }
+        std::fs::remove_file(cwd).unwrap();
     }
 
     #[test]
@@ -1232,9 +1238,12 @@ mod tests {
         assert!(hooks.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn child_exit_calls_watcher_callback_with_tab_id() {
+        #[cfg(unix)]
+        let command = ["/bin/sh", "-c", "exit 0"];
+        #[cfg(windows)]
+        let command = ["cmd.exe", "/C", "exit 0"];
         let (exit_tx, exit_rx) = mpsc::channel();
         let (_pty, _writer, _reader) = Pty::spawn(
             42u64,
@@ -1243,7 +1252,7 @@ mod tests {
             8,
             16,
             None,
-            Some(["/bin/sh", "-c", "exit 0"].map(OsString::from).into()),
+            Some(command.map(OsString::from).into()),
             None,
             false,
             None,

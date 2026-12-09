@@ -491,6 +491,36 @@ mod tests {
     use super::Clipboard;
     use super::ClipboardKind;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_helper_timeout_kills_and_reaps_the_child() {
+        use std::process::Command;
+        use std::time::Duration;
+        use std::time::Instant;
+        use std::time::SystemTime;
+
+        let stamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let pid_file =
+            std::env::temp_dir().join(format!("clip41-timeout-{}-{stamp}", std::process::id()));
+        std::fs::File::create_new(&pid_file).unwrap();
+        let started = Instant::now();
+        let result = super::bounded_clipboard_output(
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$$\" > \"$1\"; exec sleep 30",
+                    "clipboard-helper",
+                ])
+                .arg(&pid_file),
+        );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        std::fs::remove_file(pid_file).unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let pid: u32 = pid.parse().unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
     #[test]
     fn default_handles_share_one_backend() {
         let opener = std::thread::spawn(Clipboard::new);

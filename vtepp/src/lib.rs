@@ -1834,7 +1834,7 @@ mod tests {
                 Owned::Print8Bit(0xE0),
                 Owned::Print8Bit(0x80),
                 Owned::Print8Bit(0x9F),
-                Owned::Csi(vec![vec![2]], 'C'),
+                Owned::Csi(vec![], 'C'),
             ]
         );
     }

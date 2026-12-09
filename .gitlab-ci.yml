@@ -25,10 +25,40 @@ graphics-and-clipboard:
   stage: test
   before_script:
     - apt-get update
-    - apt-get install -y --no-install-recommends libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
+    - apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
   script:
-    - WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored
+    - WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored --nocapture
+    - WGPU_BACKEND=gl cargo test --locked -p renderer-hw41 --no-default-features -- --ignored --nocapture
     - xvfb-run -a cargo test --locked -p term41 --test worker_processes clipboard_worker_answers_ping_and_exits_on_input_close -- --ignored
+
+wayland-clipboard:
+  stage: test
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends libxkbcommon-dev sway
+  script:
+    - sh scripts/test_wayland_clipboard.sh
+
+# Native shell runners need Rust on PATH and the platform's native C toolchain.
+windows:
+  stage: test
+  tags: [windows]
+  inherit:
+    default: false
+  script:
+    - cargo check --locked -p term41 --all-targets
+    - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
+    - cargo test --locked -p term41 --no-default-features --test worker_processes
+
+macos:
+  stage: test
+  tags: [macos]
+  inherit:
+    default: false
+  script:
+    - cargo check --locked -p term41 --all-targets
+    - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
+    - cargo test --locked -p term41 --no-default-features --test worker_processes
 
 powershell:
   stage: test
