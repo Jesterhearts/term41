@@ -1158,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_motion_stops_at_margins_only_when_started_inside() {
+    fn relative_cursor_motion_cannot_cross_the_margin_it_moves_toward() {
         use crate::test_support::TestTerm;
 
         let mut term = TestTerm::new_80x24();
@@ -1167,7 +1167,11 @@ mod tests {
             (b"\x1b[6;1H\x1b[20A".as_slice(), 3),
             (b"\x1b[6;1H\x1b[20B", 8),
             (b"\x1b[2;1H\x1b[20A", 0),
+            (b"\x1b[2;1H\x1b[20B", 8),
+            (b"\x1b[20;1H\x1b[20A", 3),
             (b"\x1b[20;1H\x1b[20B", 23),
+            (b"\x1b[2;1H", 1),
+            (b"\x1b[20;1H", 19),
         ] {
             term.process(motion);
             assert_eq!(term.cursor_row(), row);

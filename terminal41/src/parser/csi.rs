@@ -557,9 +557,7 @@ fn apply_main_csi(
         }
         MainCsiAction::CursorUp { count } => {
             let n = count.max(1) as u32;
-            let top = if screen.origin_mode
-                || (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
-            {
+            let top = if screen.origin_mode || screen.cursor.row >= screen.scroll_top {
                 screen.scroll_top
             } else {
                 0
@@ -569,9 +567,7 @@ fn apply_main_csi(
         }
         MainCsiAction::CursorDown { count } => {
             let n = count.max(1) as u32;
-            let bottom = if screen.origin_mode
-                || (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
-            {
+            let bottom = if screen.origin_mode || screen.cursor.row <= screen.scroll_bottom {
                 screen.scroll_bottom
             } else {
                 viewport.rows - 1
