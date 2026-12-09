@@ -175,8 +175,17 @@ fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
     host.input.endpoints.insert(original, endpoint);
     host.input.active_tab = Some(original);
     super::events::open_input_tab(&mut host, None);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
     super::events::select_input_tab(&mut host, original);
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.text == "Queued input canceled when switching tabs")
+    );
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
     assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");

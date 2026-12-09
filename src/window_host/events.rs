@@ -801,7 +801,14 @@ pub(crate) fn select_input_tab(
     if host.input.active_tab == Some(tab_id) && host.input.pending_tab_changes == 0 {
         return;
     }
-    host.input.new_tab_input = None;
+    if host
+        .input
+        .new_tab_input
+        .take()
+        .is_some_and(|input| input.overflowed || !input.events.is_empty())
+    {
+        show_toast(host, "Queued input canceled when switching tabs");
+    }
     if host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
         host.keyboard.ime_owner = Some(ImeOwner::Canceled);
     }

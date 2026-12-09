@@ -122,6 +122,13 @@ pub(crate) fn request_window_size_for_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
+    if host
+        .window
+        .as_ref()
+        .is_some_and(|window| window.is_maximized() || window.fullscreen().is_some())
+    {
+        return;
+    }
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
         return;
     };

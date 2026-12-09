@@ -640,6 +640,9 @@ fn handle_search_key(
     if !search_active(&terminal.search) {
         return false;
     }
+    if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) {
+        return true;
+    }
     let action = match key {
         Key::Named(NamedKey::Escape) => SearchAction::Close,
         Key::Named(NamedKey::Backspace) => SearchAction::Backspace,
@@ -1453,7 +1456,14 @@ fn handle_key_press(
         }
         return;
     }
-    let Some(active_tab_id) = route_local_input(host, local_key, InputSource::Keyboard) else {
+    // A configured shortcut still belongs to the application while Find is
+    // open. Unbound keys stay with Find and never reach the PTY.
+    let active_tab_id = if binding.is_some() && find_tab.is_some() {
+        find_tab
+    } else {
+        route_local_input(host, local_key, InputSource::Keyboard)
+    };
+    let Some(active_tab_id) = active_tab_id else {
         return;
     };
     if let Some(action) = binding {
@@ -2564,6 +2574,85 @@ mod tests {
         assert!(handle_search_key(&mut term, &key, modifiers));
         assert_eq!(term.search.query, "\u{65e5}\u{672c}");
         assert!(term.take_pending_output().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_dispatches_application_shortcuts_without_editing_the_query() {
+        let (mut host, _) = super::super::tests::headless_host();
+        let (send, actions) = mpsc::channel();
+        host.render.event_tx = send;
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.update_search(SearchAction::Open);
+        let (endpoint, _pty, _reader) = super::super::tests::test_pty(tab, term.inner, "exec cat");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let other = TabId(2);
+        let (endpoint, _other_pty, _other_reader) =
+            super::super::tests::test_pty(other, TestTerm::new_80x24().inner, "exec cat");
+        host.input.endpoints.insert(other, endpoint);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab, other];
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+        }
+
+        for (key, physical, modifiers) in [
+            (
+                Key::Character("x".into()),
+                KeyCode::KeyX,
+                ModifiersState::ALT,
+            ),
+            (
+                Key::Named(NamedKey::PageDown),
+                KeyCode::PageDown,
+                ModifiersState::CONTROL,
+            ),
+        ] {
+            host.keyboard.modifiers = modifiers;
+            handle_key_press(
+                &mut host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(physical),
+                false,
+                key,
+                None,
+            );
+        }
+        assert!(matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id)) if id == other));
+        assert_eq!(host.input.active_tab, Some(other));
+        host.input.endpoints[&other]
+            .terminal
+            .lock()
+            .update_search(SearchAction::Open);
+        host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let key = Key::Character("T".into());
+        handle_key_press(
+            &mut host,
+            key.clone(),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::KeyT),
+            false,
+            key,
+            None,
+        );
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::SpawnNewTab { .. })
+        ));
+        assert!(actions.try_recv().is_err());
+        for id in [tab, other] {
+            assert!(
+                host.input.endpoints[&id]
+                    .terminal
+                    .lock()
+                    .search
+                    .query
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
