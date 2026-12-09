@@ -50,4 +50,7 @@ WAYLAND_DEBUG=client cargo test --locked -p term41 --no-default-features \
     cat "$work/clipboard.log" >&2
     exit 1
 }
-grep -E 'wl_registry.*\.bind\(.*"zwlr_data_control_manager_v1"' "$work/clipboard.log"
+if ! grep -E 'wl_registry.*\.bind\(.*"zwlr_data_control_manager_v1"' "$work/clipboard.log"; then
+    cat "$work/clipboard.log" >&2
+    exit 1
+fi
