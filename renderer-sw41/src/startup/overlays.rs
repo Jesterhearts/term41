@@ -143,6 +143,44 @@ impl OverlayPainter<'_> {
 }
 
 #[cfg(test)]
+#[test]
+fn software_toast_paints_the_truncated_wide_path() {
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let mut glyph_cache = HashMap::new();
+    let (width, height) = (56, 120);
+    let layout = FrameLayout {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        baseline: 12.0,
+        gutter_px: 0.0,
+        tab_bar_h: 24.0,
+        block_y_offset: 0.0,
+    };
+    let mut paint = |text| {
+        let mut buffer = vec![0; width * height];
+        OverlayPainter {
+            font_system: &mut fonts,
+            glyph_cache: &mut glyph_cache,
+            buffer: &mut buffer,
+            width,
+            height,
+        }
+        .paint_top(
+            &Overlays {
+                toast: Some(renderer41::Toast { text }),
+                ..Default::default()
+            },
+            &layout,
+            &ColorPalette::default(),
+        );
+        buffer
+    };
+    let pixels = paint(format!("/{}.rec", "\u{754c}".repeat(24)));
+    assert!(pixels.iter().any(|&pixel| pixel != 0));
+    assert_eq!(pixels, paint("/\u{754c}\u{2026}".to_owned()));
+}
+
+#[cfg(test)]
 mod tests {
     use renderer41::PermissionChoice;
     use renderer41::PermissionModal;

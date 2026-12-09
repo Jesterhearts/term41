@@ -241,6 +241,57 @@ fn preedit_grapheme_range(
 #[cfg(test)]
 mod tests {
     use super::preedit_grapheme_range;
+    use super::*;
+
+    #[test]
+    fn cards_fit_wide_paths_and_hints_in_a_narrow_surface() {
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+        };
+        let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
+        let path = format!("/{}.rec", "\u{754c}\u{1f600}".repeat(30));
+        let size = (100.0, 180.0);
+        let overlays = [
+            toast(&crate::Toast { text: path.clone() }, &layout, &style, size),
+            recording_popup(
+                &crate::RecordingPopup {
+                    lines: vec![path.clone()],
+                },
+                &layout,
+                &style,
+                size,
+            ),
+            history_confirmation_modal(
+                &crate::HistoryConfirmationModal {
+                    title: path.clone(),
+                    message: path,
+                },
+                &layout,
+                &style,
+                size,
+            ),
+        ];
+        for overlay in overlays {
+            let label = &overlay.labels[0];
+            assert!(
+                label.cells.iter().any(|cell| cell.is_empty()),
+                "wide cell continuation"
+            );
+            assert!(
+                label.cells.iter().any(|cell| cell == "\u{2026}"),
+                "visible truncation marker"
+            );
+            for label in overlay.labels {
+                let right = label.x + label.cells.len() as f32 * layout.cell_w;
+                assert!(label.x >= 0.0 && right <= size.0, "label outside surface");
+            }
+        }
+    }
 
     #[test]
     fn preedit_range_uses_visible_grapheme_positions() {

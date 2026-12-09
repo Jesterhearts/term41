@@ -28,7 +28,9 @@ pub(super) fn render_overlay_label(
     fg: &mut FgGeometry,
 ) {
     render_label_cells(
-        renderer,
+        &mut renderer.glyph_atlas,
+        &renderer.device,
+        &renderer.queue,
         font_system,
         &label.cells,
         label.x,
@@ -62,7 +64,9 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
         })
         .collect();
     render_label_cells(
-        renderer,
+        &mut renderer.glyph_atlas,
+        &renderer.device,
+        &renderer.queue,
         font_system,
         &cells,
         x,
@@ -76,7 +80,9 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
 }
 
 fn render_label_cells(
-    renderer: &mut Renderer,
+    glyph_atlas: &mut GlyphAtlas,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     font_system: &mut FontSystem,
     cells: &[SmolStr],
     x: f32,
@@ -91,9 +97,9 @@ fn render_label_cells(
     let shaped = font_system.shape_row(cells, &attrs);
 
     for sg in &shaped {
-        let slot = match renderer.glyph_atlas.ensure_cached(
-            &renderer.device,
-            &renderer.queue,
+        let slot = match glyph_atlas.ensure_cached(
+            device,
+            queue,
             font_system,
             sg.font_index,
             sg.glyph_id,
@@ -116,6 +122,56 @@ fn render_label_cells(
 
         super::super::geometry::push_label_quad(fg, slot, gx, gy, color);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn gpu_toast_shapes_the_truncated_wide_path() {
+    let (device, queue) = crate::graphics_device();
+    let mut atlas = GlyphAtlas::new(&device);
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    atlas.begin_frame(fonts.font_generation(), &Default::default());
+    let layout = FrameLayout {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        baseline: 12.0,
+        gutter_px: 0.0,
+        tab_bar_h: 24.0,
+        block_y_offset: 0.0,
+    };
+    let style = CardStyle::new(&ColorPalette::default(), layout.cell_h);
+    let mut shape = |text| {
+        let overlay =
+            renderer41::overlay::toast(&renderer41::Toast { text }, &layout, &style, (56.0, 120.0));
+        let label = &overlay.labels[0];
+        let mut geometry = FgGeometry::default();
+        render_label_cells(
+            &mut atlas,
+            &device,
+            &queue,
+            &mut fonts,
+            &label.cells,
+            label.x,
+            label.y,
+            layout.baseline,
+            layout.cell_w,
+            pack_color(&label.color, 255),
+            label.round_y_up,
+            &mut geometry,
+        );
+        geometry
+            .batches
+            .into_iter()
+            .flat_map(|batch| batch.vertices)
+            .map(|vertex| vertex.pos)
+            .collect::<Vec<_>>()
+    };
+    let vertices = shape(format!("/{}.rec", "\u{754c}".repeat(24)));
+    assert!(!vertices.is_empty());
+    assert_eq!(vertices, shape("/\u{754c}\u{2026}".to_owned()));
+    queue.submit([]);
+    atlas.end_frame();
 }
 
 pub(super) fn push_card(
