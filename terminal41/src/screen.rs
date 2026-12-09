@@ -17,6 +17,9 @@ use crate::image::PlacedImage;
 use crate::image::clear_in_range;
 use crate::image::restore_image_positions;
 use crate::image::track_image_positions;
+use crate::metadata::TerminalMetadata;
+use crate::metadata::restore_command_meta_positions;
+use crate::metadata::track_command_meta_positions;
 use crate::mode;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
@@ -27,11 +30,6 @@ use crate::screen::row::LineAttr;
 use crate::screen::row::Row;
 
 pub(super) const MIN_MAIN_ROWS: u32 = 1;
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ResizeScreenOutcome {
-    pub prepended_rows: u64,
-}
 
 #[derive(Debug)]
 pub struct CommandBlock {
@@ -1376,7 +1374,8 @@ pub(super) fn resize_screen(
     old_rows: u32,
     new_cols: u32,
     new_rows: u32,
-) -> ResizeScreenOutcome {
+    metadata: Option<&mut TerminalMetadata>,
+) {
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
     grid::sized::erase_outside_size(&mut screen.grid, usize::MAX, new_rows);
@@ -1396,7 +1395,7 @@ pub(super) fn resize_screen(
     if page_memory_active(screen) {
         resize_page_grid(screen, old_cols, new_cols, new_rows);
     } else {
-        resize_scrolling_grid(screen, old_cols, old_rows, new_cols, new_rows);
+        resize_scrolling_grid(screen, old_cols, old_rows, new_cols, new_rows, metadata);
     }
 
     screen.scroll_top = 0;
@@ -1408,7 +1407,6 @@ pub(super) fn resize_screen(
     for (col, stop) in screen.tab_stops.iter_mut().enumerate().skip(first_new_col) {
         *stop = col.is_multiple_of(8);
     }
-    ResizeScreenOutcome::default()
 }
 
 fn resize_page_grid(
@@ -1447,6 +1445,7 @@ fn resize_scrolling_grid(
     old_rows: u32,
     new_cols: u32,
     new_rows: u32,
+    metadata: Option<&mut TerminalMetadata>,
 ) {
     let grid = &mut screen.grid;
     let cursor = &mut screen.cursor;
@@ -1471,17 +1470,6 @@ fn resize_scrolling_grid(
         .map(|image| image.row)
         .max();
     let last_used_row = last_image_row.unwrap_or(0).max(last_cursor_row);
-    while grid.rows.len() > last_used_row + 1 {
-        if grid
-            .rows
-            .back()
-            .is_some_and(|r| r.content_len() == 0 && r.sized_text.is_empty())
-        {
-            grid.rows.pop_back();
-        } else {
-            break;
-        }
-    }
     let max_rows = new_rows as usize + grid.scrollback_limit as usize;
     let mut positions = vec![grid::ReflowPosition {
         row: cursor_abs,
@@ -1494,9 +1482,32 @@ fn resize_scrolling_grid(
         });
     }
     let popped_before = grid.total_popped;
+    let tracked = if new_cols != old_cols {
+        metadata
+            .as_deref()
+            .map(|metadata| track_command_meta_positions(metadata, grid, &mut positions))
+    } else {
+        None
+    };
+    let last_tracked = positions
+        .iter()
+        .map(|position| position.row)
+        .max()
+        .unwrap_or(0);
+    while grid.rows.len() > last_used_row.max(last_tracked) + 1 {
+        if grid
+            .rows
+            .back()
+            .is_some_and(|r| r.content_len() == 0 && r.sized_text.is_empty())
+        {
+            grid.rows.pop_back();
+        } else {
+            break;
+        }
+    }
 
     if new_cols != old_cols {
-        let cursor_count = positions.len();
+        let image_positions_start = positions.len();
         let ids = track_image_positions(images, &mut positions);
         grid::reflow_rows(grid, new_cols, &mut positions, max_rows);
 
@@ -1504,7 +1515,16 @@ fn resize_scrolling_grid(
             grid.pop_front_row();
         }
         let popped = grid.total_popped - popped_before;
-        restore_image_positions(grid, ids, &positions[cursor_count..], popped, images);
+        restore_image_positions(
+            grid,
+            ids,
+            &positions[image_positions_start..],
+            popped,
+            images,
+        );
+        if let (Some(metadata), Some(tracked)) = (metadata, tracked) {
+            restore_command_meta_positions(metadata, tracked, &positions, grid, popped_before);
+        }
     } else {
         while grid.rows.len() > max_rows {
             grid.pop_front_row();

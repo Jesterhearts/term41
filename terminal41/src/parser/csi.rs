@@ -1005,6 +1005,7 @@ pub(crate) fn csi_apply(
         protocol,
         saved_modes,
         view_hidden,
+        metadata,
         ..
     } = state;
     let crate::control::ScreenBuffers {
@@ -1081,8 +1082,18 @@ pub(crate) fn csi_apply(
                         };
                         let old_cols = viewport.cols;
                         let rows = viewport.rows;
-                        for s in [&mut *screen, &mut *stash] {
-                            screen::resize_screen(s, old_cols, rows, new_cols, rows);
+                        for (s, primary) in [
+                            (&mut *screen, !*on_alt_screen),
+                            (&mut *stash, *on_alt_screen),
+                        ] {
+                            screen::resize_screen(
+                                s,
+                                old_cols,
+                                rows,
+                                new_cols,
+                                rows,
+                                primary.then_some(&mut *metadata),
+                            );
                         }
                         viewport.cols = new_cols;
                         *pending_resize = Some((new_cols, rows + screen::status_line_rows(screen)));
@@ -1294,9 +1305,19 @@ pub(crate) fn csi_apply(
             };
             let old_cols = viewport.cols;
             let total_rows = viewport.rows + screen::status_line_rows(screen);
-            for screen in [&mut *screen, &mut *stash] {
+            for (screen, primary) in [
+                (&mut *screen, !*on_alt_screen),
+                (&mut *stash, *on_alt_screen),
+            ] {
                 let rows = total_rows.saturating_sub(screen::status_line_rows(screen));
-                screen::resize_screen(screen, old_cols, rows, cols, rows);
+                screen::resize_screen(
+                    screen,
+                    old_cols,
+                    rows,
+                    cols,
+                    rows,
+                    primary.then_some(&mut *metadata),
+                );
                 if screen::page_memory_active(screen) {
                     let page_rows = screen::page_rows(screen).unwrap_or(rows);
                     screen::resize_page_memory(screen, &Viewport { rows, cols, top: 0 }, page_rows);
@@ -1508,7 +1529,7 @@ pub(crate) fn csi_apply(
                 for screen in [&mut *screen, &mut *stash] {
                     let old_rows = old_total_rows.saturating_sub(screen::status_line_rows(screen));
                     let new_rows = screen::fit_status_line(screen, new_total_rows);
-                    screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows);
+                    screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows, None);
                 }
                 viewport.rows = rows;
                 *pending_resize = Some((viewport.cols, rows + screen::status_line_rows(screen)));
@@ -1528,7 +1549,15 @@ pub(crate) fn csi_apply(
                 } else if rows != viewport.rows {
                     let cols = viewport.cols;
                     let total_rows = rows + screen::configured_status_line_rows(screen);
-                    crate::lifecycle_ops::resize(screen, stash, viewport, cols, total_rows);
+                    crate::lifecycle_ops::resize(
+                        screen,
+                        stash,
+                        viewport,
+                        cols,
+                        total_rows,
+                        metadata,
+                        *on_alt_screen,
+                    );
                     *pending_resize = Some((cols, total_rows));
                 }
             }

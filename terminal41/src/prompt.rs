@@ -1587,6 +1587,56 @@ mod tests {
     }
 
     #[test]
+    fn fallback_command_text_and_duration_follow_width_reflow() {
+        let mut term = TestTerm::new(20, 8, 100, 16, 8);
+        term.process(b"\x1b[2;1H\x1b]133;A\x07prompt: \x1b]133;B\x07abc\r\n\x1b]133;C\x07result\x1b]133;D;0\x07");
+        // Fill the line above the prompt after the prompt has started its
+        // block.
+        term.process(b"\x1b7\x1b[1;1H1234567890\x1b8");
+        let old_prompt = term.metadata.current_prompt_row.unwrap();
+        let duration =
+            super::command_duration_at(old_prompt, &term.metadata.command_metas).unwrap();
+        let command_row = selection::absolute_row_to_local(&term.active, old_prompt).unwrap();
+        term.active.grid.rows[command_row].command_start_col = None;
+
+        term.resize(7, 8);
+        let new_prompt = term.metadata.current_prompt_row.unwrap();
+        assert_ne!(new_prompt, old_prompt);
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let prompt = document.blocks[0].prompt;
+        assert_eq!(prompt.active_abs_row, Some(new_prompt));
+        assert_eq!(
+            command_text_for_prompt(prompt, &term.metadata.command_metas, &term.active).as_deref(),
+            Some("abc"),
+        );
+        assert_eq!(
+            super::command_duration_for_prompt(prompt, &term.metadata.command_metas),
+            Some(duration)
+        );
+    }
+
+    #[test]
+    fn width_reflow_clears_selection_and_advances_its_revision() {
+        let mut term = TestTerm::new(20, 8, 100, 16, 8);
+        term.process(b"selected text");
+        let anchor = selection::SelectionPoint { row: 0, col: 0 };
+        term.set_selection(Some(selection::Selection {
+            anchor,
+            head: selection::SelectionPoint { row: 0, col: 7 },
+            mode: selection::SelectionMode::Char,
+            rendered: false,
+            origin: anchor,
+        }));
+        let revision = term.selection_revision();
+        term.resize(20, 9);
+        assert_eq!(term.selection_revision(), revision);
+        assert!(term.has_selection());
+        term.resize(7, 9);
+        assert_eq!(term.selection_revision(), revision.wrapping_add(1));
+        assert!(term.selection().is_none());
+    }
+
+    #[test]
     fn command_block_document_tracks_command_start_that_reflows_to_continuation_row() {
         let mut term = TestTerm::new(20, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07prompt: \x1b]133;B\x07abcdef");

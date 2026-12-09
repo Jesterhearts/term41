@@ -128,7 +128,7 @@ pub(crate) fn apply_status_display_mode(
         palette.status_line_bg,
     );
     if new_rows != old_rows {
-        screen::resize_screen(screen, cols, old_rows, cols, new_rows);
+        screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
         if screen::page_memory_active(screen)
             && let Some(page_rows) = screen::page_rows(screen)
         {

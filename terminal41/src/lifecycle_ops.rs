@@ -20,10 +20,10 @@ use crate::image::KITTY_UNICODE_PLACEHOLDER;
 use crate::image::PlacementParent;
 use crate::image::VirtualAnchors;
 use crate::image::VirtualParent;
+use crate::metadata::TerminalMetadata;
 use crate::prompt;
 use crate::resize_screen;
 use crate::screen;
-use crate::screen::ResizeScreenOutcome;
 use crate::selection;
 
 pub(crate) fn total_rows(
@@ -1177,7 +1177,9 @@ pub(crate) fn resize(
     viewport: &mut Viewport,
     cols: u32,
     rows: u32,
-) -> ResizeOutcome {
+    metadata: &mut TerminalMetadata,
+    on_alt_screen: bool,
+) {
     let old_cols = viewport.cols;
     let old_active_rows = viewport.rows;
     let old_total_rows = old_active_rows + screen::status_line_rows(active);
@@ -1185,7 +1187,19 @@ pub(crate) fn resize(
     let new_active_rows = screen::fit_status_line(active, rows);
     let new_stash_rows = screen::fit_status_line(stash, rows);
 
-    let active_outcome = resize_screen(active, old_cols, old_active_rows, cols, new_active_rows);
+    let (active_metadata, stash_metadata) = if on_alt_screen {
+        (None, Some(metadata))
+    } else {
+        (Some(metadata), None)
+    };
+    resize_screen(
+        active,
+        old_cols,
+        old_active_rows,
+        cols,
+        new_active_rows,
+        active_metadata,
+    );
     if screen::page_memory_active(active)
         && let Some(page_rows) = screen::page_rows(active)
     {
@@ -1200,7 +1214,14 @@ pub(crate) fn resize(
         );
     }
 
-    let stash_outcome = resize_screen(stash, old_cols, old_stash_rows, cols, new_stash_rows);
+    resize_screen(
+        stash,
+        old_cols,
+        old_stash_rows,
+        cols,
+        new_stash_rows,
+        stash_metadata,
+    );
     if screen::page_memory_active(stash)
         && let Some(page_rows) = screen::page_rows(stash)
     {
@@ -1229,17 +1250,6 @@ pub(crate) fn resize(
             top: 0,
         },
     );
-
-    ResizeOutcome {
-        active: active_outcome,
-        stash: stash_outcome,
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ResizeOutcome {
-    pub active: ResizeScreenOutcome,
-    pub stash: ResizeScreenOutcome,
 }
 
 pub(crate) fn rebase_scrolled_images(

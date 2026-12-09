@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::selection::Selection;
+use crate::screen::grid::Grid;
+use crate::screen::grid::ReflowPosition;
 
 /// Current OSC 133 shell-integration phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,46 +92,83 @@ pub struct TerminalMetadata {
     pub shell_integration_phase: ShellIntegrationPhase,
 }
 
-pub(crate) fn shift_visible_absolute_rows(
-    selection: &mut Option<Selection>,
-    delta: u64,
-) {
-    if delta == 0 {
-        return;
-    }
-    if let Some(selection) = selection {
-        selection.anchor.row = selection.anchor.row.saturating_add(delta);
-        selection.head.row = selection.head.row.saturating_add(delta);
-        selection.origin.row = selection.origin.row.saturating_add(delta);
-    }
+pub(crate) struct CommandMetaPositions {
+    original_prompt: u64,
+    prompt: usize,
+    command: Option<usize>,
+    output: Option<usize>,
+    finished: Option<usize>,
 }
 
-pub(crate) fn shift_terminal_metadata_rows(
-    metadata: &mut TerminalMetadata,
-    delta: u64,
-) {
-    if delta == 0 {
-        return;
-    }
-    metadata.current_prompt_row = metadata
-        .current_prompt_row
-        .map(|row| row.saturating_add(delta));
-
-    metadata.command_metas = metadata
+pub(crate) fn track_command_meta_positions(
+    metadata: &TerminalMetadata,
+    grid: &Grid,
+    positions: &mut Vec<ReflowPosition>,
+) -> Vec<CommandMetaPositions> {
+    let mut track = |row: u64, col: u32| {
+        let row = usize::try_from(row).ok()?.checked_sub(grid.total_popped)?;
+        grid.rows.get(row)?;
+        let index = positions.len();
+        positions.push(ReflowPosition {
+            row,
+            col: col as usize,
+        });
+        Some(index)
+    };
+    metadata
         .command_metas
-        .drain()
-        .map(|(row, mut meta)| {
-            shift_command_meta_rows(&mut meta, delta);
-            (row.saturating_add(delta), meta)
+        .iter()
+        .filter_map(|(&original_prompt, meta)| {
+            Some(CommandMetaPositions {
+                original_prompt,
+                prompt: track(original_prompt, 0)?,
+                command: meta
+                    .command_row
+                    .and_then(|row| track(row, meta.command_col.unwrap_or(0))),
+                output: meta
+                    .output_row
+                    .and_then(|row| track(row, meta.output_col.unwrap_or(0))),
+                finished: meta
+                    .finished_row
+                    .and_then(|row| track(row, meta.finished_col.unwrap_or(0))),
+            })
         })
-        .collect();
+        .collect()
 }
 
-fn shift_command_meta_rows(
-    meta: &mut CommandMeta,
-    delta: u64,
+pub(crate) fn restore_command_meta_positions(
+    metadata: &mut TerminalMetadata,
+    mut tracked: Vec<CommandMetaPositions>,
+    positions: &[ReflowPosition],
+    grid: &Grid,
+    popped_before: usize,
 ) {
-    meta.command_row = meta.command_row.map(|row| row.saturating_add(delta));
-    meta.output_row = meta.output_row.map(|row| row.saturating_add(delta));
-    meta.finished_row = meta.finished_row.map(|row| row.saturating_add(delta));
+    let resolve = |index: usize| {
+        let position = positions[index];
+        let absolute = position.row + popped_before;
+        let row = grid.rows.get(absolute.checked_sub(grid.total_popped)?)?;
+        Some((absolute as u64, (position.col as u32).min(row.len())))
+    };
+    let current = metadata.current_prompt_row.take();
+    let mut original = std::mem::take(&mut metadata.command_metas);
+    // If two prompts merge onto one row, prefer the current prompt, then the
+    // later one.
+    tracked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.original_prompt));
+    for tracked in tracked {
+        let Some((prompt, _)) = resolve(tracked.prompt) else {
+            continue;
+        };
+        let mut meta = original
+            .remove(&tracked.original_prompt)
+            .expect("tracked command metadata");
+        (meta.command_row, meta.command_col) = tracked.command.and_then(resolve).unzip();
+        (meta.output_row, meta.output_col) = tracked.output.and_then(resolve).unzip();
+        (meta.finished_row, meta.finished_col) = tracked.finished.and_then(resolve).unzip();
+        if current == Some(tracked.original_prompt) {
+            metadata.current_prompt_row = Some(prompt);
+            metadata.command_metas.insert(prompt, meta);
+        } else {
+            metadata.command_metas.entry(prompt).or_insert(meta);
+        }
+    }
 }

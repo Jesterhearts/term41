@@ -22,8 +22,6 @@ use crate::feature;
 use crate::io::keyboard::KittyKeyboardState;
 use crate::lifecycle_ops;
 use crate::metadata::TerminalMetadata;
-use crate::metadata::shift_terminal_metadata_rows;
-use crate::metadata::shift_visible_absolute_rows;
 use crate::mode;
 use crate::protocol_state::TerminalImageState;
 use crate::protocol_state::TerminalModes;
@@ -492,24 +490,19 @@ impl Terminal {
         let cols = cols.max(1);
         if self.viewport.cols != cols {
             // Width reflow changes both row boundaries and cell positions.
-            self.selection = None;
+            self.clear_selection();
         }
-        let outcome = lifecycle_ops::resize(
+        lifecycle_ops::resize(
             &mut self.active,
             &mut self.stash,
             &mut self.viewport,
             cols,
             rows,
+            &mut self.metadata,
+            self.on_alt_screen,
         );
-        shift_visible_absolute_rows(&mut self.selection, outcome.active.prepended_rows);
         self.search.invalidate();
         self.validate_search_selection();
-        let primary_prepend = if self.on_alt_screen {
-            outcome.stash.prepended_rows
-        } else {
-            outcome.active.prepended_rows
-        };
-        shift_terminal_metadata_rows(&mut self.metadata, primary_prepend);
         self.snapshot.mark_all();
     }
 
