@@ -1102,7 +1102,7 @@ terminal.set_status_text(terminal.current_cwd())
     }
 
     #[test]
-    fn removing_a_script_keeps_the_unchanged_worker_and_its_mailbox() {
+    fn a_rescan_replaces_changed_workers_and_keeps_unchanged_mailboxes() {
         fn script(name: &str) -> (ScriptHandle, mpsc::Receiver<ScriptInput>) {
             let (tx, rx) = mpsc::sync_channel(1);
             (
@@ -1124,16 +1124,24 @@ terminal.set_status_text(terminal.current_cwd())
 
         let (kept, kept_mailbox) = script("kept");
         let (removed, removed_mailbox) = script("removed");
+        let (changed, changed_mailbox) = script("changed");
         let (ready, files) = mpsc::channel();
         ready
-            .send(vec![ScriptSource {
-                file: kept.script.clone(),
-                source: kept.source.clone(),
-                permissions: kept.permissions,
-            }])
+            .send(vec![
+                ScriptSource {
+                    file: kept.script.clone(),
+                    source: kept.source.clone(),
+                    permissions: kept.permissions,
+                },
+                ScriptSource {
+                    file: changed.script.clone(),
+                    source: Some("return false".to_owned()),
+                    permissions: changed.permissions,
+                },
+            ])
             .unwrap();
         let mut runtime = ScriptRuntime {
-            scripts: vec![kept, removed],
+            scripts: vec![kept, removed, changed],
             pending: Some(PendingScripts {
                 files,
                 render_thread: Arc::default(),
@@ -1151,6 +1159,35 @@ terminal.set_status_text(terminal.current_cwd())
             removed_mailbox.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+        assert!(matches!(
+            changed_mailbox.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert_eq!(runtime.scripts.len(), 2);
+        assert_eq!(runtime.scripts[1].source.as_deref(), Some("return false"));
+
+        runtime.update(input);
+        assert!(matches!(
+            kept_mailbox.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn disabling_scripts_discards_a_superseded_discovery() {
+        let (ready, files) = mpsc::channel();
+        let mut runtime = ScriptRuntime {
+            pending: Some(PendingScripts {
+                files,
+                render_thread: Arc::default(),
+            }),
+            ..ScriptRuntime::default()
+        };
+        runtime.reload(None, &BTreeMap::new(), Arc::default());
+
+        assert!(ready.send(Vec::new()).is_err());
+        runtime.update(ScriptInput::default());
+        assert!(runtime.is_empty());
     }
 
     #[test]

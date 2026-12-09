@@ -1219,6 +1219,9 @@ pub(crate) fn run_local_action(
         }
         Action::Copy => true,
         Action::OpenSearch => {
+            host.keyboard
+                .local_keys
+                .retain(|_, owner| *owner != super::LocalKeyOwner::Find(tab_id));
             if target
                 .pending_local_paste
                 .as_ref()
@@ -1309,6 +1312,7 @@ pub(crate) fn run_local_command_palette_invocation(
             if matches!(invocation.action, Action::NewTab | Action::OpenWindow) =>
         {
             let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
+                show_toast(host, "The tab for this command is no longer available");
                 return true;
             };
             let home = super::session_completion_home(endpoint);
