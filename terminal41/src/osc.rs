@@ -1,16 +1,13 @@
-#![allow(clippy::too_many_arguments)]
-
-use std::collections::HashMap;
 #[cfg(test)]
 use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 
+#[cfg(test)]
 use clip41::Clipboard;
 #[cfg(test)]
 use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
-use config41::ColorPalette;
-use config41::FeaturePermissions;
 #[cfg(test)]
 use config41::PermissionPolicy;
 use icu_properties::CodePointMapData;
@@ -23,27 +20,16 @@ use self::hyperlink::HyperlinkAction;
 use self::iterm::ItermQuery;
 use self::shell_integration::ShellIntegrationAction;
 use self::shell_integration::VscodeShellIntegrationAction;
-use crate::C1Mode;
-use crate::CommandMeta;
-use crate::DecColorState;
-#[cfg(test)]
-use crate::Row;
-use crate::ShellIntegrationPhase;
+use crate::Terminal;
+use crate::TerminalEffects;
 use crate::activity::ProgramReport;
 use crate::activity::ProgressReport;
-use crate::activity::TerminalActivity;
 use crate::activity::{
     self,
 };
 use crate::dynamic_color::DynamicColorTarget;
-use crate::dynamic_color::RuntimeColorOverrides;
-use crate::io::clipboard::ClipboardReads;
-use crate::io::clipboard::ClipboardRequest;
-use crate::screen::Screen;
-use crate::screen::grid::Viewport;
 #[cfg(test)]
-use crate::screen::hyperlink::HyperlinkId;
-use crate::screen::hyperlink::HyperlinkRegistry;
+use crate::io::clipboard::ClipboardRequest;
 
 mod clipboard;
 mod color_query;
@@ -157,90 +143,17 @@ pub(crate) fn bounded_metadata(
 /// Dispatch an OSC payload to the appropriate handler. Unrecognised commands
 /// are silently dropped - that's the standard behavior and avoids spurious
 /// noise from apps probing for terminal features.
-#[bon::builder]
 pub(super) fn handle_osc(
     payload: &[u8],
-    clipboard: &mut Clipboard,
-    pending_clipboard_read: &mut ClipboardReads,
-    pending_output: &mut Vec<u8>,
-    clipboard_requests: &mut Vec<ClipboardRequest>,
-    feature_permissions: &FeaturePermissions,
-    c1_mode: C1Mode,
-    current_directory: &mut Option<PathBuf>,
-    user_vars: &mut HashMap<String, String>,
-    hyperlinks: &mut HyperlinkRegistry,
-    active_screen: &mut Screen,
-    stashed_screen: &mut Screen,
-    selection: &mut Option<crate::selection::Selection>,
-    viewport: &Viewport,
-    on_alt_screen: bool,
-    current_title: &mut Option<String>,
-    /// Absolute row index of the most recent OSC 133 `A` (prompt start).
-    /// An `OSC 133 D` stamps its exit code onto this row's exit_status so
-    /// the mark sits next to the prompt, not the end-of-output. `None`
-    /// before the first prompt and after the prompt row scrolls off the
-    /// front of scrollback.
-    current_prompt_row: &mut Option<u64>,
-    /// Current OSC 133 phase, used as a compatibility hint.
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    /// Per-prompt metadata: command column (from B), output row (from C),
-    /// and timestamps for duration calculation.
-    command_metas: &mut HashMap<u64, CommandMeta>,
-    activity: &mut TerminalActivity,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut RuntimeColorOverrides,
-    cell_width: u32,
-    cell_height: u32,
-) -> Option<bool> {
+    terminal: &mut Terminal,
+    effects: &mut TerminalEffects,
+) {
     let action = parse_osc_with_permissions(
         payload,
-        &feature_permissions.clipboard,
-        clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS,
+        &terminal.protocol.feature_permissions.clipboard,
+        effects.clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS,
     );
-    let local_directory_report = match &action {
-        ParsedOscAction::SetDirectory(action)
-        | ParsedOscAction::VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(
-            action,
-        )) => Some(matches!(
-            action,
-            DirectoryAction::Set {
-                local_uri: true,
-                ..
-            }
-        )),
-        _ => None,
-    };
-    apply_parsed_osc()
-        .action(action)
-        .clipboard(clipboard)
-        .pending_clipboard_read(pending_clipboard_read)
-        .pending_output(pending_output)
-        .clipboard_requests(clipboard_requests)
-        .feature_permissions(feature_permissions)
-        .c1_mode(c1_mode)
-        .current_directory(current_directory)
-        .user_vars(user_vars)
-        .hyperlinks(hyperlinks)
-        .active_screen(active_screen)
-        .stashed_screen(stashed_screen)
-        .selection(selection)
-        .viewport(viewport)
-        .on_alt_screen(on_alt_screen)
-        .current_title(current_title)
-        .current_prompt_row(current_prompt_row)
-        .shell_integration_phase(shell_integration_phase)
-        .command_metas(command_metas)
-        .activity(activity)
-        .palette(palette)
-        .base_palette(base_palette)
-        .dec_color(dec_color)
-        .runtime_colors(runtime_colors)
-        .cell_width(cell_width)
-        .cell_height(cell_height)
-        .call();
-    local_directory_report
+    apply_parsed_osc(action, terminal, effects);
 }
 
 #[cfg(test)]
@@ -336,117 +249,101 @@ fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..i], &bytes[i + 1..]))
 }
 
-#[bon::builder]
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
-    clipboard: &mut Clipboard,
-    pending_clipboard_read: &mut ClipboardReads,
-    pending_output: &mut Vec<u8>,
-    clipboard_requests: &mut Vec<ClipboardRequest>,
-    feature_permissions: &FeaturePermissions,
-    c1_mode: C1Mode,
-    current_directory: &mut Option<PathBuf>,
-    user_vars: &mut HashMap<String, String>,
-    hyperlinks: &mut HyperlinkRegistry,
-    active_screen: &mut Screen,
-    stashed_screen: &mut Screen,
-    selection: &mut Option<crate::selection::Selection>,
-    viewport: &Viewport,
-    on_alt_screen: bool,
-    current_title: &mut Option<String>,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    command_metas: &mut HashMap<u64, CommandMeta>,
-    activity: &mut TerminalActivity,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut RuntimeColorOverrides,
-    cell_width: u32,
-    cell_height: u32,
+    terminal: &mut Terminal,
+    effects: &mut TerminalEffects,
 ) {
-    if matches!(
-        action,
-        ParsedOscAction::ShellIntegration(ShellIntegrationAction::PromptStart)
-            | ParsedOscAction::VscodeShellIntegration(VscodeShellIntegrationAction::Lifecycle(
-                ShellIntegrationAction::PromptStart
-            ))
-    ) {
-        activity.clear_transient_programs();
-    }
+    use ParsedOscAction::*;
+    use VscodeShellIntegrationAction::Lifecycle;
+    use VscodeShellIntegrationAction::SetCommandLine;
+
+    let metadata = &mut terminal.metadata;
+    let permissions = &terminal.protocol.feature_permissions;
+    let c1_mode = terminal.modes.c1_mode;
     match action {
-        ParsedOscAction::Unsupported => {}
-        ParsedOscAction::SetTitle(title) => title::apply(title, current_title),
-        ParsedOscAction::SetDirectory(action) => directory::apply(action, current_directory),
-        ParsedOscAction::SetHyperlink(action) => {
-            hyperlink::apply(action, hyperlinks, &mut active_screen.current_hyperlink);
+        Unsupported => {}
+        SetTitle(title) => title::apply(title, &mut metadata.current_title),
+        SetDirectory(action)
+        | VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(action)) => {
+            directory::apply(
+                action,
+                &mut metadata.current_directory,
+                &mut metadata.current_directory_is_local_uri,
+            );
         }
-        ParsedOscAction::ColorControl(action) => color_query::apply(
-            action,
-            pending_output,
-            c1_mode,
-            active_screen,
-            stashed_screen,
-            palette,
-            base_palette,
-            dec_color,
-            runtime_colors,
-        ),
-        ParsedOscAction::Clipboard(action) => clipboard::apply(
-            action,
-            clipboard,
-            pending_clipboard_read,
-            c1_mode,
-            pending_output,
-            clipboard_requests,
-            &feature_permissions.clipboard,
-        ),
-        ParsedOscAction::ShellIntegration(action) => shell_integration::apply(
-            action,
-            active_screen,
-            selection,
-            viewport,
-            on_alt_screen,
-            current_prompt_row,
-            shell_integration_phase,
-            command_metas,
-        ),
-        ParsedOscAction::VscodeShellIntegration(action) => shell_integration::apply_vscode(
-            action,
-            current_directory,
-            active_screen,
-            selection,
-            viewport,
-            on_alt_screen,
-            current_prompt_row,
-            shell_integration_phase,
-            command_metas,
-        ),
-        ParsedOscAction::SetUserVar { name, value } => {
-            iterm::apply_user_var(user_vars, name, value)
+        SetHyperlink(action) => {
+            hyperlink::apply(
+                action,
+                &mut terminal.hyperlinks,
+                &mut terminal.active.current_hyperlink,
+            );
         }
-        ParsedOscAction::ItermQuery(query) => iterm::reply(
+        ColorControl(action) => color_query::apply(
+            action,
+            &mut effects.host_bytes,
+            c1_mode,
+            &mut terminal.active,
+            &mut terminal.stash,
+            &mut terminal.palette,
+            &terminal.base_palette,
+            &mut terminal.dec_color,
+            &mut terminal.runtime_colors,
+        ),
+        Clipboard(action) => clipboard::apply(
+            action,
+            &mut terminal.clipboard,
+            &mut terminal.pending_clipboard_read,
+            c1_mode,
+            &mut effects.host_bytes,
+            &mut effects.clipboard_requests,
+            &permissions.clipboard,
+        ),
+        ShellIntegration(action) | VscodeShellIntegration(Lifecycle(action)) => {
+            if matches!(action, ShellIntegrationAction::PromptStart) {
+                terminal.activity.clear_transient_programs();
+            }
+            shell_integration::apply(
+                action,
+                &mut terminal.active,
+                &mut terminal.selection,
+                &terminal.viewport,
+                terminal.on_alt_screen,
+                &mut metadata.current_prompt_row,
+                &mut metadata.shell_integration_phase,
+                &mut metadata.command_metas,
+            );
+        }
+        VscodeShellIntegration(SetCommandLine(command_line)) => {
+            if !terminal.on_alt_screen {
+                shell_integration::apply_command_line_metadata(
+                    command_line,
+                    metadata.current_prompt_row,
+                    &mut metadata.command_metas,
+                );
+            }
+        }
+        SetUserVar { name, value } => iterm::apply_user_var(&mut metadata.user_vars, name, value),
+        ItermQuery(query) => iterm::reply(
             query,
-            pending_output,
+            &mut effects.host_bytes,
             c1_mode,
-            feature_permissions,
-            cell_width,
-            cell_height,
+            permissions,
+            terminal.cell_width,
+            terminal.cell_height,
         ),
-        ParsedOscAction::Progress(report) => activity.apply_progress(report),
-        ParsedOscAction::Program(ProgramReport::Query) => {
-            crate::conformance::write_osc(pending_output, c1_mode, format_args!("7501;?"));
+        Progress(report) => terminal.activity.apply_progress(report),
+        Program(ProgramReport::Query) => {
+            crate::conformance::write_osc(&mut effects.host_bytes, c1_mode, format_args!("7501;?"));
         }
-        ParsedOscAction::Program(report) => activity.apply_program(report),
+        Program(report) => terminal.activity.apply_program(report),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use config41::default_bg;
-    use config41::default_fg;
-
     use super::*;
+    use crate::C1Mode;
     use crate::test_support::TestTerm;
 
     #[test]
@@ -578,132 +475,45 @@ mod tests {
         );
     }
 
-    struct Bag {
-        clipboard: Clipboard,
-        pending: Vec<u8>,
-        cwd: Option<PathBuf>,
-        user_vars: HashMap<String, String>,
-        registry: HyperlinkRegistry,
-        screen: Screen,
-        stash: Screen,
-        viewport: Viewport,
-        title: Option<String>,
-        prompt_row: Option<u64>,
-        shell_integration_phase: ShellIntegrationPhase,
-        command_metas: HashMap<u64, CommandMeta>,
-        activity: TerminalActivity,
-        palette: ColorPalette,
-        base_palette: ColorPalette,
-        dec_color: DecColorState,
-        runtime_colors: RuntimeColorOverrides,
-        clipboard_requests: Vec<ClipboardRequest>,
-        pending_clipboard_read: ClipboardReads,
-        feature_permissions: FeaturePermissions,
+    fn osc_terminal(
+        cols: u32,
+        rows: u32,
+        clipboard_permissions: ClipboardPermissions,
+    ) -> TestTerm {
+        let mut term = TestTerm::new(cols, rows, 100, 16, 8);
+        term.clipboard = Clipboard::in_memory();
+        term.protocol.feature_permissions.clipboard = clipboard_permissions;
+        term
     }
 
-    impl Bag {
-        fn new() -> Self {
-            Self::with_screen(4, 2)
-        }
+    fn osc_terminal_with_clipboard() -> TestTerm {
+        osc_terminal(
+            4,
+            2,
+            ClipboardPermissions {
+                read: PermissionPolicy::Allow,
+                write: PermissionPolicy::Allow,
+            },
+        )
+    }
 
-        fn with_screen(
-            cols: u32,
-            rows: u32,
-        ) -> Self {
-            let base_palette = ColorPalette::default();
-            let dec_color = crate::dec_color_state_from_palette(&base_palette);
-            let palette = crate::dec::color::effective_palette(&base_palette, &dec_color);
-            Self {
-                clipboard: Clipboard::in_memory(),
-                pending: Vec::new(),
-                cwd: None,
-                user_vars: HashMap::new(),
-                registry: HyperlinkRegistry::new(),
-                screen: Screen::new(
-                    cols,
-                    rows,
-                    100,
-                    default_fg(),
-                    default_bg(),
-                    default_fg(),
-                    default_bg(),
-                ),
-                stash: Screen::new(
-                    cols,
-                    rows,
-                    0,
-                    default_fg(),
-                    default_bg(),
-                    default_fg(),
-                    default_bg(),
-                ),
-                viewport: Viewport { rows, cols, top: 0 },
-                title: None,
-                prompt_row: None,
-                shell_integration_phase: ShellIntegrationPhase::None,
-                command_metas: HashMap::new(),
-                activity: TerminalActivity::default(),
-                palette,
-                base_palette,
-                dec_color,
-                runtime_colors: RuntimeColorOverrides::default(),
-                clipboard_requests: Vec::new(),
-                pending_clipboard_read: ClipboardReads::default(),
-                feature_permissions: FeaturePermissions {
-                    clipboard: ClipboardPermissions {
-                        read: PermissionPolicy::Allow,
-                        write: PermissionPolicy::Allow,
-                    },
-                    ..FeaturePermissions::default()
-                },
-            }
-        }
+    fn dispatch_osc(
+        term: &mut TestTerm,
+        payload: &[u8],
+    ) {
+        let mut sequence = b"\x1b]".to_vec();
+        sequence.extend_from_slice(payload);
+        sequence.push(0x07);
+        term.process(&sequence);
+    }
 
-        fn with_clipboard_permissions(
-            mut self,
-            clipboard_permissions: ClipboardPermissions,
-        ) -> Self {
-            self.feature_permissions.clipboard = clipboard_permissions;
-            self
-        }
-
-        fn current_link(&self) -> Option<HyperlinkId> {
-            self.screen.current_hyperlink
-        }
-
-        fn dispatch(
-            &mut self,
-            payload: &[u8],
-        ) {
-            handle_osc()
-                .payload(payload)
-                .clipboard(&mut self.clipboard)
-                .pending_clipboard_read(&mut self.pending_clipboard_read)
-                .pending_output(&mut self.pending)
-                .clipboard_requests(&mut self.clipboard_requests)
-                .feature_permissions(&self.feature_permissions)
-                .c1_mode(C1Mode::SevenBit)
-                .current_directory(&mut self.cwd)
-                .user_vars(&mut self.user_vars)
-                .hyperlinks(&mut self.registry)
-                .active_screen(&mut self.screen)
-                .stashed_screen(&mut self.stash)
-                .selection(&mut None)
-                .viewport(&self.viewport)
-                .on_alt_screen(false)
-                .current_title(&mut self.title)
-                .current_prompt_row(&mut self.prompt_row)
-                .shell_integration_phase(&mut self.shell_integration_phase)
-                .command_metas(&mut self.command_metas)
-                .activity(&mut self.activity)
-                .palette(&mut self.palette)
-                .base_palette(&self.base_palette)
-                .dec_color(&mut self.dec_color)
-                .runtime_colors(&mut self.runtime_colors)
-                .cell_width(8)
-                .cell_height(16)
-                .call();
-        }
+    fn move_cursor(
+        term: &mut TestTerm,
+        col: u32,
+        row: u32,
+    ) {
+        term.active.cursor.col = col;
+        term.active.cursor.row = row;
     }
 
     #[test]
@@ -764,103 +574,107 @@ mod tests {
 
     #[test]
     fn osc_52_writes_clipboard_with_c_selector() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;c;aGVsbG8=");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;c;aGVsbG8=");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("hello")
         );
-        assert!(bag.pending.is_empty());
+        assert!(term.effects.host_bytes.is_empty());
     }
 
     #[test]
     fn osc_52_writes_primary_with_p_selector() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;p;aGVsbG8=");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;p;aGVsbG8=");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Primary).as_deref(),
+            term.clipboard.get(ClipboardKind::Primary).as_deref(),
             Some("hello")
         );
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
     }
 
     #[test]
     fn osc_52_empty_selector_defaults_to_clipboard() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;;aGVsbG8=");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;;aGVsbG8=");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("hello")
         );
     }
 
     #[test]
     fn osc_52_multi_selector_sets_both() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;cp;aGVsbG8=");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;cp;aGVsbG8=");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("hello")
         );
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Primary).as_deref(),
+            term.clipboard.get(ClipboardKind::Primary).as_deref(),
             Some("hello")
         );
     }
 
     #[test]
     fn osc_52_tolerates_embedded_whitespace_in_base64() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;c;aGVs\nbG8=");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;c;aGVs\nbG8=");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("hello")
         );
     }
 
     #[test]
     fn osc_52_rejects_invalid_base64() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;c;!!not-base64!!");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;c;!!not-base64!!");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
     }
 
     #[test]
     fn osc_52_query_emits_base64_response() {
-        let mut bag = Bag::new();
-        bag.clipboard.set(ClipboardKind::Clipboard, "hi");
-        bag.dispatch(b"52;c;?");
-        assert_eq!(bag.pending, b"\x1b]52;c;aGk=\x1b\\");
+        let mut term = osc_terminal_with_clipboard();
+        term.clipboard.set(ClipboardKind::Clipboard, "hi");
+        dispatch_osc(&mut term, b"52;c;?");
+        assert_eq!(term.effects.host_bytes, b"\x1b]52;c;aGk=\x1b\\");
     }
 
     #[test]
     fn osc_52_query_echoes_original_selector() {
-        let mut bag = Bag::new();
-        bag.clipboard.set(ClipboardKind::Primary, "hi");
-        bag.dispatch(b"52;p;?");
-        assert_eq!(bag.pending, b"\x1b]52;p;aGk=\x1b\\");
+        let mut term = osc_terminal_with_clipboard();
+        term.clipboard.set(ClipboardKind::Primary, "hi");
+        dispatch_osc(&mut term, b"52;p;?");
+        assert_eq!(term.effects.host_bytes, b"\x1b]52;p;aGk=\x1b\\");
     }
 
     #[test]
     fn osc_52_ask_write_defers_clipboard_mutation() {
-        let mut bag = Bag::new().with_clipboard_permissions(ClipboardPermissions {
-            read: PermissionPolicy::Allow,
-            write: PermissionPolicy::Ask,
-        });
-        bag.dispatch(b"52;c;aGVsbG8=");
+        let mut term = osc_terminal(
+            4,
+            2,
+            ClipboardPermissions {
+                read: PermissionPolicy::Allow,
+                write: PermissionPolicy::Ask,
+            },
+        );
+        dispatch_osc(&mut term, b"52;c;aGVsbG8=");
 
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
         assert_eq!(
-            bag.clipboard_requests,
+            term.effects.clipboard_requests,
             vec![ClipboardRequest::Write {
                 kinds: vec![ClipboardKind::Clipboard],
                 text: "hello".to_string(),
@@ -870,16 +684,20 @@ mod tests {
 
     #[test]
     fn osc_52_ask_read_defers_clipboard_query() {
-        let mut bag = Bag::new().with_clipboard_permissions(ClipboardPermissions {
-            read: PermissionPolicy::Ask,
-            write: PermissionPolicy::Allow,
-        });
-        bag.clipboard.set(ClipboardKind::Clipboard, "hi");
-        bag.dispatch(b"52;;?");
+        let mut term = osc_terminal(
+            4,
+            2,
+            ClipboardPermissions {
+                read: PermissionPolicy::Ask,
+                write: PermissionPolicy::Allow,
+            },
+        );
+        term.clipboard.set(ClipboardKind::Clipboard, "hi");
+        dispatch_osc(&mut term, b"52;;?");
 
-        assert!(bag.pending.is_empty());
+        assert!(term.effects.host_bytes.is_empty());
         assert_eq!(
-            bag.clipboard_requests,
+            term.effects.clipboard_requests,
             vec![ClipboardRequest::Read {
                 kind: ClipboardKind::Clipboard,
                 response_selector: b"c".to_vec(),
@@ -889,41 +707,81 @@ mod tests {
     }
 
     #[test]
-    fn osc_52_deny_blocks_clipboard_access() {
-        let mut bag = Bag::new().with_clipboard_permissions(ClipboardPermissions {
-            read: PermissionPolicy::Deny,
-            write: PermissionPolicy::Deny,
-        });
-        bag.clipboard.set(ClipboardKind::Clipboard, "old");
-        bag.dispatch(b"52;c;aGVsbG8=");
-        bag.dispatch(b"52;c;?");
+    fn osc_52_limits_permission_requests_per_processing_batch() {
+        let mut term = osc_terminal(
+            4,
+            2,
+            ClipboardPermissions {
+                read: PermissionPolicy::Ask,
+                write: PermissionPolicy::Ask,
+            },
+        );
+        let effects = crate::TerminalProcessor::new().process_bytes(
+            &mut term.inner,
+            b"\x1b]52;c;?\x07\x1b]52;p;?\x07\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x07\
+              \x1b]52;c;Yw==\x07\x1b]52;cp;?\x07",
+        );
 
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            effects.clipboard_requests.len(),
+            crate::MAX_PERMISSION_REQUESTS
+        );
+        let writes: Vec<_> = effects
+            .clipboard_requests
+            .iter()
+            .filter_map(|request| match request {
+                ClipboardRequest::Write { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, ["a", "b"]);
+        assert!(effects.host_bytes.is_empty());
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn osc_52_deny_blocks_clipboard_access() {
+        let mut term = osc_terminal(
+            4,
+            2,
+            ClipboardPermissions {
+                read: PermissionPolicy::Deny,
+                write: PermissionPolicy::Deny,
+            },
+        );
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        dispatch_osc(&mut term, b"52;c;aGVsbG8=");
+        dispatch_osc(&mut term, b"52;c;?");
+
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("old")
         );
-        assert!(bag.pending.is_empty());
-        assert!(bag.clipboard_requests.is_empty());
+        assert!(term.effects.host_bytes.is_empty());
+        assert!(term.effects.clipboard_requests.is_empty());
     }
 
     #[test]
     fn osc_52_ignored_for_unknown_command() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"99;nothing");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"99;nothing");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
-        assert!(bag.pending.is_empty());
+        assert!(term.effects.host_bytes.is_empty());
     }
 
     #[test]
     fn osc_52_ignored_when_non_utf8() {
         // \xFF\xFE is valid base64 of 0xF5 0xFD 0xBF which is invalid UTF-8.
-        let mut bag = Bag::new();
-        bag.dispatch(b"52;c;//2/");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"52;c;//2/");
         assert_eq!(
-            bag.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
     }
@@ -931,74 +789,106 @@ mod tests {
     // ---- OSC 7 ----
 
     #[test]
+    fn directory_reports_update_locality_only_for_recognized_paths() {
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"7;file://localhost/tmp/project");
+        assert!(term.metadata.current_directory_is_local_uri);
+
+        dispatch_osc(&mut term, b"7;ftp://server/tmp/project");
+        assert!(term.metadata.current_directory_is_local_uri);
+
+        dispatch_osc(&mut term, b"633;P;Cwd=/tmp/project");
+        assert!(!term.metadata.current_directory_is_local_uri);
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(Path::new("/tmp/project"))
+        );
+
+        dispatch_osc(&mut term, b"633;P;Cwd=file:///tmp/project");
+        assert!(term.metadata.current_directory_is_local_uri);
+        dispatch_osc(&mut term, b"7;");
+        assert!(!term.metadata.current_directory_is_local_uri);
+        assert!(term.metadata.current_directory.is_none());
+    }
+
+    #[test]
     fn osc_7_decodes_simple_path() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"7;file://localhost/home/jessica");
-        assert_eq!(bag.cwd, Some(PathBuf::from("/home/jessica")));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"7;file://localhost/home/jessica");
+        assert_eq!(
+            term.metadata.current_directory,
+            Some(PathBuf::from("/home/jessica"))
+        );
     }
 
     #[test]
     fn osc_7_percent_decodes_path() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"7;file:///home/has%20space/proj");
-        assert_eq!(bag.cwd, Some(PathBuf::from("/home/has space/proj")));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"7;file:///home/has%20space/proj");
+        assert_eq!(
+            term.metadata.current_directory,
+            Some(PathBuf::from("/home/has space/proj"))
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn osc_7_normalizes_powershell_host_absolute_path() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"7;file://workstation//home/has%20space/proj");
-        assert_eq!(bag.cwd, Some(PathBuf::from("/home/has space/proj")));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"7;file://workstation//home/has%20space/proj");
+        assert_eq!(
+            term.metadata.current_directory,
+            Some(PathBuf::from("/home/has space/proj"))
+        );
     }
 
     #[test]
     fn osc_7_empty_clears() {
-        let mut bag = Bag::new();
-        bag.cwd = Some(PathBuf::from("/old"));
-        bag.dispatch(b"7;");
-        assert_eq!(bag.cwd, None);
+        let mut term = osc_terminal_with_clipboard();
+        term.metadata.current_directory = Some(PathBuf::from("/old"));
+        dispatch_osc(&mut term, b"7;");
+        assert_eq!(term.metadata.current_directory, None);
     }
 
     #[test]
     fn osc_7_ignores_non_file_scheme() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"7;ftp://server/some/path");
-        assert_eq!(bag.cwd, None);
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"7;ftp://server/some/path");
+        assert_eq!(term.metadata.current_directory, None);
     }
 
     #[test]
     fn osc_7_ignores_invalid_utf8() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"7;file:///\xFF\xFE");
-        assert_eq!(bag.cwd, None);
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"7;file:///\xFF\xFE");
+        assert_eq!(term.metadata.current_directory, None);
     }
 
     // ---- OSC 8 ----
 
     #[test]
     fn osc_8_sets_current_link_with_uri() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"8;;https://example.com");
-        let id = bag.current_link().expect("link set");
-        assert_eq!(bag.registry.get(id), Some("https://example.com"));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"8;;https://example.com");
+        let id = term.active.current_hyperlink.expect("link set");
+        assert_eq!(term.hyperlinks.get(id), Some("https://example.com"));
     }
 
     #[test]
     fn osc_8_empty_uri_clears_current_link() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"8;;https://example.com");
-        bag.dispatch(b"8;;");
-        assert!(bag.current_link().is_none());
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"8;;https://example.com");
+        dispatch_osc(&mut term, b"8;;");
+        assert!(term.active.current_hyperlink.is_none());
     }
 
     #[test]
     fn osc_8_distinct_id_keys_separate_link_ids() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"8;id=a;https://example.com");
-        let id_a = bag.current_link().unwrap();
-        bag.dispatch(b"8;id=b;https://example.com");
-        let id_b = bag.current_link().unwrap();
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"8;id=a;https://example.com");
+        let id_a = term.active.current_hyperlink.unwrap();
+        dispatch_osc(&mut term, b"8;id=b;https://example.com");
+        let id_b = term.active.current_hyperlink.unwrap();
         assert_ne!(id_a, id_b);
     }
 
@@ -1006,257 +896,269 @@ mod tests {
 
     #[test]
     fn osc_0_sets_window_title() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"0;hello");
-        assert_eq!(bag.title.as_deref(), Some("hello"));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"0;hello");
+        assert_eq!(term.metadata.current_title.as_deref(), Some("hello"));
     }
 
     #[test]
     fn osc_2_sets_window_title() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"2;build done");
-        assert_eq!(bag.title.as_deref(), Some("build done"));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"2;build done");
+        assert_eq!(term.metadata.current_title.as_deref(), Some("build done"));
     }
 
     #[test]
     fn osc_2_empty_clears_title() {
-        let mut bag = Bag::new();
-        bag.title = Some("stale".into());
-        bag.dispatch(b"2;");
-        assert!(bag.title.is_none());
+        let mut term = osc_terminal_with_clipboard();
+        term.metadata.current_title = Some("stale".into());
+        dispatch_osc(&mut term, b"2;");
+        assert!(term.metadata.current_title.is_none());
     }
 
     #[test]
     fn osc_2_drops_invalid_utf8() {
-        let mut bag = Bag::new();
-        bag.title = Some("kept".into());
-        bag.dispatch(b"2;\xff\xfe");
+        let mut term = osc_terminal_with_clipboard();
+        term.metadata.current_title = Some("kept".into());
+        dispatch_osc(&mut term, b"2;\xff\xfe");
         // Invalid UTF-8 leaves the previous title untouched rather than
         // wiping it; that's safer than displaying garbage.
-        assert_eq!(bag.title.as_deref(), Some("kept"));
+        assert_eq!(term.metadata.current_title.as_deref(), Some("kept"));
     }
 
     #[test]
     fn osc_1_sets_shared_title() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"1;icon-name-only");
-        assert_eq!(bag.title.as_deref(), Some("icon-name-only"));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"1;icon-name-only");
+        assert_eq!(
+            term.metadata.current_title.as_deref(),
+            Some("icon-name-only")
+        );
     }
 
     // ---- OSC 4 / OSC 10 / OSC 11 color controls ----
 
     #[test]
     fn osc_10_query_returns_default_fg() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"10;?");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"10;?");
         // default_fg() = (204,204,204) -> 0xCCCC/0xCCCC/0xCCCC
-        assert_eq!(bag.pending, b"\x1b]10;rgb:cccc/cccc/cccc\x1b\\");
+        assert_eq!(term.effects.host_bytes, b"\x1b]10;rgb:cccc/cccc/cccc\x1b\\");
     }
 
     #[test]
     fn osc_11_query_returns_default_bg() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"11;?");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"11;?");
         // default_bg() = (0,0,0) -> 0x0000/0x0000/0x0000
-        assert_eq!(bag.pending, b"\x1b]11;rgb:0000/0000/0000\x1b\\");
+        assert_eq!(term.effects.host_bytes, b"\x1b]11;rgb:0000/0000/0000\x1b\\");
     }
 
     #[test]
     fn osc_10_sets_and_queries_foreground() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"10;rgb:1234/5678/9abc");
-        assert_eq!(bag.palette.fg, palette::Srgb::new(0x12, 0x56, 0x9a));
-        assert_eq!(bag.screen.fg, bag.palette.fg);
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"10;rgb:1234/5678/9abc");
+        assert_eq!(term.palette.fg, palette::Srgb::new(0x12, 0x56, 0x9a));
+        assert_eq!(term.active.fg, term.palette.fg);
 
-        bag.dispatch(b"10;?");
-        assert_eq!(bag.pending, b"\x1b]10;rgb:1212/5656/9a9a\x1b\\");
+        dispatch_osc(&mut term, b"10;?");
+        assert_eq!(term.effects.host_bytes, b"\x1b]10;rgb:1212/5656/9a9a\x1b\\");
     }
 
     #[test]
     fn osc_4_query_returns_palette_color() {
-        let mut bag = Bag::new();
+        let mut term = osc_terminal_with_clipboard();
         // Palette color 1 = (205, 0, 0) -> cd00/0000/0000
-        bag.dispatch(b"4;1;?");
-        assert_eq!(bag.pending, b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\");
+        dispatch_osc(&mut term, b"4;1;?");
+        assert_eq!(
+            term.effects.host_bytes,
+            b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\"
+        );
     }
 
     #[test]
     fn osc_4_query_canonicalizes_the_index() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"4;001;?");
-        assert_eq!(bag.pending, b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"4;001;?");
+        assert_eq!(
+            term.effects.host_bytes,
+            b"\x1b]4;1;rgb:cdcd/0000/0000\x1b\\"
+        );
     }
 
     #[test]
     fn osc_4_query_high_index() {
-        let mut bag = Bag::new();
+        let mut term = osc_terminal_with_clipboard();
         // Palette color 15 = (255,255,255) -> ffff/ffff/ffff
-        bag.dispatch(b"4;15;?");
-        assert_eq!(bag.pending, b"\x1b]4;15;rgb:ffff/ffff/ffff\x1b\\");
+        dispatch_osc(&mut term, b"4;15;?");
+        assert_eq!(
+            term.effects.host_bytes,
+            b"\x1b]4;15;rgb:ffff/ffff/ffff\x1b\\"
+        );
     }
 
     #[test]
     fn osc_4_sets_multiple_indices_and_queries_in_order() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"4;1;#123456;196;rgb:ffff/8080/0000;1;?;196;?");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"4;1;#123456;196;rgb:ffff/8080/0000;1;?;196;?");
         assert_eq!(
-            bag.palette.indexed_color(1),
+            term.palette.indexed_color(1),
             palette::Srgb::new(0x12, 0x34, 0x56)
         );
         assert_eq!(
-            bag.palette.indexed_color(196),
+            term.palette.indexed_color(196),
             palette::Srgb::new(255, 128, 0)
         );
         assert_eq!(
-            bag.pending,
+            term.effects.host_bytes,
             b"\x1b]4;1;rgb:1212/3434/5656\x1b\\\x1b]4;196;rgb:ffff/8080/0000\x1b\\"
         );
     }
 
     #[test]
     fn osc_4_invalid_index_is_ignored() {
-        let mut bag = Bag::new();
-        let original = bag.palette.indexed_color(255);
-        bag.dispatch(b"4;999;?;255;#010203;255;?");
-        assert_eq!(bag.palette.indexed_color(255), original);
-        assert!(bag.pending.is_empty());
+        let mut term = osc_terminal_with_clipboard();
+        let original = term.palette.indexed_color(255);
+        dispatch_osc(&mut term, b"4;999;?;255;#010203;255;?");
+        assert_eq!(term.palette.indexed_color(255), original);
+        assert!(term.effects.host_bytes.is_empty());
     }
 
     #[test]
     fn osc_4_indices_zero_and_seven_do_not_change_dynamic_defaults() {
-        let mut bag = Bag::new();
-        let foreground = bag.palette.fg;
-        let background = bag.palette.bg;
-        let dec_background = bag.dec_color.table[0];
-        let dec_foreground = bag.dec_color.table[7];
-        bag.dispatch(b"4;0;#ff0000;7;#0000ff");
-        assert_eq!(bag.palette.fg, foreground);
-        assert_eq!(bag.palette.bg, background);
-        assert_eq!(bag.dec_color.table[0], dec_background);
-        assert_eq!(bag.dec_color.table[7], dec_foreground);
+        let mut term = osc_terminal_with_clipboard();
+        let foreground = term.palette.fg;
+        let background = term.palette.bg;
+        let dec_background = term.dec_color.table[0];
+        let dec_foreground = term.dec_color.table[7];
+        dispatch_osc(&mut term, b"4;0;#ff0000;7;#0000ff");
+        assert_eq!(term.palette.fg, foreground);
+        assert_eq!(term.palette.bg, background);
+        assert_eq!(term.dec_color.table[0], dec_background);
+        assert_eq!(term.dec_color.table[7], dec_foreground);
     }
 
     // ---- OSC 12 cursor color controls ----
 
     #[test]
     fn osc_12_query_returns_fg_when_no_cursor_color() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"12;?");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"12;?");
         // No cursor color set -> falls back to fg (204,204,204).
-        assert_eq!(bag.pending, b"\x1b]12;rgb:cccc/cccc/cccc\x1b\\");
+        assert_eq!(term.effects.host_bytes, b"\x1b]12;rgb:cccc/cccc/cccc\x1b\\");
     }
 
     #[test]
     fn osc_12_query_returns_explicit_cursor_color() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"12;rgb:ffff/8080/0000");
-        bag.dispatch(b"12;?");
-        assert_eq!(bag.pending, b"\x1b]12;rgb:ffff/8080/0000\x1b\\");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"12;rgb:ffff/8080/0000");
+        dispatch_osc(&mut term, b"12;?");
+        assert_eq!(term.effects.host_bytes, b"\x1b]12;rgb:ffff/8080/0000\x1b\\");
     }
 
     #[test]
     fn osc_10_parameters_continue_through_background_and_cursor() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"10;#ff0000;#00ff00;#0000ff");
-        assert_eq!(bag.palette.fg, palette::Srgb::new(255, 0, 0));
-        assert_eq!(bag.palette.bg, palette::Srgb::new(0, 255, 0));
-        assert_eq!(bag.palette.cursor, Some(palette::Srgb::new(0, 0, 255)));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"10;#ff0000;#00ff00;#0000ff");
+        assert_eq!(term.palette.fg, palette::Srgb::new(255, 0, 0));
+        assert_eq!(term.palette.bg, palette::Srgb::new(0, 255, 0));
+        assert_eq!(term.palette.cursor, Some(palette::Srgb::new(0, 0, 255)));
     }
 
     #[test]
     fn dynamic_queries_use_colors_from_before_the_control_sequence() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"10;#ff0000;?;?");
-        assert_eq!(bag.palette.fg, palette::Srgb::new(255, 0, 0));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"10;#ff0000;?;?");
+        assert_eq!(term.palette.fg, palette::Srgb::new(255, 0, 0));
         assert_eq!(
-            bag.pending,
+            term.effects.host_bytes,
             b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b]12;rgb:cccc/cccc/cccc\x1b\\"
         );
     }
 
     #[test]
     fn dynamic_colors_skip_invalid_slots_and_continue() {
-        let mut bag = Bag::new();
-        let background = bag.palette.bg;
-        bag.dispatch(b"10;#010203;;#070809");
-        assert_eq!(bag.palette.fg, palette::Srgb::new(1, 2, 3));
-        assert_eq!(bag.palette.bg, background);
-        assert_eq!(bag.palette.cursor, Some(palette::Srgb::new(7, 8, 9)));
+        let mut term = osc_terminal_with_clipboard();
+        let background = term.palette.bg;
+        dispatch_osc(&mut term, b"10;#010203;;#070809");
+        assert_eq!(term.palette.fg, palette::Srgb::new(1, 2, 3));
+        assert_eq!(term.palette.bg, background);
+        assert_eq!(term.palette.cursor, Some(palette::Srgb::new(7, 8, 9)));
     }
 
     // ---- OSC 104/110/111/112 color resets ----
 
     #[test]
     fn osc_104_without_indices_resets_the_full_indexed_palette() {
-        let mut bag = Bag::new();
-        let original_1 = bag.base_palette.indexed_color(1);
-        let original_196 = bag.base_palette.indexed_color(196);
-        bag.dispatch(b"4;1;#ff0000;196;#0000ff");
-        bag.dispatch(b"104");
-        assert_eq!(bag.palette.indexed_color(1), original_1);
-        assert_eq!(bag.palette.indexed_color(196), original_196);
+        let mut term = osc_terminal_with_clipboard();
+        let original_1 = term.base_palette.indexed_color(1);
+        let original_196 = term.base_palette.indexed_color(196);
+        dispatch_osc(&mut term, b"4;1;#ff0000;196;#0000ff");
+        dispatch_osc(&mut term, b"104");
+        assert_eq!(term.palette.indexed_color(1), original_1);
+        assert_eq!(term.palette.indexed_color(196), original_196);
     }
 
     #[test]
     fn osc_104_resets_only_the_listed_indices() {
-        let mut bag = Bag::new();
-        let original_1 = bag.base_palette.indexed_color(1);
-        bag.dispatch(b"4;1;#ff0000;196;#0000ff");
-        bag.dispatch(b"104;1");
-        assert_eq!(bag.palette.indexed_color(1), original_1);
+        let mut term = osc_terminal_with_clipboard();
+        let original_1 = term.base_palette.indexed_color(1);
+        dispatch_osc(&mut term, b"4;1;#ff0000;196;#0000ff");
+        dispatch_osc(&mut term, b"104;1");
+        assert_eq!(term.palette.indexed_color(1), original_1);
         assert_eq!(
-            bag.palette.indexed_color(196),
+            term.palette.indexed_color(196),
             palette::Srgb::new(0, 0, 255)
         );
     }
 
     #[test]
     fn osc_104_stops_at_the_first_invalid_index() {
-        let mut bag = Bag::new();
-        let original_1 = bag.base_palette.indexed_color(1);
-        bag.dispatch(b"4;1;#010203;2;#040506");
-        bag.dispatch(b"104;1;bad;2");
-        assert_eq!(bag.palette.indexed_color(1), original_1);
-        assert_eq!(bag.palette.indexed_color(2), palette::Srgb::new(4, 5, 6));
+        let mut term = osc_terminal_with_clipboard();
+        let original_1 = term.base_palette.indexed_color(1);
+        dispatch_osc(&mut term, b"4;1;#010203;2;#040506");
+        dispatch_osc(&mut term, b"104;1;bad;2");
+        assert_eq!(term.palette.indexed_color(1), original_1);
+        assert_eq!(term.palette.indexed_color(2), palette::Srgb::new(4, 5, 6));
     }
 
     #[test]
     fn osc_110_restores_configured_foreground() {
-        let mut bag = Bag::new();
-        let original = bag.base_palette.fg;
-        bag.dispatch(b"10;#ff0000");
-        bag.dispatch(b"110");
-        assert_eq!(bag.palette.fg, original);
+        let mut term = osc_terminal_with_clipboard();
+        let original = term.base_palette.fg;
+        dispatch_osc(&mut term, b"10;#ff0000");
+        dispatch_osc(&mut term, b"110");
+        assert_eq!(term.palette.fg, original);
     }
 
     #[test]
     fn osc_111_restores_configured_background() {
-        let mut bag = Bag::new();
-        let original = bag.base_palette.bg;
-        bag.dispatch(b"11;#ff0000");
-        bag.dispatch(b"111");
-        assert_eq!(bag.palette.bg, original);
+        let mut term = osc_terminal_with_clipboard();
+        let original = term.base_palette.bg;
+        dispatch_osc(&mut term, b"11;#ff0000");
+        dispatch_osc(&mut term, b"111");
+        assert_eq!(term.palette.bg, original);
     }
 
     #[test]
     fn osc_112_restores_configured_cursor_fallback() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"12;#ff0000");
-        bag.dispatch(b"112");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"12;#ff0000");
+        dispatch_osc(&mut term, b"112");
         assert_eq!(
-            bag.palette.cursor,
-            Some(bag.base_palette.cursor.unwrap_or(bag.base_palette.fg))
+            term.palette.cursor,
+            Some(term.base_palette.cursor.unwrap_or(term.base_palette.fg))
         );
     }
 
     #[test]
     fn osc_112_restores_the_configured_cursor_after_foreground_changes() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"10;#ff0000");
-        bag.dispatch(b"12;#0000ff");
-        bag.dispatch(b"112");
-        bag.dispatch(b"12;?");
-        assert_eq!(bag.pending, b"\x1b]12;rgb:cccc/cccc/cccc\x1b\\");
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"10;#ff0000");
+        dispatch_osc(&mut term, b"12;#0000ff");
+        dispatch_osc(&mut term, b"112");
+        dispatch_osc(&mut term, b"12;?");
+        assert_eq!(term.effects.host_bytes, b"\x1b]12;rgb:cccc/cccc/cccc\x1b\\");
     }
 
     #[test]
@@ -1523,16 +1425,16 @@ mod tests {
 
     #[test]
     fn osc_1337_non_image_accepted_silently() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"1337;SetMark");
-        assert!(bag.pending.is_empty());
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"1337;SetMark");
+        assert!(term.effects.host_bytes.is_empty());
     }
 
     #[test]
     fn osc_1337_reports_policy_filtered_capabilities() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"1337;Capabilities");
-        let reply = String::from_utf8(bag.pending).unwrap();
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"1337;Capabilities");
+        let reply = String::from_utf8(term.take_pending_output()).unwrap();
         assert!(reply.starts_with("\x1b]1337;Capabilities="));
         assert!(reply.contains("Cw"));
         assert!(reply.contains("Sx"));
@@ -1541,192 +1443,178 @@ mod tests {
 
     #[test]
     fn osc_1337_capabilities_hide_clipboard_when_writes_are_denied() {
-        let mut bag = Bag::new().with_clipboard_permissions(ClipboardPermissions {
-            write: PermissionPolicy::Deny,
-            ..ClipboardPermissions::default()
-        });
-        bag.dispatch(b"1337;Capabilities");
-        let reply = String::from_utf8(bag.pending).unwrap();
+        let mut term = osc_terminal(
+            4,
+            2,
+            ClipboardPermissions {
+                write: PermissionPolicy::Deny,
+                ..ClipboardPermissions::default()
+            },
+        );
+        dispatch_osc(&mut term, b"1337;Capabilities");
+        let reply = String::from_utf8(term.take_pending_output()).unwrap();
         assert!(!reply.contains("Cw"));
         assert!(reply.contains("Sx"));
     }
 
     #[test]
     fn osc_8_same_id_reuses_link_id() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"8;id=foo;https://example.com");
-        let id_first = bag.current_link().unwrap();
-        bag.dispatch(b"8;;"); // close
-        bag.dispatch(b"8;id=foo;https://example.com");
-        let id_again = bag.current_link().unwrap();
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"8;id=foo;https://example.com");
+        let id_first = term.active.current_hyperlink.unwrap();
+        dispatch_osc(&mut term, b"8;;"); // close
+        dispatch_osc(&mut term, b"8;id=foo;https://example.com");
+        let id_again = term.active.current_hyperlink.unwrap();
         assert_eq!(id_first, id_again);
     }
 
     // ---- OSC 133 - shell integration ----
 
-    impl Bag {
-        /// Move the test screen's cursor. The active row index is derived
-        /// from `cursor.row` + viewport, so OSC 133 landing points are
-        /// selected by moving the cursor before dispatching.
-        fn move_cursor(
-            &mut self,
-            col: u32,
-            row: u32,
-        ) {
-            self.screen.cursor.col = col;
-            self.screen.cursor.row = row;
-        }
-
-        fn row_at(
-            &self,
-            screen_row: u32,
-        ) -> &Row {
-            let first_visible = self.viewport.top_index(self.screen.grid.rows.len());
-            &self.screen.grid.rows[first_visible + screen_row as usize]
-        }
-    }
-
     #[test]
     fn osc_133_a_marks_prompt_row_and_records_prompt_pointer() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 2);
-        bag.dispatch(b"133;A");
-        assert!(bag.row_at(2).prompt_start);
-        assert_eq!(bag.prompt_row, Some(2));
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 2);
+        dispatch_osc(&mut term, b"133;A");
+        assert!(term.visible_row(2).prompt_start);
+        assert_eq!(term.metadata.current_prompt_row, Some(2));
     }
 
     #[test]
     fn osc_133_b_is_parsed_without_storing() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 1);
-        bag.dispatch(b"133;B");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 1);
+        dispatch_osc(&mut term, b"133;B");
         // B is deliberately a no-op at the storage layer - it shouldn't
         // mark prompt/output rows or record a prompt pointer.
-        assert!(!bag.row_at(1).prompt_start);
-        assert!(!bag.row_at(1).output_start);
-        assert_eq!(bag.prompt_row, None);
+        assert!(!term.visible_row(1).prompt_start);
+        assert!(!term.visible_row(1).output_start);
+        assert_eq!(term.metadata.current_prompt_row, None);
     }
 
     #[test]
     fn osc_133_c_marks_output_row() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 3);
-        bag.dispatch(b"133;C");
-        assert!(bag.row_at(3).output_start);
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 3);
+        dispatch_osc(&mut term, b"133;C");
+        assert!(term.visible_row(3).output_start);
     }
 
     #[test]
     fn osc_133_d_stamps_exit_status_onto_prompt_row() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 1);
-        bag.dispatch(b"133;A");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 1);
+        dispatch_osc(&mut term, b"133;A");
         // Cursor moves with output; D arrives on a later row but the exit
         // status must land on the prompt's row.
-        bag.move_cursor(5, 3);
-        bag.dispatch(b"133;D;42");
-        assert_eq!(bag.row_at(1).exit_status, Some(42));
-        assert_eq!(bag.row_at(3).exit_status, None);
+        move_cursor(&mut term, 5, 3);
+        dispatch_osc(&mut term, b"133;D;42");
+        assert_eq!(term.visible_row(1).exit_status, Some(42));
+        assert_eq!(term.visible_row(3).exit_status, None);
     }
 
     #[test]
     fn osc_133_d_defaults_exit_to_zero_when_missing() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 0);
-        bag.dispatch(b"133;A");
-        bag.dispatch(b"133;D");
-        assert_eq!(bag.row_at(0).exit_status, Some(0));
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 0);
+        dispatch_osc(&mut term, b"133;A");
+        dispatch_osc(&mut term, b"133;D");
+        assert_eq!(term.visible_row(0).exit_status, Some(0));
     }
 
     #[test]
     fn osc_133_d_ignores_non_numeric_exit() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 0);
-        bag.dispatch(b"133;A");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 0);
+        dispatch_osc(&mut term, b"133;A");
         // A shell that omits the numeric status (e.g. emits D;aid=xyz)
         // still marks "command finished" - we pick success by default
         // rather than painting every prompt red.
-        bag.dispatch(b"133;D;not-a-number");
-        assert_eq!(bag.row_at(0).exit_status, Some(0));
+        dispatch_osc(&mut term, b"133;D;not-a-number");
+        assert_eq!(term.visible_row(0).exit_status, Some(0));
     }
 
     #[test]
     fn osc_133_d_without_prior_a_is_silent() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(5, 2);
-        bag.dispatch(b"133;D;1");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 5, 2);
+        dispatch_osc(&mut term, b"133;D;1");
         // No A preceded -> no row to stamp. Must not accidentally blow up
         // or mark the current-cursor row.
-        for screen_row in 0..bag.viewport.rows {
-            assert_eq!(bag.row_at(screen_row).exit_status, None);
+        for screen_row in 0..term.viewport.rows {
+            assert_eq!(term.visible_row(screen_row).exit_status, None);
         }
     }
 
     #[test]
     fn osc_133_a_overwrites_previous_pending_prompt() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 0);
-        bag.dispatch(b"133;A");
-        bag.move_cursor(0, 2);
-        bag.dispatch(b"133;A");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 0);
+        dispatch_osc(&mut term, b"133;A");
+        move_cursor(&mut term, 0, 2);
+        dispatch_osc(&mut term, b"133;A");
         // A-without-D sequences are common when shell integration is
         // mid-transition. A metadata-only first prompt should not become an
         // empty historical command block, and the second A should take over
         // as the target of the next D.
-        bag.dispatch(b"133;D;7");
-        assert_eq!(bag.row_at(2).exit_status, Some(7));
-        assert!(bag.row_at(2).prompt_start);
-        assert!(bag.screen.scrollback_blocks.is_empty());
+        dispatch_osc(&mut term, b"133;D;7");
+        assert_eq!(term.visible_row(2).exit_status, Some(7));
+        assert!(term.visible_row(2).prompt_start);
+        assert!(term.active.scrollback_blocks.is_empty());
     }
 
     #[test]
     fn osc_133_ignores_extra_key_value_args() {
         // iTerm2-style payloads include `aid=...`, `cl=...`, etc. We ignore
         // them rather than reject, matching how other terminals behave.
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 1);
-        bag.dispatch(b"133;A;aid=abc;cl=m");
-        assert!(bag.row_at(1).prompt_start);
-        assert_eq!(bag.prompt_row, Some(1));
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 1);
+        dispatch_osc(&mut term, b"133;A;aid=abc;cl=m");
+        assert!(term.visible_row(1).prompt_start);
+        assert_eq!(term.metadata.current_prompt_row, Some(1));
     }
 
     #[test]
     fn osc_133_unknown_kind_is_silent() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 1);
-        bag.dispatch(b"133;Z");
-        assert!(!bag.row_at(1).prompt_start);
-        assert!(!bag.row_at(1).output_start);
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 1);
+        dispatch_osc(&mut term, b"133;Z");
+        assert!(!term.visible_row(1).prompt_start);
+        assert!(!term.visible_row(1).output_start);
     }
 
     #[test]
     fn osc_133_a_clears_stale_exit_status_on_recycled_row() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 0);
-        bag.dispatch(b"133;A");
-        bag.dispatch(b"133;D;5");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 0);
+        dispatch_osc(&mut term, b"133;A");
+        dispatch_osc(&mut term, b"133;D;5");
         // Same row later becomes a fresh prompt (e.g. in-place redraw).
-        bag.move_cursor(0, 0);
-        bag.dispatch(b"133;A");
-        assert_eq!(bag.row_at(0).exit_status, None);
+        move_cursor(&mut term, 0, 0);
+        dispatch_osc(&mut term, b"133;A");
+        assert_eq!(term.visible_row(0).exit_status, None);
     }
 
     // ---- OSC 633 - VS Code shell integration ----
 
     #[test]
     fn osc_633_a_b_c_d_alias_osc_133_lifecycle() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.move_cursor(0, 1);
-        bag.dispatch(b"633;A");
-        bag.move_cursor(2, 1);
-        bag.dispatch(b"633;B");
-        bag.move_cursor(0, 2);
-        bag.dispatch(b"633;C");
-        bag.dispatch(b"633;D;12");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        move_cursor(&mut term, 0, 1);
+        dispatch_osc(&mut term, b"633;A");
+        move_cursor(&mut term, 2, 1);
+        dispatch_osc(&mut term, b"633;B");
+        move_cursor(&mut term, 0, 2);
+        dispatch_osc(&mut term, b"633;C");
+        dispatch_osc(&mut term, b"633;D;12");
 
-        assert!(bag.row_at(1).prompt_start);
-        assert!(bag.row_at(2).output_start);
-        assert_eq!(bag.row_at(1).exit_status, Some(12));
-        let meta = bag.command_metas.get(&1).expect("prompt metadata");
+        assert!(term.visible_row(1).prompt_start);
+        assert!(term.visible_row(2).output_start);
+        assert_eq!(term.visible_row(1).exit_status, Some(12));
+        let meta = term
+            .metadata
+            .command_metas
+            .get(&1)
+            .expect("prompt metadata");
         assert_eq!(meta.command_col, Some(2));
         assert_eq!(meta.command_row, Some(1));
         assert_eq!(meta.output_row, Some(2));
@@ -1739,42 +1627,56 @@ mod tests {
 
     #[test]
     fn osc_633_cwd_property_accepts_absolute_local_path() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"633;P;Cwd=/tmp/project");
-        assert_eq!(bag.cwd.as_deref(), Some(Path::new("/tmp/project")));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"633;P;Cwd=/tmp/project");
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(Path::new("/tmp/project"))
+        );
     }
 
     #[test]
     fn osc_633_cwd_property_accepts_file_uri_like_osc_7() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"633;P;Cwd=file://localhost/tmp/project%20space");
-        assert_eq!(bag.cwd.as_deref(), Some(Path::new("/tmp/project space")));
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"633;P;Cwd=file://localhost/tmp/project%20space");
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(Path::new("/tmp/project space"))
+        );
     }
 
     #[test]
     fn osc_633_cwd_property_rejects_relative_path() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"633;P;Cwd=relative/project");
-        assert_eq!(bag.cwd, None);
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"633;P;Cwd=relative/project");
+        assert_eq!(term.metadata.current_directory, None);
     }
 
     #[test]
     fn osc_633_command_line_is_recorded_as_untrusted_metadata() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.dispatch(b"633;A");
-        bag.dispatch(b"633;E;cargo\\x20test;nonce-123");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        dispatch_osc(&mut term, b"633;A");
+        dispatch_osc(&mut term, b"633;E;cargo\\x20test;nonce-123");
 
-        let meta = bag.command_metas.get(&0).expect("prompt metadata");
+        let meta = term
+            .metadata
+            .command_metas
+            .get(&0)
+            .expect("prompt metadata");
         assert_eq!(meta.untrusted_command_line.as_deref(), Some("cargo test"));
     }
 
     #[test]
     fn osc_633_command_line_decodes_escaped_ascii_and_backslash() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.dispatch(b"633;A");
-        bag.dispatch(b"633;E;printf\\x20foo\\x3Bbar\\\\baz\\x0Aline2");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        dispatch_osc(&mut term, b"633;A");
+        dispatch_osc(&mut term, b"633;E;printf\\x20foo\\x3Bbar\\\\baz\\x0Aline2");
 
-        let meta = bag.command_metas.get(&0).expect("prompt metadata");
+        let meta = term
+            .metadata
+            .command_metas
+            .get(&0)
+            .expect("prompt metadata");
         assert_eq!(
             meta.untrusted_command_line.as_deref(),
             Some("printf foo;bar\\baz\nline2")
@@ -1783,19 +1685,23 @@ mod tests {
 
     #[test]
     fn osc_633_command_line_invalid_escape_is_ignored() {
-        let mut bag = Bag::with_screen(10, 4);
-        bag.dispatch(b"633;A");
-        bag.dispatch(b"633;E;cargo\\qtest");
+        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        dispatch_osc(&mut term, b"633;A");
+        dispatch_osc(&mut term, b"633;E;cargo\\qtest");
 
-        let meta = bag.command_metas.get(&0).expect("prompt metadata");
+        let meta = term
+            .metadata
+            .command_metas
+            .get(&0)
+            .expect("prompt metadata");
         assert_eq!(meta.untrusted_command_line, None);
     }
 
     #[test]
     fn osc_633_command_line_without_prompt_is_silent() {
-        let mut bag = Bag::new();
-        bag.dispatch(b"633;E;cargo test;nonce-123");
-        assert!(bag.command_metas.is_empty());
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, b"633;E;cargo test;nonce-123");
+        assert!(term.metadata.command_metas.is_empty());
     }
 }
 

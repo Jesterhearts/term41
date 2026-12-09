@@ -190,38 +190,7 @@ pub(crate) fn apply(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(action) => {
-            let local_directory_report = dispatch::apply_osc_action(
-                action,
-                &mut terminal.clipboard,
-                &mut terminal.pending_clipboard_read,
-                &mut effects.host_bytes,
-                &mut effects.clipboard_requests,
-                &terminal.protocol.feature_permissions,
-                terminal.modes.c1_mode,
-                &mut terminal.metadata.current_directory,
-                &mut terminal.metadata.user_vars,
-                &mut terminal.hyperlinks,
-                &mut terminal.active,
-                &mut terminal.stash,
-                &mut terminal.selection,
-                &terminal.viewport,
-                terminal.on_alt_screen,
-                &mut terminal.metadata.current_title,
-                &mut terminal.metadata.current_prompt_row,
-                &mut terminal.metadata.shell_integration_phase,
-                &mut terminal.metadata.command_metas,
-                &mut terminal.activity,
-                &mut terminal.palette,
-                &terminal.base_palette,
-                &mut terminal.dec_color,
-                &mut terminal.runtime_colors,
-                terminal.cell_width,
-                terminal.cell_height,
-                terminal.modes.insert_mode,
-            );
-            if let Some(local) = local_directory_report {
-                terminal.metadata.current_directory_is_local_uri = local;
-            }
+            dispatch::apply_osc_action(action, terminal, effects);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::KittyGraphics(data)) => {

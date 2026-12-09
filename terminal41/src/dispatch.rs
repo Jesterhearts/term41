@@ -1,9 +1,5 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-
-use clip41::Clipboard;
 use config41::ColorPalette;
 use smol_str::SmolStr;
 use vtepp::Action;
@@ -11,11 +7,11 @@ use vtepp::Intermediates;
 use vtepp::Params;
 
 use crate::C1Mode;
-use crate::CommandMeta;
 use crate::DecColorSpace;
 use crate::DecColorState;
 use crate::FeaturePermissions;
-use crate::ShellIntegrationPhase;
+use crate::Terminal;
+use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::Vt52CursorAddr;
 use crate::conformance;
@@ -47,7 +43,6 @@ use crate::report_color_table;
 use crate::screen;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
-use crate::screen::hyperlink::HyperlinkRegistry;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 
@@ -281,77 +276,26 @@ pub(super) fn apply_vt52_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_osc_action(
     action: OscAction,
-    clipboard: &mut Clipboard,
-    pending_clipboard_read: &mut crate::io::clipboard::ClipboardReads,
-    pending_output: &mut Vec<u8>,
-    clipboard_requests: &mut Vec<crate::ClipboardRequest>,
-    feature_permissions: &FeaturePermissions,
-    c1_mode: C1Mode,
-    current_directory: &mut Option<PathBuf>,
-    user_vars: &mut HashMap<String, String>,
-    hyperlinks: &mut HyperlinkRegistry,
-    active: &mut Screen,
-    stash: &mut Screen,
-    selection: &mut Option<crate::selection::Selection>,
-    viewport: &Viewport,
-    on_alt_screen: bool,
-    current_title: &mut Option<String>,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    command_metas: &mut HashMap<u64, CommandMeta>,
-    activity: &mut crate::activity::TerminalActivity,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &mut DecColorState,
-    runtime_colors: &mut RuntimeColorOverrides,
-    cell_width: u32,
-    cell_height: u32,
-    insert_mode: bool,
-) -> Option<bool> {
+    terminal: &mut Terminal,
+    effects: &mut TerminalEffects,
+) {
     match action {
         OscAction::TextSizing(data) => {
-            let view = screen::screen_viewport(active, viewport);
-            let preserve_scrollback = !on_alt_screen && !screen::page_memory_active(active);
+            let active = &mut terminal.active;
+            let view = screen::screen_viewport(active, &terminal.viewport);
+            let preserve_scrollback =
+                !terminal.on_alt_screen && !screen::page_memory_active(active);
             crate::parser::write::put_sized_text(
                 active,
                 &view,
                 &data,
-                insert_mode,
+                terminal.modes.insert_mode,
                 preserve_scrollback,
             );
-            None
         }
-        OscAction::Standard(data) => handle_osc()
-            .payload(&data)
-            .clipboard(clipboard)
-            .pending_clipboard_read(pending_clipboard_read)
-            .pending_output(pending_output)
-            .clipboard_requests(clipboard_requests)
-            .feature_permissions(feature_permissions)
-            .c1_mode(c1_mode)
-            .current_directory(current_directory)
-            .user_vars(user_vars)
-            .hyperlinks(hyperlinks)
-            .active_screen(active)
-            .stashed_screen(stash)
-            .selection(selection)
-            .viewport(viewport)
-            .on_alt_screen(on_alt_screen)
-            .current_title(current_title)
-            .current_prompt_row(current_prompt_row)
-            .shell_integration_phase(shell_integration_phase)
-            .command_metas(command_metas)
-            .activity(activity)
-            .palette(palette)
-            .base_palette(base_palette)
-            .dec_color(dec_color)
-            .runtime_colors(runtime_colors)
-            .cell_width(cell_width)
-            .cell_height(cell_height)
-            .call(),
+        OscAction::Standard(data) => handle_osc(&data, terminal, effects),
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
         }

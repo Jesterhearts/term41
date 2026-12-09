@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use super::directory;
@@ -88,39 +87,6 @@ pub(super) fn parse_osc_633(rest: &[u8]) -> Option<VscodeShellIntegrationAction>
         b"P" => parse_osc_633_property(args),
         b"E" => parse_osc_633_command_line(args).map(VscodeShellIntegrationAction::SetCommandLine),
         _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn apply_vscode(
-    action: VscodeShellIntegrationAction,
-    current_directory: &mut Option<PathBuf>,
-    screen: &mut Screen,
-    selection: &mut Option<crate::selection::Selection>,
-    viewport: &Viewport,
-    on_alt_screen: bool,
-    current_prompt_row: &mut Option<u64>,
-    shell_integration_phase: &mut ShellIntegrationPhase,
-    command_metas: &mut HashMap<u64, CommandMeta>,
-) {
-    match action {
-        VscodeShellIntegrationAction::Lifecycle(action) => apply(
-            action,
-            screen,
-            selection,
-            viewport,
-            on_alt_screen,
-            current_prompt_row,
-            shell_integration_phase,
-            command_metas,
-        ),
-        VscodeShellIntegrationAction::SetDirectory(action) => {
-            directory::apply(action, current_directory);
-        }
-        VscodeShellIntegrationAction::SetCommandLine(command_line) if !on_alt_screen => {
-            apply_command_line_metadata(command_line, *current_prompt_row, command_metas);
-        }
-        VscodeShellIntegrationAction::SetCommandLine(_) => {}
     }
 }
 
@@ -232,7 +198,7 @@ fn parse_osc_633_command_line(args: &[u8]) -> Option<String> {
     decode_osc_633_command_line(command_line)
 }
 
-fn apply_command_line_metadata(
+pub(super) fn apply_command_line_metadata(
     command_line: String,
     current_prompt_row: Option<u64>,
     command_metas: &mut HashMap<u64, CommandMeta>,

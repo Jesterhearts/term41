@@ -59,11 +59,14 @@ pub(super) fn parse_absolute_or_file(value: &[u8]) -> Option<DirectoryAction> {
 pub(super) fn apply(
     action: DirectoryAction,
     current_directory: &mut Option<PathBuf>,
+    current_directory_is_local_uri: &mut bool,
 ) {
-    match action {
-        DirectoryAction::Clear => *current_directory = None,
-        DirectoryAction::Set { path, .. } => *current_directory = Some(path),
-    }
+    let (path, local_uri) = match action {
+        DirectoryAction::Clear => (None, false),
+        DirectoryAction::Set { path, local_uri } => (Some(path), local_uri),
+    };
+    *current_directory = path;
+    *current_directory_is_local_uri = local_uri;
 }
 
 fn absolute_directory_action(
