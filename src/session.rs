@@ -221,9 +221,10 @@ pub(crate) fn spawn_session(
     let foreground = pty.foreground();
     let worker_foreground = foreground.clone();
     let start_terminal = Box::new(move || {
-        let worker = worker
-            .upgrade()
-            .ok_or_else(|| std::io::Error::other("terminal session was closed"))?;
+        let Some(worker) = worker.upgrade() else {
+            start_failure.finish_session(RecordingEnd::TerminalClosed);
+            return Err(std::io::Error::other("terminal session was closed"));
+        };
         let result = worker.spawn_with_shutdown(
             format!("terminal-{}", id.0),
             worker_terminal,
