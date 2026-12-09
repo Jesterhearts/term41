@@ -16,19 +16,29 @@ pub(in crate::renderer::r#impl) fn render_overlay(
 ) {
     push_card_paint(overlay.rects, bg_vertices, bg_indices);
     for label in overlay.labels {
-        render_label_cells(
-            renderer,
-            font_system,
-            &label.cells,
-            label.x,
-            label.y,
-            layout.baseline,
-            layout.cell_w,
-            pack_color(&label.color, 255),
-            label.round_y_up,
-            fg,
-        );
+        render_overlay_label(renderer, font_system, &label, layout, fg);
     }
+}
+
+pub(super) fn render_overlay_label(
+    renderer: &mut Renderer,
+    font_system: &mut FontSystem,
+    label: &renderer41::overlay::Label,
+    layout: &FrameLayout,
+    fg: &mut FgGeometry,
+) {
+    render_label_cells(
+        renderer,
+        font_system,
+        &label.cells,
+        label.x,
+        label.y,
+        layout.baseline,
+        layout.cell_w,
+        pack_color(&label.color, 255),
+        label.round_y_up,
+        fg,
+    );
 }
 
 /// Shape a single line of popup text and push its glyph quads.
@@ -127,7 +137,7 @@ pub(super) fn push_card_item(
     push_card_paint(card_item_paint(rect, style, color), bg_vertices, bg_indices);
 }
 
-fn push_card_paint(
+pub(super) fn push_card_paint(
     paint: Vec<CardPaint>,
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,

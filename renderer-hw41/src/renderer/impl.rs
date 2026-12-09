@@ -31,14 +31,11 @@ use renderer41::gutter_popup_origin;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::apply_terminal_layout_offsets;
-use renderer41::layout::command_completion_layout;
-use renderer41::layout::command_completion_list_y;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 #[cfg(test)]
 use renderer41::layout::terminal_block_y_offset_rows;
-use renderer41::layout::truncate_command_label;
 use renderer41::layout::visible_command_editor;
 use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::centered_ink_origin_x;

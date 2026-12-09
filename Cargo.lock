@@ -3981,7 +3981,6 @@ dependencies = [
  "smol_str 0.3.7",
  "terminal41",
  "tracing",
- "unicode-width",
  "wgpu",
  "winit",
 ]
@@ -4001,7 +4000,6 @@ dependencies = [
  "softbuffer",
  "terminal41",
  "unicode-segmentation",
- "unicode-width",
  "utils41",
  "winit",
 ]
@@ -4017,6 +4015,7 @@ dependencies = [
  "smol_str 0.3.7",
  "terminal41",
  "unicode-segmentation",
+ "unicode-width",
  "utils41",
 ]
 

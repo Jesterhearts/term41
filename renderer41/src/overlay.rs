@@ -1,3 +1,4 @@
+mod command_completion;
 mod command_palette;
 mod history_confirmation;
 mod history_deletion;
@@ -6,6 +7,8 @@ mod permission_modal;
 mod recording_popup;
 mod toast;
 
+pub use command_completion::CompletionPaint;
+pub use command_completion::command_completion;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_row_at;
 pub use history_confirmation::history_confirmation_modal;
@@ -38,6 +41,23 @@ pub struct Label {
     pub y: f32,
     pub color: Srgb<u8>,
     pub round_y_up: bool,
+}
+
+impl Label {
+    fn new(
+        text: &str,
+        x: f32,
+        y: f32,
+        color: Srgb<u8>,
+    ) -> Self {
+        Self {
+            cells: crate::text::chrome_cells(text, usize::MAX),
+            x,
+            y,
+            color,
+            round_y_up: false,
+        }
+    }
 }
 
 impl Overlay {
@@ -77,14 +97,7 @@ impl Overlay {
         y: f32,
         color: Srgb<u8>,
     ) {
-        let cells = crate::text::chrome_cells(text, usize::MAX);
-        self.labels.push(Label {
-            cells,
-            x,
-            y,
-            color,
-            round_y_up: false,
-        });
+        self.labels.push(Label::new(text, x, y, color));
     }
 
     fn centered_label(

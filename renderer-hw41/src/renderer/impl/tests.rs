@@ -8,6 +8,7 @@ mod geometry_tests {
     use font41::DrcsGeometryClass;
     use font41::attrs::CellAttrs;
     use palette::Srgb;
+    use renderer41::layout::command_completion_layout;
     use renderer41::layout::terminal_row_y;
     use renderer41::text::GlyphLayout;
     use terminal41::LineAttr;
@@ -27,7 +28,6 @@ mod geometry_tests {
     use super::append_gutter_marker;
     use super::clip_image_quad;
     use super::collect_row_glyphs;
-    use super::command_completion_layout;
     use super::dirty_rect_clear_geometry;
     use super::drcs_geometry_class;
     use super::fg_batch_for_page;

@@ -12,6 +12,7 @@ palette.workspace              = true
 smol_str.workspace             = true
 terminal41.workspace           = true
 unicode-segmentation.workspace = true
+unicode-width.workspace        = true
 utils41.workspace              = true
 
 [lints]

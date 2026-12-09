@@ -5,24 +5,23 @@ edition = "2024"
 license = "Unlicense"
 
 [dependencies]
-atomic-write-file       = { version = "0.3.1", optional = true }
-bytemuck                = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
-commands41.workspace    = true
-config41.workspace      = true
-dirs.workspace          = true
-evictor                 = "0.7.2"
-font41.workspace        = true
-image41.workspace       = true
-log.workspace           = true
-palette.workspace       = true
-pollster                = "1.0.3"
-renderer41.workspace    = true
-smol_str.workspace      = true
-terminal41.workspace    = true
-tracing.workspace       = true
-unicode-width.workspace = true
-wgpu                    = { version = "31.0.1", default-features = false, features = ["gles", "serde", "wgsl"] }
-winit.workspace         = true
+atomic-write-file    = { version = "0.3.1", optional = true }
+bytemuck             = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
+commands41.workspace = true
+config41.workspace   = true
+dirs.workspace       = true
+evictor              = "0.7.2"
+font41.workspace     = true
+image41.workspace    = true
+log.workspace        = true
+palette.workspace    = true
+pollster             = "1.0.3"
+renderer41.workspace = true
+smol_str.workspace   = true
+terminal41.workspace = true
+tracing.workspace    = true
+wgpu                 = { version = "31.0.1", default-features = false, features = ["gles", "serde", "wgsl"] }
+winit.workspace      = true
 
 [features]
 oxideav = ["image41/oxideav"]

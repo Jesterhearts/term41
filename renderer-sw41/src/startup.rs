@@ -45,15 +45,14 @@ use renderer41::frame_state::duration_until_next_phase;
 use renderer41::gutter_popup_origin;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
-use renderer41::layout::command_completion_layout;
-use renderer41::layout::command_completion_list_y;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::image_render_order;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::layout::terminal_block_y_offset_rows;
-use renderer41::layout::truncate_command_label;
 use renderer41::layout::visible_command_editor;
+use renderer41::overlay::CompletionPaint;
+use renderer41::overlay::command_completion;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_width;
 use renderer41::paint::gutter_fill_bg_for_col0;
@@ -1062,6 +1061,15 @@ fn label_row(
     prompt_start: bool,
 ) -> RowSnapshot {
     let cells = renderer41::text::chrome_cells(text, usize::MAX);
+    label_row_from_cells(cells, fg, bg, prompt_start)
+}
+
+fn label_row_from_cells(
+    cells: Vec<smol_str::SmolStr>,
+    fg: Srgb<u8>,
+    bg: Srgb<u8>,
+    prompt_start: bool,
+) -> RowSnapshot {
     let len = cells.len();
     RowSnapshot {
         screen_row: 0,
@@ -1228,83 +1236,25 @@ fn paint_command_editor(
     width: usize,
     height: usize,
 ) {
-    let Some(completion) = command_completion_layout(snap, layout) else {
-        return;
-    };
-    let cell_w = layout.cell_w;
-    let cell_h = layout.cell_h;
-    if let Some(text) = editor.completion.as_deref() {
-        let label = truncate_command_label(text, completion.cols);
-        let row = label_row(&label, Srgb::new(125, 136, 155), snap.palette.bg, false);
-        paint_shaped_label(
-            font_system,
-            glyph_cache,
-            snap,
-            buffer,
-            width,
-            height,
-            &row,
-            completion.x,
-            completion.y,
-        );
-    }
-
-    if editor.candidates.is_empty() {
-        return;
-    }
-
-    let list_cells = editor
-        .candidates
-        .iter()
-        .map(|candidate| unicode_width::UnicodeWidthStr::width(candidate.as_str()) + 2)
-        .max()
-        .unwrap_or(1)
-        .min(snap.viewport_cols as usize)
-        .max(1);
-    let list_w = list_cells as f32 * cell_w;
-    let list_h = editor.candidates.len().min(snap.viewport_rows as usize) as f32 * cell_h;
-    let list_x = completion
-        .x
-        .min(layout.gutter_px + snap.viewport_cols as f32 * cell_w - list_w);
-    let list_y = command_completion_list_y(&completion, list_h, snap, layout);
-
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
-    paint_card_spans(
-        buffer,
-        width,
-        height,
-        card_paint((list_x, list_y, list_w, list_h), &style),
-    );
-    for (idx, candidate) in editor
-        .candidates
-        .iter()
-        .take(snap.viewport_rows as usize)
-        .enumerate()
-    {
-        let row_y = list_y + idx as f32 * cell_h;
-        let active = idx == editor.candidate_index;
-        if active {
-            paint_card_spans(
-                buffer,
-                width,
-                height,
-                card_item_paint((list_x, row_y, list_w, cell_h), &style, style.highlight),
-            );
+    for paint in command_completion(snap, editor, layout, &style) {
+        match paint {
+            CompletionPaint::Rects(rects) => paint_card_spans(buffer, width, height, rects),
+            CompletionPaint::Label { label, background } => {
+                let row = label_row_from_cells(label.cells, label.color, background, false);
+                paint_shaped_label(
+                    font_system,
+                    glyph_cache,
+                    snap,
+                    buffer,
+                    width,
+                    height,
+                    &row,
+                    label.x,
+                    label.y,
+                );
+            }
         }
-        let label = truncate_command_label(candidate, list_cells.saturating_sub(1));
-        let fg = if active { style.text } else { style.muted };
-        let row = label_row(&label, fg, style.surface, false);
-        paint_shaped_label(
-            font_system,
-            glyph_cache,
-            snap,
-            buffer,
-            width,
-            height,
-            &row,
-            list_x + cell_w,
-            row_y,
-        );
     }
 }
 
