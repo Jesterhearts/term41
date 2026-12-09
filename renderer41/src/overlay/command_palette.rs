@@ -129,7 +129,7 @@ pub fn command_palette(
         color: text_fg,
         round_y_up: false,
     });
-    if palette_view.show_cursor {
+    if palette_view.show_cursor && text_cells > 0 {
         overlay.rect(
             (
                 panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,

@@ -322,9 +322,10 @@ fn upload_frame(
     pixels: &[u8],
 ) {
     let premultiplied;
-    let pixels = if pixels.chunks_exact(4).any(|pixel| pixel[3] != 255) {
-        premultiplied = pixels
-            .chunks_exact(4)
+    let (rgba, _) = pixels.as_chunks::<4>();
+    let pixels = if rgba.iter().any(|pixel| pixel[3] != 255) {
+        premultiplied = rgba
+            .iter()
             .flat_map(|pixel| {
                 let alpha = u16::from(pixel[3]);
                 let scale = |channel: u8| ((u16::from(channel) * alpha + 127) / 255) as u8;

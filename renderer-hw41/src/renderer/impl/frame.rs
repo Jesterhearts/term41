@@ -642,23 +642,6 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(modal) = history_confirmation {
-        render_overlay(
-            renderer,
-            font_system,
-            renderer41::overlay::history_confirmation_modal(
-                modal,
-                &chrome_layout,
-                &card_style,
-                surface_size,
-            ),
-            &chrome_layout,
-            &mut geometry.overlay_bg_vertices,
-            &mut geometry.overlay_bg_indices,
-            &mut geometry.overlay_fg,
-        );
-    }
-
     if let Some(command_editor) = command_editor
         && !snap.search_active
     {
@@ -690,14 +673,28 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(modal) = permission_modal {
+    let modal = permission_modal
+        .map(|modal| {
+            renderer41::overlay::permission_modal(modal, &chrome_layout, &card_style, surface_size)
+        })
+        .or_else(|| {
+            history_confirmation.map(|modal| {
+                renderer41::overlay::history_confirmation_modal(
+                    modal,
+                    &chrome_layout,
+                    &card_style,
+                    surface_size,
+                )
+            })
+        });
+    if let Some(modal) = modal {
         geometry.top_overlay_bg_vertices.clear();
         geometry.top_overlay_bg_indices.clear();
         geometry.top_overlay_fg = Default::default();
         render_overlay(
             renderer,
             font_system,
-            renderer41::overlay::permission_modal(modal, &chrome_layout, &card_style, surface_size),
+            modal,
             &chrome_layout,
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,

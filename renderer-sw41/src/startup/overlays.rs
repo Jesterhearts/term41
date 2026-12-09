@@ -57,12 +57,6 @@ impl OverlayPainter<'_> {
                 layout,
             );
         }
-        if let Some(modal) = &overlays.history_confirmation {
-            self.paint(
-                overlay::history_confirmation_modal(modal, layout, &style, size),
-                layout,
-            );
-        }
     }
 
     pub(super) fn paint_top(
@@ -95,6 +89,11 @@ impl OverlayPainter<'_> {
         if let Some(modal) = &overlays.permission_modal {
             self.paint(
                 overlay::permission_modal(modal, layout, &style, size),
+                layout,
+            );
+        } else if let Some(modal) = &overlays.history_confirmation {
+            self.paint(
+                overlay::history_confirmation_modal(modal, layout, &style, size),
                 layout,
             );
         }
