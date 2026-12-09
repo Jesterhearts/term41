@@ -427,6 +427,41 @@ impl WatchPaths {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reloading_an_invalid_replacement_does_not_enable_default_shortcuts() {
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+
+        let current = Mutex::new(None);
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "term41-keybinding-reload-{}-{stamp}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        reload_from(&current, &path).unwrap();
+        let key = Key::Character("w".into());
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let binding = || {
+            current
+                .lock()
+                .as_ref()
+                .unwrap()
+                .keybindings
+                .lookup(&key, mods)
+        };
+        assert_eq!(binding(), Some(crate::keybindings::Action::CloseActiveTab));
+
+        std::fs::write(
+            &path,
+            r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "typo" }]"#,
+        )
+        .unwrap();
+        reload_from(&current, &path).unwrap();
+        assert_eq!(binding(), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn reloads_when_the_external_target_of_a_dangling_config_link_is_created() {

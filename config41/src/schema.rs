@@ -255,8 +255,8 @@ fn normalize_ignored_path(path: &str) -> String {
 
 /// Map the optional `keybindings = [...]` toml field onto a
 /// [`Keybindings`]. Returns [`Keybindings::defaults`] when the key is
-/// absent; an empty array (`keybindings = []`) is honoured as "no
-/// bindings" so users can disable them all to debug a conflict.
+/// absent. A supplied list replaces the defaults, even if it contains no
+/// valid entries.
 fn build_keybindings(
     raw: Option<Vec<KeybindingConfig>>,
     path: &dyn Display,

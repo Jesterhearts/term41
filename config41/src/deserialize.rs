@@ -82,7 +82,6 @@ where
 {
     match Option::<Vec<toml::Value>>::deserialize(deserializer) {
         Ok(Some(entries)) => {
-            let explicit_empty = entries.is_empty();
             let parsed: Vec<KeybindingConfig> = entries
                 .into_iter()
                 .enumerate()
@@ -94,12 +93,12 @@ where
                     }
                 })
                 .collect();
-            Ok((explicit_empty || !parsed.is_empty()).then_some(parsed))
+            Ok(Some(parsed))
         }
         Ok(None) => Ok(None),
         Err(e) => {
             warn!("failed to parse keybindings in config: {e}");
-            Ok(None)
+            Ok(Some(Vec::new()))
         }
     }
 }

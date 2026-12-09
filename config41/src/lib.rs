@@ -233,6 +233,10 @@ mod tests {
         let key = Key::Character("w".into());
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         assert_eq!(
+            parse("").keybindings.lookup(&key, mods),
+            Some(keybindings::Action::CloseActiveTab)
+        );
+        assert_eq!(
             parse("keybindings = []").keybindings.lookup(&key, mods),
             None
         );
@@ -240,7 +244,11 @@ mod tests {
             parse(r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "unknown" }]"#)
                 .keybindings
                 .lookup(&key, mods),
-            Some(keybindings::Action::CloseActiveTab)
+            None
+        );
+        assert_eq!(
+            parse("keybindings = false").keybindings.lookup(&key, mods),
+            None
         );
         assert_eq!(
             parse(
