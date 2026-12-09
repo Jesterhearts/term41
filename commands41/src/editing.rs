@@ -425,6 +425,7 @@ fn history_previous(
         &mut editor.history,
         &editor.buffer,
         &settings.history_entries,
+        settings.max_history,
     );
     apply_history_navigation(editor, navigation)
 }
@@ -437,6 +438,7 @@ fn history_next(
         &mut editor.history,
         &editor.buffer,
         &settings.history_entries,
+        settings.max_history,
     );
     apply_history_navigation(editor, navigation)
 }

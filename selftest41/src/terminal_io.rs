@@ -193,7 +193,7 @@ impl TerminalSession {
             render_mouse_reporting_demo(out, &[])?;
             #[cfg(not(unix))]
             execute!(out, EnableMouseCapture)?;
-            write!(out, "\x1b[?1003h\x1b[?1006h")?;
+            write!(out, "\x1b[?1003h\x1b[?1006h\x1b[?2004h")?;
             out.flush()?;
         }
 
@@ -203,7 +203,7 @@ impl TerminalSession {
             let out = self.terminal.backend_mut();
             #[cfg(not(unix))]
             execute!(out, DisableMouseCapture)?;
-            write!(out, "\x1b[?1006l\x1b[?1003l")?;
+            write!(out, "\x1b[?2004l\x1b[?1006l\x1b[?1003l")?;
             out.flush()?;
         }
         self.resume_tui(false)
@@ -489,11 +489,13 @@ fn capture_demo_input<W: Write>(
     render: fn(&mut W, &[String]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut chunks = Vec::new();
+    #[cfg(unix)]
+    let mut input = DemoInput::default();
     loop {
         #[cfg(unix)]
         let chunk = {
             let bytes = read_reply_bytes(Duration::from_millis(250))?;
-            if bytes == b"q" || bytes == b"Q" {
+            if input.has_quit_key(&bytes) {
                 return Ok(());
             }
             if bytes.is_empty() {
@@ -514,6 +516,54 @@ fn capture_demo_input<W: Write>(
         render(out, &chunks)?;
         out.flush()?;
     }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct DemoInput {
+    parser: vtepp::Parser,
+    pasting: bool,
+}
+
+#[cfg(unix)]
+impl DemoInput {
+    fn has_quit_key(
+        &mut self,
+        bytes: &[u8],
+    ) -> bool {
+        for action in self.parser.parse(bytes) {
+            match action {
+                vtepp::Action::CsiDispatch {
+                    params,
+                    action: '~',
+                    ..
+                } => match params.iter().next() {
+                    Some([200]) => self.pasting = true,
+                    Some([201]) => self.pasting = false,
+                    _ => {}
+                },
+                vtepp::Action::PrintAscii(text)
+                    if !self.pasting && text.iter().any(|byte| matches!(byte, b'q' | b'Q')) =>
+                {
+                    return true;
+                }
+                vtepp::Action::PrintText(text) if !self.pasting && text.contains(['q', 'Q']) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
+    let mut input = DemoInput::default();
+    assert!(!input.has_quit_key(b"\x1b[20"));
+    assert!(!input.has_quit_key(b"0~q\x1b[201~"));
+    assert!(input.has_quit_key(b"\x1b[<0;2;3Mq"));
 }
 
 fn wait_for_keypress() -> io::Result<()> {

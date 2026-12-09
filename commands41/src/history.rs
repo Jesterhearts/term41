@@ -44,6 +44,7 @@ pub(super) enum HistoryNavigation {
 #[derive(Debug, Clone)]
 struct CachedHistory {
     external: Vec<HistoryEntry>,
+    limit: usize,
     entries: std::sync::Arc<[String]>,
     words: std::sync::Arc<[String]>,
 }
@@ -60,8 +61,9 @@ pub(super) fn previous(
     history: &mut EditorHistory,
     current_buffer: &str,
     external: &[HistoryEntry],
+    limit: usize,
 ) -> Option<HistoryNavigation> {
-    let commands = commands(history, external);
+    let commands = commands(history, external, limit);
     if is_navigating(history) {
         return match commands
             .iter()
@@ -80,9 +82,10 @@ pub(super) fn next(
     history: &mut EditorHistory,
     current_buffer: &str,
     external: &[HistoryEntry],
+    limit: usize,
 ) -> Option<HistoryNavigation> {
     history.draft.as_ref()?;
-    let commands = commands(history, external);
+    let commands = commands(history, external, limit);
     commands
         .iter()
         .position(|command| command == current_buffer)
@@ -112,15 +115,21 @@ pub(super) fn push(
 pub(super) fn command_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
+    limit: usize,
 ) -> Vec<String> {
-    commands(history, external).iter().rev().cloned().collect()
+    commands(history, external, limit)
+        .iter()
+        .rev()
+        .cloned()
+        .collect()
 }
 
 pub(super) fn command_word_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
+    limit: usize,
 ) -> Vec<String> {
-    ensure_candidates(history, external);
+    ensure_candidates(history, external, limit);
     history
         .candidates
         .borrow()
@@ -133,8 +142,9 @@ pub(super) fn command_word_candidates(
 fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
+    limit: usize,
 ) -> std::sync::Arc<[String]> {
-    ensure_candidates(history, external);
+    ensure_candidates(history, external, limit);
     history
         .candidates
         .borrow()
@@ -147,11 +157,12 @@ fn commands(
 fn ensure_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
+    limit: usize,
 ) {
     let mut cache = history.candidates.borrow_mut();
     if cache
         .as_ref()
-        .is_some_and(|cache| cache.external == external)
+        .is_some_and(|cache| cache.limit == limit && cache.external == external)
     {
         return;
     }
@@ -162,6 +173,7 @@ fn ensure_candidates(
         .rev()
         .chain(external.iter().rev().map(|entry| &entry.command))
         .filter(|command| !command.trim().is_empty() && seen.insert(command.as_str()))
+        .take(limit)
         .cloned()
         .collect();
     entries.reverse();
@@ -175,6 +187,7 @@ fn ensure_candidates(
         .collect();
     *cache = Some(CachedHistory {
         external: external.to_vec(),
+        limit,
         entries: entries.into(),
         words,
     });
@@ -230,9 +243,10 @@ mod tests {
         push(&mut history, "cargo check", 20);
 
         assert_eq!(
-            command_candidates(&history, &external),
+            command_candidates(&history, &external, 20),
             ["cargo check", "cargo test"]
         );
+        assert_eq!(command_candidates(&history, &external, 1), ["cargo check"]);
     }
 
     #[test]

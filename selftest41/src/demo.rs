@@ -964,7 +964,7 @@ fn run_rectangles_demo(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b[5;5;14;30;7$r")?;
     write!(out, "\x1b[6;6;13;29;7$t")?;
     present_step(out)?;
-    write!(out, "\x1b[5;32;14;57;1;1;10;5;1$v")?;
+    write!(out, "\x1b[5;32;14;57;1;1;10;1$v")?;
     write!(out, "\x1b[1*x\x1b[5;32;14;57;1$r")?;
     out.flush()?;
     Ok(())

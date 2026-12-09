@@ -351,6 +351,19 @@ struct WatchPaths {
     external_dirs: BTreeSet<PathBuf>,
 }
 
+fn watched_file_target(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok().or_else(|| {
+        let target = path.parent()?.join(std::fs::read_link(path).ok()?);
+        let ancestor = target.parent()?.ancestors().find(|path| path.is_dir())?;
+        Some(
+            ancestor
+                .canonicalize()
+                .ok()?
+                .join(target.strip_prefix(ancestor).ok()?),
+        )
+    })
+}
+
 impl WatchPaths {
     fn refresh(
         &mut self,
@@ -358,18 +371,7 @@ impl WatchPaths {
         config_path: &Path,
         current: Option<&Config>,
     ) {
-        self.config_target = config_path.canonicalize().ok().or_else(|| {
-            let target = config_path
-                .parent()?
-                .join(std::fs::read_link(config_path).ok()?);
-            let ancestor = target.parent()?.ancestors().find(|path| path.is_dir())?;
-            Some(
-                ancestor
-                    .canonicalize()
-                    .ok()?
-                    .join(target.strip_prefix(ancestor).ok()?),
-            )
-        });
+        self.config_target = watched_file_target(config_path);
         let files = current.map_or(&[][..], |config| {
             config.command_editor.completion_files.as_slice()
         });
@@ -381,7 +383,7 @@ impl WatchPaths {
                     let suffix = path.strip_prefix(ancestor).ok()?;
                     Some(ancestor.canonicalize().ok()?.join(suffix))
                 });
-                [Some(path.clone()), normalized, path.canonicalize().ok()]
+                [Some(path.clone()), normalized, watched_file_target(path)]
                     .into_iter()
                     .flatten()
             })

@@ -302,10 +302,14 @@ fn command_history_completion_candidates(
 ) -> Vec<CompletionCandidate> {
     prefix_then_fuzzy_completion_candidates(
         query,
-        history::command_candidates(&editor.history, &settings.history_entries)
-            .into_iter()
-            .map(CommandWord::authored)
-            .collect(),
+        history::command_candidates(
+            &editor.history,
+            &settings.history_entries,
+            settings.max_history,
+        )
+        .into_iter()
+        .map(CommandWord::authored)
+        .collect(),
     )
 }
 
@@ -479,7 +483,11 @@ fn command_completion_candidates(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Vec<CommandWord> {
-    let mut out = history::command_word_candidates(&editor.history, &settings.history_entries);
+    let mut out = history::command_word_candidates(
+        &editor.history,
+        &settings.history_entries,
+        settings.max_history,
+    );
     out.extend(settings.completion_words.iter().cloned());
     out.extend(
         settings
@@ -546,7 +554,8 @@ fn word_completion_candidates(
     history: &history::EditorHistory,
     settings: &EditorSettings,
 ) -> Vec<String> {
-    let mut out = history::command_candidates(history, &settings.history_entries);
+    let mut out =
+        history::command_candidates(history, &settings.history_entries, settings.max_history);
     for word in &settings.completion_words {
         push_unique(&mut out, word);
     }
