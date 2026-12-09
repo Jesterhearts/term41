@@ -52,6 +52,7 @@ use icon::IconFactory;
 const TAB_MIME: &str = "application/x-term41-tab";
 const BTN_LEFT: u32 = 0x110;
 const DRAG_DISPATCH_INTERVAL: Duration = Duration::from_millis(16);
+const RELEASE_DISPATCH_WINDOW: Duration = Duration::from_secs(2);
 
 pub(super) struct WaylandTabDrag {
     queue: EventQueue<DragState>,
@@ -66,7 +67,7 @@ struct DragState {
     manager: wl_data_device_manager::WlDataDeviceManager,
     seats: HashMap<u32, Seat>,
     active: Option<ActiveDrag>,
-    pending_release: Option<(u32, CompletedDrag)>,
+    pending_release: Option<PendingRelease>,
     completed: Option<CompletedDrag>,
 }
 
@@ -106,15 +107,27 @@ struct CompletedDrag {
     target: Option<(usize, (f64, f64))>,
 }
 
+struct PendingRelease {
+    seat: u32,
+    drag: CompletedDrag,
+    poll_until: Instant,
+}
+
 impl WaylandTabDrag {
     pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
         // Events on the extra Wayland queue don't necessarily wake winit.
         // A GPU present can also read them from the shared socket. Keep
         // dispatching that queue while the compositor owns the pointer grab.
-        self.state
-            .active
-            .as_ref()
-            .map(|_| Instant::now() + DRAG_DISPATCH_INTERVAL)
+        let now = Instant::now();
+        let next = now + DRAG_DISPATCH_INTERVAL;
+        if self.state.active.is_some() {
+            return Some(next);
+        }
+        // Keep draining the extra queue after the compositor ends the grab.
+        // Stop periodic wakeups if it never delivers a release, but still
+        // accept a later release when the event loop wakes for input.
+        let pending = self.state.pending_release.as_ref()?;
+        (now < pending.poll_until).then(|| next.min(pending.poll_until))
     }
 
     pub(super) fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
@@ -381,15 +394,15 @@ impl DragState {
             .or_else(|| {
                 self.pending_release
                     .as_ref()
-                    .map(|(seat, drag)| (drag.source, *seat))
+                    .map(|pending| (pending.drag.source, pending.seat))
             })
     }
 
     fn release(&mut self) {
         if let Some(drag) = &mut self.active {
             drag.released = true;
-        } else if let Some((_, drag)) = self.pending_release.take() {
-            self.completed = Some(drag);
+        } else if let Some(pending) = self.pending_release.take() {
+            self.completed = Some(pending.drag);
         }
     }
 
@@ -400,14 +413,15 @@ impl DragState {
             drag.data.destroy();
             // The pointer release can arrive on a different queue. Keep just
             // the drop identity until release, Escape, or the next press.
-            self.pending_release = Some((
-                drag.seat,
-                CompletedDrag {
+            self.pending_release = Some(PendingRelease {
+                seat: drag.seat,
+                drag: CompletedDrag {
                     source: drag.source,
                     tab: drag.tab,
                     target: None,
                 },
-            ));
+                poll_until: Instant::now() + RELEASE_DISPATCH_WINDOW,
+            });
         }
     }
 
