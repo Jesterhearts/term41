@@ -291,6 +291,24 @@ impl Pty {
     {
         let start_time = std::time::Instant::now();
 
+        if let Some(dir) = &cwd {
+            let metadata = std::fs::metadata(dir).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Working directory is unavailable: {}: {error}",
+                        dir.display()
+                    ),
+                )
+            })?;
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("Not a working directory: {}", dir.display()),
+                ));
+            }
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(pty_size(cols, rows, cell_width, cell_height))
@@ -328,23 +346,6 @@ impl Pty {
         let (read_tx, rx) = cueue(MAX_BUFFER)?;
         let pty_writer = PtyWriter::spawn(writer)?;
 
-        if let Some(dir) = &cwd {
-            let metadata = std::fs::metadata(dir).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "Working directory is unavailable: {}: {error}",
-                        dir.display()
-                    ),
-                )
-            })?;
-            if !metadata.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("Not a working directory: {}", dir.display()),
-                ));
-            }
-        }
         let child = ChildGuard {
             child: pair.slave.spawn_command(cmd).map_err(|error| match cwd {
                 Some(dir) => io::Error::other(format!(
