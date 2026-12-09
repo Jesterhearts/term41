@@ -475,6 +475,11 @@ mod tests {
         );
     }
 
+    const ALLOW_CLIPBOARD: ClipboardPermissions = ClipboardPermissions {
+        read: PermissionPolicy::Allow,
+        write: PermissionPolicy::Allow,
+    };
+
     fn osc_terminal(
         cols: u32,
         rows: u32,
@@ -487,14 +492,7 @@ mod tests {
     }
 
     fn osc_terminal_with_clipboard() -> TestTerm {
-        osc_terminal(
-            4,
-            2,
-            ClipboardPermissions {
-                read: PermissionPolicy::Allow,
-                write: PermissionPolicy::Allow,
-            },
-        )
+        osc_terminal(4, 2, ALLOW_CLIPBOARD)
     }
 
     fn dispatch_osc(
@@ -1472,7 +1470,7 @@ mod tests {
 
     #[test]
     fn osc_133_a_marks_prompt_row_and_records_prompt_pointer() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 2);
         dispatch_osc(&mut term, b"133;A");
         assert!(term.visible_row(2).prompt_start);
@@ -1481,7 +1479,7 @@ mod tests {
 
     #[test]
     fn osc_133_b_is_parsed_without_storing() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"133;B");
         // B is deliberately a no-op at the storage layer - it shouldn't
@@ -1493,7 +1491,7 @@ mod tests {
 
     #[test]
     fn osc_133_c_marks_output_row() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 3);
         dispatch_osc(&mut term, b"133;C");
         assert!(term.visible_row(3).output_start);
@@ -1501,7 +1499,7 @@ mod tests {
 
     #[test]
     fn osc_133_d_stamps_exit_status_onto_prompt_row() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"133;A");
         // Cursor moves with output; D arrives on a later row but the exit
@@ -1514,7 +1512,7 @@ mod tests {
 
     #[test]
     fn osc_133_d_defaults_exit_to_zero_when_missing() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 0);
         dispatch_osc(&mut term, b"133;A");
         dispatch_osc(&mut term, b"133;D");
@@ -1523,7 +1521,7 @@ mod tests {
 
     #[test]
     fn osc_133_d_ignores_non_numeric_exit() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 0);
         dispatch_osc(&mut term, b"133;A");
         // A shell that omits the numeric status (e.g. emits D;aid=xyz)
@@ -1535,7 +1533,7 @@ mod tests {
 
     #[test]
     fn osc_133_d_without_prior_a_is_silent() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 5, 2);
         dispatch_osc(&mut term, b"133;D;1");
         // No A preceded -> no row to stamp. Must not accidentally blow up
@@ -1547,7 +1545,7 @@ mod tests {
 
     #[test]
     fn osc_133_a_overwrites_previous_pending_prompt() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 0);
         dispatch_osc(&mut term, b"133;A");
         move_cursor(&mut term, 0, 2);
@@ -1566,7 +1564,7 @@ mod tests {
     fn osc_133_ignores_extra_key_value_args() {
         // iTerm2-style payloads include `aid=...`, `cl=...`, etc. We ignore
         // them rather than reject, matching how other terminals behave.
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"133;A;aid=abc;cl=m");
         assert!(term.visible_row(1).prompt_start);
@@ -1575,7 +1573,7 @@ mod tests {
 
     #[test]
     fn osc_133_unknown_kind_is_silent() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"133;Z");
         assert!(!term.visible_row(1).prompt_start);
@@ -1584,7 +1582,7 @@ mod tests {
 
     #[test]
     fn osc_133_a_clears_stale_exit_status_on_recycled_row() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 0);
         dispatch_osc(&mut term, b"133;A");
         dispatch_osc(&mut term, b"133;D;5");
@@ -1598,7 +1596,7 @@ mod tests {
 
     #[test]
     fn osc_633_a_b_c_d_alias_osc_133_lifecycle() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         move_cursor(&mut term, 0, 1);
         dispatch_osc(&mut term, b"633;A");
         move_cursor(&mut term, 2, 1);
@@ -1654,7 +1652,7 @@ mod tests {
 
     #[test]
     fn osc_633_command_line_is_recorded_as_untrusted_metadata() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         dispatch_osc(&mut term, b"633;A");
         dispatch_osc(&mut term, b"633;E;cargo\\x20test;nonce-123");
 
@@ -1668,7 +1666,7 @@ mod tests {
 
     #[test]
     fn osc_633_command_line_decodes_escaped_ascii_and_backslash() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         dispatch_osc(&mut term, b"633;A");
         dispatch_osc(&mut term, b"633;E;printf\\x20foo\\x3Bbar\\\\baz\\x0Aline2");
 
@@ -1685,7 +1683,7 @@ mod tests {
 
     #[test]
     fn osc_633_command_line_invalid_escape_is_ignored() {
-        let mut term = osc_terminal(10, 4, ClipboardPermissions::default());
+        let mut term = osc_terminal(10, 4, ALLOW_CLIPBOARD);
         dispatch_osc(&mut term, b"633;A");
         dispatch_osc(&mut term, b"633;E;cargo\\qtest");
 
