@@ -162,7 +162,7 @@ struct PendingMove {
 
 struct AppHost {
     server: Option<Server>,
-    proxy: EventLoopProxy<AppEvent>,
+    proxy: WindowEventSender,
     windows: HashMap<WindowId, WindowHost>,
     running_renderers: HashSet<WindowAddress>,
     pending_moves: HashMap<TabId, PendingMove>,
@@ -207,32 +207,46 @@ pub(crate) fn run(
         let _ = config_proxy.send_event(AppEvent::ConfigChanged);
     });
 
-    let mut host = AppHost {
+    let mut host = AppHost::new(
+        WindowEventSender::Native(proxy),
         server,
-        proxy,
-        windows: HashMap::new(),
-        running_renderers: HashSet::new(),
-        pending_moves: HashMap::new(),
-        drag_preview_fonts: None,
-        desktop_tab_drag: None,
-        drop_slot_window: None,
-        #[cfg(target_os = "linux")]
-        wayland_tab_drag: None,
-        #[cfg(target_os = "linux")]
-        wayland_lock_keys: None,
-        next_window_generation: 0,
-        last_focused: None,
-        recording_warnings: VecDeque::new(),
-        initial_launch: Some(launch),
+        Some(launch),
         start_time,
-        history_writer: Rc::new(RefCell::new(None)),
-        exit_status: ExitCode::SUCCESS,
-    };
+    );
     event_loop.run_app(&mut host).map_err(io::Error::other)?;
     Ok(host.exit_status)
 }
 
 impl AppHost {
+    fn new(
+        proxy: WindowEventSender,
+        server: Option<Server>,
+        initial_launch: Option<Launch>,
+        start_time: Instant,
+    ) -> Self {
+        Self {
+            server,
+            proxy,
+            windows: HashMap::new(),
+            running_renderers: HashSet::new(),
+            pending_moves: HashMap::new(),
+            drag_preview_fonts: None,
+            desktop_tab_drag: None,
+            drop_slot_window: None,
+            #[cfg(target_os = "linux")]
+            wayland_tab_drag: None,
+            #[cfg(target_os = "linux")]
+            wayland_lock_keys: None,
+            next_window_generation: 0,
+            last_focused: None,
+            recording_warnings: VecDeque::new(),
+            initial_launch,
+            start_time,
+            history_writer: Rc::new(RefCell::new(None)),
+            exit_status: ExitCode::SUCCESS,
+        }
+    }
+
     fn show_pending_toast(&mut self) -> Option<Instant> {
         show_pending_toast(
             self.windows
@@ -289,7 +303,7 @@ impl AppHost {
         self.next_window_generation += 1;
         let proxy = WindowProxy {
             address,
-            proxy: WindowEventSender::Native(self.proxy.clone()),
+            proxy: self.proxy.clone(),
         };
 
         let (event_tx, event_rx) = mpsc::channel::<RenderEvent>();

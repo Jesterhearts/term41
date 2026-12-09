@@ -111,6 +111,44 @@ impl AppHost {
         id: TabId,
         tab: Option<Tab>,
     ) {
+        self.attach_detached_tab(source, id, tab, |host, position| {
+            let window = &host.windows[&source.id];
+            let cwd = crate::window_host::input::local_launch_directory(window, id);
+            let environment = window
+                .input
+                .endpoints
+                .get(&id)
+                .and_then(|endpoint| endpoint.shell_history.environment.clone());
+            match host.open_window(
+                event_loop,
+                cwd,
+                WindowStart::Transfer { id, position },
+                environment,
+                Instant::now(),
+            ) {
+                Ok(window) => window,
+                Err(error) => {
+                    warn!("failed to open window for moved tab: {error}");
+                    source
+                }
+            }
+        });
+    }
+
+    fn attach_detached_tab(
+        &mut self,
+        source: WindowAddress,
+        id: TabId,
+        tab: Option<Tab>,
+        open_target: impl FnOnce(&mut Self, Option<winit::dpi::PhysicalPosition<i32>>) -> WindowAddress,
+    ) {
+        if self
+            .pending_moves
+            .get(&id)
+            .is_none_or(|pending| pending.source != source)
+        {
+            return;
+        }
         let Some(mut pending) = self.pending_moves.remove(&id) else {
             return;
         };
@@ -119,28 +157,7 @@ impl AppHost {
         };
         let (target, before) = match pending.destination {
             TabDestination::Existing { window, before } => (window, before),
-            TabDestination::NewWindow(position) => {
-                let host = &self.windows[&source.id];
-                let cwd = crate::window_host::input::local_launch_directory(host, id);
-                let environment = host
-                    .input
-                    .endpoints
-                    .get(&id)
-                    .and_then(|endpoint| endpoint.shell_history.environment.clone());
-                match self.open_window(
-                    event_loop,
-                    cwd,
-                    WindowStart::Transfer { id, position },
-                    environment,
-                    Instant::now(),
-                ) {
-                    Ok(window) => (window, None),
-                    Err(error) => {
-                        warn!("failed to open window for moved tab: {error}");
-                        (source, None)
-                    }
-                }
-            }
+            TabDestination::NewWindow(position) => (open_target(self, position), None),
         };
         let tab = Arc::new(Mutex::new(Some(tab)));
         if self.send_transfer(
@@ -248,6 +265,153 @@ impl AppHost {
         {
             window.request_redraw();
             window.focus_window();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+    use winit::window::WindowId;
+
+    use super::*;
+    use crate::app::AppEvent;
+    use crate::app::FontSystem;
+    use crate::app::WindowEventSender;
+    use crate::renderer::RenderHost;
+    use crate::window_host::headless_host;
+    use crate::window_host::read_pty_until;
+    use crate::window_host::test_pty;
+
+    fn test_window(
+        id: u64,
+        first_tab: TabId,
+    ) -> (WindowHost, RenderHost, mpsc::Receiver<AppEvent>) {
+        let (mut host, events) = headless_host();
+        host.render.event_proxy.address.id = WindowId::from(id);
+        let (tx, rx) = mpsc::channel();
+        host.render.transfer_tx = tx;
+        let (tx, render_events) = mpsc::channel();
+        host.render.event_tx = tx;
+        let renderer = RenderHost::new(
+            render_events,
+            rx,
+            host.render.config_reload.clone(),
+            host.render.event_proxy.clone(),
+            FontSystem::new(None, 16.0, 1),
+            Default::default(),
+            host.render.input_state.clone(),
+            host.render.thread_handle.clone(),
+            first_tab,
+            None,
+            None,
+        );
+        (host, renderer, events)
+    }
+
+    #[test]
+    fn cross_window_transfer_moves_the_endpoint_or_recovers_it_if_the_target_closes() {
+        let (tx, _) = mpsc::channel();
+        let mut app = AppHost::new(WindowEventSender::Headless(tx), None, None, Instant::now());
+        for close_target in [false, true] {
+            let id = TabId(1);
+            let (mut source, mut source_renderer, source_events) = test_window(1, id);
+            let (target, mut target_renderer, target_events) = test_window(2, id);
+            let origin = source.render.event_proxy.address;
+            let destination = target.render.event_proxy.address;
+            let (endpoint, pty, mut reader) = test_pty(
+                id,
+                TestTerm::new_80x24().inner,
+                "stty raw -echo; printf ready; exec cat",
+            );
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            let route = endpoint.route.clone();
+            route.view.lock().renderer = source.render.thread_handle.clone();
+            source_renderer.accept_startup_tabs(vec![Tab {
+                id,
+                terminal: endpoint.terminal.clone(),
+                snapshot_output: endpoint.snapshot_output.clone(),
+                pty,
+                window_sync_epoch: 0,
+                terminal_thread: Default::default(),
+                route: route.clone(),
+            }]);
+            source.input.endpoints.insert(id, endpoint);
+            source.input.active_tab = Some(id);
+            app.windows.insert(origin.id, source);
+            app.windows.insert(destination.id, target);
+
+            app.begin_tab_move(
+                origin,
+                id,
+                TabDestination::Existing {
+                    window: destination,
+                    before: None,
+                },
+            );
+            source_renderer.drain_transfers();
+            let detached = source_events
+                .try_iter()
+                .find_map(|event| match event {
+                    AppEvent::Window(_, WindowMessage::TabDetached(tab, Some(detached)))
+                        if tab == id =>
+                    {
+                        Some(detached)
+                    }
+                    _ => None,
+                })
+                .expect("detached tab");
+            assert_eq!(source_renderer.pending_departures_for_test(), 1);
+            assert!(app.windows[&origin.id].input.endpoints.contains_key(&id));
+            app.attach_detached_tab(origin, id, Some(detached), |_, _| {
+                panic!("unexpected new window")
+            });
+
+            let (owner, events) = if close_target {
+                app.windows.remove(&destination.id).unwrap();
+                app.recover_transfers_to(destination);
+                target_renderer.drain_transfers();
+                assert!(target_events.try_recv().is_err());
+                source_renderer.drain_transfers();
+                (origin, &source_events)
+            } else {
+                target_renderer.drain_transfers();
+                (destination, &target_events)
+            };
+            assert!(events.try_iter().any(|event| matches!(event,
+                AppEvent::Window(_, WindowMessage::TabAttached(tab_id)) if tab_id == id)));
+            app.finish_tab_attach(owner, id);
+            source_renderer.drain_transfers();
+
+            assert!(app.pending_moves.is_empty());
+            assert_eq!(source_renderer.pending_departures_for_test(), 0);
+            assert_eq!(
+                app.windows[&origin.id].input.endpoints.contains_key(&id),
+                close_target
+            );
+            let owner = app.windows.get_mut(&owner.id).unwrap();
+            assert_eq!(owner.input.active_tab, Some(id));
+            assert!(Arc::ptr_eq(
+                &route.view.lock().renderer,
+                &owner.render.thread_handle
+            ));
+            owner
+                .input
+                .endpoints
+                .get_mut(&id)
+                .unwrap()
+                .writer
+                .write(b"retained")
+                .unwrap();
+            assert_eq!(
+                read_pty_until(&mut reader, b"retained", timeout),
+                b"retained"
+            );
+            app.windows.clear();
         }
     }
 }

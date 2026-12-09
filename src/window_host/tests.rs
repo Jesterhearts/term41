@@ -95,6 +95,31 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
     (host, app_rx)
 }
 
+#[test]
+fn becoming_visible_wakes_the_parked_renderer() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let (woke, wake) = mpsc::channel();
+    let renderer = thread::spawn(move || {
+        thread::park();
+        woke.send(()).unwrap();
+    });
+    host.render
+        .thread_handle
+        .set(renderer.thread().clone())
+        .unwrap();
+    host.handle_window_event(winit::event::WindowEvent::Occluded(true), false);
+    assert!(wake.try_recv().is_err());
+    host.handle_window_event(winit::event::WindowEvent::Occluded(false), false);
+    let result = wake.recv_timeout(Duration::from_secs(5));
+    renderer.thread().unpark();
+    renderer.join().unwrap();
+    result.unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {

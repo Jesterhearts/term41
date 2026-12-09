@@ -501,7 +501,7 @@ impl RenderHost {
         }
     }
 
-    fn accept_startup_tabs(
+    pub(crate) fn accept_startup_tabs(
         &mut self,
         startup_tabs: Vec<Tab>,
     ) {
@@ -530,7 +530,7 @@ impl RenderHost {
         }
     }
 
-    fn drain_transfers(&mut self) {
+    pub(crate) fn drain_transfers(&mut self) {
         while !self.should_exit
             && let Ok(transfer) = self.transfer_rx.try_recv()
         {
@@ -574,6 +574,11 @@ impl RenderHost {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn pending_departures_for_test(&self) -> usize {
+        self.pending_departures
+    }
+
     fn reload_config_if_requested(&mut self) {
         if self.config_reload.swap(false, Ordering::Acquire) {
             self.reload_config();
@@ -613,35 +618,31 @@ impl RenderHost {
             return renderer.frame_retry_wait();
         }
         let text_blink_wait = renderer.text_blink_wait();
-        let bell_wait = renderer
-            .visual_bell_needs_frame()
-            .then(|| FRAME_DURATION.saturating_sub(last_frame_duration));
+        let bell = renderer.visual_bell_needs_frame();
         let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = snap.cursor.is_some() && snap.cursor_style.blink;
         drop(output);
-        let spark_wait = self
-            .tabs
-            .iter()
-            .any(|tab| {
-                activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
-            })
-            .then(|| TAB_SPARK_INTERVAL.saturating_sub(last_frame_duration));
-        let image_wait = self
+        let spark = self.tabs.iter().any(|tab| {
+            activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
+        });
+        let image = self
             .last_visible_images
             .iter()
             .filter_map(|image| image.next_frame_in)
-            .min()
-            .map(|delay| delay.saturating_sub(last_frame_duration));
+            .min();
         cursor_blinks
             .then(|| renderer.cursor_blink_wait())
             .into_iter()
             .chain(text_blink_wait)
-            .chain(image_wait)
+            .chain(animation_frame_wait(
+                last_frame_duration,
+                bell,
+                spark,
+                image,
+            ))
             .chain(renderer.background_frame_wait())
-            .chain(bell_wait)
-            .chain(spark_wait)
             .min()
     }
 
@@ -1611,6 +1612,43 @@ impl RenderHost {
         }
         tab
     }
+}
+
+#[cfg(feature = "hardware-accelerated")]
+fn animation_frame_wait(
+    elapsed: Duration,
+    bell: bool,
+    spark: bool,
+    image: Option<Duration>,
+) -> Option<Duration> {
+    image
+        .into_iter()
+        .chain(bell.then_some(FRAME_DURATION))
+        .chain(spark.then_some(TAB_SPARK_INTERVAL))
+        .min()
+        .map(|delay| delay.saturating_sub(elapsed))
+}
+
+#[cfg(all(test, feature = "hardware-accelerated"))]
+#[test]
+fn render_wait_uses_the_earliest_pending_animation_frame() {
+    assert_eq!(
+        animation_frame_wait(Duration::ZERO, false, false, None),
+        None
+    );
+    let image = Duration::from_millis(8);
+    assert_eq!(
+        animation_frame_wait(Duration::from_millis(3), true, true, Some(image)),
+        Some(Duration::from_millis(5)),
+    );
+    assert_eq!(
+        animation_frame_wait(image, false, false, Some(image)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        animation_frame_wait(Duration::ZERO, false, true, None),
+        Some(TAB_SPARK_INTERVAL)
+    );
 }
 
 #[cfg(all(test, unix))]
