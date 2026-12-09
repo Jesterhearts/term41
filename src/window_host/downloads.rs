@@ -50,9 +50,10 @@ pub(crate) enum SaveOutcome {
 pub(crate) struct FileVersion {
     file: same_file::Handle,
     len: u64,
-    modified: std::time::SystemTime,
     #[cfg(unix)]
-    changed: (i64, i64),
+    changed: (i64, i64, i64, i64),
+    #[cfg(windows)]
+    changed: u64,
 }
 
 impl FileVersion {
@@ -67,12 +68,20 @@ impl FileVersion {
         }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
         Ok(Self {
             file,
             len: metadata.len(),
-            modified: metadata.modified()?,
             #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            changed: (
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+            ),
+            #[cfg(windows)]
+            changed: metadata.last_write_time(),
         })
     }
 
@@ -80,11 +89,7 @@ impl FileVersion {
         &self,
         other: &Self,
     ) -> bool {
-        #[cfg(unix)]
-        if self.changed != other.changed {
-            return false;
-        }
-        self.file == other.file && self.len == other.len && self.modified == other.modified
+        self.file == other.file && self.len == other.len && self.changed == other.changed
     }
 }
 

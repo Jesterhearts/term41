@@ -52,7 +52,6 @@ use icon::IconFactory;
 const TAB_MIME: &str = "application/x-term41-tab";
 const BTN_LEFT: u32 = 0x110;
 const DRAG_DISPATCH_INTERVAL: Duration = Duration::from_millis(16);
-const CANCELLED_DROP_GRACE: Duration = Duration::from_millis(200);
 
 pub(super) struct WaylandTabDrag {
     queue: EventQueue<DragState>,
@@ -67,6 +66,7 @@ struct DragState {
     manager: wl_data_device_manager::WlDataDeviceManager,
     seats: HashMap<u32, Seat>,
     active: Option<ActiveDrag>,
+    pending_release: Option<(u32, CompletedDrag)>,
     completed: Option<CompletedDrag>,
 }
 
@@ -98,7 +98,6 @@ struct ActiveDrag {
     data: wl_data_source::WlDataSource,
     icon: Option<DragIcon>,
     released: bool,
-    cancelled_at: Option<Instant>,
 }
 
 struct CompletedDrag {
@@ -135,6 +134,7 @@ impl WaylandTabDrag {
             manager,
             seats: HashMap::new(),
             active: None,
+            pending_release: None,
             completed: None,
         };
         for global in globals.contents().clone_list() {
@@ -157,15 +157,6 @@ impl WaylandTabDrag {
             warn!("Wayland tab drag: {error}");
             self.state.cancel();
         }
-        if self
-            .state
-            .active
-            .as_ref()
-            .and_then(|drag| drag.cancelled_at)
-            .is_some_and(|at| at.elapsed() >= CANCELLED_DROP_GRACE)
-        {
-            self.state.cancel();
-        }
         let _ = self.connection.flush();
         self.state.completed.take()
     }
@@ -176,9 +167,8 @@ impl WaylandTabDrag {
     ) {
         if self
             .state
-            .active
-            .as_ref()
-            .is_some_and(|drag| drag.source == address)
+            .owner()
+            .is_some_and(|(source, _)| source == address)
         {
             self.state.cancel();
             let _ = self.connection.flush();
@@ -192,7 +182,7 @@ impl WaylandTabDrag {
         window: &Window,
         images: Option<DragPreviewImages>,
     ) -> bool {
-        if self.state.active.is_some() {
+        if self.state.owner().is_some() {
             return false;
         }
         let Some((name, seat, surface, serial)) = self.drag_origin(window) else {
@@ -221,7 +211,6 @@ impl WaylandTabDrag {
             data,
             icon,
             released: false,
-            cancelled_at: None,
         });
         let _ = self.connection.flush();
         true
@@ -240,11 +229,7 @@ impl WaylandTabDrag {
     }
 
     fn hovered_surface(&self) -> Option<(TabId, Option<(usize, (f64, f64))>)> {
-        let drag = self
-            .state
-            .active
-            .as_ref()
-            .filter(|drag| drag.cancelled_at.is_none())?;
+        let drag = self.state.active.as_ref()?;
         let target = self
             .state
             .seats
@@ -318,7 +303,7 @@ impl AppHost {
         let drag = host.render.input_state.lock().tab_drag;
         if let (Some(drag), Some(window)) = (drag, host.window.clone())
             && !tab_drop_in_bar(host, host.mouse.pos)
-            && dnd.state.active.is_none()
+            && dnd.state.owner().is_none()
             && dnd.drag_origin(&window).is_some()
         {
             let source = host.render.event_proxy.address;
@@ -350,12 +335,7 @@ impl AppHost {
                 if *button == winit::event::MouseButton::Left {
                     if *state == ElementState::Released {
                         dnd.state.release();
-                    } else if dnd
-                        .state
-                        .active
-                        .as_ref()
-                        .is_some_and(|drag| drag.cancelled_at.is_some())
-                    {
+                    } else if dnd.state.pending_release.is_some() {
                         dnd.state.cancel();
                         return false;
                     }
@@ -381,9 +361,8 @@ impl WaylandTabDrag {
         id: WindowId,
     ) -> bool {
         self.state
-            .active
-            .as_ref()
-            .is_some_and(|drag| drag.source.id == id)
+            .owner()
+            .is_some_and(|(source, _)| source.id == id)
     }
 }
 
@@ -395,12 +374,40 @@ fn surface_key(window: &Window) -> Option<usize> {
 }
 
 impl DragState {
+    fn owner(&self) -> Option<(WindowAddress, u32)> {
+        self.active
+            .as_ref()
+            .map(|drag| (drag.source, drag.seat))
+            .or_else(|| {
+                self.pending_release
+                    .as_ref()
+                    .map(|(seat, drag)| (drag.source, *seat))
+            })
+    }
+
     fn release(&mut self) {
         if let Some(drag) = &mut self.active {
             drag.released = true;
-            if drag.cancelled_at.is_some() {
-                self.complete(None);
-            }
+        } else if let Some((_, drag)) = self.pending_release.take() {
+            self.completed = Some(drag);
+        }
+    }
+
+    fn compositor_cancelled(&mut self) {
+        if self.active.as_ref().is_some_and(|drag| drag.released) {
+            self.complete(None);
+        } else if let Some(drag) = self.active.take() {
+            drag.data.destroy();
+            // The pointer release can arrive on a different queue. Keep just
+            // the drop identity until release, Escape, or the next press.
+            self.pending_release = Some((
+                drag.seat,
+                CompletedDrag {
+                    source: drag.source,
+                    tab: drag.tab,
+                    target: None,
+                },
+            ));
         }
     }
 
@@ -444,6 +451,7 @@ impl DragState {
     }
 
     fn cancel(&mut self) {
+        self.pending_release = None;
         if let Some(drag) = self.active.take() {
             drag.data.destroy();
         }
@@ -468,7 +476,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DragState {
                 state.add_seat(registry, name, version, qh);
             }
             wl_registry::Event::GlobalRemove { name } => {
-                if state.active.as_ref().is_some_and(|drag| drag.seat == name) {
+                if state.owner().is_some_and(|(_, seat)| seat == name) {
                     state.cancel();
                 }
                 if let Some(seat) = state.seats.remove(&name) {
@@ -544,10 +552,10 @@ impl Dispatch<wl_pointer::WlPointer, u32> for DragState {
                 ..
             } => {
                 seat.press_serial = (button == wl_pointer::ButtonState::Pressed).then_some(serial);
-                if let Some(drag) = state.active.as_ref().filter(|drag| drag.seat == *name) {
+                if state.owner().is_some_and(|(_, seat)| seat == *name) {
                     if button == wl_pointer::ButtonState::Released {
                         state.release();
-                    } else if drag.cancelled_at.is_some() {
+                    } else if state.pending_release.is_some() {
                         state.cancel();
                     }
                 }
@@ -669,16 +677,13 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DragState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(drag) = state.active.as_mut().filter(|drag| drag.data == *proxy) else {
+        if state.active.as_ref().is_none_or(|drag| drag.data != *proxy) {
             return;
-        };
+        }
         match event {
             wl_data_source::Event::DndDropPerformed => state.release(),
             wl_data_source::Event::DndFinished => state.complete(None),
-            wl_data_source::Event::Cancelled if drag.released => state.complete(None),
-            // A rejected desktop drop can be delivered before the button
-            // release. Escape explicitly cancels this pending completion.
-            wl_data_source::Event::Cancelled => drag.cancelled_at = Some(Instant::now()),
+            wl_data_source::Event::Cancelled => state.compositor_cancelled(),
             _ => {}
         }
     }
