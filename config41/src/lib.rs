@@ -226,6 +226,37 @@ mod tests {
     }
 
     #[test]
+    fn keybinding_lists_distinguish_empty_invalid_and_mixed_entries() {
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+
+        let key = Key::Character("w".into());
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            parse("keybindings = []").keybindings.lookup(&key, mods),
+            None
+        );
+        assert_eq!(
+            parse(r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "unknown" }]"#)
+                .keybindings
+                .lookup(&key, mods),
+            Some(keybindings::Action::CloseActiveTab)
+        );
+        assert_eq!(
+            parse(
+                r#"keybindings = [
+                    { keys = "Ctrl+Shift+W", action = "Copy" },
+                    { keys = "Ctrl+Shift+W", action = "unknown" },
+                    { keys = "Ctrl+Shift+W", action = "Paste" },
+                ]"#
+            )
+            .keybindings
+            .lookup(&key, mods),
+            Some(keybindings::Action::Copy)
+        );
+    }
+
+    #[test]
     fn readme_example_applies_the_keybindings_at_the_root() {
         use winit::keyboard::Key;
         use winit::keyboard::ModifiersState;

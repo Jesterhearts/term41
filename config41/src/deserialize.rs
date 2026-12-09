@@ -11,109 +11,67 @@ use crate::keybindings::KeybindingConfig;
 use crate::security::PermissionPolicy;
 use crate::security::ProgramAllowlist;
 
-pub(crate) fn smolstr_opt<'de, D>(deserializer: D) -> Result<Option<SmolStr>, D::Error>
+fn tolerant_option<'de, D, T>(
+    deserializer: D,
+    setting: &str,
+) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    match Option::<SmolStr>::deserialize(deserializer) {
-        Ok(opt) => {
-            if let Some(s) = opt {
-                return Ok(Some(s));
-            }
-            Ok(None)
-        }
+    match Option::<T>::deserialize(deserializer) {
+        Ok(value) => Ok(value),
         Err(e) => {
-            warn!("failed to parse text in config: {e}");
+            warn!("failed to parse {setting} in config: {e}");
             Ok(None)
         }
     }
+}
+
+macro_rules! tolerant_options {
+    ($($name:ident: $ty:ty => $setting:literal),+ $(,)?) => {
+        $(
+            pub(crate) fn $name<'de, D>(deserializer: D) -> Result<Option<$ty>, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                tolerant_option(deserializer, $setting)
+            }
+        )+
+    };
+}
+
+tolerant_options! {
+    smolstr_opt: SmolStr => "text",
+    float_opt: f32 => "float",
+    u32_opt: u32 => "integer",
+    usize_opt: usize => "non-negative integer",
+    cursor_shape_opt: CursorShape => "cursor shape",
+    cursor_blink_opt: bool => "cursor blink",
+    bell_mode_opt: BellMode => "bell mode",
+    gutter_opt: bool => "gutter setting",
+    status_line_mode_opt: StatusLineMode => "status_line mode",
+    program_allowlist_opt: ProgramAllowlist => "feature allowlist",
+    clipboard_permission_opt: PermissionPolicy => "clipboard permission",
+    permission_policy_opt: PermissionPolicy => "permission policy",
+    power_preference_opt: PowerPreference => "power preference",
+    vsync_opt: VSync => "vsync setting",
+    emoji_compatibility_mode_opt: EmojiCompatibilityMode => "emoji compatibility mode",
+    bool_opt: bool => "boolean",
 }
 
 pub(crate) fn float_opt_clamp_0_1<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    match Option::<f32>::deserialize(deserializer) {
-        Ok(opt) => {
-            if let Some(f) = opt {
-                if !(0.0..=1.0).contains(&f) {
-                    warn!("float value {f} out of range [0.0, 1.0]; clamping");
-                }
-                Ok(Some(f.clamp(0.0, 1.0)))
-            } else {
-                Ok(None)
+    float_opt(deserializer).map(|value| {
+        value.map(|f| {
+            if !(0.0..=1.0).contains(&f) {
+                warn!("float value {f} out of range [0.0, 1.0]; clamping");
             }
-        }
-        Err(e) => {
-            warn!("failed to parse float in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn float_opt<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<f32>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse float in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn u32_opt<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<u32>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse integer in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn usize_opt<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<usize>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse non-negative integer in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn cursor_shape_opt<'de, D>(deserializer: D) -> Result<Option<CursorShape>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<CursorShape>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse cursor shape in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn cursor_blink_opt<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<bool>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse cursor blink in config: {e}");
-            Ok(None)
-        }
-    }
+            f.clamp(0.0, 1.0)
+        })
+    })
 }
 
 pub(crate) fn keybindings_opt<'de, D>(
@@ -141,148 +99,6 @@ where
         Ok(None) => Ok(None),
         Err(e) => {
             warn!("failed to parse keybindings in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn bell_mode_opt<'de, D>(deserializer: D) -> Result<Option<BellMode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<BellMode>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse bell mode in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn gutter_opt<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<bool>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse gutter setting in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn status_line_mode_opt<'de, D>(
-    deserializer: D
-) -> Result<Option<StatusLineMode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<StatusLineMode>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse status_line mode in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn program_allowlist_opt<'de, D>(
-    deserializer: D
-) -> Result<Option<ProgramAllowlist>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<ProgramAllowlist>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse feature allowlist in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn clipboard_permission_opt<'de, D>(
-    deserializer: D
-) -> Result<Option<PermissionPolicy>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<PermissionPolicy>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse clipboard permission in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn permission_policy_opt<'de, D>(
-    deserializer: D
-) -> Result<Option<PermissionPolicy>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<PermissionPolicy>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse permission policy in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn power_preference_opt<'de, D>(
-    deserializer: D
-) -> Result<Option<PowerPreference>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<PowerPreference>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse power preference in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn vsync_opt<'de, D>(deserializer: D) -> Result<Option<VSync>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<VSync>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse vsync setting in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn emoji_compatibility_mode_opt<'de, D>(
-    deserializer: D
-) -> Result<Option<EmojiCompatibilityMode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<EmojiCompatibilityMode>::deserialize(deserializer) {
-        Ok(opt) => Ok(opt),
-        Err(e) => {
-            warn!("failed to parse emoji compatibility mode in config: {e}");
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn bool_opt<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<bool>::deserialize(deserializer) {
-        Ok(value) => Ok(value),
-        Err(e) => {
-            warn!("failed to parse boolean in config: {e}");
             Ok(None)
         }
     }
