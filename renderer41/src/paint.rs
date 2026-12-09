@@ -5,8 +5,6 @@ use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
-#[cfg(test)]
-use smol_str::SmolStrBuilder;
 use terminal41::ActivityState;
 use terminal41::ColorSource;
 use terminal41::DecColorLookupTable;
@@ -589,143 +587,6 @@ pub fn local_status_line_row(
         underline_color: vec![None; cols],
         prompt_start: false,
     }
-}
-
-#[cfg(test)]
-pub(crate) struct UdkIndicator {
-    pub enabled: bool,
-    pub locked: bool,
-    pub keys: Vec<String>,
-}
-
-#[cfg(test)]
-pub(crate) fn status_line_indicator_row(
-    text: &str,
-    udks: UdkIndicator,
-    cols: u32,
-    palette: &ColorPalette,
-) -> RowSnapshot {
-    let mut row = blank_status_line_row(cols as usize, palette);
-    let right = format_udk_indicator(udks);
-    let left_graphemes: Vec<_> = text.graphemes(true).collect();
-    let right_graphemes: Vec<_> = right.graphemes(true).collect();
-    let left_budget = if right_graphemes.is_empty() {
-        cols as usize
-    } else {
-        (cols as usize).saturating_sub(right_graphemes.len() + 2)
-    };
-    let clipped_left = clip_status_line_tail(&left_graphemes, left_budget);
-
-    for (idx, grapheme) in clipped_left.into_iter().enumerate() {
-        set_status_cell(&mut row, idx, grapheme, palette.status_line_fg);
-    }
-
-    if !right_graphemes.is_empty() {
-        let start = (cols as usize).saturating_sub(right_graphemes.len());
-        let warning_fg = Srgb::new(224, 116, 116);
-        let dim_fg = blend(palette.status_line_fg, palette.status_line_bg, 0.45);
-        let mut in_badge = false;
-        for (offset, grapheme) in right_graphemes.into_iter().enumerate() {
-            if grapheme == "[" {
-                in_badge = true;
-            }
-            let fg = if in_badge { warning_fg } else { dim_fg };
-            set_status_cell(&mut row, start + offset, grapheme, fg);
-            if grapheme == "]" {
-                in_badge = false;
-            }
-        }
-    }
-
-    row
-}
-
-#[cfg(test)]
-fn blank_status_line_row(
-    cols: usize,
-    palette: &ColorPalette,
-) -> RowSnapshot {
-    RowSnapshot {
-        screen_row: 0,
-        generation: 0,
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        fg: vec![palette.status_line_fg; cols],
-        bg: vec![palette.status_line_bg; cols],
-        fg_source: vec![ColorSource::Direct; cols],
-        bg_source: vec![ColorSource::Direct; cols],
-        attrs: vec![CellAttrs::default(); cols],
-        selected: vec![false; cols],
-        matched: vec![false; cols],
-        active_match: vec![false; cols],
-        cells: vec![smol_str::SmolStr::new_inline(" "); cols],
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        has_link: vec![false; cols],
-        underline_color: vec![None; cols],
-        prompt_start: false,
-    }
-}
-
-#[cfg(test)]
-fn set_status_cell(
-    row: &mut RowSnapshot,
-    idx: usize,
-    grapheme: &str,
-    fg: Srgb<u8>,
-) {
-    if idx >= row.cells.len() {
-        return;
-    }
-    let mut builder = SmolStrBuilder::new();
-    builder.push_str(grapheme);
-    row.cells[idx] = builder.finish();
-    row.fg[idx] = fg;
-    row.fg_source[idx] = ColorSource::Direct;
-}
-
-#[cfg(test)]
-fn format_udk_indicator(udks: UdkIndicator) -> String {
-    if !udks.enabled {
-        return String::new();
-    }
-    if udks.keys.is_empty() {
-        return "UDK enabled".to_string();
-    }
-    let mut out = if udks.locked {
-        "UDK locked".to_string()
-    } else {
-        "UDK".to_string()
-    };
-    for key in udks.keys {
-        out.push(' ');
-        out.push('[');
-        out.push_str(&key);
-        out.push(']');
-    }
-    out
-}
-
-#[cfg(test)]
-fn clip_status_line_tail<'a>(
-    segments: &[&'a str],
-    cols: usize,
-) -> Vec<&'a str> {
-    if segments.len() <= cols {
-        return segments.to_vec();
-    }
-    if cols == 0 {
-        return Vec::new();
-    }
-    if cols == 1 {
-        return vec!["…"];
-    }
-    let keep = cols - 2;
-    let mut clipped = Vec::with_capacity(cols);
-    clipped.push("… ");
-    clipped.extend_from_slice(&segments[segments.len() - keep..]);
-    clipped
 }
 
 pub fn build_tab_bar_plan(
@@ -1433,47 +1294,6 @@ mod tests {
             block_separator: false,
             sticky_prompt: false,
         }
-    }
-
-    fn row_text(row: &RowSnapshot) -> String {
-        row.cells.concat()
-    }
-
-    #[test]
-    fn status_line_indicator_right_aligns_programmed_udks() {
-        let palette = ColorPalette::default();
-        let row = status_line_indicator_row(
-            "cwd",
-            UdkIndicator {
-                enabled: true,
-                locked: false,
-                keys: vec!["F6".to_string(), "F12".to_string()],
-            },
-            36,
-            &palette,
-        );
-
-        assert_eq!(row_text(&row), "cwd                   UDK [F6] [F12]");
-        let badge_start = row_text(&row).find("[F6]").expect("badge");
-        assert_eq!(row.fg[badge_start], Srgb::new(224, 116, 116));
-        assert_eq!(row.fg[badge_start + 1], Srgb::new(224, 116, 116));
-    }
-
-    #[test]
-    fn status_line_indicator_shows_enabled_udks_without_programmed_keys() {
-        let palette = ColorPalette::default();
-        let row = status_line_indicator_row(
-            "",
-            UdkIndicator {
-                enabled: true,
-                locked: false,
-                keys: vec![],
-            },
-            16,
-            &palette,
-        );
-
-        assert_eq!(row_text(&row), "     UDK enabled");
     }
 
     #[test]

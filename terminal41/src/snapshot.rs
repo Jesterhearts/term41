@@ -864,6 +864,72 @@ mod tests {
     use crate::selection::start_rendered_selection;
     use crate::selection::start_selection;
 
+    fn row_text(row: &RowSnapshot) -> String {
+        row.cells.concat()
+    }
+
+    #[test]
+    fn status_line_indicator_right_aligns_programmed_udks() {
+        let palette = ColorPalette::default();
+        let row = status_line_indicator_row(
+            "cwd",
+            UdkIndicator {
+                enabled: true,
+                locked: false,
+                keys: vec!["F6".to_string(), "F12".to_string()],
+            },
+            36,
+            &palette,
+            0,
+            0,
+        );
+
+        assert_eq!(row_text(&row), "cwd                   UDK [F6] [F12]");
+        let badge_start = row_text(&row).find("[F6]").expect("badge");
+        assert_eq!(row.fg[badge_start], Srgb::new(224, 116, 116));
+        assert_eq!(row.fg[badge_start + 1], Srgb::new(224, 116, 116));
+    }
+
+    #[test]
+    fn status_line_indicator_shows_enabled_udks_without_programmed_keys() {
+        let palette = ColorPalette::default();
+        let row = status_line_indicator_row(
+            "",
+            UdkIndicator {
+                enabled: true,
+                locked: false,
+                keys: vec![],
+            },
+            16,
+            &palette,
+            0,
+            0,
+        );
+
+        assert_eq!(row_text(&row), "     UDK enabled");
+    }
+
+    #[test]
+    fn status_line_indicator_clips_left_text_with_ascii_dots() {
+        let row = status_line_indicator_row(
+            "/home/user/project",
+            UdkIndicator {
+                enabled: true,
+                locked: false,
+                keys: vec!["F6".to_string()],
+            },
+            15,
+            &ColorPalette::default(),
+            0,
+            0,
+        );
+
+        assert_eq!(row.cells[0], "... ");
+        assert_eq!(&row.cells[1..4], &["e", "c", "t"]);
+        assert_eq!(&row.cells[4..7], &[" ", " ", " "]);
+        assert_eq!(row.cells[7..].concat(), "UDK [F6]");
+    }
+
     #[test]
     fn an_alternate_screen_scroll_invalidates_live_geometry_before_publication() {
         use crate::test_support::TestTerm;
