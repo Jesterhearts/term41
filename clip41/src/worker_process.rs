@@ -288,6 +288,9 @@ fn run_request(
             response.extend(text.into_bytes());
         }
         [WRITE_TEXT, selection, text @ ..] => {
+            if text.len() > TEXT_FRAME_LIMIT - 2 {
+                return Err(Error::ConversionFailure);
+            }
             let text = std::str::from_utf8(text).map_err(platform_error)?;
             set_real(clipboard, decode_selection(*selection), text)?;
         }
@@ -369,6 +372,24 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn a_backend_error_marks_the_process_failed_without_disguising_the_error() {
+        let path =
+            std::env::temp_dir().join(format!("clip41-failing-worker-{}", std::process::id()));
+        fs::write(
+            &path,
+            b"#!/bin/sh\nprintf '\\001\\000\\000\\000\\000\\005\\000\\000\\000\\002lost'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut worker = ProcessClipboard::open(&path).unwrap();
+        let error = worker.get(ClipboardKind::Clipboard).unwrap_err();
+        assert!(matches!(error, Error::Unknown { description } if description == "lost"));
+        assert!(worker.failed());
+        drop(worker);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn a_stalled_worker_times_out_and_is_reaped() {

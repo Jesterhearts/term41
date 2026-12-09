@@ -664,6 +664,27 @@ fn vim_backward_motions_work_with_delete_and_yank() {
 }
 
 #[test]
+fn vim_arrow_motion_cancels_a_pending_delete() {
+    let mut editor = CommandEditor::new();
+    let settings = EditorSettings::default();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("one two".into()),
+        &settings,
+    );
+    set_cursor(&mut editor, 0);
+    assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Vim(VimKey::ArrowRight), &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.cursor, 1);
+    assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+    assert_eq!(editor.cursor, 4);
+    assert_eq!(editor.view(&settings).text, "one two");
+}
+
+#[test]
 fn vim_d_deletes_current_line() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();
@@ -1953,6 +1974,24 @@ fn completion_does_not_treat_a_closed_quote_as_protecting_a_glob() {
 }
 
 #[test]
+fn powershell_completion_escapes_commas_only_outside_quotes() {
+    let root = unique_test_dir("powershell-comma-path");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("report,final.csv"), "").unwrap();
+    let settings = powershell_path_settings(root.clone());
+    for (prefix, suffix) in [
+        ("Get-Item rep", "ort`,final.csv"),
+        ("Get-Item 'rep", "ort,final.csv"),
+        ("Get-Item \"rep", "ort,final.csv"),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(prefix.into()), &settings);
+        assert_eq!(editor.view(&settings).completion.as_deref(), Some(suffix));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn powershell_completion_omits_wildcard_paths() {
     let root = unique_test_dir("powershell-wildcard-path");
     fs::create_dir_all(&root).unwrap();
@@ -2164,6 +2203,31 @@ fn right_arrow_accepts_active_path_cycle() {
     assert_eq!(editor.view(&settings).completion, None);
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn right_arrow_accepts_a_path_at_a_word_boundary_without_replacing_later_arguments() {
+    let root = unique_test_dir("visible-accept-before-tail");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("report.txt"), "").unwrap();
+    let settings = path_settings(root.clone());
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat rep tail".into()),
+        &settings,
+    );
+    set_cursor(&mut editor, "cat rep".len());
+    assert_eq!(
+        editor.view(&settings).completion.as_deref(),
+        Some("ort.txt")
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::MoveRight, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.view(&settings).text, "cat report.txt tail");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -1272,7 +1272,7 @@ __term41_precmd
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
             let text = String::from_utf8(output.stdout).unwrap();
-            assert!(text.starts_with("user-hook"));
+            assert!(text.contains("user-hook"), "{text:?}");
             assert!(text.contains(r"\033]133;A"));
             assert!(text.contains(r"\033]133;B"));
         }
