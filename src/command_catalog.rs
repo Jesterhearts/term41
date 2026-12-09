@@ -154,12 +154,13 @@ fn push_unique_path(
 
 #[cfg(unix)]
 fn is_executable_file(entry: &fs::DirEntry) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use rustix::fs::Access;
+    use rustix::fs::AtFlags;
+    use rustix::fs::CWD;
+    use rustix::fs::accessat;
 
-    let Ok(metadata) = fs::metadata(entry.path()) else {
-        return false;
-    };
-    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    let path = entry.path();
+    path.is_file() && accessat(CWD, &path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
 #[cfg(windows)]

@@ -509,6 +509,7 @@ fn unquoted_path_char_needs_escape(
 ) -> bool {
     ch.is_whitespace()
         || ch == escape_character
+        || (ch == ',' && escape_character == '`')
         || is_glob_char(ch)
         || matches!(
             ch,

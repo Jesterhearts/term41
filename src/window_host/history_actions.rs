@@ -465,23 +465,21 @@ fn mutate_history(
     store: &history41::HistoryStore,
     confirmation: HistoryConfirmation,
 ) -> Result<String, String> {
-    let (result, message) = match confirmation {
-        HistoryConfirmation::ClearAll => {
-            (history41::clear_all(store), "History cleared".to_owned())
-        }
-        HistoryConfirmation::ClearDirectory(key) => (
-            history41::clear_directory(store, &key),
-            "History cleared".to_owned(),
-        ),
-        HistoryConfirmation::DeleteEntries(keys) => (
-            history41::delete_entries(store, &keys),
-            format!("Deleted {} history entries", keys.len()),
-        ),
+    let deleting_entries = matches!(&confirmation, HistoryConfirmation::DeleteEntries(_));
+    let result = match confirmation {
+        HistoryConfirmation::ClearAll => history41::clear_all(store),
+        HistoryConfirmation::ClearDirectory(key) => history41::clear_directory(store, &key),
+        HistoryConfirmation::DeleteEntries(keys) => history41::delete_entries(store, &keys),
     };
     let outcome = result.map_err(|error| {
         debug!("persistent command history change failed: {error}");
         "Could not change persistent history".to_owned()
     })?;
+    let message = if deleting_entries {
+        format!("Deleted {} history entries", outcome.deleted_entries)
+    } else {
+        "History cleared".to_owned()
+    };
     if let Some(error) = outcome.cleanup_error {
         debug!("persistent history cleanup failed after deletion: {error}");
         return Ok(format!("{message}, but database cleanup failed"));

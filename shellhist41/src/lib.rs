@@ -152,8 +152,11 @@ fn is_executable(path: &Path) -> bool {
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        use rustix::fs::Access;
+        use rustix::fs::AtFlags;
+        use rustix::fs::CWD;
+        use rustix::fs::accessat;
+        metadata.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
     }
     #[cfg(not(unix))]
     metadata.is_file()
@@ -556,7 +559,7 @@ fn parse_powershell_history(raw: &str) -> Vec<String> {
             command.push_str(part);
             command.push('\n');
         } else {
-            command.push_str(line.trim_end());
+            command.push_str(line);
             push_history_command(&mut out, &command);
             command.clear();
         }
@@ -889,13 +892,13 @@ mod tests {
     fn parses_powershell_psreadline_history() {
         assert_eq!(
             parse_powershell_history("Get-ChildItem\r\ncargo test  \r\n\n"),
-            ["Get-ChildItem", "cargo test"]
+            ["Get-ChildItem", "cargo test  "]
         );
         for newline in ["\n", "\r\n"] {
-            let raw = ["Get-Date`", "Get-Location", "echo next", "unfinished`"].join(newline);
+            let raw = ["Get-Date`", "Get-Location", "echo next` ", "unfinished`"].join(newline);
             assert_eq!(
                 parse_powershell_history(&raw),
-                ["Get-Date\nGet-Location", "echo next"]
+                ["Get-Date\nGet-Location", "echo next` "]
             );
         }
     }

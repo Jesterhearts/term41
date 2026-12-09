@@ -142,10 +142,9 @@ fn apply_editor_input(
             EditOutcome::Updated
         }
         EditorInput::MoveRight => {
-            if editor.cursor == editor.buffer.len()
-                && (completion::accept_selected_completion(editor)
-                    || completion::accept_path_cycle(editor)
-                    || completion::accept_displayed_completion(editor, settings))
+            if completion::accept_selected_completion(editor)
+                || completion::accept_path_cycle(editor)
+                || completion::accept_displayed_completion(editor, settings)
             {
                 return EditOutcome::Updated;
             }

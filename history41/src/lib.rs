@@ -413,6 +413,8 @@ pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, His
 #[derive(Debug, Default)]
 pub struct DeletionOutcome {
     pub deleted_rows: usize,
+    /// Logical entries removed by `delete_entries`.
+    pub deleted_entries: usize,
     /// A cleanup failure after the deletion committed.
     pub cleanup_error: Option<HistoryError>,
 }
@@ -437,6 +439,7 @@ fn delete_with_cleanup(
     tx.commit()?;
     Ok(DeletionOutcome {
         deleted_rows,
+        deleted_entries: 0,
         cleanup_error: cleanup(&conn).err(),
     })
 }
@@ -499,18 +502,23 @@ pub fn delete_entries(
     keys.sort();
     keys.dedup();
 
-    delete_with_cleanup(
+    let mut deleted_entries = 0;
+    let mut outcome = delete_with_cleanup(
         store,
         |tx| {
             let mut deleted = 0;
             for key in keys {
-                deleted += delete_cwd_command_rows(tx, &key.cwd_key, &key.command)?;
-                deleted += delete_global_command_rows(tx, &key.cwd_key, &key.command)?;
+                let rows = delete_cwd_command_rows(tx, &key.cwd_key, &key.command)?
+                    + delete_global_command_rows(tx, &key.cwd_key, &key.command)?;
+                deleted += rows;
+                deleted_entries += usize::from(rows != 0);
             }
             Ok(deleted)
         },
         checkpoint_history,
-    )
+    )?;
+    outcome.deleted_entries = deleted_entries;
+    Ok(outcome)
 }
 
 fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
@@ -533,7 +541,10 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
 
 fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     const SCHEMA_VERSION: u32 = 2;
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(HistoryError::UnsupportedSchema(version));
+    }
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
@@ -577,6 +588,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
     }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     Ok(())
 }
 
@@ -1272,6 +1284,36 @@ mod tests {
             ["shared", "different"]
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn incompatible_schema_does_not_change_database_journal_mode() {
+        let root = temp_root("incompatible_schema");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("history.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+        let journal_mode = |connection: &Connection| {
+            connection
+                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(journal_mode(&connection), "delete");
+        drop(connection);
+        assert!(matches!(
+            open(&path),
+            Err(HistoryError::UnsupportedSchema(99))
+        ));
+        let connection = Connection::open(path).unwrap();
+        assert_eq!(journal_mode(&connection), "delete");
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            99
+        );
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

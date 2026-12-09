@@ -107,7 +107,9 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       ;;
     *)
       if [ -n "${PROMPT_COMMAND:-}" ]; then
-        PROMPT_COMMAND="__term41_prompt_command; ${PROMPT_COMMAND}; __term41_prompt_command_end"
+        PROMPT_COMMAND="__term41_prompt_command
+${PROMPT_COMMAND}
+__term41_prompt_command_end"
       else
         PROMPT_COMMAND="__term41_prompt_command; __term41_prompt_command_end"
       fi
@@ -124,7 +126,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     # redraws, so use an empty substring to set the flag without printing it.
     # shellcheck disable=SC2016
     PS0='${__term41_command_running:0:$((__term41_command_running=1,0))}'"${PS0-}"
-  else
+  elif [ -z "$(trap -p DEBUG)" ]; then
     trap '__term41_preexec' DEBUG
   fi
 fi
@@ -348,13 +350,18 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
     }
 
     function global:prompt {
-        $term41Success = $?
-        $term41Exit = if ($term41Success) {
-            0
-        } elseif ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) {
-            $global:LASTEXITCODE
+        # Evaluating the condition leaves $? intact for the original prompt.
+        # Assigning a variable first would reset it.
+        if ($?) {
+            $term41PromptText = (& $global:__term41OriginalPrompt) -join ""
+            $term41Exit = 0
         } else {
-            1
+            $term41NativeExit, $term41PromptText = $global:LASTEXITCODE, ((& $global:__term41OriginalPrompt) -join "")
+            $term41Exit = if ($term41NativeExit -is [int] -and $term41NativeExit -ne 0) {
+                $term41NativeExit
+            } else {
+                1
+            }
         }
 
         if ($global:__term41PromptSeen -and $global:__term41CommandRunning) {
@@ -364,7 +371,6 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         $global:__term41CommandRunning = $false
         __term41EmitCwd
         [Console]::Write("$([char]27)]133;A`a")
-        $term41PromptText = (& $global:__term41OriginalPrompt) -join ""
         "$term41PromptText$([char]27)]133;B`a"
     }
 
@@ -1246,6 +1252,34 @@ __term41_precmd
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires bash on PATH; run the shell integration tests explicitly"]
+    fn bash_scalar_prompt_command_preserves_trailing_semicolons_and_comments() {
+        for command in ["printf user-hook;", "printf user-hook # comment"] {
+            let script = format!(
+                r#"
+                unset __TERM41_SHELL_INTEGRATION_INSTALLED
+                PS1='prompt> '
+                PROMPT_COMMAND='{command}'
+                {BASH_HOOK}
+                eval "$PROMPT_COMMAND" || exit 1
+                printf '%s' "$PS1"
+                "#
+            );
+            let output = std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-ic", &script])
+                .env_remove("BASH_ENV")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.starts_with("user-hook"));
+            assert!(text.contains(r"\033]133;A"));
+            assert!(text.contains(r"\033]133;B"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
     fn bash_prompt_redraw_does_not_finish_a_command() {
         let script = format!(
@@ -1346,7 +1380,7 @@ __term41_precmd
             r#"
             $ErrorActionPreference = 'Stop'
             $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $false
-            function global:prompt {{ 'test prompt> ' }}
+            function global:prompt {{ if ($?) {{ 'success prompt> ' }} else {{ 'failure prompt> ' }} }}
             function global:PSConsoleHostReadLine {{ 'echo sample' }}
             {POWERSHELL_HOOK}
             [Console]::Write((prompt))
@@ -1373,7 +1407,8 @@ __term41_precmd
             .expect("run PowerShell prompt hook test");
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("test prompt> \x1b]133;B\x07"));
+        assert!(stdout.contains("success prompt> \x1b]133;B\x07"));
+        assert!(stdout.contains("failure prompt> \x1b]133;B\x07"));
         assert_eq!(
             osc133_markers(&stdout),
             ["A", "B", "C", "D;0", "A", "B", "C", "D;1", "A", "B"]

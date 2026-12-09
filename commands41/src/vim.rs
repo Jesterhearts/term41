@@ -96,12 +96,12 @@ fn apply_vim_normal_key(
     key: VimKey,
     settings: &EditorSettings,
 ) -> EditOutcome {
+    if !matches!(&key, VimKey::Text(_)) {
+        editor.vim_pending = None;
+    }
     match key {
         VimKey::Text(text) => apply_vim_normal_text(editor, &text),
-        VimKey::Escape => {
-            editor.vim_pending = None;
-            EditOutcome::Updated
-        }
+        VimKey::Escape => EditOutcome::Updated,
         VimKey::Enter => apply_input(editor, EditorInput::Enter, settings),
         VimKey::ArrowLeft => apply_vim_motion(editor, VimMotion::Left),
         VimKey::ArrowRight => apply_vim_motion(editor, VimMotion::Right),
@@ -110,7 +110,6 @@ fn apply_vim_normal_key(
         VimKey::Home => apply_vim_motion(editor, VimMotion::Start),
         VimKey::End => apply_vim_motion(editor, VimMotion::End),
         VimKey::ShiftEnter | VimKey::Backspace | VimKey::Delete | VimKey::Tab => {
-            editor.vim_pending = None;
             EditOutcome::Ignored
         }
     }
