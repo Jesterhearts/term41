@@ -169,7 +169,7 @@ mod tests {
     fn status_line_counts_match_the_main_screen() {
         use crate::test_support::TestTerm;
 
-        for command in ['@', 'C', 'D', 'P', 'X', 'b'] {
+        for command in ['@', 'C', 'D', 'G', '`', 'K', 'P', 'X', 'b'] {
             for count in ["", "0", "2"] {
                 let mut main = TestTerm::new_80x24();
                 let mut status = TestTerm::new_80x24();
