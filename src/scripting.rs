@@ -96,6 +96,18 @@ struct ScriptHandle {
 pub(crate) struct ScriptRuntime {
     scripts: Vec<ScriptHandle>,
     latest_input: Option<ScriptInput>,
+    pending: Option<PendingScripts>,
+}
+
+struct PendingScripts {
+    files: mpsc::Receiver<Vec<ScriptSource>>,
+    render_thread: Arc<OnceLock<Thread>>,
+}
+
+struct ScriptSource {
+    file: ScriptFile,
+    source: Option<String>,
+    permissions: ScriptPermissions,
 }
 
 impl ScriptRuntime {
@@ -115,18 +127,78 @@ impl ScriptRuntime {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<OnceLock<Thread>>,
     ) {
-        let scripts = scripts_dir
-            .as_deref()
-            .map(discover_script_files)
-            .unwrap_or_default();
+        self.pending = None;
+        let Some(scripts_dir) = scripts_dir else {
+            self.scripts.clear();
+            return;
+        };
+        // Revoked permissions take effect even if reading the new files is
+        // slow.
+        self.scripts.retain(|script| {
+            permissions
+                .get(&script.script.name)
+                .copied()
+                .unwrap_or_default()
+                == script.permissions
+        });
+        let permissions = permissions.clone();
+        let render_thread = render_thread_handle.clone();
+        let (ready, files) = mpsc::channel();
+        let scan = thread::Builder::new()
+            .name("lua-discovery".into())
+            .spawn(move || {
+                let sources = discover_script_files(&scripts_dir)
+                    .into_iter()
+                    .map(|file| {
+                        let source = read_script(&file.path).ok();
+                        let permissions = permissions.get(&file.name).copied().unwrap_or_default();
+                        ScriptSource {
+                            file,
+                            source,
+                            permissions,
+                        }
+                    })
+                    .collect();
+                if ready.send(sources).is_ok()
+                    && let Some(thread) = render_thread.get()
+                {
+                    thread.unpark();
+                }
+            });
+        if let Err(error) = scan {
+            log::warn!("could not start Lua script discovery: {error}");
+            return;
+        }
+        self.pending = Some(PendingScripts {
+            files,
+            render_thread: render_thread_handle,
+        });
+    }
+
+    fn install_discovered_scripts(&mut self) {
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        let files = match pending.files.try_recv() {
+            Ok(files) => files,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                return;
+            }
+        };
+        let pending = self.pending.take().unwrap();
         let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.scripts)
             .into_iter()
             .map(|handle| (handle.script.path.clone(), handle))
             .collect();
-        for script in scripts {
-            let source = read_script(&script.path).ok();
-            let permissions = permissions.get(&script.name).copied().unwrap_or_default();
-            let handle = match previous.remove(&script.path) {
+        for ScriptSource {
+            file,
+            source,
+            permissions,
+        } in files
+        {
+            let handle = match previous.remove(&file.path) {
                 Some(handle)
                     if source.is_some()
                         && source == handle.source
@@ -134,7 +206,7 @@ impl ScriptRuntime {
                 {
                     handle
                 }
-                _ => spawn_script(script, source, permissions, render_thread_handle.clone()),
+                _ => spawn_script(file, source, permissions, pending.render_thread.clone()),
             };
             self.scripts.push(handle);
         }
@@ -144,6 +216,7 @@ impl ScriptRuntime {
         &mut self,
         mut input: ScriptInput,
     ) -> ScriptOutput {
+        self.install_discovered_scripts();
         if let Some(previous) = &self.latest_input {
             input.generation = previous.generation;
             if input != *previous {
@@ -177,7 +250,7 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.scripts.is_empty()
+        self.scripts.is_empty() && self.pending.is_none()
     }
 
     fn output_for(
@@ -1026,6 +1099,58 @@ terminal.set_status_text(terminal.current_cwd())
         let finished = started + SCRIPT_IDLE_UPDATE_INTERVAL + Duration::from_millis(10);
 
         assert_eq!(next_script_update_deadline(started, finished), finished);
+    }
+
+    #[test]
+    fn removing_a_script_keeps_the_unchanged_worker_and_its_mailbox() {
+        fn script(name: &str) -> (ScriptHandle, mpsc::Receiver<ScriptInput>) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (
+                ScriptHandle {
+                    script: ScriptFile {
+                        name: name.to_owned(),
+                        path: PathBuf::from(format!("{name}.lua")),
+                    },
+                    source: Some("return true".to_owned()),
+                    permissions: ScriptPermissions::default(),
+                    tx,
+                    output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
+                    delivered: Default::default(),
+                    last_error: None,
+                },
+                rx,
+            )
+        }
+
+        let (kept, kept_mailbox) = script("kept");
+        let (removed, removed_mailbox) = script("removed");
+        let (ready, files) = mpsc::channel();
+        ready
+            .send(vec![ScriptSource {
+                file: kept.script.clone(),
+                source: kept.source.clone(),
+                permissions: kept.permissions,
+            }])
+            .unwrap();
+        let mut runtime = ScriptRuntime {
+            scripts: vec![kept, removed],
+            pending: Some(PendingScripts {
+                files,
+                render_thread: Arc::default(),
+            }),
+            ..ScriptRuntime::default()
+        };
+
+        let input = ScriptInput {
+            tab_id: 7,
+            ..Default::default()
+        };
+        runtime.update(input.clone());
+        assert_eq!(kept_mailbox.try_recv().unwrap(), input);
+        assert!(matches!(
+            removed_mailbox.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
