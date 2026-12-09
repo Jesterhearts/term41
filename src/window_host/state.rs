@@ -85,7 +85,10 @@ pub(crate) enum WindowMessage {
         tab_id: Option<TabId>,
         requested: bool,
     },
-    NewInputTabFailed(Option<TabId>),
+    NewInputTabFailed {
+        tab_id: Option<TabId>,
+        error: std::io::Error,
+    },
     UseSoftwareRenderer,
     #[cfg(feature = "hardware-accelerated")]
     RestoreSoftwareRenderer(Box<font41::FontSystem>),
@@ -425,6 +428,10 @@ pub(crate) enum NewTabEvent {
 }
 
 impl NewTabInput {
+    pub(crate) fn has_queued_events(&self) -> bool {
+        self.overflowed || !self.events.is_empty()
+    }
+
     pub(crate) fn push(
         &mut self,
         event: NewTabEvent,

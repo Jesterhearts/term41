@@ -311,7 +311,7 @@ impl WindowHost {
                 let input = self.finish_tab_change(Some(tab_id));
                 if let Err(error) = start_terminal() {
                     send(&mut self.render, RenderEvent::CloseTab(tab_id));
-                    show_toast(self, format!("Could not start terminal: {error}"));
+                    show_tab_open_error(self, "Could not start terminal", error, input);
                     return Ok(());
                 }
                 if let Some(input) = input {
@@ -391,11 +391,12 @@ impl WindowHost {
                     activate_input_tab(self, tab_id);
                 }
             }
-            WindowMessage::NewInputTabFailed(tab_id) => {
+            WindowMessage::NewInputTabFailed { tab_id, error } => {
                 if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
                     self.keyboard.ime_owner = Some(ImeOwner::Canceled);
                 }
-                self.finish_tab_change(tab_id);
+                let input = self.finish_tab_change(tab_id);
+                show_tab_open_error(self, "Could not open tab", error, input);
             }
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
@@ -555,9 +556,13 @@ impl WindowHost {
                 sync_window_visibility(self);
                 if !f {
                     if let Some(input) = &mut self.input.new_tab_input {
+                        let before = input.events.len();
                         input
                             .events
                             .retain(|event| matches!(event, NewTabEvent::Open(_)));
+                        if input.events.len() < before {
+                            show_toast(self, "Queued input canceled when the window lost focus");
+                        }
                     }
                     super::stop_selection_drag(&mut self.mouse);
                     self.mouse.palette_pressed_row = None;
@@ -805,9 +810,10 @@ pub(crate) fn select_input_tab(
         .input
         .new_tab_input
         .take()
-        .is_some_and(|input| input.overflowed || !input.events.is_empty())
+        .as_ref()
+        .is_some_and(super::NewTabInput::has_queued_events)
     {
-        show_toast(host, "Queued input canceled when switching tabs");
+        show_toast(host, "Queued actions canceled when switching tabs");
     }
     if host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
         host.keyboard.ime_owner = Some(ImeOwner::Canceled);
@@ -817,6 +823,22 @@ pub(crate) fn select_input_tab(
     // the selected tab's grid with any intervening resize.
     set_input_tab(host, Some(tab_id));
     send(&mut host.render, RenderEvent::SetActiveTab(tab_id));
+}
+
+fn show_tab_open_error(
+    host: &mut WindowHost,
+    message: &str,
+    error: std::io::Error,
+    input: Option<super::NewTabInput>,
+) {
+    let mut message = format!("{message}: {error}");
+    if input
+        .as_ref()
+        .is_some_and(super::NewTabInput::has_queued_events)
+    {
+        message.push_str(". Queued actions canceled.");
+    }
+    show_toast(host, message);
 }
 
 pub(crate) fn open_input_tab(

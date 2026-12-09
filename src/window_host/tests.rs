@@ -120,6 +120,27 @@ fn becoming_visible_wakes_the_parked_renderer() {
     result.unwrap();
 }
 
+#[test]
+fn a_failed_tab_launch_reports_the_discarded_input() {
+    let (mut host, _) = headless_host();
+    super::events::open_input_tab(&mut host, None);
+    host.handle_window_event(
+        winit::event::WindowEvent::Ime(winit::event::Ime::Commit("queued".into())),
+        false,
+    );
+    host.handle_message(WindowMessage::NewInputTabFailed {
+        tab_id: None,
+        error: std::io::Error::other("test launch error"),
+    })
+    .unwrap();
+    assert_eq!(host.input.pending_tab_changes, 0);
+    assert!(host.input.new_tab_input.is_none());
+    assert_eq!(
+        host.render.input_state.lock().toast.as_ref().unwrap().text,
+        "Could not open tab: test launch error. Queued actions canceled.",
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
@@ -209,7 +230,7 @@ fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
             .lock()
             .toast
             .as_ref()
-            .is_some_and(|toast| toast.text == "Queued input canceled when switching tabs")
+            .is_some_and(|toast| toast.text == "Queued actions canceled when switching tabs")
     );
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);

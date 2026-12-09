@@ -979,12 +979,11 @@ impl RenderHost {
             false,
         ) {
             Ok(session) => session,
-            Err(e) => {
-                self.proxy.send_event(WindowMessage::NewInputTabFailed(
-                    self.active_tab().map(|tab| tab.id),
-                ));
-                self.proxy
-                    .send_event(WindowMessage::ShowToast(format!("Could not open tab: {e}")));
+            Err(error) => {
+                self.proxy.send_event(WindowMessage::NewInputTabFailed {
+                    tab_id: self.active_tab().map(|tab| tab.id),
+                    error,
+                });
                 return;
             }
         };
