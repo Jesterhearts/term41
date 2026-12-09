@@ -34,6 +34,8 @@ pub struct DecodedImage {
     pub height: u32,
     /// Frames in display order. Static images contain exactly one frame.
     pub frames: Arc<[Frame]>,
+    /// Total cycles for finite animation, or `None` for continuous playback.
+    pub play_count: Option<std::num::NonZeroU32>,
 }
 
 impl DecodedImage {
@@ -51,6 +53,7 @@ impl DecodedImage {
                 pixels,
                 delay: Duration::ZERO,
             }]),
+            play_count: None,
         }
     }
 
@@ -88,6 +91,13 @@ impl DecodedImage {
         if cycle.is_zero() {
             return (0, None);
         }
+        let cycle_index = elapsed.as_nanos() / cycle.as_nanos();
+        if self
+            .play_count
+            .is_some_and(|count| cycle_index >= u128::from(count.get()))
+        {
+            return (self.frames.len() - 1, None);
+        }
         // Phase modulo the cycle, computed in nanoseconds to stay within
         // the arithmetic range of `Duration`.
         let phase_nanos = elapsed.as_nanos() % cycle.as_nanos();
@@ -100,7 +110,11 @@ impl DecodedImage {
         for (i, f) in self.frames.iter().enumerate() {
             acc += f.delay;
             if phase < acc {
-                return (i, Some(acc - phase));
+                let finished = i + 1 == self.frames.len()
+                    && self
+                        .play_count
+                        .is_some_and(|count| cycle_index + 1 == u128::from(count.get()));
+                return (i, (!finished).then_some(acc - phase));
             }
         }
         unreachable!("phase is smaller than the sum of frame delays")
@@ -322,6 +336,7 @@ mod tests {
             width: 1,
             height: 1,
             frames: vec![frame(100), frame(200), frame(50)].into(),
+            play_count: None,
         };
         // Cycle = 350ms. Frame boundaries at [0..100), [100..300), [300..350).
         assert_eq!(img.frame_at(Duration::from_millis(0)), 0);
@@ -346,6 +361,7 @@ mod tests {
             width: 1,
             height: 1,
             frames: vec![frame(100), frame(100)].into(),
+            play_count: None,
         };
         // Cycle = 200ms. Elapsed 450ms -> phase 50ms -> frame 0.
         assert_eq!(img.frame_at(Duration::from_millis(450)), 0);
@@ -359,6 +375,7 @@ mod tests {
             width: 1,
             height: 1,
             frames: vec![frame(0), frame(0)].into(),
+            play_count: None,
         };
         // Every frame having zero delay would divide-by-zero if we tried
         // modulo. `frame_at` has to be defensive and pick a stable frame.

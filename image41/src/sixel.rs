@@ -161,12 +161,14 @@ fn process_data(
                 return None;
             }
             let mask = byte - 0x3F;
-            if mask != 0 {
-                *paint_remaining =
-                    paint_remaining.checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
+            if mask != 0 || !transparent {
                 let width = extent.width.max(end);
                 checked_size(width, height, max_bytes)?;
                 extent.width = width;
+            }
+            if mask != 0 {
+                *paint_remaining =
+                    paint_remaining.checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
                 write_sixel(row, end, mask, palette[*palette_entry]);
             }
             row.cursor = end;
@@ -408,6 +410,20 @@ mod tests {
             panic!("expected a sixel hook");
         };
         params
+    }
+
+    #[test]
+    fn opaque_sixels_keep_unpainted_columns() {
+        for (raster, first) in [(&b"#1;2;100;0;0@!3?"[..], true), (&b"!4?"[..], false)] {
+            let image = parse_sixel(default_sixel_params(), raster, 1024).unwrap();
+            assert_eq!((image.width, image.height), (4, 6));
+            assert_eq!(image.frames[0].pixels[3], 255);
+            assert_eq!(image.frames[0].pixels[15], 255);
+            assert_eq!(
+                image.frames[0].pixels[..4] != image.frames[0].pixels[12..16],
+                first,
+            );
+        }
     }
 
     #[test]

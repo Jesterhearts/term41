@@ -307,6 +307,20 @@ pub fn decode(
         frames_left: 4096,
     };
     let mut reader = FrameReader::from_source(data.into(), Some(budget)).ok()?;
+    let play_count = if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        match reader
+            .demuxer
+            .metadata()
+            .iter()
+            .find(|(key, _)| key == "loop_count")
+            .and_then(|(_, value)| value.parse::<u16>().ok())
+        {
+            Some(0) => None,
+            repeats => std::num::NonZeroU32::new(u32::from(repeats.unwrap_or(0)) + 1),
+        }
+    } else {
+        None
+    };
     let width = reader.width;
     let height = reader.height;
     let mut frames: Vec<Frame> = Vec::new();
@@ -328,6 +342,7 @@ pub fn decode(
         width,
         height,
         frames: frames.into(),
+        play_count,
     })
 }
 
@@ -376,6 +391,23 @@ mod tests {
         assert_eq!(img.frames[1].delay, Duration::from_millis(70));
         assert_eq!(img.frames[0].pixels, [255, 0, 0, 255].repeat(2));
         assert_eq!(img.frames[1].pixels, [0, 0, 255, 255].repeat(2));
+    }
+
+    #[test]
+    fn finite_gif_stays_on_its_last_frame_without_a_deadline() {
+        use base64::Engine;
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(TWO_FRAME_GIF_B64)
+            .unwrap();
+        let extension = bytes
+            .windows(11)
+            .position(|bytes| bytes == b"NETSCAPE2.0")
+            .unwrap();
+        bytes.drain(extension - 3..extension + 16);
+        let image = crate::decode_image(&bytes).unwrap();
+        assert_eq!(image.play_count.unwrap().get(), 1);
+        assert_eq!(image.frame_timing(Duration::from_millis(30)), (1, None));
+        assert_eq!(image.frame_timing(Duration::from_secs(10)), (1, None));
     }
 
     #[test]

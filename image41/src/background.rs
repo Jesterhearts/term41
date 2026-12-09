@@ -11,6 +11,8 @@ use std::sync::Condvar;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -77,6 +79,26 @@ impl BackgroundPlayback {
             })
             .unwrap();
         take_new_frame(&state, &mut self.seen)
+    }
+
+    /// Wait for the first frame while letting a superseded loader release its
+    /// subscription even when the decoder is still opening the image.
+    pub fn first_frame_until_canceled(
+        &mut self,
+        canceled: &AtomicBool,
+    ) -> Option<Arc<BackgroundFrame>> {
+        let shared = &self.source.0;
+        let mut state = shared.state.lock().unwrap();
+        while !canceled.load(Ordering::Acquire) {
+            if state.frame.is_some() || state.finished {
+                return take_new_frame(&state, &mut self.seen);
+            }
+            (state, _) = shared
+                .changed
+                .wait_timeout(state, DECODE_RETRY_INTERVAL)
+                .unwrap();
+        }
+        None
     }
 
     /// Return the current frame if it has changed, without waiting for
@@ -246,11 +268,20 @@ fn decode_background(
     path: &Path,
 ) {
     let mut bytes = Vec::new();
-    if let Err(error) = file
-        .take((MAX_SOURCE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-    {
-        log::warn!("background image: cannot read {}: {error}", path.display());
+    let mut input = file.take((MAX_SOURCE_BYTES + 1) as u64);
+    let mut chunk = [0; 64 * 1024];
+    while !worker.0.state.lock().unwrap().finished {
+        match input.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                log::warn!("background image: cannot read {}: {error}", path.display());
+                return;
+            }
+        }
+    }
+    if worker.0.state.lock().unwrap().finished {
         return;
     }
     if bytes.len() > MAX_SOURCE_BYTES {
