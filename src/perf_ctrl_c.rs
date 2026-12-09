@@ -28,6 +28,7 @@ mod enabled {
     use std::collections::VecDeque;
     use std::collections::hash_map::Entry;
     use std::sync::LazyLock;
+    use std::time::Duration;
     use std::time::Instant;
 
     use parking_lot::Mutex;
@@ -36,11 +37,42 @@ mod enabled {
 
     const CTRL_C: u8 = 0x03;
     const MAX_PENDING_HITS: usize = 256;
+    const ECHO_TIMEOUT: Duration = Duration::from_millis(250);
 
     #[derive(Default)]
     struct TabCtrlCPerf {
         pending_hits: VecDeque<Instant>,
         previous_byte_was_caret: bool,
+    }
+
+    impl TabCtrlCPerf {
+        fn expire_hits(
+            &mut self,
+            now: Instant,
+        ) {
+            self.pending_hits
+                .retain(|start| now.saturating_duration_since(*start) < ECHO_TIMEOUT);
+        }
+
+        fn take_observation(
+            &mut self,
+            now: Instant,
+            markers: usize,
+        ) -> Option<Duration> {
+            self.expire_hits(now);
+            if markers == 0 {
+                return None;
+            }
+            // An echo carries no press identity. If more than one press or
+            // marker could explain it, there is no usable latency sample.
+            let observation = if markers == 1 && self.pending_hits.len() == 1 {
+                self.pending_hits.pop_front()
+            } else {
+                None
+            };
+            self.pending_hits.clear();
+            observation.map(|start| now.saturating_duration_since(start))
+        }
     }
 
     static CTRL_C_HITS: LazyLock<Mutex<HashMap<TabId, TabCtrlCPerf>>> =
@@ -59,6 +91,7 @@ mod enabled {
         let mut tabs = CTRL_C_HITS.lock();
         let result = write()?;
         let tab = tabs.entry(tab_id).or_default();
+        tab.expire_hits(Instant::now());
         if tab.pending_hits.len() == MAX_PENDING_HITS {
             tab.pending_hits.pop_front();
         }
@@ -76,14 +109,10 @@ mod enabled {
         };
         let tab = tab_entry.get_mut();
         let ctrl_c_count = ctrl_c_markers_in_output(tab, bytes);
-        for _ in 0..ctrl_c_count {
-            let Some(start) = tab.pending_hits.pop_front() else {
-                continue;
-            };
-            let elapsed = start.elapsed();
+        if let Some(elapsed) = tab.take_observation(Instant::now(), ctrl_c_count) {
             log::info!(
                 target: "term41::perf",
-                "perf ctrl-c: PTY byte stream observed Ctrl-C after {} us ({:.3} ms)",
+                "perf ctrl-c: PTY echo observed after {} us ({:.3} ms)",
                 elapsed.as_micros(),
                 elapsed.as_secs_f64() * 1000.0,
             );
@@ -149,6 +178,56 @@ mod enabled {
             let mut tab = TabCtrlCPerf::default();
             assert_eq!(ctrl_c_markers_in_output(&mut tab, b"^X"), 0);
             assert_eq!(ctrl_c_markers_in_output(&mut tab, b"C"), 0);
+        }
+
+        #[test]
+        fn an_unanswered_press_does_not_skew_the_next_echo_observation() {
+            let now = Instant::now();
+            let fresh = now - Duration::from_millis(2);
+            let mut tab = TabCtrlCPerf::default();
+            tab.pending_hits.extend([now - ECHO_TIMEOUT, fresh]);
+            let markers = ctrl_c_markers_in_output(&mut tab, b"press-2:\x03");
+            assert_eq!(tab.take_observation(now, markers), Some(now - fresh));
+
+            tab.pending_hits
+                .extend([now - Duration::from_millis(4), fresh]);
+            let markers = ctrl_c_markers_in_output(&mut tab, b"press-4:\x03");
+            assert_eq!(tab.take_observation(now, markers), None);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_controlled_pty_responder_can_skip_a_press() {
+            use terminal41::test_support::TestTerm;
+
+            use crate::window_host::read_pty_until;
+            use crate::window_host::test_pty;
+
+            let id = TabId(u64::MAX - 1);
+            let (mut endpoint, _pty, mut reader) = test_pty(
+                id,
+                TestTerm::new_80x24().inner,
+                "stty raw -echo; printf ready; dd bs=1 count=1 >/dev/null 2>&1; dd bs=1 count=1 \
+                 >/dev/null 2>&1; printf 'press-2:\\003'",
+            );
+            let wait = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", wait), b"ready");
+            let unanswered = Instant::now() - ECHO_TIMEOUT;
+            record_ctrl_c_write(id, Some(unanswered), || endpoint.writer.write(b"\x03")).unwrap();
+            let next = Instant::now();
+            record_ctrl_c_write(id, Some(next), || endpoint.writer.write(b"\x03")).unwrap();
+            assert_eq!(CTRL_C_HITS.lock()[&id].pending_hits, [next]);
+            let reply = read_pty_until(&mut reader, b"press-2:\x03", wait);
+            assert_eq!(reply, b"press-2:\x03");
+            observe_pty_output(id, &reply);
+            assert!(
+                CTRL_C_HITS
+                    .lock()
+                    .remove(&id)
+                    .unwrap()
+                    .pending_hits
+                    .is_empty()
+            );
         }
     }
 }
