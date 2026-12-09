@@ -791,8 +791,10 @@ fn handle_search_mouse_input(
     } else {
         0
     };
-    let y = tab_bar + rows.saturating_sub(1) * cell_h;
-    if !(f64::from(y)..f64::from(y + cell_h)).contains(&host.mouse.pos.1) {
+    let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
+    let pitch = renderer41::layout::fitted_cell_pitch(available_h, cell_h);
+    let y = tab_bar as f32 + rows.saturating_sub(1) as f32 * pitch;
+    if !(f64::from(y)..f64::from(y + pitch)).contains(&host.mouse.pos.1) {
         return MouseHandling::Unhandled;
     }
     let kind = if button == MouseButton::Right {

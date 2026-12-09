@@ -174,6 +174,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wide_query_and_labels_respect_the_panel_columns() {
+        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        let layout = FrameLayout::new(&fonts, 0, true, 320);
+        let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
+        let view = CommandPaletteView {
+            query: "\u{754c}".into(),
+            labels: vec!["\u{754c}".repeat(10)],
+            selected: 0,
+            show_cursor: true,
+        };
+        let overlay = command_palette(&view, &layout, &style, (7.0 * layout.cell_w, 320.0));
+        let query = &overlay.labels[0];
+        assert_eq!(query.cells.len(), 2);
+        let caret_x = query.x + 2.0 * layout.cell_w;
+        assert!(overlay.rects.iter().any(|paint| {
+            paint.rect.0 == caret_x && paint.rect.1 == query.y + 2.0 && paint.rect.2 == 1.0
+        }));
+        assert_eq!(overlay.labels[1].cells.len(), 4);
+    }
+
+    #[test]
     fn clicking_a_scrolled_picker_selects_the_visible_window() {
         let view = CommandPaletteView {
             query: "Move Tab to Window".into(),

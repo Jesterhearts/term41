@@ -54,6 +54,7 @@ pub(crate) use crate::renderer::input_encoding::legacy_encode_numpad_character;
 use crate::renderer::pasted_background::WallpaperPaste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 pub(crate) use crate::renderer::pasted_background::effective_bg_path;
+#[cfg(feature = "hardware-accelerated")]
 use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::read_wallpaper_paste;
 use crate::renderer::script_status::SoftwareScriptOutput;

@@ -566,7 +566,7 @@ impl WindowHost {
                     self.render.input_state.lock().image_hover_pointer = None;
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     self.keyboard.forwarded_keys.clear();
-                    self.keyboard.modal_keys.clear();
+                    self.keyboard.local_keys.clear();
                     if !x11_tab_drag_has_pointer_grab(self) {
                         self.render.input_state.lock().tab_drag = None;
                         self.mouse.mouse_buttons = Default::default();

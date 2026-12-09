@@ -1395,20 +1395,35 @@ fn handle_key_press(
         }
         return;
     }
+    let find_tab = host.input.active_tab.filter(|id| {
+        modal.is_none()
+            && host
+                .input
+                .endpoints
+                .get(id)
+                .is_some_and(|endpoint| search_active(&endpoint.terminal.lock().search))
+    });
+    let owner = modal
+        .map(super::LocalKeyOwner::Modal)
+        .or_else(|| find_tab.map(super::LocalKeyOwner::Find));
     if repeat {
-        if host.keyboard.modal_keys.get(&physical).copied() != modal
-            || matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))
+        if host.keyboard.local_keys.get(&physical).copied() != owner
+            || (owner.is_none() && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)))
             || matches!(
                 modal,
-                Some(super::ModalInput::Permission | super::ModalInput::Confirmation)
+                Some(
+                    super::ModalInput::Permission
+                        | super::ModalInput::Confirmation
+                        | super::ModalInput::Recording
+                )
             )
         {
             return;
         }
-    } else if let Some(modal) = modal {
-        host.keyboard.modal_keys.insert(physical, modal);
+    } else if let Some(owner) = owner {
+        host.keyboard.local_keys.insert(physical, owner);
     } else {
-        host.keyboard.modal_keys.remove(&physical);
+        host.keyboard.local_keys.remove(&physical);
     }
     let modifiers = host.keyboard.modifiers;
     let latin_key =
@@ -1427,14 +1442,8 @@ fn handle_key_press(
         }
         None
     });
-    if modal.is_none()
-        && binding == Some(Action::Paste)
-        && let Some(tab_id) = host.input.active_tab
-        && host
-            .input
-            .endpoints
-            .get(&tab_id)
-            .is_some_and(|endpoint| search_active(&endpoint.terminal.lock().search))
+    if binding == Some(Action::Paste)
+        && let Some(tab_id) = find_tab
     {
         if !repeat {
             request_local_paste(
@@ -1630,7 +1639,7 @@ pub(crate) fn handle_key_release(
     physical: PhysicalKey,
     logical: &Key,
 ) {
-    host.keyboard.modal_keys.remove(&physical);
+    host.keyboard.local_keys.remove(&physical);
     let Some(forwarded) = host.keyboard.forwarded_keys.remove(&physical) else {
         return;
     };
@@ -2001,13 +2010,17 @@ fn route_local_input(
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let search_handled = handle_search_key(&mut target.terminal.lock(), key, modifiers);
     if search_handled {
-        if matches!(key, Key::Named(NamedKey::Escape))
-            && target
+        if matches!(key, Key::Named(NamedKey::Escape)) {
+            host.keyboard
+                .local_keys
+                .retain(|_, owner| *owner != super::LocalKeyOwner::Find(tab_id));
+            if target
                 .pending_local_paste
                 .as_ref()
                 .is_some_and(|pending| pending.destination == LocalPasteDestination::Search)
-        {
-            target.pending_local_paste = None;
+            {
+                target.pending_local_paste = None;
+            }
         }
         notify_interaction_changed(
             &host.input,
@@ -2500,10 +2513,9 @@ mod tests {
             "needle"
         );
         host.keyboard.modifiers = ModifiersState::empty();
-        host.mouse.pos = (
-            80.0,
-            f64::from(renderer41::layout::tab_bar_height(20) + 23 * 20 + 2),
-        );
+        let height = renderer41::layout::tab_bar_height(20) + 24 * 20 + 19;
+        host.metrics.window_size = (800, height);
+        host.mouse.pos = (80.0, f64::from(height - 2));
         super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
         handle_reply(&mut host);
         assert_eq!(

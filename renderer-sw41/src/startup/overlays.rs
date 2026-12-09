@@ -151,6 +151,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_confirmation_hides_the_history_deletion_list() {
+        let mut fonts = FontSystem::new(None, 18.0, 4);
+        let (width, height) = (800, 600);
+        let layout = FrameLayout::new(&fonts, 0, true, height as u32);
+        let palette = ColorPalette::default();
+        let mut overlays = Overlays {
+            history_confirmation: Some(renderer41::HistoryConfirmationModal {
+                title: "Close 2 terminal sessions?".into(),
+                message: "Enter closes this window and its sessions. Escape cancels.".into(),
+            }),
+            ..Overlays::default()
+        };
+        let mut paint = |overlays: &Overlays| {
+            let mut buffer = vec![0; width * height];
+            OverlayPainter {
+                font_system: &mut fonts,
+                glyph_cache: &mut HashMap::new(),
+                buffer: &mut buffer,
+                width,
+                height,
+            }
+            .paint_top(overlays, &layout, &palette);
+            buffer
+        };
+        let confirmation = paint(&overlays);
+        assert!(confirmation.iter().any(|&pixel| pixel != 0));
+        overlays.history_deletion = Some(renderer41::HistoryDeletionView {
+            query: String::new(),
+            rows: vec![Some(renderer41::HistoryDeletionRow {
+                command: "echo a command".into(),
+                cwd: "/tmp".into(),
+            })],
+            scroll: 0,
+        });
+        assert_eq!(paint(&overlays), confirmation);
+    }
+
+    #[test]
     fn permission_prompt_paints_buttons_in_their_hit_regions() {
         let mut font_system = FontSystem::new(None, 18.0, 4);
         let (width, height) = (800, 600);

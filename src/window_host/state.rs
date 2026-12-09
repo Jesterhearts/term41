@@ -478,9 +478,15 @@ pub(crate) struct KeyboardRuntime {
     /// Releases stay paired with the original tab. Repeats reuse the original
     /// key only while its tab remains active.
     pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
-    pub(crate) modal_keys: HashMap<PhysicalKey, ModalInput>,
+    pub(crate) local_keys: HashMap<PhysicalKey, LocalKeyOwner>,
     pub(crate) ime_preedit_active: bool,
     pub(crate) ime_owner: Option<ImeOwner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalKeyOwner {
+    Modal(ModalInput),
+    Find(TabId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
