@@ -18,6 +18,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::Window;
 
+use super::ImeOwner;
 use super::InputRuntime;
 use super::NewTabEvent;
 use super::PhysicalModifierState;
@@ -99,6 +100,15 @@ impl WindowHost {
             TabMessage::ShellHistoryLoaded { limit, entries } => {
                 if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
                     endpoint.shell_history.loading = false;
+                    endpoint.shell_history.next_load = Some((
+                        limit,
+                        Instant::now()
+                            + if entries.is_some() {
+                                std::time::Duration::from_secs(30)
+                            } else {
+                                std::time::Duration::from_secs(5)
+                            },
+                    ));
                     let config = super::command_editor_config(&self.render);
                     if let Some(entries) = entries
                         && config.deep_history_integration
@@ -293,23 +303,35 @@ impl WindowHost {
                 start_terminal,
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
+                if self.input.new_tab_input.is_some()
+                    && self.keyboard.ime_owner == Some(ImeOwner::PendingTab)
+                {
+                    self.keyboard.ime_owner = Some(ImeOwner::Tab(tab_id));
+                }
                 let input = self.finish_tab_change(Some(tab_id));
-                start_terminal();
+                if let Err(error) = start_terminal() {
+                    send(&mut self.render, RenderEvent::CloseTab(tab_id));
+                    show_toast(self, format!("Could not start terminal: {error}"));
+                    return Ok(());
+                }
                 if let Some(input) = input {
                     if input.overflowed {
                         show_toast(self, "Input canceled: too many keys while opening the tab");
                     } else {
                         let modifiers = self.keyboard.modifiers;
+                        let lock_keys = self.keyboard.lock_keys;
                         for event in input.events {
                             match event {
-                                NewTabEvent::Input(event, queued_modifiers) => {
+                                NewTabEvent::Input(event, queued_modifiers, queued_lock_keys) => {
                                     self.keyboard.modifiers = queued_modifiers;
+                                    self.keyboard.lock_keys = queued_lock_keys;
                                     self.handle_window_event(event, false);
                                 }
                                 NewTabEvent::Open(cwd) => open_input_tab(self, cwd),
                             }
                         }
                         self.keyboard.modifiers = modifiers;
+                        self.keyboard.lock_keys = lock_keys;
                     }
                 }
             }
@@ -370,6 +392,9 @@ impl WindowHost {
                 }
             }
             WindowMessage::NewInputTabFailed(tab_id) => {
+                if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+                    self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+                }
                 self.finish_tab_change(tab_id);
             }
             WindowMessage::ShowToast(message) => {
@@ -484,20 +509,25 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
-        if matches!(&event, WindowEvent::Ime(Ime::Commit(_)))
-            && self.input.new_tab_input.is_some()
-            && self.keyboard.ime_owner.take().is_some()
+        if matches!(&event, WindowEvent::Ime(Ime::Commit(_))) && self.input.new_tab_input.is_some()
         {
+            let owner = self.keyboard.ime_owner.take();
             self.keyboard.ime_preedit_active = false;
             update_preedit(self, None);
-            return;
+            if matches!(owner, Some(ImeOwner::Tab(_) | ImeOwner::Canceled)) {
+                return;
+            }
         }
         if matches!(
             &event,
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(Ime::Commit(_))
         ) && let Some(input) = &mut self.input.new_tab_input
         {
-            input.push(NewTabEvent::Input(event, self.keyboard.modifiers));
+            input.push(NewTabEvent::Input(
+                event,
+                self.keyboard.modifiers,
+                self.keyboard.lock_keys,
+            ));
             return;
         }
         let ev = match event {
@@ -536,6 +566,7 @@ impl WindowHost {
                     self.render.input_state.lock().image_hover_pointer = None;
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     self.keyboard.forwarded_keys.clear();
+                    self.keyboard.modal_keys.clear();
                     if !x11_tab_drag_has_pointer_grab(self) {
                         self.render.input_state.lock().tab_drag = None;
                         self.mouse.mouse_buttons = Default::default();
@@ -652,18 +683,22 @@ impl WindowHost {
                 }
                 Ime::Preedit(text, cursor) => {
                     if !text.is_empty() && !self.keyboard.ime_preedit_active {
-                        self.keyboard.ime_owner = self.input.active_tab;
+                        self.keyboard.ime_owner = Some(match self.input.active_tab {
+                            Some(tab_id) => ImeOwner::Tab(tab_id),
+                            None if self.input.new_tab_input.is_some() => ImeOwner::PendingTab,
+                            None => ImeOwner::Canceled,
+                        });
                     }
                     self.keyboard.ime_preedit_active = !text.is_empty();
                     let preedit = (!text.is_empty()
-                        && self.keyboard.ime_owner == self.input.active_tab)
-                        .then_some(PreeditState { text, cursor });
+                        && self.keyboard.ime_owner == self.input.active_tab.map(ImeOwner::Tab))
+                    .then_some(PreeditState { text, cursor });
                     update_preedit(self, preedit);
                     return;
                 }
                 Ime::Commit(text) => {
                     let owner = self.keyboard.ime_owner.take();
-                    if owner.is_none() || owner == self.input.active_tab {
+                    if owner.is_none() || owner == self.input.active_tab.map(ImeOwner::Tab) {
                         handle_ime_commit(self, &text);
                     }
                     self.keyboard.ime_preedit_active = false;
@@ -734,6 +769,11 @@ fn set_input_tab(
     host.input.active_tab = tab_id;
     if previous != tab_id {
         if host.keyboard.ime_owner.is_some() {
+            if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab(_)))
+                && host.keyboard.ime_owner != tab_id.map(ImeOwner::Tab)
+            {
+                host.keyboard.ime_owner = Some(ImeOwner::Canceled);
+            }
             update_preedit(host, None);
         }
         if host.input.window_focused {
@@ -762,6 +802,9 @@ pub(crate) fn select_input_tab(
         return;
     }
     host.input.new_tab_input = None;
+    if host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+        host.keyboard.ime_owner = Some(ImeOwner::Canceled);
+    }
     host.input.pending_tab_changes += 1;
     // Route keys now, but fit the window only after the renderer reconciles
     // the selected tab's grid with any intervening resize.
@@ -776,7 +819,10 @@ pub(crate) fn open_input_tab(
     if let Some(input) = &mut host.input.new_tab_input {
         input.push(NewTabEvent::Open(cwd));
     } else {
-        host.input.new_tab_input = Some(super::NewTabInput::default());
+        host.input.new_tab_input = Some(super::NewTabInput {
+            directory: cwd.clone(),
+            ..Default::default()
+        });
         host.input.pending_tab_changes += 1;
         activate_input_tab(host, None);
         send(&mut host.render, RenderEvent::SpawnNewTab { cwd });

@@ -115,7 +115,7 @@ pub(crate) struct Session {
     pub(crate) endpoint: InputEndpoint,
     /// Start processing once the window thread can route replies and the
     /// terminal has its initial view visibility.
-    pub(crate) start_terminal: Box<dyn FnOnce() + Send>,
+    pub(crate) start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
 }
 
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
@@ -220,10 +220,10 @@ pub(crate) fn spawn_session(
     let foreground = pty.foreground();
     let worker_foreground = foreground.clone();
     let start_terminal = Box::new(move || {
-        let Some(worker) = worker.upgrade() else {
-            return;
-        };
-        worker.spawn_with_drain(
+        let worker = worker
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("terminal session was closed"))?;
+        worker.spawn_with_output_end(
             format!("terminal-{}", id.0),
             worker_terminal,
             pty_reader,
@@ -269,16 +269,16 @@ pub(crate) fn spawn_session(
                     proxy.send_tab_event(id, TabMessage::TerminalEffects(effects));
                 }
             }),
-            Box::new(move |timed_out| {
-                finish_recording.finish_session(if timed_out {
-                    RecordingEnd::DrainTimeout
-                } else {
-                    RecordingEnd::Complete
+            Box::new(move |end| {
+                finish_recording.finish_session(match end {
+                    pty_pipe41::PtyOutputEnd::DrainTimeout => RecordingEnd::DrainTimeout,
+                    pty_pipe41::PtyOutputEnd::ReadFailed => RecordingEnd::PtyReadFailed,
+                    pty_pipe41::PtyOutputEnd::Eof => RecordingEnd::Complete,
                 });
                 drain_route.output_drained.store(true, Ordering::Release);
                 unpark_thread_if_started(&drain_route.view.lock().renderer);
             }),
-        );
+        )
     });
 
     Ok(Session {

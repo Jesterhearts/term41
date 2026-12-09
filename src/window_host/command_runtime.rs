@@ -257,10 +257,15 @@ pub(crate) fn editor_command_words(
         .command
         .catalog_updated
         .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(5));
+    let current_dir = endpoint
+        .terminal
+        .lock()
+        .local_reported_directory()
+        .map(std::path::Path::to_owned);
     let key = CatalogKey::new(
         config,
         endpoint.shell_history.environment.as_deref(),
-        endpoint.shell_history.directory.as_deref(),
+        current_dir.as_deref(),
     );
     let matches = host.command.catalog.matches(&key);
     if !host.command.catalog_loading && (stale || !matches) {

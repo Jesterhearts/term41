@@ -2,7 +2,13 @@
 mod disabled {
     use crate::window_host::TabId;
 
-    pub(crate) fn record_ctrl_c_hit(_tab_id: TabId) {}
+    pub(crate) fn record_ctrl_c_write<T, E>(
+        _tab_id: TabId,
+        _start: Option<std::time::Instant>,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        write()
+    }
 
     pub(crate) fn observe_pty_output(
         _tab_id: TabId,
@@ -40,13 +46,24 @@ mod enabled {
     static CTRL_C_HITS: LazyLock<Mutex<HashMap<TabId, TabCtrlCPerf>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    pub(crate) fn record_ctrl_c_hit(tab_id: TabId) {
+    pub(crate) fn record_ctrl_c_write<T, E>(
+        tab_id: TabId,
+        start: Option<Instant>,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let Some(start) = start else {
+            return write();
+        };
+        // The PTY can echo immediately after the write is enqueued.
+        // Publish the hit before the output observer can acquire this lock.
         let mut tabs = CTRL_C_HITS.lock();
+        let result = write()?;
         let tab = tabs.entry(tab_id).or_default();
         if tab.pending_hits.len() == MAX_PENDING_HITS {
             tab.pending_hits.pop_front();
         }
-        tab.pending_hits.push_back(Instant::now());
+        tab.pending_hits.push_back(start);
+        Ok(result)
     }
 
     pub(crate) fn observe_pty_output(
@@ -99,6 +116,20 @@ mod enabled {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn only_accepted_writes_create_a_latency_sample() {
+            let id = TabId(u64::MAX);
+            let start = Instant::now();
+            assert_eq!(
+                record_ctrl_c_write(id, Some(start), || Err::<(), _>("queue full")),
+                Err("queue full")
+            );
+            assert!(!CTRL_C_HITS.lock().contains_key(&id));
+            record_ctrl_c_write(id, Some(start), || Ok::<_, ()>(())).unwrap();
+            let tab = CTRL_C_HITS.lock().remove(&id).unwrap();
+            assert_eq!(tab.pending_hits, [start]);
+        }
 
         #[test]
         fn matches_raw_etx() {

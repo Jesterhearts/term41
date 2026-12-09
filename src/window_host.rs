@@ -29,6 +29,7 @@ pub(crate) use events::create_window;
 use history_actions::*;
 pub(crate) use history_deletion::*;
 use input::*;
+pub(crate) use interaction::send;
 use interaction::*;
 pub(crate) use mouse::finish_tab_drag;
 pub(crate) use mouse::tab_drop_before;

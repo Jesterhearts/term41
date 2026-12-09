@@ -18,7 +18,7 @@ pub(crate) struct CommandCatalog {
 pub(crate) struct CatalogKey {
     binary_dirs: Vec<PathBuf>,
     path: Option<OsString>,
-    launch_directory: Option<PathBuf>,
+    working_directory: Option<PathBuf>,
     #[cfg(windows)]
     extensions: Option<OsString>,
 }
@@ -27,18 +27,13 @@ impl CatalogKey {
     pub(crate) fn new(
         config: &CommandEditorConfig,
         environment: Option<&[(OsString, OsString)]>,
-        launch_directory: Option<&Path>,
+        working_directory: Option<&Path>,
     ) -> Self {
         let var = |name| launch_var(environment, name);
         Self {
             binary_dirs: config.binary_dirs.clone(),
             path: var("PATH"),
-            launch_directory: launch_directory.map(Path::to_owned).or_else(|| {
-                if environment.is_none() {
-                    return std::env::current_dir().ok();
-                }
-                var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-            }),
+            working_directory: working_directory.map(Path::to_owned),
             #[cfg(windows)]
             extensions: var("PATHEXT").or_else(|| Some(".EXE".into())),
         }
@@ -68,7 +63,7 @@ impl CommandCatalog {
         let dirs = command_dirs(
             key.path.as_deref(),
             &key.binary_dirs,
-            key.launch_directory.as_deref(),
+            key.working_directory.as_deref(),
         );
         #[cfg(windows)]
         let extensions = key.extensions.as_deref();
@@ -95,7 +90,7 @@ impl CommandCatalog {
 fn command_dirs(
     path: Option<&OsStr>,
     binary_dirs: &[PathBuf],
-    launch_directory: Option<&Path>,
+    working_directory: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in path
@@ -105,7 +100,7 @@ fn command_dirs(
     {
         if dir.is_absolute() {
             push_unique_path(&mut out, dir);
-        } else if let Some(base) = launch_directory {
+        } else if let Some(base) = working_directory {
             push_unique_path(&mut out, base.join(dir));
         }
     }

@@ -62,6 +62,7 @@ pub(crate) enum RecordingEnd {
     SizeLimit,
     WriterBehind,
     DrainTimeout,
+    PtyReadFailed,
     StartFailed(io::Error),
     Io(io::Error),
 }

@@ -7,8 +7,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
 use config41::CommandEditorConfig;
+use history41::HistoryError;
 use history41::HistoryRetention;
 use history41::HistoryStore;
 use history41::StoreCommandRequest;
@@ -23,7 +25,7 @@ pub(crate) struct HistoryWriter {
     closing: Arc<AtomicBool>,
 }
 
-type HistoryJob = Box<dyn FnOnce(Option<&HistoryStore>) + Send>;
+type HistoryJob = Box<dyn FnOnce(Result<&HistoryStore, &HistoryError>) + Send>;
 
 impl HistoryWriter {
     pub(crate) fn enqueue(
@@ -31,12 +33,12 @@ impl HistoryWriter {
         request: StoreCommandRequest,
     ) {
         if !self.submit(move |store| match store {
-            Some(store) => {
+            Ok(store) => {
                 if let Err(error) = history41::store_command(store, request) {
                     warn!("persistent command history write failed: {error}");
                 }
             }
-            None => warn!("accepted command history write could not be persisted before shutdown"),
+            Err(error) => warn!("persistent command history write failed: {error}"),
         }) {
             self.record_drop();
         }
@@ -44,7 +46,7 @@ impl HistoryWriter {
 
     pub(crate) fn submit(
         &self,
-        job: impl FnOnce(Option<&HistoryStore>) + Send + 'static,
+        job: impl FnOnce(Result<&HistoryStore, &HistoryError>) + Send + 'static,
     ) -> bool {
         self.tx
             .as_ref()
@@ -110,26 +112,37 @@ fn run_history_jobs(
     closing: &AtomicBool,
 ) {
     let mut store = None;
-    let mut failures = 0usize;
+    let mut failure = None;
+    let mut retry_at = Instant::now();
     while let Ok(job) = rx.recv() {
-        while store.is_none() && (failures < 3 || !closing.load(Ordering::Relaxed)) {
-            match open(path) {
-                Ok(opened) => store = Some(opened),
-                Err(error) => {
-                    failures = failures.saturating_add(1);
-                    if failures == 1 {
-                        warn!(
-                            "persistent command history: retrying open of {}: {error}",
-                            path.display()
-                        );
+        if store.is_none()
+            && (failure.is_none()
+                || (!matches!(failure, Some(HistoryError::UnsupportedSchema(_)))
+                    && !closing.load(Ordering::Relaxed)
+                    && Instant::now() >= retry_at))
+        {
+            for attempt in 0..3 {
+                match open(path) {
+                    Ok(opened) => {
+                        store = Some(opened);
+                        break;
                     }
-                    if failures < 3 || !closing.load(Ordering::Relaxed) {
+                    Err(error) => {
+                        let permanent = matches!(error, HistoryError::UnsupportedSchema(_));
+                        failure = Some(error);
+                        if permanent || attempt == 2 {
+                            break;
+                        }
                         thread::sleep(retry_delay);
                     }
                 }
             }
+            retry_at = Instant::now() + retry_delay;
         }
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(store.as_ref()))).is_err() {
+        let result = store
+            .as_ref()
+            .ok_or_else(|| failure.as_ref().expect("opening history returned an error"));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(result))).is_err() {
             error!("A persistent history operation stopped unexpectedly");
         }
     }
@@ -174,6 +187,34 @@ mod tests {
     }
 
     #[test]
+    fn newer_schema_reports_an_error_to_every_job_without_retrying() {
+        let (tx, rx) = mpsc::sync_channel::<HistoryJob>(2);
+        let (results, received) = mpsc::channel();
+        for _ in 0..2 {
+            let results = results.clone();
+            tx.send(Box::new(move |result| {
+                assert!(matches!(result, Err(HistoryError::UnsupportedSchema(42))));
+                results.send(()).unwrap();
+            }))
+            .unwrap();
+        }
+        drop(tx);
+        let mut opens = 0;
+        run_history_jobs(
+            Path::new("unused"),
+            rx,
+            |_| {
+                opens += 1;
+                Err(HistoryError::UnsupportedSchema(42))
+            },
+            Duration::ZERO,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(opens, 1);
+        assert_eq!(received.try_iter().count(), 2);
+    }
+
+    #[test]
     fn a_temporary_open_failure_keeps_writes_before_a_following_read() {
         let stamp = std::time::SystemTime::UNIX_EPOCH
             .elapsed()
@@ -185,20 +226,30 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("history.sqlite3");
+        let lock = std::fs::File::create(dir.join("history.sqlite3.open.lock")).unwrap();
+        lock.lock().unwrap();
         let (tx, rx) = mpsc::sync_channel(4);
         let closing = Arc::new(AtomicBool::new(false));
         let worker_closing = closing.clone();
         let join_handle = thread::spawn(move || {
             let mut failures_left = 2;
+            let mut lock = Some(lock);
             run_history_jobs(
                 &path,
                 rx,
                 |path| {
+                    let result = history41::open_recovering(path);
                     if failures_left > 0 {
+                        assert!(matches!(
+                            &result,
+                            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+                        ));
                         failures_left -= 1;
-                        return Err(std::io::Error::other("temporary open failure").into());
+                        if failures_left == 0 {
+                            drop(lock.take());
+                        }
                     }
-                    history41::open_recovering(path)
+                    result
                 },
                 Duration::ZERO,
                 &worker_closing,
@@ -220,13 +271,13 @@ mod tests {
         let (answer, response) = mpsc::channel();
         let cwd = dir.clone();
         assert!(writer.submit(move |store| {
-            let entries = store.and_then(|store| {
+            let entries = store.ok().and_then(|store| {
                 history41::recent_commands(store, history41::HistoryQuery::cwd(cwd, 10)).ok()
             });
             answer.send(entries).unwrap();
         }));
         let entries = response
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(15))
             .unwrap()
             .unwrap();
         assert_eq!(

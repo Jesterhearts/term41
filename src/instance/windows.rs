@@ -26,14 +26,19 @@ use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::GetSecurityDescriptorControl;
+use windows_sys::Win32::Security::GetSidSubAuthority;
+use windows_sys::Win32::Security::GetSidSubAuthorityCount;
 use windows_sys::Win32::Security::GetTokenInformation;
 use windows_sys::Win32::Security::OBJECT_INHERIT_ACE;
 use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PSID;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS;
+use windows_sys::Win32::Security::TOKEN_MANDATORY_LABEL;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_USER;
+use windows_sys::Win32::Security::TokenIntegrityLevel;
 use windows_sys::Win32::Security::TokenUser;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -45,6 +50,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 
@@ -77,7 +83,7 @@ impl Drop for LocalAllocation {
 }
 
 pub(super) fn create_private_dir(path: &Path) -> io::Result<PrivateDir> {
-    let token = query_user_token()?;
+    let token = query_token(TokenUser, size_of::<TOKEN_USER>())?;
     // SAFETY: The aligned buffer contains a TOKEN_USER and keeps its SID live.
     let sid = unsafe { (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     create_directory(path, sid)?;
@@ -105,7 +111,26 @@ pub(super) fn create_private_dir(path: &Path) -> io::Result<PrivateDir> {
     Ok(dir)
 }
 
-fn query_user_token() -> io::Result<Vec<usize>> {
+pub(super) fn can_forward_launch() -> io::Result<bool> {
+    let token = query_token(TokenIntegrityLevel, size_of::<TOKEN_MANDATORY_LABEL>())?;
+    // SAFETY: Windows returned an aligned label with a valid SID inside token.
+    let rid = unsafe {
+        let sid = (*token.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        let last = count
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("empty integrity SID"))?;
+        *GetSidSubAuthority(sid, u32::from(last))
+    };
+    // Only ordinary launches participate in IPC. Other integrity levels
+    // start their own sessions without exposing a forwarding endpoint.
+    Ok(rid == SECURITY_MANDATORY_MEDIUM_RID as u32)
+}
+
+fn query_token(
+    class: TOKEN_INFORMATION_CLASS,
+    min_size: usize,
+) -> io::Result<Vec<usize>> {
     let mut handle = ptr::null_mut();
     // SAFETY: Windows writes an owned token handle on success.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
@@ -115,16 +140,8 @@ fn query_user_token() -> io::Result<Vec<usize>> {
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut size = 0;
     // SAFETY: A null buffer requests only the required byte count.
-    unsafe {
-        GetTokenInformation(
-            handle.as_raw_handle(),
-            TokenUser,
-            ptr::null_mut(),
-            0,
-            &mut size,
-        )
-    };
-    if (size as usize) < size_of::<TOKEN_USER>() {
+    unsafe { GetTokenInformation(handle.as_raw_handle(), class, ptr::null_mut(), 0, &mut size) };
+    if (size as usize) < min_size {
         return Err(io::Error::last_os_error());
     }
     let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
@@ -132,7 +149,7 @@ fn query_user_token() -> io::Result<Vec<usize>> {
     if unsafe {
         GetTokenInformation(
             handle.as_raw_handle(),
-            TokenUser,
+            class,
             buffer.as_mut_ptr().cast(),
             size,
             &mut size,

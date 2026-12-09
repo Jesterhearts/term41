@@ -17,12 +17,12 @@ use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
 use terminal41::apply_host_input;
 use terminal41::host;
-use terminal41::io::clipboard::copy_to_clipboard;
 use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::PromptRef;
-use terminal41::prompt::command_block_document;
-use terminal41::prompt::command_block_for_prompt;
+use terminal41::prompt::command_and_output_text_for_prompt;
+use terminal41::prompt::command_block_command_for_prompt;
 use terminal41::prompt::command_block_view_for_screen_row;
+use terminal41::prompt::output_text_for_prompt;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_document_selection;
 use terminal41::selection::extend_rendered_selection;
@@ -80,7 +80,6 @@ use crate::MULTI_CLICK_WINDOW;
 use crate::RESIZE_BORDER;
 use crate::format_duration;
 use crate::mouse_report_position_from_pixels;
-use crate::popup_command_text;
 use crate::popup_item_at;
 use crate::popup_rerun_command_text;
 use crate::popup_rerun_paste;
@@ -451,6 +450,7 @@ pub(crate) fn handle_mouse_input(
     if handle_window_mouse_input(host, pressed, button) == MouseHandling::Handled
         || handle_tab_bar_mouse_input(host, pressed, button) == MouseHandling::Handled
         || handle_popup_mouse_input(host, pressed, button) == MouseHandling::Handled
+        || handle_search_mouse_input(host, pressed, button) == MouseHandling::Handled
         || handle_editor_mouse_input(host, pressed, button) == MouseHandling::Handled
     {
         return;
@@ -764,6 +764,46 @@ fn handle_popup_mouse_input(
     MouseHandling::Unhandled
 }
 
+fn handle_search_mouse_input(
+    host: &mut WindowHost,
+    pressed: bool,
+    button: MouseButton,
+) -> MouseHandling {
+    if !pressed || !matches!(button, MouseButton::Right | MouseButton::Middle) {
+        return MouseHandling::Unhandled;
+    }
+    let Some(tab_id) = host.input.active_tab else {
+        return MouseHandling::Unhandled;
+    };
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
+        return MouseHandling::Unhandled;
+    };
+    let rows = {
+        let terminal = target.terminal.lock();
+        if !terminal41::selection::search_active(&terminal.search) {
+            return MouseHandling::Unhandled;
+        }
+        terminal.viewport().rows
+    };
+    let (_, cell_h, _, tab_count) = layout_snapshot(&host.render);
+    let tab_bar = if tab_count > 0 {
+        renderer41::layout::tab_bar_height(cell_h)
+    } else {
+        0
+    };
+    let y = tab_bar + rows.saturating_sub(1) * cell_h;
+    if !(f64::from(y)..f64::from(y + cell_h)).contains(&host.mouse.pos.1) {
+        return MouseHandling::Unhandled;
+    }
+    let kind = if button == MouseButton::Right {
+        ClipboardKind::Clipboard
+    } else {
+        ClipboardKind::Primary
+    };
+    super::request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
+    MouseHandling::Handled
+}
+
 fn handle_editor_mouse_input(
     host: &mut WindowHost,
     pressed: bool,
@@ -985,6 +1025,16 @@ fn handle_terminal_mouse_input(
             );
         }
         (MouseButton::Left, false) => {}
+        (MouseButton::Middle, true) => {
+            if let Some(tab_id) = host.input.active_tab {
+                super::request_local_paste(
+                    host,
+                    tab_id,
+                    ClipboardKind::Primary,
+                    LocalPasteDestination::Terminal,
+                );
+            }
+        }
         (MouseButton::Right, true) => {
             if let Some(tab_id) = host.input.active_tab
                 && copy_active_selection_to_clipboard(
@@ -1131,7 +1181,7 @@ pub(crate) fn handle_mouse_wheel(
                 &mut host.render,
                 &host.startup,
                 host.window.as_ref(),
-                -(lines as isize),
+                lines as isize,
             );
         }
         return;
@@ -1278,7 +1328,10 @@ pub(crate) fn execute_tab_menu_action(
     tab_id: TabId,
 ) {
     match action {
-        TabMenuAction::NewTab => super::input::open_tab_in_current_directory(host),
+        TabMenuAction::NewTab => {
+            let cwd = super::input::local_launch_directory(host, tab_id);
+            super::events::open_input_tab(host, cwd);
+        }
         TabMenuAction::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
         TabMenuAction::CloseOtherTabs => {
             send(&mut host.render, RenderEvent::CloseOtherTabs(tab_id));
@@ -1357,8 +1410,11 @@ fn popup_rerun_command_for_tab(
 ) -> Option<(CommandBlockCommand, bool)> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let mut terminal = target.terminal.lock();
-    let document = command_block_document(terminal.active(), &terminal.metadata.command_metas);
-    let command = popup_command_text(&document, prompt)?;
+    let command = command_block_command_for_prompt(
+        prompt,
+        &terminal.metadata.command_metas,
+        terminal.active(),
+    )?;
     let bracketed_paste_enabled = terminal.modes.bracketed_paste;
     terminal.clear_selection();
     Some((command, bracketed_paste_enabled))
@@ -1415,32 +1471,44 @@ pub(crate) fn execute_popup_action(
             }
         }
         1..=3 => {
+            let proxy = host.render.event_proxy.clone();
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                 return;
             };
             let accepted = {
                 let mut terminal = target.terminal.lock();
-                let document =
-                    command_block_document(terminal.active(), &terminal.metadata.command_metas);
-                let text = if item_idx == 1 {
-                    popup_command_text(&document, popup.prompt).map(popup_rerun_command_text)
-                } else {
-                    command_block_for_prompt(&document, popup.prompt)
-                        .and_then(|block| {
-                            if item_idx == 2 {
-                                block.command_and_output.as_deref()
-                            } else {
-                                block.output.as_deref()
-                            }
-                        })
-                        .map(|text| text.trim().to_owned())
+                let metas = &terminal.metadata.command_metas;
+                let screen = terminal.active();
+                let text = match item_idx {
+                    1 => command_block_command_for_prompt(popup.prompt, metas, screen)
+                        .map(popup_rerun_command_text),
+                    2 => command_and_output_text_for_prompt(popup.prompt, metas, screen)
+                        .map(|text| text.trim().to_owned()),
+                    _ => output_text_for_prompt(popup.prompt, metas, screen)
+                        .map(|text| text.trim().to_owned()),
                 };
-                let accepted =
-                    text.is_none_or(|text| copy_to_clipboard(&mut terminal.clipboard, text));
-                if accepted {
-                    terminal.clear_selection();
-                }
-                accepted
+                let clear = terminal.selection().cloned().and_then(|selection| {
+                    let text = terminal41::selection::selection_text(Some(&selection), screen)?;
+                    Some((
+                        super::selection::CopySelection::Terminal {
+                            selection,
+                            revision: terminal.selection_revision(),
+                        },
+                        text,
+                    ))
+                });
+                text.is_some_and(|text| {
+                    terminal.clipboard.write_text_async(
+                        vec![ClipboardKind::Clipboard],
+                        text,
+                        move |success| {
+                            proxy.send_tab_event(
+                                tab_id,
+                                super::TabMessage::SelectionCopied { success, clear },
+                            )
+                        },
+                    )
+                })
             };
             if !accepted {
                 show_toast(host, "Could not copy the command block");

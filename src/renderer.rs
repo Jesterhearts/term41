@@ -114,6 +114,7 @@ pub enum RenderEvent {
     CloseTab(TabId),
     CloseOtherTabs(TabId),
     CloseWindowConfirmed(Vec<TabId>),
+    RestoreConfiguredBackground,
     /// The window's DPI scale factor changed (e.g. moved to a different
     /// monitor). The render thread rescales font metrics and re-rasterizes
     /// glyphs.
@@ -550,6 +551,7 @@ impl RenderHost {
                     let idx = before
                         .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                         .unwrap_or(self.tabs.len());
+                    grid::apply_tab_settings(&tab, settings::RuntimeSettings::from(&self.config));
                     if self.current_window_grid_size().is_none() {
                         update_terminal_cell_dimensions(&tab, &self.font_system);
                     }
@@ -610,12 +612,9 @@ impl RenderHost {
             return renderer.frame_retry_wait();
         }
         let text_blink_wait = renderer.text_blink_wait();
-        if renderer.visual_bell_needs_frame() || renderer.has_animated_background() {
-            return text_blink_wait
-                .into_iter()
-                .chain(Some(FRAME_DURATION.saturating_sub(last_frame_duration)))
-                .min();
-        }
+        let bell_wait = renderer
+            .visual_bell_needs_frame()
+            .then(|| FRAME_DURATION.saturating_sub(last_frame_duration));
         let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
@@ -639,6 +638,8 @@ impl RenderHost {
             .into_iter()
             .chain(text_blink_wait)
             .chain(image_wait)
+            .chain(renderer.background_frame_wait())
+            .chain(bell_wait)
             .chain(spark_wait)
             .min()
     }
@@ -689,6 +690,7 @@ impl RenderHost {
             }
             RenderEvent::CloseOtherTabs(tab_id) => self.close_other_tabs(*tab_id),
             RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(tabs),
+            RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
             RenderEvent::CloseTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.close_tab(idx);
@@ -819,15 +821,13 @@ impl RenderHost {
     }
 
     fn handle_clear_pasted_background(&mut self) {
-        self.ignore_wallpaper_paste = true;
-        let Some(path) = find_pasted_background() else {
-            return;
-        };
         clear_pasted_backgrounds();
-        info!(
-            "background: pasted image at {} cleared, reverting to config",
-            path.display()
-        );
+        self.restore_configured_background();
+        self.proxy.pasted_background_cleared();
+    }
+
+    fn restore_configured_background(&mut self) {
+        self.ignore_wallpaper_paste = true;
         self.update_background(self.config.background_image.clone(), false);
     }
 

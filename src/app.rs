@@ -73,6 +73,7 @@ pub(crate) enum AppEvent {
     Window(WindowAddress, WindowMessage),
     Tab(TabId, TabMessage),
     ConfigChanged,
+    PastedBackgroundCleared,
     LogToast,
 }
 
@@ -137,6 +138,10 @@ impl WindowProxy {
     ) {
         self.send_app_event(AppEvent::Tab(id, message));
     }
+
+    pub(crate) fn pasted_background_cleared(&self) {
+        self.send_app_event(AppEvent::PastedBackgroundCleared);
+    }
 }
 
 enum WindowStart {
@@ -156,7 +161,7 @@ struct PendingMove {
 }
 
 struct AppHost {
-    server: Server,
+    server: Option<Server>,
     proxy: EventLoopProxy<AppEvent>,
     windows: HashMap<WindowId, WindowHost>,
     running_renderers: HashSet<WindowAddress>,
@@ -180,18 +185,22 @@ struct AppHost {
 pub(crate) fn run(
     launch: Launch,
     start_time: Instant,
-    master: &Master,
+    master: Option<&Master>,
 ) -> io::Result<ExitCode> {
     let event_loop = tracing::debug_span!("create_event_loop")
         .in_scope(|| EventLoop::with_user_event().build())
         .map_err(io::Error::other)?;
     let proxy = event_loop.create_proxy();
     let launch_proxy = proxy.clone();
-    let server = master.listen(move |id, launch| {
-        launch_proxy
-            .send_event(AppEvent::Launch(id, launch))
-            .is_ok()
-    })?;
+    let server = master
+        .map(|master| {
+            master.listen(move |id, launch| {
+                launch_proxy
+                    .send_event(AppEvent::Launch(id, launch))
+                    .is_ok()
+            })
+        })
+        .transpose()?;
     crate::install_log_toast_forwarder(proxy.clone());
     let config_proxy = proxy.clone();
     config41::init_config(move || {
@@ -394,7 +403,7 @@ impl AppHost {
             },
         };
         if let Some(start_terminal) = start_terminal {
-            start_terminal();
+            start_terminal()?;
         }
         host.start_presenting(&window, font_system.fork(), &config);
         let display = event_loop.owned_display_handle();
@@ -604,7 +613,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     Ok(_) => LaunchReply::Opened,
                     Err(error) => LaunchReply::Failed(error.to_string()),
                 };
-                self.server.complete(id, reply);
+                if let Some(server) = &self.server {
+                    server.complete(id, reply);
+                }
             }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
                 if !self.running_renderers.remove(&address) {
@@ -690,6 +701,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     unpark_thread_if_started(&host.render.thread_handle);
                 }
             }
+            AppEvent::PastedBackgroundCleared => {
+                for host in self.windows.values_mut() {
+                    crate::window_host::send(
+                        &mut host.render,
+                        RenderEvent::RestoreConfiguredBackground,
+                    );
+                }
+            }
             AppEvent::LogToast => {
                 self.show_pending_toast();
             }
@@ -711,7 +730,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
             || crate::scripting::script_cleanup_pending()
             || crate::output_recording::recordings_in_progress()
             || crate::window_host::download_cleanup_pending();
-        if finishing_windows && !cleanup_pending && self.server.close_if_idle() {
+        if finishing_windows
+            && !cleanup_pending
+            && self.server.as_ref().is_none_or(Server::close_if_idle)
+        {
             event_loop.exit();
             return;
         }

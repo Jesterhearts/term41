@@ -60,6 +60,8 @@ pub(crate) enum LaunchReply {
 
 pub(crate) enum Election {
     Master(Master),
+    #[cfg(windows)]
+    Independent,
     Forwarded,
 }
 
@@ -92,6 +94,10 @@ struct ClientWorker {
 }
 
 pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
+    #[cfg(windows)]
+    if !windows::can_forward_launch()? {
+        return Ok(Election::Independent);
+    }
     let root = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .ok_or_else(|| io::Error::other("no term41 runtime directory"))?;

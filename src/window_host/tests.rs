@@ -145,7 +145,7 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     host.handle_message(WindowMessage::OpenInputTab {
         tab_id: new,
         endpoint: Box::new(endpoint),
-        start_terminal: Box::new(|| {}),
+        start_terminal: Box::new(|| Ok(())),
     })
     .unwrap();
     assert_eq!(host.input.active_tab, Some(new));
@@ -153,6 +153,33 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
         read_pty_until(&mut new_reader, b"queued", timeout),
         b"queued"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
+    use std::time::Duration;
+
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let original = TabId(1);
+    let (endpoint, _pty, mut reader) = test_pty(
+        original,
+        TestTerm::new_80x24().inner,
+        "stty raw -echo; printf ready; exec cat",
+    );
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(original, endpoint);
+    host.input.active_tab = Some(original);
+    super::events::open_input_tab(&mut host, None);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+    super::events::select_input_tab(&mut host, original);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+    assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
 }
 
 #[cfg(unix)]
@@ -958,6 +985,10 @@ mod permission_tests {
             PermissionRequest::ReplaceDownload {
                 path: format!("/{}", "\u{754c}".repeat(18)).into(),
                 bytes: Vec::new(),
+                version: super::downloads::FileVersion::read(
+                    tempfile::NamedTempFile::new().unwrap().path(),
+                )
+                .unwrap(),
             },
         );
         let feature = host

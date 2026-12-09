@@ -30,8 +30,6 @@ use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::CommandTextSource;
-use terminal41::prompt::PromptRef;
-use terminal41::prompt::command_block_for_prompt;
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::AppEvent;
@@ -210,13 +208,6 @@ fn format_duration(d: Duration) -> String {
         let m = ((secs - h * 3600.0) / 60.0).floor();
         format!("{h:.0}h {m:.0}m")
     }
-}
-
-fn popup_command_text(
-    document: &terminal41::prompt::CommandBlockDocument,
-    prompt: PromptRef,
-) -> Option<CommandBlockCommand> {
-    command_block_for_prompt(document, prompt)?.command.clone()
 }
 
 fn popup_rerun_command_text(command: CommandBlockCommand) -> String {
@@ -406,7 +397,9 @@ fn run_launch(
         environment: std::env::vars_os().collect(),
     };
     let master = match instance::elect(&launch)? {
-        instance::Election::Master(master) => master,
+        instance::Election::Master(master) => Some(master),
+        #[cfg(windows)]
+        instance::Election::Independent => None,
         instance::Election::Forwarded => return Ok(ExitCode::SUCCESS),
     };
 
@@ -434,7 +427,7 @@ fn run_launch(
         });
     }
 
-    app::run(launch, start_time, &master)
+    app::run(launch, start_time, master.as_ref())
 }
 
 fn resolve_command_palette_working_directory(

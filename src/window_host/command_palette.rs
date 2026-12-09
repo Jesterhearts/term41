@@ -200,11 +200,7 @@ pub(crate) fn move_command_palette_selection(
         return;
     }
     let len = view.items.len();
-    view.selected = if delta < 0 {
-        (view.selected + len - 1) % len
-    } else {
-        (view.selected + 1) % len
-    };
+    view.selected = (view.selected + delta.rem_euclid(len as isize) as usize) % len;
 }
 
 pub(crate) fn set_command_palette_query(

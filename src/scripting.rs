@@ -423,10 +423,10 @@ fn set_latest_script_input(
     input: ScriptInput,
 ) {
     let mut context = context.lock();
-    if context.input != input {
+    if context.input.tab_id != input.tab_id {
         context.output = ScriptOutput::default();
-        context.input = input;
     }
+    context.input = input;
 }
 
 fn drain_pending_script_input(
@@ -920,6 +920,39 @@ terminal.set_status_text(terminal.current_cwd())
             output.status_text,
             Some(StatusText::Replace("/tmp/project".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_top_level_status_survives_same_tab_directory_changes() {
+        let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext {
+            input: ScriptInput {
+                tab_id: 1,
+                generation: 1,
+                cwd: Some("/old".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        install_terminal_module(&lua, context.clone()).unwrap();
+        lua.load(r#"require("terminal").set_status_text("build ready")"#)
+            .exec()
+            .unwrap();
+
+        let mut input = context.lock().input.clone();
+        input.cwd = Some("/new".into());
+        input.generation = 2;
+        set_latest_script_input(&context, input.clone());
+        let output = context_output(&context, None);
+        assert_eq!(output.generation, 2);
+        assert_eq!(
+            output.status_text,
+            Some(StatusText::Replace("build ready".into()))
+        );
+
+        input.tab_id = 2;
+        set_latest_script_input(&context, input);
+        assert!(context_output(&context, None).status_text.is_none());
     }
 
     #[test]

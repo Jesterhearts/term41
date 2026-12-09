@@ -52,6 +52,7 @@ use icon::IconFactory;
 const TAB_MIME: &str = "application/x-term41-tab";
 const BTN_LEFT: u32 = 0x110;
 const DRAG_DISPATCH_INTERVAL: Duration = Duration::from_millis(16);
+const CANCELLED_DROP_GRACE: Duration = Duration::from_millis(200);
 
 pub(super) struct WaylandTabDrag {
     queue: EventQueue<DragState>,
@@ -97,6 +98,7 @@ struct ActiveDrag {
     data: wl_data_source::WlDataSource,
     icon: Option<DragIcon>,
     released: bool,
+    cancelled_at: Option<Instant>,
 }
 
 struct CompletedDrag {
@@ -155,6 +157,15 @@ impl WaylandTabDrag {
             warn!("Wayland tab drag: {error}");
             self.state.cancel();
         }
+        if self
+            .state
+            .active
+            .as_ref()
+            .and_then(|drag| drag.cancelled_at)
+            .is_some_and(|at| at.elapsed() >= CANCELLED_DROP_GRACE)
+        {
+            self.state.cancel();
+        }
         let _ = self.connection.flush();
         self.state.completed.take()
     }
@@ -210,6 +221,7 @@ impl WaylandTabDrag {
             data,
             icon,
             released: false,
+            cancelled_at: None,
         });
         let _ = self.connection.flush();
         true
@@ -228,7 +240,11 @@ impl WaylandTabDrag {
     }
 
     fn hovered_surface(&self) -> Option<(TabId, Option<(usize, (f64, f64))>)> {
-        let drag = self.state.active.as_ref()?;
+        let drag = self
+            .state
+            .active
+            .as_ref()
+            .filter(|drag| drag.cancelled_at.is_none())?;
         let target = self
             .state
             .seats
@@ -331,11 +347,18 @@ impl AppHost {
         }
         match event {
             WindowEvent::MouseInput { state, button, .. } => {
-                if *state == ElementState::Released
-                    && *button == winit::event::MouseButton::Left
-                    && let Some(drag) = &mut dnd.state.active
-                {
-                    drag.released = true;
+                if *button == winit::event::MouseButton::Left {
+                    if *state == ElementState::Released {
+                        dnd.state.release();
+                    } else if dnd
+                        .state
+                        .active
+                        .as_ref()
+                        .is_some_and(|drag| drag.cancelled_at.is_some())
+                    {
+                        dnd.state.cancel();
+                        return false;
+                    }
                 }
                 true
             }
@@ -372,6 +395,15 @@ fn surface_key(window: &Window) -> Option<usize> {
 }
 
 impl DragState {
+    fn release(&mut self) {
+        if let Some(drag) = &mut self.active {
+            drag.released = true;
+            if drag.cancelled_at.is_some() {
+                self.complete(None);
+            }
+        }
+    }
+
     fn add_seat(
         &mut self,
         registry: &wl_registry::WlRegistry,
@@ -512,6 +544,13 @@ impl Dispatch<wl_pointer::WlPointer, u32> for DragState {
                 ..
             } => {
                 seat.press_serial = (button == wl_pointer::ButtonState::Pressed).then_some(serial);
+                if let Some(drag) = state.active.as_ref().filter(|drag| drag.seat == *name) {
+                    if button == wl_pointer::ButtonState::Released {
+                        state.release();
+                    } else if drag.cancelled_at.is_some() {
+                        state.cancel();
+                    }
+                }
             }
             _ => {}
         }
@@ -634,10 +673,12 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DragState {
             return;
         };
         match event {
-            wl_data_source::Event::DndDropPerformed => drag.released = true,
+            wl_data_source::Event::DndDropPerformed => state.release(),
             wl_data_source::Event::DndFinished => state.complete(None),
             wl_data_source::Event::Cancelled if drag.released => state.complete(None),
-            wl_data_source::Event::Cancelled => state.cancel(),
+            // A rejected desktop drop can be delivered before the button
+            // release. Escape explicitly cancels this pending completion.
+            wl_data_source::Event::Cancelled => drag.cancelled_at = Some(Instant::now()),
             _ => {}
         }
     }

@@ -65,7 +65,7 @@ pub(crate) enum WindowMessage {
     OpenInputTab {
         tab_id: TabId,
         endpoint: Box<InputEndpoint>,
-        start_terminal: Box<dyn FnOnce() + Send>,
+        start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
     },
     RemoveInputEndpoint(TabId),
     RecentHistoryLoaded {
@@ -137,6 +137,7 @@ pub(crate) enum TabMessage {
 pub(crate) enum LocalPasteDestination {
     Terminal,
     Editor,
+    Search,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,6 +216,7 @@ pub(crate) struct SessionShellHistory {
     pub(crate) directory: Option<PathBuf>,
     pub(crate) loaded: Option<(usize, Vec<HistoryEntry>)>,
     pub(crate) loading: bool,
+    pub(crate) next_load: Option<(usize, Instant)>,
 }
 
 #[derive(Clone)]
@@ -254,7 +256,11 @@ pub(crate) enum PermissionRequest {
     Clipboard(ClipboardRequest, Option<u32>),
     KittyFile(Box<KittyFileRequest>),
     ItermDownload(terminal41::ItermDownload),
-    ReplaceDownload { path: PathBuf, bytes: Vec<u8> },
+    ReplaceDownload {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        version: super::downloads::FileVersion,
+    },
     OpenLink(String),
 }
 
@@ -410,10 +416,15 @@ pub(crate) struct InputRuntime {
 pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
     pub(crate) overflowed: bool,
+    pub(crate) directory: Option<PathBuf>,
 }
 
 pub(crate) enum NewTabEvent {
-    Input(winit::event::WindowEvent, ModifiersState),
+    Input(
+        winit::event::WindowEvent,
+        ModifiersState,
+        terminal41::KittyKeys,
+    ),
     Open(Option<PathBuf>),
 }
 
@@ -467,8 +478,16 @@ pub(crate) struct KeyboardRuntime {
     /// Releases stay paired with the original tab. Repeats reuse the original
     /// key only while its tab remains active.
     pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
+    pub(crate) modal_keys: HashMap<PhysicalKey, ModalInput>,
     pub(crate) ime_preedit_active: bool,
-    pub(crate) ime_owner: Option<TabId>,
+    pub(crate) ime_owner: Option<ImeOwner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImeOwner {
+    Tab(TabId),
+    PendingTab,
+    Canceled,
 }
 
 #[derive(Clone)]

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use commands41::HistoryEntry;
 use config41::CommandEditorConfig;
@@ -216,14 +217,16 @@ fn shell_history_entries(
     let history = &mut endpoint.shell_history;
     if !config.deep_history_integration {
         history.loaded = None;
+        history.next_load = None;
         return Vec::new();
     }
 
     let limit = config.max_history;
-    if let Some((_, entries)) = history.loaded.as_ref().filter(|(max, _)| *max == limit) {
-        return entries.clone();
-    }
-    if !history.loading {
+    if !history.loading
+        && history
+            .next_load
+            .is_none_or(|(max, at)| max != limit || Instant::now() >= at)
+    {
         let proxy = host.render.event_proxy.clone();
         let environment = history.environment.clone();
         let directory = history.directory.clone();
@@ -254,11 +257,16 @@ fn shell_history_entries(
             Ok(_) => history.loading = true,
             Err(error) => {
                 debug!("could not start shell history loader: {error}");
+                history.next_load = Some((limit, Instant::now() + Duration::from_secs(5)));
             }
         }
     }
 
-    Vec::new()
+    history
+        .loaded
+        .as_ref()
+        .filter(|(max, _)| *max == limit)
+        .map_or_else(Vec::new, |(_, entries)| entries.clone())
 }
 
 fn persistent_history_entries(
@@ -285,6 +293,7 @@ fn persistent_history_entries(
         host.command.recent_history_loading = history_writer(writer).is_some_and(|writer| {
             writer.submit(move |store| {
                 let entries = store
+                    .ok()
                     .and_then(|store| {
                         history41::recent_commands(
                             store,
@@ -385,7 +394,7 @@ pub(crate) fn open_history_deletion(host: &mut WindowHost) {
         history_writer(&mut writer).is_some_and(|writer| {
             writer.submit(move |store| {
                 let entries = store
-                    .ok_or_else(|| "Persistent history is not available".to_owned())
+                    .map_err(|error| format!("Persistent history is not available: {error}"))
                     .and_then(|store| {
                         history41::all_commands(store).map_err(|error| {
                             debug!("persistent command history query failed: {error}");
@@ -441,7 +450,7 @@ pub(crate) fn submit_history_mutation(
         history_writer(&mut writer).is_some_and(|writer| {
             writer.submit(move |store| {
                 let result = store
-                    .ok_or_else(|| "Persistent history is not available".to_owned())
+                    .map_err(|error| format!("Persistent history is not available: {error}"))
                     .and_then(|store| mutate_history(store, confirmation));
                 proxy.send_event(WindowMessage::HistoryMutationFinished(result));
             })

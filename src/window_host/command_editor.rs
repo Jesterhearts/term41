@@ -32,7 +32,9 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
         return None;
     }
     Some(CommandEditorContext {
-        current_dir: terminal.metadata.current_directory.clone(),
+        current_dir: terminal
+            .local_reported_directory()
+            .map(std::path::Path::to_owned),
     })
 }
 
