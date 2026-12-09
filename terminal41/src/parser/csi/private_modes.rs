@@ -145,249 +145,46 @@ pub(super) fn query_private_mode(
     cursor_style: &CursorStyle,
     mode: mode::PrivateMode,
 ) -> u8 {
-    match mode {
-        mode::PrivateMode::Decanm => {
-            if !modes.vt52_mode {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decscnm => {
-            if modes.screen_reverse {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decarm => {
-            if modes.decarm {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Att610Blink => {
-            if cursor_style.blink {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Declrmm => {
-            if modes.declrmm {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decnrcm => {
-            if modes.decnrcm {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decncsm => {
-            if modes.decncsm {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decckm => {
-            if screen.app_cursor_keys {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decom => {
-            if screen.origin_mode {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decawm => {
-            if screen.autowrap {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::AllowDeccolm => {
-            if modes.allow_deccolm {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decatcum => {
-            if dec_color.alternate_underline_text {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decatcbm => {
-            if dec_color.alternate_blink_text {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decbbsm => {
-            if dec_color.bold_blink_affects_background {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Dececm => {
-            if dec_color.erase_to_screen {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Dectcem => {
-            if screen.cursor_visible {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Decnkm => {
-            if screen.app_keypad {
-                1
-            } else {
-                2
-            }
-        }
+    let enabled = match mode {
+        mode::PrivateMode::Decanm => !modes.vt52_mode,
+        mode::PrivateMode::Decscnm => modes.screen_reverse,
+        mode::PrivateMode::Decarm => modes.decarm,
+        mode::PrivateMode::Att610Blink => cursor_style.blink,
+        mode::PrivateMode::Declrmm => modes.declrmm,
+        mode::PrivateMode::Decnrcm => modes.decnrcm,
+        mode::PrivateMode::Decncsm => modes.decncsm,
+        mode::PrivateMode::Decckm => screen.app_cursor_keys,
+        mode::PrivateMode::Decom => screen.origin_mode,
+        mode::PrivateMode::Decawm => screen.autowrap,
+        mode::PrivateMode::AllowDeccolm => modes.allow_deccolm,
+        mode::PrivateMode::Decatcum => dec_color.alternate_underline_text,
+        mode::PrivateMode::Decatcbm => dec_color.alternate_blink_text,
+        mode::PrivateMode::Decbbsm => dec_color.bold_blink_affects_background,
+        mode::PrivateMode::Dececm => dec_color.erase_to_screen,
+        mode::PrivateMode::Dectcem => screen.cursor_visible,
+        mode::PrivateMode::Decnkm => screen.app_keypad,
         mode::PrivateMode::AltScreen
         | mode::PrivateMode::AltScreenClear
-        | mode::PrivateMode::AltScreenSave => {
-            if on_alt_screen {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::X10Mouse => {
-            if modes.mouse_tracking == MouseTracking::X10 {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::NormalMouse => {
-            if modes.mouse_tracking == MouseTracking::Normal {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::ButtonEventMouse => {
-            if modes.mouse_tracking == MouseTracking::ButtonEvent {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::AnyEventMouse => {
-            if modes.mouse_tracking == MouseTracking::AnyEvent {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::FocusReporting => {
-            if modes.focus_reporting {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Utf8Mouse => {
-            if modes.mouse_encoding == MouseEncoding::Utf8 {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::SgrMouse => {
-            if modes.mouse_encoding == MouseEncoding::Sgr {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::UrxvtMouse => {
-            if modes.mouse_encoding == MouseEncoding::Urxvt {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::SgrPixelsMouse => {
-            if modes.mouse_encoding == MouseEncoding::SgrPixels {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::SaveCursor => {
-            if screen.saved_cursor.is_some() {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::BracketedPaste => {
-            if modes.bracketed_paste {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::SynchronizedUpdate => {
-            if modes.synchronized_update_since.is_some() {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::Grapheme => {
-            if modes.grapheme_mode {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::ColorSchemeReporting => {
-            if modes.color_scheme_reporting {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::VisibilityReporting => {
-            if modes.visibility_reporting {
-                1
-            } else {
-                2
-            }
-        }
-        mode::PrivateMode::InBandResize => {
-            if modes.in_band_resize.is_some() {
-                1
-            } else {
-                2
-            }
-        }
-        _ => 0,
-    }
+        | mode::PrivateMode::AltScreenSave => on_alt_screen,
+        mode::PrivateMode::X10Mouse => modes.mouse_tracking == MouseTracking::X10,
+        mode::PrivateMode::NormalMouse => modes.mouse_tracking == MouseTracking::Normal,
+        mode::PrivateMode::ButtonEventMouse => modes.mouse_tracking == MouseTracking::ButtonEvent,
+        mode::PrivateMode::AnyEventMouse => modes.mouse_tracking == MouseTracking::AnyEvent,
+        mode::PrivateMode::FocusReporting => modes.focus_reporting,
+        mode::PrivateMode::Utf8Mouse => modes.mouse_encoding == MouseEncoding::Utf8,
+        mode::PrivateMode::SgrMouse => modes.mouse_encoding == MouseEncoding::Sgr,
+        mode::PrivateMode::UrxvtMouse => modes.mouse_encoding == MouseEncoding::Urxvt,
+        mode::PrivateMode::SgrPixelsMouse => modes.mouse_encoding == MouseEncoding::SgrPixels,
+        mode::PrivateMode::SaveCursor => screen.saved_cursor.is_some(),
+        mode::PrivateMode::BracketedPaste => modes.bracketed_paste,
+        mode::PrivateMode::SynchronizedUpdate => modes.synchronized_update_since.is_some(),
+        mode::PrivateMode::Grapheme => modes.grapheme_mode,
+        mode::PrivateMode::ColorSchemeReporting => modes.color_scheme_reporting,
+        mode::PrivateMode::VisibilityReporting => modes.visibility_reporting,
+        mode::PrivateMode::InBandResize => modes.in_band_resize.is_some(),
+        _ => return 0,
+    };
+    if enabled { 1 } else { 2 }
 }
 
 pub(super) fn query_private_mode_by_id(
