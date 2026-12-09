@@ -183,8 +183,8 @@ struct FrameState {
     finished: bool,
 }
 
-// The worker and the group of subscribers hold separate leases. Either can
-// end playback: the worker on exit, or the last subscriber on disconnect.
+// All subscribers share one lease through an Arc. The last subscriber or
+// the worker's separate lease can end playback.
 struct PlaybackLease(Arc<SharedFrames>);
 
 impl Drop for PlaybackLease {
@@ -368,6 +368,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -452,6 +453,36 @@ mod tests {
             &after_reload.first_frame().unwrap()
         ));
         assert!(original.advance().is_none());
+    }
+
+    #[test]
+    fn canceling_a_first_frame_wait_keeps_the_other_subscriber_connected() {
+        let shared = Arc::new(SharedFrames::default());
+        let source = Arc::new(PlaybackLease(shared.clone()));
+        let mut canceled = BackgroundPlayback {
+            source: source.clone(),
+            seen: 0,
+        };
+        let mut retained = BackgroundPlayback { source, seen: 0 };
+
+        assert!(
+            canceled
+                .first_frame_until_canceled(&AtomicBool::new(true))
+                .is_none()
+        );
+        drop(canceled);
+        assert!(publish_frame(
+            &shared,
+            BackgroundFrame {
+                pixels: vec![255, 0, 0, 255],
+                width: 1,
+                height: 1,
+                delay: None,
+            },
+        ));
+        assert_eq!(retained.first_frame().unwrap().pixels, [255, 0, 0, 255]);
+        drop(retained);
+        assert!(shared.state.lock().unwrap().finished);
     }
 
     #[test]
