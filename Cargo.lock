@@ -4727,7 +4727,6 @@ dependencies = [
  "renderer41",
  "rfd",
  "rustix 1.1.6",
- "same-file",
  "serde",
  "serde_json",
  "shellhist41",

@@ -1,9 +1,7 @@
-use std::fs;
 use std::io;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -39,58 +37,8 @@ pub(crate) struct PendingDownload {
 
 pub(crate) enum SaveOutcome {
     Canceled,
-    Saved,
-    ConfirmReplace {
-        path: PathBuf,
-        bytes: Vec<u8>,
-        version: FileVersion,
-    },
-}
-
-pub(crate) struct FileVersion {
-    file: same_file::Handle,
-    len: u64,
-    #[cfg(unix)]
-    changed: (i64, i64, i64, i64),
-    #[cfg(windows)]
-    changed: u64,
-}
-
-impl FileVersion {
-    pub(crate) fn read(path: &Path) -> io::Result<Self> {
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::other("The destination is not a regular file"));
-        }
-        let file = same_file::Handle::from_path(path)?;
-        let metadata = file.as_file().metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("The destination is not a regular file"));
-        }
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(windows)]
-        use std::os::windows::fs::MetadataExt;
-        Ok(Self {
-            file,
-            len: metadata.len(),
-            #[cfg(unix)]
-            changed: (
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-            ),
-            #[cfg(windows)]
-            changed: metadata.last_write_time(),
-        })
-    }
-
-    fn matches(
-        &self,
-        other: &Self,
-    ) -> bool {
-        self.file == other.file && self.len == other.len && self.changed == other.changed
-    }
+    Saved(PathBuf),
+    ConfirmSaveCopy { path: PathBuf, bytes: Vec<u8> },
 }
 
 impl PendingDownload {
@@ -177,15 +125,14 @@ pub(super) fn start_save(
     });
 }
 
-pub(super) fn replace_file(
+pub(super) fn save_copy(
     host: &mut WindowHost,
     tab_id: TabId,
     path: PathBuf,
     bytes: Vec<u8>,
-    version: FileVersion,
 ) {
     run_save_worker(host, tab_id, move |approval| {
-        save_download(path, bytes, Some(version), approval)
+        save_download(path, bytes, true, approval)
     });
 }
 
@@ -233,23 +180,13 @@ fn choose_destination_and_save(
     if !approval.load(Ordering::Acquire) {
         return Ok(SaveOutcome::Canceled);
     }
-    match FileVersion::read(&path) {
-        Ok(version) => Ok(SaveOutcome::ConfirmReplace {
-            path,
-            bytes,
-            version,
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            save_download(path, bytes, None, approval)
-        }
-        Err(error) => Err(error),
-    }
+    save_download(path, bytes, false, approval)
 }
 
 fn save_download(
     path: PathBuf,
     bytes: Vec<u8>,
-    approved_version: Option<FileVersion>,
+    save_copy: bool,
     approval: &AtomicBool,
 ) -> io::Result<SaveOutcome> {
     FILE_WRITES.fetch_add(1, Ordering::AcqRel);
@@ -264,28 +201,43 @@ fn save_download(
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(&bytes)?;
     staged.as_file().sync_all()?;
-    if let Some(approved) = &approved_version {
-        let version = FileVersion::read(&path)?;
-        if !approved.matches(&version) {
-            return Ok(SaveOutcome::ConfirmReplace {
-                path,
-                bytes,
-                version,
-            });
-        }
-    }
     // Cancellation and the commit compete for the same one-use approval.
     if !approval.swap(false, Ordering::AcqRel) {
         return Ok(SaveOutcome::Canceled);
     }
-    // The checked version can still change between the metadata read and
-    // rename.
-    if approved_version.is_some() {
-        staged.persist(&path)?;
-    } else {
-        staged.persist_noclobber(&path)?;
+    if !save_copy {
+        return match staged.persist_noclobber(&path) {
+            Ok(_) => Ok(SaveOutcome::Saved(path)),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                Ok(SaveOutcome::ConfirmSaveCopy { path, bytes })
+            }
+            Err(error) => Err(error.into()),
+        };
     }
-    Ok(SaveOutcome::Saved)
+
+    let stem = path
+        .file_stem()
+        .ok_or_else(|| io::Error::other("Missing file name"))?;
+    for number in 1..=1000 {
+        let mut name = stem.to_os_string();
+        name.push(format!(" ({number})"));
+        if let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        let copy = parent.join(name);
+        match staged.persist_noclobber(&copy) {
+            Ok(_) => return Ok(SaveOutcome::Saved(copy)),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                staged = error.file;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "No unused file name for the copy",
+    ))
 }
 
 pub(super) fn finish_save(
@@ -294,20 +246,14 @@ pub(super) fn finish_save(
 ) {
     if let Some(download) = host.modals.pending_download.take() {
         match result {
-            Ok(SaveOutcome::Saved) => show_toast(host, "File saved".to_owned()),
-            Ok(SaveOutcome::ConfirmReplace {
-                path,
-                bytes,
-                version,
-            }) if download.approval.is_some() => {
+            Ok(SaveOutcome::Saved(path)) => {
+                show_toast(host, format!("File saved to {}", path.display()));
+            }
+            Ok(SaveOutcome::ConfirmSaveCopy { path, bytes }) if download.approval.is_some() => {
                 super::request_permission(
                     host,
                     download.tab_id,
-                    PermissionRequest::ReplaceDownload {
-                        path,
-                        bytes,
-                        version,
-                    },
+                    PermissionRequest::SaveDownloadCopy { path, bytes },
                 );
             }
             Err(error) if download.approval.is_some() => {
@@ -321,6 +267,8 @@ pub(super) fn finish_save(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn receive_save_result(
@@ -357,7 +305,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_picker_result_needs_separate_approval_to_replace_a_file() {
+    fn an_existing_file_requires_approval_to_save_a_copy() {
         use super::super::PermissionDecision;
         use super::super::settle_permission_modal;
 
@@ -373,29 +321,29 @@ mod tests {
         let path = dir.path().join("download");
         fs::write(&path, b"original").unwrap();
         let destination = path.clone();
-        run_save_worker(&mut host, id, move |_| {
-            Ok(SaveOutcome::ConfirmReplace {
-                version: FileVersion::read(&destination)?,
-                path: destination,
-                bytes: b"replacement".to_vec(),
-            })
+        run_save_worker(&mut host, id, move |approval| {
+            save_download(destination, b"incoming".to_vec(), false, approval)
         });
         finish_save(&mut host, receive_save_result(&events));
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert!(matches!(
             &host.modals.permission_modal.as_ref().unwrap().request,
-            PermissionRequest::ReplaceDownload { path: offered, .. } if offered == &path
+            PermissionRequest::SaveDownloadCopy { path: offered, .. } if offered == &path
         ));
 
         fs::write(&path, b"intervening save").unwrap();
+        fs::write(dir.path().join("download (1)"), b"another file").unwrap();
         settle_permission_modal(&mut host, PermissionDecision::Allow);
-        finish_save(&mut host, receive_save_result(&events));
+        let result = receive_save_result(&events);
+        let expected_copy = dir.path().join("download (2)");
+        assert!(matches!(&result, Ok(SaveOutcome::Saved(copy)) if copy == &expected_copy));
+        finish_save(&mut host, result);
         assert_eq!(fs::read(&path).unwrap(), b"intervening save");
-        assert!(host.modals.permission_modal.is_some());
-
-        settle_permission_modal(&mut host, PermissionDecision::Allow);
-        finish_save(&mut host, receive_save_result(&events));
-        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(
+            fs::read(dir.path().join("download (1)")).unwrap(),
+            b"another file"
+        );
+        assert_eq!(fs::read(expected_copy).unwrap(), b"incoming");
     }
 
     #[test]
@@ -429,31 +377,28 @@ mod tests {
     fn save_requires_live_approval_and_does_not_clobber_by_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("download");
-        let save = |bytes: &[u8], version, approved| {
+        let save = |bytes: &[u8], copy, approved| {
             save_download(
                 path.clone(),
                 bytes.to_vec(),
-                version,
+                copy,
                 &AtomicBool::new(approved),
             )
         };
         assert!(matches!(
-            save(b"canceled", None, false).unwrap(),
+            save(b"canceled", false, false).unwrap(),
             SaveOutcome::Canceled
         ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(matches!(
-            save(b"original", None, true).unwrap(),
-            SaveOutcome::Saved
+            save(b"original", false, true).unwrap(),
+            SaveOutcome::Saved(saved) if saved == path
         ));
-        assert!(save(b"unapproved", None, true).is_err());
+        assert!(matches!(
+            save(b"new", false, true).unwrap(),
+            SaveOutcome::ConfirmSaveCopy { .. }
+        ));
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        let version = FileVersion::read(&path).unwrap();
-        assert!(matches!(
-            save(b"replacement", Some(version), true).unwrap(),
-            SaveOutcome::Saved
-        ));
-        assert_eq!(fs::read(&path).unwrap(), b"replacement");
     }
 }

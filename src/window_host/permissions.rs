@@ -94,7 +94,7 @@ pub(crate) fn request_permission(
         if pending.len() >= 3 {
             if matches!(
                 request,
-                PermissionRequest::ItermDownload(_) | PermissionRequest::ReplaceDownload { .. }
+                PermissionRequest::ItermDownload(_) | PermissionRequest::SaveDownloadCopy { .. }
             ) {
                 tracing::debug!(
                     "Discarded an iTerm2 download because the permission queue is full"
@@ -120,13 +120,13 @@ fn show_permission_modal(
         PermissionRequest::ItermDownload(download) => {
             super::downloads::permission_details(download)
         }
-        PermissionRequest::ReplaceDownload { path, .. } => {
+        PermissionRequest::SaveDownloadCopy { path, .. } => {
             let path: String = path
                 .to_string_lossy()
                 .chars()
                 .flat_map(char::escape_debug)
                 .collect();
-            format!("Replace existing file?\n{path}")
+            format!("Save a numbered copy?\n{path}")
         }
         PermissionRequest::OpenLink(url) => {
             let escaped: String = url.chars().flat_map(char::escape_debug).collect();

@@ -982,13 +982,9 @@ mod permission_tests {
         request_permission(
             &mut host,
             tab,
-            PermissionRequest::ReplaceDownload {
+            PermissionRequest::SaveDownloadCopy {
                 path: format!("/{}", "\u{754c}".repeat(18)).into(),
                 bytes: Vec::new(),
-                version: super::downloads::FileVersion::read(
-                    tempfile::NamedTempFile::new().unwrap().path(),
-                )
-                .unwrap(),
             },
         );
         let feature = host

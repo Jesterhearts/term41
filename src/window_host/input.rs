@@ -488,7 +488,7 @@ pub(crate) fn resolve_permission_request(
             &request,
             PermissionRequest::OpenLink(_)
                 | PermissionRequest::ItermDownload(_)
-                | PermissionRequest::ReplaceDownload { .. }
+                | PermissionRequest::SaveDownloadCopy { .. }
         ) || !target.route.exited.load(Ordering::Acquire)
     }) {
         return;
@@ -504,14 +504,12 @@ pub(crate) fn resolve_permission_request(
             super::downloads::start_save(host, tab_id, download);
         }
         PermissionRequest::ItermDownload(_) => {}
-        PermissionRequest::ReplaceDownload {
-            path,
-            bytes,
-            version,
-        } if decision == PermissionDecision::Allow => {
-            super::downloads::replace_file(host, tab_id, path, bytes, version);
+        PermissionRequest::SaveDownloadCopy { path, bytes }
+            if decision == PermissionDecision::Allow =>
+        {
+            super::downloads::save_copy(host, tab_id, path, bytes);
         }
-        PermissionRequest::ReplaceDownload { .. } => {}
+        PermissionRequest::SaveDownloadCopy { .. } => {}
         PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
             drop(open::that_in_background(&url));
         }

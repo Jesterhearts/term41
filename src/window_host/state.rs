@@ -256,11 +256,7 @@ pub(crate) enum PermissionRequest {
     Clipboard(ClipboardRequest, Option<u32>),
     KittyFile(Box<KittyFileRequest>),
     ItermDownload(terminal41::ItermDownload),
-    ReplaceDownload {
-        path: PathBuf,
-        bytes: Vec<u8>,
-        version: super::downloads::FileVersion,
-    },
+    SaveDownloadCopy { path: PathBuf, bytes: Vec<u8> },
     OpenLink(String),
 }
 
