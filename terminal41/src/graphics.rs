@@ -342,7 +342,7 @@ fn root_identity(
     cmd: &image41::kitty::KittyCommand,
 ) -> Option<(u32, u64)> {
     let id = store.resolve_existing_id(cmd)?;
-    Some((id, store.image_generation(id)))
+    Some((id, store.image_update_generation(id)))
 }
 
 /// The result of reading an approved file, ready to apply to the terminal.
@@ -911,6 +911,7 @@ fn place_kitty_image_at(
             placed_at: Instant::now(),
         },
     );
+    store.mark_image_updated(kitty_image_id);
 
     if move_cursor && screen::active_row_index(screen, viewport) == row && screen.cursor.col == col
     {
@@ -1956,6 +1957,32 @@ mod tests {
             [0, 255, 0, 255]
         );
         assert_eq!(visible_images(&term).len(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deferred_root_upload_preserves_newer_frame_and_placement_changes() {
+        let path = write_temp_payload("older-root-update", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for update in [
+            b"\x1b_Ga=f,f=32,s=1,v=1,i=47;AP8A/w==\x1b\\".as_slice(),
+            b"\x1b_Ga=p,i=47,p=9,U=1,c=1,r=1\x1b\\",
+            b"\x1b_Ga=p,i=47,p=9,c=1,r=1,C=1\x1b\\",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=47;AAAA/w==\x1b\\");
+            term.process(format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
+            let old = term.effects.kitty_file_requests.pop().unwrap().prepare();
+            term.take_pending_output();
+            term.process(update);
+            assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+            let effects = term.inner.apply_prepared_kitty_file(old);
+            assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
+            assert_eq!(
+                term.kitty_images().get(47).unwrap().frames[0].pixels,
+                [0, 0, 0, 255]
+            );
+        }
         std::fs::remove_file(path).unwrap();
     }
 

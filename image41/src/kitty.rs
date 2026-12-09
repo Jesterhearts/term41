@@ -799,6 +799,27 @@ impl KittyImageStore {
         self.image_generations.get(&id).copied().unwrap_or(0)
     }
 
+    /// Revision of an image and its explicit updates, independent of placement
+    /// identity.
+    pub fn image_update_generation(
+        &self,
+        id: u32,
+    ) -> u64 {
+        self.images
+            .get(&id)
+            .map_or(0, |image| image.update_generation)
+    }
+
+    pub fn mark_image_updated(
+        &mut self,
+        id: u32,
+    ) {
+        if let Some(image) = self.images.get_mut(&id) {
+            image.update_generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        }
+    }
+
     pub fn store_virtual_placement(
         &mut self,
         image_id: u32,
@@ -831,6 +852,7 @@ impl KittyImageStore {
         self.next_virtual_generation = self.next_virtual_generation.wrapping_add(1).max(1);
         self.virtual_placements.insert(key, placement);
         self.mark_virtual_placements_changed();
+        self.mark_image_updated(image_id);
         Ok(())
     }
 

@@ -62,6 +62,7 @@ enum PlaybackMode {
 
 #[derive(Debug)]
 pub(super) struct StoredImage {
+    pub(super) update_generation: u64,
     frames: Vec<AnimationFrame>,
     mode: PlaybackMode,
     current: usize,
@@ -84,6 +85,7 @@ impl StoredImage {
         revision: u64,
     ) -> Self {
         Self {
+            update_generation: revision,
             frames: vec![AnimationFrame {
                 image,
                 gap: Duration::ZERO,
@@ -445,6 +447,7 @@ impl KittyImageStore {
         };
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let image = self.images.get_mut(&id).unwrap();
+        image.update_generation = frame.revision;
         settle_playback(image, now);
         let index = if let Some(index) = target {
             image.frames[index] = frame;
@@ -506,6 +509,7 @@ impl KittyImageStore {
         if cmd.height != 0 {
             image.loop_limit = (cmd.height > 1).then_some(u64::from(cmd.height - 1));
         }
+        self.mark_image_updated(id);
         Ok(())
     }
 
@@ -553,6 +557,7 @@ impl KittyImageStore {
         );
         image.frames[destination].image = DecodedImage::single_frame(width, height, pixels);
         image.frames[destination].revision = self.next_generation;
+        image.update_generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         Ok(())
     }
@@ -587,6 +592,7 @@ impl KittyImageStore {
             image.current = index.min(image.frames.len() - 1);
             image.started_at = now;
         }
+        self.mark_image_updated(id);
         Ok(())
     }
 }
