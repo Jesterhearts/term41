@@ -488,6 +488,56 @@ mod tests {
 
     #[test]
     #[ignore = "requires a graphics adapter"]
+    fn repeated_kitty_placements_share_one_pinned_atlas_entry() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=42,q=2;AP8A/w==\x1b\\");
+        let count = CACHE_CAPACITY + 1;
+        for index in 0..count {
+            let row = index / 80 + 1;
+            let col = index % 80 + 1;
+            let id = index + 1;
+            terminal.process(
+                format!("\x1b[{row};{col}H\x1b_Ga=p,i=42,p={id},C=1,q=2\x1b\\").as_bytes(),
+            );
+        }
+        let images: Vec<_> = terminal41::view::visible_image_sources(
+            terminal.active(),
+            terminal.viewport(),
+            terminal.cell_height(),
+            terminal.cell_width(),
+            terminal.kitty_images(),
+            terminal.palette(),
+            std::time::Instant::now(),
+        )
+        .collect();
+        assert_eq!(images.len(), count);
+        let placements: HashSet<_> = images.iter().map(|image| image.id).collect();
+        assert_eq!(placements.len(), count);
+        atlas.begin_frame();
+        for image in &images {
+            assert!(
+                atlas
+                    .ensure_cached(
+                        &device,
+                        &queue,
+                        TabId(1),
+                        image.into(),
+                        image.frame_index,
+                        &image.image,
+                        image.source_bounds(),
+                    )
+                    .is_some()
+            );
+        }
+        assert_eq!(atlas.cache.len(), 1);
+        assert_eq!(atlas.frame_pins.len(), 1);
+        atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
     fn sixel_images_with_matching_ids_stay_cached_per_tab() {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);

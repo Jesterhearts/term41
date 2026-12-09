@@ -398,7 +398,7 @@ impl FontSystem {
         font_index: usize,
         rgb: [u8; 3],
     ) -> Option<[u8; 3]> {
-        if matches!(font_index, legacy::FONT_INDEX | drcs::FONT_INDEX) {
+        if font_index == drcs::FONT_INDEX || !self.font_is_color(font_index) {
             return None;
         }
         let font = loader::load_font_candidate(font_index, &self.fonts.faces, &self.final_font)?;

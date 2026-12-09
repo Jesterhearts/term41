@@ -1219,6 +1219,13 @@ pub(crate) fn run_local_action(
         }
         Action::Copy => true,
         Action::OpenSearch => {
+            if target
+                .pending_local_paste
+                .as_ref()
+                .is_some_and(|pending| pending.destination == LocalPasteDestination::Search)
+            {
+                target.pending_local_paste = None;
+            }
             let mut terminal = target.terminal.lock();
             terminal.update_search(SearchAction::Open);
             true
@@ -1420,7 +1427,7 @@ fn handle_key_press(
         .or_else(|| find_tab.map(super::LocalKeyOwner::Find))
         .or_else(|| {
             let tab = host.input.active_tab?;
-            let editor_enabled = command_editor_config(&host.render).enabled;
+            let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
             let endpoint = host.input.endpoints.get_mut(&tab)?;
             if editor_enabled {
                 super::adopt_shell_input(endpoint);
@@ -2060,12 +2067,14 @@ fn route_local_input(
     let tab_id = host.input.active_tab?;
 
     let target = host.input.endpoints.get_mut(&tab_id)?;
+    let search_action = search_query_key(key, modifiers);
+    let closes_search = matches!(search_action, Some(SearchAction::Close));
     if search_active(&target.terminal.lock().search)
-        && let Some(action) = search_query_key(key, modifiers)
+        && search_action.is_some()
         && let Some(pending) = target.pending_local_paste.as_mut()
         && pending.destination == LocalPasteDestination::Search
     {
-        if matches!(action, SearchAction::Close) {
+        if closes_search {
             let pending = target.pending_local_paste.take().unwrap();
             apply_search_paste(target, None, &pending);
         } else {
@@ -2075,17 +2084,10 @@ fn route_local_input(
     }
     let search_handled = handle_search_key(&mut target.terminal.lock(), key, modifiers);
     if search_handled {
-        if matches!(key, Key::Named(NamedKey::Escape)) {
+        if closes_search {
             host.keyboard
                 .local_keys
                 .retain(|_, owner| *owner != super::LocalKeyOwner::Find(tab_id));
-            if target
-                .pending_local_paste
-                .as_ref()
-                .is_some_and(|pending| pending.destination == LocalPasteDestination::Search)
-            {
-                target.pending_local_paste = None;
-            }
         }
         notify_interaction_changed(
             &host.input,
@@ -2533,6 +2535,46 @@ mod tests {
             b"<echo one two>\r\n"
         );
         assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_forwarded_key_stops_repeating_when_find_takes_input() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let (endpoint, _pty, mut reader) = test_pty(
+            tab,
+            TestTerm::new_80x24().inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let key = Key::Character("a".into());
+        let press = |host: &mut WindowHost, repeat| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyA),
+                repeat,
+                key.clone(),
+                None,
+            );
+        };
+        press(&mut host, false);
+        assert_eq!(read_pty_until(&mut reader, b"a", timeout), b"a");
+        assert!(run_local_action(&mut host, Action::OpenSearch, tab));
+        press(&mut host, true);
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert!(endpoint.terminal.lock().search.query.is_empty());
+        endpoint.writer.write(b"|").unwrap();
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
     }
 
     #[test]

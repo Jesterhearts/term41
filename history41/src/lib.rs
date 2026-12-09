@@ -1273,16 +1273,20 @@ mod tests {
         assert_eq!(entries[0].cwd, other);
         assert_eq!(entries[1].cwd, root);
         assert_eq!(entries[1].submitted_at, UNIX_EPOCH + Duration::from_secs(3));
+        let keys = std::slice::from_ref(&entries[1].key);
+        let first = delete_entries(&store, keys).unwrap();
+        assert_eq!(first.deleted_rows, 2);
+        assert_eq!(first.deleted_entries, 1);
+        let other_store = open(&root.join("history.sqlite3")).unwrap();
         assert_eq!(
-            delete_entries(&store, &[entries[1].key.clone()])
-                .unwrap()
-                .deleted_rows,
-            2
+            delete_entries(&other_store, keys).unwrap().deleted_entries,
+            0
         );
         assert_eq!(
             stored_commands(&all_commands(&store).unwrap()),
             ["shared", "different"]
         );
+        drop(other_store);
         let _ = fs::remove_dir_all(root);
     }
 

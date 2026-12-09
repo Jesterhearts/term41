@@ -379,16 +379,40 @@ mod tests {
             std::env::temp_dir().join(format!("clip41-failing-worker-{}", std::process::id()));
         fs::write(
             &path,
-            b"#!/bin/sh\nprintf '\\001\\000\\000\\000\\000\\005\\000\\000\\000\\002lost'\n",
+            b"#!/bin/sh\ndd bs=1 count=5 of=/dev/null 2>/dev/null\nprintf '\\001\\000\\000\\000\\000'\ndd bs=1 count=6 of=/dev/null 2>/dev/null\nprintf '\\005\\000\\000\\000\\002lost'\n",
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let mut worker = ProcessClipboard::open(&path).unwrap();
         let error = worker.get(ClipboardKind::Clipboard).unwrap_err();
-        assert!(matches!(error, Error::Unknown { description } if description == "lost"));
+        assert!(
+            matches!(&error, Error::Unknown { description } if description == "lost"),
+            "{error:?}"
+        );
         assert!(worker.failed());
         drop(worker);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_worker_can_be_reaped_while_the_transport_owns_the_pipes() {
+        let path =
+            std::env::temp_dir().join(format!("clip41-closing-worker-{}", std::process::id()));
+        fs::write(
+            &path,
+            b"#!/bin/sh\nprintf '\\001\\000\\000\\000\\000'\nIFS= read -r unused\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut worker = ProcessClipboard::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let child = worker.child.clone();
+        let pid = child.lock().unwrap().as_ref().unwrap().id();
+        let read = std::thread::spawn(move || worker.get(ClipboardKind::Clipboard));
+        stop_child(&child);
+        assert!(child.lock().unwrap().is_none());
+        assert!(read.join().unwrap().is_err());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]

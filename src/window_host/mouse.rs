@@ -98,6 +98,7 @@ pub(crate) fn handle_cursor_moved(
     host.mouse.pos = (x, y);
     if let Some(owner) = super::modal_input_owner(host) {
         host.mouse.last_motion_position = None;
+        update_resize_cursor(host);
         if owner == ModalInput::Permission {
             update_permission_hover(
                 host,
@@ -164,13 +165,7 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    if let Some(dir) = resize_direction_at(host.window.as_ref(), &host.mouse, &host.metrics) {
-        if let Some(w) = &host.window {
-            w.set_cursor(winit::window::CursorIcon::from(dir));
-        }
-    } else if let Some(w) = &host.window {
-        w.set_cursor(winit::window::CursorIcon::Default);
-    }
+    update_resize_cursor(host);
 
     if host.mouse.left_drag_active && extend_selection_to_mouse(host) {
         host.mouse.selection_drag_moved = true;
@@ -1911,6 +1906,13 @@ pub(crate) fn resize_direction_at(
         (_, _, true, _) => Some(ResizeDirection::North),
         (_, _, _, true) => Some(ResizeDirection::South),
         _ => None,
+    }
+}
+
+fn update_resize_cursor(host: &WindowHost) {
+    if let Some(window) = &host.window {
+        let direction = resize_direction_at(Some(window), &host.mouse, &host.metrics);
+        window.set_cursor(direction.map_or(winit::window::CursorIcon::Default, Into::into));
     }
 }
 
