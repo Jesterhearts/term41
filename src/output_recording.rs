@@ -370,7 +370,7 @@ fn lock_recording_quota(
                 if remaining.is_zero() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "recording quota is busy",
+                        "recording quota is busy; try again",
                     ));
                 }
                 thread::sleep(remaining.min(Duration::from_millis(20)));
@@ -386,10 +386,20 @@ fn prune_recordings(
     let staging = directory.join(".evicting");
     let committed = directory.join(".evicted");
     restore_recordings(&staging, directory)?;
-    remove_evicted_recordings(&committed)?;
+    let cleanup = remove_evicted_recordings(&committed);
 
     let mut total = MAX_RECORDING_BYTES as u64;
     let mut count = 1;
+    if let Err(error) = &cleanup {
+        warn!(
+            "could not clean up evicted recordings {}: {error}",
+            committed.display()
+        );
+        for entry in committed.read_dir()? {
+            total = total.saturating_add(entry?.metadata()?.len());
+            count += 1;
+        }
+    }
     let mut reserved = total;
     let mut completed = Vec::new();
     for entry in directory.read_dir()? {
@@ -418,13 +428,19 @@ fn prune_recordings(
         total = total.saturating_add(bytes);
         reserved = reserved.saturating_add(bytes);
     }
+    if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
+        return Ok(());
+    }
+    if let Err(error) = cleanup {
+        return Err(io::Error::other(format!(
+            "could not clean up evicted recordings in {}: {error}",
+            committed.display(),
+        )));
+    }
     if reserved > MAX_RECORDINGS_BYTES || count - completed.len() > MAX_RECORDINGS {
         return Err(io::Error::other(
             "active recordings exhaust the recording quota",
         ));
-    }
-    if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
-        return Ok(());
     }
     completed.sort_unstable();
     std::fs::create_dir(&staging)?;
@@ -513,20 +529,25 @@ fn restore_recordings(
     };
     for entry in entries {
         let entry = entry?;
-        let original = directory.join(entry.file_name());
-        match original.symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    original.display().to_string(),
-                ));
-            }
-        }
+        let original = recovery_path(directory.join(entry.file_name()))?;
         std::fs::rename(entry.path(), original)?;
     }
     std::fs::remove_dir(staging)
+}
+
+fn recovery_path(original: PathBuf) -> io::Result<PathBuf> {
+    let mut candidate = original.clone();
+    loop {
+        match candidate.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(error),
+            Ok(_) => {
+                let id = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
+                let pid = std::process::id();
+                candidate = original.with_file_name(format!("recovered-{pid}-{id}.rec"));
+            }
+        }
+    }
 }
 
 fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
@@ -621,6 +642,51 @@ mod tests {
         assert_eq!(std::fs::read(old).unwrap(), b"keep");
         assert_eq!(protected.metadata().unwrap().len(), MAX_RECORDINGS_BYTES);
         std::fs::set_permissions(protected, original_permissions).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_recording_start_recovers_evictions_interrupted_before_commit() {
+        let directory = std::env::temp_dir().join(format!(
+            "term41-recording-recovery-test-{}-{}",
+            std::process::id(),
+            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
+        ));
+        let prepared = RecorderControl::prepare(directory.join("new.rec")).unwrap();
+        let staging = directory.join(".evicting");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("old.rec"), b"saved").unwrap();
+        std::fs::write(staging.join("conflict.rec"), b"original").unwrap();
+        std::fs::write(directory.join("conflict.rec"), b"replacement").unwrap();
+
+        let recorder = RecorderControl::new();
+        let (finished, result) = mpsc::channel();
+        recorder
+            .start(prepared, move |result| finished.send(result).unwrap())
+            .unwrap();
+        recorder.stop();
+        assert!(matches!(
+            result.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
+        ));
+        assert_eq!(std::fs::read(directory.join("old.rec")).unwrap(), b"saved");
+        assert_eq!(
+            std::fs::read(directory.join("conflict.rec")).unwrap(),
+            b"replacement"
+        );
+        assert!(!staging.exists());
+        let recovered = directory
+            .read_dir()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("recovered-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(recovered.path()).unwrap(), b"original");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
