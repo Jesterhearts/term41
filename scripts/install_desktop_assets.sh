@@ -13,7 +13,8 @@ Install a user-local .desktop launcher and hicolor icon assets for term41.
 
 Options:
     --exec COMMAND     Exact Exec= command to write into the .desktop file.
-                       Defaults to an installed term41 binary when found.
+    --exec-path PATH   Quote a binary path for Exec=. Defaults to an installed
+                       term41 binary when found.
     --data-home DIR    XDG data directory to install into.
                        Defaults to XDG_DATA_HOME or ~/.local/share.
     --uninstall        Remove the installed desktop file and icon assets.
@@ -208,6 +209,11 @@ main() {
                 shift
                 [ "$#" -gt 0 ] || die "--exec requires a command"
                 exec_command=$1
+                ;;
+            --exec-path)
+                shift
+                [ "$#" -gt 0 ] && [ -n "$1" ] || die "--exec-path requires a binary path"
+                exec_command=$(quote_exec_path "$1")
                 ;;
             --data-home)
                 shift

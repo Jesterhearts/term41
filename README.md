@@ -223,11 +223,14 @@ scripts/install_desktop_assets.sh
 ```
 
 The launcher uses an installed `term41` binary when one is found. To point the desktop entry at a
-specific build or wrapper command:
+specific binary, including a path that contains spaces:
 
 ```sh
-scripts/install_desktop_assets.sh --exec "$HOME/.cargo/bin/term41"
+scripts/install_desktop_assets.sh --exec-path "$HOME/.cargo/bin/term41"
 ```
+
+Use `--exec` to supply a complete Desktop Entry command with arguments or a wrapper, for example
+`scripts/install_desktop_assets.sh --exec 'env RUST_LOG=warn term41'`.
 
 ### Cargo Features
 
