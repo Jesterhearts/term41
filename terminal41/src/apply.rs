@@ -368,6 +368,9 @@ pub fn apply_prepared_kitty_file(
     terminal: &mut Terminal,
     file: crate::PreparedKittyFile,
 ) -> TerminalEffects {
+    if file.denied {
+        return deny_kitty_file_request(file.request);
+    }
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let popped_before = terminal.active.grid.total_popped;
     let mut effects = TerminalEffects::default();

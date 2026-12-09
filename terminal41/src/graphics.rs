@@ -129,6 +129,9 @@ pub(crate) fn handle_kitty_graphics(
     } else {
         &mut effects.kitty_file_requests
     };
+    let request_start = file_requests.len();
+    let root = KittyRootKey::from_transmission(&cmd);
+    let previous_identity = root.and_then(|_| root_identity(store, &cmd));
     let replaced_virtual = (cmd.action == b'p' && !cmd.virtual_placement && cmd.placement_id != 0)
         .then(|| store.resolve_existing_id(&cmd))
         .flatten()
@@ -210,6 +213,24 @@ pub(crate) fn handle_kitty_graphics(
         b'a' | b'c' => animation::handle_control(&cmd, store, c1_mode, pending_output),
         _ => {}
     }
+    for request in &mut file_requests[request_start..] {
+        request.policy_generation = terminal.protocol.kitty_file_policy_generation;
+        if let Some(key) = root {
+            let pending = &mut terminal.images.pending_kitty_roots;
+            pending.retain(|_, ticket| ticket.strong_count() > 0);
+            let ticket = std::sync::Arc::new(());
+            pending.insert(key, std::sync::Arc::downgrade(&ticket));
+            request.root = Some(KittyRootRevision {
+                ticket,
+                image: previous_identity,
+            });
+        }
+    }
+    if let Some(key) = root
+        && root_identity(store, &cmd) != previous_identity
+    {
+        terminal.images.pending_kitty_roots.remove(&key);
+    }
     if replaced_virtual.is_some_and(|id| store.virtual_placement(id, cmd.placement_id).is_none()) {
         remove_detached_screen_placements(stash, store);
     }
@@ -228,15 +249,42 @@ pub struct KittyFileRequest {
     action: KittyFileAction,
     c1_mode: C1Mode,
     limits: TerminalLimits,
+    policy_generation: u64,
+    root: Option<KittyRootRevision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KittyRootRevision {
+    ticket: std::sync::Arc<()>,
+    image: Option<(u32, u64)>,
 }
 
 impl KittyFileRequest {
+    /// Whether the policy that admitted this request is still current.
+    pub fn allowed_by(
+        &self,
+        terminal: &crate::Terminal,
+    ) -> bool {
+        self.policy_generation == terminal.protocol.kitty_file_policy_generation
+            && terminal.protocol.feature_permissions.kitty_graphics_files != PermissionPolicy::Deny
+    }
+
     /// Load the approved file without borrowing the terminal.
     pub fn prepare(self) -> PreparedKittyFile {
         let image = decode_kitty_file_request(&self);
         PreparedKittyFile {
             request: self,
             image,
+            denied: false,
+        }
+    }
+
+    /// Complete the request with a permission error without opening the file.
+    pub fn reject(self) -> PreparedKittyFile {
+        PreparedKittyFile {
+            request: self,
+            image: None,
+            denied: true,
         }
     }
 
@@ -268,10 +316,40 @@ impl KittyFileRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KittyRootKey {
+    Id(u32),
+    Number(u32),
+}
+
+impl KittyRootKey {
+    fn from_transmission(cmd: &image41::kitty::KittyCommand) -> Option<Self> {
+        if !matches!(cmd.action, b't' | b'T') {
+            return None;
+        }
+        if cmd.image_id != 0 {
+            Some(Self::Id(cmd.image_id))
+        } else if cmd.image_number != 0 {
+            Some(Self::Number(cmd.image_number))
+        } else {
+            None
+        }
+    }
+}
+
+fn root_identity(
+    store: &image41::kitty::KittyImageStore,
+    cmd: &image41::kitty::KittyCommand,
+) -> Option<(u32, u64)> {
+    let id = store.resolve_existing_id(cmd)?;
+    Some((id, store.image_generation(id)))
+}
+
 /// The result of reading an approved file, ready to apply to the terminal.
 pub struct PreparedKittyFile {
     pub(crate) request: KittyFileRequest,
     pub(crate) image: Option<image41::DecodedImage>,
+    pub(crate) denied: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +410,8 @@ fn make_file_request(
         action,
         c1_mode,
         limits,
+        policy_generation: 0,
+        root: None,
     }))
 }
 
@@ -439,6 +519,30 @@ pub(crate) fn apply_decoded_kitty_file_request(
     decoded: Option<image41::DecodedImage>,
     pending_output: &mut Vec<u8>,
 ) {
+    if !request.allowed_by(terminal) {
+        deny_kitty_file_request(request, pending_output);
+        return;
+    }
+    if let Some(revision) = &request.root {
+        let cmd = &request.cmd;
+        let key = KittyRootKey::from_transmission(cmd).expect("root transmission has a key");
+        let current = terminal.images.pending_kitty_roots.get(&key);
+        if current.is_none_or(|current| {
+            !std::sync::Weak::ptr_eq(current, &std::sync::Arc::downgrade(&revision.ticket))
+        }) || root_identity(&terminal.images.kitty_images, cmd) != revision.image
+        {
+            send_kitty_response(
+                cmd,
+                response_image_id(cmd),
+                false,
+                "ENOENT",
+                request.c1_mode,
+                pending_output,
+            );
+            return;
+        }
+        terminal.images.pending_kitty_roots.remove(&key);
+    }
     let screen = &mut terminal.active;
     let stash = &mut terminal.stash;
     let viewport = &terminal.viewport;
@@ -972,6 +1076,26 @@ fn send_kitty_response(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
+    send_kitty_response_at_frame(
+        cmd,
+        image_id,
+        ok,
+        message,
+        cmd.rows,
+        c1_mode,
+        pending_output,
+    );
+}
+
+fn send_kitty_response_at_frame(
+    cmd: &image41::kitty::KittyCommand,
+    image_id: u32,
+    ok: bool,
+    message: &str,
+    frame_number: u32,
+    c1_mode: C1Mode,
+    pending_output: &mut Vec<u8>,
+) {
     if cmd.quiet >= 2 || (cmd.image_id == 0 && cmd.image_number == 0) {
         return;
     }
@@ -989,8 +1113,8 @@ fn send_kitty_response(
     } else {
         String::new()
     };
-    let frame = if matches!(cmd.action, b'f' | b'a') && cmd.rows != 0 {
-        format!(",r={}", cmd.rows)
+    let frame = if matches!(cmd.action, b'f' | b'a') && frame_number != 0 {
+        format!(",r={frame_number}")
     } else {
         String::new()
     };
@@ -1814,6 +1938,41 @@ mod tests {
             );
         }
         std::fs::remove_file(payload).unwrap();
+    }
+
+    #[test]
+    fn deferred_root_upload_cannot_replace_newer_pixels_or_placements() {
+        let path = write_temp_payload("old-root", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47;{encoded}\x1b\\").as_bytes());
+        let old = term.effects.kitty_file_requests.pop().unwrap().prepare();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,p=9,c=1,r=1,C=1;AP8A/w==\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        let effects = term.inner.apply_prepared_kitty_file(old);
+        assert!(effects.host_bytes.ends_with(b";ENOENT\x1b\\"));
+        assert_eq!(
+            term.kitty_images().get(47).unwrap().frames[0].pixels,
+            [0, 255, 0, 255]
+        );
+        assert_eq!(visible_images(&term).len(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_approval_cannot_read_or_delete_a_temp_file_after_policy_changes() {
+        let path = write_temp_payload("tty-graphics-protocol-denied", &[1, 2, 3, 4]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        term.process(format!("\x1b_Ga=q,t=t,f=32,s=1,v=1,i=7;{encoded}\x1b\\").as_bytes());
+        let request = term.effects.kitty_file_requests.pop().unwrap();
+        let mut permissions = term.inner.protocol.feature_permissions.clone();
+        permissions.kitty_graphics_files = PermissionPolicy::Deny;
+        settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+        let effects = term.inner.apply_kitty_file_request(request);
+        assert_eq!(effects.host_bytes, b"\x1b_Gi=7;EPERM\x1b\\");
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 4]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -446,7 +446,11 @@ impl Terminal {
         &mut self,
         request: crate::KittyFileRequest,
     ) -> crate::TerminalEffects {
-        self.apply_prepared_kitty_file(request.prepare())
+        if request.allowed_by(self) {
+            self.apply_prepared_kitty_file(request.prepare())
+        } else {
+            self.deny_kitty_file_request(request)
+        }
     }
 
     /// Apply a file result prepared without holding the terminal lock.

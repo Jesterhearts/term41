@@ -10,6 +10,7 @@ use std::thread;
 use std::thread::Thread;
 
 use parking_lot::Mutex;
+use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
 
 use crate::TermSnapshotPublisher;
@@ -84,9 +85,35 @@ impl TerminalThread {
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
         output_drained: Box<dyn FnOnce(bool) + Send>,
     ) {
+        if let Err(error) = self.spawn_with_output_end(
+            name,
+            terminal,
+            pty_reader,
+            snapshot_publisher,
+            snapshot_ready,
+            tee_read,
+            deliver_effects,
+            Box::new(move |end| output_drained(end == PtyOutputEnd::DrainTimeout)),
+        ) {
+            error!("Could not start terminal thread: {error}");
+        }
+    }
+
+    /// Start the worker, reporting startup errors and the reason PTY output
+    /// ended.
+    pub fn spawn_with_output_end(
+        &self,
+        name: String,
+        terminal: Arc<Mutex<Terminal>>,
+        pty_reader: PtyReader,
+        snapshot_publisher: TermSnapshotPublisher,
+        snapshot_ready: Box<dyn Fn() + Send + Sync>,
+        tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
+        deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
+        output_drained: Box<dyn FnOnce(PtyOutputEnd) + Send>,
+    ) -> std::io::Result<()> {
         if self.thread_handle.get().is_some() {
-            error!("terminal thread already running");
-            return;
+            return Err(std::io::Error::other("terminal thread already running"));
         }
 
         let stop = self.stop.clone();
@@ -119,8 +146,9 @@ impl TerminalThread {
             });
         if let Err(err) = result {
             self.failed.store(true, Ordering::Release);
-            error!("Could not start terminal thread: {err}");
+            return Err(err);
         }
+        Ok(())
     }
 }
 

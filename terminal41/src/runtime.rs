@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use pty_pipe41::MAX_READ_CHUNK;
+use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
 
 use crate::SYNCHRONIZED_UPDATE_TIMEOUT;
@@ -29,7 +30,7 @@ pub(crate) fn run_terminal_thread(
     snapshot_ready: &(dyn Fn() + Send + Sync),
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-    output_drained: Box<dyn FnOnce(bool) + Send>,
+    output_drained: Box<dyn FnOnce(PtyOutputEnd) + Send>,
 ) {
     let consumer_started = std::time::Instant::now();
     let mut processor = TerminalProcessor::new();
@@ -37,12 +38,12 @@ pub(crate) fn run_terminal_thread(
     let mut read = 0;
     let mut offset = 0;
     let mut output_drained = Some(output_drained);
-    let mut drain_timed_out = false;
+    let mut drain_requested = false;
 
     loop {
         pty_reader.clear_pending();
         let mut hit_budget = false;
-        let mut drained = false;
+        let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
         let mut budget = BatchBudget {
             start: std::time::Instant::now(),
@@ -50,20 +51,21 @@ pub(crate) fn run_terminal_thread(
         };
         loop {
             if offset == read && !processor.has_pending_work() {
-                let ended = pty_reader.output_ended();
                 if output_drained.is_some()
-                    && !ended
+                    && !drain_requested
+                    && !pty_reader.output_ended()
                     && pty_reader
                         .drain_deadline(consumer_started)
                         .is_some_and(|deadline| std::time::Instant::now() >= deadline)
                 {
                     pty_reader.stop_reading();
-                    drain_timed_out = true;
+                    drain_requested = true;
                 }
+                let end = pty_reader.output_end();
                 read = pty_reader.read(&mut buf);
                 offset = 0;
                 if read == 0 {
-                    drained = ended || drain_timed_out;
+                    drained = end;
                     break;
                 }
                 trace!("Read {read} bytes from PTY");
@@ -115,8 +117,10 @@ pub(crate) fn run_terminal_thread(
         }
 
         snapshot_ready();
-        if drained && let Some(notify) = output_drained.take() {
-            notify(drain_timed_out);
+        if let Some(end) = drained
+            && let Some(notify) = output_drained.take()
+        {
+            notify(end);
         }
 
         if stop.load(Ordering::Acquire) {
@@ -130,6 +134,7 @@ pub(crate) fn run_terminal_thread(
 
         let drain_deadline = output_drained
             .as_ref()
+            .filter(|_| !drain_requested)
             .and_then(|_| pty_reader.drain_deadline(consumer_started));
         if let Some(deadline) = wake_deadline.into_iter().chain(drain_deadline).min() {
             std::thread::park_timeout(

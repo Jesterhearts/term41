@@ -73,15 +73,38 @@ pub struct PtyReader {
     /// a burst of reads produces a single wakeup instead of one per read.
     /// The consumer clears it at the top of its drain.
     pending_read: Arc<AtomicBool>,
-    output_ended: Arc<AtomicBool>,
+    output: Arc<parking_lot::Mutex<PumpOutput>>,
     child_exited_at: Arc<OnceLock<Instant>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyOutputEnd {
+    Eof,
+    DrainTimeout,
+    ReadFailed,
+}
+
+#[derive(Default)]
+enum PumpOutput {
+    #[default]
+    Reading,
+    Staged,
+    DrainingStaged,
+    Ended(PtyOutputEnd),
 }
 
 impl PtyReader {
     /// True once the pump has committed its last bytes. Check before the
     /// final ring read so an empty read cannot race the pump's last commit.
     pub fn output_ended(&self) -> bool {
-        self.output_ended.load(Ordering::Acquire)
+        self.output_end().is_some()
+    }
+
+    pub fn output_end(&self) -> Option<PtyOutputEnd> {
+        match *self.output.lock() {
+            PumpOutput::Ended(end) => Some(end),
+            _ => None,
+        }
     }
 
     /// Bound the drain if a descendant still holds the slave PTY open.
@@ -97,7 +120,12 @@ impl PtyReader {
     }
 
     pub fn stop_reading(&self) {
-        self.stop_pump.store(true, Ordering::Release);
+        let mut output = self.output.lock();
+        *output = match *output {
+            PumpOutput::Reading => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
+            PumpOutput::Staged => PumpOutput::DrainingStaged,
+            _ => return,
+        };
         self.pump_thread.unpark();
     }
 
@@ -132,7 +160,8 @@ impl Drop for PtyReader {
     fn drop(&mut self) {
         // This wakes a full-buffer wait. A native read already in progress
         // returns when the PTY yields data or closes during child teardown.
-        self.stop_reading();
+        self.stop_pump.store(true, Ordering::Release);
+        self.pump_thread.unpark();
     }
 }
 
@@ -344,8 +373,8 @@ impl Pty {
         let stop_pump = Arc::new(AtomicBool::new(false));
         let pump_pending_read = pending_read.clone();
         let pump_stop = stop_pump.clone();
-        let output_ended = Arc::new(AtomicBool::new(false));
-        let pump_ended = output_ended.clone();
+        let output = Arc::new(parking_lot::Mutex::new(PumpOutput::Reading));
+        let pump_output = output.clone();
         let child_exited_at = Arc::new(OnceLock::new());
         let watcher_exited_at = child_exited_at.clone();
         let child_consumer = data_thread.clone();
@@ -362,8 +391,8 @@ impl Pty {
                     data_thread.clone(),
                     pump_pending_read,
                     pump_stop,
+                    &pump_output,
                 );
-                pump_ended.store(true, Ordering::Release);
                 if let Some(consumer) = data_thread.get() {
                     consumer.unpark();
                 }
@@ -374,7 +403,7 @@ impl Pty {
             pump_thread: pump.thread().clone(),
             stop_pump,
             pending_read,
-            output_ended,
+            output,
             child_exited_at,
         };
 
@@ -869,7 +898,12 @@ impl Read for PolledReader {
         match result {
             0 => Err(io::ErrorKind::WouldBlock.into()),
             -1 => Err(io::Error::last_os_error()),
-            _ => self.0.read(buf),
+            _ => match self.0.read(buf) {
+                // Unix PTY masters can indicate that the last slave closed with
+                // EIO.
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
+                result => result,
+            },
         }
     }
 }
@@ -881,13 +915,20 @@ fn pump_reader(
     consumer_thread: Arc<OnceLock<Thread>>,
     pending_read: Arc<AtomicBool>,
     stop_pump: Arc<AtomicBool>,
+    output: &parking_lot::Mutex<PumpOutput>,
 ) {
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = false;
 
-    while !stop_pump.load(Ordering::Acquire) {
+    while !stop_pump.load(Ordering::Acquire) && matches!(*output.lock(), PumpOutput::Reading) {
         let n = match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                let mut output = output.lock();
+                if matches!(*output, PumpOutput::Reading) {
+                    *output = PumpOutput::Ended(PtyOutputEnd::Eof);
+                }
+                break;
+            }
             Ok(n) => n,
             Err(err)
                 if matches!(
@@ -897,8 +938,23 @@ fn pump_reader(
             {
                 continue;
             }
-            Err(_) => break,
+            Err(error) => {
+                let mut output = output.lock();
+                if matches!(*output, PumpOutput::Reading) {
+                    debug!("PTY read failed: {error}");
+                    *output = PumpOutput::Ended(PtyOutputEnd::ReadFailed);
+                }
+                break;
+            }
         };
+        {
+            let mut output = output.lock();
+            // A read still in flight at the deadline cannot publish late bytes.
+            if !matches!(*output, PumpOutput::Reading) {
+                break;
+            }
+            *output = PumpOutput::Staged;
+        }
         let mut remaining = &buf[..n];
         while !remaining.is_empty() {
             if stop_pump.load(Ordering::Acquire) {
@@ -927,6 +983,11 @@ fn pump_reader(
                 t.unpark();
             }
         }
+        let mut output = output.lock();
+        *output = match *output {
+            PumpOutput::DrainingStaged => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
+            _ => PumpOutput::Reading,
+        };
     }
 }
 
@@ -948,7 +1009,7 @@ mod tests {
             pump_thread: thread::current(),
             stop_pump: Arc::default(),
             pending_read: Arc::default(),
-            output_ended: Arc::default(),
+            output: Arc::default(),
             child_exited_at: Arc::default(),
         };
         let started = Instant::now();
@@ -1196,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn full_pump_resumes_on_read_and_stops_on_drop() {
+    fn full_pump_flushes_its_staged_chunk_after_the_drain_deadline() {
         struct ObservedReads(mpsc::Sender<()>);
 
         impl Read for ObservedReads {
@@ -1217,6 +1278,8 @@ mod tests {
         let stop_pump = Arc::new(AtomicBool::new(false));
         let pump_pending_read = pending_read.clone();
         let pump_stop = stop_pump.clone();
+        let output = Arc::new(parking_lot::Mutex::new(PumpOutput::Reading));
+        let pump_output = output.clone();
         let pump = thread::spawn(move || {
             pump_reader(
                 Instant::now(),
@@ -1225,11 +1288,12 @@ mod tests {
                 Arc::new(OnceLock::new()),
                 pump_pending_read,
                 pump_stop,
+                &pump_output,
             );
             done_tx.send(()).unwrap();
         });
         let mut reader = PtyReader {
-            output_ended: Arc::default(),
+            output,
             child_exited_at: Arc::default(),
             rx,
             pump_thread: pump.thread().clone(),
@@ -1241,14 +1305,28 @@ mod tests {
         for _ in 0..=MAX_BUFFER / MAX_READ_CHUNK {
             started_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         }
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !matches!(*reader.output.lock(), PumpOutput::Staged) {
+            assert!(Instant::now() < deadline, "pump did not stage its read");
+            thread::yield_now();
+        }
+        reader.stop_reading();
+        assert!(!reader.output_ended());
         let mut buf = [0; MAX_READ_CHUNK];
-        assert_eq!(reader.read(&mut buf), buf.len());
-        assert!(buf.iter().all(|&byte| byte == b'x'));
-
-        // The pump can read again only after writing the queued chunk.
-        // The queue is full again when we drop the consumer.
-        started_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-        drop(reader);
+        let mut bytes = 0;
+        loop {
+            let ended = reader.output_ended();
+            let count = reader.read(&mut buf);
+            assert!(buf[..count].iter().all(|&byte| byte == b'x'));
+            bytes += count;
+            if ended && count == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pump did not finish draining");
+            thread::yield_now();
+        }
+        assert_eq!(bytes, MAX_BUFFER + MAX_READ_CHUNK);
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
         done_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         pump.join().unwrap();
     }

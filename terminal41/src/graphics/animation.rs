@@ -104,9 +104,7 @@ pub(super) fn finish_frame(
         Instant::now(),
     ) {
         Ok(number) => {
-            let mut response = cmd.clone();
-            response.rows = number;
-            send_kitty_response(&response, id, true, "", c1_mode, pending_output);
+            super::send_kitty_response_at_frame(cmd, id, true, "", number, c1_mode, pending_output);
         }
         Err(error) => send_kitty_response(cmd, id, false, error.code(), c1_mode, pending_output),
     }

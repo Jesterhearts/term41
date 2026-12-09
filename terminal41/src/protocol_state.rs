@@ -23,6 +23,7 @@ pub(crate) const SYNCHRONIZED_UPDATE_TIMEOUT: Duration = Duration::from_millis(1
 pub struct TerminalProtocolState {
     /// Host-configured permission gates for optional terminal features.
     pub feature_permissions: FeaturePermissions,
+    pub(crate) kitty_file_policy_generation: u64,
     /// Host-configured resource limits for protocol-owned state.
     pub limits: TerminalLimits,
     /// VT420 macro definitions accumulated from DECDMAC / related controls.
@@ -41,6 +42,8 @@ pub struct TerminalImageState {
     /// Kitty graphics protocol image store. Images transmitted via `a=t`
     /// live here until placed or deleted.
     pub kitty_images: image41::kitty::KittyImageStore,
+    pub(crate) pending_kitty_roots:
+        std::collections::HashMap<crate::graphics::KittyRootKey, std::sync::Weak<()>>,
     /// Accumulates chunks for multi-part kitty graphics transmissions.
     pub kitty_chunked: image41::kitty::ChunkedTransmission,
     /// Accumulates chunks for multi-part iTerm2 graphics transmissions
