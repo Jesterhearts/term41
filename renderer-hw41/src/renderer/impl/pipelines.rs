@@ -63,48 +63,31 @@ pub(super) fn build_pipeline_for_format(
         immediate_size: 0,
     });
 
+    let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
     let build_background = |label, blend| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&bg_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &bg_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
+        create_pipeline(
+            device,
+            format,
+            cache,
+            PipelineSpec {
+                label,
+                layout: &bg_pipeline_layout,
+                shader: &bg_shader,
+                vertex_buffer: wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<BgVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32],
-                })],
-                compilation_options: Default::default(),
+                },
+                blend,
+                depth_stencil: None,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &bg_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache,
-        })
+        )
     };
     // Terminal cells replace the layer's pixels, including window opacity.
     // Overlays instead blend shadows and rounded edges over the composed scene.
     let bg_pipeline = BgPipeline {
         replace: build_background("bg_pipeline", None),
-        overlay: build_background(
-            "overlay_bg_pipeline",
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        ),
+        overlay: build_background("overlay_bg_pipeline", premultiplied),
     };
 
     // ---- Foreground pipeline ----
@@ -117,13 +100,15 @@ pub(super) fn build_pipeline_for_format(
         immediate_size: 0,
     });
 
-    let fg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("fg_pipeline"),
-        layout: Some(&fg_pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &fg_shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
+    let fg_pipeline = create_pipeline(
+        device,
+        format,
+        cache,
+        PipelineSpec {
+            label: "fg_pipeline",
+            layout: &fg_pipeline_layout,
+            shader: &fg_shader,
+            vertex_buffer: wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<FgVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![
@@ -132,28 +117,11 @@ pub(super) fn build_pipeline_for_format(
                     2 => Uint32,
                     3 => Uint32
                 ],
-            })],
-            compilation_options: Default::default(),
+            },
+            blend: premultiplied,
+            depth_stencil: None,
         },
-        fragment: Some(wgpu::FragmentState {
-            module: &fg_shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache,
-    });
+    );
 
     // ---- Image pipeline ----
     let image_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -165,13 +133,15 @@ pub(super) fn build_pipeline_for_format(
         immediate_size: 0,
     });
 
-    let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("image_pipeline"),
-        layout: Some(&image_pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &image_shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
+    let image_pipeline = create_pipeline(
+        device,
+        format,
+        cache,
+        PipelineSpec {
+            label: "image_pipeline",
+            layout: &image_pipeline_layout,
+            shader: &image_shader,
+            vertex_buffer: wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<ImageVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![
@@ -180,34 +150,17 @@ pub(super) fn build_pipeline_for_format(
                     2 => Float32,
                     3 => Float32x4,
                 ],
-            })],
-            compilation_options: Default::default(),
+            },
+            blend: premultiplied,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: IMAGE_DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
         },
-        fragment: Some(wgpu::FragmentState {
-            module: &image_shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: IMAGE_DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache,
-    });
+    );
 
     // ---- Layer composite pipeline ----
     let layer_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -219,13 +172,15 @@ pub(super) fn build_pipeline_for_format(
         immediate_size: 0,
     });
 
-    let layer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("layer_pipeline"),
-        layout: Some(&layer_pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &layer_shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
+    let layer_pipeline = create_pipeline(
+        device,
+        format,
+        cache,
+        PipelineSpec {
+            label: "layer_pipeline",
+            layout: &layer_pipeline_layout,
+            shader: &layer_shader,
+            vertex_buffer: wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<ImageVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![
@@ -233,28 +188,11 @@ pub(super) fn build_pipeline_for_format(
                     1 => Float32x2,
                     2 => Float32,
                 ],
-            })],
-            compilation_options: Default::default(),
+            },
+            blend: premultiplied,
+            depth_stencil: None,
         },
-        fragment: Some(wgpu::FragmentState {
-            module: &layer_shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache,
-    });
+    );
 
     // ---- Background image pipeline ----
     // Drawn as the very first thing in the bg pass, before cell quads,
@@ -265,13 +203,15 @@ pub(super) fn build_pipeline_for_format(
         bind_group_layouts: &[Some(screen_size_layout), Some(bg_image_layout)],
         immediate_size: 0,
     });
-    let bg_image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("bg_image_pipeline"),
-        layout: Some(&bg_image_pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &bg_image_shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
+    let bg_image_pipeline = create_pipeline(
+        device,
+        format,
+        cache,
+        PipelineSpec {
+            label: "bg_image_pipeline",
+            layout: &bg_image_pipeline_layout,
+            shader: &bg_image_shader,
+            vertex_buffer: wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<BgImageVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![
@@ -279,30 +219,13 @@ pub(super) fn build_pipeline_for_format(
                     1 => Float32x2,
                     2 => Float32,
                 ],
-            })],
-            compilation_options: Default::default(),
+            },
+            // Transparent surfaces clear to zero; opaque surfaces keep
+            // their terminal base color under transparent image pixels.
+            blend: premultiplied,
+            depth_stencil: None,
         },
-        fragment: Some(wgpu::FragmentState {
-            module: &bg_image_shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                // Transparent surfaces clear to zero; opaque surfaces keep
-                // their terminal base color under transparent image pixels.
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache,
-    });
+    );
 
     drop(create_pipelines);
 
@@ -341,6 +264,51 @@ pub(super) fn build_pipeline_for_format(
         BgImagePipeline(bg_image_pipeline),
         LayerPipeline(layer_pipeline),
     )
+}
+
+struct PipelineSpec<'a> {
+    label: &'a str,
+    layout: &'a wgpu::PipelineLayout,
+    shader: &'a wgpu::ShaderModule,
+    vertex_buffer: wgpu::VertexBufferLayout<'a>,
+    blend: Option<wgpu::BlendState>,
+    depth_stencil: Option<wgpu::DepthStencilState>,
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+    spec: PipelineSpec<'_>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(spec.label),
+        layout: Some(spec.layout),
+        vertex: wgpu::VertexState {
+            module: spec.shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(spec.vertex_buffer)],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: spec.shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: spec.blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: spec.depth_stencil,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache,
+    })
 }
 
 #[cfg(test)]
