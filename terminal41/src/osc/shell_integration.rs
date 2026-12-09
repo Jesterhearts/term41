@@ -108,7 +108,9 @@ pub(super) fn apply(
         ShellIntegrationAction::PromptStart => {
             let duration = current_prompt_row
                 .and_then(|row| crate::prompt::command_duration_at(row, command_metas));
-            crate::screen::start_command_block(screen, viewport, selection, duration);
+            if crate::screen::start_command_block(screen, viewport, selection, duration) {
+                command_metas.clear();
+            }
             let abs = mark_current_row(screen, viewport, |row| {
                 row.prompt_start = true;
                 row.command_start_col = None;

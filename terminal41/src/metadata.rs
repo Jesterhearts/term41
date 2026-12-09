@@ -119,6 +119,15 @@ pub(crate) fn track_command_meta_positions(
         .command_metas
         .iter()
         .filter_map(|(&original_prompt, meta)| {
+            let local = usize::try_from(original_prompt)
+                .ok()?
+                .checked_sub(grid.total_popped)?;
+            let line = grid.rows.get(local)?;
+            // Completed blocks have their own metadata and can have used
+            // the same absolute rows before the live grid restarted.
+            if !line.prompt_start && metadata.current_prompt_row != Some(original_prompt) {
+                return None;
+            }
             Some(CommandMetaPositions {
                 original_prompt,
                 prompt: track(original_prompt, 0)?,

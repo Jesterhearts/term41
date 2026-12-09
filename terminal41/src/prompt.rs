@@ -1613,6 +1613,13 @@ mod tests {
             super::command_duration_for_prompt(prompt, &term.metadata.command_metas),
             Some(duration)
         );
+
+        term.process(b"\r\n\x1b]133;A\x07$ ");
+        assert!(!term.metadata.command_metas.contains_key(&new_prompt));
+        assert_eq!(
+            term.active.scrollback_blocks.last().unwrap().duration,
+            Some(duration)
+        );
     }
 
     #[test]

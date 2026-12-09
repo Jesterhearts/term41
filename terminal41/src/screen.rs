@@ -457,14 +457,16 @@ pub(super) fn active_row_index(
         + screen.cursor.row as usize
 }
 
+/// Start a command block. Return whether the old grid's prompt metadata is
+/// invalid.
 pub(super) fn start_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
     selection: &mut Option<crate::selection::Selection>,
     duration: Option<std::time::Duration>,
-) {
+) -> bool {
     if page_memory_active(screen) {
-        return;
+        return false;
     }
     if active_block_is_unfinished_prompt_or_command(screen) {
         // Readline can repaint only the prompt and skip over command cells
@@ -477,13 +479,14 @@ pub(super) fn start_command_block(
                 *selection = None;
             }
             reset_active_command_block(screen, viewport);
+            return true;
         }
-        return;
+        return false;
     }
     if !active_block_has_pty_backed_content(screen) {
         clear_command_block_metadata(&mut screen.grid);
         screen.active_command_block_started = true;
-        return;
+        return true;
     }
     let replacement = Grid {
         rows: VecDeque::from([Row::new_styled(
@@ -523,6 +526,7 @@ pub(super) fn start_command_block(
     screen.cursor.row = 0;
     screen.cursor.col = 0;
     screen.offset = 0;
+    true
 }
 
 fn rebase_archived_selection(
