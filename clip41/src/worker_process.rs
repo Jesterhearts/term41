@@ -26,7 +26,8 @@ use crate::set_real;
 
 const WORKER_ARG: &str = "--internal-clipboard-worker";
 const TEXT_FRAME_LIMIT: usize = 64 * 1024 * 1024;
-const FRAME_LIMIT: usize = crate::MAX_CLIPBOARD_IMAGE_BYTES + 9;
+const IMAGE_REPLY_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>();
+const FRAME_LIMIT: usize = crate::MAX_CLIPBOARD_IMAGE_BYTES + IMAGE_REPLY_HEADER_BYTES;
 const PING: u8 = 0;
 const READ_TEXT: u8 = 1;
 const WRITE_TEXT: u8 = 2;
@@ -93,12 +94,15 @@ pub(crate) struct ProcessClipboard {
 
 impl ProcessClipboard {
     pub(crate) fn open(executable: &Path) -> Result<Self, Error> {
+        Self::open_command(Command::new(executable).arg(WORKER_ARG))
+    }
+
+    fn open_command(command: &mut Command) -> Result<Self, Error> {
         let mut registry = CHILDREN.lock().unwrap();
         if registry.closed {
             return Err(platform_error("Clipboard worker is shutting down"));
         }
-        let mut child = Command::new(executable)
-            .arg(WORKER_ARG)
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -366,46 +370,72 @@ pub(super) fn image_too_large() -> Error {
     platform_error("Clipboard image exceeds the 128 MiB limit")
 }
 
+#[test]
+fn image_frame_limit_includes_the_status_and_dimensions() {
+    let image_len = crate::MAX_CLIPBOARD_IMAGE_BYTES;
+    let frame_len = (image_len + 9) as u32;
+    let mut full_frame = io::Cursor::new(frame_len.to_le_bytes()).chain(io::repeat(0));
+    assert_eq!(read_frame(&mut full_frame).unwrap().len(), image_len + 9);
+
+    let mut oversized_header = io::Cursor::new((frame_len + 4).to_le_bytes());
+    let error = read_frame(&mut oversized_header).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
+
+    fn open_test_worker(script: &str) -> ProcessClipboard {
+        ProcessClipboard::open_command(Command::new("/bin/sh").args(["-c", script])).unwrap()
+    }
+
+    #[test]
+    fn an_oversized_image_preserves_the_error_and_leaves_the_worker_usable() {
+        let mut worker = open_test_worker(
+            r"
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\003'
+dd bs=1 count=6 of=/dev/null
+printf '\003\000\000\000\000ok'
+",
+        );
+
+        let Err(error) = worker.get_image() else {
+            panic!("the worker accepted an oversized image");
+        };
+        assert!(matches!(
+            error,
+            Error::Unknown { description } if description == "Clipboard image exceeds the 128 MiB limit"
+        ));
+        assert!(!worker.failed());
+        assert_eq!(worker.get(ClipboardKind::Clipboard).unwrap(), "ok");
+    }
 
     #[test]
     fn a_backend_error_marks_the_process_failed_without_disguising_the_error() {
-        let path =
-            std::env::temp_dir().join(format!("clip41-failing-worker-{}", std::process::id()));
-        fs::write(
-            &path,
-            b"#!/bin/sh\ndd bs=1 count=5 of=/dev/null 2>/dev/null\nprintf '\\001\\000\\000\\000\\000'\ndd bs=1 count=6 of=/dev/null 2>/dev/null\nprintf '\\005\\000\\000\\000\\002lost'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut worker = ProcessClipboard::open(&path).unwrap();
+        let mut worker = open_test_worker(
+            r"
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=6 of=/dev/null
+printf '\005\000\000\000\002lost'
+",
+        );
         let error = worker.get(ClipboardKind::Clipboard).unwrap_err();
         assert!(
             matches!(&error, Error::Unknown { description } if description == "lost"),
             "{error:?}"
         );
         assert!(worker.failed());
-        drop(worker);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn a_worker_can_be_reaped_while_the_transport_owns_the_pipes() {
-        let path =
-            std::env::temp_dir().join(format!("clip41-closing-worker-{}", std::process::id()));
-        fs::write(
-            &path,
-            b"#!/bin/sh\nprintf '\\001\\000\\000\\000\\000'\nIFS= read -r unused\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut worker = ProcessClipboard::open(&path).unwrap();
-        fs::remove_file(path).unwrap();
+        let mut worker =
+            open_test_worker("printf '\\001\\000\\000\\000\\000'\nIFS= read -r unused");
         let child = worker.child.clone();
         let pid = child.lock().unwrap().as_ref().unwrap().id();
         let read = std::thread::spawn(move || worker.get(ClipboardKind::Clipboard));
@@ -417,18 +447,10 @@ mod tests {
 
     #[test]
     fn a_stalled_worker_times_out_and_is_reaped() {
-        let path =
-            std::env::temp_dir().join(format!("clip41-stalled-worker-{}", std::process::id()));
         // Answer the initial ping, then wait indefinitely for an input
         // newline. Clipboard frames contain no newline in these requests.
-        fs::write(
-            &path,
-            b"#!/bin/sh\nprintf '\\001\\000\\000\\000\\000'\nIFS= read -r unused\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut worker = ProcessClipboard::open(&path).unwrap();
-        fs::remove_file(path).unwrap();
+        let mut worker =
+            open_test_worker("printf '\\001\\000\\000\\000\\000'\nIFS= read -r unused");
         assert!(worker.get(ClipboardKind::Clipboard).is_err());
         assert!(worker.failed());
 
