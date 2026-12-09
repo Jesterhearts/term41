@@ -213,10 +213,6 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
     set -g __TERM41_SHELL_INTEGRATION_INSTALLED 1
     set -g __term41_command_running 0
 
-    if functions -q fish_prompt
-        functions -c fish_prompt __term41_original_fish_prompt
-    end
-
     function __term41_percent_encode_path
         set -l __term41_path $argv[1]
         if test "$__term41_path" = /
@@ -246,11 +242,16 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         end
     end
 
-    function fish_prompt
-        if functions -q __term41_original_fish_prompt
+    if functions -q fish_prompt
+        functions -c fish_prompt __term41_original_fish_prompt
+        function fish_prompt
             __term41_original_fish_prompt
+            printf '\e]133;B\a'
         end
-        printf '\e]133;B\a'
+    else
+        function fish_prompt
+            printf '\e]133;B\a'
+        end
     end
 
     function __term41_preexec --on-event fish_preexec

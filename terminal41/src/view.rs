@@ -78,23 +78,23 @@ impl crate::Terminal {
         &mut self,
         target: ScrollTarget,
     ) {
-        let document = prompt::command_block_document(&self.active, &self.metadata.command_metas);
-        match target {
-            ScrollTarget::PreviousPrompt => {
-                scroll_to_prev_prompt(&mut self.active, &self.viewport, &document)
-            }
-            ScrollTarget::NextPrompt => {
-                scroll_to_next_prompt(&mut self.active, &self.viewport, &document)
-            }
-            ScrollTarget::PreviousCommand => {
-                scroll_to_prev_command(&mut self.active, &self.viewport, &document)
-            }
-            ScrollTarget::PreviousFailedCommand => {
-                scroll_to_prev_failed_command(&mut self.active, &self.viewport, &document)
-            }
-            ScrollTarget::PreviousSuccessfulCommand => {
-                scroll_to_prev_successful_command(&mut self.active, &self.viewport, &document)
-            }
+        let top = lifecycle_ops::document_viewport_top(&self.active, &self.viewport);
+        let rows = prompt::navigation_prompt_rows(&self.active, |exit| match target {
+            ScrollTarget::PreviousFailedCommand => exit.is_some_and(|code| code != 0),
+            ScrollTarget::PreviousSuccessfulCommand => exit == Some(0),
+            _ => true,
+        });
+        let row = if matches!(target, ScrollTarget::NextPrompt) {
+            rows.skip_while(|&row| row <= top).next()
+        } else {
+            rows.take_while(|&row| row < top).last()
+        };
+        if let Some(row) = row {
+            lifecycle_ops::scroll_document_row_to_viewport_top(
+                &mut self.active,
+                &self.viewport,
+                row,
+            );
         }
         self.invalidate_snapshot_rows();
     }
@@ -318,6 +318,18 @@ pub fn rendered_hyperlink_at<'a>(
 ) -> Option<&'a str> {
     if col >= viewport.cols {
         return None;
+    }
+    if on_alt_screen {
+        let row =
+            selection::rendered_screen_row_at_viewport_row(screen, viewport, true, viewport_row)?;
+        let base = selection::active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+        let local = base + row as usize;
+        let (row_offset, col) = screen.grid.rows.get(local)?.text_hit(col);
+        let anchor = screen
+            .grid
+            .rows
+            .get(local.checked_sub(row_offset as usize)?)?;
+        return hyperlinks.get(anchor.links.get(col as usize).copied().flatten()?);
     }
     let row = selection::rendered_document_row_at_viewport_row(
         screen,

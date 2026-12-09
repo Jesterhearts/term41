@@ -155,7 +155,7 @@ fn local_viewport_top(
 /// Command blocks are addressed by document row, so comparing them against a
 /// local row silently stops matching anything as soon as the screen has evicted
 /// a block or recycled an active-grid row.
-fn document_viewport_top(
+pub(crate) fn document_viewport_top(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u64 {
@@ -164,7 +164,7 @@ fn document_viewport_top(
         .unwrap_or(screen.rendered_row_base)
 }
 
-fn scroll_document_row_to_viewport_top(
+pub(crate) fn scroll_document_row_to_viewport_top(
     screen: &mut Screen,
     viewport: &Viewport,
     target: u64,
@@ -452,16 +452,8 @@ fn append_visible_physical_images(
             crate::PlacedImageData::Inline(image) => {
                 let image = &image.image;
                 let elapsed = now.saturating_duration_since(img.placed_at);
-                let next_frame_in = image
-                    .is_animated()
-                    .then_some(std::time::Duration::from_millis(16));
-                (
-                    image.clone(),
-                    None,
-                    img.id,
-                    image.frame_at(elapsed),
-                    next_frame_in,
-                )
+                let (frame_index, next_frame_in) = image.frame_timing(elapsed);
+                (image.clone(), None, img.id, frame_index, next_frame_in)
             }
             crate::PlacedImageData::Kitty {
                 generation,

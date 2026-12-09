@@ -461,6 +461,12 @@ fn extend_grapheme(
     let end = target_cursor_col(screen, target).unwrap() as usize;
     let cols = target_cols(screen, viewport, target).unwrap() as usize;
     let can_wrap = matches!(target, WriteTarget::Main { .. }) && screen.autowrap;
+    let defaults = (
+        screen.grid.default_fg,
+        screen.grid.default_fg_source,
+        screen.grid.default_bg,
+        screen.grid.default_bg_source,
+    );
     let row = target_row_mut(screen, viewport, target).unwrap();
     let Some(tail) = end.checked_sub(1).filter(|&tail| tail < row.cells.len()) else {
         return false;
@@ -506,9 +512,9 @@ fn extend_grapheme(
             link: row.links[col],
         };
         if col + width > cols {
-            row.invalidate_kitty_placeholders();
-            row.cells[col..end].fill_with(blank_cell);
-            let Some(fitted_width) = fit_char_to_target(screen, viewport, target, width) else {
+            row.clear_expanded_range(col..end, defaults.0, defaults.1, defaults.2, defaults.3);
+            let Some(fitted_width) = fit_char_to_target(screen, viewport, target, width, Some(col))
+            else {
                 return false;
             };
             width = fitted_width;
@@ -826,7 +832,7 @@ fn put_char_to_target(
         screen.charset.single_shift = None;
         return;
     }
-    let Some(width) = fit_char_to_target(screen, viewport, target, width) else {
+    let Some(width) = fit_char_to_target(screen, viewport, target, width, None) else {
         return;
     };
 
@@ -1136,6 +1142,7 @@ fn fit_char_to_target(
     viewport: &Viewport,
     target: WriteTarget,
     width: usize,
+    wrap_end_override: Option<usize>,
 ) -> Option<usize> {
     match target {
         WriteTarget::Main {
@@ -1146,12 +1153,14 @@ fn fit_char_to_target(
             let width = width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
-                    let wrap_end = (screen.cursor.col < cols).then(|| {
-                        let row = screen::active_row_index(screen, viewport);
-                        // Exclude the unused space before the wide glyph, but
-                        // keep written cells if the cursor was moved back into
-                        // this row.
-                        screen.cursor.col.max(screen.grid.rows[row].content_len()) as usize
+                    let wrap_end = wrap_end_override.or_else(|| {
+                        (screen.cursor.col < cols).then(|| {
+                            let row = screen::active_row_index(screen, viewport);
+                            // Exclude the unused space before the wide glyph,
+                            // but keep written cells if the cursor was moved
+                            // back into this row.
+                            screen.cursor.col.max(screen.grid.rows[row].content_len()) as usize
+                        })
                     });
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
                     let width = width.min(
@@ -1191,6 +1200,7 @@ fn target_shift_chars(
 ) {
     match target {
         WriteTarget::Main { .. } => {
+            let viewport = screen::screen_viewport(screen, viewport);
             let end_col = if (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col)
             {
                 screen.right_margin + 1
@@ -1200,7 +1210,7 @@ fn target_shift_chars(
             grid::shift_chars(
                 &mut screen.grid,
                 &mut screen.cursor,
-                viewport,
+                &viewport,
                 &mut screen.images,
                 count as u16,
                 end_col,

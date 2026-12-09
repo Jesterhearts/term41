@@ -559,6 +559,14 @@ mod emoji_compatibility_tests {
     }
 
     #[test]
+    fn insert_mode_wrap_preserves_the_preceding_row() {
+        let mut term = TestTerm::new(4, 2, 100, 16, 8);
+        term.process(b"\x1b[4hABCDWXYZ!");
+        assert_eq!(term.row_text(0), "WXYZ");
+        assert_eq!(term.row_text(1), "!   ");
+    }
+
+    #[test]
     fn grapheme_width_growth_wraps_the_complete_cluster() {
         let mut term = TestTerm::new(4, 3, 100, 16, 8);
         term.process(b"\x1b[?2027habc1");
@@ -567,6 +575,8 @@ mod emoji_compatibility_tests {
         assert_eq!(term.row_text(0), "abc ");
         assert_eq!(term.visible_row(1).cells[0], "1\u{FE0F}\u{20E3}");
         assert!(term.visible_row(1).cells[1].is_empty());
+        term.resize(8, 3);
+        assert_eq!(term.row_text(0).trim_end(), "abc1\u{FE0F}\u{20E3}");
     }
 
     #[test]

@@ -397,6 +397,7 @@ pub struct Parser {
     // UTF-8 decoder.
     utf8_buf: [u8; 4],
     utf8_len: u8,
+    utf8_fallback_next: u8,
     utf8_needed: u8,
 
     // OSC string accumulator - the payload is taken out on dispatch, leaving
@@ -438,6 +439,7 @@ impl Parser {
             accept_c1: true,
             utf8_buf: [0; 4],
             utf8_len: 0,
+            utf8_fallback_next: 0,
             utf8_needed: 0,
             osc_buf: Vec::new(),
             apc_buf: Vec::new(),
@@ -681,12 +683,8 @@ impl Parser {
                 return self.utf8(byte);
             }
             // Not a continuation byte - abort the sequence and reprocess.
-            let lead = self.utf8_buf[0];
             self.pending_byte = Some(byte);
-            self.utf8_len = 0;
-            self.utf8_needed = 0;
-            self.state = State::Ground;
-            return Some(RawAction::Print8Bit(lead));
+            return Some(self.start_utf8_fallback());
         }
 
         // 7-bit anywhere transitions. CAN/SUB/ESC are 7-bit controls that
@@ -878,11 +876,34 @@ impl Parser {
                     builder.push_str(s);
                     Some(RawAction::Print(builder.finish()))
                 }
-                None => Some(RawAction::Print8Bit(self.utf8_buf[0])),
+                None => Some(self.start_utf8_fallback()),
             }
         } else {
             None
         }
+    }
+
+    fn start_utf8_fallback(&mut self) -> RawAction {
+        self.state = State::Ground;
+        self.utf8_fallback_next = 1;
+        RawAction::Print8Bit(self.utf8_buf[0])
+    }
+
+    fn next_utf8_fallback_byte(&mut self) -> Option<u8> {
+        if self.utf8_fallback_next == 0 {
+            return None;
+        }
+        while self.utf8_fallback_next < self.utf8_len {
+            let byte = self.utf8_buf[self.utf8_fallback_next as usize];
+            self.utf8_fallback_next += 1;
+            // A byte consumed as a UTF-8 continuation cannot start a C1
+            // sequence.
+            if byte >= 0xA0 {
+                return Some(byte);
+            }
+        }
+        self.utf8_fallback_next = 0;
+        None
     }
 
     fn escape(
@@ -1280,6 +1301,9 @@ impl<'a> Iterator for ParseIter<'a> {
         }
 
         loop {
+            if let Some(byte) = self.parser.next_utf8_fallback_byte() {
+                return Some(Action::Print8Bit(byte));
+            }
             if let Some(byte) = self.parser.pending_byte.take() {
                 if let Some(raw) = self.parser.process_byte(byte) {
                     return Some(self.convert_raw(raw));
@@ -1774,6 +1798,34 @@ mod tests {
             out,
             vec![Owned::Print8Bit(0xE1), Owned::Print("A".to_owned())]
         );
+    }
+
+    #[test]
+    fn fallback_keeps_buffered_graphic_bytes_across_input_splits() {
+        for (input, expected) in [
+            (b"\xe9\xa0!".as_slice(), "\u{e9}\u{a0}!"),
+            (b"\xed\xa0\xaf!", "\u{ed}\u{a0}\u{af}!"),
+            ("\u{754c}!".as_bytes(), "\u{754c}!"),
+        ] {
+            for split in 0..=input.len() {
+                let mut parser = Parser::new();
+                let mut text = String::new();
+                for chunk in [&input[..split], &input[split..]] {
+                    for action in parser.parse(chunk) {
+                        match action {
+                            Action::Print8Bit(byte) => text.push(char::from(byte)),
+                            Action::PrintAscii(bytes) => {
+                                text.push_str(std::str::from_utf8(bytes).unwrap())
+                            }
+                            Action::PrintText(s) => text.push_str(s),
+                            Action::Print(s) => text.push_str(&s),
+                            other => panic!("unexpected action: {other:?}"),
+                        }
+                    }
+                }
+                assert_eq!(text, expected, "split at {split}");
+            }
+        }
     }
 
     #[test]

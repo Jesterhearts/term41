@@ -153,6 +153,10 @@ pub(crate) fn apply_scrollback_limit(
 ) {
     screen.grid.scrollback_limit = limit;
 
+    if screen::page_memory_active(screen) {
+        return;
+    }
+
     let max_rows = viewport.rows as usize + limit as usize;
     let grid = &mut screen.grid;
     let popped_before = grid.rows.len();

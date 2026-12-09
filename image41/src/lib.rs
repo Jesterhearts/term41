@@ -73,26 +73,37 @@ impl DecodedImage {
         &self,
         elapsed: Duration,
     ) -> usize {
+        self.frame_timing(elapsed).0
+    }
+
+    /// Current frame and time remaining until the next frame, if animated.
+    pub fn frame_timing(
+        &self,
+        elapsed: Duration,
+    ) -> (usize, Option<Duration>) {
         if self.frames.len() <= 1 {
-            return 0;
+            return (0, None);
         }
         let cycle = self.cycle_duration();
         if cycle.is_zero() {
-            return 0;
+            return (0, None);
         }
         // Phase modulo the cycle, computed in nanoseconds to stay within
         // the arithmetic range of `Duration`.
         let phase_nanos = elapsed.as_nanos() % cycle.as_nanos();
-        let phase = Duration::from_nanos(phase_nanos as u64);
+        let phase = Duration::new(
+            (phase_nanos / 1_000_000_000) as u64,
+            (phase_nanos % 1_000_000_000) as u32,
+        );
 
         let mut acc = Duration::ZERO;
         for (i, f) in self.frames.iter().enumerate() {
             acc += f.delay;
             if phase < acc {
-                return i;
+                return (i, Some(acc - phase));
             }
         }
-        self.frames.len() - 1
+        unreachable!("phase is smaller than the sum of frame delays")
     }
 }
 
@@ -319,6 +330,14 @@ mod tests {
         assert_eq!(img.frame_at(Duration::from_millis(299)), 1);
         assert_eq!(img.frame_at(Duration::from_millis(300)), 2);
         assert_eq!(img.frame_at(Duration::from_millis(349)), 2);
+        assert_eq!(
+            img.frame_timing(Duration::from_millis(100)),
+            (1, Some(Duration::from_millis(200)))
+        );
+        assert_eq!(
+            img.frame_timing(Duration::from_millis(349)),
+            (2, Some(Duration::from_millis(1)))
+        );
     }
 
     #[test]

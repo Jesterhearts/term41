@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::CommandMeta;
+use crate::Row;
 use crate::Screen;
 use crate::Viewport;
 use crate::screen;
@@ -412,12 +413,24 @@ fn extract_range_text(
             }
             continue;
         }
-        row.append_text(&mut out, cs..ce, true);
+        append_prompt_row_text(row, &mut out, cs, ce);
         if abs < end_abs && !row.wrapped {
             out.push('\n');
         }
     }
     out
+}
+
+fn append_prompt_row_text(
+    row: &Row,
+    out: &mut String,
+    start: usize,
+    end: usize,
+) {
+    let end = row.wrap_end.map_or(end, |wrap_end| end.min(wrap_end));
+    if start < end {
+        row.append_text(out, start..end, !row.wrapped);
+    }
 }
 
 fn rendered_row_info(
@@ -549,7 +562,7 @@ fn rendered_command_text_range(
     let start = rendered_command_start_point(prompt, screen)?;
     let end = rendered_output_start_point(prompt, screen)
         .map(|output| {
-            if output.row > start.row {
+            if output.row > start.row && !rendered_row_continues_line(screen, output.row) {
                 text_point_from_row_start(output.row)
             } else {
                 output
@@ -557,6 +570,15 @@ fn rendered_command_text_range(
         })
         .or_else(|| rendered_block_end_point(prompt, screen))?;
     text_range(start, end)
+}
+
+fn rendered_row_continues_line(
+    screen: &Screen,
+    row: u64,
+) -> bool {
+    row.checked_sub(1)
+        .and_then(|row| rendered_row_info(screen, row))
+        .is_some_and(|previous| previous.row.wrapped)
 }
 
 fn rendered_output_text_range(
@@ -584,17 +606,27 @@ fn extract_rendered_range_text(
     let Some(end_abs) = last_row_in_range(range) else {
         return String::new();
     };
+    let Some(info) = rendered_row_info(screen, range.start.row) else {
+        return String::new();
+    };
     let mut out = String::new();
-    for rendered_row in range.start.row..=end_abs {
-        let Some(info) = rendered_row_info(screen, rendered_row) else {
-            continue;
-        };
-        let row = info.row;
+    for (offset, row) in info.following_rows().enumerate() {
+        let rendered_row = range.start.row + offset as u64;
+        if rendered_row > end_abs {
+            break;
+        }
         let cs = if rendered_row == range.start.row {
             range.start.col as usize
-        } else if row.output_start {
-            row.output_start_col
-                .unwrap_or_else(|| first_content_col(row)) as usize
+        } else if row.output_start && !info.rows[info.local + offset - 1].wrapped {
+            let output_col = row
+                .output_start_col
+                .unwrap_or_else(|| first_content_col(row));
+            let prefix = output_col.min(row.len()) as usize;
+            if row.cells[..prefix].iter().all(|cell| cell == " ") {
+                prefix
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -610,7 +642,7 @@ fn extract_rendered_range_text(
             }
             continue;
         }
-        row.append_text(&mut out, cs..ce, true);
+        append_prompt_row_text(row, &mut out, cs, ce);
         if rendered_row < end_abs && !row.wrapped {
             out.push('\n');
         }
@@ -786,7 +818,16 @@ pub fn command_block_view_for_prompt(
     let command = command_block_command_for_prompt(prompt, command_metas, screen);
     let output = output_text_for_prompt(prompt, command_metas, screen);
     let command_and_output = command_and_output_text_for_prompt(prompt, command_metas, screen);
-    let duration = command_duration_for_prompt(prompt, command_metas);
+    let duration = if prompt.active_abs_row.is_some() {
+        command_duration_for_prompt(prompt, command_metas)
+    } else {
+        screen::completed_document_blocks(screen)
+            .find(|(base, block)| {
+                (*base..*base + screen::command_block_rendered_rows_len(block) as u64)
+                    .contains(&prompt.rendered_row)
+            })
+            .and_then(|(_, block)| block.duration)
+    };
     let exit_status = command_block_exit_status(prompt, screen);
     let state = command_block_state(meta, exit_status);
 
@@ -801,11 +842,19 @@ pub fn command_block_view_for_prompt(
     }
 }
 
-fn command_block_command_for_prompt(
+pub fn command_block_command_for_prompt(
     prompt: PromptRef,
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<CommandBlockCommand> {
+    let info = rendered_row_info(screen, prompt.rendered_row)?;
+    if !info.row.prompt_start
+        || prompt
+            .active_abs_row
+            .is_some_and(|abs| prompt_ref_for_active_abs(screen, abs) != Some(prompt))
+    {
+        return None;
+    }
     if let Some(text) = command_text_for_prompt(prompt, command_metas, screen) {
         return Some(CommandBlockCommand {
             text,
@@ -919,6 +968,40 @@ fn command_block_prompts(screen: &Screen) -> Vec<PromptRef> {
             u64::MAX,
         ))
         .collect()
+}
+
+pub(crate) fn navigation_prompt_rows<'a>(
+    screen: &'a Screen,
+    keep: impl Fn(Option<i32>) -> bool + Copy + 'a,
+) -> impl Iterator<Item = u64> + 'a {
+    screen::completed_document_blocks(screen)
+        .flat_map(move |(base, block)| {
+            navigation_rows(
+                base,
+                &block.grid.rows,
+                screen::command_block_rendered_rows_len(block),
+                keep,
+            )
+        })
+        .chain(navigation_rows(
+            screen::active_block_document_base(screen),
+            &screen.grid.rows,
+            screen::active_block_rendered_rows_len(screen),
+            keep,
+        ))
+}
+
+fn navigation_rows<'a>(
+    base: u64,
+    rows: &'a std::collections::VecDeque<Row>,
+    len: usize,
+    keep: impl Fn(Option<i32>) -> bool + 'a,
+) -> impl Iterator<Item = u64> + 'a {
+    rows.iter()
+        .take(len)
+        .enumerate()
+        .filter(move |(_, row)| row.prompt_start && keep(row.exit_status))
+        .map(move |(local, _)| base + local as u64)
 }
 
 /// Build a read-only derived command block view for the nearest prompt at or
@@ -1400,6 +1483,24 @@ mod tests {
         assert_eq!(view.command_and_output.as_deref(), Some("ab\nout0"));
         assert_eq!(view.exit_status, Some(1));
         assert_eq!(view.state, CommandBlockState::Failed);
+        assert!(view.duration.is_some());
+    }
+
+    #[test]
+    fn wrapped_command_text_distinguishes_spaces_from_wide_glyph_padding() {
+        for command in ["echo hello", "echo\u{754c}"] {
+            let mut term = TestTerm::new(7, 4, 100, 16, 8);
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+            term.process(command.as_bytes());
+            term.process(b"\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+            for archived in [false, true] {
+                if archived {
+                    term.process(b"\x1b]133;A\x07$ next");
+                }
+                let document = command_block_document(&term.active, &term.metadata.command_metas);
+                assert_eq!(document.blocks[0].command.as_ref().unwrap().text, command);
+            }
+        }
     }
 
     #[test]
@@ -1491,7 +1592,7 @@ mod tests {
         let mut term = TestTerm::new(20, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07prompt: \x1b]133;B\x07abcdef");
 
-        term.resize(8, 6);
+        term.resize(7, 6);
         let document = command_block_document(&term.active, &term.metadata.command_metas);
 
         assert_eq!(document.blocks.len(), 1);
@@ -1521,6 +1622,10 @@ mod tests {
             Some("abcdef")
         );
         assert_eq!(document.blocks[0].output.as_deref(), Some("output"));
+        assert_eq!(
+            document.blocks[0].command_and_output.as_deref(),
+            Some("abcdefoutput")
+        );
     }
 
     #[test]

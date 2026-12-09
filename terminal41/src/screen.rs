@@ -37,6 +37,7 @@ pub(crate) struct ResizeScreenOutcome {
 pub struct CommandBlock {
     pub grid: Grid,
     pub images: BTreeMap<u64, PlacedImage>,
+    pub duration: Option<std::time::Duration>,
 }
 
 /// Snapshot of cursor position and active colors, used by DECSC/DECRC
@@ -461,6 +462,7 @@ pub(super) fn start_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
     selection: &mut Option<crate::selection::Selection>,
+    duration: Option<std::time::Duration>,
 ) {
     if page_memory_active(screen) {
         return;
@@ -511,6 +513,7 @@ pub(super) fn start_command_block(
     screen.scrollback_blocks.push(CommandBlock {
         grid: completed,
         images,
+        duration,
     });
     screen.completed_block_rows += completed_rows + 1;
     *screen.archived_kitty_anchors.get_mut() = None;
@@ -1003,6 +1006,8 @@ pub(super) fn deactivate_page_memory(
     }
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
     screen.offset = 0;
+    let limit = screen.grid.scrollback_limit;
+    crate::feature::apply_scrollback_limit(screen, viewport, limit);
 }
 
 pub(super) fn resize_page_memory(
@@ -2395,6 +2400,40 @@ mod integration_tests {
             assert_eq!(visible_row_text(&term, 5), "     ");
             term.process(b"\x1b[1V");
             assert_eq!(visible_row_text(&term, 0), "12345");
+        }
+    }
+
+    #[test]
+    fn applying_settings_keeps_live_pages_outside_the_scrollback_limit() {
+        let mut term = TestTerm::new(5, 6, 2, 16, 8);
+        term.process(b"12345\x1b[1UABCDE");
+        let config = config41::Config {
+            scrollback_lines: 2,
+            ..Default::default()
+        };
+        term.inner
+            .apply_settings(crate::settings::RuntimeSettings::from(&config));
+        assert_eq!(visible_row_text(&term, 0), "ABCDE");
+        term.process(b"\x1b[1V");
+        assert_eq!(visible_row_text(&term, 0), "12345");
+    }
+
+    #[test]
+    fn rendered_alternate_screen_links_follow_both_rows_after_scroll() {
+        let mut term = TestTerm::new(5, 2, 100, 16, 8);
+        term.process(b"\x1b[?1049hfirst\r\n\x1b]8;;https://one.example\x1b\\A\r\n\x1b]8;;https://two.example\x1b\\B");
+        for (row, url) in [(0, "https://one.example"), (1, "https://two.example")] {
+            assert_eq!(
+                crate::view::rendered_hyperlink_at(
+                    &term.active,
+                    &term.viewport,
+                    &term.hyperlinks,
+                    true,
+                    row,
+                    0
+                ),
+                Some(url)
+            );
         }
     }
 
