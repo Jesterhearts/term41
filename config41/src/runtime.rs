@@ -502,6 +502,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn reloads_config_after_an_intermediate_symlink_is_replaced() {
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "term41-config-link-switch-{}-{stamp}",
+            std::process::id()
+        ));
+        let base = root.join("config");
+        let external = root.join("external");
+        let path = base.join("config.toml");
+        std::fs::create_dir_all(&base).unwrap();
+        for (version, size) in [("old", 12), ("new", 22)] {
+            let dir = external.join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.toml"), format!("font_size = {size}")).unwrap();
+        }
+        std::os::unix::fs::symlink("old", external.join("current")).unwrap();
+        std::os::unix::fs::symlink(external.join("current/config.toml"), &path).unwrap();
+        let current = Mutex::new(None);
+        reload_from(&current, &path).unwrap();
+        assert_eq!(current.lock().as_ref().unwrap().font_size, 12.0);
+        std::thread::scope(|scope| {
+            let (sender, events) = mpsc::channel();
+            let sender = std::sync::Arc::new(sender);
+            let weak = std::sync::Arc::downgrade(&sender);
+            let mut watcher = watch_config_dir(&base, move |event| {
+                if let Some(sender) = weak.upgrade() {
+                    let _ = sender.send(event);
+                }
+            })
+            .unwrap();
+            let mut paths = WatchPaths::default();
+            paths.refresh(&mut watcher, &path, current.lock().as_ref());
+            let (changed, changes) = mpsc::channel();
+            scope.spawn(|| {
+                watch_config_events(watcher, events, &path, &current, paths, move || {
+                    let _ = changed.send(());
+                })
+            });
+            let replacement = external.join("replacement");
+            std::os::unix::fs::symlink("new", &replacement).unwrap();
+            std::fs::rename(replacement, external.join("current")).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 22.0);
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn reloads_when_the_external_target_of_a_dangling_config_link_is_created() {
         let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!(
