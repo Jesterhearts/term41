@@ -823,7 +823,7 @@ impl Parser {
                 let s = unsafe { std::str::from_utf8_unchecked(&buf) };
                 Some(RawAction::Print(SmolStr::new_inline(s)))
             }
-            0xA0..=0xBF | 0xC0..=0xC1 | 0xF5..=0xFF => Some(RawAction::Print8Bit(byte)),
+            0x80..=0xC1 | 0xF5..=0xFF => Some(RawAction::Print8Bit(byte)),
             0x7F => None,
             0xC2..=0xDF => {
                 if self.text_mode == TextMode::EightBit {
@@ -890,17 +890,11 @@ impl Parser {
     }
 
     fn next_utf8_fallback_byte(&mut self) -> Option<u8> {
-        if self.utf8_fallback_next == 0 {
-            return None;
-        }
-        while self.utf8_fallback_next < self.utf8_len {
+        if self.utf8_fallback_next != 0 && self.utf8_fallback_next < self.utf8_len {
             let byte = self.utf8_buf[self.utf8_fallback_next as usize];
             self.utf8_fallback_next += 1;
-            // A byte consumed as a UTF-8 continuation cannot start a C1
-            // sequence.
-            if byte >= 0xA0 {
-                return Some(byte);
-            }
+            // Buffered continuation bytes were text, even in C1 mode.
+            return Some(byte);
         }
         self.utf8_fallback_next = 0;
         None
@@ -1803,6 +1797,8 @@ mod tests {
     #[test]
     fn fallback_keeps_buffered_graphic_bytes_across_input_splits() {
         for (input, expected) in [
+            (b"\x80\x9b!".as_slice(), "\u{80}\u{9b}!"),
+            (b"\xe0\x80\x9f!", "\u{e0}\u{80}\u{9f}!"),
             (b"\xe9\xa0!".as_slice(), "\u{e9}\u{a0}!"),
             (b"\xed\xa0\xaf!", "\u{ed}\u{a0}\u{af}!"),
             ("\u{754c}!".as_bytes(), "\u{754c}!"),
@@ -1811,7 +1807,9 @@ mod tests {
                 let mut parser = Parser::new();
                 let mut text = String::new();
                 for chunk in [&input[..split], &input[split..]] {
-                    for action in parser.parse(chunk) {
+                    let mut actions = parser.parse(chunk);
+                    actions.set_accept_c1(false);
+                    for action in actions {
                         match action {
                             Action::Print8Bit(byte) => text.push(char::from(byte)),
                             Action::PrintAscii(bytes) => {
@@ -1826,6 +1824,19 @@ mod tests {
                 assert_eq!(text, expected, "split at {split}");
             }
         }
+    }
+
+    #[test]
+    fn c1_mode_keeps_standalone_controls_out_of_utf8_fallback() {
+        assert_eq!(
+            collect(b"\xe0\x80\x9f\x9b2C"),
+            [
+                Owned::Print8Bit(0xE0),
+                Owned::Print8Bit(0x80),
+                Owned::Print8Bit(0x9F),
+                Owned::Csi(vec![vec![2]], 'C'),
+            ]
+        );
     }
 
     #[test]

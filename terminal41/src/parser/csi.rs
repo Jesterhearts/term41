@@ -90,18 +90,13 @@ fn parse_status_line_plain_csi<'a>(
     params: BorrowedParams<'a>,
     action: char,
 ) -> ParsedCsiAction<'a> {
+    let count = first_group_param(&params, 1).max(1);
     match action {
         'm' => ParsedCsiAction::StatusLine(StatusLineCsiAction::SetGraphicsRendition { params }),
-        '@' => ParsedCsiAction::StatusLine(StatusLineCsiAction::InsertChars {
-            count: first_group_param(&params, 1),
-        }),
+        '@' => ParsedCsiAction::StatusLine(StatusLineCsiAction::InsertChars { count }),
         'A' | 'B' | 'd' => ParsedCsiAction::StatusLine(StatusLineCsiAction::HomeRow),
-        'C' => ParsedCsiAction::StatusLine(StatusLineCsiAction::CursorForward {
-            count: first_group_param(&params, 1),
-        }),
-        'D' => ParsedCsiAction::StatusLine(StatusLineCsiAction::CursorBackward {
-            count: first_group_param(&params, 1),
-        }),
+        'C' => ParsedCsiAction::StatusLine(StatusLineCsiAction::CursorForward { count }),
+        'D' => ParsedCsiAction::StatusLine(StatusLineCsiAction::CursorBackward { count }),
         'G' | '`' => ParsedCsiAction::StatusLine(StatusLineCsiAction::CursorHorizontalAbsolute {
             col: first_group_param(&params, 1),
         }),
@@ -112,15 +107,9 @@ fn parse_status_line_plain_csi<'a>(
         'K' => ParsedCsiAction::StatusLine(StatusLineCsiAction::EraseInLine {
             mode: first_group_param(&params, 0),
         }),
-        'P' => ParsedCsiAction::StatusLine(StatusLineCsiAction::DeleteChars {
-            count: first_group_param(&params, 1),
-        }),
-        'X' => ParsedCsiAction::StatusLine(StatusLineCsiAction::EraseChars {
-            count: first_group_param(&params, 1),
-        }),
-        'b' => ParsedCsiAction::StatusLine(StatusLineCsiAction::RepeatLastChar {
-            count: first_group_param(&params, 1),
-        }),
+        'P' => ParsedCsiAction::StatusLine(StatusLineCsiAction::DeleteChars { count }),
+        'X' => ParsedCsiAction::StatusLine(StatusLineCsiAction::EraseChars { count }),
+        'b' => ParsedCsiAction::StatusLine(StatusLineCsiAction::RepeatLastChar { count }),
         _ => ParsedCsiAction::Unsupported,
     }
 }

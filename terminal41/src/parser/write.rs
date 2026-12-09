@@ -665,12 +665,12 @@ fn put_8bit_byte_impl(
         let charset = screen.charset.gr_charset();
         charset::translate_gr_byte(byte, charset, screen.nrc_mode, screen.upss).unwrap_or_else(
             || {
-                let ch = char::from_u32(byte as u32).expect("0xA0..=0xFF is valid Unicode scalar");
+                let ch = char::from(byte);
                 SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
             },
         )
     } else {
-        let ch = char::from_u32(byte as u32).expect("0xA0..=0xFF is valid Unicode scalar");
+        let ch = char::from(byte);
         SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
     };
     put_char_impl(screen, viewport, target, ch, insert_mode, false);

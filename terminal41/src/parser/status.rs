@@ -166,6 +166,26 @@ mod tests {
     use crate::screen::ActiveDisplay;
 
     #[test]
+    fn status_line_counts_match_the_main_screen() {
+        use crate::test_support::TestTerm;
+
+        for command in ['@', 'C', 'D', 'P', 'X', 'b'] {
+            for count in ["", "0", "2"] {
+                let mut main = TestTerm::new_80x24();
+                let mut status = TestTerm::new_80x24();
+                status.process(b"\x1b[2$~\x1b[1$}");
+                let setup = if command == 'b' { "ab" } else { "abcd\x1b[2G" };
+                let data = format!("{setup}\x1b[{count}{command}");
+                main.process(data.as_bytes());
+                status.process(data.as_bytes());
+                let line = status.active.status_line.as_ref().unwrap();
+                assert_eq!(line.cursor.col, main.cursor_col(), "{data:?}");
+                assert_eq!(line.row.cells(), main.visible_row(0).cells(), "{data:?}");
+            }
+        }
+    }
+
+    #[test]
     fn csi_parse_uses_status_line_context_for_plain_actions() {
         let (mut screen, viewport) = setup();
         screen::set_status_display(
