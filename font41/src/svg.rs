@@ -75,16 +75,12 @@ fn parse_svg(raw: &[u8]) -> Option<usvg::Tree> {
     })?;
     let svg_bytes: &[u8] = decompressed.as_deref().unwrap_or(raw);
 
-    let opts = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            // Font SVGs are self-contained. Disallow external references and
-            // embedded image decoders, which have their own allocation rules.
-            resolve_string: Box::new(|_, _| None),
-            resolve_data: Box::new(|_, _, _| None),
-        },
-        ..usvg::Options::default()
-    };
-    usvg::Tree::from_data(svg_bytes, &opts).ok()
+    let mut resolvers = usvg::Resolvers::default();
+    // Font SVGs are self-contained. Disallow external references and
+    // embedded image decoders, which have their own allocation rules.
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
+    usvg::Tree::from_data(svg_bytes, &usvg::Options::default(), &resolvers).ok()
 }
 
 /// Returns the decompressed bytes when the input is gzip, `Some(None)` when
@@ -178,6 +174,18 @@ fn font_scale(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_svg_ignores_embedded_images() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <rect id="glyph1" width="8" height="8" fill="red"/>
+            <image id="embedded" width="8" height="8"
+                href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='8'%20height='8'%3E%3Crect%20width='8'%20height='8'/%3E%3C/svg%3E"/>
+        </svg>"#;
+        let tree = parse_svg(svg).unwrap();
+        assert!(tree.node_by_id("glyph1").is_some());
+        assert!(tree.node_by_id("embedded").is_none());
+    }
 
     #[test]
     fn supersampling_preserves_svg_layout_and_premultiplied_color() {

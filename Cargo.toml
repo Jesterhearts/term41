@@ -59,14 +59,14 @@ renderer-hw41        = { path = "renderer-hw41" }
 renderer-sw41        = { path = "renderer-sw41" }
 renderer41           = { path = "renderer41" }
 rusqlite             = { version = "0.43.0", features = ["bundled"] }
-serde                = { version = "1.0.229", features = ["derive"] }
+serde                = { version = "1.0.230", features = ["derive"] }
 shellhist41          = { path = "shellhist41" }
 smol_str             = { version = "0.3.7", features = ["serde"] }
 terminal41           = { path = "terminal41" }
 tether-map           = "0.2.1"
 tracing              = "0.1.44"
 triple_buffer        = "9.0.1"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 unicode-width        = "0.2.3"
 utils41              = { path = "utils41" }
 vte-mode41           = { path = "vte-mode41" }
@@ -92,8 +92,8 @@ dirs.workspace                 = true
 flate2.workspace               = true
 font41.workspace               = true
 fontdb                         = "0.24.0"
-getrandom                      = "0.4.3"
-harfrust                       = "0.16.1"
+getrandom                      = "0.4.4"
+harfrust                       = "0.16.2"
 history41.workspace            = true
 hooks41.workspace              = true
 image41.workspace              = true
@@ -111,7 +111,7 @@ renderer-sw41.workspace        = true
 renderer41.workspace           = true
 rfd                            = "0.18.0"
 serde.workspace                = true
-serde_json                     = "1.0.154"
+serde_json                     = "1.0.157"
 shellhist41.workspace          = true
 smol_str.workspace             = true
 tempfile                       = "3.27.0"
@@ -133,18 +133,19 @@ ico            = "0.6.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31.15", features = ["system"] }
-x11rb          = { version = "0.13.2", features = ["xkb"] }
+x11rb          = { version = "0.14.0", features = ["xkb"] }
 xkbcommon-dl   = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit    = { version = "0.2.2", default-features = false, features = ["NSResponder", "NSView", "NSWindow", "std"] }
-objc2-foundation = { version = "0.2.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "std"] }
+objc2            = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit    = { version = "0.3.2", default-features = false, features = ["NSResponder", "NSView", "NSWindow", "std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "std"] }
 
 [target."cfg(unix)".dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default              = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]

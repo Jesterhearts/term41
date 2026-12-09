@@ -148,8 +148,8 @@ fn macos_window_at(
     source: WindowId,
     point: PhysicalPosition<i32>,
 ) -> Option<WindowId> {
+    use objc2::MainThreadMarker;
     use objc2_app_kit::NSWindow;
-    use objc2_foundation::MainThreadMarker;
     use objc2_foundation::NSPoint;
     let mtm = MainThreadMarker::new()?;
     let source = windows.get(&source)?.window.as_ref()?;
@@ -168,15 +168,12 @@ fn macos_window_at(
     let local = NSPoint::new(bounds.origin.x + x, bounds.origin.y + y);
     // Both conversions use the view and its owning window on the main thread.
     // Zero asks AppKit to include windows from other apps in the hit test.
-    let target = unsafe {
-        let in_window = view.convertPoint_toView(local, None);
-        let screen = ns_window.convertPointToScreen(in_window);
-        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen, 0, mtm)
-    };
+    let in_window = view.convertPoint_toView(local, None);
+    let screen = ns_window.convertPointToScreen(in_window);
+    let target = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen, 0, mtm);
     windows.iter().find_map(|(&id, host)| {
         let ns_window = macos_view(host.window.as_ref()?)?.window()?;
-        // The live window keeps the native number valid for this comparison.
-        (unsafe { ns_window.windowNumber() } == target).then_some(id)
+        (ns_window.windowNumber() == target).then_some(id)
     })
 }
 

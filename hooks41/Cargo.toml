@@ -4,7 +4,7 @@ version = "0.2.2"
 edition = "2024"
 
 [dependencies]
-getrandom     = "0.4.3"
+getrandom     = "0.4.4"
 log.workspace = true
 sysinfo       = { version = "0.40.5", default-features = false, features = ["system"] }
 

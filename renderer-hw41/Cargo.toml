@@ -21,7 +21,7 @@ smol_str.workspace      = true
 terminal41.workspace    = true
 tracing.workspace       = true
 unicode-width.workspace = true
-wgpu                    = { version = "30.0.2", default-features = false, features = ["gles", "serde", "wgsl"] }
+wgpu                    = { version = "31.0.1", default-features = false, features = ["gles", "serde", "wgsl"] }
 winit.workspace         = true
 
 [features]
