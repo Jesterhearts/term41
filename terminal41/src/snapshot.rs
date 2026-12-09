@@ -1095,6 +1095,19 @@ mod tests {
                 let snap = snapshot_terminal(&mut term.inner);
                 assert_eq!(snapshot_row_text(&snap.rows[0]).trim_end(), text);
                 assert_eq!(snap.cursor, Some((0, 1)));
+                let selected = crate::selection::start_rendered_selection(
+                    &term.active,
+                    &term.viewport,
+                    alternate,
+                    0,
+                    0,
+                    crate::selection::SelectionMode::Exact,
+                )
+                .unwrap();
+                assert_eq!(
+                    crate::selection::selection_text(Some(&selected), &term.active).as_deref(),
+                    Some(text)
+                );
             }
         }
     }

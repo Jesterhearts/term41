@@ -35,7 +35,7 @@ pub fn rendered_screen_row_at_viewport_row(
     if viewport_row >= viewport.rows {
         return None;
     }
-    if on_alt_screen || screen.offset != 0 {
+    if on_alt_screen || screen.offset != 0 || screen::page_memory_active(screen) {
         return Some(viewport_row);
     }
 
@@ -59,7 +59,7 @@ pub fn active_screen_row_at_viewport_row(
 ) -> Option<u32> {
     let screen_row =
         rendered_screen_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
-    if on_alt_screen || screen.scrollback_blocks.is_empty() {
+    if on_alt_screen || screen.scrollback_blocks.is_empty() || screen::page_memory_active(screen) {
         return Some(screen_row);
     }
 

@@ -15,6 +15,10 @@ fn rendered_view_top(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
+    if screen::page_memory_active(screen) {
+        let page = screen::screen_viewport(screen, viewport);
+        return (screen::completed_block_rendered_rows_len(screen) as usize + page.top) as u32;
+    }
     let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport) as u32;
     let visible_rows = rendered_len.min(viewport.rows).max(1);
     let row_offset = viewport.rows.saturating_sub(visible_rows);
