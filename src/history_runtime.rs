@@ -95,7 +95,7 @@ impl HistoryWriter {
 
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
-        self.closing.store(true, Ordering::Relaxed);
+        self.closing.store(true, Ordering::Release);
         self.tx.take();
         if let Some(handle) = self.join_handle.take()
             && let Err(error) = handle.join()
@@ -148,6 +148,7 @@ fn run_history_jobs(
     let mut store: Option<HistoryStore> = None;
     let mut failure = None;
     let mut retry_at = Instant::now();
+    let mut attempted_final_open = false;
     let mut external_version = None;
     let mut refresh_at = Instant::now();
     loop {
@@ -173,19 +174,26 @@ fn run_history_jobs(
             job
         };
         while store.is_none() {
+            let shutting_down = closing.load(Ordering::Acquire);
             if let Some(error) = &failure {
                 let now = Instant::now();
                 if matches!(error, HistoryError::UnsupportedSchema(_))
-                    || closing.load(Ordering::Relaxed)
-                    || now >= job.open_deadline
+                    || attempted_final_open
+                    || (!shutting_down && now >= job.open_deadline)
                 {
                     break;
                 }
-                if now < retry_at {
-                    thread::sleep(retry_at.min(job.open_deadline) - now);
+                let wake_at = if shutting_down {
+                    retry_at
+                } else {
+                    retry_at.min(job.open_deadline)
+                };
+                if now < wake_at {
+                    thread::sleep(wake_at - now);
                     continue;
                 }
             }
+            attempted_final_open = shutting_down;
             match open(path) {
                 Ok(opened) => {
                     external_version = history41::external_data_version(&opened).ok();
@@ -240,6 +248,62 @@ fn global_retention_limit(max_entries_per_cwd: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_reopens_history_before_draining_accepted_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (failed, failure) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
+        let worker_path = path.clone();
+        let join_handle = thread::spawn(move || {
+            let mut first = true;
+            run_history_jobs(
+                &worker_path,
+                rx,
+                |path| {
+                    if std::mem::take(&mut first) {
+                        failed.send(()).unwrap();
+                        resumed.recv().unwrap();
+                        return Err(HistoryError::Io(std::io::ErrorKind::WouldBlock.into()));
+                    }
+                    history41::open_recovering(path)
+                },
+                Duration::ZERO,
+                &worker_closing,
+                || {},
+            );
+        });
+        let mut writer = HistoryWriter {
+            tx: Some(tx),
+            join_handle: Some(join_handle),
+            dropped_writes: 0,
+            closing: closing.clone(),
+        };
+        for command in ["first", "second"] {
+            writer.enqueue(store_request(
+                command.into(),
+                dir.path().into(),
+                &CommandEditorConfig::default(),
+            ));
+        }
+        failure.recv_timeout(Duration::from_secs(5)).unwrap();
+        closing.store(true, Ordering::Release);
+        resume.send(()).unwrap();
+        drop(writer);
+        let history = history41::open_recovering(&path).unwrap();
+        let entries = history41::all_commands(&history).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "first"]
+        );
+    }
 
     #[test]
     fn an_external_history_mutation_notifies_an_idle_worker() {
