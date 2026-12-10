@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use crate::ColorPalette;
 use crate::CursorStyle;
 use crate::DecColorState;
 use crate::MouseEncoding;
@@ -26,6 +27,7 @@ pub(super) fn apply_private_mode(
     saved_alt_cursor_style: &mut Option<CursorStyle>,
     cursor_style: &mut CursorStyle,
     dec_color: &mut DecColorState,
+    palette: &ColorPalette,
     mode: mode::PrivateMode,
     enable: bool,
     view_hidden: bool,
@@ -105,6 +107,7 @@ pub(super) fn apply_private_mode(
             on_alt_screen,
             saved_alt_cursor_style,
             cursor_style,
+            palette,
         );
         for screen in [&mut *screen, &mut *stash] {
             sync_screen_erase_defaults(screen, dec_color);
@@ -121,9 +124,18 @@ fn apply_screen_private_mode(
     on_alt_screen: &mut bool,
     saved_alt_cursor_style: &mut Option<CursorStyle>,
     cursor_style: &mut CursorStyle,
+    palette: &ColorPalette,
 ) {
     if mode != mode::PrivateMode::AltScreenSave {
-        screen::set_private_mode(mode, enable, screen, stash, viewport, on_alt_screen);
+        screen::set_private_mode(
+            mode,
+            enable,
+            screen,
+            stash,
+            viewport,
+            on_alt_screen,
+            palette,
+        );
         return;
     }
 
@@ -133,7 +145,15 @@ fn apply_screen_private_mode(
     let saved = (!enable && *on_alt_screen)
         .then(|| saved_alt_cursor_style.take())
         .flatten();
-    screen::set_private_mode(mode, enable, screen, stash, viewport, on_alt_screen);
+    screen::set_private_mode(
+        mode,
+        enable,
+        screen,
+        stash,
+        viewport,
+        on_alt_screen,
+        palette,
+    );
     if let Some(style) = saved {
         *cursor_style = style;
     }

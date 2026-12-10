@@ -47,7 +47,8 @@ impl ConformanceLevel {
     }
 }
 
-/// Whether terminal-generated C1 controls are emitted in 7-bit or 8-bit form.
+/// The 7-bit or 8-bit format for terminal-generated C1 controls.
+/// The terminal also uses this mode to decide whether to accept raw C1 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum C1Mode {
     /// Emit C1 controls as ESC-prefixed 7-bit sequences.

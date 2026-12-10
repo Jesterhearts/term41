@@ -236,6 +236,28 @@ pub(crate) fn translated_codepoint(
     None
 }
 
+pub(super) fn translated_fill_codepoint(
+    screen: &Screen,
+    ch: char,
+) -> Option<SmolStr> {
+    let byte = ch as u8;
+    if byte < 0x80 {
+        charset::translate_ascii_byte(
+            byte,
+            screen.charset.gl_charset(),
+            screen.nrc_mode,
+            screen.upss,
+        )
+    } else {
+        charset::translate_gr_byte(
+            byte,
+            screen.charset.gr_charset(),
+            screen.nrc_mode,
+            screen.upss,
+        )
+    }
+}
+
 #[inline(always)]
 pub(crate) fn put_printable_with_scrollback_policy_and_emoji_compat(
     screen: &mut Screen,
@@ -871,6 +893,9 @@ fn write_ascii_chunk(
     for (cell, &b) in row.cells[col..col + chunk.len()].iter_mut().zip(chunk) {
         *cell = ascii_cell(b);
     }
+    for (printed, &byte) in row.printed_spaces[col..end].iter_mut().zip(chunk) {
+        *printed = byte == b' ';
+    }
     fill_row_style(row, col, chunk.len(), style);
 }
 
@@ -907,6 +932,8 @@ fn clear_overlapping_cells(
     let last_end = last + cell_width_at(&row.cells, last);
     row.cells[first..start].fill_with(blank_cell);
     row.cells[end..last_end].fill_with(blank_cell);
+    row.printed_spaces[first..start].fill(false);
+    row.printed_spaces[end..last_end].fill(false);
 }
 
 #[inline(always)]
@@ -963,6 +990,8 @@ fn write_styled_glyph(
         clear_overlapping_cells(row, col, col + width);
     }
     row.cells[col] = s.clone();
+    row.printed_spaces[col..col + width].fill(false);
+    row.printed_spaces[col] = s == " ";
     row.may_have_kitty_placeholder |= s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
     if width > 1 {
         row.cells[col + 1..col + width].fill(continuation_cell());
@@ -1485,8 +1514,12 @@ fn soft_wrap(
         return;
     }
     let r = screen::active_row_index(screen, viewport);
-    screen.grid.rows[r].wrapped = true;
-    screen.grid.rows[r].wrap_end = wrap_end;
+    let row = &mut screen.grid.rows[r];
+    row.wrapped = true;
+    row.wrap_end = wrap_end.or_else(|| {
+        (row.line_attr != crate::screen::row::LineAttr::Normal)
+            .then(|| row.line_attr.display_cols(viewport.cols) as usize)
+    });
     if screen.cursor.row == screen.scroll_bottom {
         if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
             screen::scroll_full_viewport_up(screen, viewport, 1);

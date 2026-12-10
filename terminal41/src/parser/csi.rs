@@ -881,8 +881,13 @@ fn apply_main_csi(
                 .filter(|&bottom| bottom != 0)
                 .map_or(viewport.rows, u32::from)
                 - 1;
-            screen.scroll_top = top.min(viewport.rows - 1);
-            screen.scroll_bottom = bottom.min(viewport.rows - 1).max(screen.scroll_top);
+            let bottom = bottom.min(viewport.rows - 1);
+            if top >= bottom {
+                return;
+            }
+            screen.scroll_top = top;
+            screen.scroll_bottom = bottom;
+            screen.last_char = None;
             screen.cursor.row = if screen.origin_mode {
                 screen.scroll_top
             } else {
@@ -911,7 +916,7 @@ fn apply_main_csi(
             screen::save_cursor_slot(screen);
         }
         MainCsiAction::RestoreCursor => {
-            screen::restore_cursor_slot(screen, &viewport);
+            screen::restore_cursor_slot(screen, &viewport, palette);
             sync_screen_erase_defaults(screen, dec_color);
         }
         MainCsiAction::NextPage { count } => {
@@ -1006,7 +1011,6 @@ fn cancels_pending_wrap(action: &ParsedCsiAction<'_>) -> bool {
                 | MainCsiAction::DeleteChars { .. }
                 | MainCsiAction::InsertChars { .. }
                 | MainCsiAction::EraseChars { .. }
-                | MainCsiAction::SetScrollRegion { .. }
                 | MainCsiAction::SetLeftRightMargins { .. }
                 | MainCsiAction::CursorForwardTabulation { .. }
                 | MainCsiAction::CursorBackwardTabulation { .. }
@@ -1194,6 +1198,7 @@ pub(crate) fn csi_apply(
                         saved_alt_cursor_style,
                         cursor_style,
                         dec_color,
+                        palette,
                         mode,
                         enable,
                         view_hidden,
@@ -1371,7 +1376,28 @@ pub(crate) fn csi_apply(
         | ParsedCsiAction::CopyRect { ref params }
         | ParsedCsiAction::ChangeRectAttrs { ref params }
         | ParsedCsiAction::ReverseRectAttrs { ref params } => {
-            let view = screen::screen_viewport(screen, viewport);
+            let p: Vec<u16> = params
+                .iter()
+                .map(|group| group.first().copied().unwrap_or(0))
+                .collect();
+            let copy_destination = if matches!(action, ParsedCsiAction::CopyRect { .. }) {
+                let source_page = p.get(4).copied().unwrap_or(1);
+                let destination_page = p.get(7).copied().unwrap_or(1);
+                if source_page > 1 || destination_page > 1 {
+                    screen::ensure_page_memory(screen, viewport);
+                }
+                Some((source_page, destination_page))
+            } else {
+                None
+            };
+            let active_page = screen
+                .page_memory
+                .as_ref()
+                .map_or(1, |page| page.active_page as u16 + 1);
+            let source_page = copy_destination.map_or(active_page, |(source, _)| source);
+            let Some(view) = screen::page_viewport(screen, viewport, source_page) else {
+                return;
+            };
             let rows = view.rows;
             let cols = view.cols;
             let (row_origin, col_origin) = if screen.origin_mode {
@@ -1379,23 +1405,22 @@ pub(crate) fn csi_apply(
             } else {
                 (0, 0)
             };
-            let coordinate = |value: Option<&u16>, default, origin| {
-                u32::from(value.copied().unwrap_or(default).max(1)) - 1 + origin
+            let coordinate = |value: Option<&u16>, default: u32, origin: u32, limit: u32| {
+                let value = value.copied().filter(|&value| value != 0).map(u32::from);
+                (value.unwrap_or(default) - 1 + origin).min(limit - 1)
             };
-            let last_row = |value| coordinate(value, rows as u16, row_origin).min(rows - 1);
-            let last_col = |value| coordinate(value, cols as u16, col_origin).min(cols - 1);
-            let p: Vec<u16> = params
-                .iter()
-                .filter_map(|group| group.first().copied())
-                .collect();
+            let first_row = |value| coordinate(value, 1, row_origin, rows);
+            let first_col = |value| coordinate(value, 1, col_origin, cols);
+            let last_row = |value| coordinate(value, rows, row_origin, rows);
+            let last_col = |value| coordinate(value, cols, col_origin, cols);
 
             if matches!(
                 action,
                 ParsedCsiAction::ChangeRectAttrs { .. } | ParsedCsiAction::ReverseRectAttrs { .. }
             ) && screen.attr_change_extent == grid::AttrChangeExtent::Stream
             {
-                let start_row = coordinate(p.first(), 1, row_origin);
-                let start_col = coordinate(p.get(1), 1, col_origin);
+                let start_row = first_row(p.first());
+                let start_col = first_col(p.get(1));
                 let end_row = last_row(p.get(2));
                 let end_col = last_col(p.get(3));
                 if start_row > end_row || (start_row == end_row && start_col > end_col) {
@@ -1436,8 +1461,8 @@ pub(crate) fn csi_apply(
             } else {
                 (0, p.as_slice())
             };
-            let rect_top = coordinate(coords.first(), 1, row_origin);
-            let rect_left = coordinate(coords.get(1), 1, col_origin);
+            let rect_top = first_row(coords.first());
+            let rect_left = first_col(coords.get(1));
             let rect_bottom = last_row(coords.get(2));
             let rect_right = last_col(coords.get(3));
 
@@ -1473,7 +1498,8 @@ pub(crate) fn csi_apply(
                     let valid = (32..=126).contains(&ch_code) || (160..=255).contains(&ch_code);
                     if valid && let Some(ch) = char::from_u32(ch_code) {
                         let mut buf = [0u8; 4];
-                        let s = SmolStr::new(ch.encode_utf8(&mut buf) as &str);
+                        let s = super::write::translated_fill_codepoint(screen, ch)
+                            .unwrap_or_else(|| SmolStr::new(ch.encode_utf8(&mut buf) as &str));
                         grid::fill_rect(
                             &mut screen.grid,
                             &view,
@@ -1493,22 +1519,15 @@ pub(crate) fn csi_apply(
                     }
                 }
                 ParsedCsiAction::CopyRect { .. } => {
-                    let src_page = p.get(4).copied().unwrap_or(1);
-                    let dst_top = coordinate(p.get(5), 1, row_origin);
-                    let dst_left = coordinate(p.get(6), 1, col_origin);
-                    let dst_page = p.get(7).copied().unwrap_or(1);
-                    if src_page > 1 || dst_page > 1 {
-                        screen::ensure_page_memory(screen, viewport);
-                    }
-                    let Some(src_view) = screen::page_viewport(screen, viewport, src_page) else {
-                        return;
-                    };
+                    let (_, dst_page) = copy_destination.expect("copy specifies page operands");
                     let Some(dst_view) = screen::page_viewport(screen, viewport, dst_page) else {
                         return;
                     };
+                    let dst_top = coordinate(p.get(5), 1, row_origin, dst_view.rows);
+                    let dst_left = coordinate(p.get(6), 1, col_origin, dst_view.cols);
                     grid::copy_rect(
                         &mut screen.grid,
-                        &src_view,
+                        &view,
                         rect_top,
                         rect_left,
                         rect_bottom,

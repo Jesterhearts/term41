@@ -10,6 +10,7 @@ use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 
+use crate::ColorPalette;
 use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
@@ -52,6 +53,7 @@ pub struct SavedCursor {
     pub underline_color: Option<Srgb<u8>>,
     pub(crate) underline_index: ColorSource,
     pub origin_mode: bool,
+    pub autowrap: bool,
     pub charset: CharsetState,
 }
 
@@ -524,7 +526,6 @@ pub(super) fn start_command_block(
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
     screen.cursor.col = 0;
-    screen.offset = 0;
     true
 }
 
@@ -756,6 +757,52 @@ pub(super) fn rendered_scrollback_len(
     viewport: &Viewport,
 ) -> u32 {
     rendered_rows_len_for_viewport(screen, viewport).saturating_sub(viewport.rows as usize) as u32
+}
+
+pub(crate) struct ReadingPosition {
+    top: u32,
+    archived_rows: u64,
+    active_rows_popped: usize,
+}
+
+pub(crate) fn reading_position(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> Option<ReadingPosition> {
+    if screen.offset == 0 {
+        return None;
+    }
+    Some(ReadingPosition {
+        top: rendered_scrollback_len(screen, viewport).saturating_sub(screen.offset),
+        archived_rows: screen.rendered_row_base,
+        active_rows_popped: screen.grid.total_popped,
+    })
+}
+
+pub(crate) fn restore_reading_position(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    position: Option<ReadingPosition>,
+) -> bool {
+    let Some(position) = position.filter(|_| screen.offset != 0) else {
+        return false;
+    };
+    let archived_evictions = screen
+        .rendered_row_base
+        .saturating_sub(position.archived_rows);
+    let mut top = position.top.saturating_sub(archived_evictions as u32);
+    let active_start = screen.completed_block_rows as u32;
+    if top >= active_start {
+        let active_evictions = screen
+            .grid
+            .total_popped
+            .saturating_sub(position.active_rows_popped);
+        top = active_start + (top - active_start).saturating_sub(active_evictions as u32);
+    }
+    let offset = rendered_scrollback_len(screen, viewport).saturating_sub(top);
+    let changed = screen.offset != offset;
+    screen.offset = offset;
+    changed
 }
 
 fn active_block_has_pty_backed_content(screen: &Screen) -> bool {
@@ -1105,7 +1152,7 @@ pub(super) fn page_viewport(
     let page_index = page_number - 1;
     let page_start = *page.page_starts.get(page_index)?;
     Some(Viewport {
-        rows: viewport.rows.min(page.lines_per_page),
+        rows: page.lines_per_page,
         cols: viewport.cols,
         top: page_start,
     })
@@ -1191,16 +1238,17 @@ pub(super) fn save_cursor_slot(screen: &mut Screen) {
         underline_color: screen.underline_color,
         underline_index: screen.underline_index,
         origin_mode: screen.origin_mode,
+        autowrap: screen.autowrap,
         charset: screen.charset,
     });
 }
 
 /// Restore the active screen's cursor and colors from its DECSC slot
-/// (ESC 8 / `?1048l`). If the slot is empty the cursor homes to (0, 0)
-/// without touching colors - DEC-terminal behavior for an un-saved state.
+/// (ESC 8 / `?1048l`). An empty slot restores the default cursor state.
 pub(super) fn restore_cursor_slot(
     screen: &mut Screen,
     viewport: &Viewport,
+    palette: &ColorPalette,
 ) {
     match screen.saved_cursor {
         Some(saved) => {
@@ -1218,11 +1266,20 @@ pub(super) fn restore_cursor_slot(
             screen.underline_color = saved.underline_color;
             screen.underline_index = saved.underline_index;
             screen.origin_mode = saved.origin_mode;
+            screen.autowrap = saved.autowrap;
             screen.charset = saved.charset;
         }
         None => {
-            screen.cursor.row = 0;
-            screen.cursor.col = 0;
+            screen.cursor = Cursor::default();
+            screen.origin_mode = false;
+            screen.fg = palette.fg;
+            screen.fg_index = ColorSource::Default;
+            screen.bg = palette.bg;
+            screen.bg_index = ColorSource::Default;
+            screen.attrs = CellAttrs::default();
+            screen.underline_color = None;
+            screen.underline_index = ColorSource::Direct;
+            screen.charset = CharsetState::new();
         }
     }
 }
@@ -1337,6 +1394,7 @@ pub(super) fn set_private_mode(
     stash: &mut Screen,
     viewport: &mut Viewport,
     on_alt: &mut bool,
+    palette: &ColorPalette,
 ) {
     match mode {
         mode::PrivateMode::Decckm => active.app_cursor_keys = enable,
@@ -1370,7 +1428,7 @@ pub(super) fn set_private_mode(
             if enable {
                 save_cursor_slot(active);
             } else {
-                restore_cursor_slot(active, viewport);
+                restore_cursor_slot(active, viewport, palette);
             }
         }
         mode::PrivateMode::AltScreenSave => {
@@ -1389,7 +1447,7 @@ pub(super) fn set_private_mode(
                     clear_visible(active, viewport);
                 }
                 switch_screen(false, active, stash, viewport, on_alt);
-                restore_cursor_slot(active, viewport);
+                restore_cursor_slot(active, viewport, palette);
             }
         }
         _ => {}
@@ -1600,7 +1658,7 @@ fn insertion_column(
     row: Option<&Row>,
 ) -> u32 {
     // A full row can retain its insertion point in pending-wrap state.
-    if col == cols && row.is_some_and(|row| row.content_len() >= cols) {
+    if col == cols && row.is_some_and(|row| row.printed_len() >= cols as usize) {
         col
     } else {
         col.min(cols.saturating_sub(1))
@@ -1672,6 +1730,119 @@ mod integration_tests {
         assert_eq!(term.cursor(), (0, 7));
         term.process(b"h");
         assert!(visible_row_text(&term, 0).starts_with("abcdefgh"));
+    }
+
+    #[test]
+    fn narrowing_distinguishes_a_printed_space_from_unused_cells() {
+        let mut term = TestTerm::new(8, 3, 10, 16, 8);
+        term.process(b"abc ");
+        term.resize(4, 3);
+        term.process(b"X");
+        assert_eq!(term.row_text(0), "abc ");
+        assert_eq!(term.cell_char(1, 0), 'X');
+
+        let mut term = TestTerm::new(8, 3, 10, 16, 8);
+        term.process(b"abc\x1b[1;5H");
+        term.resize(4, 3);
+        term.process(b"X");
+        assert_eq!(term.row_text(0), "abcX");
+    }
+
+    #[test]
+    fn reading_position_survives_output_and_command_archival() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        let viewport_top = |term: &TestTerm| {
+            crate::lifecycle_ops::rendered_view_top(&term.active, &term.viewport, 3)
+        };
+        term.set_viewport_offset(1);
+        let reading_top = viewport_top(&term);
+        term.process(b"\r\nsix");
+        assert_eq!(viewport_top(&term), reading_top);
+        term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ ");
+        assert_eq!(viewport_top(&term), reading_top);
+        assert_eq!(term.active.scrollback_blocks.len(), 1);
+
+        term.set_viewport_offset(0);
+        let live_top = viewport_top(&term);
+        term.process(b"\r\nnew line");
+        assert!(viewport_top(&term) > live_top);
+        assert_eq!(term.active.offset, 0);
+    }
+
+    #[test]
+    fn double_width_discards_hidden_cells_and_reflows_only_printed_text() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"abcd\x1b[1mefgh\x1b#6\x1b#5");
+        assert_eq!(term.row_text(0), "abcd    ");
+        assert!(
+            term.visible_row(0).attributes()[4..]
+                .iter()
+                .all(CellAttrs::is_empty)
+        );
+
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b#6ABC DEF");
+        assert_eq!(term.visible_row(0).wrap_end, Some(4));
+        let selection =
+            start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
+        let selection = extend_selection(&selection, &term.active, &term.viewport, 2, 1);
+        assert_eq!(
+            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            Some("ABC DEF")
+        );
+        term.resize(10, 4);
+        assert_eq!(&term.row_text(0)[..5], "ABC D");
+        assert!(term.row_text(1).starts_with("EF"));
+    }
+
+    #[test]
+    fn rectangle_coordinates_default_clip_and_address_the_active_page() {
+        let mut term = TestTerm::new(3, 3, 10, 16, 8);
+        term.process(b"\x1b[88;1;1;3;3$x\x1b[2;2;0;0$z\x1b[99;99;99;99$z");
+        assert_eq!(term.row_text(0), "XXX");
+        assert_eq!(term.row_text(1), "X  ");
+        assert_eq!(term.row_text(2), "X  ");
+        term.process(b"\x1b[89;99;99;99;99$x\x1b[2;2;;;1$r");
+        assert_eq!(term.row_text(2), "X Y");
+        assert!(term.visible_row(2).attrs[2].contains(CellAttrs::BOLD));
+
+        let mut term = TestTerm::new(5, 36, 10, 16, 8);
+        term.allow_host_resize();
+        term.process(b"\x1b[2 P\x1b[72t\x1b[88;37;1;37;1$x");
+        assert_eq!(term.cell_char(35, 0), ' ');
+        term.process(b"\x1b[36;1H\n");
+        assert_eq!(term.cell_char(35, 0), 'X');
+        assert!(term.effects.resize_request.is_none());
+    }
+
+    #[test]
+    fn invalid_vertical_margins_preserve_the_region_and_pending_wrap() {
+        let mut term = TestTerm::new(4, 5, 10, 16, 8);
+        term.process(b"\x1b[2;4r\x1b[2;1Habcd\x1b[3;3r\x1b[4;2r");
+        assert_eq!(term.scroll_region(), (1, 3));
+        assert_eq!(term.cursor(), (1, 4));
+        term.process(b"X");
+        assert_eq!(term.cell_char(2, 0), 'X');
+    }
+
+    #[test]
+    fn cursor_restore_and_rectangle_fill_obey_the_active_modes() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process(b"\x1b7\x1b[?7l\x1b8ABCDE");
+        assert_eq!(term.row_text(0), "ABCD");
+        assert_eq!(term.cell_char(1, 0), 'E');
+
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process(b"\x1b(0q\x1b[113;1;2;1;2$x");
+        assert_eq!(term.cell_char(0, 0), '\u{2500}');
+        assert_eq!(term.cell_char(0, 1), '\u{2500}');
+        assert_eq!(term.cursor(), (0, 1));
+        term.process(b"\x1b[2;4r\x1b[?6h\x1b[1;41m\x1b8q");
+        assert!(!term.active.origin_mode);
+        assert_eq!(term.cell_char(0, 0), 'q');
+        assert!(term.visible_row(0).attrs[0].is_empty());
+        assert_eq!(term.visible_row(0).bg[0], term.palette.bg);
     }
 
     #[test]

@@ -193,6 +193,15 @@ pub(crate) fn apply(
     }
     let was_on_alt_screen = terminal.on_alt_screen;
     let old_cols = terminal.viewport.cols;
+    let reading_position = (!may_resize
+        && !was_on_alt_screen
+        && !matches!(
+            action,
+            dispatch::TerminalAction::Apc(_)
+                | dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_))
+        ))
+    .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
+    .flatten();
     if !matches!(action, dispatch::TerminalAction::Basic(_)) {
         terminal.active.grapheme_continuation = false;
     }
@@ -257,6 +266,15 @@ pub(crate) fn apply(
         }
     };
     let terminal = access.terminal();
+    if !terminal.on_alt_screen
+        && screen::restore_reading_position(
+            &mut terminal.active,
+            &terminal.viewport,
+            reading_position,
+        )
+    {
+        terminal.snapshot.mark_all();
+    }
     if may_resize || may_archive {
         // Resize rebases its own row removals; archival starts a new grid.
         *popped_before = crate::processing::popped_rows(terminal);
@@ -304,7 +322,12 @@ pub(crate) fn apply_repeat_slice(
         &dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action.clone())),
         before,
     );
+    let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     crate::parser::csi_apply(crate::control::ControlState::new(terminal), action, effects);
+    if screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position)
+    {
+        terminal.snapshot.mark_all();
+    }
     snapshot_dirty::mark_snapshot_dirty_after(terminal, before, scope);
 }
 

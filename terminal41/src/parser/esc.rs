@@ -256,6 +256,17 @@ fn apply_esc_line_attr(
         grid::sized::erase_intersecting(&mut screen.grid, abs_row, 0..usize::MAX, false);
     }
     if let Some(row) = screen.grid.rows.get_mut(abs_row) {
+        if row.line_attr == LineAttr::Normal && line_attr != LineAttr::Normal {
+            let end = line_attr.display_cols(viewport.cols) as usize;
+            row.clear_range_styled(
+                end..row.len() as usize,
+                screen.grid.default_fg,
+                screen.grid.default_fg_source,
+                screen.grid.default_bg,
+                screen.grid.default_bg_source,
+            );
+            row.wrap_end = row.wrapped.then_some(row.wrap_end.unwrap_or(end).min(end));
+        }
         row.line_attr = line_attr;
         clamp_cursor_to_row_width(screen, viewport);
     }
@@ -403,15 +414,11 @@ pub(crate) fn esc_apply(
         }
         ParsedEscAction::HardReset => unreachable!("reset handled by control state"),
         ParsedEscAction::SaveCursor => {
-            clamp_cursor_to_row_width(screen, viewport);
-            let screen_view = screen::screen_viewport(screen, viewport);
             screen::save_cursor_slot(screen);
-            clamp_cursor_to_row_width(screen, &screen_view);
         }
         ParsedEscAction::RestoreCursor => {
-            clamp_cursor_to_row_width(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
-            screen::restore_cursor_slot(screen, &screen_view);
+            screen::restore_cursor_slot(screen, &screen_view, palette);
             crate::parser::sync_screen_erase_defaults(screen, dec_color);
         }
         ParsedEscAction::Index => {

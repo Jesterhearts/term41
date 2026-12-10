@@ -62,6 +62,8 @@ impl LineAttr {
 pub struct Row {
     /// Grapheme cluster stored in each cell.
     pub(crate) cells: Vec<SmolStr>,
+    /// Spaces written by the application, as distinct from unused cells.
+    pub(crate) printed_spaces: Vec<bool>,
     /// Per-cell foreground colors.
     pub(crate) fg: Vec<Srgb<u8>>,
     /// Color source for each foreground.
@@ -241,6 +243,7 @@ impl Row {
         let n = cols as usize;
         Self {
             cells: vec![blank_cell(); n],
+            printed_spaces: vec![false; n],
             fg: vec![fg; n],
             fg_index: vec![fg_source; n],
             bg: vec![bg; n],
@@ -296,7 +299,7 @@ impl Row {
     }
 
     pub(crate) fn reflow_len(&self) -> usize {
-        let content = self.content_len() as usize;
+        let content = self.printed_len();
         if self.wrapped {
             return content;
         }
@@ -310,6 +313,17 @@ impl Row {
                     || self.links[col].is_some()
             })
             .map_or(content, |col| col + 1)
+    }
+
+    pub(crate) fn printed_len(&self) -> usize {
+        let content = self.content_len() as usize;
+        if self.wrapped {
+            return content;
+        }
+        self.printed_spaces[content..]
+            .iter()
+            .rposition(|&printed| printed)
+            .map_or(content, |col| content + col + 1)
     }
 
     pub(crate) fn append_text(
@@ -358,6 +372,7 @@ impl Row {
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.resize(new_len, blank_cell());
+        self.printed_spaces.resize(new_len, false);
         self.fg.resize(new_len, fg);
         self.fg_index.resize(new_len, fg_source);
         self.bg.resize(new_len, bg);
@@ -375,6 +390,7 @@ impl Row {
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.truncate(new_len);
+        self.printed_spaces.truncate(new_len);
         self.fg.truncate(new_len);
         self.fg_index.truncate(new_len);
         self.bg.truncate(new_len);
@@ -486,6 +502,7 @@ impl Row {
     ) {
         self.invalidate_kitty_placeholders();
         self.cells[range.clone()].fill(blank_cell());
+        self.printed_spaces[range.clone()].fill(false);
         self.fg[range.clone()].fill(fg);
         self.fg_index[range.clone()].fill(fg_source);
         self.bg[range.clone()].fill(bg);
@@ -511,6 +528,7 @@ impl Row {
         for i in range {
             if !self.attrs[i].contains(CellAttrs::PROTECTED) {
                 self.cells[i] = blank_cell();
+                self.printed_spaces[i] = false;
                 self.fg[i] = fg;
                 self.fg_index[i] = fg_source;
                 self.bg[i] = bg;
@@ -617,6 +635,7 @@ impl Row {
             }
         }
         self.fg.copy_within(src.clone(), dest);
+        self.printed_spaces.copy_within(src.clone(), dest);
         self.fg_index.copy_within(src.clone(), dest);
         self.bg.copy_within(src.clone(), dest);
         self.bg_index.copy_within(src.clone(), dest);
@@ -637,6 +656,7 @@ impl Row {
         self.invalidate_kitty_placeholders();
         let dest = dest_offset..dest_offset + src.len();
         self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
+        self.printed_spaces[dest.clone()].copy_from_slice(&other.printed_spaces[src.clone()]);
         self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
         self.fg_index[dest.clone()].copy_from_slice(&other.fg_index[src.clone()]);
         self.bg[dest.clone()].copy_from_slice(&other.bg[src.clone()]);
@@ -671,6 +691,7 @@ impl Row {
 
         Self {
             cells: self.cells[left..right_excl].to_vec(),
+            printed_spaces: self.printed_spaces[left..right_excl].to_vec(),
             fg: self.fg[left..right_excl].to_vec(),
             fg_index: self.fg_index[left..right_excl].to_vec(),
             bg: self.bg[left..right_excl].to_vec(),
@@ -708,6 +729,8 @@ impl Row {
         }
         self.invalidate_kitty_placeholders();
         self.cells[dst_start..dst_start + copy_len].clone_from_slice(&snap.cells[..copy_len]);
+        self.printed_spaces[dst_start..dst_start + copy_len]
+            .copy_from_slice(&snap.printed_spaces[..copy_len]);
         self.fg[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg[..copy_len]);
         self.fg_index[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg_index[..copy_len]);
         self.bg[dst_start..dst_start + copy_len].copy_from_slice(&snap.bg[..copy_len]);

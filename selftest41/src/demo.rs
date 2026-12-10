@@ -1101,8 +1101,7 @@ fn run_page_demo(
         out,
         "Creating page memory, writing to page 2, then copying back to page 1.",
     )?;
-    write!(out, "\x1b[72t")?;
-    write!(out, "\x1b[2 P\x1b[6;1HThis text is on page 2.")?;
+    write!(out, "\x1b[2 P\x1b[72t\x1b[6;1HThis text is on page 2.")?;
     present_step(out)?;
     write!(out, "\x1b[1 P\x1b[8;1HBack on page 1.")?;
     present_step(out)?;

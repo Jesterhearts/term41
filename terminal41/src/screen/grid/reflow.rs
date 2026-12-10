@@ -166,8 +166,9 @@ fn grow(
         if dst_col == 0 {
             d.line_attr = s.line_attr;
         }
+        let target_cols = d.line_attr.display_cols(new_width as u32) as usize;
         let s_content = s.reflow_len();
-        let limit = (src_col + new_width - dst_col).min(s_content);
+        let limit = (src_col + target_cols.saturating_sub(dst_col)).min(s_content);
         let boundary = s.block_boundary(limit);
         let n = boundary - src_col;
         d.copy_cells_from(s, src_col..boundary, dst_col);
@@ -201,7 +202,7 @@ fn grow(
             src_col = 0;
         }
 
-        if dst_col >= new_width || boundary < limit {
+        if dst_col >= target_cols || boundary < limit {
             if src_col > 0 {
                 grid.rows[dst].wrapped = true;
             }
@@ -252,13 +253,14 @@ fn shrink(
     let mut row = 0;
     while let Some(mut line) = source.pop_front() {
         let content = line.reflow_len();
+        let target_cols = line.line_attr.display_cols(new_width) as usize;
         if line.len() > new_width {
-            if content > new_width as usize {
-                let boundary = line.block_boundary(new_width as usize);
+            if content > target_cols {
+                let boundary = line.block_boundary(target_cols);
                 // A wide glyph in a one-column terminal keeps its anchor,
                 // as it does when printed directly at that width.
                 let split = if boundary == 0 { 2 } else { boundary };
-                if split > new_width as usize && content == split {
+                if split > target_cols && content == split {
                     line.truncate(new_width);
                     line.wrap_end = None;
                     line.has_wide_cells = false;
@@ -275,7 +277,7 @@ fn shrink(
                         p.col -= split;
                     } else if p.row > row {
                         p.row += 1;
-                    } else if p.row == row && split > new_width as usize {
+                    } else if p.row == row && split > target_cols {
                         p.col = 0;
                     }
                 }
@@ -284,6 +286,7 @@ fn shrink(
                 let first_slice = line.sized_text.partition_point(|slice| slice.col < split);
                 let mut overflow = Row {
                     cells,
+                    printed_spaces: line.printed_spaces.split_off(split),
                     fg: line.fg.split_off(split),
                     fg_index: line.fg_index.split_off(split),
                     bg: line.bg.split_off(split),
@@ -309,7 +312,7 @@ fn shrink(
                 move_markers_after_split(&mut line, &mut overflow, split as u32);
 
                 line.wrapped = true;
-                line.wrap_end = (split < new_width as usize).then_some(split);
+                line.wrap_end = (split < new_width as usize).then_some(split.min(target_cols));
                 line.resize_styled(
                     new_width,
                     grid.default_fg,
@@ -345,7 +348,7 @@ fn shrink(
             while line.wrapped
                 && let Some(continuation) = source.front_mut()
             {
-                let room = new_width as usize - content;
+                let room = target_cols.saturating_sub(content);
                 if room == 0 {
                     break;
                 }

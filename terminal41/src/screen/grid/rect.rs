@@ -43,6 +43,7 @@ pub(crate) fn fill_rect(
         row.may_have_kitty_placeholder |= ch.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
         for c in left..right_excl {
             row.cells[c] = ch.clone();
+            row.printed_spaces[c] = ch == " ";
             row.fg[c] = fg;
             row.fg_index[c] = fg_index;
             row.bg[c] = bg;
