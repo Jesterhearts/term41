@@ -312,6 +312,7 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
     $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $true
     $global:__term41PromptSeen = $false
     $global:__term41CommandRunning = $false
+    $global:__term41LastError = $Error[0]
     $global:__term41OriginalPrompt = (Get-Command prompt -CommandType Function).ScriptBlock
     $global:__term41OriginalPSConsoleHostReadLine = $null
     $term41ReadLineCommand = Get-Command PSConsoleHostReadLine -CommandType Function -ErrorAction SilentlyContinue
@@ -386,8 +387,10 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
             $term41PromptText = (& $global:__term41OriginalPrompt) -join ""
             $term41Exit = 0
         } else {
-            $term41NativeExit, $term41PromptText = $global:LASTEXITCODE, ((& $global:__term41OriginalPrompt) -join "")
-            $term41Exit = if ($term41NativeExit -is [int] -and $term41NativeExit -ne 0) {
+            $term41NativeExit, $term41Error, $term41PromptText = $global:LASTEXITCODE, $Error[0], ((& $global:__term41OriginalPrompt) -join "")
+            $term41NewError = $null -ne $term41Error -and -not [object]::ReferenceEquals($term41Error, $global:__term41LastError)
+            $term41NativeError = $term41NewError -and $term41Error.Exception.GetType().Name -eq 'NativeCommandExitException'
+            $term41Exit = if ($term41NativeExit -is [int] -and $term41NativeExit -ne 0 -and (-not $term41NewError -or $term41NativeError)) {
                 $term41NativeExit
             } else {
                 1
@@ -399,6 +402,7 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         }
         $global:__term41PromptSeen = $true
         $global:__term41CommandRunning = $false
+        $global:__term41LastError = $Error[0]
         __term41EmitCwd
         [Console]::Write("$([char]27)]133;A`a")
         "$term41PromptText$([char]27)]133;B`a"
@@ -1464,7 +1468,9 @@ __term41_precmd
             [Console]::Write((prompt))
             $line = PSConsoleHostReadLine
             $ErrorActionPreference = 'SilentlyContinue'
-            $global:LASTEXITCODE = 0
+            & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command 'exit 23'
+            [Console]::Write((prompt))
+            $line = PSConsoleHostReadLine
             Get-Item -LiteralPath 'term41-path-that-does-not-exist'
             [Console]::Write((prompt))
             "#
@@ -1486,7 +1492,9 @@ __term41_precmd
         assert!(stdout.contains("failure prompt> \x1b]133;B\x07"));
         assert_eq!(
             osc133_markers(&stdout),
-            ["A", "B", "C", "D;0", "A", "B", "C", "D;1", "A", "B"]
+            [
+                "A", "B", "C", "D;0", "A", "B", "C", "D;23", "A", "B", "C", "D;1", "A", "B"
+            ]
         );
         assert!(stdout.split('\x07').any(|part| {
             part.contains("\x1b]7;file://localhost") && part.ends_with("/hooks41")

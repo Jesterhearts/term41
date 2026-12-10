@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
@@ -12,6 +12,7 @@ use config41::CommandEditorConfig;
 pub(crate) struct CommandCatalog {
     key: CatalogKey,
     names: Arc<[String]>,
+    paths: Arc<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,23 +61,38 @@ fn launch_var(
 
 impl CommandCatalog {
     pub(crate) fn load(key: CatalogKey) -> Self {
-        let dirs = command_dirs(
-            key.path.as_deref(),
-            &key.binary_dirs,
-            key.working_directory.as_deref(),
-        );
+        let dirs = command_dirs(key.path.as_deref(), &[], key.working_directory.as_deref());
+        let configured_dirs =
+            command_dirs(None, &key.binary_dirs, key.working_directory.as_deref());
         #[cfg(windows)]
         let extensions = key.extensions.as_deref();
         #[cfg(not(windows))]
         let extensions = None;
+        let mut commands = commands_in_dirs(dirs, extensions);
+        let mut paths = BTreeMap::new();
+        for (name, path) in commands_in_dirs(configured_dirs, extensions) {
+            if !commands.contains_key(&name)
+                && let Some(path) = path
+                    .to_str()
+                    .filter(|path| !path.chars().any(char::is_control))
+            {
+                paths.insert(name.clone(), path.to_owned());
+                commands.insert(name, path.into());
+            }
+        }
         Self {
-            names: command_names_in_dirs(dirs, extensions).into(),
+            names: commands.into_keys().collect(),
+            paths: Arc::new(paths),
             key,
         }
     }
 
     pub(crate) fn names(&self) -> Arc<[String]> {
         self.names.clone()
+    }
+
+    pub(crate) fn paths(&self) -> Arc<BTreeMap<String, String>> {
+        self.paths.clone()
     }
 
     pub(crate) fn matches(
@@ -107,6 +123,7 @@ fn command_dirs(
     out
 }
 
+#[cfg(test)]
 fn command_names_in_dirs<I, P>(
     dirs: I,
     extensions: Option<&OsStr>,
@@ -115,17 +132,28 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    let mut names = BTreeSet::new();
-    for dir in dirs {
-        collect_command_names(dir.as_ref(), extensions, &mut names);
-    }
-    names.into_iter().collect()
+    commands_in_dirs(dirs, extensions).into_keys().collect()
 }
 
-fn collect_command_names(
+fn commands_in_dirs<I, P>(
+    dirs: I,
+    extensions: Option<&OsStr>,
+) -> BTreeMap<String, PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut commands = BTreeMap::new();
+    for dir in dirs {
+        collect_commands(dir.as_ref(), extensions, &mut commands);
+    }
+    commands
+}
+
+fn collect_commands(
     dir: &Path,
     extensions: Option<&OsStr>,
-    names: &mut BTreeSet<String>,
+    commands: &mut BTreeMap<String, PathBuf>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -138,7 +166,9 @@ fn collect_command_names(
             continue;
         };
         if let Some(command) = command_name(&name, extensions) {
-            names.insert(command.to_owned());
+            commands
+                .entry(command.to_owned())
+                .or_insert_with(|| entry.path());
         }
     }
 }

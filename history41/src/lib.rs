@@ -451,11 +451,13 @@ pub fn recent_commands(
     }
 
     let cwd = resolve_cwd(&query.cwd);
-    let conn = store.reader.lock();
-    let mut entries = recent_cwd_entries(&conn, &cwd.key, query.limit)?;
+    let mut conn = store.reader.lock();
+    let transaction = conn.transaction()?;
+    let mut entries = recent_cwd_entries(&transaction, &cwd.key, query.limit)?;
     if query.include_global_fallback && entries.len() < query.limit {
-        append_global_fallback(&conn, query.limit, &mut entries)?;
+        append_global_fallback(&transaction, query.limit, &mut entries)?;
     }
+    transaction.commit()?;
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 

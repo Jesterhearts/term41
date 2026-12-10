@@ -47,6 +47,7 @@ fn settings(words: &[&str]) -> EditorSettings {
     EditorSettings {
         completion_words: words.iter().map(|word| (*word).to_owned()).collect(),
         command_words: Default::default(),
+        command_paths: Default::default(),
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: None,
@@ -62,6 +63,7 @@ fn command_settings(words: &[&str]) -> EditorSettings {
     EditorSettings {
         completion_words: Vec::new(),
         command_words: words.iter().map(|word| (*word).to_owned()).collect(),
+        command_paths: Default::default(),
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: None,
@@ -73,10 +75,22 @@ fn command_settings(words: &[&str]) -> EditorSettings {
     }
 }
 
+#[test]
+fn a_configured_executable_completes_to_its_quoted_path() {
+    let mut settings = command_settings(&["outside"]);
+    settings.command_paths =
+        std::sync::Arc::new([("outside".into(), "/opt/tools and utilities/outside".into())].into());
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("out".into()), &settings);
+    apply_input(&mut editor, EditorInput::Complete, &settings);
+    assert_eq!(editor.buffer, "\\/opt\\/tools\\ and\\ utilities\\/outside");
+}
+
 fn path_settings(current_dir: PathBuf) -> EditorSettings {
     EditorSettings {
         completion_words: Vec::new(),
         command_words: Default::default(),
+        command_paths: Default::default(),
         command_completions: Vec::new(),
         history_entries: Vec::new(),
         current_dir: Some(current_dir),

@@ -48,6 +48,11 @@ impl PathCompletionRequest {
 }
 
 impl PathCompletionResult {
+    /// Whether the scan succeeded but found no candidates.
+    pub fn is_empty(&self) -> bool {
+        self.candidates.as_ref().is_some_and(Vec::is_empty)
+    }
+
     /// A failed directory scan may succeed if retried.
     pub fn scan_failed(&self) -> bool {
         self.candidates.is_none()

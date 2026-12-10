@@ -261,8 +261,10 @@ fn load_file_history(
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
     let raw = read_history_tail(&history_file, provider)?;
     let commands = match provider {
-        ShellHistorySource::Bash => parse_bash_history(&String::from_utf8_lossy(&raw)),
-        ShellHistorySource::Zsh => parse_zsh_history(&decode_zsh_metafied(&raw)),
+        ShellHistorySource::Bash => parse_bash_history(&mark_invalid_history_bytes(&raw)),
+        ShellHistorySource::Zsh => {
+            parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw)))
+        }
         _ => Vec::new(),
     };
     Ok(entries(provider, commands, options.max_entries))
@@ -386,21 +388,31 @@ fn bash_timestamp_offset(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn decode_zsh_metafied(raw: &[u8]) -> String {
+fn decode_zsh_metafied(raw: &[u8]) -> Vec<u8> {
     let mut raw = raw.iter().copied();
     let mut decoded = Vec::new();
     while let Some(byte) = raw.next() {
         let byte = if byte == 0x83 {
-            let Some(next) = raw.next() else {
-                break;
-            };
-            next ^ 0x20
+            raw.next().map_or(0, |next| next ^ 0x20)
         } else {
             byte
         };
         decoded.push(byte);
     }
-    String::from_utf8_lossy(&decoded).into_owned()
+    decoded
+}
+
+fn mark_invalid_history_bytes(raw: &[u8]) -> String {
+    let mut text = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            // Keep the record boundary so a bad line invalidates its whole
+            // multiline command. A NUL cannot appear in executable shell text.
+            text.push('\0');
+        }
+    }
+    text
 }
 
 fn load_fish_history(
@@ -606,6 +618,10 @@ fn push_history_command(
     out: &mut Vec<String>,
     command: &str,
 ) {
+    if command.contains('\0') {
+        log::debug!("Skipping shell history record that cannot be represented as shell text");
+        return;
+    }
     if !command.trim().is_empty() {
         out.push(command.to_owned());
     }

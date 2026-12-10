@@ -203,6 +203,17 @@ pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
     refresh_command_editor_view_for_tab(host, tab_id);
 }
 
+impl WindowHost {
+    pub(crate) fn invalidate_persistent_history(&mut self) {
+        self.command.recent_history = None;
+        self.command.recent_history_retry = None;
+        for endpoint in self.input.endpoints.values_mut() {
+            endpoint.command_editor.invalidate_completions();
+        }
+        refresh_command_editor_view(self);
+    }
+}
+
 pub(crate) fn refresh_command_editor_view_for_tab(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -251,9 +262,9 @@ pub(crate) fn editor_command_words(
     host: &mut WindowHost,
     tab_id: TabId,
     config: &CommandEditorConfig,
-) -> Arc<[String]> {
+) -> crate::command_catalog::CommandCatalog {
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
-        return Arc::default();
+        return Default::default();
     };
     let stale = host
         .command
@@ -281,9 +292,9 @@ pub(crate) fn editor_command_words(
         host.command.catalog_loading = worker.is_ok();
     }
     if matches {
-        host.command.catalog.names()
+        host.command.catalog.clone()
     } else {
-        Arc::default()
+        Default::default()
     }
 }
 
@@ -292,13 +303,14 @@ pub(crate) fn command_editor_settings(
     shell: Option<hooks41::Shell>,
     current_dir: Option<PathBuf>,
     home_dir: Option<PathBuf>,
-    command_words: Arc<[String]>,
+    catalog: crate::command_catalog::CommandCatalog,
     history_entries: Vec<HistoryEntry>,
     path_completion: PathCompletionSource,
 ) -> EditorSettings {
     EditorSettings {
         completion_words: config.completions.clone(),
-        command_words,
+        command_words: catalog.names(),
+        command_paths: catalog.paths(),
         command_completions: command_completion_settings(config),
         history_entries,
         current_dir,
@@ -394,10 +406,13 @@ impl PathCompletions {
         &mut self,
         id: TabId,
     ) {
-        if self.retries == MAX_PATH_SCAN_FAILURES
-            && self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
-        {
-            self.retries = 0;
+        if self.desired.as_ref().is_some_and(|(tab, _)| *tab == id) {
+            if self.retries == MAX_PATH_SCAN_FAILURES {
+                self.retries = 0;
+            }
+            if self.result.as_ref().is_some_and(|result| result.is_empty()) {
+                self.result = None;
+            }
         }
     }
 
@@ -624,7 +639,7 @@ mod tests {
                 None,
                 Some(cwd),
                 None,
-                Arc::default(),
+                Default::default(),
                 Vec::new(),
                 source,
             )

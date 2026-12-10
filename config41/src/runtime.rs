@@ -307,7 +307,14 @@ fn watch_config_events(
                 .is_ok_and(|meta| meta.is_symlink());
         if touches_config || touches_completion {
             if write_complete(event.kind, link)
-                || (touches_completion && matches!(event.kind, EventKind::Remove(_)))
+                || (touches_completion
+                    && matches!(
+                        event.kind,
+                        EventKind::Remove(_)
+                            | EventKind::Modify(notify::event::ModifyKind::Name(
+                                notify::event::RenameMode::From
+                            ))
+                    ))
             {
                 pending_config = true;
                 deadline = Some(Instant::now() + DEBOUNCE);

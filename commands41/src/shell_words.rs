@@ -10,7 +10,7 @@ pub(crate) fn current_completion_word(
         return None;
     }
     let scan = scan_completion_word(buffer, cursor, escape_character);
-    if !cursor_at_completion_word_end(buffer, cursor, scan) {
+    if !cursor_at_completion_word_end(buffer, cursor, scan, escape_character) {
         return None;
     }
     let start = scan.start;
@@ -40,7 +40,7 @@ impl CompletionWordScan {
             Some(_) => {}
             None if ch == escape_character => self.escaping_next = true,
             None if matches!(ch, '\'' | '"') => self.quote = Some(ch),
-            None if ch.is_whitespace() || is_operator_char(ch) => return true,
+            None if shell_whitespace(ch, escape_character) || is_operator_char(ch) => return true,
             None => {}
         }
         false
@@ -51,7 +51,7 @@ pub(crate) fn first_shell_word(
     command: &str,
     escape_character: char,
 ) -> Option<&str> {
-    let command = command.trim_start();
+    let command = command.trim_start_matches(|ch| shell_whitespace(ch, escape_character));
     let mut scan = CompletionWordScan::default();
     let end = command
         .char_indices()
@@ -78,6 +78,7 @@ fn cursor_at_completion_word_end(
     buffer: &str,
     cursor: usize,
     scan: CompletionWordScan,
+    escape_character: char,
 ) -> bool {
     let Some(ch) = buffer[cursor..].chars().next() else {
         return true;
@@ -89,7 +90,7 @@ fn cursor_at_completion_word_end(
         Some('\'') => ch == '\'',
         Some('"') => ch == '"',
         Some(_) => false,
-        None => ch.is_whitespace() || is_operator_char(ch),
+        None => shell_whitespace(ch, escape_character) || is_operator_char(ch),
     }
 }
 
@@ -141,7 +142,7 @@ pub(crate) fn shell_segment_words_before(
                 } else if ch == '\n' || is_command_separator_char(ch) {
                     push_shell_word(&mut words, &mut word);
                     words.clear();
-                } else if ch.is_whitespace() {
+                } else if shell_whitespace(ch, escape_character) {
                     push_shell_word(&mut words, &mut word);
                 } else if is_operator_char(ch) {
                     push_shell_word(&mut words, &mut word);
@@ -162,6 +163,17 @@ fn push_shell_word(
 ) {
     if !word.is_empty() {
         words.push(std::mem::take(word));
+    }
+}
+
+fn shell_whitespace(
+    ch: char,
+    escape_character: char,
+) -> bool {
+    if escape_character == '`' {
+        ch.is_whitespace()
+    } else {
+        matches!(ch, ' ' | '\t' | '\n')
     }
 }
 

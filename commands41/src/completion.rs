@@ -320,10 +320,24 @@ fn command_word_completion_matches(
     );
     for candidate in &mut candidates {
         if candidate.literal_executable {
-            candidate.text = encode_executable_name(&candidate.text, settings);
+            candidate.text = if let Some(path) = settings.command_paths.get(&candidate.text) {
+                encode_executable_path(path, settings)
+            } else {
+                encode_executable_name(&candidate.text, settings)
+            };
         }
     }
     candidates
+}
+
+fn encode_executable_path(
+    path: &str,
+    settings: &EditorSettings,
+) -> String {
+    if settings.escape_character == '`' {
+        return format!("& '{}'", path.replace('\'', "''"));
+    }
+    encode_executable_name(path, settings)
 }
 
 fn encode_executable_name(

@@ -47,6 +47,7 @@ pub enum PathCompletionSyntax {
 pub struct EditorSettings {
     pub completion_words: Vec<String>,
     pub command_words: std::sync::Arc<[String]>,
+    pub command_paths: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     pub command_completions: Vec<CommandCompletion>,
     pub history_entries: Vec<HistoryEntry>,
     pub current_dir: Option<PathBuf>,
@@ -72,6 +73,7 @@ impl Default for EditorSettings {
         Self {
             completion_words: Vec::new(),
             command_words: Default::default(),
+            command_paths: Default::default(),
             command_completions: Vec::new(),
             history_entries: Vec::new(),
             current_dir: None,
@@ -285,6 +287,10 @@ impl CommandEditor {
             candidates,
             candidate_index,
         }
+    }
+
+    pub fn invalidate_completions(&mut self) {
+        completion::clear_completion_state(self);
     }
 
     pub fn clear(&mut self) {
