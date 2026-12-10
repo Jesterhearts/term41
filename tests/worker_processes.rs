@@ -114,6 +114,66 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn lua_windows_shell_command_preserves_quoted_paths() {
+    let dir = WorkerDir::new();
+    let script = dir.0.join("test.lua");
+    let input = dir.0.join("source file.txt");
+    let output = dir.0.join("copied file.txt");
+    fs::write(&input, b"quoted path").unwrap();
+    fs::write(
+        &script,
+        format!(
+            "assert(os.execute([=[type \"{}\" > \"{}\"]=]))",
+            input.display(),
+            output.display()
+        ),
+    )
+    .unwrap();
+    let (send, updates) = mpsc::channel();
+    send.send(scripting::ScriptInput::default()).unwrap();
+    let send = RefCell::new(Some(send));
+    supervise(
+        Path::new(TERM41),
+        &script,
+        ScriptPermissions {
+            shell: true,
+            ..Default::default()
+        },
+        &updates,
+        &|report| {
+            assert_eq!(report.error, None);
+            send.borrow_mut().take();
+        },
+        &|| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(output).unwrap(), b"quoted path");
+}
+
+#[cfg(unix)]
+#[test]
+fn lua_worker_rejects_a_broken_input_frame() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = WorkerDir::new();
+    let mut worker = Command::new(TERM41)
+        .args(["--internal-lua-worker", "inline.lua", "0"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    input.write_all(&0_u32.to_le_bytes()).unwrap();
+    input.write_all(b"{broken}\n").unwrap();
+    let output = worker.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn lua_top_level_sees_the_first_real_tab_snapshot() {
     let dir = WorkerDir::new();

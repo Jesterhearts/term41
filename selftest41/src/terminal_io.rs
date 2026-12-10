@@ -1019,6 +1019,12 @@ fn collect_reply_bytes(
         KeyCode::Enter => bytes.push(b'\r'),
         KeyCode::Tab => bytes.push(b'\t'),
         KeyCode::Backspace => bytes.push(0x7f),
+        KeyCode::Char(ch)
+            if ch.is_ascii_alphabetic() && key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+        {
+            bytes.push(ch as u8 & 0x1f);
+        }
+        KeyCode::Char(ch @ '\u{0080}'..='\u{009f}') => bytes.push(ch as u8),
         KeyCode::Char(ch) => {
             let mut buf = [0; 4];
             bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
