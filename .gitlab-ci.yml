@@ -50,6 +50,9 @@ windows:
     default: false
   script:
     - cargo check --locked -p term41 -p selftest41 --all-targets
+    - cargo test --locked -p term41 --no-default-features --bin term41 instance::
+    - cargo test --locked -p term41 --no-default-features --bin term41 command_catalog::
+    - cargo test --locked -p commands41 --lib
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
     - cargo test --locked -p term41 --no-default-features --bin term41 output_recording::tests

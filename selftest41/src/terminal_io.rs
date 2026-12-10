@@ -844,6 +844,7 @@ fn read_terminal_reply_from_events(
         if matches!(reply, Reply::Osc52)
             && matches!(&event, Event::Key(key)
                 if key.code == KeyCode::Char('c')
+                    && key.kind != event::KeyEventKind::Release
                     && key.modifiers.contains(event::KeyModifiers::CONTROL))
         {
             break;
@@ -905,6 +906,20 @@ fn oversized_clipboard_event_reply_leaves_only_the_next_key() {
     assert!(pending.is_empty());
     assert_eq!(events.next(), Some(Event::Key(KeyCode::Char('k').into())));
     assert!(events.next().is_none());
+}
+
+#[test]
+fn reply_bytes_ignore_key_releases() {
+    let mut bytes = Vec::new();
+    let code = KeyCode::Char('a');
+    let modifiers = event::KeyModifiers::NONE;
+    for kind in [event::KeyEventKind::Press, event::KeyEventKind::Release] {
+        collect_reply_bytes(
+            &mut bytes,
+            &Event::Key(event::KeyEvent::new_with_kind(code, modifiers, kind)),
+        );
+    }
+    assert_eq!(bytes, b"a");
 }
 
 fn capture_demo_input<W: Write>(
@@ -1057,6 +1072,9 @@ fn collect_reply_bytes(
     let Event::Key(key) = event else {
         return;
     };
+    if key.kind == event::KeyEventKind::Release {
+        return;
+    }
     match key.code {
         KeyCode::Esc => bytes.push(0x1b),
         KeyCode::Enter => bytes.push(b'\r'),

@@ -319,12 +319,11 @@ fn command_word_completion_matches(
         command_completion_candidates(editor, settings),
     );
     for candidate in &mut candidates {
-        if candidate.literal_executable {
-            candidate.text = if let Some(path) = settings.command_paths.get(&candidate.text) {
-                encode_executable_path(path, settings)
-            } else {
-                encode_executable_name(&candidate.text, settings)
-            };
+        if let Some(path) = settings.command_paths.get(&candidate.text) {
+            candidate.text = encode_executable_path(path, settings);
+            candidate.literal_executable = true;
+        } else if candidate.literal_executable {
+            candidate.text = encode_executable_name(&candidate.text, settings);
         }
     }
     candidates
@@ -335,9 +334,20 @@ fn encode_executable_path(
     settings: &EditorSettings,
 ) -> String {
     if settings.escape_character == '`' {
-        return format!("& '{}'", path.replace('\'', "''"));
+        return format!("& '{}'", escape_powershell_single_quoted(path));
     }
     encode_executable_name(path, settings)
+}
+
+fn escape_powershell_single_quoted(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        escaped.push(ch);
+        if crate::shell_words::powershell_single_quote(ch) {
+            escaped.push(ch);
+        }
+    }
+    escaped
 }
 
 fn encode_executable_name(
@@ -533,10 +543,10 @@ fn structured_completion_candidates(
 ) -> Option<Vec<String>> {
     let words = shell_segment_words_before(buffer, word_start, settings.escape_character);
     let command = words.first()?;
-    let completion = settings
-        .command_completions
-        .iter()
-        .find(|completion| completion.command == *command)?;
+    let completion = settings.command_completions.iter().find(|completion| {
+        completion.command == *command
+            || settings.command_paths.get(&completion.command) == Some(command)
+    })?;
 
     if words.len() == 1 {
         return Some(

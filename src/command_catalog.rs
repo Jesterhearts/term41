@@ -158,6 +158,7 @@ fn collect_commands(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut local = BTreeMap::new();
     for entry in entries.flatten() {
         if !is_executable_file(&entry) {
             continue;
@@ -165,11 +166,18 @@ fn collect_commands(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if let Some(command) = command_name(&name, extensions) {
-            commands
+        if let Some((command, rank)) = command_name(&name, extensions) {
+            let candidate = (rank, entry.path());
+            let best = local
                 .entry(command.to_owned())
-                .or_insert_with(|| entry.path());
+                .or_insert_with(|| candidate.clone());
+            if candidate < *best {
+                *best = candidate;
+            }
         }
+    }
+    for (command, (_, path)) in local {
+        commands.entry(command).or_insert(path);
     }
 }
 
@@ -205,33 +213,51 @@ fn is_executable_file(entry: &fs::DirEntry) -> bool {
 fn command_name<'a>(
     name: &'a str,
     _: Option<&OsStr>,
-) -> Option<&'a str> {
-    Some(name)
+) -> Option<(&'a str, usize)> {
+    Some((name, 0))
 }
 
 #[cfg(windows)]
 fn command_name<'a>(
     name: &'a str,
     extensions: Option<&OsStr>,
-) -> Option<&'a str> {
+) -> Option<(&'a str, usize)> {
     let pathext = extensions?.to_str()?;
     let extension = Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| format!(".{ext}"))?;
-    let executable_extension = pathext
+    let rank = pathext
         .split(';')
-        .any(|ext| ext.eq_ignore_ascii_case(&extension));
-    if executable_extension {
-        Path::new(name).file_stem().and_then(|stem| stem.to_str())
-    } else {
-        None
-    }
+        .position(|ext| ext.eq_ignore_ascii_case(&extension))?;
+    Some((Path::new(name).file_stem()?.to_str()?, rank))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn extension_priority_breaks_ties_within_the_first_search_directory() {
+        let root = unique_test_dir("pathext-order");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let command = first.join("tool.cmd");
+        let executable = first.join("tool.exe");
+        for path in [&command, &executable, &second.join("tool.exe")] {
+            fs::write(path, "").unwrap();
+        }
+        for (extensions, expected) in [(".EXE;.CMD", executable), (".CMD;.EXE", command)] {
+            assert_eq!(
+                commands_in_dirs([&first, &second], Some(OsStr::new(extensions)))["tool"],
+                expected
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

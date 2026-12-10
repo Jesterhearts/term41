@@ -86,6 +86,37 @@ fn a_configured_executable_completes_to_its_quoted_path() {
     assert_eq!(editor.buffer, "\\/opt\\/tools\\ and\\ utilities\\/outside");
 }
 
+#[test]
+fn metadata_for_a_configured_executable_keeps_the_path_and_subcommands() {
+    let mut settings = command_settings(&["cargo"]);
+    settings.command_paths = std::sync::Arc::new([("cargo".into(), "/tools/cargo".into())].into());
+    settings.command_completions = vec![CommandCompletion {
+        command: "cargo".into(),
+        subcommands: vec![SubcommandCompletion {
+            name: "build".into(),
+            arguments: vec![],
+        }],
+    }];
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("car".into()), &settings);
+    apply_input(&mut editor, EditorInput::Complete, &settings);
+    assert_eq!(editor.buffer, "\\/tools\\/cargo");
+    apply_input(&mut editor, EditorInput::Insert(" bu".into()), &settings);
+    assert_eq!(editor.view(&settings).completion.as_deref(), Some("ild"));
+}
+
+#[test]
+fn powershell_executable_completion_escapes_smart_single_quotes() {
+    let mut settings = command_settings(&["tool"]);
+    settings.escape_character = '`';
+    settings.command_paths =
+        std::sync::Arc::new([("tool".into(), "/O\u{2019}Brien/tool".into())].into());
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("too".into()), &settings);
+    apply_input(&mut editor, EditorInput::Complete, &settings);
+    assert_eq!(editor.buffer, "& '/O\u{2019}\u{2019}Brien/tool'");
+}
+
 fn path_settings(current_dir: PathBuf) -> EditorSettings {
     EditorSettings {
         completion_words: Vec::new(),

@@ -1,6 +1,10 @@
 use crate::syntax::is_command_separator_char;
 use crate::syntax::is_operator_char;
 
+pub(crate) fn powershell_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}'..='\u{201b}')
+}
+
 pub(crate) fn current_completion_word(
     buffer: &str,
     cursor: usize,
@@ -107,7 +111,8 @@ pub(crate) fn shell_segment_words_before(
     let mut quote = None;
     let mut escaped = false;
 
-    for ch in prefix.chars() {
+    let mut chars = prefix.chars().peekable();
+    while let Some(ch) = chars.next() {
         if escaped {
             if ch != '\n' {
                 word.push(ch);
@@ -118,7 +123,15 @@ pub(crate) fn shell_segment_words_before(
 
         match quote {
             Some('\'') => {
-                if ch == '\'' {
+                if escape_character == '`'
+                    && powershell_single_quote(ch)
+                    && chars
+                        .peek()
+                        .is_some_and(|&next| powershell_single_quote(next))
+                {
+                    chars.next();
+                    word.push(ch);
+                } else if ch == '\'' {
                     quote = None;
                 } else {
                     word.push(ch);

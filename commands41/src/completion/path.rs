@@ -463,7 +463,7 @@ fn encode_path_completion_text(
     }
     Some(match request.quote {
         Some('"') => escape_double_quoted_path_text(text, escape_character),
-        Some('\'') if escape_character == '`' => text.replace('\'', "''"),
+        Some('\'') if escape_character == '`' => super::escape_powershell_single_quoted(text),
         Some('\'') => text.replace('\'', "'\\''"),
         None if escape_character == '\\' => {
             let mut output = String::new();
@@ -519,6 +519,9 @@ fn unquoted_path_char_needs_escape(
     ch.is_whitespace()
         || ch == escape_character
         || (ch == ',' && escape_character == '`')
+        || (escape_character == '`'
+            && (crate::shell_words::powershell_single_quote(ch)
+                || matches!(ch, '\u{201c}'..='\u{201f}')))
         || is_glob_char(ch)
         || matches!(
             ch,
@@ -562,5 +565,9 @@ fn double_quoted_path_char_needs_escape(
     ch: char,
     escape_character: char,
 ) -> bool {
-    ch == '"' || ch == '$' || ch == escape_character || (escape_character == '\\' && ch == '`')
+    ch == '"'
+        || ch == '$'
+        || ch == escape_character
+        || (escape_character == '`' && matches!(ch, '\u{201c}'..='\u{201f}'))
+        || (escape_character == '\\' && ch == '`')
 }
