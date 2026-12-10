@@ -168,4 +168,9 @@ pub(crate) fn apply_scrollback_limit(
         crate::image::rebase_images_after_front_trim(&mut screen.images, popped);
     }
     screen::trim_scrollback_blocks(screen, viewport);
+    if screen.offset != 0 {
+        screen.offset = screen
+            .offset
+            .min(screen::rendered_scrollback_len(screen, viewport));
+    }
 }

@@ -172,6 +172,7 @@ pub fn apply_host_input(
 struct ParserFrame {
     parser: vtepp::Parser,
     dcs: dcs::HookAccumulator,
+    reset_caller_encoding: bool,
 }
 
 impl Default for ParserFrame {
@@ -179,6 +180,7 @@ impl Default for ParserFrame {
         Self {
             parser: vtepp::Parser::new(),
             dcs: dcs::HookAccumulator::default(),
+            reset_caller_encoding: false,
         }
     }
 }
@@ -393,10 +395,19 @@ impl TerminalProcessor {
                         dcs::dispatch_hook(hook, &mut access, &mut effects);
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
+                        use vtepp::Action;
+                        if matches!(&action, Action::ApcDispatch(_))
+                            || matches!(&action, Action::OscDispatch(data) if data
+                                .strip_prefix(b"1337;")
+                                .is_some_and(crate::graphics::is_iterm_image_cmd))
+                        {
+                            popped_before = access.finish_scroll(popped_before);
+                        }
                         pending = apply::apply(&mut access, action, &mut effects);
                         match pending {
                             dispatch::PendingApplication::ResetTextEncoding => {
                                 parser.reset_text_encoding();
+                                frame.reset_caller_encoding = true;
                                 pending = dispatch::PendingApplication::None;
                             }
                             dispatch::PendingApplication::None => {}
@@ -430,6 +441,7 @@ impl TerminalProcessor {
                         self.frames.push(ParserFrame {
                             parser: vtepp::Parser::with_text_mode(text_mode),
                             dcs: dcs::HookAccumulator::default(),
+                            reset_caller_encoding: false,
                         });
                         self.macro_inputs.push(MacroInput {
                             bytes: bytes.to_owned(),
@@ -439,7 +451,12 @@ impl TerminalProcessor {
                 }
                 dispatch::PendingApplication::None if stack_depth == 1 => break,
                 dispatch::PendingApplication::None => {
-                    self.frames.pop();
+                    let reset = self.frames.pop().unwrap().reset_caller_encoding;
+                    if reset {
+                        let caller = self.frames.last_mut().unwrap();
+                        caller.parser.parse(&[]).reset_text_encoding();
+                        caller.reset_caller_encoding = true;
+                    }
                     self.macro_inputs.pop();
                 }
             }

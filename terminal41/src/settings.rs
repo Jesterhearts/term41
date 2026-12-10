@@ -218,8 +218,13 @@ pub fn set_scrollback_policy(
     viewport: &Viewport,
     limit: u32,
 ) {
-    let primary = if on_alt_screen { stash } else { active };
-    feature::apply_scrollback_limit(primary, viewport, limit);
+    if on_alt_screen {
+        let rows = lifecycle_ops::total_rows(active, viewport)
+            .saturating_sub(crate::screen::status_line_rows(stash));
+        feature::apply_scrollback_limit(stash, &Viewport { rows, ..*viewport }, limit);
+    } else {
+        feature::apply_scrollback_limit(active, viewport, limit);
+    }
 }
 
 /// Replace the default status-line display mode and resize screens as needed.

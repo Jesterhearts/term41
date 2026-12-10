@@ -295,6 +295,25 @@ impl Row {
             || self.attrs.iter().any(|attrs| attrs.intersects(decoration))
     }
 
+    pub(crate) fn reflow_len(&self) -> usize {
+        let content = self.content_len() as usize;
+        if self.wrapped {
+            return content;
+        }
+        let decoration = CellAttrs::REVERSE
+            | CellAttrs::UNDERLINE_MASK
+            | CellAttrs::STRIKETHROUGH
+            | CellAttrs::OVERLINE;
+        (content..self.cells.len())
+            .rev()
+            .find(|&col| {
+                self.bg_index[col] != ColorSource::Default
+                    || self.attrs[col].intersects(decoration)
+                    || self.links[col].is_some()
+            })
+            .map_or(content, |col| col + 1)
+    }
+
     pub(crate) fn append_text(
         &self,
         output: &mut String,

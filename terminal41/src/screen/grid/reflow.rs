@@ -157,7 +157,7 @@ fn grow(
         if dst_col == 0 {
             d.line_attr = s.line_attr;
         }
-        let s_content = s.content_len() as usize;
+        let s_content = s.reflow_len();
         let limit = (src_col + new_width - dst_col).min(s_content);
         let boundary = s.block_boundary(limit);
         let n = d.copy_from(s, src_col..boundary, dst_col);

@@ -45,8 +45,10 @@ pub(super) fn apply_private_mode(
     } else if mode == mode::PrivateMode::Declrmm {
         modes.declrmm = enable;
         if !enable {
-            screen.left_margin = 0;
-            screen.right_margin = viewport.cols.saturating_sub(1);
+            for screen in [&mut *screen, &mut *stash] {
+                screen.left_margin = 0;
+                screen.right_margin = viewport.cols.saturating_sub(1);
+            }
         }
     } else if mode == mode::PrivateMode::Decnrcm {
         modes.decnrcm = enable;
