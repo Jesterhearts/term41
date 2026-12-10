@@ -183,6 +183,15 @@ fn watch_config_dir(
             return None;
         }
     };
+    if let Some(parent) = dir.parent()
+        && let Err(error) = watcher.watch(parent, RecursiveMode::NonRecursive)
+    {
+        warn!(
+            "failed to watch parent of config dir {}: {error}",
+            dir.display()
+        );
+        return None;
+    }
     if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
         warn!("failed to watch config dir {}: {e}", dir.display());
         return None;
@@ -215,9 +224,12 @@ fn watch_config_events(
 ) {
     const DEBOUNCE: Duration = Duration::from_millis(100);
     let scripts_dir = config_path.with_file_name("scripts");
+    let base = config_path
+        .parent()
+        .expect("configuration file has a parent");
     paths.refresh(&mut watcher, config_path, current.lock().as_ref());
     let mut pending_config = false;
-    let mut pending_path_change = false;
+    let mut pending_completion = false;
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
     loop {
@@ -235,8 +247,7 @@ fn watch_config_events(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let reload_needed =
-                    std::mem::take(&mut pending_config) | std::mem::take(&mut pending_path_change);
+                let reload_needed = std::mem::take(&mut pending_config);
                 let changed = match reload_needed {
                     true => match reload_from(current, config_path) {
                         Ok(()) => {
@@ -250,7 +261,25 @@ fn watch_config_events(
                     },
                     false => false,
                 };
-                if std::mem::take(&mut pending_scripts) || changed {
+                let completions_changed = std::mem::take(&mut pending_completion);
+                if completions_changed && !changed {
+                    let files = current
+                        .lock()
+                        .as_ref()
+                        .map(|config| config.command_editor.completion_files.clone());
+                    if let Some(files) = files {
+                        let completions =
+                            crate::command_editor::load_command_completion_files(&files);
+                        if let Some(config) = current.lock().as_mut() {
+                            config.command_editor.command_completions = completions;
+                        }
+                    }
+                }
+                let scripts_changed = std::mem::take(&mut pending_scripts);
+                if scripts_changed && !changed {
+                    paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+                }
+                if scripts_changed || completions_changed || changed {
                     on_change();
                 }
                 deadline = None;
@@ -264,13 +293,26 @@ fn watch_config_events(
                 | EventKind::Remove(_)
                 | EventKind::Modify(notify::event::ModifyKind::Name(_))
         );
+        let base_changed = path_tree_changed && event.paths.iter().any(|path| path == base);
+        if base_changed {
+            let _ = watcher.unwatch(base);
+            if base.is_dir()
+                && let Err(error) = watcher.watch(base, RecursiveMode::Recursive)
+            {
+                warn!(
+                    "failed to restore config directory watch {}: {error}",
+                    base.display()
+                );
+            }
+        }
         let touches_target_parent = path_tree_changed
             && event.paths.iter().any(|path| {
-                paths.config_links.contains(path)
-                    || paths
-                        .config_target
-                        .as_ref()
-                        .is_some_and(|file| file != path && file.starts_with(path))
+                path != config_path
+                    && (paths.config_links.contains(path)
+                        || paths
+                            .config_target
+                            .as_ref()
+                            .is_some_and(|file| file != path && file.starts_with(path)))
             });
         let touches_config = touches_link
             || touches_target_parent
@@ -290,53 +332,68 @@ fn watch_config_events(
                         .iter()
                         .any(|file| file != path && file.starts_with(path))
             });
-        if (touches_link && path_tree_changed) || touches_target_parent || completion_parent_changed
-        {
-            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
-            pending_path_change = true;
-            deadline = Some(Instant::now() + DEBOUNCE);
-        }
+        let script_tree_changed = path_tree_changed && event.paths.contains(&scripts_dir);
         let touches_script = event.paths.iter().any(|path| {
-            path == &scripts_dir
-                || (path.parent() == Some(scripts_dir.as_path())
+            path.parent() == Some(scripts_dir.as_path())
+                && path.extension().is_some_and(|ext| ext == "lua")
+        });
+        let script_target_changed = event.paths.iter().any(|path| {
+            paths.scripts.contains(path)
+                || (path_tree_changed && paths.script_links.contains(path))
+                || (path.parent() == paths.script_directory.as_deref()
                     && path.extension().is_some_and(|ext| ext == "lua"))
         });
-        let link = touches_link
-            && config_path
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_symlink());
-        if touches_config || touches_completion {
-            if write_complete(event.kind, link)
-                || (touches_completion
-                    && matches!(
-                        event.kind,
-                        EventKind::Remove(_)
-                            | EventKind::Modify(notify::event::ModifyKind::Name(
-                                notify::event::RenameMode::From
-                            ))
-                    ))
-            {
+        let link = event
+            .paths
+            .iter()
+            .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
+        if base_changed
+            || (touches_link && path_tree_changed)
+            || touches_target_parent
+            || completion_parent_changed
+            || script_tree_changed
+            || (path_tree_changed && (touches_script || script_target_changed))
+        {
+            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+        }
+        if touches_config || base_changed {
+            // A newly visible directory can contain an already saved file
+            // before we can add its watch. File create and write events on
+            // the refreshed watch still postpone reload until close.
+            let appeared_in_directory = (base_changed || touches_target_parent)
+                && matches!(
+                    event.kind,
+                    EventKind::Create(notify::event::CreateKind::Folder)
+                );
+            if write_complete(event.kind, link) || appeared_in_directory {
                 pending_config = true;
                 deadline = Some(Instant::now() + DEBOUNCE);
             } else if cfg!(target_os = "linux")
                 && matches!(
                     event.kind,
-                    EventKind::Modify(notify::event::ModifyKind::Data(_))
+                    EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Data(_))
                 )
             {
                 // Another in-place save began before the debounce expired.
                 pending_config = false;
             }
         }
-        if touches_script
-            && (write_complete(event.kind, false)
-                || matches!(
-                    event.kind,
-                    EventKind::Remove(_)
-                        | EventKind::Modify(notify::event::ModifyKind::Name(
-                            notify::event::RenameMode::From
-                        ))
+        let removed = matches!(
+            event.kind,
+            EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(
+                    notify::event::RenameMode::From
                 ))
+        );
+        if completion_parent_changed
+            || (touches_completion && (write_complete(event.kind, link) || removed))
+        {
+            pending_completion = true;
+            deadline = Some(Instant::now() + DEBOUNCE);
+        }
+        if script_tree_changed
+            || ((touches_script || script_target_changed || base_changed)
+                && (write_complete(event.kind, link) || removed))
         {
             pending_scripts = true;
             deadline = Some(Instant::now() + DEBOUNCE);
@@ -368,6 +425,9 @@ struct WatchPaths {
     config_links: BTreeSet<PathBuf>,
     completions: BTreeSet<PathBuf>,
     completion_links: BTreeSet<PathBuf>,
+    scripts: BTreeSet<PathBuf>,
+    script_links: BTreeSet<PathBuf>,
+    script_directory: Option<PathBuf>,
     external_dirs: BTreeSet<PathBuf>,
 }
 
@@ -442,6 +502,20 @@ impl WatchPaths {
                     .flatten()
             })
             .collect();
+        self.scripts.clear();
+        self.script_links.clear();
+        let scripts_dir = config_path.with_file_name("scripts");
+        collect_link_paths(&scripts_dir, &mut self.script_links);
+        self.script_directory = scripts_dir.canonicalize().ok();
+        if let Ok(entries) = scripts_dir.read_dir() {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "lua") {
+                    collect_link_paths(&path, &mut self.script_links);
+                    self.scripts.extend(watched_file_target(&path));
+                }
+            }
+        }
 
         // Watch directories so atomic replacements still produce events after
         // the original inode is gone. The config directory is already watched
@@ -453,10 +527,19 @@ impl WatchPaths {
             .chain(&self.completion_links)
             .chain(self.config_target.iter())
             .chain(&self.config_links)
+            .chain(&self.scripts)
+            .chain(&self.script_links)
             .filter_map(|path| path.parent())
+            .chain(self.script_directory.as_deref())
             .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
             .filter_map(|dir| dir.canonicalize().ok())
             .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
+            .filter(|dir| {
+                config_path
+                    .parent()
+                    .and_then(Path::parent)
+                    .is_none_or(|parent| parent != dir)
+            })
             .collect();
         for dir in self.external_dirs.difference(&dirs) {
             let _ = watcher.unwatch(dir);
@@ -482,6 +565,103 @@ impl WatchPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_uses_complete_writes_and_recovers_its_directory_watch() {
+        use std::io::Write;
+
+        with_watched_config("replace-directory", |path, current, changes| {
+            let mut draft = std::fs::File::create(path).unwrap();
+            writeln!(draft, "font_size = 23").unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            writeln!(draft, "opacity = 0.7").unwrap();
+            drop(draft);
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 23.0);
+            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+
+            let base = path.parent().unwrap();
+            let staged = base.with_file_name("staged");
+            std::fs::create_dir(&staged).unwrap();
+            std::fs::write(staged.join("config.toml"), "font_size = 28").unwrap();
+            std::fs::rename(base, base.with_file_name("retired")).unwrap();
+            std::fs::rename(staged, base).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 28.0);
+            for size in [33, 34] {
+                std::fs::write(path, format!("font_size = {size}")).unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(current.lock().as_ref().unwrap().font_size, size as f32);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reloads_external_script_targets_after_each_atomic_save() {
+        with_watched_config("external-script", |path, _, changes| {
+            let dir = path.parent().unwrap();
+            let scripts = dir.join("scripts");
+            let external = dir.with_file_name("external");
+            std::fs::create_dir(&scripts).unwrap();
+            std::fs::create_dir(&external).unwrap();
+            let target = external.join("example.lua");
+            std::fs::write(&target, "return 'initial'").unwrap();
+            std::os::unix::fs::symlink(&target, scripts.join("example.lua")).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            for text in ["return 'first'", "return 'second'"] {
+                let replacement = external.join("replacement");
+                std::fs::write(&replacement, text).unwrap();
+                std::fs::rename(&replacement, &target).unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_watched_config(
+        name: &str,
+        exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>),
+    ) {
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("term41-{name}-{}-{stamp}", std::process::id()));
+        let base = root.join("config");
+        let path = base.join("config.toml");
+        let current = Mutex::new(Some(Config::default()));
+        std::thread::scope(|scope| {
+            let (sender, events) = mpsc::channel();
+            let sender = std::sync::Arc::new(sender);
+            let weak = std::sync::Arc::downgrade(&sender);
+            let watcher = watch_config_dir(&base, move |event| {
+                if let Some(sender) = weak.upgrade() {
+                    let _ = sender.send(event);
+                }
+            })
+            .unwrap();
+            let (changed, changes) = mpsc::channel();
+            let watched_path = &path;
+            let shared_config = &current;
+            scope.spawn(move || {
+                watch_config_events(
+                    watcher,
+                    events,
+                    watched_path,
+                    shared_config,
+                    WatchPaths::default(),
+                    || {
+                        let _ = changed.send(());
+                    },
+                );
+            });
+            exercise(&path, &current, &changes);
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn reloading_an_invalid_replacement_does_not_enable_default_shortcuts() {

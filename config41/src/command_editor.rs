@@ -135,7 +135,7 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
     }
 }
 
-fn load_command_completion_files(paths: &[PathBuf]) -> Vec<CommandCompletionConfig> {
+pub(crate) fn load_command_completion_files(paths: &[PathBuf]) -> Vec<CommandCompletionConfig> {
     let mut completions = Vec::new();
     for path in paths {
         let loaded = match load_command_completion_file(path) {
