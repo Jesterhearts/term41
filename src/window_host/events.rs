@@ -531,6 +531,20 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
+        if let Some(owner @ ImeOwner::Tab(..)) = self.keyboard.ime_owner
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::Ime(_)
+            )
+            && owner != super::input::active_ime_owner(self)
+        {
+            // Keep the canceled owner until the IME commits or begins a fresh
+            // composition, even if the old UI is reopened in the meantime.
+            self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+            update_preedit(self, None);
+        }
         if let Some(input) = &mut self.input.new_tab_input
             && let WindowEvent::Ime(Ime::Commit(text)) = event
         {

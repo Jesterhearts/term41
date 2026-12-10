@@ -1130,21 +1130,23 @@ pub(crate) fn csi_apply(
                         };
                         let old_cols = viewport.cols;
                         let rows = viewport.rows;
+                        let host_rows = rows + screen::status_line_rows(screen);
                         for (s, primary) in [
                             (&mut *screen, !*on_alt_screen),
                             (&mut *stash, *on_alt_screen),
                         ] {
+                            let screen_rows = host_rows.saturating_sub(screen::status_line_rows(s));
                             screen::resize_screen(
                                 s,
                                 old_cols,
-                                rows,
+                                screen_rows,
                                 new_cols,
-                                rows,
+                                screen_rows,
                                 primary.then_some(&mut *metadata),
                             );
                         }
                         viewport.cols = new_cols;
-                        *pending_resize = Some((new_cols, rows + screen::status_line_rows(screen)));
+                        *pending_resize = Some((new_cols, host_rows));
                         if !modes.decncsm {
                             let view = screen::screen_viewport(screen, viewport);
                             screen::clear_visible(screen, &view);

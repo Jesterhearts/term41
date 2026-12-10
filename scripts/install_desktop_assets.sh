@@ -73,7 +73,13 @@ default_exec_command() {
 quote_exec_path() {
     case $1 in
         /*) ;;
-        */*) set -- "$(pwd -P)/$1" ;;
+        */*)
+            # Keep any trailing newlines in the directory name. Remove only
+            # the newline printed by pwd and the sentinel after it.
+            current=$(pwd -P && printf '.') || die "could not resolve the working directory"
+            current=${current%??}
+            set -- "$current/$1"
+            ;;
     esac
     # Exec quoting is decoded after Desktop Entry string escapes. Percent
     # characters also need escaping so the launcher does not expand them.

@@ -403,9 +403,7 @@ fn path_completion_candidates(
 ) -> Option<Vec<PathCompletionCandidate>> {
     let mut candidates = BinaryHeap::new();
     for entry in fs::read_dir(&request.directory).ok()?.take(max_entries) {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry.ok()?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };

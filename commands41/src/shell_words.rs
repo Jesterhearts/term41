@@ -35,8 +35,8 @@ impl CompletionWordScan {
             return false;
         }
         match self.quote {
-            Some(quote) if ch == quote => self.quote = None,
             Some('"') if ch == escape_character => self.escaping_next = true,
+            Some(quote) if ch == quote => self.quote = None,
             Some(_) => {}
             None if ch == escape_character => self.escaping_next = true,
             None if matches!(ch, '\'' | '"') => self.quote = Some(ch),

@@ -139,7 +139,13 @@ pub(crate) fn rasterize_glyph(
 fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
     let width = (font_system.cell_width / 2).max(1);
     let height = (font_system.cell_height / 2).max(1);
-    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    let Some(area) = width
+        .checked_mul(height)
+        .filter(|&area| area <= MAX_GLYPH_PIXELS)
+    else {
+        return empty_glyph();
+    };
+    let mut pixels = Vec::with_capacity((area * 4) as usize);
     for y in 0..height {
         for x in 0..width {
             let border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;

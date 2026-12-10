@@ -1543,7 +1543,8 @@ pub(crate) fn execute_popup_action(
             } else {
                 show_toast(
                     host,
-                    "Multiline command needs bracketed paste or editor; use Copy Command",
+                    "A command with tabs or line breaks needs bracketed paste or the editor; use \
+                     Copy Command",
                 );
             }
         }
