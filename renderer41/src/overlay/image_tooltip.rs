@@ -26,11 +26,11 @@ pub fn image_tooltip(
         .iter()
         .filter(|image| {
             let clip = content.for_image(image, layout);
-            let (left, top) = layout.image_origin(image);
+            let (left, top, width, height) = layout.image_rect(image);
             x >= left.max(clip.left)
-                && x < (left + image.display_width as f32).min(clip.right)
+                && x < (left + width).min(clip.right)
                 && y >= top.max(clip.top)
-                && y < (top + image.display_height as f32).min(clip.bottom)
+                && y < (top + height).min(clip.bottom)
         })
         .max_by(|left, right| image_render_order(left, right, layout))?;
     let name = image.name.as_deref()?.trim();

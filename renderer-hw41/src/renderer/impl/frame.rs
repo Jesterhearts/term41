@@ -221,9 +221,9 @@ pub(super) fn build_image_geometry(
         if width == 0 || height == 0 {
             continue;
         }
-        let (base_x, base_y) = layout.image_origin(vis);
-        if base_x.max(clip.left) >= (base_x + vis.display_width as f32).min(clip.right)
-            || base_y.max(clip.top) >= (base_y + vis.display_height as f32).min(clip.bottom)
+        let (base_x, base_y, display_width, display_height) = layout.image_rect(vis);
+        if base_x.max(clip.left) >= (base_x + display_width).min(clip.right)
+            || base_y.max(clip.top) >= (base_y + display_height).min(clip.bottom)
         {
             continue;
         }
@@ -240,8 +240,8 @@ pub(super) fn build_image_geometry(
             None => continue,
         };
 
-        let scale_x = vis.display_width as f32 / width as f32;
-        let scale_y = vis.display_height as f32 / height as f32;
+        let scale_x = display_width / width as f32;
+        let scale_y = display_height / height as f32;
 
         for tile in &entry.tiles {
             let a = &tile.alloc;
@@ -612,9 +612,9 @@ pub(super) fn build_render_geometry(
             font_system,
             renderer41::overlay::toast(toast, &chrome_layout, &card_style, surface_size),
             &chrome_layout,
-            &mut geometry.top_overlay_bg_vertices,
-            &mut geometry.top_overlay_bg_indices,
-            &mut geometry.top_overlay_fg,
+            &mut geometry.toast_bg_vertices,
+            &mut geometry.toast_bg_indices,
+            &mut geometry.toast_fg,
         );
     }
 
@@ -706,6 +706,9 @@ pub(super) fn build_render_geometry(
         geometry.top_overlay_bg_vertices.clear();
         geometry.top_overlay_bg_indices.clear();
         geometry.top_overlay_fg = Default::default();
+        geometry.toast_bg_vertices.clear();
+        geometry.toast_bg_indices.clear();
+        geometry.toast_fg = Default::default();
         geometry.dialog_bg_vertices.clear();
         geometry.dialog_bg_indices.clear();
         geometry.dialog_fg = Default::default();
@@ -1133,6 +1136,14 @@ pub(super) fn upload_render_geometry(
         &geometry.dialog_bg_vertices,
         &geometry.dialog_bg_indices,
     );
+    renderer.uploads.toast_bg.upload(
+        device,
+        queue,
+        "toast_bg_verts",
+        "toast_bg_idx",
+        &geometry.toast_bg_vertices,
+        &geometry.toast_bg_indices,
+    );
     upload_fg_geometry(
         device,
         queue,
@@ -1157,6 +1168,12 @@ pub(super) fn upload_render_geometry(
         queue,
         &mut renderer.uploads.top_overlay_fg,
         &geometry.top_overlay_fg,
+    );
+    upload_fg_geometry(
+        device,
+        queue,
+        &mut renderer.uploads.toast_fg,
+        &geometry.toast_fg,
     );
     upload_fg_geometry(
         device,
@@ -1312,6 +1329,7 @@ pub(super) fn submit_render_passes(
             &renderer.uploads.top_overlay_bg,
             &renderer.uploads.top_overlay_fg,
         ),
+        (&renderer.uploads.toast_bg, &renderer.uploads.toast_fg),
         (&renderer.uploads.dialog_bg, &renderer.uploads.dialog_fg),
     ];
     if overlay_layers

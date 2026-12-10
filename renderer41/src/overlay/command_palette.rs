@@ -13,6 +13,8 @@ struct PaletteLayout {
     text_cells: usize,
     first_row: usize,
     visible_rows: usize,
+    header_padding: usize,
+    footer_padding: usize,
 }
 
 fn display_width(text: &str) -> usize {
@@ -29,12 +31,22 @@ pub fn command_palette_row_at(
     (x, y): (f32, f32),
 ) -> Option<usize> {
     let panel = palette_layout(view, cell, surface, tab_bar_h)?;
-    let rows_y = panel.y + 2.0 * cell.1;
+    let rows_y = panel.y + (panel.header_padding + 1) as f32 * cell.1;
     (x >= panel.x
         && x < panel.x + panel.width
         && y >= rows_y
         && y < rows_y + panel.visible_rows as f32 * cell.1)
         .then(|| panel.first_row + ((y - rows_y) / cell.1) as usize)
+}
+
+pub fn command_palette_can_accept(
+    view: &CommandPaletteView,
+    cell: (f32, f32),
+    surface: (f32, f32),
+    tab_bar_h: f32,
+) -> bool {
+    palette_layout(view, cell, surface, tab_bar_h)
+        .is_some_and(|panel| panel.visible_rows > 0 && panel.text_cells > 0)
 }
 
 fn palette_layout(
@@ -43,7 +55,7 @@ fn palette_layout(
     (surface_w, surface_h): (f32, f32),
     tab_bar_h: f32,
 ) -> Option<PaletteLayout> {
-    if cell_w <= 0.0 || cell_h <= 0.0 {
+    if cell_w <= 0.0 || cell_h <= 0.0 || surface_w < cell_w || surface_h < tab_bar_h + cell_h {
         return None;
     }
     let surface_cols = (surface_w / cell_w).floor().max(1.0) as usize;
@@ -58,15 +70,16 @@ fn palette_layout(
         .min(surface_cols);
     let width = width_cells as f32 * cell_w;
     let x = ((surface_w - width) * 0.5).floor().max(0.0);
-    let y = tab_bar_h + 3.0 * cell_h;
-    if y >= surface_h {
-        return None;
-    }
-    let available_rows = ((surface_h - y) / cell_h).floor() as usize;
+    let total_rows = ((surface_h - tab_bar_h) / cell_h).floor() as usize;
+    let top_margin = total_rows.saturating_sub(4).min(3);
+    let available_rows = total_rows - top_margin;
+    let header_padding = usize::from(available_rows >= 3);
+    let footer_padding = usize::from(available_rows >= 4);
+    let y = tab_bar_h + top_margin as f32 * cell_h;
     let visible_rows = palette_view
         .labels
         .len()
-        .min(available_rows.saturating_sub(3));
+        .min(available_rows - 1 - header_padding - footer_padding);
     let selected = palette_view
         .selected
         .min(palette_view.labels.len().saturating_sub(1));
@@ -77,9 +90,15 @@ fn palette_layout(
         x,
         y,
         width,
-        text_cells: width_cells.saturating_sub(2),
+        text_cells: if width_cells > 2 {
+            width_cells - 2
+        } else {
+            width_cells
+        },
         first_row,
         visible_rows,
+        header_padding,
+        footer_padding,
     })
 }
 
@@ -97,6 +116,8 @@ pub fn command_palette(
         text_cells,
         first_row,
         visible_rows,
+        header_padding,
+        footer_padding,
     }) = palette_layout(
         palette_view,
         (layout.cell_w, layout.cell_h),
@@ -110,12 +131,19 @@ pub fn command_palette(
     let selected = palette_view
         .selected
         .min(palette_view.labels.len().saturating_sub(1));
-    let panel_h = (visible_rows + 3) as f32 * layout.cell_h;
+    let panel_h = (visible_rows + header_padding + footer_padding + 1) as f32 * layout.cell_h;
+    let query_y = panel_y + header_padding as f32 * layout.cell_h;
+    let text_x = panel_x
+        + if panel_w > 2.0 * layout.cell_w {
+            layout.cell_w
+        } else {
+            0.0
+        };
 
     let text_fg = style.text;
     overlay.card((panel_x, panel_y, panel_w, panel_h), style);
     overlay.item(
-        (panel_x, panel_y + layout.cell_h, panel_w, layout.cell_h),
+        (panel_x, query_y, panel_w, layout.cell_h),
         style,
         style.control,
     );
@@ -124,16 +152,16 @@ pub fn command_palette(
     let query_cells = query.len();
     overlay.labels.push(Label {
         cells: query,
-        x: panel_x + layout.cell_w,
-        y: panel_y + layout.cell_h,
+        x: text_x,
+        y: query_y,
         color: text_fg,
         round_y_up: false,
     });
     if palette_view.show_cursor && text_cells > 0 {
         overlay.rect(
             (
-                panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
-                panel_y + layout.cell_h + 2.0,
+                text_x + query_cells as f32 * layout.cell_w,
+                query_y + 2.0,
                 1.0,
                 (layout.cell_h - 4.0).max(1.0),
             ),
@@ -149,7 +177,7 @@ pub fn command_palette(
         .take(visible_rows)
         .enumerate()
     {
-        let row_y = panel_y + (visible_idx + 2) as f32 * layout.cell_h;
+        let row_y = query_y + (visible_idx + 1) as f32 * layout.cell_h;
         if item_idx == selected {
             overlay.item(
                 (panel_x, row_y, panel_w, layout.cell_h),
@@ -160,7 +188,7 @@ pub fn command_palette(
 
         overlay.labels.push(Label {
             cells: crate::text::chrome_cells(label, text_cells),
-            x: panel_x + layout.cell_w,
+            x: text_x,
             y: row_y,
             color: text_fg,
             round_y_up: false,
@@ -208,5 +236,29 @@ mod tests {
         assert_eq!(row_at(200.0, 160.0), Some(5));
         assert_eq!(row_at(58.0, 160.0), None);
         assert_eq!(row_at(200.0, 180.0), None);
+    }
+
+    #[test]
+    fn short_palette_keeps_the_selected_row_visible_and_clickable() {
+        let view = CommandPaletteView {
+            query: "Open".into(),
+            labels: (0..9).map(|i| format!("Open option {i}")).collect(),
+            selected: 7,
+            show_cursor: true,
+        };
+        let cell = (10.0, 20.0);
+        let bar = 20.0;
+        for rows in [3.0, 6.0] {
+            let surface = (400.0, bar + rows * cell.1);
+            let panel = palette_layout(&view, cell, surface, bar).unwrap();
+            let y = panel.y
+                + (panel.header_padding + 1 + view.selected - panel.first_row) as f32 * cell.1;
+            assert!(command_palette_can_accept(&view, cell, surface, bar));
+            assert_eq!(
+                command_palette_row_at(&view, cell, surface, bar, (200.0, y)),
+                Some(7)
+            );
+        }
+        assert!(!command_palette_can_accept(&view, cell, (400.0, 40.0), bar));
     }
 }

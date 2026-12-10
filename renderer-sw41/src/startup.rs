@@ -1160,6 +1160,7 @@ fn paint_shaped_label(
 
     let baseline = font_system.baseline_offset();
     for glyph in glyphs {
+        let color = row.fg[usize::from(glyph.col)];
         let raster = cached_glyph(
             glyph_cache,
             font_system,
@@ -1168,7 +1169,7 @@ fn paint_shaped_label(
             glyph.cells_wide,
             false,
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
-            [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
+            [color.red, color.green, color.blue],
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
@@ -1186,7 +1187,7 @@ fn paint_shaped_label(
             gx.round() as i32,
             gy.round() as i32,
             &raster,
-            glyph.fg,
+            color,
         );
     }
 }
@@ -1284,7 +1285,9 @@ fn paint_row_decorations(
             (cell_x, row_top, cell_w, cell_h),
             painted.fg,
             |(x, y, w, h), color| {
-                fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, 255);
+                let (x, w) = pixel_span(x, x + w);
+                let (y, h) = pixel_span(y, y + h);
+                fill_rect_rgba(buffer, width, height, PixelRect { x, y, w, h }, color, 255);
             },
         );
     }
@@ -1451,7 +1454,7 @@ fn paint_visible_images(
             continue;
         }
 
-        let (dst_x, dst_y) = layout.image_origin(image);
+        let (dst_x, dst_y, dst_w, dst_h) = layout.image_rect(image);
         let clip = content_clip.for_image(image, layout);
         blit_scaled_rgba(
             buffer,
@@ -1460,8 +1463,8 @@ fn paint_visible_images(
             [clip.left, clip.top, clip.right, clip.bottom],
             dst_x,
             dst_y,
-            image.display_width as f32,
-            image.display_height as f32,
+            dst_w,
+            dst_h,
             image.image.width as usize,
             image.image.height as usize,
             image.source_bounds().map(|edge| edge as usize),
@@ -1946,6 +1949,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_menu_uses_the_same_label_colors_in_reverse_video() {
+        let mut snap = test_snapshot(40, 12, &[0]);
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut glyphs = HashMap::new();
+        let menu = TabContextMenu {
+            tab_id: renderer41::TabId(1),
+            x: 24.0,
+            hovered_item: None,
+        };
+        let mut paint = |snap: &TermSnapshot| {
+            let mut buffer = vec![0; 440 * 200];
+            let cell_w = fonts.cell_width as i32;
+            let cell_h = fonts.cell_height as i32;
+            paint_tab_context_menu(
+                &mut fonts,
+                &mut glyphs,
+                snap,
+                &mut buffer,
+                440,
+                200,
+                &menu,
+                cell_w,
+                cell_h,
+                20,
+            );
+            buffer
+        };
+        let normal = paint(&snap);
+        snap.screen_reverse = true;
+        assert_eq!(paint(&snap), normal);
+    }
+
+    #[test]
     fn resize_with_same_column_count_paints_the_extra_pixel() {
         let mut snap = test_snapshot(2, 1, &[0]);
         let row = Arc::make_mut(&mut snap.rows[0]);
@@ -2021,11 +2057,13 @@ mod tests {
             source_rect: Some([1, 0, 1, 1]),
             image: image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
             id: 1,
+            placement_order: 1,
             kitty_image_id: Some(1),
             kitty_pixel_revision: Some(1),
             screen_row: 0,
             screen_col: 0,
             clip_cell: None,
+            placeholder_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
             display_width: 2,
@@ -2417,11 +2455,13 @@ mod tests {
             source_rect: None,
             image: image41::DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]),
             id: 7,
+            placement_order: 7,
             kitty_image_id: None,
             kitty_pixel_revision: None,
             screen_row: 1,
             screen_col: 0,
             clip_cell: None,
+            placeholder_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
             display_width: 1,

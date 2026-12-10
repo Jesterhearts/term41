@@ -51,21 +51,19 @@ pub fn image_render_order(
     right: &VisibleImage,
     layout: &FrameLayout,
 ) -> Ordering {
-    let page_x =
-        |image: &VisibleImage| image.screen_col as f32 * layout.cell_w + image.cell_x_offset as f32;
-    let page_y = |image: &VisibleImage| {
-        image.screen_row as f32 * layout.cell_h + layout.block_y_offset + image.cell_y_offset as f32
-    };
+    let (left_x, left_y, _, _) = layout.image_rect(left);
+    let (right_x, right_y, _, _) = layout.image_rect(right);
     left.z_index
         .cmp(&right.z_index)
-        .then_with(|| page_y(left).total_cmp(&page_y(right)))
-        .then_with(|| page_x(left).total_cmp(&page_x(right)))
+        .then_with(|| left_y.total_cmp(&right_y))
+        .then_with(|| left_x.total_cmp(&right_x))
         .then_with(|| {
             left.kitty_image_id
                 .unwrap_or(u32::MAX)
                 .cmp(&right.kitty_image_id.unwrap_or(u32::MAX))
         })
-        .then_with(|| left.id.cmp(&right.id))
+        .then_with(|| left.placement_order.cmp(&right.placement_order))
+        .then_with(|| left.clip_cell.cmp(&right.clip_cell))
 }
 
 impl ClipRect {
@@ -108,16 +106,44 @@ impl FrameLayout {
         }
     }
 
-    pub fn image_origin(
+    pub fn image_rect(
         &self,
         image: &VisibleImage,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, f32, f32) {
+        let (x_offset, y_offset, width, height) = image.placeholder_fit.map_or_else(
+            || {
+                (
+                    image.cell_x_offset as f32,
+                    image.cell_y_offset as f32,
+                    image.display_width as f32,
+                    image.display_height as f32,
+                )
+            },
+            |fit| {
+                let [_, _, source_w, source_h] = image.source_bounds();
+                let (source_w, source_h) = (source_w.max(1) as f32, source_h.max(1) as f32);
+                let box_w = (fit.columns != 0).then_some(fit.columns as f32 * self.cell_w);
+                let box_h = (fit.rows != 0).then_some(fit.rows as f32 * self.cell_h);
+                let scale = match (box_w, box_h) {
+                    (Some(w), Some(h)) => (w / source_w).min(h / source_h),
+                    (Some(w), None) => w / source_w,
+                    (None, Some(h)) => h / source_h,
+                    (None, None) => 1.0,
+                };
+                let (w, h) = (source_w * scale, source_h * scale);
+                (
+                    fit.x_offset as f32 + (box_w.unwrap_or(w) - w) * 0.5,
+                    fit.y_offset as f32 + (box_h.unwrap_or(h) - h) * 0.5,
+                    w,
+                    h,
+                )
+            },
+        );
         (
-            image.screen_col as f32 * self.cell_w + self.gutter_px + image.cell_x_offset as f32,
-            image.screen_row as f32 * self.cell_h
-                + self.tab_bar_h
-                + self.block_y_offset
-                + image.cell_y_offset as f32,
+            image.screen_col as f32 * self.cell_w + self.gutter_px + x_offset,
+            image.screen_row as f32 * self.cell_h + self.tab_bar_h + self.block_y_offset + y_offset,
+            width,
+            height,
         )
     }
 

@@ -90,6 +90,7 @@ pub use crate::graphics::KittyFileRequest;
 pub use crate::graphics::PreparedKittyFile;
 pub use crate::image::PlacedImage;
 pub use crate::image::PlacedImageData;
+pub use crate::image::PlaceholderFit;
 pub use crate::image::VisibleImage;
 pub use crate::image::is_kitty_unicode_placeholder_cell;
 pub use crate::io::clipboard::ClipboardRequest;

@@ -61,8 +61,12 @@ pub(crate) fn image_layout(
     }
     let area_width = box_width.unwrap_or(fitted_width);
     let area_height = box_height.unwrap_or(fitted_height);
-    let cols = area_width.div_ceil(cell_width);
-    let rows = area_height.div_ceil(cell_height);
+    let cols = box_width
+        .unwrap_or(area_width.checked_add(x)?)
+        .div_ceil(cell_width);
+    let rows = box_height
+        .unwrap_or(area_height.checked_add(y)?)
+        .div_ceil(cell_height);
     if area_width == 0
         || area_height == 0
         || area_width > MAX_PLACEMENT_PIXELS
@@ -392,10 +396,12 @@ impl PlacedImage {
         &mut self,
         cell_size: (u32, u32),
     ) {
-        if let Some(layout) = self
-            .kitty_geometry
-            .and_then(|geometry| geometry.layout(cell_size))
-        {
+        if let Some(geometry) = self.kitty_geometry {
+            let Some(layout) = geometry.layout(cell_size) else {
+                self.display_width = 0;
+                self.display_height = 0;
+                return;
+            };
             self.display_width = layout.width;
             self.display_height = layout.height;
             self.cell_x_offset = layout.x;
@@ -529,8 +535,10 @@ pub struct VisibleImage {
     pub name: Option<Arc<str>>,
     /// Kitty source crop, when this snapshot still references the full frame.
     pub source_rect: Option<[u32; 4]>,
-    /// Terminal-local image id.
+    /// Renderer cache identity, including the shared image's frame revision.
     pub id: u64,
+    /// Stable placement identity used to order overlapping images.
+    pub placement_order: u64,
     /// Kitty protocol image id, when available.
     pub kitty_image_id: Option<u32>,
     /// Shared pixel identity for Kitty placements of the same source frame.
@@ -545,6 +553,8 @@ pub struct VisibleImage {
     /// Only draw the portion of this image inside this Unicode placeholder
     /// cell, given as (screen row, screen column).
     pub clip_cell: Option<(u32, u32)>,
+    /// Cell bounds and offsets to fit again at the renderer's actual row pitch.
+    pub placeholder_fit: Option<PlaceholderFit>,
     /// Pixel offset from the placement cell.
     pub cell_x_offset: u32,
     /// Pixel offset from the placement cell.
@@ -561,6 +571,14 @@ pub struct VisibleImage {
     pub next_frame_in: Option<Duration>,
     /// Vertical stacking order.
     pub z_index: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlaceholderFit {
+    pub columns: u32,
+    pub rows: u32,
+    pub x_offset: u32,
+    pub y_offset: u32,
 }
 
 impl VisibleImage {

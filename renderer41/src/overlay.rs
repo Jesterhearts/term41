@@ -10,6 +10,7 @@ mod toast;
 pub use command_completion::CompletionPaint;
 pub use command_completion::command_completion;
 pub use command_palette::command_palette;
+pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_row_at;
 pub use history_confirmation::history_confirmation_modal;
 pub use history_deletion::history_deletion;
