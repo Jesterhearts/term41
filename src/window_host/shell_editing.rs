@@ -95,13 +95,13 @@ pub(crate) fn handoff_shell_input(
 pub(crate) fn sync_shell_input(
     target: &mut InputEndpoint,
     view: &CommandLineView,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     if !shell_editing_active(target) {
-        return Ok(());
+        return Ok(false);
     }
     let terminal = target.terminal.lock();
     if command_editor_input_context(&terminal).is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let bracketed_paste = terminal.modes.bracketed_paste;
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
@@ -123,7 +123,7 @@ pub(crate) fn sync_shell_input(
             }
             target.shell_editing.sent = Some((view.text.clone(), view.cursor));
             target.shell_editing.confirmed = Some(target.command_editor.clone());
-            Ok(())
+            Ok(true)
         }
         Err(error) => {
             restore_shell_editor(target);

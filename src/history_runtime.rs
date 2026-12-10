@@ -44,15 +44,26 @@ impl HistoryJob {
 }
 
 impl HistoryWriter {
-    /// Queue the reported directory along with the command. Resolve its
-    /// filesystem identity on the worker so a mount cannot block input.
+    #[cfg(test)]
     pub(crate) fn enqueue(
         &mut self,
         request: StoreCommandRequest,
     ) {
+        self.enqueue_for_directory(request, None);
+    }
+
+    pub(crate) fn enqueue_for_directory(
+        &mut self,
+        request: StoreCommandRequest,
+        key: Option<history41::DirectoryKey>,
+    ) {
         if !self.submit(move |store| match store {
             Ok(store) => {
-                if let Err(error) = history41::store_command(store, request) {
+                let result = match key {
+                    Some(key) => history41::store_command_in_directory(store, request, key),
+                    None => history41::store_command(store, request),
+                };
+                if let Err(error) = result {
                     warn!("persistent command history write failed: {error}");
                 }
             }

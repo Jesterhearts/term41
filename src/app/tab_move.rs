@@ -258,6 +258,7 @@ impl AppHost {
         let host = self.windows.get_mut(&target.id).unwrap();
         if host.input.pending_tab_changes == 0 {
             activate_input_tab(host, Some(id));
+            host.finish_input_transfer(id);
         }
         unpark_thread_if_started(&host.render.thread_handle);
         if source != target

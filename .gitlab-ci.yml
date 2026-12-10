@@ -13,7 +13,7 @@ workspace:
     - cargo test --locked --workspace
     - 'cargo test --locked -p term41 --features testonly-perf-ctrl-c --bin term41 perf_ctrl_c::'
     # PowerShell runs separately because it is not in the Debian package repository.
-    - cargo test --locked -p hooks41 -- --ignored --skip powershell_hook_reports_prompt_and_command_lifecycle
+    - cargo test --locked -p hooks41 -- --ignored --skip powershell_hook_
     - cargo test --locked -p term41 --no-default-features
     - cargo test --locked -p image41 --no-default-features
     - sh scripts/test_desktop_launcher.sh
@@ -50,8 +50,8 @@ windows:
     default: false
   script:
     - cargo check --locked -p term41 -p selftest41 --all-targets
-    - cargo test --locked -p term41 --no-default-features --bin term41 instance::
-    - cargo test --locked -p term41 --no-default-features --bin term41 command_catalog::
+    - 'cargo test --locked -p term41 --no-default-features --bin term41 instance::'
+    - 'cargo test --locked -p term41 --no-default-features --bin term41 command_catalog::'
     - cargo test --locked -p commands41 --lib
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
@@ -81,7 +81,7 @@ powershell:
     - apt-get update
     - apt-get install -y --no-install-recommends powershell
   script:
-    - cargo test --locked -p hooks41 powershell_hook_reports_prompt_and_command_lifecycle -- --ignored
+    - cargo test --locked -p hooks41 powershell_hook_ -- --ignored
 
 format:
   stage: test

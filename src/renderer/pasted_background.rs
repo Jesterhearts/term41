@@ -123,6 +123,21 @@ pub(super) struct PreparedWallpaperPaste {
     pub(super) first: std::sync::Arc<BackgroundFrame>,
 }
 
+pub(super) struct WallpaperPasteWorker {
+    pub(super) result: std::sync::mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>,
+    pub(super) thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WallpaperPasteWorker {
+    fn drop(&mut self) {
+        // Joining lets the worker reap its clipboard helper. The receiver
+        // then drops any uncommitted result and removes its staging file.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl WallpaperPaste {
     #[cfg(feature = "hardware-accelerated")]
     pub(super) fn destination(&self) -> &Path {

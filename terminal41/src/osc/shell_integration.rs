@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use super::directory;
@@ -15,6 +16,10 @@ use crate::screen::grid::Viewport;
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
+    pending_directory: Option<(PathBuf, PathBuf)>,
+    pub(crate) directory: Option<(PathBuf, PathBuf)>,
+    pending_history_path: Option<PathBuf>,
+    pub(crate) history_path: Option<PathBuf>,
     right_prompt_start: Option<(u64, u32)>,
     pub(crate) right_prompt: Option<(u64, std::ops::Range<u32>)>,
 }
@@ -31,6 +36,13 @@ impl std::fmt::Debug for ShellPromptTrust {
 }
 
 impl ShellPromptTrust {
+    pub(crate) fn reset_prompt(&mut self) {
+        *self = Self {
+            token: self.token.take(),
+            ..Self::default()
+        };
+    }
+
     pub(crate) fn clear_right_prompt(&mut self) {
         self.right_prompt_start = None;
         self.right_prompt = None;
@@ -42,12 +54,29 @@ impl ShellPromptTrust {
         bytes: &[u8],
         phase: ShellIntegrationPhase,
         on_alt_screen: bool,
+        logical: Option<&std::path::Path>,
     ) {
         let (protocol, rest) = split_osc(bytes);
         if !matches!(protocol, b"133" | b"633") || on_alt_screen {
             return;
         }
         let (kind, args) = split_osc(rest);
+        if protocol == b"133" && matches!(kind, b"P" | b"H") {
+            let (token, uri) = split_osc(args);
+            if self.matches_token(token)
+                && let Some(DirectoryAction::Set {
+                    path,
+                    local_uri: true,
+                }) = directory::parse_file_uri(uri)
+            {
+                if kind == b"P" {
+                    self.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
+                } else {
+                    self.pending_history_path = Some(path);
+                }
+            }
+            return;
+        }
         let action = parse_lifecycle(kind, args);
         if action.is_some() {
             self.clear_right_prompt();
@@ -57,15 +86,37 @@ impl ShellPromptTrust {
                 self.authenticated = protocol == b"133"
                     && (phase == ShellIntegrationPhase::Prompt
                         || phase == ShellIntegrationPhase::Command && self.authenticated)
-                    && args.strip_prefix(b"term41=").is_some_and(|token| {
-                        self.token
-                            .as_ref()
-                            .is_some_and(|expected| token == expected.as_bytes())
-                    });
+                    && self.matches_token(args);
+                if self.authenticated {
+                    if let Some(directory) = self.pending_directory.take() {
+                        self.directory = Some(directory);
+                    }
+                    if let Some(path) = self.pending_history_path.take() {
+                        self.history_path = Some(path);
+                    }
+                } else {
+                    self.reset_prompt();
+                }
             }
-            Some(_) => self.authenticated = false,
+            Some(ShellIntegrationAction::PromptStart) => {
+                self.authenticated = false;
+                self.directory = None;
+                self.history_path = None;
+            }
+            Some(_) => self.reset_prompt(),
             None => {}
         }
+    }
+
+    fn matches_token(
+        &self,
+        marker: &[u8],
+    ) -> bool {
+        marker.strip_prefix(b"term41=").is_some_and(|token| {
+            self.token
+                .as_ref()
+                .is_some_and(|expected| token == expected.as_bytes())
+        })
     }
 
     pub(crate) fn observe_right_prompt(

@@ -16,16 +16,22 @@ use crate::report::write_visibility_report;
 
 pub(crate) fn drain_host_reports(
     terminal: &mut Terminal,
-    out: &mut Vec<u8>,
+    effects: &mut TerminalEffects,
 ) {
-    out.append(&mut terminal.pending_resize_report);
-    out.append(&mut terminal.pending_color_scheme_reports);
-    out.append(&mut terminal.pending_visibility_reports);
+    effects
+        .host_bytes
+        .append(&mut terminal.pending_resize_report);
+    effects
+        .host_bytes
+        .append(&mut terminal.pending_color_scheme_reports);
+    effects
+        .host_bytes
+        .append(&mut terminal.pending_visibility_reports);
     crate::io::clipboard::drain_clipboard_read(
         &mut terminal.clipboard,
         &mut terminal.pending_clipboard_read,
         terminal.protocol.feature_permissions.clipboard.read,
-        out,
+        effects,
     );
 }
 
@@ -326,7 +332,7 @@ impl TerminalProcessor {
         let mut effects = TerminalEffects::default();
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports.
-        drain_host_reports(terminal, &mut effects.host_bytes);
+        drain_host_reports(terminal, &mut effects);
         let mut root_offset = 0;
         terminal.active.defer_palette_rows = true;
         terminal.stash.defer_palette_rows = true;
@@ -397,7 +403,7 @@ impl TerminalProcessor {
                     dcs::HookAccumulation::NotDcs(action) => {
                         use vtepp::Action;
                         if matches!(&action, Action::ApcDispatch(_))
-                            || matches!(&action, Action::OscDispatch(data) if data
+                            || matches!(&action, Action::OscDispatch(data, _) if data
                                 .strip_prefix(b"1337;")
                                 .is_some_and(crate::graphics::is_iterm_image_cmd))
                         {

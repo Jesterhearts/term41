@@ -153,13 +153,13 @@ pub(crate) fn set_command_editor_view(
     host: &mut WindowHost,
     tab_id: TabId,
     mut view: Option<CommandLineView>,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let sync_result = if let Some(view) = &view
         && let Some(target) = host.input.endpoints.get_mut(&tab_id)
     {
         super::sync_shell_input(target, view)
     } else {
-        Ok(())
+        Ok(false)
     };
     if sync_result.is_err() {
         view = command_editor_view_for_tab(host, tab_id);
@@ -205,6 +205,11 @@ pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
 
 impl WindowHost {
     pub(crate) fn invalidate_persistent_history(&mut self) {
+        if self.render.input_state.lock().history_deletion.is_some() {
+            super::close_history_deletion(self);
+        } else {
+            self.modals.invalidate_history_lookup();
+        }
         self.command.recent_history = None;
         self.command.recent_history_retry = None;
         for endpoint in self.input.endpoints.values_mut() {

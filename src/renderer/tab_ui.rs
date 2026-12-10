@@ -29,12 +29,12 @@ pub(super) fn other_tab_ids(
 
 pub(super) fn window_close_needs_confirmation(
     live: &[TabId],
-    confirmed: &[TabId],
+    confirmed: Option<&[TabId]>,
 ) -> bool {
-    if confirmed.is_empty() {
-        live.len() > 1
-    } else {
+    if let Some(confirmed) = confirmed {
         live.iter().any(|id| !confirmed.contains(id))
+    } else {
+        live.len() > 1
     }
 }
 
@@ -79,10 +79,11 @@ mod tests {
     #[test]
     fn close_window_confirmation_applies_only_to_sessions_in_the_prompt() {
         let [a, b, new] = [TabId(1), TabId(2), TabId(3)];
-        assert!(!window_close_needs_confirmation(&[a], &[]));
-        assert!(window_close_needs_confirmation(&[a, b], &[]));
-        assert!(!window_close_needs_confirmation(&[b, a], &[a, b]));
-        assert!(!window_close_needs_confirmation(&[b], &[a, b]));
-        assert!(window_close_needs_confirmation(&[new], &[a, b]));
+        assert!(!window_close_needs_confirmation(&[a], None));
+        assert!(window_close_needs_confirmation(&[a, b], None));
+        assert!(!window_close_needs_confirmation(&[b, a], Some(&[a, b])));
+        assert!(!window_close_needs_confirmation(&[b], Some(&[a, b])));
+        assert!(window_close_needs_confirmation(&[new], Some(&[a, b])));
+        assert!(window_close_needs_confirmation(&[new], Some(&[])));
     }
 }

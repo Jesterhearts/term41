@@ -315,14 +315,18 @@ pub(crate) fn insert_command_editor_text(
     host: &mut WindowHost,
     tab_id: TabId,
     text: String,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let unavailable = "Paste canceled because the command editor closed";
+    let target = host.input.endpoints.get(&tab_id).ok_or(unavailable)?;
+    if super::command_editor_input_context(&target.terminal.lock()).is_none() {
+        return Err(unavailable);
+    }
     let (settings, vim_mode) =
         command_editor_settings_for_mouse(host, tab_id).ok_or(unavailable)?;
     let target = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
     if let Some(actions) = super::pending_editor_actions(target) {
         actions.push(super::DeferredEditorAction::Paste(text));
-        return Ok(());
+        return Ok(false);
     }
 
     apply_input(
@@ -1523,7 +1527,10 @@ pub(crate) fn execute_popup_action(
                 match target {
                     PopupRerunPasteTarget::Editor => {
                         let message = match insert_command_editor_text(host, tab_id, text) {
-                            Ok(()) => "Pasted command into editor; review before Enter",
+                            Ok(true) => "Pasted command into editor; review before Enter",
+                            Ok(false) => {
+                                "Command paste queued; wait for the prompt before pressing Enter"
+                            }
                             Err(error) => error,
                         };
                         show_toast(host, message);

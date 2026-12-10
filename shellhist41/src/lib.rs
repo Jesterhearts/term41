@@ -474,11 +474,19 @@ fn load_powershell_history(
         .rfind(|line| !line.is_empty())
         .and_then(|line| context.resolve(Path::new(line)))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    let raw = read_history_tail(&history_file, ShellHistorySource::PowerShell)?;
+    load_powershell_history_file(&history_file, options.max_entries)
+}
+
+/// Read an effective PSReadLine history path reported by the running shell.
+pub fn load_powershell_history_file(
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    let raw = read_history_tail(path, ShellHistorySource::PowerShell)?;
     Ok(entries(
         ShellHistorySource::PowerShell,
         parse_powershell_history(&String::from_utf8_lossy(&raw)),
-        options.max_entries,
+        limit,
     ))
 }
 

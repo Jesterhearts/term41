@@ -137,35 +137,62 @@ pub(crate) fn finish_recording(
     host: &mut WindowHost,
     result: RecordingResult,
 ) {
-    if let Some(RecordingPopupState::FinishingWindow { confirmed }) = &host.modals.recording_popup
-        && host
-            .input
-            .endpoints
-            .values()
-            .all(|endpoint| !endpoint.recorder.is_busy())
-    {
-        close_after_recordings(host, confirmed.clone());
-    }
     super::show_toast(host, recording_result_message(&result));
+}
+
+pub(crate) fn settle_close_recording(
+    host: &mut WindowHost,
+    result: &RecordingResult,
+) {
+    if let Some(RecordingPopupState::FinishingWindow {
+        confirmed,
+        recordings,
+        failed,
+    }) = &mut host.modals.recording_popup
+    {
+        let before = recordings.len();
+        recordings.retain(|recording| !recording.owns_result(result));
+        if recordings.len() == before {
+            return;
+        }
+        if !matches!(result.end, RecordingEnd::Complete) {
+            *failed = true;
+            update_recording_popup_view(
+                host,
+                Some(RecordingPopupView {
+                    lines: vec![
+                        "Output recording did not finish".into(),
+                        recording_result_message(result),
+                        "Press Enter to close or Escape to keep the window open.".into(),
+                    ],
+                }),
+            );
+        } else if recordings.is_empty() && !*failed {
+            let confirmed = confirmed.clone();
+            close_after_recordings(host, confirmed);
+        }
+    }
 }
 
 pub(crate) fn finalize_recordings_before_close(
     host: &mut WindowHost,
     confirmed: Vec<TabId>,
+    tabs: Vec<TabId>,
 ) {
-    if host
-        .input
-        .endpoints
-        .values()
-        .all(|endpoint| !endpoint.recorder.is_busy())
-    {
+    let recordings: Vec<_> = tabs
+        .iter()
+        .filter_map(|id| host.input.endpoints.get(id))
+        .filter_map(|endpoint| endpoint.recorder.stop_for_window_close())
+        .collect();
+    if recordings.is_empty() {
         close_after_recordings(host, confirmed);
         return;
     }
-    for endpoint in host.input.endpoints.values() {
-        endpoint.recorder.stop();
-    }
-    host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow { confirmed });
+    host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
+        confirmed,
+        recordings,
+        failed: false,
+    });
     update_recording_popup_view(
         host,
         Some(RecordingPopupView {
@@ -179,14 +206,18 @@ pub(crate) fn finalize_recordings_before_close(
     );
 }
 
-pub(crate) fn abandon_recordings_and_close(
-    host: &mut WindowHost,
-    confirmed: Vec<TabId>,
-) {
-    for endpoint in host.input.endpoints.values() {
-        endpoint.recorder.abandon();
+pub(crate) fn abandon_recordings_and_close(host: &mut WindowHost) {
+    if let Some(RecordingPopupState::FinishingWindow {
+        confirmed,
+        recordings,
+        ..
+    }) = &host.modals.recording_popup
+    {
+        for recording in recordings {
+            recording.abandon();
+        }
+        close_after_recordings(host, confirmed.clone());
     }
-    close_after_recordings(host, confirmed);
 }
 
 fn close_after_recordings(

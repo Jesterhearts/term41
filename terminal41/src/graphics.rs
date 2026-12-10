@@ -1191,7 +1191,7 @@ fn placement_anchor(
     let Some(relative) = relative_placement(cmd, screen, store)? else {
         return Ok((
             screen::active_row_index(screen, viewport),
-            screen.cursor.col,
+            crate::parser::visible_cursor_column(screen, viewport),
             true,
         ));
     };
@@ -2022,7 +2022,7 @@ fn place_iterm_image(
             kitty_placement_id: None,
             relative_to: None,
             row,
-            col: screen.cursor.col,
+            col: crate::parser::visible_cursor_column(screen, viewport),
             display_width: layout.width,
             display_height: layout.height,
             cell_x_offset: layout.x,
@@ -2593,6 +2593,28 @@ mod tests {
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].name.as_deref(), Some("picture.png"));
+    }
+
+    #[test]
+    fn inline_images_anchor_at_the_visible_column_during_pending_wrap() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for image in [
+            "\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\".to_owned(),
+            "\x1bPq@\x1b\\".to_owned(),
+            format!("\x1b]1337;File=inline=1;doNotMoveCursor=1:{PNG}\x07"),
+        ] {
+            let mut term = TestTerm::new(5, 3, 50, 16, 8);
+            term.process(b"abcde");
+            term.process(image.as_bytes());
+            let placements = visible_images(&term);
+            assert_eq!(placements.len(), 1, "{image:?}");
+            assert_eq!((placements[0].screen_row, placements[0].screen_col), (0, 4));
+            term.process(b"X");
+            assert_eq!(term.cell_char(1, 0), 'X');
+        }
     }
 
     #[test]

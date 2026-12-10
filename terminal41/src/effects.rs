@@ -25,6 +25,8 @@ pub(crate) fn push_permission<T: PartialEq>(
 pub struct TerminalEffects {
     /// Bytes that must be written back to the PTY, such as query replies.
     pub host_bytes: Vec<u8>,
+    /// Sensitive replies that must stay bound to the approved foreground job.
+    pub clipboard_replies: Vec<crate::io::clipboard::ClipboardReply>,
     /// True when terminal state changed in a way that can affect host-side
     /// input routing or cached editor UI.
     pub input_context_changed: bool,
@@ -47,6 +49,7 @@ impl TerminalEffects {
     /// Return whether this batch produced no host-visible side effects.
     pub fn is_empty(&self) -> bool {
         self.host_bytes.is_empty()
+            && self.clipboard_replies.is_empty()
             && !self.input_context_changed
             && self.resize_request.is_none()
             && !self.text_area_changed
@@ -63,6 +66,7 @@ impl TerminalEffects {
         other: Self,
     ) {
         self.host_bytes.extend(other.host_bytes);
+        self.clipboard_replies.extend(other.clipboard_replies);
         self.input_context_changed |= other.input_context_changed;
         self.text_area_changed |= other.text_area_changed;
         if other.resize_request.is_some() {

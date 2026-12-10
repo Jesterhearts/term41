@@ -178,7 +178,18 @@ impl crate::Terminal {
         }
     }
 
-    pub(crate) fn validate_search_selection(&mut self) {
+    pub(crate) fn validate_retained_selection(&mut self) {
+        if self.selection.as_ref().is_some_and(|selection| {
+            selection.rendered
+                && [selection.anchor, selection.head, selection.origin]
+                    .iter()
+                    .any(|point| {
+                        screen::local_row_for_document_row(&self.active, &self.viewport, point.row)
+                            .is_none()
+                    })
+        }) {
+            self.clear_selection();
+        }
         let Some(original_cells) = self.search_selection_cells.as_deref() else {
             return;
         };

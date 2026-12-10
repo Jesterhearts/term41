@@ -107,6 +107,7 @@ pub(super) fn apply(
     action: ColorControlAction,
     pending_output: &mut Vec<u8>,
     c1_mode: C1Mode,
+    terminator: vtepp::OscTerminator,
     active: &mut Screen,
     stash: &mut Screen,
     palette: &mut ColorPalette,
@@ -123,6 +124,7 @@ pub(super) fn apply(
                     ColorValue::Query => write_palette_query_reply(
                         pending_output,
                         c1_mode,
+                        terminator,
                         operation.index,
                         query_palette.indexed_color(operation.index),
                     ),
@@ -152,6 +154,7 @@ pub(super) fn apply(
                     write_dynamic_query_reply(
                         pending_output,
                         c1_mode,
+                        terminator,
                         operation.target,
                         &query_palette,
                     );
@@ -314,16 +317,23 @@ fn dynamic_target(index: usize) -> Option<DynamicColorTarget> {
 fn write_palette_query_reply(
     pending_output: &mut Vec<u8>,
     c1_mode: C1Mode,
+    terminator: vtepp::OscTerminator,
     index: u8,
     color: Srgb<u8>,
 ) {
     let reply = rgb_reply(color.red, color.green, color.blue);
-    conformance::write_osc(pending_output, c1_mode, format_args!("4;{index};{reply}"));
+    write_color_reply(
+        pending_output,
+        c1_mode,
+        terminator,
+        format_args!("4;{index};{reply}"),
+    );
 }
 
 fn write_dynamic_query_reply(
     pending_output: &mut Vec<u8>,
     c1_mode: C1Mode,
+    terminator: vtepp::OscTerminator,
     target: DynamicColorTarget,
     palette: &ColorPalette,
 ) {
@@ -333,7 +343,28 @@ fn write_dynamic_query_reply(
         DynamicColorTarget::Cursor => (12, palette.cursor.unwrap_or(palette.fg)),
     };
     let reply = rgb_reply(color.red, color.green, color.blue);
-    conformance::write_osc(pending_output, c1_mode, format_args!("{command};{reply}"));
+    write_color_reply(
+        pending_output,
+        c1_mode,
+        terminator,
+        format_args!("{command};{reply}"),
+    );
+}
+
+fn write_color_reply(
+    output: &mut Vec<u8>,
+    c1_mode: C1Mode,
+    terminator: vtepp::OscTerminator,
+    reply: std::fmt::Arguments<'_>,
+) {
+    use std::io::Write;
+    conformance::push_osc_prefix(output, c1_mode);
+    output.write_fmt(reply).expect("write to Vec is infallible");
+    match terminator {
+        vtepp::OscTerminator::Bell => output.push(0x07),
+        vtepp::OscTerminator::Esc => output.extend_from_slice(b"\x1b\\"),
+        vtepp::OscTerminator::C1 => output.push(0x9c),
+    }
 }
 
 /// Format an 8-bit channel as the 16-bit representation used in X11 replies.

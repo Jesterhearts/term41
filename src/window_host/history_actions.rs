@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -60,18 +59,38 @@ fn clearing_directory_history_requires_a_verified_local_report() {
     assert_eq!(history41::all_commands(&store).unwrap().len(), 1);
 
     let local = root.join("local-link");
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    history41::store_command(
+        &store,
+        history_runtime::store_request(
+            "other directory".into(),
+            other.clone(),
+            &CommandEditorConfig::default(),
+        ),
+    )
+    .unwrap();
     std::os::unix::fs::symlink(&cwd, &local).unwrap();
     terminal41::TerminalProcessor::new().process_bytes(
         &mut terminal.lock(),
-        format!("\x1b]7;file://localhost{}\x07", local.display()).as_bytes(),
+        format!(
+            "\x1b]7;file://localhost{}\x07\x1b]133;P;term41=test-token;file://localhost{}\x07\
+             \x1b]133;A\x07\x1b]133;B;term41=test-token\x07",
+            local.display(),
+            std::fs::canonicalize(&cwd).unwrap().display()
+        )
+        .as_bytes(),
     );
+    std::fs::remove_file(&local).unwrap();
+    std::os::unix::fs::symlink(&other, &local).unwrap();
     open_clear_directory_history_confirmation(&mut host, id);
     let Some(Confirmation::History(confirmation)) = host.modals.confirmation.take() else {
         panic!("expected a confirmation for the local prompt directory");
     };
-    std::fs::remove_file(local).unwrap();
     mutate_history(&store, confirmation).unwrap();
-    assert!(history41::all_commands(&store).unwrap().is_empty());
+    let remaining = history41::all_commands(&store).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].command, "other directory");
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -148,6 +167,62 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
     std::fs::remove_dir(root).unwrap();
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn reported_history_path_takes_priority_over_launch_defaults() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    let root = tempfile::tempdir().unwrap();
+    let fallback = root.path().join("fallback.history");
+    let effective = root.path().join("effective.history");
+    std::fs::write(&fallback, "echo fallback\n").unwrap();
+    std::fs::write(&effective, "echo effective\n").unwrap();
+    let (mut host, events) = super::tests::headless_host();
+    let config = CommandEditorConfig {
+        deep_history_integration: true,
+        ..Default::default()
+    };
+    host.render.input_state.lock().command_editor_config = config.clone();
+    let mut term = TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("test"));
+    term.process(
+        format!(
+            "\x1b]133;H;term41=test;file://localhost{}\x07\x1b]133;A\x07\x1b]133;B;term41=test\x07",
+            effective.display(),
+        )
+        .as_bytes(),
+    );
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+    endpoint.hooked_shell = Some(hooks41::Shell::PowerShell);
+    endpoint.shell_history.environment = Some(
+        vec![
+            ("SHELL".into(), "/bin/bash".into()),
+            ("HISTFILE".into(), fallback.into_os_string()),
+        ]
+        .into(),
+    );
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+    assert!(command_editor_history_entries(&mut host, id, &config, None).is_empty());
+    let AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the shell history reply");
+    };
+    host.handle_tab_message(tab, reply);
+    let offers = command_editor_history_entries(&mut host, id, &config, None);
+    assert_eq!(
+        offers
+            .iter()
+            .map(|entry| entry.command.as_str())
+            .collect::<Vec<_>>(),
+        ["echo effective"]
+    );
+}
+
 pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
     render.input_state.lock().history_deletion.is_some()
 }
@@ -202,7 +277,18 @@ pub(crate) fn command_editor_history_entries(
     current_dir: Option<&std::path::Path>,
 ) -> Vec<HistoryEntry> {
     let mut entries = shell_history_entries(host, tab_id, config);
-    entries.extend(persistent_history_entries(host, config, current_dir));
+    let physical = host.input.endpoints.get(&tab_id).and_then(|endpoint| {
+        let terminal = endpoint.terminal.lock();
+        terminal
+            .shell_prompt_directory()
+            .map(|(_, physical)| physical.to_owned())
+    });
+    entries.extend(persistent_history_entries(
+        host,
+        config,
+        current_dir,
+        physical,
+    ));
     entries
 }
 
@@ -221,6 +307,16 @@ fn shell_history_entries(
         return Vec::new();
     }
 
+    let reported_path = endpoint
+        .terminal
+        .lock()
+        .shell_prompt_history_path()
+        .map(std::path::Path::to_owned);
+    if history.reported_path != reported_path {
+        history.reported_path = reported_path.clone();
+        history.loaded = None;
+        history.next_load = None;
+    }
     let limit = config.max_history;
     if !history.loading
         && history
@@ -233,16 +329,20 @@ fn shell_history_entries(
         let worker = thread::Builder::new()
             .name("shell-history".into())
             .spawn(move || {
-                let entries = shellhist41::load_shell_history(
-                    shellhist41::ShellHistoryContext {
-                        environment: environment.as_deref(),
-                        cwd: directory.as_deref(),
-                    },
-                    &shellhist41::ShellHistoryOptions {
-                        max_entries: limit,
-                        ..shellhist41::ShellHistoryOptions::default()
-                    },
-                )
+                let entries = if let Some(path) = &reported_path {
+                    shellhist41::load_powershell_history_file(path, limit)
+                } else {
+                    shellhist41::load_shell_history(
+                        shellhist41::ShellHistoryContext {
+                            environment: environment.as_deref(),
+                            cwd: directory.as_deref(),
+                        },
+                        &shellhist41::ShellHistoryOptions {
+                            max_entries: limit,
+                            ..shellhist41::ShellHistoryOptions::default()
+                        },
+                    )
+                }
                 .map(|entries| {
                     entries
                         .into_iter()
@@ -251,7 +351,14 @@ fn shell_history_entries(
                 })
                 .inspect_err(|error| debug!("command editor deep history unavailable: {error}"))
                 .ok();
-                proxy.send_tab_event(tab_id, TabMessage::ShellHistoryLoaded { limit, entries });
+                proxy.send_tab_event(
+                    tab_id,
+                    TabMessage::ShellHistoryLoaded {
+                        limit,
+                        reported_path,
+                        entries,
+                    },
+                );
             });
         match worker {
             Ok(_) => history.loading = true,
@@ -273,8 +380,9 @@ fn persistent_history_entries(
     host: &mut WindowHost,
     config: &CommandEditorConfig,
     current_dir: Option<&std::path::Path>,
+    physical: Option<PathBuf>,
 ) -> Vec<HistoryEntry> {
-    let Some(current_dir) = current_dir else {
+    let Some(current_dir) = physical.as_deref().or(current_dir) else {
         return Vec::new();
     };
     let limit = config.max_history;
@@ -304,18 +412,21 @@ fn persistent_history_entries(
                     let entries = store
                         .ok()
                         .and_then(|store| {
-                            history41::recent_commands(
-                                store,
-                                history41::HistoryQuery {
-                                    cwd: cwd.clone(),
-                                    limit,
-                                    include_global_fallback: true,
-                                },
-                            )
-                            .map_err(|error| {
-                                debug!("persistent command history unavailable: {error}")
-                            })
-                            .ok()
+                            let query = history41::HistoryQuery::cwd(cwd.clone(), limit);
+                            let result = if let Some(physical) = physical {
+                                history41::recent_commands_in_directory(
+                                    store,
+                                    query,
+                                    history41::DirectoryKey::from_physical_path(&physical),
+                                )
+                            } else {
+                                history41::recent_commands(store, query)
+                            };
+                            result
+                                .map_err(|error| {
+                                    debug!("persistent command history unavailable: {error}")
+                                })
+                                .ok()
                         })
                         .map(|entries| {
                             entries
@@ -339,13 +450,17 @@ pub(crate) fn enqueue_persistent_command_history(
     host: &mut WindowHost,
     command: String,
     cwd: PathBuf,
+    key: history41::DirectoryKey,
     config: &CommandEditorConfig,
 ) {
     let mut writer = host.command.history_writer.borrow_mut();
     let Some(writer) = history_writer(&mut writer, &host.render.event_proxy) else {
         return;
     };
-    writer.enqueue(history_runtime::store_request(command, cwd, config));
+    writer.enqueue_for_directory(
+        history_runtime::store_request(command, cwd, config),
+        Some(key),
+    );
 }
 
 fn history_writer<'a>(
@@ -379,25 +494,30 @@ pub(crate) fn open_clear_directory_history_confirmation(
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
     };
-    let Some(cwd) = target
+    let Some((cwd, physical)) = target
         .terminal
         .lock()
-        .local_reported_directory()
-        .map(Path::to_owned)
+        .shell_prompt_directory()
+        .map(|(logical, physical)| (logical.to_owned(), physical.to_owned()))
     else {
         show_toast(host, "Verified local directory is not available");
         return;
     };
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::ClearDirectory(
-        history41::DirectoryKey::resolve(&cwd),
+        history41::DirectoryKey::from_physical_path(&physical),
     )));
+    let directory = if cwd == physical {
+        cwd.display().to_string()
+    } else {
+        format!("{} ({})", cwd.display(), physical.display())
+    };
     update_history_confirmation_view(
         host,
         Some(HistoryConfirmationView {
             title: "Clear directory history?".to_owned(),
             message: format!(
                 "Enter clears persistent history for {}. Escape cancels.",
-                cwd.display()
+                directory
             ),
         }),
     );

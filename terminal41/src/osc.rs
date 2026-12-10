@@ -145,6 +145,7 @@ pub(crate) fn bounded_metadata(
 /// noise from apps probing for terminal features.
 pub(super) fn handle_osc(
     payload: &[u8],
+    terminator: vtepp::OscTerminator,
     terminal: &mut Terminal,
     effects: &mut TerminalEffects,
 ) {
@@ -153,7 +154,7 @@ pub(super) fn handle_osc(
         &terminal.protocol.feature_permissions.clipboard,
         effects.clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS,
     );
-    apply_parsed_osc(action, terminal, effects);
+    apply_parsed_osc(action, terminator, terminal, effects);
 }
 
 #[cfg(test)]
@@ -251,6 +252,7 @@ fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
+    terminator: vtepp::OscTerminator,
     terminal: &mut Terminal,
     effects: &mut TerminalEffects,
 ) {
@@ -283,6 +285,7 @@ fn apply_parsed_osc(
             action,
             &mut effects.host_bytes,
             c1_mode,
+            terminator,
             &mut terminal.active,
             &mut terminal.stash,
             &mut terminal.palette,
@@ -295,8 +298,7 @@ fn apply_parsed_osc(
             &mut terminal.clipboard,
             &mut terminal.pending_clipboard_read,
             c1_mode,
-            &mut effects.host_bytes,
-            &mut effects.clipboard_requests,
+            effects,
             &permissions.clipboard,
         ),
         ShellIntegration(action) | VscodeShellIntegration(Lifecycle(action)) => {
@@ -501,8 +503,35 @@ mod tests {
     ) {
         let mut sequence = b"\x1b]".to_vec();
         sequence.extend_from_slice(payload);
-        sequence.push(0x07);
+        sequence.extend_from_slice(b"\x1b\\");
         term.process(&sequence);
+    }
+
+    #[test]
+    fn osc_color_replies_match_bell_and_split_st_requests() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]11;?\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]11;rgb:0000/0000/0000\x07"
+        );
+        term.process(b"\x1b]11;?\x1b");
+        assert!(term.take_pending_output().is_empty());
+        term.process(b"\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]11;rgb:0000/0000/0000\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc_cell_size_response_is_not_a_query() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]1337;ReportCellSize\x07");
+        let reply = term.take_pending_output();
+        assert!(reply.starts_with(b"\x1b]1337;ReportCellSize="));
+        term.process(&reply);
+        assert!(term.take_pending_output().is_empty());
     }
 
     fn move_cursor(

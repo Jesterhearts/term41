@@ -76,6 +76,7 @@ pub(crate) struct SessionRoute {
     pub(crate) exited: AtomicBool,
     pub(crate) output_drained: AtomicBool,
     pub(crate) output_read_failed: AtomicBool,
+    pub(crate) output_drain_timed_out: AtomicBool,
     pub(crate) retain_on_exit: bool,
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
@@ -172,6 +173,7 @@ pub(crate) fn spawn_session(
         exited: AtomicBool::new(false),
         output_drained: AtomicBool::new(false),
         output_read_failed: AtomicBool::new(false),
+        output_drain_timed_out: AtomicBool::new(false),
         retain_on_exit: command.is_some(),
         exit_status: Mutex::default(),
         reported_exit: AtomicBool::default(),
@@ -288,6 +290,12 @@ pub(crate) fn spawn_session(
                 if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::ReadFailed) {
                     drain_route
                         .output_read_failed
+                        .store(true, Ordering::Release);
+                }
+                if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::DrainTimeout)
+                {
+                    drain_route
+                        .output_drain_timed_out
                         .store(true, Ordering::Release);
                 }
                 finish_recording.finish_session(RecordingEnd::from(end));

@@ -72,8 +72,7 @@ pub(super) fn apply(
     clipboard: &mut Clipboard,
     pending_read: &mut ClipboardReads,
     c1_mode: C1Mode,
-    pending_output: &mut Vec<u8>,
-    clipboard_requests: &mut Vec<ClipboardRequest>,
+    effects: &mut crate::TerminalEffects,
     clipboard_permissions: &ClipboardPermissions,
 ) {
     match action {
@@ -89,15 +88,15 @@ pub(super) fn apply(
                     c1_mode,
                     crate::io::clipboard::ClipboardReadOrigin::Automatic,
                     pending_read,
-                    pending_output,
+                    effects,
                 );
             }
             PermissionPolicy::Ask => {
-                if clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+                if effects.clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
                     debug!("Clipboard read approval queue is full");
                 } else {
                     crate::effects::push_permission(
-                        clipboard_requests,
+                        &mut effects.clipboard_requests,
                         ClipboardRequest::Read {
                             kind,
                             response_selector,
@@ -114,7 +113,7 @@ pub(super) fn apply(
             }
             PermissionPolicy::Ask => {
                 crate::effects::push_permission(
-                    clipboard_requests,
+                    &mut effects.clipboard_requests,
                     ClipboardRequest::Write { kinds, text },
                 );
             }

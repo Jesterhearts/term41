@@ -86,6 +86,7 @@ fn finish_tab_resize(
         terminal.cell_height(),
     ) {
         warn!("could not resize PTY for tab {}: {error}", tab.id.0);
+        crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
         return;
     }
     terminal.queue_resize_report();
@@ -181,6 +182,7 @@ mod tests {
                 exited: Default::default(),
                 output_drained: Default::default(),
                 output_read_failed: Default::default(),
+                output_drain_timed_out: Default::default(),
                 retain_on_exit: false,
                 exit_status: Mutex::default(),
                 reported_exit: Default::default(),

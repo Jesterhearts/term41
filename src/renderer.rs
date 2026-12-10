@@ -52,6 +52,7 @@ pub(crate) use crate::renderer::input_encoding::latin_shortcut_letter;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_named;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_numpad_character;
 use crate::renderer::pasted_background::PreparedWallpaperPaste;
+use crate::renderer::pasted_background::WallpaperPasteWorker;
 use crate::renderer::pasted_background::begin_wallpaper_paste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 pub(crate) use crate::renderer::pasted_background::effective_bg_path;
@@ -179,7 +180,7 @@ pub struct RenderHost {
     /// hammering it every frame would churn without value.
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
-    wallpaper_paste: Option<mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>>,
+    wallpaper_paste: Option<WallpaperPasteWorker>,
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
@@ -685,8 +686,10 @@ impl RenderHost {
                 }
             }
             RenderEvent::CloseOtherTabs(tab_id) => self.close_other_tabs(*tab_id),
-            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(tabs, false),
-            RenderEvent::CloseWindowAfterRecordings(tabs) => self.request_close_window(tabs, true),
+            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs), false),
+            RenderEvent::CloseWindowAfterRecordings(tabs) => {
+                self.request_close_window(Some(tabs), true)
+            }
             RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
             RenderEvent::CloseTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
@@ -758,7 +761,7 @@ impl RenderHost {
         }
 
         match action {
-            Action::CloseWindow => self.request_close_window(&[], false),
+            Action::CloseWindow => self.request_close_window(None, false),
             Action::PasteAsBackground => {
                 self.handle_paste_as_background();
             }
@@ -785,16 +788,19 @@ impl RenderHost {
                 let _ = sender.send(read_wallpaper_paste(generation));
                 render_thread.unpark();
             });
-        if worker.is_ok() {
-            self.wallpaper_paste = Some(receiver);
+        if let Ok(thread) = worker {
+            self.wallpaper_paste = Some(WallpaperPasteWorker {
+                result: receiver,
+                thread: Some(thread),
+            });
         }
     }
 
     fn finish_wallpaper_paste(&mut self) {
-        let Some(receiver) = &self.wallpaper_paste else {
+        let Some(worker) = &self.wallpaper_paste else {
             return;
         };
-        let result = match receiver.try_recv() {
+        let result = match worker.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1377,6 +1383,8 @@ impl RenderHost {
             Some("Terminal worker failed".to_owned())
         } else if tab.route.output_read_failed.load(Ordering::Acquire) {
             Some("Terminal output failed; input disabled".to_owned())
+        } else if tab.route.output_drain_timed_out.load(Ordering::Acquire) {
+            Some("PTY output did not close; final output may be incomplete".to_owned())
         } else {
             exit_status.map(|status| format!("Command exited: {status}"))
         };
@@ -1569,7 +1577,7 @@ impl RenderHost {
 
     fn request_close_window(
         &mut self,
-        confirmed: &[TabId],
+        confirmed: Option<&[TabId]>,
         recordings_finished: bool,
     ) {
         let live_tabs: Vec<_> = self
@@ -1587,7 +1595,10 @@ impl RenderHost {
         }
         if !recordings_finished {
             self.proxy
-                .send_event(WindowMessage::FinalizeRecordingsBeforeClose(live_tabs));
+                .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
+                    confirmed: live_tabs,
+                    tabs: self.tabs.iter().map(|tab| tab.id).collect(),
+                });
             return;
         }
         for idx in (0..self.tabs.len()).rev() {

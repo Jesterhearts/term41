@@ -112,7 +112,7 @@ pub(crate) fn apply(
         return dispatch::PendingApplication::None;
     }
     let trusted_prompt_before = terminal.trusted_shell_prompt();
-    if let Action::OscDispatch(bytes) = &action {
+    if let Action::OscDispatch(bytes, _) = &action {
         if let Some(marker) = bytes.strip_prefix(b"133;R;") {
             if trusted_prompt_before {
                 let before = terminal.shell_prompt_trust.right_prompt.clone();
@@ -129,10 +129,17 @@ pub(crate) fn apply(
             bytes,
             terminal.metadata.shell_integration_phase,
             terminal.on_alt_screen,
+            terminal
+                .metadata
+                .current_directory
+                .as_deref()
+                .filter(|_| terminal.metadata.current_directory_is_local_uri),
         );
     }
-    let private_prompt_marker =
-        matches!(&action, Action::OscDispatch(bytes) if bytes.starts_with(b"133;B;term41="));
+    let private_prompt_marker = matches!(&action, Action::OscDispatch(bytes, _)
+            if bytes.starts_with(b"133;B;term41=")
+                || bytes.starts_with(b"133;P;term41=")
+                || bytes.starts_with(b"133;H;term41="));
     let action = dispatch::classify_action(
         &terminal.active,
         &terminal.modes,
@@ -153,8 +160,13 @@ pub(crate) fn apply(
         )) => modes.iter().any(|param| param.first() == Some(&3)),
         _ => false,
     };
-    if may_resize {
-        // Resize interprets image anchors in the current grid.
+    let may_archive = matches!(
+        &action,
+        dispatch::TerminalAction::Osc(dispatch::OscAction::Standard(bytes, _))
+            if bytes.starts_with(b"133;A") || bytes.starts_with(b"633;A")
+    );
+    if may_resize || may_archive {
+        // Resize and prompt archival interpret anchors in the current grid.
         *popped_before = access.finish_scroll(*popped_before);
     }
     let terminal = access.terminal();
@@ -245,8 +257,8 @@ pub(crate) fn apply(
         }
     };
     let terminal = access.terminal();
-    if may_resize {
-        // Resize has already rebased its own row removals.
+    if may_resize || may_archive {
+        // Resize rebases its own row removals; archival starts a new grid.
         *popped_before = crate::processing::popped_rows(terminal);
     }
     if terminal.viewport.cols != old_cols {
@@ -256,7 +268,7 @@ pub(crate) fn apply(
     if terminal.on_alt_screen != was_on_alt_screen {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
         terminal.clear_selection();
-        terminal.shell_prompt_trust.authenticated = false;
+        terminal.shell_prompt_trust.reset_prompt();
     }
     terminal
         .kitty_keyboard
@@ -363,7 +375,7 @@ pub fn place_sixel_image(
             kitty_placement_id: None,
             relative_to: None,
             row,
-            col: terminal.active.cursor.col,
+            col: crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport),
             display_width,
             display_height,
             cell_x_offset: 0,

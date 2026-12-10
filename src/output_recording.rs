@@ -35,6 +35,39 @@ pub(crate) struct RecorderControl {
     state: Arc<Mutex<RecorderState>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ClosingRecording {
+    recorder: RecorderControl,
+    activity: RecordingActivity,
+}
+
+impl ClosingRecording {
+    pub(crate) fn owns_result(
+        &self,
+        result: &RecordingResult,
+    ) -> bool {
+        Arc::ptr_eq(&self.activity.0, &result._activity.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.recorder
+            .state
+            .lock()
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.activity.0, &self.activity.0))
+    }
+
+    pub(crate) fn abandon(&self) {
+        if let Some(active) = self.recorder.state.lock().active.as_mut()
+            && Arc::ptr_eq(&active.activity.0, &self.activity.0)
+        {
+            abandon_queue(active);
+        }
+    }
+}
+
 #[derive(Default)]
 struct RecorderState {
     active: Option<RecordingQueue>,
@@ -313,12 +346,14 @@ impl RecorderControl {
         }
     }
 
-    pub(crate) fn abandon(&self) {
-        if let Some(active) = self.state.lock().active.as_mut() {
-            *active.end.lock() = RecordingEnd::Abandoned;
-            active.sender.take();
-            active.activity.finish();
-        }
+    pub(crate) fn stop_for_window_close(&self) -> Option<ClosingRecording> {
+        let mut state = self.state.lock();
+        let active = state.active.as_mut()?;
+        close_queue(active, RecordingEnd::Complete);
+        Some(ClosingRecording {
+            recorder: self.clone(),
+            activity: active.activity.clone(),
+        })
     }
 
     pub(crate) fn finish_session(
@@ -356,6 +391,12 @@ impl RecorderControl {
             }
         }
     }
+}
+
+fn abandon_queue(active: &mut RecordingQueue) {
+    *active.end.lock() = RecordingEnd::Abandoned;
+    active.sender.take();
+    active.activity.finish();
 }
 
 fn close_queue(
@@ -819,11 +860,32 @@ mod tests {
         }
         let (recorder, completed) = recording_with_writer(FailingFlush);
         recorder.write_chunk(b"recorded");
-        recorder.stop();
+        let closing = recorder.stop_for_window_close().unwrap();
+        let (mut host, _) = crate::window_host::headless_host();
+        let (send, render_events) = mpsc::channel();
+        host.render.event_tx = send;
+        host.modals.recording_popup =
+            Some(crate::window_host::RecordingPopupState::FinishingWindow {
+                confirmed: Vec::new(),
+                recordings: vec![closing],
+                failed: false,
+            });
+        let result = completed.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(
-            completed.recv_timeout(TIMEOUT).unwrap().end,
-            RecordingEnd::Io(error) if error.to_string() == "test flush failure"
+            &result.end, RecordingEnd::Io(error) if error.to_string() == "test flush failure"
         ));
+        crate::window_host::settle_close_recording(&mut host, &result);
+        assert!(render_events.try_recv().is_err());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .recording_popup
+                .as_ref()
+                .unwrap()
+                .lines[1]
+                .contains("test flush failure")
+        );
     }
 
     #[test]
@@ -846,10 +908,13 @@ mod tests {
         let (flushing, started) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         let (recorder, completed) = recording_with_writer(GatedFlush(flushing, blocked));
+        let (newcomer, newcomer_completed) = recording_with_writer(Vec::<u8>::new());
         recorder.write_chunk(b"prefix");
-        recorder.stop();
+        let closing = recorder.stop_for_window_close().unwrap();
         started.recv_timeout(TIMEOUT).unwrap();
-        recorder.abandon();
+        assert!(closing.is_busy());
+        closing.abandon();
+        assert!(newcomer.is_busy());
         assert!(
             !recorder
                 .state
@@ -866,6 +931,13 @@ mod tests {
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::Abandoned
+        ));
+        assert!(!closing.is_busy());
+        newcomer.write_chunk(b"still recording");
+        newcomer.stop();
+        assert!(matches!(
+            newcomer_completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
         ));
     }
 

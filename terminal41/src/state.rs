@@ -316,7 +316,7 @@ impl Terminal {
         token: Option<&str>,
     ) {
         self.shell_prompt_trust.token = token.map(str::to_owned);
-        self.shell_prompt_trust.authenticated = false;
+        self.shell_prompt_trust.reset_prompt();
     }
 
     /// Whether the current command prompt came from the local shell hooks.
@@ -330,6 +330,21 @@ impl Terminal {
     pub fn local_reported_directory(&self) -> Option<&std::path::Path> {
         (self.trusted_shell_prompt() && self.metadata.current_directory_is_local_uri)
             .then_some(self.metadata.current_directory.as_deref())
+            .flatten()
+    }
+
+    /// Return the logical name and the physical path captured by this prompt.
+    pub fn shell_prompt_directory(&self) -> Option<(&std::path::Path, &std::path::Path)> {
+        self.trusted_shell_prompt()
+            .then_some(self.shell_prompt_trust.directory.as_ref())
+            .flatten()
+            .map(|(logical, physical)| (logical.as_path(), physical.as_path()))
+    }
+
+    /// The effective history file reported by the local shell.
+    pub fn shell_prompt_history_path(&self) -> Option<&std::path::Path> {
+        self.trusted_shell_prompt()
+            .then_some(self.shell_prompt_trust.history_path.as_deref())
             .flatten()
     }
 
@@ -510,7 +525,7 @@ impl Terminal {
             self.on_alt_screen,
         );
         self.search.invalidate();
-        self.validate_search_selection();
+        self.validate_retained_selection();
         self.snapshot.mark_all();
     }
 
@@ -595,6 +610,6 @@ impl Terminal {
             ..self.viewport
         };
         screen::trim_scrollback_blocks(primary, &primary_viewport);
-        self.validate_search_selection();
+        self.validate_retained_selection();
     }
 }

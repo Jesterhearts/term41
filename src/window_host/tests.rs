@@ -729,6 +729,7 @@ pub(crate) fn test_pty(
             exited: Default::default(),
             output_drained: Default::default(),
             output_read_failed: Default::default(),
+            output_drain_timed_out: Default::default(),
             retain_on_exit: false,
             exit_status: Default::default(),
             reported_exit: Default::default(),
@@ -883,6 +884,77 @@ fn downloads_use_the_permission_queue_only_for_the_active_tab() {
     super::settle_permission_modal(&mut host, PermissionDecision::Deny);
     assert!(host.modals.permission_modal.is_none());
     assert!(host.modals.pending_download.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn canceling_recording_finalization_resumes_pending_permissions() {
+    let (mut host, _) = headless_host();
+    let id = TabId(1);
+    let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+    host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
+        confirmed: vec![id],
+        recordings: Vec::new(),
+        failed: false,
+    });
+    request_permission(
+        &mut host,
+        id,
+        PermissionRequest::ItermDownload(terminal41::ItermDownload {
+            suggested_name: Some("pending.txt".into()),
+            bytes: vec![b'x'],
+        }),
+    );
+    assert!(host.modals.permission_modal.is_none());
+    assert!(handle_recording_popup_key(
+        &mut host,
+        &Key::Named(NamedKey::Escape)
+    ));
+    assert!(host.modals.permission_modal.is_some());
+    assert!(host.modals.queued_permission_requests.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
+    let (mut host, _) = headless_host();
+    let id = TabId(4);
+    host.input.new_tab_input = Some(NewTabInput {
+        transferring_tab: Some(id),
+        ..Default::default()
+    });
+    host.handle_window_event(
+        winit::event::WindowEvent::Ime(winit::event::Ime::Commit("first".into())),
+        false,
+    );
+    host.finish_input_transfer(TabId(2));
+    assert!(
+        host.input
+            .new_tab_input
+            .as_ref()
+            .unwrap()
+            .has_queued_events()
+    );
+    let (endpoint, _pty, mut reader) = test_pty(
+        id,
+        TestTerm::new_80x24().inner,
+        "stty raw -echo; printf ready; exec cat",
+    );
+    let timeout = std::time::Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(id, endpoint);
+    host.finish_input_transfer(id);
+    host.finish_input_transfer(id);
+    host.input
+        .endpoints
+        .get_mut(&id)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"first|");
 }
 
 #[cfg(all(unix, feature = "hardware-accelerated"))]

@@ -110,7 +110,10 @@ pub(crate) enum WindowMessage {
         gutter: bool,
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
-    FinalizeRecordingsBeforeClose(Vec<TabId>),
+    FinalizeRecordingsBeforeClose {
+        confirmed: Vec<TabId>,
+        tabs: Vec<TabId>,
+    },
     ShowToast(String),
     DownloadFinished(std::io::Result<super::downloads::SaveOutcome>),
 }
@@ -128,6 +131,7 @@ pub(crate) enum TabMessage {
     },
     ShellHistoryLoaded {
         limit: usize,
+        reported_path: Option<PathBuf>,
         entries: Option<Vec<HistoryEntry>>,
     },
     LocalPasteReady {
@@ -225,6 +229,7 @@ pub(crate) struct InputEndpoint {
 pub(crate) struct SessionShellHistory {
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) directory: Option<PathBuf>,
+    pub(crate) reported_path: Option<PathBuf>,
     pub(crate) loaded: Option<(usize, Vec<HistoryEntry>)>,
     pub(crate) loading: bool,
     pub(crate) next_load: Option<(usize, Instant)>,
@@ -295,8 +300,15 @@ pub(crate) struct PermissionModalState {
 }
 
 pub(crate) enum RecordingPopupState {
-    PendingStart { tab_id: TabId, path: PathBuf },
-    FinishingWindow { confirmed: Vec<TabId> },
+    PendingStart {
+        tab_id: TabId,
+        path: PathBuf,
+    },
+    FinishingWindow {
+        confirmed: Vec<TabId>,
+        recordings: Vec<crate::output_recording::ClosingRecording>,
+        failed: bool,
+    },
 }
 
 #[derive(Default)]
@@ -455,6 +467,7 @@ pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
     pub(crate) overflowed: bool,
     pub(crate) launch: crate::session::SessionLaunch,
+    pub(crate) transferring_tab: Option<TabId>,
 }
 
 pub(crate) enum NewTabEvent {
@@ -462,6 +475,7 @@ pub(crate) enum NewTabEvent {
         winit::event::WindowEvent,
         ModifiersState,
         terminal41::KittyKeys,
+        PhysicalModifierState,
     ),
     ImeCommit(String),
     Open(crate::session::SessionLaunch),
@@ -531,6 +545,7 @@ pub(crate) struct KeyboardRuntime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalKeyOwner {
     Modal(ModalInput),
+    TabNavigation(config41::keybindings::Action),
     Find(TabId),
     Editor(TabId),
     Terminal(TabId),

@@ -496,14 +496,23 @@ pub fn recent_commands(
     store: &HistoryStore,
     query: HistoryQuery,
 ) -> Result<Vec<HistoryEntry>, HistoryError> {
+    let key = DirectoryKey::resolve(&query.cwd);
+    recent_commands_in_directory(store, query, key)
+}
+
+/// Read history for a directory whose identity was captured by the caller.
+pub fn recent_commands_in_directory(
+    store: &HistoryStore,
+    query: HistoryQuery,
+    key: DirectoryKey,
+) -> Result<Vec<HistoryEntry>, HistoryError> {
     if query.limit == 0 {
         return Ok(Vec::new());
     }
 
-    let cwd = resolve_cwd(&query.cwd);
     let mut conn = store.reader.lock();
     let transaction = conn.transaction()?;
-    let mut entries = recent_cwd_entries(&transaction, &cwd.key, query.limit)?;
+    let mut entries = recent_cwd_entries(&transaction, &key.0, query.limit)?;
     if query.include_global_fallback && entries.len() < query.limit {
         append_global_fallback(&transaction, query.limit, &mut entries)?;
     }
@@ -614,6 +623,20 @@ impl DirectoryKey {
 
     /// Use a physical path reported by the shell without resolving it again.
     pub fn from_physical_path(path: &Path) -> Self {
+        #[cfg(windows)]
+        if let Ok(path) = std::path::absolute(path)
+            && let Some(path) = path.to_str()
+        {
+            // SQLite keys from canonicalize use the verbatim form on Windows.
+            let key = if path.starts_with(r"\\?\") {
+                path.to_owned()
+            } else if let Some(unc) = path.strip_prefix(r"\\") {
+                format!(r"\\?\UNC\{unc}")
+            } else {
+                format!(r"\\?\{path}")
+            };
+            return Self(key);
+        }
         Self(native_path_key(path))
     }
 }

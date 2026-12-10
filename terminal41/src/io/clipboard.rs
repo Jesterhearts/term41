@@ -55,6 +55,30 @@ pub(crate) enum ClipboardReadOrigin {
     Approved(Option<std::thread::Thread>, pty_pipe41::PtyForeground, u32),
 }
 
+pub struct ClipboardReply {
+    bytes: Vec<u8>,
+    foreground: pty_pipe41::PtyForeground,
+    group: u32,
+}
+
+impl std::fmt::Debug for ClipboardReply {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("ClipboardReply").finish_non_exhaustive()
+    }
+}
+
+impl ClipboardReply {
+    pub fn enqueue(
+        self,
+        writer: &mut pty_pipe41::PtyWriter,
+    ) -> std::io::Result<()> {
+        writer.write_foreground_reply(&self.bytes, self.foreground, self.group)
+    }
+}
+
 pub(crate) fn begin_clipboard_read(
     clipboard: &mut Clipboard,
     kind: ClipboardKind,
@@ -62,7 +86,7 @@ pub(crate) fn begin_clipboard_read(
     c1_mode: C1Mode,
     origin: ClipboardReadOrigin,
     reads: &mut ClipboardReads,
-    output: &mut Vec<u8>,
+    output: &mut crate::TerminalEffects,
 ) {
     let request = QueuedClipboardRead {
         kind,
@@ -86,7 +110,7 @@ fn start_clipboard_read(
     clipboard: &mut Clipboard,
     reads: &mut ClipboardReads,
     request: QueuedClipboardRead,
-    output: &mut Vec<u8>,
+    output: &mut crate::TerminalEffects,
 ) {
     let read = match &request.origin {
         ClipboardReadOrigin::Automatic => {
@@ -112,7 +136,7 @@ pub(crate) fn drain_clipboard_read(
     clipboard: &mut Clipboard,
     reads: &mut ClipboardReads,
     policy: config41::PermissionPolicy,
-    output: &mut Vec<u8>,
+    output: &mut crate::TerminalEffects,
 ) {
     let permitted = |request: &QueuedClipboardRead| match policy {
         config41::PermissionPolicy::Allow => true,
@@ -151,18 +175,22 @@ pub(crate) fn drain_clipboard_read(
 fn respond_to_read(
     request: &QueuedClipboardRead,
     text: &str,
-    output: &mut Vec<u8>,
+    output: &mut crate::TerminalEffects,
 ) {
-    if let ClipboardReadOrigin::Approved(_, foreground, group) = &request.origin
-        && foreground.process_group() != Some(*group)
-    {
-        return;
+    let encode = || encode_osc52_response(text, &request.selector, request.c1_mode);
+    match &request.origin {
+        ClipboardReadOrigin::Automatic => output.host_bytes.extend(encode()),
+        ClipboardReadOrigin::Approved(_, foreground, group)
+            if foreground.process_group() == Some(*group) =>
+        {
+            output.clipboard_replies.push(ClipboardReply {
+                bytes: encode(),
+                foreground: foreground.clone(),
+                group: *group,
+            });
+        }
+        ClipboardReadOrigin::Approved(..) => {}
     }
-    output.extend(encode_osc52_response(
-        text,
-        &request.selector,
-        request.c1_mode,
-    ));
 }
 
 /// Start an approved OSC 52 operation without blocking the terminal.
@@ -173,8 +201,8 @@ pub fn queue_approved_clipboard_request(
     request: ClipboardRequest,
     terminal_thread: Option<std::thread::Thread>,
     foreground: Option<(pty_pipe41::PtyForeground, u32)>,
-) -> Vec<u8> {
-    let mut output = Vec::new();
+) -> Vec<ClipboardReply> {
+    let mut output = crate::TerminalEffects::default();
     let permissions = &terminal.protocol.feature_permissions.clipboard;
     match request {
         ClipboardRequest::Read {
@@ -183,7 +211,7 @@ pub fn queue_approved_clipboard_request(
             c1_mode,
         } if permissions.read != config41::PermissionPolicy::Deny => {
             let Some((foreground, group)) = foreground else {
-                return output;
+                return Vec::new();
             };
             begin_clipboard_read(
                 &mut terminal.clipboard,
@@ -202,7 +230,7 @@ pub fn queue_approved_clipboard_request(
         }
         _ => {}
     }
-    output
+    output.clipboard_replies
 }
 
 /// Host-driven OSC 52 clipboard operation that needs app-level approval.
@@ -268,9 +296,11 @@ pub fn paste(
     bracketed_paste: bool,
     text: &str,
 ) {
-    if bracketed_paste {
-        conformance::write_csi(pending_output, c1_mode, format_args!("200~"));
+    if !bracketed_paste {
+        pending_output.extend_from_slice(text.as_bytes());
+        return;
     }
+    conformance::write_csi(pending_output, c1_mode, format_args!("200~"));
     let body_start = pending_output.len();
     for chunk in text.split_inclusive('~') {
         pending_output.extend_from_slice(chunk.as_bytes());
@@ -288,9 +318,7 @@ pub fn paste(
             pending_output.truncate(start);
         }
     }
-    if bracketed_paste {
-        conformance::write_csi(pending_output, c1_mode, format_args!("201~"));
-    }
+    conformance::write_csi(pending_output, c1_mode, format_args!("201~"));
 }
 
 /// Queue a write to the ordinary system clipboard.
@@ -350,7 +378,7 @@ mod tests {
             .into(),
             retry_at: None,
         };
-        let mut responses = Vec::new();
+        let mut responses = crate::TerminalEffects::default();
         drain_clipboard_read(
             &mut clipboard,
             &mut reads,
@@ -358,7 +386,7 @@ mod tests {
             &mut responses,
         );
         assert_eq!(
-            responses,
+            responses.host_bytes,
             b"\x1b]52;c;Zmlyc3Q=\x1b\\\x1b]52;p;bmV4dA==\x1b\\"
         );
         assert!(reads.active.is_none() && reads.waiting.is_empty());
@@ -367,8 +395,9 @@ mod tests {
     #[test]
     fn paste_default_is_raw() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.paste_text("hello\n");
-        assert_eq!(term.take_pending_output(), b"hello\n");
+        let text = "a\u{011b}201~b\n";
+        term.paste_text(text);
+        assert_eq!(term.take_pending_output(), text.as_bytes());
     }
 
     #[test]

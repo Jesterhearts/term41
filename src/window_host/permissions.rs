@@ -81,6 +81,10 @@ pub(crate) fn request_permission(
     if modal.is_some()
         || host.modals.pending_download.is_some()
         || matches!(
+            host.modals.recording_popup,
+            Some(super::RecordingPopupState::FinishingWindow { .. })
+        )
+        || matches!(
             host.modals.confirmation,
             Some(super::Confirmation::CloseWindow(_))
         )
@@ -180,6 +184,10 @@ pub(crate) fn settle_permission_modal(
 pub(crate) fn show_next_permission(host: &mut WindowHost) {
     if host.modals.permission_modal.is_none()
         && host.modals.pending_download.is_none()
+        && !matches!(
+            host.modals.recording_popup,
+            Some(super::RecordingPopupState::FinishingWindow { .. })
+        )
         && !matches!(
             host.modals.confirmation,
             Some(super::Confirmation::CloseWindow(_))

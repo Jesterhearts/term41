@@ -136,9 +136,9 @@ pub(crate) fn handle_recording_popup_key(
             }
             _ => false,
         },
-        RecordingPopupState::FinishingWindow { confirmed } => match key {
+        RecordingPopupState::FinishingWindow { .. } => match key {
             Key::Named(NamedKey::Enter) => {
-                super::recording::abandon_recordings_and_close(host, confirmed.clone());
+                super::recording::abandon_recordings_and_close(host);
                 true
             }
             Key::Named(NamedKey::Escape) => {
@@ -149,6 +149,7 @@ pub(crate) fn handle_recording_popup_key(
                     &host.startup,
                     host.window.as_ref(),
                 );
+                super::permissions::show_next_permission(host);
                 true
             }
             _ => false,
@@ -324,12 +325,14 @@ pub(crate) fn handle_command_palette_key(
             );
             None
         }
-        Key::Named(NamedKey::Enter) => accept_command_palette_selection(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        ),
+        Key::Named(NamedKey::Enter) if visible_command_palette_selection(host) => {
+            accept_command_palette_selection(
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+            )
+        }
         Key::Named(NamedKey::Space)
             if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
         {
@@ -375,6 +378,19 @@ pub(crate) fn handle_command_palette_key(
         }
     }
     true
+}
+
+fn visible_command_palette_selection(host: &WindowHost) -> bool {
+    let state = host.render.input_state.lock();
+    let (width, height) = host.metrics.window_size;
+    state.command_palette.as_ref().is_some_and(|palette| {
+        renderer41::overlay::command_palette_can_accept(
+            &palette.render_view(),
+            (state.cell_width as f32, state.cell_height as f32),
+            (width as f32, height as f32),
+            renderer41::layout::tab_bar_height(state.cell_height) as f32,
+        )
+    })
 }
 
 pub(crate) fn write_host_bytes(
@@ -425,6 +441,7 @@ pub(crate) fn apply_terminal_effects(
     };
     let TerminalEffects {
         host_bytes,
+        clipboard_replies,
         input_context_changed: _,
         resize_request,
         text_area_changed: _,
@@ -434,6 +451,9 @@ pub(crate) fn apply_terminal_effects(
         iterm_downloads,
     } = effects;
     let _ = target.writer.write_reply(&host_bytes);
+    for reply in clipboard_replies {
+        let _ = reply.enqueue(&mut target.writer);
+    }
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)
     {
@@ -549,7 +569,7 @@ fn resolve_clipboard_request(
         show_toast(host, super::UNVERIFIED_CLIPBOARD_READ);
         return;
     }
-    let host_bytes = {
+    let replies = {
         let mut terminal = target.terminal.lock();
         terminal41::io::clipboard::queue_approved_clipboard_request(
             &mut terminal,
@@ -559,7 +579,9 @@ fn resolve_clipboard_request(
         )
     };
     unpark_thread_if_started(&target.terminal_thread);
-    let _ = target.writer.write_reply(&host_bytes);
+    for reply in replies {
+        let _ = reply.enqueue(&mut target.writer);
+    }
 }
 
 fn resolve_kitty_file_request(
@@ -716,10 +738,20 @@ fn handle_command_editor_input(
         return Ok(false);
     }
     let command_words = super::editor_command_words(host, tab_id, &config);
-    let Some(context) =
-        command_editor_input_context(&host.input.endpoints[&tab_id].terminal.lock())
-    else {
-        return Ok(false);
+    let (context, history_directory) = {
+        let terminal = host.input.endpoints[&tab_id].terminal.lock();
+        let Some(context) = command_editor_input_context(&terminal) else {
+            return Ok(false);
+        };
+        let directory = terminal
+            .shell_prompt_directory()
+            .map(|(logical, physical)| {
+                (
+                    logical.to_owned(),
+                    history41::DirectoryKey::from_physical_path(physical),
+                )
+            });
+        (context, directory)
     };
     let history_cwd = context.current_dir.clone();
     let history_entries =
@@ -801,8 +833,8 @@ fn handle_command_editor_input(
         }
     };
     if handled {
-        if let (Some(command), Some(cwd)) = (submitted_command, history_cwd) {
-            enqueue_persistent_command_history(host, command, cwd, &config);
+        if let (Some(command), Some((cwd, key))) = (submitted_command, history_directory) {
+            enqueue_persistent_command_history(host, command, cwd, key, &config);
         }
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
@@ -1176,7 +1208,7 @@ fn replay_editor_actions(
                 ime,
             } => handle_command_editor_input(host, tab_id, &key, modifiers, ime),
             DeferredEditorAction::Paste(text) => {
-                super::insert_command_editor_text(host, tab_id, text).map(|()| true)
+                super::insert_command_editor_text(host, tab_id, text).map(|_| true)
             }
         };
         match result {
@@ -1510,6 +1542,19 @@ fn handle_key_press(
     text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
     let modal = super::modal_input_owner(host);
+    if key == Key::Named(NamedKey::Escape)
+        && modal.is_none()
+        && host.render.input_state.lock().tab_context_menu.is_some()
+    {
+        super::update_tab_context_menu(&host.render, None);
+        notify_interaction_changed(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            host.window.as_ref(),
+        );
+        return;
+    }
     let find_tab = host.input.active_tab.filter(|id| {
         modal.is_none()
             && host
@@ -1536,6 +1581,18 @@ fn handle_key_press(
             }
             Some(super::LocalKeyOwner::Terminal(tab))
         });
+    let modifiers = host.keyboard.modifiers;
+    let latin_key =
+        latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
+    let bindings = keybindings(&host.render);
+    let binding = bindings.lookup(&key, modifiers).or_else(|| {
+        if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+            && !modifiers.alt_key()
+        {
+            return bindings.lookup(latin_key.as_ref()?, modifiers);
+        }
+        None
+    });
     if repeat {
         if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
             if owner == Some(super::LocalKeyOwner::Terminal(forwarded.tab_id)) {
@@ -1549,8 +1606,13 @@ fn handle_key_press(
             }
             return;
         }
+        let press_owner = host.keyboard.local_keys.get(&physical).copied();
+        let owns_navigation = modal.is_none()
+            && binding.is_some_and(|action| {
+                press_owner == Some(super::LocalKeyOwner::TabNavigation(action))
+            });
         if owner.is_none()
-            || host.keyboard.local_keys.get(&physical).copied() != owner
+            || (press_owner != owner && !owns_navigation)
             || (matches!(
                 owner,
                 Some(super::LocalKeyOwner::Editor(_) | super::LocalKeyOwner::Terminal(_))
@@ -1571,23 +1633,11 @@ fn handle_key_press(
     } else {
         host.keyboard.local_keys.remove(&physical);
     }
-    let modifiers = host.keyboard.modifiers;
-    let latin_key =
-        latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
     let local_key = if modifiers.control_key() && !modifiers.alt_key() {
         latin_key.as_ref().unwrap_or(&key)
     } else {
         &key
     };
-    let bindings = keybindings(&host.render);
-    let binding = bindings.lookup(&key, modifiers).or_else(|| {
-        if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
-            && !modifiers.alt_key()
-        {
-            return bindings.lookup(latin_key.as_ref()?, modifiers);
-        }
-        None
-    });
     // Find owns query editing and navigation keys. Other configured
     // shortcuts belong to the app, and unbound keys never reach the PTY.
     let active_tab_id = if binding.is_some()
@@ -1604,6 +1654,11 @@ fn handle_key_press(
     if let Some(action) = binding {
         if repeat && !action.repeats_on_hold() {
             return;
+        }
+        if matches!(action, Action::NextTab | Action::PrevTab) {
+            host.keyboard
+                .local_keys
+                .insert(physical, super::LocalKeyOwner::TabNavigation(action));
         }
         if run_local_action(host, action, active_tab_id) {
             notify_interaction_changed(
@@ -1741,6 +1796,7 @@ fn handle_key_press(
 
     let bytes = legacy_encode_key(
         &key,
+        text_with_all_modifiers.as_deref(),
         location,
         physical,
         host.keyboard.modifiers,
@@ -1912,6 +1968,7 @@ fn forward_recorded_repeat(
             .or_else(|| {
                 legacy_encode_key(
                     key,
+                    current_text,
                     *location,
                     physical,
                     modifiers,
@@ -1953,6 +2010,7 @@ fn forwarded_logical_key<'a>(
 
 fn legacy_encode_key(
     key: &Key,
+    text: Option<&str>,
     location: winit::keyboard::KeyLocation,
     physical: PhysicalKey,
     modifiers: ModifiersState,
@@ -1990,7 +2048,14 @@ fn legacy_encode_key(
                 bytes.extend_from_slice(c.as_bytes());
                 Some(bytes)
             } else {
-                Some(c.as_bytes().to_vec())
+                let text = if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+                    || location == KeyLocation::Numpad
+                {
+                    c.as_str()
+                } else {
+                    text.unwrap_or(c)
+                };
+                Some(text.as_bytes().to_vec())
             }
         }),
         Key::Named(named) => {
@@ -2006,6 +2071,15 @@ fn legacy_encode_key(
                 bytes.push(b'\n');
             }
             Some(bytes)
+        }
+        Key::Unidentified(_)
+            if modifiers
+                .intersection(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
+                .is_empty()
+                && location != KeyLocation::Numpad =>
+        {
+            text.filter(|text| !text.is_empty())
+                .map(|text| text.as_bytes().to_vec())
         }
         _ => None,
     }
@@ -2355,6 +2429,28 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[test]
+    fn legacy_input_preserves_both_characters_of_uncombined_key_text() {
+        let encode = |modifiers| {
+            legacy_encode_key(
+                &Key::Character("x".into()),
+                Some("\u{00b4}x"),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyX),
+                modifiers,
+                false,
+                false,
+                false,
+                terminal41::C1Mode::SevenBit,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(encode(ModifiersState::empty()), "\u{00b4}x".as_bytes());
+        assert_eq!(encode(ModifiersState::ALT), b"\x1bx");
+        assert_eq!(encode(ModifiersState::CONTROL), b"\x18");
+    }
 
     #[test]
     fn backspace_removes_a_whole_grapheme_from_both_dialog_searches() {
@@ -2784,6 +2880,49 @@ mod tests {
             .write(b"|")
             .unwrap();
         assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_tab_navigation_follows_the_window_across_tab_changes() {
+        use super::super::tests::headless_host;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let (sender, actions) = mpsc::channel();
+        host.render.event_tx = sender;
+        let tabs = [TabId(1), TabId(2), TabId(3)];
+        {
+            let mut state = host.render.input_state.lock();
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+            state.tab_order = tabs.to_vec();
+        }
+        let mut ptys = Vec::new();
+        for id in tabs {
+            let (input, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+            host.input.endpoints.insert(id, input);
+            ptys.push((pty, reader));
+        }
+        host.input.active_tab = Some(tabs[0]);
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        let press = |host: &mut WindowHost, repeat| {
+            handle_key_press(
+                host,
+                Key::Named(NamedKey::PageDown),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::PageDown),
+                repeat,
+                Key::Named(NamedKey::PageDown),
+                None,
+            );
+        };
+        for (repeat, expected) in [(false, tabs[1]), (true, tabs[2]), (true, tabs[0])] {
+            press(&mut host, repeat);
+            assert!(
+                matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id)) if id == expected)
+            );
+            host.input.active_tab = Some(expected);
+        }
     }
 
     #[cfg(unix)]
@@ -3276,6 +3415,11 @@ mod tests {
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
         let mut palette = super::super::command_palette_view();
         super::super::set_command_palette_query(&mut palette, "Toggle output recording".into());
         host.render.input_state.lock().command_palette = Some(palette);
@@ -3293,6 +3437,13 @@ mod tests {
                 None,
             );
         };
+        let size = host.metrics.window_size;
+        host.metrics.window_size.1 = 40;
+        press(&mut host, false);
+        assert!(host.modals.recording_popup.is_none());
+        assert!(host.render.input_state.lock().command_palette.is_some());
+        handle_key_release(&mut host, physical, &key);
+        host.metrics.window_size = size;
         press(&mut host, false);
         assert!(host.modals.recording_popup.is_some());
         let dir = tempfile::tempdir().unwrap();

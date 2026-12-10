@@ -14,6 +14,7 @@ use winit::event::MouseScrollDelta;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::Key;
+use winit::keyboard::ModifiersState;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
@@ -104,9 +105,19 @@ impl WindowHost {
             TabMessage::SelectionCopied { outcome, clear } => {
                 super::selection::finish_copy_selection(self, id, outcome, clear);
             }
-            TabMessage::ShellHistoryLoaded { limit, entries } => {
+            TabMessage::ShellHistoryLoaded {
+                limit,
+                reported_path,
+                entries,
+            } => {
                 if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
                     endpoint.shell_history.loading = false;
+                    if reported_path != endpoint.shell_history.reported_path {
+                        if self.input.active_tab == Some(id) {
+                            refresh_command_editor_view(self);
+                        }
+                        return;
+                    }
                     endpoint.shell_history.next_load = Some((
                         limit,
                         Instant::now()
@@ -324,33 +335,7 @@ impl WindowHost {
                     show_tab_open_error(self, "Could not start terminal", error, input);
                     return Ok(());
                 }
-                if let Some(input) = input {
-                    if input.overflowed {
-                        show_toast(self, "Input canceled: too many keys while opening the tab");
-                    } else {
-                        let modifiers = self.keyboard.modifiers;
-                        let lock_keys = self.keyboard.lock_keys;
-                        for event in input.events {
-                            match event {
-                                NewTabEvent::Input(event, queued_modifiers, queued_lock_keys) => {
-                                    self.keyboard.modifiers = queued_modifiers;
-                                    self.keyboard.lock_keys = queued_lock_keys;
-                                    self.handle_window_event(event, false);
-                                }
-                                NewTabEvent::ImeCommit(text) => {
-                                    if let Some(pending) = &mut self.input.new_tab_input {
-                                        pending.push(NewTabEvent::ImeCommit(text));
-                                    } else if self.input.active_tab == Some(tab_id) {
-                                        handle_ime_commit(self, &text);
-                                    }
-                                }
-                                NewTabEvent::Open(launch) => queue_input_tab(self, launch),
-                            }
-                        }
-                        self.keyboard.modifiers = modifiers;
-                        self.keyboard.lock_keys = lock_keys;
-                    }
-                }
+                self.replay_pending_tab_input(tab_id, input);
             }
             WindowMessage::RemoveInputEndpoint(tab_id) => {
                 self.take_input_endpoint(tab_id);
@@ -425,8 +410,8 @@ impl WindowHost {
             WindowMessage::ShowCloseWindowConfirmation(tabs) => {
                 super::open_close_window_confirmation(self, tabs);
             }
-            WindowMessage::FinalizeRecordingsBeforeClose(tabs) => {
-                super::recording::finalize_recordings_before_close(self, tabs);
+            WindowMessage::FinalizeRecordingsBeforeClose { confirmed, tabs } => {
+                super::recording::finalize_recordings_before_close(self, confirmed, tabs);
             }
         }
         Ok(())
@@ -443,6 +428,63 @@ impl WindowHost {
         let input = self.input.new_tab_input.take();
         activate_input_tab(self, tab_id);
         input
+    }
+
+    pub(crate) fn finish_input_transfer(
+        &mut self,
+        tab_id: TabId,
+    ) {
+        if self
+            .input
+            .new_tab_input
+            .as_ref()
+            .and_then(|input| input.transferring_tab)
+            != Some(tab_id)
+        {
+            return;
+        }
+        let input = self.input.new_tab_input.take();
+        activate_input_tab(self, Some(tab_id));
+        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+            self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
+        }
+        self.replay_pending_tab_input(tab_id, input);
+    }
+
+    fn replay_pending_tab_input(
+        &mut self,
+        tab_id: TabId,
+        input: Option<super::NewTabInput>,
+    ) {
+        let Some(input) = input else { return };
+        if input.overflowed {
+            show_toast(self, "Input canceled: too many keys while opening the tab");
+            return;
+        }
+        let modifiers = self.keyboard.modifiers;
+        let lock_keys = self.keyboard.lock_keys;
+        let physical_modifiers = self.keyboard.physical_modifiers;
+        for event in input.events {
+            match event {
+                NewTabEvent::Input(event, modifiers, lock_keys, physical_modifiers) => {
+                    self.keyboard.modifiers = modifiers;
+                    self.keyboard.lock_keys = lock_keys;
+                    self.keyboard.physical_modifiers = physical_modifiers;
+                    self.handle_window_event(event, false);
+                }
+                NewTabEvent::ImeCommit(text) => {
+                    if let Some(pending) = &mut self.input.new_tab_input {
+                        pending.push(NewTabEvent::ImeCommit(text));
+                    } else if self.input.active_tab == Some(tab_id) {
+                        handle_ime_commit(self, &text);
+                    }
+                }
+                NewTabEvent::Open(launch) => queue_input_tab(self, launch),
+            }
+        }
+        self.keyboard.modifiers = modifiers;
+        self.keyboard.lock_keys = lock_keys;
+        self.keyboard.physical_modifiers = physical_modifiers;
     }
 
     pub(crate) fn take_input_endpoint(
@@ -533,6 +575,14 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
+        if let WindowEvent::KeyboardInput { event, .. } = &event {
+            sync_modifier_key_from_keyboard_event(
+                &mut self.keyboard,
+                event.physical_key,
+                &event.logical_key,
+                event.state,
+            );
+        }
         if let Some(owner @ ImeOwner::Tab(..)) = self.keyboard.ime_owner
             && matches!(
                 event,
@@ -572,6 +622,7 @@ impl WindowHost {
                 event,
                 self.keyboard.modifiers,
                 self.keyboard.lock_keys,
+                self.keyboard.physical_modifiers,
             ));
             return;
         }
@@ -652,12 +703,6 @@ impl WindowHost {
                 is_synthetic,
                 ..
             } => {
-                sync_modifier_key_from_keyboard_event(
-                    &mut self.keyboard,
-                    event.physical_key,
-                    &event.logical_key,
-                    event.state,
-                );
                 if event.state == ElementState::Released {
                     handle_key_release(self, event.physical_key, &event.logical_key);
                     return;
@@ -672,15 +717,19 @@ impl WindowHost {
                     return;
                 }
                 let key_without_modifiers = event.key_without_modifiers();
-                let text_with_all_modifiers =
-                    event.text_with_all_modifiers().map(smol_str::SmolStr::new);
+                let modified_text = event.text_with_all_modifiers();
+                let text = if self.keyboard.modifiers.intersects(
+                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+                ) {
+                    modified_text
+                } else {
+                    event.text.as_deref().or(modified_text)
+                }
+                .map(smol_str::SmolStr::new);
                 match &event.logical_key {
-                    Key::Character(_) | Key::Named(_) => handle_key_event(
-                        self,
-                        event,
-                        key_without_modifiers,
-                        text_with_all_modifiers,
-                    ),
+                    Key::Character(_) | Key::Named(_) | Key::Unidentified(_) => {
+                        handle_key_event(self, event, key_without_modifiers, text)
+                    }
                     _ => return,
                 }
                 return;
@@ -826,6 +875,8 @@ fn set_input_tab(
         host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
         super::stop_selection_drag(&mut host.mouse);
+        host.mouse.last_click_cell = None;
+        host.mouse.last_click_time = None;
         if matches!(
             host.modals.recording_popup,
             Some(super::RecordingPopupState::PendingStart { .. })

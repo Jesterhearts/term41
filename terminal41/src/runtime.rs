@@ -33,6 +33,7 @@ pub(crate) fn run_terminal_thread(
     output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
 ) {
     let consumer_started = std::time::Instant::now();
+    let mut last_output = consumer_started;
     let mut processor = TerminalProcessor::new();
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = 0;
@@ -50,19 +51,29 @@ pub(crate) fn run_terminal_thread(
         };
         while !stop.load(Ordering::Acquire) {
             if offset == read && !processor.has_pending_work() {
-                if output_drained.is_some()
-                    && !drain_requested
-                    && !pty_reader.output_ended()
-                    && pty_reader
-                        .drain_deadline(consumer_started)
-                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                {
-                    pty_reader.stop_reading();
-                    drain_requested = true;
+                if read != 0 {
+                    last_output = std::time::Instant::now();
                 }
                 let end = pty_reader.output_end();
                 read = pty_reader.read(&mut buf);
                 offset = 0;
+                if output_drained.is_some() && !drain_requested && end.is_none() {
+                    let idle_deadline = (read == 0)
+                        .then(|| pty_reader.drain_deadline(last_output))
+                        .flatten();
+                    if pty_reader
+                        .drain_limit(consumer_started)
+                        .into_iter()
+                        .chain(idle_deadline)
+                        .any(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        pty_reader.stop_reading();
+                        drain_requested = true;
+                        if read == 0 {
+                            continue;
+                        }
+                    }
+                }
                 if read == 0 {
                     drained = end;
                     break;
@@ -107,7 +118,7 @@ pub(crate) fn run_terminal_thread(
                 .filter(|start| start.elapsed() < SYNCHRONIZED_UPDATE_TIMEOUT);
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
             // Host changes can wake the thread without any new PTY output.
-            drain_host_reports(&mut terminal, &mut host_effects.host_bytes);
+            drain_host_reports(&mut terminal, &mut host_effects);
             let deadline = synchronize_start
                 .map(|start| start + SYNCHRONIZED_UPDATE_TIMEOUT)
                 .into_iter()
@@ -135,11 +146,18 @@ pub(crate) fn run_terminal_thread(
             continue;
         }
 
-        let drain_deadline = output_drained
+        let drain_deadlines = output_drained
             .as_ref()
             .filter(|_| !drain_requested)
-            .and_then(|_| pty_reader.drain_deadline(consumer_started));
-        if let Some(deadline) = wake_deadline.into_iter().chain(drain_deadline).min() {
+            .into_iter()
+            .flat_map(|_| {
+                [
+                    pty_reader.drain_deadline(last_output),
+                    pty_reader.drain_limit(consumer_started),
+                ]
+            })
+            .flatten();
+        if let Some(deadline) = wake_deadline.into_iter().chain(drain_deadlines).min() {
             std::thread::park_timeout(
                 deadline.saturating_duration_since(std::time::Instant::now()),
             );
@@ -317,5 +335,69 @@ mod tests {
         );
         assert!(drained.recv_timeout(Duration::from_secs(6)).unwrap());
         assert_eq!(*bytes.lock(), b"before exit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_consumer_drains_finite_output_after_its_child_exits() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let worker = crate::TerminalThread::new();
+        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "trap '' HUP; /usr/bin/head -c 524288 /dev/zero &",
+                ]
+                .map(Into::into)
+                .into(),
+            ),
+            None,
+            false,
+            None,
+            worker.thread_handle.clone(),
+            |_, _| {},
+        )
+        .unwrap();
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (done, drained) = mpsc::channel();
+        let length = Arc::new(AtomicUsize::new(0));
+        let tee = length.clone();
+        let delay = AtomicBool::new(true);
+        worker
+            .spawn_with_shutdown(
+                "pty-finite-drain-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |bytes| {
+                    if delay.swap(false, Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(2250));
+                    }
+                    tee.fetch_add(bytes.len(), Ordering::Relaxed);
+                }),
+                Box::new(|_| {}),
+                Box::new(move |end| done.send(end).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            drained.recv_timeout(Duration::from_secs(10)).unwrap(),
+            crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
+        );
+        assert_eq!(length.load(Ordering::Relaxed), 524288);
     }
 }

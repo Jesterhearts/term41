@@ -9,6 +9,14 @@
 
 use pulp::Simd;
 use smol_str::SmolStr;
+
+/// The wire spelling that ended an OSC string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscTerminator {
+    Bell,
+    Esc,
+    C1,
+}
 use smol_str::SmolStrBuilder;
 use vte_mode41::TextMode;
 
@@ -155,7 +163,7 @@ pub enum Action<'d> {
     /// itself excluded. Stays owned because OSCs typically span multiple
     /// `parse()` calls (clipboard/image payloads are large) and are reassembled
     /// inside the parser.
-    OscDispatch(Vec<u8>),
+    OscDispatch(Vec<u8>, OscTerminator),
     /// An OSC was canceled or exceeded the string size limit.
     CancelOsc,
     /// A complete APC (Application Program Command) string.
@@ -207,7 +215,7 @@ enum RawAction {
         intermediates: Intermediates,
         byte: u8,
     },
-    OscDispatch(Vec<u8>),
+    OscDispatch(Vec<u8>, OscTerminator),
     CancelOsc,
     ApcDispatch(Vec<u8>),
     CancelApc,
@@ -610,30 +618,30 @@ impl Parser {
     // -- exit actions -------------------------------------------------------
 
     fn exit_action(&mut self) -> Option<RawAction> {
-        self.finish_string(self.state, true)
+        self.finish_string(self.state, Some(OscTerminator::C1))
     }
 
     fn finish_string(
         &mut self,
         state: State,
-        complete: bool,
+        terminator: Option<OscTerminator>,
     ) -> Option<RawAction> {
         self.reset_string_utf8();
         let overflow = std::mem::take(&mut self.string_overflow);
         match state {
-            State::DcsPassthrough if complete => Some(RawAction::Unhook),
+            State::DcsPassthrough if terminator.is_some() => Some(RawAction::Unhook),
             State::DcsPassthrough => Some(RawAction::CancelDcs),
             State::OscString => {
                 let data = std::mem::take(&mut self.osc_buf);
-                if complete && !overflow {
-                    Some(RawAction::OscDispatch(data))
+                if let Some(terminator) = terminator.filter(|_| !overflow) {
+                    Some(RawAction::OscDispatch(data, terminator))
                 } else {
                     Some(RawAction::CancelOsc)
                 }
             }
             State::ApcString => {
                 let data = std::mem::take(&mut self.apc_buf);
-                if complete && !overflow {
+                if terminator.is_some() && !overflow {
                     Some(RawAction::ApcDispatch(data))
                 } else {
                     Some(RawAction::CancelApc)
@@ -685,7 +693,7 @@ impl Parser {
         if let Some(state) = self.escaping_string.take() {
             if byte == b'\\' {
                 self.state = State::Ground;
-                return self.finish_string(state, true);
+                return self.finish_string(state, Some(OscTerminator::Esc));
             }
             if state == State::DcsPassthrough
                 && self.dcs_charset_restore
@@ -694,7 +702,7 @@ impl Parser {
                 self.state = state;
                 return Some(RawAction::PutCharsetIntroducer(byte));
             }
-            if let Some(cancel) = self.finish_string(state, false) {
+            if let Some(cancel) = self.finish_string(state, None) {
                 self.pending_byte = Some(byte);
                 return Some(cancel);
             }
@@ -714,7 +722,7 @@ impl Parser {
         // that's how 7-bit hosts terminate an OSC/DCS (ESC \ sequence).
         match byte {
             0x18 | 0x1A => {
-                let exit = self.finish_string(self.state, false);
+                let exit = self.finish_string(self.state, None);
                 self.state = State::Ground;
                 if let Some(exit) = exit {
                     self.pending_execute = Some(byte);
@@ -1240,7 +1248,7 @@ impl Parser {
             // BEL terminates the OSC string (xterm extension, widely
             // supported).
             0x07 => {
-                let exit = self.exit_action();
+                let exit = self.finish_string(self.state, Some(OscTerminator::Bell));
                 self.state = State::Ground;
                 exit
             }
@@ -1476,7 +1484,7 @@ impl<'a> ParseIter<'a> {
                 intermediates,
                 byte,
             },
-            RawAction::OscDispatch(data) => Action::OscDispatch(data),
+            RawAction::OscDispatch(data, terminator) => Action::OscDispatch(data, terminator),
             RawAction::CancelOsc => Action::CancelOsc,
             RawAction::ApcDispatch(data) => Action::ApcDispatch(data),
             RawAction::CancelApc => Action::CancelApc,
@@ -1518,7 +1526,7 @@ mod tests {
         parser
             .parse(input)
             .filter_map(|a| match a {
-                Action::OscDispatch(data) => Some(data),
+                Action::OscDispatch(data, _) => Some(data),
                 _ => None,
             })
             .collect()
@@ -1564,7 +1572,7 @@ mod tests {
                     intermediates,
                     byte,
                 } => Owned::Esc(intermediates.as_slice().to_vec(), byte),
-                Action::OscDispatch(d) => Owned::Osc(d),
+                Action::OscDispatch(d, _) => Owned::Osc(d),
                 Action::CancelOsc => Owned::CancelOsc,
                 Action::ApcDispatch(d) => Owned::Apc(d),
                 Action::CancelApc => Owned::CancelApc,
@@ -1603,7 +1611,7 @@ mod tests {
                     parser
                         .parse(chunk)
                         .filter_map(|action| match action {
-                            Action::OscDispatch(payload) => Some(payload),
+                            Action::OscDispatch(payload, _) => Some(payload),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -1922,7 +1930,7 @@ mod tests {
         let actions: Vec<_> = parser.parse(b"\xb3\x9cX").collect();
         assert!(matches!(
             actions.as_slice(),
-            [Action::OscDispatch(payload), Action::PrintAscii(b"X")]
+            [Action::OscDispatch(payload, OscTerminator::C1), Action::PrintAscii(b"X")]
                 if payload == b"0;\xe2\x9c\xb3"
         ));
     }

@@ -60,6 +60,7 @@ impl Drop for ChildWatcherLifetime {
     }
 }
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 
 /// Read half of a PTY connection. Owns the cueue ring-buffer consumer and the
@@ -108,16 +109,27 @@ impl PtyReader {
         }
     }
 
-    /// Bound the drain if a descendant still holds the slave PTY open.
+    /// Bound the idle drain if a descendant still holds the slave PTY open.
     pub fn drain_deadline(
         &self,
-        consumer_started: Instant,
+        last_output_or_start: Instant,
     ) -> Option<Instant> {
         // Startup can hold the terminal worker while the child has already
         // exited and the pump is waiting for space in the ring.
         self.child_exited_at
             .get()
-            .map(|exited| (*exited).max(consumer_started) + EXIT_DRAIN_TIMEOUT)
+            .map(|exited| (*exited).max(last_output_or_start) + EXIT_DRAIN_TIMEOUT)
+    }
+
+    /// Stop accepting new reads even if inherited PTY handles keep producing
+    /// output after the child has exited.
+    pub fn drain_limit(
+        &self,
+        consumer_started: Instant,
+    ) -> Option<Instant> {
+        self.child_exited_at
+            .get()
+            .map(|exited| (*exited).max(consumer_started) + EXIT_DRAIN_LIMIT)
     }
 
     pub fn stop_reading(&self) {
@@ -258,7 +270,7 @@ pub struct PtyWriter {
 
 #[derive(Default)]
 struct WriterQueue {
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<WriterChunk>,
     bytes: usize,
     closed: bool,
 }
@@ -267,19 +279,31 @@ impl WriterQueue {
     fn push(
         &mut self,
         bytes: &[u8],
+        permitted: Option<Box<dyn Fn() -> bool + Send>>,
     ) {
         if bytes.is_empty() {
             return;
         }
         self.bytes += bytes.len();
         if let Some(last) = self.chunks.back_mut()
-            && last.len() + bytes.len() <= MAX_READ_CHUNK
+            && permitted.is_none()
+            && last.permitted.is_none()
+            && last.bytes.len() + bytes.len() <= MAX_READ_CHUNK
         {
-            last.extend_from_slice(bytes);
+            last.bytes.extend_from_slice(bytes);
         } else {
-            self.chunks.push_back(bytes.to_vec());
+            self.chunks.push_back(WriterChunk {
+                bytes: bytes.to_vec(),
+                permitted,
+            });
         }
     }
+}
+
+#[derive(Default)]
+struct WriterChunk {
+    bytes: Vec<u8>,
+    permitted: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl Pty {
@@ -424,7 +448,7 @@ impl Pty {
                     consumer.unpark();
                 }
             })
-            .map_err(io::Error::other)?;
+            .map_err(child_started_error)?;
         let pty_reader = PtyReader {
             rx,
             pump_thread: pump.thread().clone(),
@@ -449,7 +473,7 @@ impl Pty {
                     consumer.unpark();
                 }
             })
-            .map_err(io::Error::other)?
+            .map_err(child_started_error)?
             .thread()
             .clone();
 
@@ -524,6 +548,29 @@ impl Pty {
             _ => None,
         }
     }
+}
+
+/// A PTY setup error that occurred after the OS started the child.
+#[derive(Debug)]
+pub struct ChildStartedError(io::Error);
+
+impl std::fmt::Display for ChildStartedError {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(f, "child started, but PTY setup failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ChildStartedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn child_started_error(error: io::Error) -> io::Error {
+    io::Error::other(ChildStartedError(error))
 }
 
 fn resize_master(
@@ -781,7 +828,7 @@ impl PtyWriter {
         &mut self,
         data: &[u8],
     ) -> io::Result<()> {
-        self.enqueue(data, false)
+        self.enqueue(data, false, None)
     }
 
     /// Queue a terminal-generated reply without waiting for a pending paste.
@@ -792,13 +839,29 @@ impl PtyWriter {
         if data.is_empty() {
             return Ok(());
         }
-        self.enqueue(data, true)
+        self.enqueue(data, true, None)
+    }
+
+    /// Deliver a sensitive reply only while its recipient is in the foreground.
+    /// A foreground check and the following OS write are not atomic.
+    pub fn write_foreground_reply(
+        &mut self,
+        data: &[u8],
+        foreground: PtyForeground,
+        group: u32,
+    ) -> io::Result<()> {
+        self.enqueue(
+            data,
+            true,
+            Some(Box::new(move || foreground.process_group() == Some(group))),
+        )
     }
 
     fn enqueue(
         &mut self,
         data: &[u8],
         reply: bool,
+        permitted: Option<Box<dyn Fn() -> bool + Send>>,
     ) -> io::Result<()> {
         let mut queue = self.queue.lock();
         if queue.closed {
@@ -817,7 +880,7 @@ impl PtyWriter {
             deferred.extend_from_slice(data);
             return Ok(());
         }
-        queue.push(data);
+        queue.push(data, permitted);
         drop(queue);
         self.pump.unpark();
         Ok(())
@@ -849,10 +912,13 @@ impl PtyWriter {
         if data.len() > self.capacity - queue.bytes - deferred.len() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        queue.push(data);
+        queue.push(data, None);
         if !deferred.is_empty() {
             queue.bytes += deferred.len();
-            queue.chunks.push_back(deferred);
+            queue.chunks.push_back(WriterChunk {
+                bytes: deferred,
+                permitted: None,
+            });
         }
         drop(queue);
         self.pump.unpark();
@@ -883,10 +949,10 @@ fn pump_writer(
     reader: WriterQueueReader,
     stop: Arc<AtomicBool>,
 ) {
-    let mut chunk = Vec::new();
+    let mut chunk = WriterChunk::default();
     let mut offset = 0;
     while !stop.load(Ordering::Acquire) {
-        if offset == chunk.len() {
+        if offset == chunk.bytes.len() {
             let next = reader.0.lock().chunks.pop_front();
             let Some(next) = next else {
                 thread::park();
@@ -895,15 +961,25 @@ fn pump_writer(
             chunk = next;
             offset = 0;
         }
-        let end = (offset + MAX_READ_CHUNK).min(chunk.len());
-        match writer.write(&chunk[offset..end]) {
+        if chunk
+            .permitted
+            .as_ref()
+            .is_some_and(|permitted| !permitted())
+        {
+            reader.0.lock().bytes -= chunk.bytes.len();
+            chunk = WriterChunk::default();
+            offset = 0;
+            continue;
+        }
+        let end = (offset + MAX_READ_CHUNK).min(chunk.bytes.len());
+        match writer.write(&chunk.bytes[offset..end]) {
             Ok(0) => break,
             Ok(written) => {
                 offset += written;
                 // A partially written chunk still owns its entire allocation.
-                if offset == chunk.len() {
-                    let length = chunk.len();
-                    chunk = Vec::new();
+                if offset == chunk.bytes.len() {
+                    let length = chunk.bytes.len();
+                    chunk = WriterChunk::default();
                     offset = 0;
                     reader.0.lock().bytes -= length;
                 }
@@ -1162,6 +1238,48 @@ mod tests {
         for expected in b"pastedefghi" {
             assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
         }
+    }
+
+    #[test]
+    fn foreground_change_discards_unsent_reply_bytes() {
+        struct PartialWriter {
+            sent: mpsc::Sender<u8>,
+            recipient_present: Arc<AtomicBool>,
+        }
+        impl Write for PartialWriter {
+            fn write(
+                &mut self,
+                bytes: &[u8],
+            ) -> io::Result<usize> {
+                self.sent.send(bytes[0]).unwrap();
+                self.recipient_present.store(false, Ordering::Release);
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sent, received) = mpsc::channel();
+        let recipient_present = Arc::new(AtomicBool::new(true));
+        let mut writer = PtyWriter::spawn(PartialWriter {
+            sent,
+            recipient_present: recipient_present.clone(),
+        })
+        .unwrap();
+        writer
+            .enqueue(b"drop", true, Some(Box::new(|| false)))
+            .unwrap();
+        writer
+            .enqueue(
+                b"private text",
+                true,
+                Some(Box::new(move || recipient_present.load(Ordering::Acquire))),
+            )
+            .unwrap();
+        writer.write_reply(b"!").unwrap();
+        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b'p');
+        assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b'!');
     }
 
     #[test]

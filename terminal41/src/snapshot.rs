@@ -317,10 +317,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
                 } else {
                     active_cursor_snapshot_row(terminal, rendered_view_top)
                 },
-                terminal.active.cursor.col.min(
-                    crate::parser::current_row_display_cols(&terminal.active, &terminal.viewport)
-                        - 1,
-                ),
+                crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport),
             ))
         }
     } else {
@@ -1134,10 +1131,29 @@ mod tests {
             selection_text(Some(&selection), &term.active).as_deref(),
             Some("alpha\nbeta")
         );
+        term.set_selection(Some(selection));
         term.process(b"\r\n1\r\n2\r\n3");
-        assert_eq!(selection_text(Some(&selection), &term.active), None);
-        term.process(b"\r\n4");
-        assert_eq!(selection_text(Some(&selection), &term.active), None);
+        assert!(term.selection.is_none());
+        term.process(b"\r\n4\x1b]133;A\x07");
+        assert_eq!(selection_text(term.selection.as_ref(), &term.active), None);
+    }
+
+    #[test]
+    fn widening_preserves_a_wrapped_last_content_row() {
+        let mut term = crate::test_support::TestTerm::new(5, 2, 2, 16, 8);
+        term.process(b"alpha!");
+        term.process(b"\x1b[2K\x1b[H");
+        assert!(term.active.grid.rows[0].wrapped);
+        term.resize(10, 2);
+
+        let snapshot = snapshot_terminal(&mut term.inner);
+        assert_eq!(snapshot.rows[0].cells[0].as_str(), "a");
+        assert_eq!(snapshot.rows[0].cells[4].as_str(), "a");
+        term.process(b"Z");
+        assert_eq!(
+            snapshot_terminal(&mut term.inner).rows[0].cells[0].as_str(),
+            "Z"
+        );
     }
 
     #[test]
@@ -1201,6 +1217,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn primary_page_search_only_selects_matches_on_the_displayed_page() {
+        use crate::test_support::TestTerm;
+        use crate::view::SearchAction;
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[1 P\x1b[1;1Hneedle first\x1b[2 P\x1b[1;1Hneedle second");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("needle"));
+        assert_eq!(term.search.matches.len(), 1);
+        let second = term.search.matches[0].row;
+        assert!(snapshot_terminal(&mut term.inner).rows[0].matched[0]);
+        term.process(b"\x1b[1 P");
+        let snapshot = snapshot_terminal(&mut term.inner);
+        assert!(snapshot.rows[0].matched[0]);
+        assert_eq!(term.search.matches.len(), 1);
+        assert_ne!(term.search.matches[0].row, second);
     }
 
     #[test]

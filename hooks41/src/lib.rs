@@ -52,8 +52,28 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_emit_cwd() {
-    if [ -n "${PWD:-}" ]; then
-      printf '\033]7;file://localhost%s\007' "$(__term41_percent_encode_path "$PWD")"
+    local __term41_logical=${PWD:-}
+    if [[ $OSTYPE == msys* && -n $__term41_logical ]]; then
+      __term41_logical="/$(/usr/bin/cygpath -m -- "$__term41_logical")"
+    fi
+    if [ -n "$__term41_logical" ]; then
+      printf '\033]7;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_logical")"
+    fi
+    local __term41_physical
+    # Bash's builtin can re-resolve the cached logical path after a link swap.
+    if __term41_physical=$(
+      if [ -x /bin/pwd ]; then
+        /bin/pwd -P
+      else
+        enable -n pwd
+        command pwd -P
+      fi && printf .
+    ); then
+      __term41_physical=${__term41_physical%$'\n.'}
+      if [[ $OSTYPE == msys* ]]; then
+        __term41_physical="/$(/usr/bin/cygpath -m -- "$__term41_physical")"
+      fi
+      printf '\033]133;P;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_physical")"
     fi
   }
 
@@ -174,6 +194,11 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     if [[ -n ${PWD:-} ]]; then
       printf '\e]7;file://localhost%s\a' "$(__term41_percent_encode_path "$PWD")"
     fi
+    local __term41_physical
+    if __term41_physical=$(builtin pwd -P && printf .); then
+      __term41_physical=${__term41_physical%$'\n.'}
+      printf '\e]133;P;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_physical")"
+    fi
   }
 
   __term41_precmd() {
@@ -255,35 +280,38 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         if test -n "$PWD"
             printf '\e]7;file://localhost%s\a' (__term41_percent_encode_path "$PWD")
         end
+        # Use the actual process directory rather than Fish's cached $PWD.
+        set -l __term41_pwd pwd
+        if test -x /bin/pwd
+            set __term41_pwd /bin/pwd
+        end
+        set -l __term41_physical (command $__term41_pwd -P | string collect)
+        if test -n "$__term41_physical"
+            printf '\e]133;P;file://localhost%s\a' (__term41_percent_encode_path "$__term41_physical")
+        end
     end
 
     set -g __term41_new_prompt 1
     if functions -q fish_prompt
         functions -c fish_prompt __term41_original_fish_prompt
-    end
-    function __term41_restore_status
-        return $argv[1]
+    else
+        function __term41_original_fish_prompt
+        end
     end
     function fish_prompt
-        set -l __term41_status $status
+        # The original prompt must run before marker commands replace $pipestatus.
+        set -l __term41_prompt (__term41_original_fish_prompt | string collect -N)
         if set -q __term41_new_prompt
             printf '\e]133;A\a'
             set -e __term41_new_prompt
         end
-        if functions -q __term41_original_fish_prompt
-            __term41_restore_status $__term41_status
-            __term41_original_fish_prompt
-        end
-        printf '\e]133;B\a'
+        printf '%s\e]133;B\a' "$__term41_prompt"
     end
     if functions -q fish_right_prompt
         functions -c fish_right_prompt __term41_original_fish_right_prompt
         function fish_right_prompt
-            set -l __term41_status $status
-            printf '\e]133;R;start\a'
-            __term41_restore_status $__term41_status
-            __term41_original_fish_right_prompt
-            printf '\e]133;R;end\a'
+            set -l __term41_prompt (__term41_original_fish_right_prompt | string collect -N)
+            printf '\e]133;R;start\a%s\e]133;R;end\a' "$__term41_prompt"
         end
     end
 
@@ -346,17 +374,57 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         $term41Builder.ToString()
     }
 
-    function global:__term41EmitCwd {
-        $term41Location = Get-Location
-        if ($null -eq $term41Location -or [string]::IsNullOrEmpty($term41Location.ProviderPath)) {
-            return
-        }
-
-        $term41Path = $term41Location.ProviderPath.Replace('\', '/')
+    function global:__term41PathUri([string] $term41File) {
+        $term41Path = $term41File.Replace('\', '/')
         if ($term41Path -match '^[A-Za-z]:/') {
             $term41Path = "/$term41Path"
         }
-        [Console]::Write("$([char]27)]7;file://localhost$(__term41PercentEncodePath $term41Path)`a")
+        "file://localhost$(__term41PercentEncodePath $term41Path)"
+    }
+
+    function global:__term41PhysicalDirectory([System.IO.DirectoryInfo] $term41Dir, [int] $term41Links) {
+        if ($term41Links -gt 40 -or -not $term41Dir.Exists) { return }
+        if ($null -eq $term41Dir.Parent) { return $term41Dir.FullName }
+        $term41Parent = __term41PhysicalDirectory $term41Dir.Parent $term41Links
+        if (-not $term41Parent) { return }
+        $term41Dir = [System.IO.DirectoryInfo]::new([System.IO.Path]::Combine($term41Parent, $term41Dir.Name))
+        if ($term41Dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $term41Target = if ($term41Dir.PSObject.Methods['ResolveLinkTarget']) {
+                $term41Dir.ResolveLinkTarget($false)
+            } else {
+                # Windows PowerShell exposes link targets through the provider.
+                $term41Link = Get-Item -LiteralPath $term41Dir.FullName -Force -ErrorAction Stop
+                $term41TargetName = @($term41Link.Target)[0]
+                if ($term41TargetName) {
+                    [System.IO.DirectoryInfo]::new([System.IO.Path]::Combine($term41Parent, $term41TargetName))
+                }
+            }
+            if ($null -eq $term41Target) { return }
+            return __term41PhysicalDirectory $term41Target ($term41Links + 1)
+        }
+        $term41Dir.FullName
+    }
+
+    function global:__term41EmitCwd {
+        $term41Location = Get-Location
+        if ($term41Location.Provider.Name -ne 'FileSystem') { return }
+        $term41Logical = $term41Location.ProviderPath
+        [Console]::Write("$([char]27)]7;$(__term41PathUri $term41Logical)`a")
+        try {
+            $term41Physical = __term41PhysicalDirectory ([System.IO.DirectoryInfo]::new($term41Logical)) 0
+            if ($term41Physical) {
+                [Console]::Write("$([char]27)]133;P;$(__term41PathUri $term41Physical)`a")
+            }
+        } catch {}
+    }
+
+    function global:__term41EmitHistoryPath {
+        if (Get-Module -Name PSReadLine) {
+            $term41HistoryPath = (Get-PSReadLineOption).HistorySavePath
+            if ($term41HistoryPath) {
+                [Console]::Write("$([char]27)]133;H;$(__term41PathUri $term41HistoryPath)`a")
+            }
+        }
     }
 
     function global:__term41EmitCommandStart {
@@ -404,6 +472,7 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         $global:__term41CommandRunning = $false
         $global:__term41LastError = $Error[0]
         __term41EmitCwd
+        __term41EmitHistoryPath
         [Console]::Write("$([char]27)]133;A`a")
         "$term41PromptText$([char]27)]133;B`a"
     }
@@ -519,6 +588,8 @@ pub fn detect_shell_path(shell: Option<&OsStr>) -> ShellDetection {
     let name = shell_name(path);
     let shell = match name.as_deref() {
         Some("bash") => Some(Shell::Bash),
+        #[cfg(windows)]
+        Some("bash.exe") => Some(Shell::Bash),
         Some("zsh") => Some(Shell::Zsh),
         Some("fish") => Some(Shell::Fish),
         Some("pwsh" | "pwsh.exe" | "powershell" | "powershell.exe") => Some(Shell::PowerShell),
@@ -972,6 +1043,8 @@ fn write_hook(
         .trim_start()
         .replace("133;R;start", &format!("133;R;start;term41={prompt_token}"))
         .replace("133;R;end", &format!("133;R;end;term41={prompt_token}"))
+        .replace("133;P;", &format!("133;P;term41={prompt_token};"))
+        .replace("133;H;", &format!("133;H;term41={prompt_token};"))
         .replace("133;B", &format!("133;B;term41={prompt_token}"));
     fs::write(&path, contents)?;
     Ok(path)
@@ -1436,6 +1509,69 @@ __term41_precmd
         }));
     }
 
+    #[test]
+    #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
+    fn fish_prompts_preserve_the_previous_pipeline_status() {
+        let script = format!(
+            r#"
+            set -e __TERM41_SHELL_INTEGRATION_INSTALLED
+            function fish_prompt
+                set -l term41_observed $status $pipestatus
+                set -g term41_test_left ran
+                printf 'left %s:%s,%s' $term41_observed
+            end
+            function fish_right_prompt
+                set -l term41_observed $status $pipestatus
+                set -g term41_test_right ran
+                printf 'right %s:%s,%s' $term41_observed
+            end
+            {FISH_HOOK}
+            false | true
+            fish_prompt
+            false | true
+            fish_right_prompt
+            test "$term41_test_left:$term41_test_right" = ran:ran
+            "#
+        );
+        let output = std::process::Command::new("fish")
+            .args(["--no-config", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("left 0:1,0\x1b]133;B\x07"));
+        assert!(stdout.contains("\x1b]133;R;start\x07right 0:1,0\x1b]133;R;end\x07"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_reports_the_entered_directory_even_after_retargeting_a_symlink() {
+        let root = create_temp_dir().unwrap();
+        let physical = root.join("a");
+        let logical = root.join("current");
+        fs::create_dir(&physical).unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        std::os::unix::fs::symlink("a", &logical).unwrap();
+        let script = format!(
+            "unset __TERM41_SHELL_INTEGRATION_INSTALLED\n{BASH_HOOK}\ncd -- \"$1/current\" && ln \
+             -sfn b \"$1/current\" && __term41_emit_cwd"
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script, "bash"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("\x1b]7;file://localhost{}\x07", logical.display())));
+        assert!(stdout.contains(&format!(
+            "\x1b]133;P;file://localhost{}\x07",
+            physical.canonicalize().unwrap().display()
+        )));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
@@ -1501,11 +1637,41 @@ __term41_precmd
         }));
     }
 
+    #[test]
+    #[ignore = "requires pwsh and PSReadLine on PATH"]
+    fn powershell_hook_reports_the_effective_psreadline_path() {
+        let root = create_temp_dir().unwrap();
+        let history = root.join("profile history.txt");
+        let script = format!(
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $false
+            Import-Module PSReadLine
+            Set-PSReadLineOption -HistorySavePath $env:TERM41_TEST_HISTORY
+            {POWERSHELL_HOOK}
+            [Console]::Write((prompt))
+            "#
+        );
+        let output = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("TERM41_TEST_HISTORY", &history)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.split('\x07').any(|marker| {
+            marker.contains("\x1b]133;H;file://localhost/")
+                && marker.ends_with("/profile%20history.txt")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn osc133_markers(stdout: &str) -> Vec<&str> {
         stdout
             .split('\x1b')
             .filter_map(|part| part.strip_prefix("]133;"))
             .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
+            .filter(|marker| !marker.starts_with("P;") && !marker.starts_with("H;"))
             .collect()
     }
 

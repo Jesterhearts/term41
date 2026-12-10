@@ -100,7 +100,7 @@ pub(super) enum EscAction {
 
 #[derive(Debug)]
 pub(super) enum OscAction {
-    Standard(Vec<u8>),
+    Standard(Vec<u8>, vtepp::OscTerminator),
     ItermGraphics(Vec<u8>),
     TextSizing(Vec<u8>),
 }
@@ -165,7 +165,9 @@ where
             intermediates.as_slice(),
             *byte,
         ))),
-        Action::OscDispatch(data) => TerminalAction::Osc(classify_osc_action(std::mem::take(data))),
+        Action::OscDispatch(data, terminator) => {
+            TerminalAction::Osc(classify_osc_action(std::mem::take(data), *terminator))
+        }
         Action::ApcDispatch(data) => {
             TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))
         }
@@ -297,7 +299,7 @@ pub(super) fn apply_osc_action(
                 preserve_scrollback,
             );
         }
-        OscAction::Standard(data) => handle_osc(&data, terminal, effects),
+        OscAction::Standard(data, terminator) => handle_osc(&data, terminator, terminal, effects),
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
         }
@@ -599,7 +601,10 @@ fn classify_csi_action<'a>(
     CsiAction::Special(special)
 }
 
-fn classify_osc_action(data: Vec<u8>) -> OscAction {
+fn classify_osc_action(
+    data: Vec<u8>,
+    terminator: vtepp::OscTerminator,
+) -> OscAction {
     if data.starts_with(b"66;") {
         return OscAction::TextSizing(data);
     }
@@ -608,7 +613,7 @@ fn classify_osc_action(data: Vec<u8>) -> OscAction {
     {
         return OscAction::ItermGraphics(data);
     }
-    OscAction::Standard(data)
+    OscAction::Standard(data, terminator)
 }
 
 fn write_terminal_state_report(

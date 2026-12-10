@@ -59,7 +59,7 @@ fn parse_control_sequences(
                     assert!(params.iter().all(|group| !group.is_empty()));
                     assert!(params.iter().map(<[u16]>::len).sum::<usize>() <= 32);
                 }
-                vtepp::Action::OscDispatch(bytes) | vtepp::Action::ApcDispatch(bytes) => {
+                vtepp::Action::OscDispatch(bytes, _) | vtepp::Action::ApcDispatch(bytes) => {
                     assert!(bytes.len() <= sequence.len());
                 }
                 _ => {}
