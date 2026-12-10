@@ -2198,6 +2198,94 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn dec_modifier_release_returns_to_the_tab_that_received_the_press() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let spawn = |id| {
+            let mut term = TestTerm::new_80x24();
+            let config = config41::Config {
+                feature_permissions: config41::FeaturePermissions {
+                    udks: config41::ProgramAllowlist::AllowAll,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            term.apply_settings((&config).into());
+            term.process(b"\x1b[4;2+r");
+            test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat")
+        };
+        let first = TabId(1);
+        let second = TabId(2);
+        let (first_endpoint, _first_pty, mut first_reader) = spawn(first);
+        let (second_endpoint, _second_pty, mut second_reader) = spawn(second);
+        let timeout = Duration::from_secs(5);
+        for reader in [&mut first_reader, &mut second_reader] {
+            assert_eq!(read_pty_until(reader, b"ready", timeout), b"ready");
+        }
+        host.input.endpoints.insert(first, first_endpoint);
+        host.input.endpoints.insert(second, second_endpoint);
+        host.input.active_tab = Some(first);
+        handle_modifiers_changed(&mut host.input, &mut host.keyboard, ModifiersState::CONTROL);
+        super::super::events::select_input_tab(&mut host, second);
+        handle_modifiers_changed(&mut host.input, &mut host.keyboard, ModifiersState::empty());
+        for id in [first, second] {
+            host.input
+                .endpoints
+                .get_mut(&id)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+        }
+        assert_eq!(
+            read_pty_until(&mut first_reader, b"|", timeout),
+            b"\x1b_:0041\x1b\\\x1b_:0040\x1b\\|"
+        );
+        assert_eq!(read_pty_until(&mut second_reader, b"|", timeout), b"|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detaching_a_tab_releases_its_held_kitty_key() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>11u");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let key = Key::Character("a".into());
+        let physical = PhysicalKey::Code(KeyCode::KeyA);
+        handle_key_press(
+            &mut host,
+            key.clone(),
+            KeyLocation::Standard,
+            physical,
+            false,
+            key.clone(),
+            None,
+        );
+        let mut detached = host.take_input_endpoint(tab).unwrap();
+        handle_key_release(&mut host, physical, &key);
+        detached.writer.write(b"|").unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[97;1:1u\x1b[97;1:3u|"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn relative_window_and_tab_launches_use_the_same_local_base() {

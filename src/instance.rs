@@ -608,6 +608,36 @@ mod tests {
         assert_eq!(scope(None), scope(Some("4")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_launch_contains_the_display_name_but_not_the_inherited_socket() {
+        let dir = TestDir::new();
+        let mut requested = launch(0);
+        requested
+            .environment
+            .push(("WAYLAND_DISPLAY".into(), "wayland-2".into()));
+        requested
+            .environment
+            .push(("WAYLAND_SOCKET".into(), "9".into()));
+        let Election::Master(master) = elect_in(&dir.0, &requested).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let (send, received) = mpsc::channel();
+        let server = master
+            .listen(move |id, launch| send.send((id, launch)).is_ok())
+            .unwrap();
+        thread::scope(|scope| {
+            let forwarding = scope.spawn(|| elect_in(&dir.0, &requested));
+            let (id, forwarded) = received.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            server.complete(id, LaunchReply::Opened);
+            assert!(matches!(
+                forwarding.join().unwrap().unwrap(),
+                Election::Forwarded
+            ));
+            assert_eq!(forwarded.environment, requested.environment[..2]);
+        });
+    }
+
     #[test]
     fn idle_server_shuts_down_without_a_client_connection() {
         let dir = TestDir::new();

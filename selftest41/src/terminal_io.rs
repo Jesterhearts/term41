@@ -657,6 +657,43 @@ fn reading_a_complete_reply_leaves_following_keys_in_the_input_stream() {
     assert_eq!(&remaining, after);
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn clipboard_probe_accepts_a_delayed_reply_and_supports_cancellation() {
+    use std::os::unix::net::UnixStream;
+
+    let (mut output, input) = UnixStream::pair().unwrap();
+    let clipboard = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
+    let reply = b"\x1b]52;c;dGVzdA==\x07";
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(350));
+            output.write_all(reply).unwrap();
+        });
+        assert_eq!(
+            read_terminal_reply_from_fd(
+                input.as_fd(),
+                &clipboard,
+                Instant::now() + demo::CLIPBOARD_REPLY_TIMEOUT,
+                &mut VecDeque::new(),
+            )
+            .unwrap(),
+            reply,
+        );
+    });
+    output.write_all(b"\x03").unwrap();
+    assert!(
+        read_terminal_reply_from_fd(
+            input.as_fd(),
+            &clipboard,
+            Instant::now() + Duration::from_secs(1),
+            &mut VecDeque::new(),
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
 #[cfg(not(unix))]
 fn read_terminal_reply(
     reply: &Reply,

@@ -45,6 +45,7 @@ const SIXEL_SAMPLE: &str = include_str!("../resources/icon.six");
 const DEMO_STEP_PAUSE: Duration = Duration::from_millis(1200);
 
 type ReadReplyFn<'a> = dyn FnMut(&[u8], Duration) -> io::Result<Vec<u8>> + 'a;
+pub(crate) const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn catalog() -> Vec<Demo> {
     let mut demos = vec![
@@ -1010,13 +1011,16 @@ fn run_osc_shell_demo(
         out,
         "Waiting for clipboard readback. If asked, approve or deny access.",
     )?;
-    line(out, "Press Ctrl+C to cancel the probe.")?;
+    line(
+        out,
+        "Press Ctrl+C to cancel once the permission dialog is closed.",
+    )?;
     query_and_print(
         out,
         read_reply,
         "  OSC 52 ?",
         b"\x1b]52;c;?\x07",
-        Duration::from_secs(30),
+        CLIPBOARD_REPLY_TIMEOUT,
     )?;
     Ok(())
 }

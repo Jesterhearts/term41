@@ -365,6 +365,8 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
 fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     use std::time::Duration;
 
+    use clip41::WriteOutcome;
+
     use crate::app::AppEvent;
 
     let (mut host, replies) = headless_host();
@@ -380,7 +382,12 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
 
-    for (success, reselect) in [(false, false), (true, true), (true, false)] {
+    for (outcome, reselect) in [
+        (WriteOutcome::LocalOnly, false),
+        (WriteOutcome::Failed, false),
+        (WriteOutcome::System, true),
+        (WriteOutcome::System, false),
+    ] {
         commands41::select_range(
             &mut host.input.endpoints.get_mut(&tab).unwrap().command_editor,
             0,
@@ -401,10 +408,11 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
             Some("copy")
         );
         let clear = loop {
-            if let AppEvent::Tab(id, TabMessage::SelectionCopied { clear, .. }) =
+            if let AppEvent::Tab(id, TabMessage::SelectionCopied { outcome, clear }) =
                 replies.recv_timeout(Duration::from_secs(5)).unwrap()
             {
                 assert_eq!(id, tab);
+                assert_eq!(outcome, WriteOutcome::LocalOnly);
                 break clear;
             }
         };
@@ -415,15 +423,10 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
                 4,
             );
         }
-        let outcome = if success {
-            clip41::WriteOutcome::System
-        } else {
-            clip41::WriteOutcome::Failed
-        };
         host.handle_tab_message(tab, TabMessage::SelectionCopied { outcome, clear });
         assert_eq!(
             selected_text(&host.input.endpoints[&tab].command_editor).as_deref(),
-            (!success || reselect).then_some("copy"),
+            (outcome != WriteOutcome::System || reselect).then_some("copy"),
         );
     }
 }

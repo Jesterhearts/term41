@@ -2629,11 +2629,11 @@ mod tests {
     }
 
     #[test]
-    fn virtual_kitty_anchor_resolution_tracks_palette_changes() {
+    fn indexed_virtual_kitty_anchors_survive_palette_changes() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,H=2,q=2;AP8A/w==\x1b\\");
-        term.process("\x1b[38;2;0;215;135m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        term.process("\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
         let child_is_visible = |term: &TestTerm| {
             visible_images(term)
                 .iter()
@@ -2641,9 +2641,33 @@ mod tests {
         };
         assert!(child_is_visible(&term));
         term.process(b"\x1b]4;42;rgb:01/02/03\x07");
-        assert!(!child_is_visible(&term));
+        assert!(child_is_visible(&term));
         term.process(b"\x1b]104;42\x07");
         assert!(child_is_visible(&term));
+    }
+
+    #[test]
+    fn kitty_placeholders_distinguish_indexed_ids_from_matching_rgb_ids() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]4;42;rgb:00/d7/87\x07");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=55175,p=55175,U=1,c=1,r=1,q=2;AP8A/w==\x1b\\");
+        term.process(
+            concat!(
+                "\x1b[38;5;42;58;5;42m\u{10EEEE}\u{0305}\u{0305}",
+                "\x1b[38;2;0;215;135;58;2;0;215;135m\u{10EEEE}\u{0305}\u{0305}\x1b[0m",
+            )
+            .as_bytes(),
+        );
+        let image_ids = |term: &TestTerm| {
+            visible_images(term)
+                .into_iter()
+                .map(|image| image.kitty_image_id.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(image_ids(&term), [42, 55175]);
+        term.process(b"\x1b]4;42;rgb:01/02/03\x07");
+        assert_eq!(image_ids(&term), [42, 55175]);
     }
 
     #[test]
@@ -2760,7 +2784,7 @@ mod tests {
         rows.process(b"\x1bE\x1bE\x1bE\x1bE");
 
         assert_eq!(kitty.active.cursor.row, 2);
-        assert_eq!(kitty.active.cursor.col, 0);
+        assert_eq!(kitty.active.cursor.col, 1);
         assert_eq!(kitty.active.page_memory.as_ref().unwrap().display_top, 69);
         assert!(kitty.active.grid.rows.iter().any(|row| row.cells[0] == "A"));
         let cell_rows = |term: &TestTerm| {
