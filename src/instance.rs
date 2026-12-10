@@ -100,7 +100,7 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
     #[cfg(unix)]
     let scope = display_scope(|name| std::env::var_os(name));
     #[cfg(windows)]
-    let scope = windows::graphical_session_id()?.to_string();
+    let scope = windows::launch_scope()?;
     #[cfg(unix)]
     let dir = dirs::runtime_dir().map_or_else(
         || {

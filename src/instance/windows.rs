@@ -68,7 +68,15 @@ use windows_sys::Win32::System::Threading::OpenProcessToken;
 
 pub(super) type PrivateDir = File;
 
-pub(super) fn graphical_session_id() -> io::Result<u32> {
+pub(super) fn launch_scope() -> io::Result<String> {
+    let session = graphical_session_id()?;
+    let sid = String::from_utf16(&logon_sid_string()?).map_err(io::Error::other)?;
+    // Separate election locks as well as proofs for distinct logons in the
+    // same desktop session. Neither logon can use the other's broker.
+    Ok(format!("{session}-{sid}"))
+}
+
+fn graphical_session_id() -> io::Result<u32> {
     let mut session = 0;
     // SAFETY: The output pointer refers to a live u32 for the duration of the
     // call.
@@ -210,7 +218,7 @@ fn sid_string(sid: PSID) -> io::Result<Vec<u16>> {
     Ok(unsafe { std::slice::from_raw_parts(sid_string, length) }.to_vec())
 }
 
-pub(super) fn create_endpoint(path: &Path) -> io::Result<File> {
+fn logon_sid_string() -> io::Result<Vec<u16>> {
     let token = query_token(TokenLogonSid, size_of::<TOKEN_GROUPS>())?;
     // SAFETY: The aligned buffer contains the group count and first SID.
     let groups = unsafe { &*token.as_ptr().cast::<TOKEN_GROUPS>() };
@@ -220,7 +228,11 @@ pub(super) fn create_endpoint(path: &Path) -> io::Result<File> {
             "missing logon SID",
         ));
     }
-    let sid = sid_string(groups.Groups[0].Sid)?;
+    sid_string(groups.Groups[0].Sid)
+}
+
+pub(super) fn create_endpoint(path: &Path) -> io::Result<File> {
+    let sid = logon_sid_string()?;
     // The launch proof is created with this policy already in force. Scope
     // access to the logon, deny read-up from low integrity, and remove the
     // owner's implicit ability to rewrite the DACL in another logon.
