@@ -807,15 +807,30 @@ fn read_terminal_reply(
     deadline: Instant,
     pending: &mut VecDeque<Event>,
 ) -> io::Result<Vec<u8>> {
+    read_terminal_reply_from_events(reply, deadline, pending, |remaining| {
+        if event::poll(remaining)? {
+            event::read().map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+#[cfg(any(not(unix), test))]
+fn read_terminal_reply_from_events(
+    reply: &Reply,
+    deadline: Instant,
+    pending: &mut VecDeque<Event>,
+    mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut input = Vec::new();
     let mut range = None;
     let mut clipboard = None::<ClipboardReplyFrame>;
     while Instant::now() < deadline && input.len() < 4096 {
-        if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
+        let Some(event) = next_event(deadline.saturating_duration_since(Instant::now()))? else {
             break;
-        }
-        let event = event::read()?;
+        };
         if let Some(frame) = &mut clipboard {
             bytes.clear();
             collect_reply_bytes(&mut bytes, &event);
@@ -862,6 +877,34 @@ fn read_terminal_reply(
         .then_some(event)
     }));
     Ok(range.map_or_else(Vec::new, |range| bytes[range].to_vec()))
+}
+
+#[test]
+fn oversized_clipboard_event_reply_leaves_only_the_next_key() {
+    let tail = [KeyCode::Esc, KeyCode::Char('\\'), KeyCode::Char('k')];
+    let mut events = [KeyCode::Esc]
+        .into_iter()
+        .chain("]52;c;".chars().map(KeyCode::Char))
+        .chain(std::iter::repeat_n(
+            KeyCode::Char('A'),
+            CLIPBOARD_REPLY_LIMIT,
+        ))
+        .chain(tail)
+        .map(|key| Event::Key(key.into()));
+    let mut pending = VecDeque::new();
+    let reply = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
+    let error = read_terminal_reply_from_events(
+        &reply,
+        Instant::now() + Duration::from_secs(3),
+        &mut pending,
+        |_| Ok(events.next()),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert!(pending.is_empty());
+    assert_eq!(events.next(), Some(Event::Key(KeyCode::Char('k').into())));
+    assert!(events.next().is_none());
 }
 
 fn capture_demo_input<W: Write>(
@@ -1006,7 +1049,7 @@ fn render_mouse_reporting_demo(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 fn collect_reply_bytes(
     bytes: &mut Vec<u8>,
     event: &Event,
