@@ -1414,6 +1414,50 @@ mod integration_tests {
     }
 
     #[test]
+    fn soft_reset_changes_text_decoding_only_when_accepted() {
+        for (level, expected) in [(61, "\u{c3}\u{a9}"), (64, "\u{e9}")] {
+            let mut term = TestTerm::new_80x24();
+            let mut input = format!("\x1b[{level}\"p\x1b%@\x1b[!p").into_bytes();
+            input.extend([0xc3, 0xa9]);
+            term.process(&input);
+            if level == 61 {
+                let mut control = TestTerm::new_80x24();
+                control.process(b"\x1b[61\"p\x1b%@\xc3\xa9");
+                assert_eq!(term.row_text(0), control.row_text(0));
+                assert_eq!(term.row_text(0).trim_end().chars().count(), 2);
+            } else {
+                assert_eq!(term.row_text(0).trim_end(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn origin_mode_cursor_motions_keep_output_in_the_margin_rectangle() {
+        let mut term = TestTerm::new_80x24();
+        term.process(
+            b"\x1b[1;1Htop\x1b[5;1Hbottom\x1b[4;9HR\
+                       \x1b[?69h\x1b[3;8s\x1b[2;4r\x1b[?6h\
+                       \x1b[99Ex\x1b[99`y\x1b[1`\x1b[99az\x1b[99Fw",
+        );
+        assert_eq!(&term.row_text(0)[..3], "top");
+        assert_eq!(&term.row_text(4)[..6], "bottom");
+        assert_eq!(&term.row_text(1)[2..3], "w");
+        assert_eq!(&term.row_text(3)[2..3], "x");
+        assert_eq!(&term.row_text(3)[7..9], "zR");
+    }
+
+    #[test]
+    fn default_horizontal_margins_home_without_replacing_the_saved_cursor() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[4;12H\x1b7\x1b[?69h\x1b[3;8s\x1b[5;5H\x1b[s\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;1R");
+        assert_eq!((term.active.left_margin, term.active.right_margin), (0, 79));
+        term.process(b"\x1b[3;8s\x1b[0;0s\x1b8\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[4;12R");
+        assert_eq!((term.active.left_margin, term.active.right_margin), (0, 79));
+    }
+
+    #[test]
     fn window_line_request_needs_host_resize_permission() {
         let mut term = TestTerm::new(80, 30, 100, 16, 8);
         term.process(b"\x1b[25t");

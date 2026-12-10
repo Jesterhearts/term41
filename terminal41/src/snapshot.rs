@@ -1022,6 +1022,62 @@ mod tests {
     }
 
     #[test]
+    fn searching_a_wide_glyph_highlights_its_continuation() {
+        use crate::test_support::TestTerm;
+        use crate::view::SearchAction;
+
+        let mut term = TestTerm::new(5, 3, 10, 16, 8);
+        term.process("\x1b[?1049h\u{754c}X".as_bytes());
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("\u{754c}"));
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(&snap.rows[0].matched[..3], &[true, true, false]);
+        term.update_search(SearchAction::Close);
+        assert_eq!(
+            crate::selection::selection_text(term.selection(), term.active()).as_deref(),
+            Some("\u{754c}")
+        );
+    }
+
+    #[test]
+    fn search_follows_the_active_alternate_screen_page() {
+        use crate::test_support::TestTerm;
+        use crate::view::SearchAction;
+
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[?1049h\x1b[1 P\x1b[48t\x1b[1;1Halpha\x1b[2 P\x1b[1;1Hbeta");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("beta"));
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(&snap.rows[0].matched[..5], &[true, true, true, true, false]);
+        assert_eq!(snap.search.unwrap().match_count, 1);
+        term.process(b"\x1b[1 P");
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(snap.search.unwrap().match_count, 0);
+    }
+
+    #[test]
+    fn an_authenticated_right_prompt_does_not_count_as_shell_input() {
+        use crate::test_support::TestTerm;
+
+        for (prefilled, empty) in [("", true), ("draft", false)] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            term.process(
+                format!(
+                    "\x1b]133;A\x07p> \
+                     \x1b]133;B;term41=local\x07{prefilled}\x1b[1;71H\x1b]133;R;start;\
+                     term41=local\x07clock\x1b]133;R;end;term41=local\x07\x1b[1;4H"
+                )
+                .as_bytes(),
+            );
+            assert!(term.trusted_shell_prompt());
+            assert_eq!(crate::view::shell_prompt_is_empty(&term.inner), empty);
+        }
+    }
+
+    #[test]
     fn unchanged_snapshot_keeps_row_generations() {
         let mut terminal = terminal();
         let first = snapshot_terminal(&mut terminal);

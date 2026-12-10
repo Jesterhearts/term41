@@ -1035,6 +1035,24 @@ mod integration_tests {
     }
 
     #[test]
+    fn reported_sgr_replays_underline_and_blink_styles() {
+        for style in ["4", "4:2", "4:3", "4:4", "4:5", "5", "6", "4:3;5;6"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(format!("\x1b[{style}m\x1bP$qm\x1b\\").as_bytes());
+            let attrs = term.active.attrs;
+            let reply = term.take_pending_output();
+            let sgr = reply
+                .strip_prefix(b"\x1bP1$r")
+                .unwrap()
+                .strip_suffix(b"\x1b\\")
+                .unwrap();
+            term.process(b"\x1b[0m");
+            term.process(&[b"\x1b[", sgr].concat());
+            assert_eq!(term.active.attrs, attrs, "SGR {style}");
+        }
+    }
+
+    #[test]
     fn decctr_restore_accepts_hls_entries() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1bP2$p4;1;240;50;100\x1b\\");
