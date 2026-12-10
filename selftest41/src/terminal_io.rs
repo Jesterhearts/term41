@@ -613,6 +613,10 @@ fn read_terminal_reply_from_fd(
         if rustix::io::read(fd, &mut byte).map_err(io::Error::other)? == 0 {
             break;
         }
+        if matches!(reply, Reply::Osc52) && byte[0] == 3 {
+            retain_probe_keys(&bytes, pending);
+            return Ok(Vec::new());
+        }
         bytes.push(byte[0]);
         if reply.could_end_at(byte[0])
             && let Some(range) = reply.range(&bytes)
@@ -667,6 +671,13 @@ fn read_terminal_reply(
             break;
         }
         let event = event::read()?;
+        if matches!(reply, Reply::Osc52)
+            && matches!(&event, Event::Key(key)
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(event::KeyModifiers::CONTROL))
+        {
+            break;
+        }
         let start = bytes.len();
         collect_reply_bytes(&mut bytes, &event);
         input.push((start..bytes.len(), event));

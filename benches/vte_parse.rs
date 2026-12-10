@@ -107,10 +107,10 @@ fn bench_terminal_corpus(
     let mut group = c.benchmark_group("terminal_process");
     group.throughput(Throughput::Bytes(data.len() as u64));
     group.bench_with_input(BenchmarkId::new(name, data.len()), data, |b, data| {
-        b.iter_batched(
+        b.iter_batched_ref(
             || (TerminalProcessor::new(), new_terminal()),
-            |(mut processor, mut terminal)| {
-                black_box(processor.process_bytes(&mut terminal, black_box(data)));
+            |(processor, terminal)| {
+                black_box(processor.process_bytes(terminal, black_box(data)));
             },
             BatchSize::SmallInput,
         );

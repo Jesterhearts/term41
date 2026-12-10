@@ -1006,13 +1006,17 @@ fn run_osc_shell_demo(
     line(out, "Clickable OSC 8 hyperlink to vt100.net")?;
     write!(out, "\x1b]8;;\x07")?;
     blank(out)?;
-    line(out, "Querying OSC 52 clipboard readback support.")?;
+    line(
+        out,
+        "Waiting for clipboard readback. If asked, approve or deny access.",
+    )?;
+    line(out, "Press Ctrl+C to cancel the probe.")?;
     query_and_print(
         out,
         read_reply,
         "  OSC 52 ?",
         b"\x1b]52;c;?\x07",
-        Duration::from_millis(200),
+        Duration::from_secs(30),
     )?;
     Ok(())
 }
