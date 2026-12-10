@@ -53,6 +53,7 @@ fn settings(words: &[&str]) -> EditorSettings {
         current_dir: None,
         home_dir: None,
         max_history: 20,
+        allow_multiline_history: true,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
         path_completion: PathCompletionSource::Inline,
@@ -69,6 +70,7 @@ fn command_settings(words: &[&str]) -> EditorSettings {
         current_dir: None,
         home_dir: None,
         max_history: 20,
+        allow_multiline_history: true,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
         path_completion: PathCompletionSource::Inline,
@@ -84,6 +86,35 @@ fn a_configured_executable_completes_to_its_quoted_path() {
     apply_input(&mut editor, EditorInput::Insert("out".into()), &settings);
     apply_input(&mut editor, EditorInput::Complete, &settings);
     assert_eq!(editor.buffer, "\\/opt\\/tools\\ and\\ utilities\\/outside");
+}
+
+#[test]
+fn an_exact_command_completes_only_if_the_insertion_changes() {
+    let mut settings = command_settings(&["x", "plain"]);
+    settings.command_paths = std::sync::Arc::new([("x".into(), "/tools/x".into())].into());
+    for (input, expected) in [("x", "\\/tools\\/x"), ("plain", "plain")] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(input.into()), &settings);
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.buffer, expected);
+    }
+}
+
+#[test]
+fn history_navigation_skips_multiline_commands_when_paste_is_off() {
+    let settings = EditorSettings {
+        history_entries: ["old command", "two\nlines", "contains\ta tab"]
+            .map(HistoryEntry::external)
+            .into(),
+        allow_multiline_history: false,
+        ..Default::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("draft".into()), &settings);
+    apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+    assert_eq!(editor.buffer, "old command");
+    apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+    assert_eq!(editor.buffer, "draft");
 }
 
 #[test]
@@ -127,6 +158,7 @@ fn path_settings(current_dir: PathBuf) -> EditorSettings {
         current_dir: Some(current_dir),
         home_dir: None,
         max_history: 20,
+        allow_multiline_history: true,
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::default(),
         path_completion: PathCompletionSource::Inline,

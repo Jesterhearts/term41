@@ -139,6 +139,17 @@ pub(crate) fn request_window_size_for_tab(
             view::total_rows(terminal.active(), terminal.viewport()),
         )
     };
+    let (cell_width, cell_height, gutter_width, _) = layout_snapshot(&host.render);
+    let (width, height) = host.metrics.window_size;
+    let content_width = width.saturating_sub(gutter_width);
+    let content_height = height.saturating_sub(renderer41::layout::tab_bar_height(cell_height));
+    if let (Some(fitted_cols), Some(fitted_rows)) = (
+        content_width.checked_div(cell_width),
+        content_height.checked_div(cell_height),
+    ) && (fitted_cols.max(1), fitted_rows.max(1)) == (cols, rows)
+    {
+        return;
+    }
     request_window_grid_size(host, cols, rows);
 }
 

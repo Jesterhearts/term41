@@ -177,6 +177,14 @@ impl Drop for RecordingQuota {
 }
 
 impl PreparedRecording {
+    #[cfg(test)]
+    pub(crate) fn with_test_writer(
+        path: PathBuf,
+        writer: impl Write + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::new(path, writer, None)
+    }
+
     fn new(
         path: PathBuf,
         writer: impl Write + Send + 'static,
@@ -867,6 +875,7 @@ mod tests {
         host.modals.recording_popup =
             Some(crate::window_host::RecordingPopupState::FinishingWindow {
                 confirmed: Vec::new(),
+                closing_tab: None,
                 recordings: vec![closing],
                 failed: false,
             });

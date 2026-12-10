@@ -321,6 +321,7 @@ pub(crate) fn command_editor_settings(
         current_dir,
         home_dir,
         max_history: config.max_history,
+        allow_multiline_history: true,
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: path_completion_syntax(shell),
         path_completion,

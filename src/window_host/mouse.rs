@@ -710,7 +710,7 @@ fn handle_tab_bar_mouse_input(
         close_gutter_popup(&host.render, &mut host.input);
         update_tab_context_menu(&host.render, None);
         if let Some((_, tab_id, _)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
-            send(&mut host.render, RenderEvent::CloseTab(tab_id));
+            super::events::request_close_tab(host, tab_id);
         }
         notify_interaction_changed(
             &host.input,
@@ -760,16 +760,21 @@ fn handle_popup_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) -> MouseHandling {
-    if pressed
-        && button == MouseButton::Left
-        && host.render.input_state.lock().tab_context_menu.is_some()
-    {
-        if let Some((action, tab_id, _)) = tab_menu_item_at(
+    if pressed && host.render.input_state.lock().tab_context_menu.is_some() {
+        let item = tab_menu_item_at(
             &host.render,
             &host.metrics,
             host.mouse.pos.0,
             host.mouse.pos.1,
-        ) {
+        );
+        if button != MouseButton::Left {
+            return if item.is_some() {
+                MouseHandling::Handled
+            } else {
+                MouseHandling::Unhandled
+            };
+        }
+        if let Some((action, tab_id, _)) = item {
             execute_tab_menu_action(host, action, tab_id);
         }
         update_tab_context_menu(&host.render, None);
@@ -903,9 +908,7 @@ fn finish_mouse_selection(
                 if let Some(text) =
                     terminal41::selection::selection_text(terminal.selection(), terminal.active())
                 {
-                    terminal
-                        .clipboard
-                        .begin_write(vec![ClipboardKind::Primary], text);
+                    terminal.clipboard.set_primary_selection(text);
                 }
             } else {
                 terminal.clear_selection();
@@ -1413,9 +1416,9 @@ pub(crate) fn execute_tab_menu_action(
         TabMenuAction::NewTab => {
             super::events::open_input_tab_from(host, tab_id);
         }
-        TabMenuAction::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
+        TabMenuAction::CloseTab => super::events::request_close_tab(host, tab_id),
         TabMenuAction::CloseOtherTabs => {
-            send(&mut host.render, RenderEvent::CloseOtherTabs(tab_id));
+            super::events::request_close_other_tabs(host, tab_id);
         }
         TabMenuAction::MoveTabToNewWindow => {
             host.render

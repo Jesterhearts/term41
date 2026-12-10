@@ -452,6 +452,7 @@ fn history_previous(
         &editor.buffer,
         &settings.history_entries,
         settings.max_history,
+        settings.allow_multiline_history,
     );
     apply_history_navigation(editor, navigation)
 }
@@ -465,6 +466,7 @@ fn history_next(
         &editor.buffer,
         &settings.history_entries,
         settings.max_history,
+        settings.allow_multiline_history,
     );
     apply_history_navigation(editor, navigation)
 }

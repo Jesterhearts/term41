@@ -340,6 +340,11 @@ impl WindowHost {
             WindowMessage::RemoveInputEndpoint(tab_id) => {
                 self.take_input_endpoint(tab_id);
             }
+            WindowMessage::CancelTabClosures(tabs) => {
+                for id in tabs {
+                    self.input.closing_tabs.remove(&id);
+                }
+            }
             WindowMessage::RecentHistoryLoaded {
                 cwd,
                 limit,
@@ -494,6 +499,7 @@ impl WindowHost {
         super::input::release_tab_keys(self, tab_id);
         super::mouse::release_tab_mouse_buttons(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
+        self.input.closing_tabs.remove(&tab_id);
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
             && let Some(endpoint) = endpoint.as_mut()
@@ -870,7 +876,9 @@ fn set_input_tab(
     tab_id: Option<TabId>,
 ) {
     let previous = host.input.active_tab;
-    let tab_id = tab_id.filter(|id| host.input.endpoints.contains_key(id));
+    let tab_id = tab_id.filter(|id| {
+        host.input.endpoints.contains_key(id) && !host.input.closing_tabs.contains(id)
+    });
     if previous != tab_id {
         host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
@@ -918,7 +926,7 @@ pub(crate) fn select_input_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if !host.input.endpoints.contains_key(&tab_id) {
+    if !host.input.endpoints.contains_key(&tab_id) || host.input.closing_tabs.contains(&tab_id) {
         return;
     }
     if host.input.active_tab == Some(tab_id) && host.input.pending_tab_changes == 0 {
@@ -943,6 +951,48 @@ pub(crate) fn select_input_tab(
     send(&mut host.render, RenderEvent::SetActiveTab(tab_id));
 }
 
+pub(crate) fn request_close_tab(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    if !host.input.closing_tabs.insert(tab_id) {
+        return;
+    }
+    if host.input.active_tab == Some(tab_id) {
+        set_input_tab(host, None);
+    }
+    send(&mut host.render, RenderEvent::CloseTab(tab_id));
+}
+
+pub(crate) fn request_close_other_tabs(
+    host: &mut WindowHost,
+    keep: TabId,
+) {
+    if host.input.closing_tabs.contains(&keep) {
+        return;
+    }
+    let closing: Vec<_> = host
+        .render
+        .input_state
+        .lock()
+        .tab_order
+        .iter()
+        .copied()
+        .filter(|&id| id != keep && host.input.closing_tabs.insert(id))
+        .collect();
+    if host
+        .input
+        .active_tab
+        .is_some_and(|id| closing.contains(&id))
+    {
+        set_input_tab(host, None);
+    }
+    send(
+        &mut host.render,
+        RenderEvent::CloseOtherTabs { keep, closing },
+    );
+}
+
 fn show_tab_open_error(
     host: &mut WindowHost,
     message: &str,
@@ -959,23 +1009,23 @@ fn show_tab_open_error(
     show_toast(host, message);
 }
 
-pub(crate) fn open_input_tab(
-    host: &mut WindowHost,
-    cwd: Option<std::path::PathBuf>,
-) {
-    let environment = host
+pub(crate) fn open_input_tab(host: &mut WindowHost) {
+    let launch = host
         .input
         .active_tab
         .and_then(|id| host.input.endpoints.get(&id))
-        .map(|endpoint| endpoint.shell_history.environment.clone())
+        .map(|endpoint| super::input::launch_from_endpoint(endpoint, None))
         .or_else(|| {
             host.input
                 .new_tab_input
                 .as_ref()
-                .map(|input| input.launch.environment.clone())
+                .map(|input| input.launch.clone())
         })
-        .unwrap_or_else(|| host.input.launch_environment.clone());
-    queue_input_tab(host, crate::session::SessionLaunch { cwd, environment });
+        .unwrap_or_else(|| crate::session::SessionLaunch {
+            environment: host.input.launch_environment.clone(),
+            ..Default::default()
+        });
+    queue_input_tab(host, launch);
 }
 
 pub(crate) fn open_input_tab_from(
@@ -985,9 +1035,8 @@ pub(crate) fn open_input_tab_from(
     let Some(endpoint) = host.input.endpoints.get(&tab) else {
         return;
     };
-    let environment = endpoint.shell_history.environment.clone();
-    let cwd = super::input::local_launch_directory(host, tab);
-    queue_input_tab(host, crate::session::SessionLaunch { cwd, environment });
+    let launch = super::input::launch_from_endpoint(endpoint, None);
+    queue_input_tab(host, launch);
 }
 
 pub(crate) fn queue_input_tab(

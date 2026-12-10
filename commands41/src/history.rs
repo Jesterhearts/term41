@@ -60,6 +60,7 @@ pub(super) fn previous(
     current_buffer: &str,
     external: &[HistoryEntry],
     limit: usize,
+    allow_multiline: bool,
 ) -> Option<HistoryNavigation> {
     let commands = commands(history, external);
     let commands = &commands[commands.len().saturating_sub(limit)..];
@@ -70,11 +71,21 @@ pub(super) fn previous(
         {
             Some(pos) => pos
                 .checked_sub(1)
-                .map(|pos| HistoryNavigation::Command(commands[pos].clone())),
+                .and_then(|end| {
+                    commands[..=end]
+                        .iter()
+                        .rfind(|command| allow_multiline || !command.contains(['\n', '\t']))
+                })
+                .cloned()
+                .map(HistoryNavigation::Command),
             None => history.draft.take().map(HistoryNavigation::Draft),
         };
     }
-    commands.last().cloned().map(HistoryNavigation::Command)
+    commands
+        .iter()
+        .rfind(|command| allow_multiline || !command.contains(['\n', '\t']))
+        .cloned()
+        .map(HistoryNavigation::Command)
 }
 
 pub(super) fn next(
@@ -82,6 +93,7 @@ pub(super) fn next(
     current_buffer: &str,
     external: &[HistoryEntry],
     limit: usize,
+    allow_multiline: bool,
 ) -> Option<HistoryNavigation> {
     history.draft.as_ref()?;
     let commands = commands(history, external);
@@ -89,7 +101,12 @@ pub(super) fn next(
     commands
         .iter()
         .position(|command| command == current_buffer)
-        .and_then(|pos| commands.get(pos + 1).cloned())
+        .and_then(|pos| {
+            commands[pos + 1..]
+                .iter()
+                .find(|command| allow_multiline || !command.contains(['\n', '\t']))
+        })
+        .cloned()
         .map(HistoryNavigation::Command)
         .or_else(|| history.draft.take().map(HistoryNavigation::Draft))
 }

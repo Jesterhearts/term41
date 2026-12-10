@@ -53,6 +53,7 @@ pub struct EditorSettings {
     pub current_dir: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub max_history: usize,
+    pub allow_multiline_history: bool,
     pub escape_character: char,
     pub path_completion_syntax: PathCompletionSyntax,
     pub path_completion: PathCompletionSource,
@@ -86,6 +87,7 @@ impl Default for EditorSettings {
                 })
                 .map(PathBuf::from),
             max_history: DEFAULT_MAX_HISTORY,
+            allow_multiline_history: true,
             escape_character: '\\',
             path_completion_syntax: PathCompletionSyntax::default(),
             path_completion: PathCompletionSource::Inline,
@@ -218,6 +220,10 @@ impl Default for CommandEditor {
 }
 
 impl CommandEditor {
+    pub fn is_vim_insert_mode(&self) -> bool {
+        self.vim_mode == VimMode::Insert
+    }
+
     pub fn selection(&self) -> Option<EditorSelection> {
         self.selection
     }

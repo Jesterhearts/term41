@@ -113,17 +113,20 @@ impl AppHost {
     ) {
         self.attach_detached_tab(source, id, tab, |host, position| {
             let window = &host.windows[&source.id];
-            let cwd = crate::window_host::input::local_launch_directory(window, id);
-            let environment = window
+            let launch = window
                 .input
                 .endpoints
                 .get(&id)
-                .and_then(|endpoint| endpoint.shell_history.environment.clone());
+                .map(|endpoint| crate::window_host::input::launch_from_endpoint(endpoint, None))
+                .unwrap_or_default();
+            let cwd = launch
+                .directory_source
+                .and_then(|source| source.reported.or(source.initial));
             match host.open_window(
                 event_loop,
                 cwd,
                 WindowStart::Transfer { id, position },
-                environment,
+                launch.environment,
                 Instant::now(),
             ) {
                 Ok(window) => window,

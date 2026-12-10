@@ -112,9 +112,13 @@ pub(crate) enum RenderEvent {
         to_idx: usize,
     },
     CloseTab(TabId),
-    CloseOtherTabs(TabId),
+    CloseOtherTabs {
+        keep: TabId,
+        closing: Vec<TabId>,
+    },
     CloseWindowConfirmed(Vec<TabId>),
     CloseWindowAfterRecordings(Vec<TabId>),
+    CancelWindowClose,
     RestoreConfiguredBackground,
     /// The window's DPI scale factor changed (e.g. moved to a different
     /// monitor). The render thread rescales font metrics and re-rasterizes
@@ -184,6 +188,7 @@ pub struct RenderHost {
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
+    waiting_for_recordings: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +251,7 @@ impl RenderHost {
             wallpaper_paste: None,
             input_state,
             should_exit: false,
+            waiting_for_recordings: false,
         }
     }
 
@@ -515,7 +521,8 @@ impl RenderHost {
 
     fn drain_child_exit_notifications(&mut self) {
         while let Some(tab) = self.tabs.iter().find(|tab| {
-            tab.route.exited.load(Ordering::Acquire)
+            (!self.waiting_for_recordings || self.tabs.len() != 1)
+                && tab.route.exited.load(Ordering::Acquire)
                 && (tab.route.output_drained.load(Ordering::Acquire)
                     || tab.terminal_thread.has_failed())
                 && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
@@ -530,6 +537,10 @@ impl RenderHost {
         {
             match transfer {
                 TabTransfer::Detach(id) => {
+                    if self.waiting_for_recordings {
+                        self.proxy.send_event(WindowMessage::TabDetached(id, None));
+                        continue;
+                    }
                     let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
                         self.pending_departures += 1;
                         let tab = self.take_tab(idx, false);
@@ -685,15 +696,25 @@ impl RenderHost {
                     self.sync_input_state();
                 }
             }
-            RenderEvent::CloseOtherTabs(tab_id) => self.close_other_tabs(*tab_id),
+            RenderEvent::CloseOtherTabs { keep, closing } => self.close_other_tabs(*keep, closing),
             RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs), false),
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
+                self.waiting_for_recordings = false;
                 self.request_close_window(Some(tabs), true)
             }
+            RenderEvent::CancelWindowClose => self.waiting_for_recordings = false,
             RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
             RenderEvent::CloseTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
-                    self.close_tab(idx);
+                    if self.tabs.len() == 1 {
+                        self.request_close_window(None, false);
+                    } else {
+                        self.close_tab(idx);
+                    }
+                } else {
+                    self.proxy
+                        .send_event(WindowMessage::CancelTabClosures(vec![*tab_id]));
+                    self.sync_active_input_tab();
                 }
             }
             RenderEvent::ScaleFactorChanged { scale_factor } => {
@@ -971,10 +992,23 @@ impl RenderHost {
         launch: session::SessionLaunch,
     ) {
         let id = session::next_tab_id();
+        let launch = match launch.prepare() {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.proxy.send_event(WindowMessage::NewInputTabFailed {
+                    tab_id: self.active_tab().map(|tab| tab.id),
+                    error,
+                });
+                return;
+            }
+        };
 
         let (cols, rows) = self
             .current_window_grid_size()
             .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
+        let mut session_config = self.config.clone();
+        session_config.command_editor.enabled =
+            self.input_state.lock().command_editor_config.enabled;
 
         // The budget comes from the config, never from a neighbouring tab.
         // Reading it off the active tab's visible screen picked up the alt
@@ -993,7 +1027,7 @@ impl RenderHost {
                 environment: launch.environment,
                 window_sync_epoch: self.window_resize_epoch,
             },
-            &self.config,
+            &session_config,
             &self.font_system,
             self.render_thread_handle.clone(),
             self.proxy.event_sender(),
@@ -1559,16 +1593,21 @@ impl RenderHost {
     fn close_other_tabs(
         &mut self,
         keep: TabId,
+        closing: &[TabId],
     ) {
         let Some(other_ids) = other_tab_ids(self.tabs.iter().map(|tab| tab.id), keep) else {
+            self.proxy
+                .send_event(WindowMessage::CancelTabClosures(closing.to_vec()));
+            self.sync_active_input_tab();
             return;
         };
-        for id in other_ids {
+        for id in other_ids.into_iter().filter(|id| closing.contains(id)) {
             self.proxy
                 .send_event(WindowMessage::RemoveInputEndpoint(id));
         }
 
-        self.tabs.retain(|t| t.id == keep);
+        self.tabs
+            .retain(|t| t.id == keep || !closing.contains(&t.id));
         self.active_tab_id = keep;
         self.recalculate_grid_size();
         self.sync_input_state();
@@ -1583,9 +1622,7 @@ impl RenderHost {
         let live_tabs: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| {
-                !tab.terminal_thread.has_failed() && !tab.route.exited.load(Ordering::Acquire)
-            })
+            .filter(|tab| !tab.route.exited.load(Ordering::Acquire))
             .map(|tab| tab.id)
             .collect();
         if window_close_needs_confirmation(&live_tabs, confirmed) {
@@ -1594,6 +1631,10 @@ impl RenderHost {
             return;
         }
         if !recordings_finished {
+            if self.waiting_for_recordings {
+                return;
+            }
+            self.waiting_for_recordings = true;
             self.proxy
                 .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
                     confirmed: live_tabs,
@@ -1756,4 +1797,166 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
         read_pty_until(&mut readers[1], b"survived", timeout),
         b"survived"
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
+    let (mut window, events) = crate::window_host::headless_host();
+    let id = TabId(1);
+    let mut config = Config::default();
+    config.shell_integration.hooks = false;
+    config.command_editor.enabled = false;
+    window
+        .render
+        .input_state
+        .lock()
+        .command_editor_config
+        .enabled = false;
+    let mut renderer = RenderHost::new(
+        mpsc::channel().1,
+        mpsc::channel().1,
+        Default::default(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        config,
+        window.render.input_state.clone(),
+        Default::default(),
+        id,
+        None,
+    );
+    crate::window_host::input::run_local_action(&mut window, Action::ToggleCommandEditor, id);
+    let home = tempfile::tempdir().unwrap();
+    renderer.spawn_new_tab_in_dir(session::SessionLaunch {
+        environment: Some(
+            vec![
+                ("SHELL".into(), "/bin/bash".into()),
+                ("HOME".into(), home.path().as_os_str().to_owned()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    });
+    let endpoint = events
+        .try_iter()
+        .find_map(|event| match event {
+            crate::app::AppEvent::Window(_, WindowMessage::OpenInputTab { endpoint, .. }) => {
+                Some(endpoint)
+            }
+            _ => None,
+        })
+        .expect("new tab input endpoint");
+    assert_eq!(endpoint.hooked_shell, Some(hooks41::Shell::Bash));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn last_tab_close_waits_for_a_recording_past_the_app_shutdown_deadline() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    use crate::app::AppEvent;
+    use crate::output_recording::PreparedRecording;
+    use crate::output_recording::RecordingEnd;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_pty;
+
+    struct GatedFile {
+        file: std::fs::File,
+        flushing: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl Write for GatedFile {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::io::Result<usize> {
+            self.file.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushing.send(()).unwrap();
+            self.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            self.file.flush()
+        }
+    }
+
+    let (mut window, messages) = headless_host();
+    let (send, actions) = mpsc::channel();
+    window.render.event_tx = send;
+    let id = TabId(1);
+    let mut renderer = RenderHost::new(
+        actions,
+        mpsc::channel().1,
+        Default::default(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        Config::default(),
+        window.render.input_state.clone(),
+        Default::default(),
+        id,
+        None,
+    );
+    let (endpoint, pty, _reader) = test_pty(
+        id,
+        terminal41::test_support::TestTerm::new_80x24().inner,
+        "exec cat",
+    );
+    renderer.tabs.push(Tab {
+        id,
+        terminal: endpoint.terminal.clone(),
+        snapshot_output: endpoint.snapshot_output.clone(),
+        route: endpoint.route.clone(),
+        pty,
+        window_sync_epoch: 0,
+        terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.rec");
+    let (flushing, flush_started) = mpsc::channel();
+    let (resume, resume_flush) = mpsc::channel();
+    let (finished, completed) = mpsc::channel();
+    endpoint
+        .recorder
+        .start(
+            PreparedRecording::with_test_writer(
+                path.clone(),
+                GatedFile {
+                    file: std::fs::File::create(&path).unwrap(),
+                    flushing,
+                    resume: resume_flush,
+                },
+            )
+            .unwrap(),
+            move |result| finished.send(result).unwrap(),
+        )
+        .unwrap();
+    endpoint.recorder.write_chunk(b"accepted before close");
+    window.input.endpoints.insert(id, endpoint);
+    window.input.active_tab = Some(id);
+    crate::window_host::input::run_local_action(&mut window, Action::CloseActiveTab, id);
+    renderer.drain_render_events();
+    for message in messages.try_iter() {
+        if let AppEvent::Window(_, message) = message {
+            window.handle_message(message).unwrap();
+        }
+    }
+    assert!(window.modals.recording_popup.is_some());
+    let timeout = Duration::from_secs(5);
+    flush_started.recv_timeout(timeout).unwrap();
+    assert!(matches!(
+        completed.recv_timeout(Duration::from_millis(2100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    renderer.drain_render_events();
+    assert!(!renderer.should_exit);
+    resume.send(()).unwrap();
+    let result = completed.recv_timeout(timeout).unwrap();
+    assert!(matches!(result.end, RecordingEnd::Complete));
+    crate::window_host::settle_close_recording(&mut window, &result);
+    renderer.drain_render_events();
+    assert!(renderer.should_exit);
+    assert_eq!(std::fs::read(path).unwrap(), b"accepted before close");
 }

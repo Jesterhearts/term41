@@ -424,7 +424,7 @@ impl Pty {
         let pump_stop = stop_pump.clone();
         let output = Arc::new(parking_lot::Mutex::new(PumpOutput::Reading));
         let pump_output = output.clone();
-        let disable_input = pty_writer.disable_input_on_read_failure();
+        let disable_input = pty_writer.input_shutdown();
         let child_exited_at = Arc::new(OnceLock::new());
         let watcher_exited_at = child_exited_at.clone();
         let child_consumer = data_thread.clone();
@@ -775,7 +775,8 @@ fn watch_child(
 }
 
 impl PtyWriter {
-    fn disable_input_on_read_failure(&self) -> impl FnOnce() + Send + use<> {
+    /// Returns a callback that rejects new input and stops the writer pump.
+    pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + use<> {
         let queue = self.queue.clone();
         let stop = self.stop.clone();
         let pump = self.pump.clone();
@@ -1363,7 +1364,7 @@ mod tests {
             Arc::default(),
             Arc::default(),
             &output,
-            writer.disable_input_on_read_failure(),
+            writer.input_shutdown(),
         );
         assert_eq!(rx.read_chunk(), b"prefix");
         assert!(matches!(

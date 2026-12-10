@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -108,7 +107,6 @@ use crate::renderer::legacy_encode_named;
 use crate::renderer::legacy_encode_numpad_character;
 use crate::reset_tab_viewport_and_invalidate;
 use crate::reset_viewport_and_invalidate;
-use crate::resolve_command_palette_working_directory;
 use crate::unpark_thread_if_started;
 
 pub(crate) fn handle_recording_popup_key(
@@ -136,12 +134,14 @@ pub(crate) fn handle_recording_popup_key(
             }
             _ => false,
         },
-        RecordingPopupState::FinishingWindow { .. } => match key {
+        RecordingPopupState::FinishingWindow { closing_tab, .. } => match key {
             Key::Named(NamedKey::Enter) => {
                 super::recording::abandon_recordings_and_close(host);
                 true
             }
             Key::Named(NamedKey::Escape) => {
+                let closing_tab = *closing_tab;
+                send(&mut host.render, RenderEvent::CancelWindowClose);
                 dismiss_recording_popup(
                     &mut host.modals,
                     &host.input,
@@ -149,6 +149,12 @@ pub(crate) fn handle_recording_popup_key(
                     &host.startup,
                     host.window.as_ref(),
                 );
+                if let Some(id) = closing_tab {
+                    host.input.closing_tabs.remove(&id);
+                    if host.input.active_tab.is_none() {
+                        super::events::activate_input_tab(host, Some(id));
+                    }
+                }
                 super::permissions::show_next_permission(host);
                 true
             }
@@ -706,6 +712,7 @@ fn handle_command_editor_input(
     key: &Key,
     modifiers: ModifiersState,
     ime: bool,
+    produced_text: Option<&smol_str::SmolStr>,
 ) -> Result<bool, &'static str> {
     let config = command_editor_config(&host.render);
     if !config.enabled {
@@ -714,13 +721,15 @@ fn handle_command_editor_input(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return Ok(false);
     };
-    let input = match (ime, key) {
-        (true, Key::Character(text)) => Some(EditorInput::Insert(text.to_string())),
+    let input = match (ime, key, produced_text) {
+        (true, Key::Character(text), _) => Some(EditorInput::Insert(text.to_string())),
+        (_, _, Some(text)) if !config.vim_mode => Some(EditorInput::Insert(text.to_string())),
+        (_, _, Some(text)) if target.command_editor.is_vim_insert_mode() => {
+            Some(EditorInput::Vim(commands41::VimKey::Text(text.to_string())))
+        }
         _ => command_editor_input(key, modifiers, config.vim_mode),
     };
-    let Some(input) = input else {
-        return Ok(false);
-    };
+    let Some(input) = input else { return Ok(false) };
     let control_c = plain_control_character_key(key, modifiers, "c");
     if control_c && target.terminal.lock().has_selection() {
         return Ok(false);
@@ -728,6 +737,7 @@ fn handle_command_editor_input(
     if let Some(actions) = pending_editor_actions(target) {
         actions.push(DeferredEditorAction::Key {
             key: key.clone(),
+            produced_text: produced_text.cloned(),
             modifiers,
             ime,
         });
@@ -738,7 +748,7 @@ fn handle_command_editor_input(
         return Ok(false);
     }
     let command_words = super::editor_command_words(host, tab_id, &config);
-    let (context, history_directory) = {
+    let (context, history_directory, bracketed_paste) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
             return Ok(false);
@@ -751,7 +761,7 @@ fn handle_command_editor_input(
                     history41::DirectoryKey::from_physical_path(physical),
                 )
             });
-        (context, directory)
+        (context, directory, terminal.modes.bracketed_paste)
     };
     let history_cwd = context.current_dir.clone();
     let history_entries =
@@ -766,7 +776,7 @@ fn handle_command_editor_input(
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return Ok(false);
         };
-        let settings = command_editor_settings(
+        let mut settings = command_editor_settings(
             &config,
             target.hooked_shell,
             context.current_dir,
@@ -775,6 +785,7 @@ fn handle_command_editor_input(
             history_entries,
             host.command.path_completions.source(tab_id),
         );
+        settings.allow_multiline_history = bracketed_paste;
         let editor_was_empty = target.command_editor.is_empty();
         let outcome = apply_input(&mut target.command_editor, input.clone(), &settings);
         match outcome {
@@ -1206,7 +1217,15 @@ fn replay_editor_actions(
                 key,
                 modifiers,
                 ime,
-            } => handle_command_editor_input(host, tab_id, &key, modifiers, ime),
+                produced_text,
+            } => handle_command_editor_input(
+                host,
+                tab_id,
+                &key,
+                modifiers,
+                ime,
+                produced_text.as_ref(),
+            ),
             DeferredEditorAction::Paste(text) => {
                 super::insert_command_editor_text(host, tab_id, text).map(|_| true)
             }
@@ -1293,7 +1312,7 @@ pub(crate) fn run_local_action(
         return true;
     }
     if action == Action::CloseActiveTab {
-        send(&mut host.render, RenderEvent::CloseTab(tab_id));
+        super::events::request_close_tab(host, tab_id);
         return true;
     }
     if action == Action::ClearHistoryEntries {
@@ -1383,14 +1402,10 @@ pub(crate) fn run_local_action(
             true
         }
         Action::OpenWindow => {
-            let environment = target.shell_history.environment.clone();
-            let cwd = local_launch_directory(host, tab_id);
+            let launch = launch_from_endpoint(target, None);
             host.render
                 .event_proxy
-                .send_event(WindowMessage::OpenWindow(crate::session::SessionLaunch {
-                    cwd,
-                    environment,
-                }));
+                .send_event(WindowMessage::OpenWindow(launch));
             true
         }
         Action::ToggleOutputRecording => {
@@ -1439,24 +1454,7 @@ pub(crate) fn run_local_command_palette_invocation(
                 show_toast(host, "The tab for this command is no longer available");
                 return true;
             };
-            let home = super::session_completion_home(endpoint);
-            let environment = endpoint.shell_history.environment.clone();
-            let cwd = resolve_command_palette_working_directory(
-                local_launch_directory(host, tab_id),
-                home.as_deref(),
-                &argument,
-            );
-            if cwd.is_none() {
-                show_toast(host, "No working directory for this argument");
-                return true;
-            }
-            if let Some(dir) = cwd.as_ref()
-                && !dir.is_dir()
-            {
-                show_toast(host, format!("No such directory: {}", dir.display()));
-                return true;
-            }
-            let launch = crate::session::SessionLaunch { cwd, environment };
+            let launch = launch_from_endpoint(endpoint, Some(argument));
             if invocation.action == Action::OpenWindow {
                 host.render
                     .event_proxy
@@ -1478,34 +1476,27 @@ pub(crate) fn run_local_command_palette_invocation(
 }
 
 pub(crate) fn open_tab_in_current_directory(host: &mut WindowHost) {
-    let cwd = host
-        .input
-        .active_tab
-        .and_then(|id| local_launch_directory(host, id))
-        .or_else(|| host.input.new_tab_input.as_ref()?.launch.cwd.clone());
-    super::events::open_input_tab(host, cwd);
+    super::events::open_input_tab(host);
 }
 
-pub(crate) fn local_launch_directory(
-    host: &WindowHost,
-    tab_id: TabId,
-) -> Option<PathBuf> {
-    host.input.endpoints.get(&tab_id).and_then(|target| {
-        target
-            .foreground
-            .working_directory()
-            .filter(|dir| dir.is_dir())
-            .or_else(|| {
-                let directory = target
-                    .terminal
-                    .lock()
-                    .local_reported_directory()
-                    .map(std::path::Path::to_owned);
-                directory.filter(|dir| dir.is_dir())
-            })
-            .or_else(|| target.shell_history.directory.clone())
-            .or_else(|| super::session_completion_home(target).filter(|dir| dir.is_dir()))
-    })
+pub(crate) fn launch_from_endpoint(
+    target: &super::InputEndpoint,
+    argument: Option<String>,
+) -> crate::session::SessionLaunch {
+    crate::session::SessionLaunch {
+        environment: target.shell_history.environment.clone(),
+        directory_source: Some(crate::session::LaunchDirectorySource {
+            foreground: target.foreground.clone(),
+            reported: target
+                .terminal
+                .lock()
+                .local_reported_directory()
+                .map(std::path::Path::to_owned),
+            initial: target.shell_history.directory.clone(),
+            home: super::session_completion_home(target),
+            argument,
+        }),
+    }
 }
 
 pub(crate) fn handle_key_event(
@@ -1542,18 +1533,29 @@ fn handle_key_press(
     text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
     let modal = super::modal_input_owner(host);
-    if key == Key::Named(NamedKey::Escape)
-        && modal.is_none()
-        && host.render.input_state.lock().tab_context_menu.is_some()
-    {
-        super::update_tab_context_menu(&host.render, None);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
-        return;
+    if key == Key::Named(NamedKey::Escape) && modal.is_none() {
+        let (tab_menu, gutter_menu) = {
+            let state = host.render.input_state.lock();
+            (
+                state.tab_context_menu.is_some(),
+                state.gutter_popup.is_some(),
+            )
+        };
+        if tab_menu || gutter_menu {
+            if tab_menu {
+                super::update_tab_context_menu(&host.render, None);
+            } else {
+                super::close_gutter_popup(&host.render, &mut host.input);
+            }
+            host.keyboard.local_keys.remove(&physical);
+            notify_interaction_changed(
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+            );
+            return;
+        }
     }
     let find_tab = host.input.active_tab.filter(|id| {
         modal.is_none()
@@ -1641,12 +1643,19 @@ fn handle_key_press(
     // Find owns query editing and navigation keys. Other configured
     // shortcuts belong to the app, and unbound keys never reach the PTY.
     let active_tab_id = if binding.is_some()
-        && find_tab.is_some()
-        && (binding == Some(Action::Paste) || search_query_key(local_key, modifiers).is_none())
+        && modal.is_none()
+        && (find_tab.is_none()
+            || binding == Some(Action::Paste)
+            || search_query_key(local_key, modifiers).is_none())
     {
-        find_tab
+        host.input.active_tab
     } else {
-        route_local_input(host, local_key, InputSource::Keyboard)
+        route_local_input(
+            host,
+            local_key,
+            InputSource::Keyboard,
+            text_with_all_modifiers.as_ref(),
+        )
     };
     let Some(active_tab_id) = active_tab_id else {
         return;
@@ -2267,6 +2276,7 @@ fn route_local_input(
     host: &mut WindowHost,
     key: &Key,
     source: InputSource,
+    produced_text: Option<&smol_str::SmolStr>,
 ) -> Option<TabId> {
     use super::ModalInput;
     let modifiers = source.modifiers(&host.keyboard);
@@ -2282,6 +2292,15 @@ fn route_local_input(
     {
         return None;
     }
+    let produced_text = produced_text.filter(|text| {
+        matches!(key, Key::Character(_) | Key::Named(NamedKey::Space))
+            && !modifiers
+                .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+    });
+    let produced_key = produced_text.map(|text| Key::Character(text.as_str().into()));
+    let field_key = produced_key.as_ref().unwrap_or(key);
     if let Some(owner) = owner {
         match owner {
             ModalInput::Permission if source == InputSource::Keyboard => {
@@ -2295,7 +2314,7 @@ fn route_local_input(
             }
             ModalInput::CommandPalette => {
                 if let Some(tab_id) = host.input.active_tab {
-                    handle_command_palette_key(host, tab_id, key, modifiers);
+                    handle_command_palette_key(host, tab_id, field_key, modifiers);
                 }
             }
             ModalInput::HistoryDeletion => {
@@ -2311,7 +2330,7 @@ fn route_local_input(
     let tab_id = host.input.active_tab?;
 
     let target = host.input.endpoints.get_mut(&tab_id)?;
-    let search_action = search_query_key(key, modifiers);
+    let search_action = search_query_key(field_key, modifiers);
     let closes_search = matches!(search_action, Some(SearchAction::Close));
     if search_active(&target.terminal.lock().search)
         && search_action.is_some()
@@ -2322,11 +2341,11 @@ fn route_local_input(
             let pending = target.pending_local_paste.take().unwrap();
             apply_search_paste(target, None, &pending);
         } else {
-            pending.search_keys.push((key.clone(), modifiers));
+            pending.search_keys.push((field_key.clone(), modifiers));
             return None;
         }
     }
-    let search_handled = handle_search_key(&mut target.terminal.lock(), key, modifiers);
+    let search_handled = handle_search_key(&mut target.terminal.lock(), field_key, modifiers);
     if search_handled {
         if closes_search {
             host.keyboard
@@ -2341,7 +2360,14 @@ fn route_local_input(
         );
         return None;
     }
-    match handle_command_editor_input(host, tab_id, key, modifiers, source == InputSource::Ime) {
+    match handle_command_editor_input(
+        host,
+        tab_id,
+        key,
+        modifiers,
+        source == InputSource::Ime,
+        produced_text,
+    ) {
         Ok(handled) => (!handled).then_some(tab_id),
         Err(error) => {
             show_toast(host, error);
@@ -2395,7 +2421,7 @@ pub(crate) fn handle_ime_commit(
         return;
     }
     let key = Key::Character(text.into());
-    let Some(tab_id) = route_local_input(host, &key, InputSource::Ime) else {
+    let Some(tab_id) = route_local_input(host, &key, InputSource::Ime, None) else {
         return;
     };
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -2426,6 +2452,8 @@ pub(crate) fn handle_ime_commit(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use terminal41::test_support::TestTerm;
 
     use super::*;
@@ -2450,6 +2478,124 @@ mod tests {
         assert_eq!(encode(ModifiersState::empty()), "\u{00b4}x".as_bytes());
         assert_eq!(encode(ModifiersState::ALT), b"\x1bx");
         assert_eq!(encode(ModifiersState::CONTROL), b"\x18");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_input_keeps_produced_text_and_gives_shortcuts_and_popups_their_keys() {
+        use config41::keybindings::KeySpec;
+        use config41::keybindings::Keybinding;
+        use config41::keybindings::Keybindings;
+
+        use super::super::tests::headless_host;
+        use super::super::tests::test_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("keyboard-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+        let (mut host, _) = headless_host();
+        let id = TabId(1);
+        let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+        {
+            let mut state = host.render.input_state.lock();
+            state.command_editor_config.enabled = true;
+            state.command_editor_config.vim_mode = false;
+            state.keybindings = Keybindings::from_config(vec![Keybinding {
+                key: KeySpec::Char('k'),
+                mods: ModifiersState::CONTROL,
+                action: Action::OpenSearch,
+            }]);
+        }
+        let type_text = |host: &mut WindowHost| {
+            handle_key_press(
+                host,
+                Key::Character("x".into()),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyX),
+                false,
+                Key::Character("x".into()),
+                Some("\u{00b4}x".into()),
+            );
+            handle_ime_commit(host, "\u{754c}");
+        };
+        let draft = |host: &mut WindowHost| {
+            host.input
+                .endpoints
+                .get_mut(&id)
+                .unwrap()
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text
+        };
+        let expected = "\u{00b4}x\u{754c}";
+        type_text(&mut host);
+        assert_eq!(draft(&mut host), expected);
+
+        host.render.input_state.lock().gutter_popup = Some(crate::renderer::GutterPopup {
+            tab_id: id,
+            prompt: terminal41::prompt::PromptRef {
+                rendered_row: 0,
+                active_abs_row: Some(0),
+            },
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+            duration_text: None,
+            hovered_item: None,
+        });
+        for key in [NamedKey::Escape, NamedKey::ArrowLeft] {
+            let physical = if key == NamedKey::Escape {
+                KeyCode::Escape
+            } else {
+                KeyCode::ArrowLeft
+            };
+            handle_key_press(
+                &mut host,
+                Key::Named(key),
+                KeyLocation::Standard,
+                PhysicalKey::Code(physical),
+                false,
+                Key::Named(key),
+                None,
+            );
+        }
+        assert!(host.render.input_state.lock().gutter_popup.is_none());
+        assert_eq!(draft(&mut host), expected);
+
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        handle_key_press(
+            &mut host,
+            Key::Character("k".into()),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::KeyK),
+            false,
+            Key::Character("k".into()),
+            None,
+        );
+        assert!(search_active(
+            &host.input.endpoints[&id].terminal.lock().search
+        ));
+        assert_eq!(draft(&mut host), expected);
+        host.keyboard.modifiers = ModifiersState::empty();
+        type_text(&mut host);
+        assert_eq!(
+            host.input.endpoints[&id].terminal.lock().search.query,
+            expected
+        );
+
+        host.render.input_state.lock().command_palette = Some(super::super::command_palette_view());
+        type_text(&mut host);
+        assert_eq!(
+            host.render
+                .input_state
+                .lock()
+                .command_palette
+                .as_ref()
+                .unwrap()
+                .query,
+            expected
+        );
     }
 
     #[test]
@@ -2636,6 +2782,8 @@ mod tests {
         let RenderEvent::SpawnNewTab(tab_launch) = actions.recv_timeout(timeout).unwrap() else {
             panic!("expected a tab launch")
         };
+        let window_dir = window_dir.prepare().unwrap();
+        let tab_launch = tab_launch.prepare().unwrap();
         assert_eq!(window_dir.cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(window_dir.cwd, tab_launch.cwd);
 
@@ -2668,6 +2816,8 @@ mod tests {
         let RenderEvent::SpawnNewTab(tab_launch) = actions.recv_timeout(timeout).unwrap() else {
             panic!("expected a tab launch in the session home");
         };
+        let window_dir = window_dir.prepare().unwrap();
+        let tab_launch = tab_launch.prepare().unwrap();
         assert_eq!(window_dir.cwd, Some(work));
         assert_eq!(tab_launch.cwd, window_dir.cwd);
         assert_eq!(tab_launch.environment, window_dir.environment);
@@ -2767,7 +2917,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn close_shortcut_ignores_repeats_after_the_active_tab_changes() {
+    fn a_tab_close_blocks_new_input_until_the_renderer_selects_a_successor() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
         use super::super::tests::test_pty;
@@ -2807,7 +2957,31 @@ mod tests {
             actions.try_recv(),
             Ok(RenderEvent::CloseTab(TabId(1)))
         ));
-        host.input.active_tab = Some(TabId(2));
+        assert!(host.input.active_tab.is_none());
+        host.handle_message(WindowMessage::SetActiveInputTab {
+            tab_id: Some(TabId(1)),
+            requested: false,
+        })
+        .unwrap();
+        press(&mut host, false);
+        assert!(actions.try_recv().is_err());
+        host.keyboard.modifiers = ModifiersState::empty();
+        handle_ime_commit(&mut host, "hidden");
+        handle_key_press(
+            &mut host,
+            Key::Character("x".into()),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::KeyX),
+            false,
+            Key::Character("x".into()),
+            Some("x".into()),
+        );
+        host.handle_message(WindowMessage::SetActiveInputTab {
+            tab_id: Some(TabId(2)),
+            requested: false,
+        })
+        .unwrap();
+        host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         for _ in 0..3 {
             press(&mut host, true);
         }
@@ -2818,31 +2992,6 @@ mod tests {
         );
         assert!(actions.try_recv().is_err());
         assert!(host.keyboard.forwarded_keys.is_empty());
-        host.keyboard.modifiers = ModifiersState::CONTROL;
-        handle_key_press(
-            &mut host,
-            Key::Named(NamedKey::PageDown),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::PageDown),
-            true,
-            Key::Named(NamedKey::PageDown),
-            None,
-        );
-        assert!(actions.try_recv().is_err());
-        handle_key_press(
-            &mut host,
-            Key::Named(NamedKey::PageDown),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::PageDown),
-            false,
-            Key::Named(NamedKey::PageDown),
-            None,
-        );
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(RenderEvent::SetActiveTab(TabId(1)))
-        ));
-
         host.keyboard.modifiers = ModifiersState::empty();
         handle_key_press(
             &mut host,
@@ -2871,7 +3020,7 @@ mod tests {
             .writer
             .write(b"|")
             .unwrap();
-        assert_eq!(read_pty_until(&mut ptys[0].1, b"|", timeout), b"\rxxx|");
+        assert_eq!(read_pty_until(&mut ptys[0].1, b"|", timeout), b"|");
         host.input
             .endpoints
             .get_mut(&TabId(2))
@@ -2879,7 +3028,7 @@ mod tests {
             .writer
             .write(b"|")
             .unwrap();
-        assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"|");
+        assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"\rxxx|");
     }
 
     #[cfg(unix)]
@@ -2954,7 +3103,10 @@ mod tests {
         host.input.endpoints.insert(tab_id, endpoint);
         host.input.active_tab = Some(tab_id);
         let type_key = |host: &mut WindowHost, key: Key| {
-            assert_eq!(route_local_input(host, &key, InputSource::Keyboard), None);
+            assert_eq!(
+                route_local_input(host, &key, InputSource::Keyboard, None),
+                None
+            );
         };
         let deliver_clipboard_reply = |host: &mut WindowHost| loop {
             if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
@@ -3216,7 +3368,8 @@ mod tests {
             route_local_input(
                 &mut host,
                 &Key::Character("X".into()),
-                InputSource::Keyboard
+                InputSource::Keyboard,
+                None,
             ),
             None
         );
@@ -3231,7 +3384,8 @@ mod tests {
             route_local_input(
                 &mut host,
                 &Key::Named(NamedKey::Escape),
-                InputSource::Keyboard
+                InputSource::Keyboard,
+                None,
             ),
             None
         );

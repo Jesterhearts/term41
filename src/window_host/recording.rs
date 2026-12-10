@@ -148,6 +148,7 @@ pub(crate) fn settle_close_recording(
         confirmed,
         recordings,
         failed,
+        ..
     }) = &mut host.modals.recording_popup
     {
         let before = recordings.len();
@@ -190,6 +191,9 @@ pub(crate) fn finalize_recordings_before_close(
     }
     host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
         confirmed,
+        closing_tab: tabs
+            .into_iter()
+            .find(|id| host.input.closing_tabs.contains(id)),
         recordings,
         failed: false,
     });

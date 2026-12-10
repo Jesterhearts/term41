@@ -53,6 +53,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             pending_tab_changes: 0,
             new_tab_input: None,
             endpoints: HashMap::new(),
+            closing_tabs: Default::default(),
             active_tab: None,
             window_hidden: false,
             window_focused: false,
@@ -125,7 +126,7 @@ fn becoming_visible_wakes_the_parked_renderer() {
 #[test]
 fn a_failed_tab_launch_reports_the_discarded_input() {
     let (mut host, _) = headless_host();
-    super::events::open_input_tab(&mut host, None);
+    super::events::open_input_tab(&mut host);
     host.handle_window_event(
         winit::event::WindowEvent::Ime(winit::event::Ime::Commit("queued".into())),
         false,
@@ -405,7 +406,7 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     host.input.endpoints.insert(original, endpoint);
     host.input.active_tab = Some(original);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
-    super::events::open_input_tab(&mut host, None);
+    super::events::open_input_tab(&mut host);
     assert!(matches!(
         actions.try_recv(),
         Ok(crate::renderer::RenderEvent::SpawnNewTab(_))
@@ -473,7 +474,7 @@ fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
     assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(original, endpoint);
     host.input.active_tab = Some(original);
-    super::events::open_input_tab(&mut host, None);
+    super::events::open_input_tab(&mut host);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
     super::events::select_input_tab(&mut host, original);
@@ -488,6 +489,55 @@ fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
     assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
+}
+
+#[cfg(unix)]
+#[test]
+fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
+    use std::time::Duration;
+
+    for mouse_reporting in [false, true] {
+        let (mut host, _) = headless_host();
+        let id = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
+        term.clipboard.set(ClipboardKind::Primary, "primary");
+        if mouse_reporting {
+            term.process(b"\x1b[?1000h\x1b[?1006h");
+        }
+        let (endpoint, _pty, mut reader) =
+            test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_context_menu = Some(crate::renderer::TabContextMenu {
+                tab_id: id,
+                x: 32.0,
+                hovered_item: None,
+            });
+        }
+        host.mouse.pos = (40.0, 28.0);
+        for button in [MouseButton::Middle, MouseButton::Right, MouseButton::Left] {
+            super::mouse::handle_mouse_input(&mut host, true, button, false);
+            super::mouse::handle_mouse_input(&mut host, false, button, false);
+            assert!(host.input.endpoints[&id].pending_local_paste.is_none());
+            assert!(host.mouse.reported_presses.is_empty());
+        }
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    }
 }
 
 #[cfg(unix)]
@@ -896,6 +946,7 @@ fn canceling_recording_finalization_resumes_pending_permissions() {
     host.input.active_tab = Some(id);
     host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
         confirmed: vec![id],
+        closing_tab: None,
         recordings: Vec::new(),
         failed: false,
     });

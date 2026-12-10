@@ -19,6 +19,7 @@ fn startup_tab_labels(
     input: &InputRuntime,
     render: &RenderRuntime,
     script: Option<&renderer::script_status::SoftwareScriptOutput>,
+    displayed_tab: TabId,
 ) -> Vec<(
     TabId,
     String,
@@ -44,7 +45,7 @@ fn startup_tab_labels(
             Some((
                 *tab_id,
                 title,
-                Some(*tab_id) == input.active_tab,
+                *tab_id == displayed_tab,
                 snapshot.activity.clone(),
                 tab_drag.and_then(|drag| drag.left_for(*tab_id)),
             ))
@@ -71,7 +72,16 @@ pub(crate) fn present_startup_frame(
     host: &mut WindowHost,
     window: &Arc<Window>,
 ) -> bool {
-    let Some(tab_id) = host.input.active_tab else {
+    let displayed_tab = host.input.active_tab.or_else(|| {
+        host.render
+            .input_state
+            .lock()
+            .tab_order
+            .iter()
+            .copied()
+            .find(|id| host.input.closing_tabs.contains(id))
+    });
+    let Some(tab_id) = displayed_tab else {
         return false;
     };
     let Some(presenter) = host.startup.presenter.as_mut() else {
@@ -93,7 +103,7 @@ pub(crate) fn present_startup_frame(
         .script_output
         .as_ref()
         .filter(|output| output.tab_id == tab_id);
-    let tab_labels = startup_tab_labels(&host.input, &host.render, script);
+    let tab_labels = startup_tab_labels(&host.input, &host.render, script, tab_id);
     let slot = host.render.input_state.lock().tab_drop_slot;
     let tabs = super::tab_bar_entries(
         tab_labels

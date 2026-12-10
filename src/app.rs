@@ -513,6 +513,7 @@ impl AppHost {
                         ..Default::default()
                     }),
                 endpoints,
+                closing_tabs: Default::default(),
                 active_tab,
                 window_hidden: false,
                 window_focused: false,
@@ -860,6 +861,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     WindowMessage::OpenWindow(launch) => {
                         let proxy = host.render.event_proxy.clone();
                         self.prepare_window_async(WindowRequester::Local(proxy), move |events| {
+                            let launch = launch.prepare()?;
                             prepare_window(
                                 launch.cwd,
                                 WindowStart::Session(None),

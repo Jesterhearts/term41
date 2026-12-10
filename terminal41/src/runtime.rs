@@ -250,14 +250,18 @@ mod tests {
         use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
-        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+        let (pty, mut writer, reader) = pty_pipe41::Pty::spawn(
             1_u64,
             80,
             24,
             8,
             16,
             None,
-            Some(["/bin/sh", "-c", "printf output"].map(Into::into).into()),
+            Some(
+                ["/bin/sh", "-c", "printf output; exec cat"]
+                    .map(Into::into)
+                    .into(),
+            ),
             None,
             false,
             None,
@@ -268,6 +272,7 @@ mod tests {
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, end) = mpsc::channel();
+        let disable_input = writer.input_shutdown();
         worker
             .spawn_with_shutdown(
                 "terminal-failure-test".into(),
@@ -277,7 +282,12 @@ mod tests {
                 Box::new(|| {}),
                 Box::new(|_| panic!("output consumer failed")),
                 Box::new(|_| {}),
-                Box::new(move |end| done.send(end).unwrap()),
+                Box::new(move |end| {
+                    if end == crate::TerminalOutputEnd::WorkerFailed {
+                        disable_input();
+                    }
+                    done.send(end).unwrap();
+                }),
             )
             .unwrap();
         assert_eq!(
@@ -285,6 +295,11 @@ mod tests {
             crate::TerminalOutputEnd::WorkerFailed
         );
         assert!(worker.has_failed());
+        assert_eq!(
+            writer.write(b"hidden input").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        drop(pty);
     }
 
     #[cfg(unix)]

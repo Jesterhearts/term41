@@ -50,6 +50,7 @@ use crate::session::SessionRoute;
 
 /// Messages addressed to one window on the event loop thread.
 pub(crate) enum WindowMessage {
+    CancelTabClosures(Vec<TabId>),
     OpenWindow(crate::session::SessionLaunch),
     MoveTab(TabId, TabDestination),
     DropTab(TabId, (f64, f64)),
@@ -167,6 +168,7 @@ pub(crate) struct PendingLocalPaste {
 pub(crate) enum DeferredEditorAction {
     Key {
         key: Key,
+        produced_text: Option<smol_str::SmolStr>,
         modifiers: ModifiersState,
         ime: bool,
     },
@@ -306,6 +308,7 @@ pub(crate) enum RecordingPopupState {
     },
     FinishingWindow {
         confirmed: Vec<TabId>,
+        closing_tab: Option<TabId>,
         recordings: Vec<crate::output_recording::ClosingRecording>,
         failed: bool,
     },
@@ -454,6 +457,7 @@ pub(crate) struct StartupState {
 
 pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
+    pub(crate) closing_tabs: std::collections::HashSet<TabId>,
     pub(crate) active_tab: Option<TabId>,
     pub(crate) pending_tab_changes: usize,
     pub(crate) new_tab_input: Option<NewTabInput>,

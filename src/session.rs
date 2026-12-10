@@ -43,8 +43,72 @@ pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionLaunch {
+    pub(crate) environment: Option<LaunchEnvironment>,
+    pub(crate) directory_source: Option<LaunchDirectorySource>,
+}
+
+pub(crate) struct PreparedSessionLaunch {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) environment: Option<LaunchEnvironment>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchDirectorySource {
+    pub(crate) foreground: pty_pipe41::PtyForeground,
+    pub(crate) reported: Option<PathBuf>,
+    pub(crate) initial: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) argument: Option<String>,
+}
+
+impl LaunchDirectorySource {
+    fn current_directory(&self) -> Option<PathBuf> {
+        self.foreground
+            .working_directory()
+            .filter(|dir| dir.is_dir())
+            .or_else(|| self.reported.as_ref().filter(|dir| dir.is_dir()).cloned())
+            .or_else(|| self.initial.clone())
+            .or_else(|| self.home.as_ref().filter(|dir| dir.is_dir()).cloned())
+    }
+
+    fn prepare(self) -> std::io::Result<Option<PathBuf>> {
+        let Some(argument) = &self.argument else {
+            return Ok(self.current_directory());
+        };
+        let mut path =
+            crate::resolve_command_palette_working_directory(self.home.as_deref(), argument)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "No working directory for this argument",
+                    )
+                })?;
+        if path.is_relative()
+            && let Some(base) = self.current_directory()
+        {
+            path = base.join(path);
+        }
+        if !path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("No such directory: {}", path.display()),
+            ));
+        }
+        Ok(Some(path))
+    }
+}
+
+impl SessionLaunch {
+    pub(crate) fn prepare(self) -> std::io::Result<PreparedSessionLaunch> {
+        Ok(PreparedSessionLaunch {
+            cwd: self
+                .directory_source
+                .map(LaunchDirectorySource::prepare)
+                .transpose()?
+                .flatten(),
+            environment: self.environment,
+        })
+    }
 }
 
 pub(crate) fn next_tab_id() -> TabId {
@@ -231,11 +295,14 @@ pub(crate) fn spawn_session(
     let drain_route = route.clone();
     let foreground = pty.foreground();
     let worker_foreground = foreground.clone();
+    let disable_input = writer.input_shutdown();
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
+            disable_input();
             start_failure.finish_session(RecordingEnd::TerminalClosed);
             return Err(std::io::Error::other("terminal session was closed"));
         };
+        let disable_failed_worker_input = disable_input.clone();
         let result = worker.spawn_with_shutdown(
             format!("terminal-{}", id.0),
             worker_terminal,
@@ -286,6 +353,9 @@ pub(crate) fn spawn_session(
                 }
             }),
             Box::new(move |end| {
+                if end == terminal41::TerminalOutputEnd::WorkerFailed {
+                    disable_failed_worker_input();
+                }
                 crate::perf_ctrl_c::forget_tab(id);
                 if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::ReadFailed) {
                     drain_route
@@ -304,6 +374,7 @@ pub(crate) fn spawn_session(
             }),
         );
         if result.is_err() {
+            disable_input();
             start_failure.finish_session(RecordingEnd::TerminalWorkerFailed);
         }
         result

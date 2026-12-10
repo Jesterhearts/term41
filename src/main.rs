@@ -440,7 +440,6 @@ fn run_launch(
 }
 
 fn resolve_command_palette_working_directory(
-    current_dir: Option<PathBuf>,
     home: Option<&std::path::Path>,
     argument: &str,
 ) -> Option<PathBuf> {
@@ -459,9 +458,5 @@ fn resolve_command_palette_working_directory(
     } else {
         PathBuf::from(argument)
     };
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        Some(current_dir.map_or(path.clone(), |dir| dir.join(path)))
-    }
+    Some(path)
 }
