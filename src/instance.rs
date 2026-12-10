@@ -175,7 +175,6 @@ fn elect_before(
     let endpoint_path = dir.join("endpoint-v1");
     #[cfg(windows)]
     let endpoint_path = dir.join("endpoint-v2");
-    let mut last_connection_error = None;
     loop {
         match lock.try_lock() {
             Ok(()) => {
@@ -188,7 +187,7 @@ fn elect_before(
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return election_setup_failed(dir, error),
         }
-        match connect(&endpoint_path) {
+        let connection_error = match connect(&endpoint_path) {
             Ok(mut stream) => {
                 write_frame(&mut stream, launch, MAX_REQUEST_BYTES)?;
                 // After authentication, only an explicit rejection is safe to
@@ -212,14 +211,15 @@ fn elect_before(
                     }
                     LaunchReply::Retry => {}
                 }
+                None
             }
-            Err(error) => last_connection_error = Some(error),
-        }
+            Err(error) => Some(error),
+        };
         if Instant::now() >= deadline {
             let message = "timed out waiting for the term41 master";
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                last_connection_error
+                connection_error
                     .map_or_else(|| message.to_owned(), |error| format!("{message}: {error}")),
             ));
         }

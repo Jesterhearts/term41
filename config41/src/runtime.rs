@@ -190,7 +190,6 @@ fn watch_config_dir(
             "failed to watch parent of config dir {}: {error}",
             dir.display()
         );
-        return None;
     }
     if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
         warn!("failed to watch config dir {}: {e}", dir.display());
