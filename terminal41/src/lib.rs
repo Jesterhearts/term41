@@ -197,6 +197,22 @@ mod terminal_effects_tests {
         term.process(report);
         assert!(!term.effects.input_context_changed);
     }
+
+    #[test]
+    fn replacing_a_right_prompt_notifies_input_when_its_range_disappears() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(
+            b"\x1b]133;A\x07p> \x1b]133;B;term41=local\x07\x1b[1;71H\
+                       \x1b]133;R;start;term41=local\x07clock\x1b]133;R;end;term41=local\x07",
+        );
+
+        term.effects.input_context_changed = false;
+        term.process(b"\x1b]133;R;start;term41=local\x07\r\n\x1b]133;R;end;term41=local\x07");
+        assert!(term.effects.input_context_changed);
+        assert!(term.trusted_shell_prompt());
+        assert!(term.inner.shell_prompt_trust.right_prompt.is_none());
+    }
 }
 
 #[cfg(test)]

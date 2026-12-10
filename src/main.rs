@@ -398,7 +398,6 @@ fn run_launch(
     };
     let master = match instance::elect(&launch)? {
         instance::Election::Master(master) => Some(master),
-        #[cfg(windows)]
         instance::Election::Independent => None,
         instance::Election::Forwarded => return Ok(ExitCode::SUCCESS),
     };

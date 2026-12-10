@@ -109,7 +109,7 @@ struct PendingScripts {
 
 struct ScriptSource {
     file: ScriptFile,
-    source: Option<String>,
+    source: std::io::Result<String>,
     permissions: ScriptPermissions,
 }
 
@@ -153,7 +153,7 @@ impl ScriptRuntime {
                 let sources = discover_script_files(&scripts_dir)
                     .into_iter()
                     .map(|file| {
-                        let source = read_script(&file.path).ok();
+                        let source = read_script(&file.path);
                         let permissions = permissions.get(&file.name).copied().unwrap_or_default();
                         ScriptSource {
                             file,
@@ -204,8 +204,9 @@ impl ScriptRuntime {
             let handle = match previous.remove(&file.path) {
                 Some(handle)
                     if handle.live.load(Ordering::Acquire)
-                        && source.is_some()
-                        && source == handle.source
+                        && source
+                            .as_ref()
+                            .is_ok_and(|source| Some(source) == handle.source.as_ref())
                         && permissions == handle.permissions =>
                 {
                     handle
@@ -312,7 +313,7 @@ fn discover_script_files(scripts_dir: &Path) -> Vec<ScriptFile> {
 
 fn spawn_script(
     script: ScriptFile,
-    source: Option<String>,
+    worker_source: std::io::Result<String>,
     permissions: ScriptPermissions,
     render_thread_handle: Arc<OnceLock<Thread>>,
 ) -> ScriptHandle {
@@ -320,7 +321,7 @@ fn spawn_script(
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
     let thread_output = output.clone();
     let script_path = script.path.clone();
-    let worker_source = source.clone();
+    let source = worker_source.as_ref().ok().cloned();
     let thread_name = format!("lua-script-{}", script.name);
     let builder = thread::Builder::new().name(thread_name);
     LIVE_SUPERVISORS.fetch_add(1, Ordering::AcqRel);
@@ -336,8 +337,11 @@ fn spawn_script(
             }
         };
         if let Err(error) = std::env::current_exe().and_then(|executable| {
-            let source = worker_source.ok_or_else(|| {
-                std::io::Error::other(format!("could not read script {}", script_path.display()))
+            let source = worker_source.map_err(|error| {
+                std::io::Error::other(format!(
+                    "could not read script {}: {error}",
+                    script_path.display()
+                ))
             })?;
             worker::supervise(
                 &executable,
@@ -1134,17 +1138,17 @@ terminal.set_status_text(terminal.current_cwd())
             .send(vec![
                 ScriptSource {
                     file: kept.script.clone(),
-                    source: kept.source.clone(),
+                    source: Ok(kept.source.clone().unwrap()),
                     permissions: kept.permissions,
                 },
                 ScriptSource {
                     file: changed.script.clone(),
-                    source: Some("return false".to_owned()),
+                    source: Ok("return false".to_owned()),
                     permissions: changed.permissions,
                 },
                 ScriptSource {
                     file: stopped.script.clone(),
-                    source: stopped.source.clone(),
+                    source: Ok(stopped.source.clone().unwrap()),
                     permissions: stopped.permissions,
                 },
             ])

@@ -60,7 +60,6 @@ pub(crate) enum LaunchReply {
 
 pub(crate) enum Election {
     Master(Master),
-    #[cfg(windows)]
     Independent,
     Forwarded,
 }
@@ -148,7 +147,19 @@ fn elect_in(
     dir: &Path,
     launch: &Launch,
 ) -> io::Result<Election> {
-    let private_dir = create_private_dir(dir)?;
+    let private_dir = match create_private_dir(dir) {
+        Ok(private_dir) => private_dir,
+        #[cfg(unix)]
+        Err(error) => {
+            tracing::warn!(
+                "Starting without launch forwarding: {}: {error}",
+                dir.display()
+            );
+            return Ok(Election::Independent);
+        }
+        #[cfg(windows)]
+        Err(error) => return Err(error),
+    };
     let lock = File::options()
         .read(true)
         .write(true)
@@ -606,6 +617,19 @@ mod tests {
         };
         assert_eq!(scope(Some("4")), scope(Some("9")));
         assert_eq!(scope(None), scope(Some("4")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_election_directory_does_not_prevent_startup() {
+        let dir = TestDir::new();
+        let blocked = dir.0.join("instance");
+        fs::write(&blocked, b"not a directory").unwrap();
+        assert!(matches!(
+            elect_in(&blocked, &launch(0)).unwrap(),
+            Election::Independent
+        ));
+        assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
     }
 
     #[cfg(unix)]
