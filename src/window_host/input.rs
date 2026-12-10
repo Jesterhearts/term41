@@ -2198,6 +2198,56 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn backspace_removes_a_whole_grapheme_from_both_dialog_searches() {
+        use super::super::tests::headless_host;
+
+        let (mut host, _) = headless_host();
+        let root = tempfile::tempdir().unwrap();
+        let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
+        history41::store_command(
+            &store,
+            history41::StoreCommandRequest {
+                command: "copy files".to_owned(),
+                cwd: root.path().to_owned(),
+                submitted_at: std::time::SystemTime::now(),
+                retention: Default::default(),
+                ignore_leading_space: true,
+            },
+        )
+        .unwrap();
+        let mut history =
+            super::super::history_deletion_view(history41::all_commands(&store).unwrap());
+        let mut palette = super::super::command_palette_view();
+        super::super::set_command_palette_query(&mut palette, "copy".into());
+        super::super::set_history_deletion_query(&mut history, "copy".into());
+        let labels = palette.render_view().labels;
+        let history_matches = history.displayed.clone();
+        assert!(!labels.is_empty());
+        assert_eq!(history_matches, [0]);
+
+        let backspace = Key::Named(NamedKey::Backspace);
+        for combined in ["copy\u{1f1e8}\u{1f1e6}", "copye\u{301}"] {
+            super::super::set_command_palette_query(&mut palette, combined.into());
+            super::super::set_history_deletion_query(&mut history, combined.into());
+            {
+                let mut state = host.render.input_state.lock();
+                state.command_palette = Some(palette);
+                state.history_deletion = Some(history);
+            }
+            handle_command_palette_key(&mut host, TabId(1), &backspace, ModifiersState::empty());
+            handle_history_deletion_key(&mut host, &backspace, ModifiersState::empty());
+
+            let mut state = host.render.input_state.lock();
+            palette = state.command_palette.take().unwrap();
+            history = state.history_deletion.take().unwrap();
+            assert_eq!(palette.query, "copy");
+            assert_eq!(palette.render_view().labels, labels);
+            assert_eq!(history.query, "copy");
+            assert_eq!(history.displayed, history_matches);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn dec_modifier_release_returns_to_the_tab_that_received_the_press() {

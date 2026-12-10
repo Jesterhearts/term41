@@ -26,6 +26,7 @@ pub(crate) struct ImageLayout {
     pub height: u32,
     pub x: u32,
     pub y: u32,
+    pub cols: u32,
     pub rows: u32,
 }
 
@@ -76,6 +77,7 @@ pub(crate) fn image_layout(
         height: fitted_height,
         x: x.checked_add((area_width - fitted_width) / 2)?,
         y: y.checked_add((area_height - fitted_height) / 2)?,
+        cols,
         rows,
     })
 }

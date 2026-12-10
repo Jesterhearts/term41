@@ -931,9 +931,8 @@ fn place_kitty_image_at(
     if move_cursor && screen::active_row_index(screen, viewport) == row && screen.cursor.col == col
     {
         crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows);
-        let columns = (layout.width + layout.x).div_ceil(cell_width);
         let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
-        screen.cursor.col = col.saturating_add(columns).min(right);
+        screen.cursor.col = col.saturating_add(layout.cols).min(right);
     }
 
     Ok(())
@@ -1972,10 +1971,16 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\");
         term.take_pending_output();
-        for (cursor_policy, reply) in [(0, &b"\x1b[3;6R"[..]), (1, &b"\x1b[2;5R"[..])] {
+        for (columns, cursor_policy, reply) in [
+            (1, 0, &b"\x1b[3;6R"[..]),
+            (5, 0, &b"\x1b[3;10R"[..]),
+            (1, 1, &b"\x1b[2;5R"[..]),
+        ] {
             term.process(
-                format!("\x1b[2;5H\x1b_Ga=p,i=1,c=1,r=1,C={cursor_policy},q=2\x1b\\\x1b[6n")
-                    .as_bytes(),
+                format!(
+                    "\x1b[2;5H\x1b_Ga=p,i=1,c={columns},r=1,C={cursor_policy},q=2\x1b\\\x1b[6n"
+                )
+                .as_bytes(),
             );
             assert_eq!(term.take_pending_output(), reply);
         }
