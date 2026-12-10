@@ -140,17 +140,37 @@ pub(crate) fn request_window_size_for_tab(
         )
     };
     let (cell_width, cell_height, gutter_width, _) = layout_snapshot(&host.render);
-    let (width, height) = host.metrics.window_size;
+    if !window_fits_grid(
+        host.metrics.window_size,
+        (cols, rows),
+        (cell_width, cell_height),
+        gutter_width,
+    ) {
+        request_window_grid_size(host, cols, rows);
+    }
+}
+
+fn window_fits_grid(
+    (width, height): (u32, u32),
+    (cols, rows): (u32, u32),
+    (cell_width, cell_height): (u32, u32),
+    gutter_width: u32,
+) -> bool {
     let content_width = width.saturating_sub(gutter_width);
     let content_height = height.saturating_sub(renderer41::layout::tab_bar_height(cell_height));
-    if let (Some(fitted_cols), Some(fitted_rows)) = (
+    (
         content_width.checked_div(cell_width),
         content_height.checked_div(cell_height),
-    ) && (fitted_cols, fitted_rows) == (cols, rows)
-    {
-        return;
-    }
-    request_window_grid_size(host, cols, rows);
+    ) == (Some(cols), Some(rows))
+}
+
+#[cfg(test)]
+#[test]
+fn switching_tabs_only_resizes_when_the_current_window_does_not_fit_the_grid() {
+    let size = (12 + 80 * 8 + 3, 24 + 24 * 16 + 5);
+    assert!(window_fits_grid(size, (80, 24), (8, 16), 12));
+    assert!(!window_fits_grid(size, (81, 24), (8, 16), 12));
+    assert!(!window_fits_grid(size, (80, 23), (8, 16), 12));
 }
 
 pub(crate) fn update_preedit(

@@ -119,9 +119,14 @@ impl AppHost {
                 .get(&id)
                 .map(|endpoint| crate::window_host::input::launch_from_endpoint(endpoint, None))
                 .unwrap_or_default();
-            let cwd = launch
-                .directory_source
-                .and_then(|source| source.reported.or(source.initial));
+            let cwd = launch.directory_source.and_then(|source| {
+                source
+                    .foreground
+                    .working_directory()
+                    .or(source.reported)
+                    .or(source.initial)
+                    .or(source.home)
+            });
             match host.open_window(
                 event_loop,
                 cwd,

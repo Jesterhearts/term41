@@ -115,16 +115,21 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_preexec() {
-    if [ "${__term41_in_prompt:-0}" = 1 ] || [[ "${1-${FUNCNAME[1]-}}" == __term41_* ]]; then
+    if [ "${__term41_command_running:-0}" = 1 ] ||
+       [ "${__term41_in_prompt:-0}" = 1 ] ||
+       [ -n "${READLINE_POINT+x}" ] ||
+       [[ "${1-${FUNCNAME[1]-}}" == __term41_* ]]; then
       return
     fi
     case "${BASH_COMMAND:-}" in
       __term41_prompt_command*|*'__term41_original_status=$?'*) return ;;
     esac
-    if [ "${__term41_command_running:-0}" = 0 ]; then
-      __term41_command_running=1
-      __term41_emit_osc133 C
+    # When PS0 works, only Bash accepting a command should start a region.
+    if __term41_bash_supports_ps0 && shopt -q promptvars; then
+      return
     fi
+    __term41_command_running=1
+    __term41_emit_osc133 C
   }
 
   __term41_after_user_debug() {
@@ -1479,6 +1484,7 @@ __term41_precmd
             __term41_prompt_command
             __term41_prompt_command_end
             printf '%s' "${{PS1@P}}"
+            __term41_preexec
             : redraw
             __term41_prompt_command
             __term41_prompt_command_end
