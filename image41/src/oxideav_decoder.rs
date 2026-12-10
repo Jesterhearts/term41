@@ -41,6 +41,7 @@ pub struct FrameReader {
     params_watch: OutputParamsWatch,
     timing: VecDeque<FrameTiming>,
     lookahead: Option<Picture>,
+    lookahead_error: Option<Error>,
     last_delay: Duration,
     flushed: bool,
     failed: bool,
@@ -121,6 +122,7 @@ impl FrameReader {
             params_watch,
             timing: VecDeque::new(),
             lookahead: None,
+            lookahead_error: None,
             last_delay: DEFAULT_DELAY,
             flushed: false,
             failed: false,
@@ -224,6 +226,9 @@ impl FrameReader {
     }
 
     fn timed_frame(&mut self) -> oxideav_core::Result<Option<(Vec<u8>, Duration)>> {
+        if let Some(error) = self.lookahead_error.take() {
+            return Err(error);
+        }
         let picture = match self.lookahead.take() {
             Some(frame) => frame,
             None => match self.pull()? {
@@ -237,7 +242,11 @@ impl FrameReader {
         let delay = if let Some(delay) = picture.timing.delay {
             delay
         } else {
-            self.lookahead = self.pull()?;
+            match self.pull() {
+                Ok(next) => self.lookahead = next,
+                Err(error @ Error::ResourceExhausted(_)) => return Err(error),
+                Err(error) => self.lookahead_error = Some(error),
+            }
             let interval = self
                 .lookahead
                 .as_ref()

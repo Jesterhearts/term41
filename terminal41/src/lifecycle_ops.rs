@@ -14,7 +14,6 @@ use crate::Screen;
 use crate::StatusDisplayKind;
 use crate::Viewport;
 use crate::VisibleImage;
-use crate::color::palette_color;
 use crate::feature;
 use crate::image::KITTY_UNICODE_PLACEHOLDER;
 use crate::image::PlacementParent;
@@ -321,7 +320,6 @@ pub(crate) fn visible_images(
         cell_height,
         cell_width,
         kitty_images,
-        palette,
         now,
     );
     visible.sort_by_key(visible_image_draw_order);
@@ -556,7 +554,6 @@ fn append_unicode_placeholder_images(
     cell_height: u32,
     cell_width: u32,
     kitty_images: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
     now: Instant,
 ) {
     let (viewport_top, viewport_bottom) = image_viewport_bounds(screen, viewport);
@@ -580,7 +577,6 @@ fn append_unicode_placeholder_images(
             cell_height,
             cell_width,
             kitty_images,
-            palette,
             now,
         );
     };
@@ -702,7 +698,6 @@ pub(crate) struct KittyPlaceholderSummary {
 struct PlaceholderScan<'a> {
     palette: Arc<ColorPalette>,
     store: &'a image41::kitty::KittyImageStore,
-    colors: PlaceholderColors<'a>,
     resolved: PlaceholderLookup<'a>,
 }
 
@@ -719,7 +714,6 @@ impl<'a> PlaceholderScan<'a> {
         Self {
             palette: cached.as_ref().unwrap().clone(),
             store,
-            colors: PlaceholderColors::new(palette),
             resolved: PlaceholderLookup::default(),
         }
     }
@@ -750,7 +744,7 @@ impl<'a> PlaceholderScan<'a> {
                     continue;
                 };
                 previous = Some(cell);
-                let Some(placement) = self.resolved.get(self.store, &cell, &mut self.colors) else {
+                let Some(placement) = self.resolved.get(self.store, &cell) else {
                     continue;
                 };
                 // Retained cells can protect image data even when they are
@@ -828,10 +822,8 @@ fn append_unicode_placeholder_images_from_rows<'a>(
     cell_height: u32,
     cell_width: u32,
     kitty_images: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
     now: Instant,
 ) {
-    let mut colors = PlaceholderColors::new(palette);
     let mut resolved = PlaceholderLookup::default();
     for (row_index, row) in rows {
         if !row.may_have_kitty_placeholder {
@@ -841,7 +833,6 @@ fn append_unicode_placeholder_images_from_rows<'a>(
             row,
             viewport_cols,
             kitty_images,
-            &mut colors,
             &mut resolved,
             |col, cell, placement| {
                 let image_id = placement.image_id;
@@ -887,7 +878,6 @@ fn visit_resolved_placeholders<'a>(
     row: &Row,
     cols: u32,
     store: &'a image41::kitty::KittyImageStore,
-    colors: &mut PlaceholderColors<'_>,
     resolved: &mut PlaceholderLookup<'a>,
     mut visit: impl FnMut(usize, &PlaceholderCell, &image41::kitty::KittyVirtualPlacement),
 ) {
@@ -897,7 +887,7 @@ fn visit_resolved_placeholders<'a>(
             previous = None;
             continue;
         };
-        if let Some(placement) = resolved.get(store, &cell, colors)
+        if let Some(placement) = resolved.get(store, &cell)
             && placeholder_in_placement(&cell, placement)
         {
             visit(col, &cell, placement);
@@ -929,20 +919,18 @@ impl<'a> PlaceholderLookup<'a> {
         &mut self,
         store: &'a image41::kitty::KittyImageStore,
         cell: &PlaceholderCell,
-        colors: &mut PlaceholderColors<'_>,
     ) -> ResolvedPlaceholder<'a> {
-        let identity = (
-            rgb_id(cell.fg),
-            cell.underline.map(rgb_id),
-            cell.image_id_msb,
-        );
+        let identity = (cell.image_id_low, cell.placement_id, cell.image_id_msb);
         if let Some((previous, placement)) = self.last
             && previous == identity
         {
             return placement;
         }
         let placement = self.by_identity.get(&identity).copied().unwrap_or_else(|| {
-            let placement = resolve_placeholder_image(store, cell, colors);
+            let image_id = cell.image_id_low | (cell.image_id_msb << 24);
+            let placement = store
+                .virtual_placement(image_id, cell.placement_id.unwrap_or(0))
+                .filter(|_| store.get(image_id).is_some());
             if self.by_identity.len() < 4096 {
                 self.by_identity.insert(identity, placement);
             }
@@ -958,46 +946,18 @@ struct PlaceholderCell {
     row: u32,
     col: u32,
     image_id_msb: u32,
-    fg: palette::Srgb<u8>,
-    underline: Option<palette::Srgb<u8>>,
+    image_id_low: u32,
+    placement_id: Option<u32>,
 }
 
-fn resolve_placeholder_image<'a>(
-    kitty_images: &'a image41::kitty::KittyImageStore,
-    cell: &PlaceholderCell,
-    colors: &mut PlaceholderColors<'_>,
-) -> Option<&'a image41::kitty::KittyVirtualPlacement> {
-    let indices = colors.indices.get_or_insert_with(|| {
-        let mut indices = HashMap::<_, Vec<_>>::new();
-        for index in 0..=u8::MAX {
-            indices
-                .entry(rgb_id(palette_color(colors.palette, index)))
-                .or_default()
-                .push(u32::from(index));
-        }
-        indices
-    });
-    let image_rgb = rgb_id(cell.fg);
-    let placement_rgb = cell.underline.map_or(0, rgb_id);
-    let placement_indices = cell
-        .underline
-        .and_then(|_| indices.get(&placement_rgb))
-        .into_iter()
-        .flatten()
-        .copied();
-    for image_low in
-        std::iter::once(image_rgb).chain(indices.get(&image_rgb).into_iter().flatten().copied())
-    {
-        let image_id = image_low.saturating_add(cell.image_id_msb << 24);
-        for placement_id in std::iter::once(placement_rgb).chain(placement_indices.clone()) {
-            if let Some(placement) = kitty_images.virtual_placement(image_id, placement_id)
-                && kitty_images.get(image_id).is_some()
-            {
-                return Some(placement);
-            }
-        }
+fn placeholder_color_id(
+    source: crate::ColorSource,
+    color: palette::Srgb<u8>,
+) -> u32 {
+    match source {
+        crate::ColorSource::Indexed(index) => u32::from(index),
+        _ => rgb_id(color),
     }
-    None
 }
 
 fn decode_placeholder_cell(
@@ -1016,15 +976,17 @@ fn decode_placeholder_cell(
         marks[idx] = Some(ch as u32);
     }
 
-    let fg = row.fg[col];
-    let underline = row.underline_color[col];
-    let same_style = previous.is_some_and(|prev| prev.fg == fg && prev.underline == underline);
+    let image_id_low = placeholder_color_id(row.fg_index[col], row.fg[col]);
+    let placement_id =
+        row.underline_color[col].map(|color| placeholder_color_id(row.underline_index[col], color));
+    let same_style = previous
+        .is_some_and(|prev| prev.image_id_low == image_id_low && prev.placement_id == placement_id);
     let mut decoded = PlaceholderCell {
         row: marks[0].unwrap_or(0),
         col: marks[1].unwrap_or(0),
         image_id_msb: marks[2].unwrap_or(0),
-        fg,
-        underline,
+        image_id_low,
+        placement_id,
     };
 
     if let Some(prev) = previous.filter(|_| same_style) {
@@ -1046,20 +1008,6 @@ fn decode_placeholder_cell(
     }
 
     Some(decoded)
-}
-
-struct PlaceholderColors<'a> {
-    palette: &'a ColorPalette,
-    indices: Option<HashMap<u32, Vec<u32>>>,
-}
-
-impl<'a> PlaceholderColors<'a> {
-    fn new(palette: &'a ColorPalette) -> Self {
-        Self {
-            palette,
-            indices: None,
-        }
-    }
 }
 
 fn rgb_id(color: palette::Srgb<u8>) -> u32 {

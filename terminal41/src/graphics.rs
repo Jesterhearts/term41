@@ -483,27 +483,27 @@ fn store_kitty_image(
     }
     let replaces_image = store.image_generation(id) != 0;
     let needs_space = !store.can_store(id, &image, limits.kitty_graphics_storage_bytes);
-    if needs_space {
+    let result = if needs_space {
         let mut referenced = lifecycle_ops::referenced_kitty_image_ids(screen, store, palette);
         referenced.extend(lifecycle_ops::referenced_kitty_image_ids(
             stash, store, palette,
         ));
-        let mut retained = HashSet::from([id]);
-        retained.extend(store.resolve_existing_id(cmd));
-        referenced.extend(&retained);
-        store.remove_unreferenced(&referenced);
-
-        while !store.can_store(id, &image, limits.kitty_graphics_storage_bytes)
-            && store.remove_oldest_except(&retained)
-        {}
-    }
-    let result = store
-        .store(id, image, limits.kitty_graphics_storage_bytes)
-        .map_err(|error| match error {
-            image41::kitty::KittyStoreError::StorageLimitExceeded => "ENOSPC",
-            image41::kitty::KittyStoreError::InvalidImage => "EINVAL",
-        });
-    if needs_space || (replaces_image && result.is_ok()) {
+        let protected = store.resolve_existing_id(cmd).into_iter().collect();
+        store.store_with_eviction(
+            id,
+            image,
+            limits.kitty_graphics_storage_bytes,
+            &referenced,
+            &protected,
+        )
+    } else {
+        store.store(id, image, limits.kitty_graphics_storage_bytes)
+    };
+    let result = result.map_err(|error| match error {
+        image41::kitty::KittyStoreError::StorageLimitExceeded => "ENOSPC",
+        image41::kitty::KittyStoreError::InvalidImage => "EINVAL",
+    });
+    if result.is_ok() && (needs_space || replaces_image) {
         remove_detached_screen_placements(screen, store);
         remove_detached_screen_placements(stash, store);
     }
@@ -931,6 +931,9 @@ fn place_kitty_image_at(
     if move_cursor && screen::active_row_index(screen, viewport) == row && screen.cursor.col == col
     {
         crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows);
+        let columns = (layout.width + layout.x).div_ceil(cell_width);
+        let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
+        screen.cursor.col = col.saturating_add(columns).min(right);
     }
 
     Ok(())
@@ -1866,8 +1869,8 @@ fn place_iterm_image(
             col: screen.cursor.col,
             display_width: layout.width,
             display_height: layout.height,
-            cell_x_offset: 0,
-            cell_y_offset: 0,
+            cell_x_offset: layout.x,
+            cell_y_offset: layout.y,
             z_index: 0,
             placed_at: Instant::now(),
         },
@@ -1962,6 +1965,34 @@ mod tests {
             assert_eq!(new.display_height, old.display_height * 2);
             assert_eq!(new.kitty_pixel_revision, old.kitty_pixel_revision);
         }
+    }
+
+    #[test]
+    fn kitty_placement_moves_right_and_down_unless_cursor_is_preserved() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\");
+        term.take_pending_output();
+        for (cursor_policy, reply) in [(0, &b"\x1b[3;6R"[..]), (1, &b"\x1b[2;5R"[..])] {
+            term.process(
+                format!("\x1b[2;5H\x1b_Ga=p,i=1,c=1,r=1,C={cursor_policy},q=2\x1b\\\x1b[6n")
+                    .as_bytes(),
+            );
+            assert_eq!(term.take_pending_output(), reply);
+        }
+    }
+
+    #[test]
+    fn rejected_numbered_kitty_upload_preserves_placements_and_the_previous_alias() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.kitty_graphics_storage_bytes = 8;
+        term.process(b"\x1b_Ga=T,i=47,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=t,I=9,f=32,s=1,v=1;/wAA/w==\x1b\\");
+        term.take_pending_output();
+        term.process(b"\x1b_Ga=t,I=9,f=32,s=2,v=1;/wAA//8AAP8=\x1b\\");
+        assert!(term.take_pending_output().ends_with(b";ENOSPC\x1b\\"));
+        assert_eq!(visible_images(&term)[0].kitty_image_id, Some(47));
+        term.process(b"\x1b_Ga=p,I=9,C=1\x1b\\");
+        assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
     }
 
     #[test]

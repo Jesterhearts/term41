@@ -633,7 +633,7 @@ pub struct KittyImageStore {
     next_virtual_generation: u64,
     virtual_placement_revision: u64,
     /// Maps client-assigned image numbers to terminal-assigned image ids.
-    number_to_id: HashMap<u32, u32>,
+    numbered_images: HashMap<u32, Vec<u32>>,
     /// Next auto-assigned image id (when client sends `I=` without `i=`).
     next_id: u32,
     /// Decoded image bytes currently retained in `images`.
@@ -685,7 +685,7 @@ impl KittyImageStore {
             virtual_placements: BTreeMap::new(),
             next_virtual_generation: 1,
             virtual_placement_revision: 0,
-            number_to_id: HashMap::new(),
+            numbered_images: HashMap::new(),
             next_id: 1,
             used_bytes: 0,
         }
@@ -699,7 +699,7 @@ impl KittyImageStore {
         if cmd.image_id != 0 || cmd.image_number == 0 {
             return Some(cmd.image_id);
         }
-        self.number_to_id.get(&cmd.image_number).copied()
+        self.numbered_images.get(&cmd.image_number)?.last().copied()
     }
 
     /// Resolve or assign the id for a new image transmission.
@@ -731,11 +731,11 @@ impl KittyImageStore {
         if cmd.image_number == 0 || cmd.image_id != 0 || !self.images.contains_key(&id) {
             return;
         }
-        if self.number_to_id.len() >= 2 * MAX_STORED_IMAGES {
-            self.number_to_id
-                .retain(|_, id| self.images.contains_key(id));
-        }
-        self.number_to_id.insert(cmd.image_number, id);
+        self.remove_numbered_ids(|candidate| candidate == id);
+        self.numbered_images
+            .entry(cmd.image_number)
+            .or_default()
+            .push(id);
     }
 
     /// Store or replace a single-frame RGBA image under `id`.
@@ -770,6 +770,50 @@ impl KittyImageStore {
     ) -> bool {
         (self.images.len() < MAX_STORED_IMAGES || self.images.contains_key(&id))
             && self.projected_storage_bytes(id, image) <= max_storage_bytes
+    }
+
+    /// Admit an upload by evicting unreferenced images first, then the oldest
+    /// referenced images. If the upload cannot fit, leave all images intact.
+    pub fn store_with_eviction(
+        &mut self,
+        id: u32,
+        image: DecodedImage,
+        max_storage_bytes: usize,
+        referenced: &HashSet<u32>,
+        protected: &HashSet<u32>,
+    ) -> Result<(), KittyStoreError> {
+        if !animation::valid_image(&image) {
+            return Err(KittyStoreError::InvalidImage);
+        }
+        if !self.can_store(id, &image, max_storage_bytes) {
+            let mut candidates: Vec<_> = self
+                .image_generations
+                .iter()
+                .filter(|&(&candidate, _)| candidate != id && !protected.contains(&candidate))
+                .map(|(&candidate, &generation)| {
+                    (referenced.contains(&candidate), generation, candidate)
+                })
+                .collect();
+            candidates.sort_unstable();
+            let mut count = self.images.len() + usize::from(!self.images.contains_key(&id));
+            let mut bytes = self.projected_storage_bytes(id, &image);
+            let mut eviction_count = 0;
+            for &(_, _, candidate) in &candidates {
+                bytes -= self.images[&candidate].storage_bytes();
+                count -= 1;
+                eviction_count += 1;
+                if count <= MAX_STORED_IMAGES && bytes <= max_storage_bytes {
+                    break;
+                }
+            }
+            if count > MAX_STORED_IMAGES || bytes > max_storage_bytes {
+                return Err(KittyStoreError::StorageLimitExceeded);
+            }
+            for (_, _, candidate) in candidates.into_iter().take(eviction_count) {
+                self.remove(candidate);
+            }
+        }
+        self.store(id, image, max_storage_bytes)
     }
 
     fn projected_storage_bytes(
@@ -925,7 +969,17 @@ impl KittyImageStore {
         }
         self.image_generations.remove(&id);
         self.remove_virtual_placements(id, None);
-        self.number_to_id.retain(|_, v| *v != id);
+        self.remove_numbered_ids(|candidate| candidate == id);
+    }
+
+    fn remove_numbered_ids(
+        &mut self,
+        mut remove: impl FnMut(u32) -> bool,
+    ) {
+        self.numbered_images.retain(|_, ids| {
+            ids.retain(|&id| !remove(id));
+            !ids.is_empty()
+        });
     }
 
     /// Drop all stored images and aliases.
@@ -934,7 +988,7 @@ impl KittyImageStore {
         self.image_generations.clear();
         self.virtual_placements.clear();
         self.virtual_placement_revision = 0;
-        self.number_to_id.clear();
+        self.numbered_images.clear();
         self.used_bytes = 0;
     }
 
@@ -953,7 +1007,7 @@ impl KittyImageStore {
             keep
         });
         self.remove_virtual_placements_range(lo, hi);
-        self.number_to_id.retain(|_, v| *v < lo || *v > hi);
+        self.remove_numbered_ids(|id| (lo..=hi).contains(&id));
     }
 
     pub fn image_ids(&self) -> impl Iterator<Item = u32> + '_ {
@@ -1261,6 +1315,8 @@ mod tests {
         store.store(second, image, 12).unwrap();
         store.publish_transmission_number(&cmd, second);
         assert_eq!(store.resolve_existing_id(&cmd), Some(second));
+        store.remove(second);
+        assert_eq!(store.resolve_existing_id(&cmd), Some(first));
     }
 
     #[test]

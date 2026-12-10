@@ -31,6 +31,7 @@ struct RasterExtent {
     width: usize,
     declared_height: usize,
     band: usize,
+    pixel_aspect: Option<(usize, usize)>,
 }
 
 impl SixelRow {
@@ -86,6 +87,37 @@ pub fn parse_sixel(
     let height = (bands * 6).max(extent.declared_height);
     if width == 0 || height == 0 {
         return None;
+    }
+    if let Some((pan, pad)) = extent.pixel_aspect.filter(|(pan, pad)| pan != pad) {
+        let short = pan.min(pad);
+        let display_width = width.checked_mul(pad)?.div_ceil(short);
+        let display_height = height.checked_mul(pan)?.div_ceil(short);
+        let bytes = checked_size(display_width, display_height, max_bytes)?;
+        let mut pixels = Vec::with_capacity(bytes);
+        let background = if transparent {
+            Srgba::new(0, 0, 0, 0)
+        } else {
+            palette[0]
+        };
+        for y in 0..display_height {
+            let source_y = y * height / display_height;
+            let band = rows.get(source_y / 6);
+            for x in 0..display_width {
+                let source_x = x * width / display_width;
+                let pixel = band.map_or(background, |row| {
+                    row.pixels[source_y % 6]
+                        .get(source_x)
+                        .copied()
+                        .unwrap_or(row.default_color)
+                });
+                pixels.extend_from_slice(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]);
+            }
+        }
+        return Some(DecodedImage::single_frame(
+            display_width as u32,
+            display_height as u32,
+            pixels,
+        ));
     }
     let mut pixels = vec![0u8; checked_size(width, height, max_bytes)?];
     if !transparent {
@@ -222,59 +254,25 @@ fn process_raster(
     string: &[u8],
     max_bytes: usize,
 ) -> Option<usize> {
-    let mut processed = 0;
-    if string.is_empty() || string[0] == b'-' {
-        return Some(processed);
-    }
-
-    let end = string
+    let processed = string
         .iter()
-        .take_while(|byte| byte.is_ascii_digit())
+        .take_while(|byte| byte.is_ascii_digit() || **byte == b';')
         .count();
-    let string = &string[end..];
-    processed += end;
-
-    if end == 0 || string.is_empty() || string[0] != b';' {
-        return Some(processed);
-    }
-
-    let string = &string[1..];
-    processed += 1;
-    let end = string
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    let string = &string[end..];
-    processed += end;
-
-    if end == 0 || string.is_empty() || string[0] != b';' {
-        return Some(processed);
-    }
-
-    let string = &string[1..];
-    processed += 1;
-    let (ph, end) = usize::from_radix_10_checked(string);
-    let string = &string[end..];
-    processed += end;
-
-    if end == 0 || string.is_empty() || string[0] != b';' {
-        return Some(processed);
-    }
-
-    let string = &string[1..];
-    processed += 1;
-    let (pv, end) = usize::from_radix_10_checked(string);
-    processed += end;
-
-    let width = extent.width.max(ph?);
-    let declared_height = extent.declared_height.max(pv?);
-    checked_size(width, height.max(declared_height), max_bytes)?;
-    *extent = RasterExtent {
-        width,
-        declared_height,
-        ..*extent
+    let mut values = string[..processed].split(|&byte| byte == b';');
+    let mut next = |default| {
+        let value = values.next().unwrap_or_default();
+        if value.is_empty() {
+            Some(default)
+        } else {
+            usize::from_radix_10_checked(value).0
+        }
     };
-
+    let pan = next(1)?.max(1);
+    let pad = next(1)?.max(1);
+    extent.width = extent.width.max(next(0)?);
+    extent.declared_height = extent.declared_height.max(next(0)?);
+    checked_size(extent.width, height.max(extent.declared_height), max_bytes)?;
+    extent.pixel_aspect = Some((pan, pad));
     Some(processed)
 }
 
@@ -432,6 +430,16 @@ mod tests {
         let repeated = parse_sixel(default_sixel_params(), b"!~", 24).unwrap();
         assert_eq!((repeated.width, repeated.height), (1, 6));
         assert_eq!(repeated.frames[0].pixels, plain.frames[0].pixels);
+    }
+
+    #[test]
+    fn raster_aspect_scales_pixels_and_counts_toward_the_byte_limit() {
+        let square = parse_sixel(default_sixel_params(), b"\"1;1~", 48).unwrap();
+        let tall = parse_sixel(default_sixel_params(), b"\"2;1~", 48).unwrap();
+        assert_eq!((square.width, square.height), (1, 6));
+        assert_eq!((tall.width, tall.height), (1, 12));
+        assert_eq!(tall.frames[0].pixels, square.frames[0].pixels.repeat(2));
+        assert!(parse_sixel(default_sixel_params(), b"\"2;1~", 47).is_none());
     }
 
     #[test]
