@@ -20,6 +20,7 @@ use terminal41::selection::search_active;
 use terminal41::view;
 use terminal41::view::ScrollTarget;
 use terminal41::view::SearchAction;
+use unicode_segmentation::UnicodeSegmentation;
 use winit::event::ElementState;
 use winit::event::KeyEvent;
 use winit::keyboard::Key;
@@ -215,9 +216,7 @@ fn handle_history_deletion_key(
             &mut host.render,
             &host.startup,
             host.window.as_ref(),
-            |query| {
-                query.pop();
-            },
+            remove_last_grapheme,
         ),
         Key::Named(NamedKey::Space)
             if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
@@ -305,9 +304,7 @@ pub(crate) fn handle_command_palette_key(
                 &mut host.render,
                 &host.startup,
                 host.window.as_ref(),
-                |query| {
-                    query.pop();
-                },
+                remove_last_grapheme,
             );
             None
         }
@@ -2107,6 +2104,12 @@ fn route_local_input(
             show_toast(host, error);
             None
         }
+    }
+}
+
+fn remove_last_grapheme(query: &mut String) {
+    if let Some((start, _)) = query.grapheme_indices(true).next_back() {
+        query.truncate(start);
     }
 }
 

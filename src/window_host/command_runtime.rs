@@ -42,6 +42,7 @@ pub(crate) fn command_palette_is_open(render: &RenderRuntime) -> bool {
 }
 
 pub(crate) fn open_command_palette(host: &mut WindowHost) {
+    host.modals.invalidate_history_lookup();
     super::stop_selection_drag(&mut host.mouse);
     host.mouse.palette_pressed_row = None;
     host.render.input_state.lock().command_palette = Some(command_palette_view());

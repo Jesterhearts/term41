@@ -83,6 +83,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             new_tab_text: Default::default(),
         },
         modals: ModalRuntime {
+            history_lookup_generation: 0,
             recording_popup: None,
             permission_modal: None,
             pending_download: None,
@@ -141,6 +142,50 @@ fn a_failed_tab_launch_reports_the_discarded_input() {
     );
 }
 
+#[test]
+fn a_late_history_reply_cannot_open_over_the_palette() {
+    let (mut host, _) = headless_host();
+    let dir = tempfile::tempdir().unwrap();
+    let store = history41::open(&dir.path().join("history.sqlite3")).unwrap();
+    history41::store_command(
+        &store,
+        history41::StoreCommandRequest {
+            command: "cargo test".to_owned(),
+            cwd: dir.path().to_owned(),
+            submitted_at: std::time::SystemTime::now(),
+            retention: history41::HistoryRetention::default(),
+            ignore_leading_space: true,
+        },
+    )
+    .unwrap();
+    let entries = history41::all_commands(&store).unwrap();
+    assert_eq!(entries.len(), 1);
+    let stale = host.modals.invalidate_history_lookup();
+    open_command_palette(&mut host);
+    host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(entries.clone())))
+        .unwrap();
+    {
+        let state = host.render.input_state.lock();
+        assert!(state.overlays().command_palette.is_some());
+        assert!(state.history_deletion.is_none());
+    }
+    assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
+
+    close_command_palette(&host.input, &mut host.render, &host.startup, None);
+    let current = host.modals.invalidate_history_lookup();
+    host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(entries)))
+        .unwrap();
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .overlays()
+            .history_deletion
+            .is_some()
+    );
+    assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
+}
+
 #[cfg(unix)]
 #[test]
 fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
@@ -177,6 +222,7 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     ));
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
     host.input
         .endpoints
         .get_mut(&original)
@@ -199,6 +245,20 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
         read_pty_until(&mut new_reader, b"queued", timeout),
         b"queued"
     );
+    assert!(host.keyboard.ime_preedit_active);
+    assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Tab(new)));
+    super::events::select_input_tab(&mut host, original);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("next".into())), false);
+    for (id, reader) in [(original, &mut original_reader), (new, &mut new_reader)] {
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(reader, b"|", timeout), b"|");
+    }
 }
 
 #[cfg(unix)]

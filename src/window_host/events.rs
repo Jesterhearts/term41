@@ -328,6 +328,13 @@ impl WindowHost {
                                     self.keyboard.lock_keys = queued_lock_keys;
                                     self.handle_window_event(event, false);
                                 }
+                                NewTabEvent::ImeCommit(text) => {
+                                    if let Some(pending) = &mut self.input.new_tab_input {
+                                        pending.push(NewTabEvent::ImeCommit(text));
+                                    } else if self.input.active_tab == Some(tab_id) {
+                                        handle_ime_commit(self, &text);
+                                    }
+                                }
                                 NewTabEvent::Open(launch) => queue_input_tab(self, launch),
                             }
                         }
@@ -353,7 +360,9 @@ impl WindowHost {
                 });
                 refresh_command_editor_view(self);
             }
-            WindowMessage::AllHistoryLoaded(entries) => super::show_history_deletion(self, entries),
+            WindowMessage::AllHistoryLoaded(generation, entries) => {
+                super::show_history_deletion(self, generation, entries);
+            }
             WindowMessage::HistoryMutationFinished(result) => {
                 let message = match result {
                     Ok(message) => {
@@ -511,21 +520,23 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
-        if matches!(&event, WindowEvent::Ime(Ime::Commit(_))) && self.input.new_tab_input.is_some()
+        if let Some(input) = &mut self.input.new_tab_input
+            && let WindowEvent::Ime(Ime::Commit(text)) = event
         {
             let owner = self.keyboard.ime_owner.take();
             self.keyboard.ime_preedit_active = false;
-            update_preedit(self, None);
-            if matches!(owner, Some(ImeOwner::Tab(_) | ImeOwner::Canceled)) {
-                return;
+            if !matches!(owner, Some(ImeOwner::Tab(_) | ImeOwner::Canceled)) {
+                input.push(NewTabEvent::ImeCommit(text));
             }
+            update_preedit(self, None);
+            return;
         }
         if matches!(
             &event,
             WindowEvent::KeyboardInput {
                 is_synthetic: false,
                 ..
-            } | WindowEvent::Ime(Ime::Commit(_))
+            }
         ) && let Some(input) = &mut self.input.new_tab_input
         {
             input.push(NewTabEvent::Input(
@@ -778,6 +789,7 @@ fn set_input_tab(
     let previous = host.input.active_tab;
     let tab_id = tab_id.filter(|id| host.input.endpoints.contains_key(id));
     if previous != tab_id {
+        host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
         super::stop_selection_drag(&mut host.mouse);
     }

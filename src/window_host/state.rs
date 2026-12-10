@@ -73,7 +73,7 @@ pub(crate) enum WindowMessage {
         limit: usize,
         entries: Vec<HistoryEntry>,
     },
-    AllHistoryLoaded(Result<Vec<history41::StoredHistoryEntry>, String>),
+    AllHistoryLoaded(u64, Result<Vec<history41::StoredHistoryEntry>, String>),
     HistoryMutationFinished(Result<String, String>),
     CommandCatalogLoaded(CommandCatalog),
     PathCompletionLoaded {
@@ -325,28 +325,58 @@ pub(crate) struct InputState {
 }
 
 impl InputState {
+    fn active_modal(&self) -> Option<ModalInput> {
+        if self.permission_modal.is_some() {
+            Some(ModalInput::Permission)
+        } else if self.history_confirmation.is_some() {
+            Some(ModalInput::Confirmation)
+        } else if self.window_picker.is_some() {
+            Some(ModalInput::WindowPicker)
+        } else if self.command_palette.is_some() {
+            Some(ModalInput::CommandPalette)
+        } else if self.history_deletion.is_some() {
+            Some(ModalInput::HistoryDeletion)
+        } else if self.recording_popup.is_some() {
+            Some(ModalInput::Recording)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn overlays(&self) -> renderer41::Overlays {
+        let active = self.active_modal();
         renderer41::Overlays {
-            recording_popup: self.recording_popup.as_ref().map(|popup| {
-                renderer41::RecordingPopup {
+            recording_popup: self
+                .recording_popup
+                .as_ref()
+                .filter(|_| active == Some(ModalInput::Recording))
+                .map(|popup| renderer41::RecordingPopup {
                     lines: popup.lines.clone(),
-                }
-            }),
+                }),
             permission_modal: self.permission_modal.clone(),
             command_palette: self
                 .window_picker
                 .as_ref()
+                .filter(|_| active == Some(ModalInput::WindowPicker))
                 .map(|view| view.render_view())
-                .or_else(|| self.command_palette.as_ref().map(|view| view.render_view())),
-            history_confirmation: self.history_confirmation.as_ref().map(|modal| {
-                renderer41::HistoryConfirmationModal {
+                .or_else(|| {
+                    self.command_palette
+                        .as_ref()
+                        .filter(|_| active == Some(ModalInput::CommandPalette))
+                        .map(|view| view.render_view())
+                }),
+            history_confirmation: self
+                .history_confirmation
+                .as_ref()
+                .filter(|_| active == Some(ModalInput::Confirmation))
+                .map(|modal| renderer41::HistoryConfirmationModal {
                     title: modal.title.clone(),
                     message: modal.message.clone(),
-                }
-            }),
+                }),
             history_deletion: self
                 .history_deletion
                 .as_ref()
+                .filter(|_| active == Some(ModalInput::HistoryDeletion))
                 .map(|view| view.render_view()),
             toast: self.toast.as_ref().map(|toast| renderer41::Toast {
                 text: toast.text.clone(),
@@ -431,6 +461,7 @@ pub(crate) enum NewTabEvent {
         ModifiersState,
         terminal41::KittyKeys,
     ),
+    ImeCommit(String),
     Open(crate::session::SessionLaunch),
 }
 
@@ -574,6 +605,7 @@ pub(crate) struct WindowMetrics {
 }
 
 pub(crate) struct ModalRuntime {
+    pub(crate) history_lookup_generation: u64,
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,
@@ -581,6 +613,13 @@ pub(crate) struct ModalRuntime {
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) toast_deadline: Option<Instant>,
+}
+
+impl ModalRuntime {
+    pub(crate) fn invalidate_history_lookup(&mut self) -> u64 {
+        self.history_lookup_generation = self.history_lookup_generation.wrapping_add(1);
+        self.history_lookup_generation
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -594,22 +633,7 @@ pub(crate) enum ModalInput {
 }
 
 pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
-    let state = host.render.input_state.lock();
-    if host.modals.permission_modal.is_some() {
-        Some(ModalInput::Permission)
-    } else if state.history_confirmation.is_some() {
-        Some(ModalInput::Confirmation)
-    } else if state.window_picker.is_some() {
-        Some(ModalInput::WindowPicker)
-    } else if state.command_palette.is_some() {
-        Some(ModalInput::CommandPalette)
-    } else if state.history_deletion.is_some() {
-        Some(ModalInput::HistoryDeletion)
-    } else if host.modals.recording_popup.is_some() {
-        Some(ModalInput::Recording)
-    } else {
-        None
-    }
+    host.render.input_state.lock().active_modal()
 }
 
 pub(crate) fn permission_key_decision(

@@ -38,6 +38,7 @@ pub(crate) fn open_window_picker(
     id: TabId,
     windows: Vec<(WindowAddress, String)>,
 ) {
+    host.modals.invalidate_history_lookup();
     super::stop_selection_drag(&mut host.mouse);
     let mut state = host.render.input_state.lock();
     state.command_palette = None;

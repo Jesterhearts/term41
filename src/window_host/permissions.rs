@@ -29,6 +29,9 @@ pub(crate) fn update_permission_modal_view(
     host: &mut WindowHost,
     modal: Option<PermissionModal>,
 ) {
+    if modal.is_some() {
+        host.modals.invalidate_history_lookup();
+    }
     host.render.input_state.lock().permission_modal = modal;
     notify_interaction_changed(
         &host.input,

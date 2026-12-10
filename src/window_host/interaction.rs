@@ -221,6 +221,7 @@ pub(crate) fn update_history_confirmation_view(
     modal: Option<HistoryConfirmationView>,
 ) {
     if modal.is_some() {
+        host.modals.invalidate_history_lookup();
         super::stop_selection_drag(&mut host.mouse);
     }
     host.render.input_state.lock().history_confirmation = modal;

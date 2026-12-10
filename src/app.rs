@@ -407,6 +407,7 @@ impl AppHost {
                 new_tab_text: config.new_tab_text.clone(),
             },
             modals: ModalRuntime {
+                history_lookup_generation: 0,
                 recording_popup: None,
                 permission_modal: None,
                 pending_download: None,

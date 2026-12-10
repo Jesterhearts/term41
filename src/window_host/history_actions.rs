@@ -388,6 +388,7 @@ pub(crate) fn open_clear_directory_history_confirmation(
 }
 
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
+    let generation = host.modals.invalidate_history_lookup();
     let proxy = host.render.event_proxy.clone();
     let queued = {
         let mut writer = host.command.history_writer.borrow_mut();
@@ -401,7 +402,7 @@ pub(crate) fn open_history_deletion(host: &mut WindowHost) {
                             "Could not load persistent history".to_owned()
                         })
                     });
-                proxy.send_event(WindowMessage::AllHistoryLoaded(entries));
+                proxy.send_event(WindowMessage::AllHistoryLoaded(generation, entries));
             })
         })
     };
@@ -412,8 +413,16 @@ pub(crate) fn open_history_deletion(host: &mut WindowHost) {
 
 pub(crate) fn show_history_deletion(
     host: &mut WindowHost,
+    generation: u64,
     entries: Result<Vec<history41::StoredHistoryEntry>, String>,
 ) {
+    if generation != host.modals.history_lookup_generation {
+        return;
+    }
+    host.modals.invalidate_history_lookup();
+    if super::modal_input_owner(host).is_some() {
+        return;
+    }
     match entries {
         Ok(entries) if entries.is_empty() => show_toast(host, "Persistent history is empty"),
         Ok(entries) => {
@@ -431,6 +440,7 @@ pub(crate) fn show_history_deletion(
 }
 
 pub(crate) fn close_history_deletion(host: &mut WindowHost) {
+    host.modals.invalidate_history_lookup();
     host.render.input_state.lock().history_deletion = None;
     notify_interaction_changed(
         &host.input,
