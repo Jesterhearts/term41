@@ -103,7 +103,7 @@ pub(crate) struct ScriptRuntime {
 }
 
 struct PendingScripts {
-    files: mpsc::Receiver<Vec<ScriptSource>>,
+    files: mpsc::Receiver<std::io::Result<Vec<ScriptSource>>>,
     render_thread: Arc<OnceLock<Thread>>,
 }
 
@@ -150,18 +150,21 @@ impl ScriptRuntime {
         let scan = thread::Builder::new()
             .name("lua-discovery".into())
             .spawn(move || {
-                let sources = discover_script_files(&scripts_dir)
-                    .into_iter()
-                    .map(|file| {
-                        let source = read_script(&file.path);
-                        let permissions = permissions.get(&file.name).copied().unwrap_or_default();
-                        ScriptSource {
-                            file,
-                            source,
-                            permissions,
-                        }
-                    })
-                    .collect();
+                let sources = discover_script_files(&scripts_dir).map(|files| {
+                    files
+                        .into_iter()
+                        .map(|file| {
+                            let source = read_script(&file.path);
+                            let permissions =
+                                permissions.get(&file.name).copied().unwrap_or_default();
+                            ScriptSource {
+                                file,
+                                source,
+                                permissions,
+                            }
+                        })
+                        .collect()
+                });
                 if ready.send(sources).is_ok()
                     && let Some(thread) = render_thread.get()
                 {
@@ -183,7 +186,12 @@ impl ScriptRuntime {
             return;
         };
         let files = match pending.files.try_recv() {
-            Ok(files) => files,
+            Ok(Ok(files)) => files,
+            Ok(Err(error)) => {
+                log::warn!("could not scan Lua script directory: {error}");
+                self.pending = None;
+                return;
+            }
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
@@ -291,24 +299,31 @@ struct ScriptFile {
     path: PathBuf,
 }
 
-fn discover_script_files(scripts_dir: &Path) -> Vec<ScriptFile> {
-    let Ok(entries) = fs::read_dir(scripts_dir) else {
-        return Vec::new();
+fn discover_script_files(scripts_dir: &Path) -> std::io::Result<Vec<ScriptFile>> {
+    let entries = match fs::read_dir(scripts_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let mut scripts = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension().and_then(|ext| ext.to_str()) == Some("lua") && path.is_file())
-                .then_some(path)
-        })
-        .filter_map(|path| {
-            let name = path.file_stem()?.to_str()?.to_owned();
-            Some(ScriptFile { name, path })
-        })
-        .collect::<Vec<_>>();
+    let mut scripts = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("lua")
+            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+        {
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => scripts.push(ScriptFile {
+                    name: name.to_owned(),
+                    path,
+                }),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     scripts.sort_by(|a, b| a.name.cmp(&b.name));
-    scripts
+    Ok(scripts)
 }
 
 fn spawn_script(
@@ -598,8 +613,13 @@ fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
                 };
                 #[cfg(windows)]
                 let mut child = {
+                    use std::os::windows::process::CommandExt;
                     let mut child = std::process::Command::new("cmd.exe");
-                    child.args(["/C", &command]);
+                    // /S strips the outer quotes so cmd receives the script's
+                    // command string with its own quoting intact.
+                    child
+                        .args(["/D", "/S", "/C"])
+                        .raw_arg(format!("\"{command}\""));
                     child
                 };
                 #[cfg(not(windows))]
@@ -1135,7 +1155,7 @@ terminal.set_status_text(terminal.current_cwd())
         stopped.live.store(false, Ordering::Release);
         let (ready, files) = mpsc::channel();
         ready
-            .send(vec![
+            .send(Ok(vec![
                 ScriptSource {
                     file: kept.script.clone(),
                     source: Ok(kept.source.clone().unwrap()),
@@ -1151,7 +1171,7 @@ terminal.set_status_text(terminal.current_cwd())
                     source: Ok(stopped.source.clone().unwrap()),
                     permissions: stopped.permissions,
                 },
-            ])
+            ]))
             .unwrap();
         let mut runtime = ScriptRuntime {
             scripts: vec![kept, removed, changed, stopped],
@@ -1202,7 +1222,7 @@ terminal.set_status_text(terminal.current_cwd())
         };
         runtime.reload(None, &BTreeMap::new(), Arc::default());
 
-        assert!(ready.send(Vec::new()).is_err());
+        assert!(ready.send(Ok(Vec::new())).is_err());
         runtime.update(ScriptInput::default());
         assert!(runtime.is_empty());
     }

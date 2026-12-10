@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -90,7 +93,9 @@ pub(crate) fn supervise(
         })?;
     thread::Builder::new()
         .name("script-output".into())
-        .spawn(move || read_messages(output, &output_tx))?;
+        .spawn(move || {
+            let _ = read_messages(output, &output_tx);
+        })?;
 
     let mut next = None;
     let mut deadline = None;
@@ -205,8 +210,14 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
         Err(_) => return Some(std::process::ExitCode::FAILURE),
     };
     let (sender, receiver) = mpsc::sync_channel(1);
+    let input_failed = Arc::new(AtomicBool::new(false));
+    let reader_failed = input_failed.clone();
     if thread::Builder::new()
-        .spawn(move || read_messages(io::stdin(), &sender))
+        .spawn(move || {
+            if read_messages(io::stdin(), &sender).is_err() {
+                reader_failed.store(true, Ordering::Release);
+            }
+        })
         .is_err()
     {
         return Some(std::process::ExitCode::FAILURE);
@@ -224,6 +235,9 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
             write_message(&mut stdout, &output).is_ok()
         },
     );
+    if input_failed.load(Ordering::Acquire) {
+        return Some(std::process::ExitCode::FAILURE);
+    }
     // An explicit final message distinguishes script completion from a child
     // that was killed or lost its connection.
     Some(
@@ -291,25 +305,26 @@ fn watch_owner() -> io::Result<()> {
 fn read_messages<T: DeserializeOwned>(
     reader: impl Read,
     sender: &mpsc::SyncSender<T>,
-) {
+) -> io::Result<()> {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     loop {
         line.clear();
-        let Ok(count) = (&mut reader)
+        let count = (&mut reader)
             .take(MAX_MESSAGE_BYTES + 1)
-            .read_until(b'\n', &mut line)
-        else {
-            break;
-        };
-        if count == 0 || count as u64 > MAX_MESSAGE_BYTES {
-            break;
+            .read_until(b'\n', &mut line)?;
+        if count == 0 {
+            return Ok(());
         }
-        let Ok(message) = serde_json::from_slice(&line) else {
-            break;
-        };
+        if count as u64 > MAX_MESSAGE_BYTES || line.last() != Some(&b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Lua worker frame length",
+            ));
+        }
+        let message = serde_json::from_slice(&line)?;
         if sender.send(message).is_err() {
-            break;
+            return Ok(());
         }
     }
 }

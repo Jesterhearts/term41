@@ -680,10 +680,24 @@ fn shell_name(path: &OsStr) -> Option<String> {
 }
 
 fn create_temp_dir() -> io::Result<PathBuf> {
+    let root = std::env::temp_dir();
+    #[cfg(unix)]
+    let root = if root.to_str().is_none() {
+        // Some hook bootstraps are parsed from Unicode shell source.
+        PathBuf::from("/tmp")
+    } else {
+        root
+    };
+    if root.to_str().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell hook temporary directory is not valid Unicode",
+        ));
+    }
     let pid = std::process::id();
     for _ in 0..100 {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("term41-hooks-{pid}-{id}"));
+        let path = root.join(format!("term41-hooks-{pid}-{id}"));
         let builder = fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {

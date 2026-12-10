@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 use arboard::Clipboard as ArboardClipboard;
@@ -243,6 +245,26 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
     if !matches!(args, [arg] if arg == WORKER_ARG) {
         return None;
     }
+    // Keep observing the owner pipe even while a native clipboard call
+    // blocks. There is at most one request per exchange.
+    let (send, receive) = mpsc::sync_channel(1);
+    let initialized = Arc::new(AtomicBool::new(false));
+    let owner_initialized = initialized.clone();
+    if std::thread::Builder::new()
+        .name("clipboard-owner".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            while let Ok(request) = read_frame(&mut input) {
+                if send.try_send(request).is_err() {
+                    std::process::exit(1);
+                }
+            }
+            std::process::exit(i32::from(!owner_initialized.load(Ordering::Acquire)));
+        })
+        .is_err()
+    {
+        return Some(ExitCode::FAILURE);
+    }
     let mut clipboard = match ArboardClipboard::new() {
         Ok(clipboard) => clipboard,
         Err(error) => {
@@ -250,9 +272,9 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
             return Some(ExitCode::FAILURE);
         }
     };
-    let mut input = io::stdin().lock();
+    initialized.store(true, Ordering::Release);
     let mut output = io::stdout().lock();
-    while let Ok(request) = read_frame(&mut input) {
+    while let Ok(request) = receive.recv() {
         let response = run_request(&mut clipboard, &request).unwrap_or_else(error_reply);
         if write_frame(&mut output, &response).is_err() {
             break;

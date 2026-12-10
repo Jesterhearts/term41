@@ -453,6 +453,59 @@ enum Reply {
     Osc52,
 }
 
+const CLIPBOARD_REPLY_LIMIT: usize = 64 * 1024;
+
+fn clipboard_reply_header_len(bytes: &[u8]) -> Option<usize> {
+    [b"\x1b]52;".as_slice(), b"\x9d52;"]
+        .into_iter()
+        .find(|header| bytes.ends_with(header))
+        .map(<[u8]>::len)
+}
+
+struct ClipboardReplyFrame {
+    bytes: Vec<u8>,
+    escaped: bool,
+    truncated: bool,
+}
+
+impl ClipboardReplyFrame {
+    fn new(header: Vec<u8>) -> Self {
+        Self {
+            bytes: header,
+            escaped: false,
+            truncated: false,
+        }
+    }
+
+    fn push(
+        &mut self,
+        byte: u8,
+    ) -> bool {
+        if self.bytes.len() < CLIPBOARD_REPLY_LIMIT {
+            self.bytes.push(byte);
+        } else {
+            self.truncated = true;
+        }
+        let finished = matches!(byte, 0x07 | 0x9c) || (self.escaped && byte == b'\\');
+        self.escaped = byte == 0x1b;
+        finished
+    }
+
+    fn finish(self) -> io::Result<Vec<u8>> {
+        if self.truncated {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "clipboard reply truncated",
+            ));
+        }
+        Ok(self.bytes)
+    }
+}
+
+fn incomplete_clipboard_reply() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "clipboard reply did not terminate")
+}
+
 impl Reply {
     fn for_request(request: &[u8]) -> io::Result<Self> {
         let csi = |prefix: &[u8], suffix| Self::Csi {
@@ -600,6 +653,7 @@ fn read_terminal_reply_from_fd(
     pending: &mut VecDeque<Event>,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    let mut clipboard = None::<ClipboardReplyFrame>;
     while Instant::now() < deadline && bytes.len() < 64 * 1024 {
         let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -613,17 +667,35 @@ fn read_terminal_reply_from_fd(
         if rustix::io::read(fd, &mut byte).map_err(io::Error::other)? == 0 {
             break;
         }
+        if let Some(frame) = &mut clipboard {
+            if frame.push(byte[0]) {
+                return clipboard.take().unwrap().finish();
+            }
+            continue;
+        }
         if matches!(reply, Reply::Osc52) && byte[0] == 3 {
             retain_probe_keys(&bytes, pending);
             return Ok(Vec::new());
         }
         bytes.push(byte[0]);
+        if matches!(reply, Reply::Osc52)
+            && let Some(len) = clipboard_reply_header_len(&bytes)
+        {
+            let header = bytes.split_off(bytes.len() - len);
+            retain_probe_keys(&bytes, pending);
+            bytes.clear();
+            clipboard = Some(ClipboardReplyFrame::new(header));
+            continue;
+        }
         if reply.could_end_at(byte[0])
             && let Some(range) = reply.range(&bytes)
         {
             retain_probe_keys(&bytes[..range.start], pending);
             return Ok(bytes[range].to_vec());
         }
+    }
+    if clipboard.is_some() {
+        return Err(incomplete_clipboard_reply());
     }
     retain_probe_keys(&bytes, pending);
     Ok(Vec::new())
@@ -694,6 +766,41 @@ fn clipboard_probe_accepts_a_delayed_reply_and_supports_cancellation() {
     );
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn an_oversize_clipboard_reply_is_drained_without_decoding_keys() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let (mut output, mut input) = UnixStream::pair().unwrap();
+    let clipboard = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
+    let mut pending = VecDeque::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            output.write_all(b"q\x1b]52;c;").unwrap();
+            output
+                .write_all(&vec![b'A'; CLIPBOARD_REPLY_LIMIT])
+                .unwrap();
+            output.write_all(b"\x1b\\k").unwrap();
+        });
+        let error = read_terminal_reply_from_fd(
+            input.as_fd(),
+            &clipboard,
+            Instant::now() + Duration::from_secs(3),
+            &mut pending,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(pending, [Event::Key(KeyCode::Char('q').into())]);
+        input
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut byte = [0];
+        input.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"k");
+    });
+}
+
 #[cfg(not(unix))]
 fn read_terminal_reply(
     reply: &Reply,
@@ -703,11 +810,22 @@ fn read_terminal_reply(
     let mut bytes = Vec::new();
     let mut input = Vec::new();
     let mut range = None;
+    let mut clipboard = None::<ClipboardReplyFrame>;
     while Instant::now() < deadline && input.len() < 4096 {
         if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
             break;
         }
         let event = event::read()?;
+        if let Some(frame) = &mut clipboard {
+            bytes.clear();
+            collect_reply_bytes(&mut bytes, &event);
+            for &byte in &bytes {
+                if frame.push(byte) {
+                    return clipboard.take().unwrap().finish();
+                }
+            }
+            continue;
+        }
         if matches!(reply, Reply::Osc52)
             && matches!(&event, Event::Key(key)
                 if key.code == KeyCode::Char('c')
@@ -718,10 +836,23 @@ fn read_terminal_reply(
         let start = bytes.len();
         collect_reply_bytes(&mut bytes, &event);
         input.push((start..bytes.len(), event));
+        if matches!(reply, Reply::Osc52)
+            && let Some(len) = clipboard_reply_header_len(&bytes)
+        {
+            let header_start = bytes.len() - len;
+            pending.extend(input.drain(..).filter_map(|(span, event)| {
+                (span.is_empty() || span.end <= header_start).then_some(event)
+            }));
+            clipboard = Some(ClipboardReplyFrame::new(bytes.split_off(header_start)));
+            continue;
+        }
         range = reply.range(&bytes);
         if range.is_some() {
             break;
         }
+    }
+    if clipboard.is_some() {
+        return Err(incomplete_clipboard_reply());
     }
     pending.extend(input.into_iter().filter_map(|(event_bytes, event)| {
         (event_bytes.is_empty()

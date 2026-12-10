@@ -302,8 +302,13 @@ fn query_and_print(
 ) -> io::Result<()> {
     out.write_all(request)?;
     out.flush()?;
-    let reply = read_reply(request, timeout)?;
-    line(out, &format!("{label}: {}", format_reply(&reply)))
+    match read_reply(request, timeout) {
+        Ok(reply) => line(out, &format!("{label}: {}", format_reply(&reply))),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            line(out, &format!("{label}: <reply truncated>"))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn format_reply(bytes: &[u8]) -> String {
