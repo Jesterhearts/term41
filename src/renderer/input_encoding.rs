@@ -761,11 +761,12 @@ pub(crate) fn legacy_encode_named(
         };
     }
 
-    // F1, F2, and F4 use SS3 unmodified and CSI with modifiers. F3 uses
-    // CSI 13 ~ because SS3 R conflicts with cursor-position reports.
+    // Match xterm-256color for unmodified F1 through F4. Modified F3
+    // retains its tilde form because CSI R is a cursor-position reply.
     let f1_4_final = match key {
         NamedKey::F1 => Some('P'),
         NamedKey::F2 => Some('Q'),
+        NamedKey::F3 if mod_param == 0 => Some('R'),
         NamedKey::F4 => Some('S'),
         _ => None,
     };

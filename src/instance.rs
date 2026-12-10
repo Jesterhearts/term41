@@ -55,6 +55,7 @@ pub(crate) struct Launch {
 pub(crate) enum LaunchReply {
     Opened,
     Failed(String),
+    PossiblyStarted(String),
     Retry,
 }
 
@@ -98,7 +99,9 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
         return Ok(Election::Independent);
     }
     #[cfg(unix)]
-    let scope = display_scope(|name| std::env::var_os(name));
+    let Some(scope) = display_scope(|name| std::env::var_os(name)) else {
+        return Ok(Election::Independent);
+    };
     #[cfg(windows)]
     let scope = windows::launch_scope()?;
     #[cfg(unix)]
@@ -120,18 +123,17 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
 }
 
 #[cfg(unix)]
-fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> String {
+fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> Option<String> {
     let var = |name| get(name).filter(|value| !value.is_empty());
+    // Wayland uses the inherited connection ahead of the display name.
+    // Its descriptor cannot identify the compositor across processes.
+    if get("WAYLAND_SOCKET").is_some() {
+        return None;
+    }
     let mut hash = std::hash::DefaultHasher::new();
     if let Some(display) = var("WAYLAND_DISPLAY") {
-        // The inherited FD identifies a connection, even when multiple
-        // launches connect to this same named display.
         "wayland".hash(&mut hash);
         display.hash(&mut hash);
-    } else if var("WAYLAND_SOCKET").is_some() {
-        // Without a display name, the FD number cannot identify the compositor.
-        "unnamed-wayland".hash(&mut hash);
-        std::process::id().hash(&mut hash);
     } else if let Some(display) = var("DISPLAY") {
         "x11".hash(&mut hash);
         display.hash(&mut hash);
@@ -140,12 +142,20 @@ fn display_scope(get: impl Fn(&str) -> Option<OsString>) -> String {
             .or_else(|| var("XDG_SESSION_ID"))
             .hash(&mut hash);
     }
-    format!("{:016x}", hash.finish())
+    Some(format!("{:016x}", hash.finish()))
 }
 
 fn elect_in(
     dir: &Path,
     launch: &Launch,
+) -> io::Result<Election> {
+    elect_before(dir, launch, Instant::now() + ELECTION_TIMEOUT)
+}
+
+fn elect_before(
+    dir: &Path,
+    launch: &Launch,
+    deadline: Instant,
 ) -> io::Result<Election> {
     let private_dir = match create_private_dir(dir) {
         Ok(private_dir) => private_dir,
@@ -165,7 +175,7 @@ fn elect_in(
     let endpoint_path = dir.join("endpoint-v1");
     #[cfg(windows)]
     let endpoint_path = dir.join("endpoint-v2");
-    let deadline = Instant::now() + ELECTION_TIMEOUT;
+    let mut last_connection_error = None;
     loop {
         match lock.try_lock() {
             Ok(()) => {
@@ -178,29 +188,40 @@ fn elect_in(
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return election_setup_failed(dir, error),
         }
-        if let Ok(mut stream) = connect(&endpoint_path) {
-            #[cfg(unix)]
-            let forwarded = forwardable_launch(launch);
-            #[cfg(windows)]
-            let forwarded = launch;
-            write_frame(&mut stream, &forwarded, MAX_REQUEST_BYTES)?;
-            // After authentication, only an explicit rejection is safe to
-            // retry. A lost reply could mean the requested command already ran.
-            let reply =
-                read_frame(&mut stream, MAX_REPLY_BYTES, REPLY_TIMEOUT).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("term41 master did not confirm the launch: {error}"),
-                    )
-                })?;
-            match reply {
-                LaunchReply::Opened => return Ok(Election::Forwarded),
-                LaunchReply::Failed(error) => return Err(io::Error::other(error)),
-                LaunchReply::Retry => {}
+        match connect(&endpoint_path) {
+            Ok(mut stream) => {
+                write_frame(&mut stream, launch, MAX_REQUEST_BYTES)?;
+                // After authentication, only an explicit rejection is safe to
+                // retry. A lost reply could mean the requested command already
+                // ran.
+                let reply =
+                    read_frame(&mut stream, MAX_REPLY_BYTES, REPLY_TIMEOUT).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("term41 master did not confirm the launch: {error}"),
+                        )
+                    })?;
+                match reply {
+                    LaunchReply::Opened => return Ok(Election::Forwarded),
+                    LaunchReply::Failed(error) => return Err(io::Error::other(error)),
+                    LaunchReply::PossiblyStarted(error) => {
+                        return Err(io::Error::other(format!(
+                            "The requested process may have run. Check its effects before \
+                             retrying: {error}"
+                        )));
+                    }
+                    LaunchReply::Retry => {}
+                }
             }
+            Err(error) => last_connection_error = Some(error),
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::other("timed out waiting for the term41 master"));
+            let message = "timed out waiting for the term41 master";
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                last_connection_error
+                    .map_or_else(|| message.to_owned(), |error| format!("{message}: {error}")),
+            ));
         }
         thread::sleep(RETRY_INTERVAL);
     }
@@ -219,23 +240,6 @@ fn election_setup_failed(
     } else {
         Err(error)
     }
-}
-
-#[cfg(unix)]
-fn forwardable_launch(launch: &Launch) -> std::borrow::Cow<'_, Launch> {
-    use std::borrow::Cow;
-    if !launch
-        .environment
-        .iter()
-        .any(|(name, value)| name == "WAYLAND_DISPLAY" && !value.is_empty())
-    {
-        return Cow::Borrowed(launch);
-    }
-    let mut forwarded = launch.clone();
-    forwarded
-        .environment
-        .retain(|(name, _)| name != "WAYLAND_SOCKET");
-    Cow::Owned(forwarded)
 }
 
 #[cfg(windows)]
@@ -627,6 +631,7 @@ mod tests {
                 "DISPLAY" => Some(":0".into()),
                 _ => None,
             })
+            .unwrap()
         };
         let first = elect_in(&dir.0.join(scope("wayland-1")), &launch(1)).unwrap();
         let second = elect_in(&dir.0.join(scope("wayland-2")), &launch(2)).unwrap();
@@ -636,7 +641,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_named_wayland_display_has_one_scope_for_distinct_connections() {
+    fn inherited_wayland_connections_do_not_use_the_named_display_broker() {
         let scope = |socket: Option<&str>| {
             display_scope(|name| match name {
                 "WAYLAND_DISPLAY" => Some("wayland-2".into()),
@@ -644,8 +649,23 @@ mod tests {
                 _ => None,
             })
         };
-        assert_eq!(scope(Some("4")), scope(Some("9")));
-        assert_eq!(scope(None), scope(Some("4")));
+        assert_eq!(scope(Some("4")), None);
+        assert_eq!(scope(Some("9")), None);
+        assert!(scope(None).is_some());
+    }
+
+    #[test]
+    fn election_timeout_reports_the_invalid_endpoint() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+            panic!("fresh election did not elect a master");
+        };
+        fs::write(&master.endpoint_path, b"short").unwrap();
+        let Err(error) = elect_before(&dir.0, &launch(1), Instant::now()) else {
+            panic!("invalid endpoint unexpectedly accepted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("incomplete term41 endpoint"));
     }
 
     #[cfg(unix)]
@@ -694,15 +714,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn forwarded_launch_contains_the_display_name_but_not_the_inherited_socket() {
+    fn forwarded_launch_preserves_the_named_display_environment() {
         let dir = TestDir::new();
         let mut requested = launch(0);
         requested
             .environment
             .push(("WAYLAND_DISPLAY".into(), "wayland-2".into()));
-        requested
-            .environment
-            .push(("WAYLAND_SOCKET".into(), "9".into()));
         let Election::Master(master) = elect_in(&dir.0, &requested).unwrap() else {
             panic!("expected a cold start");
         };
@@ -718,7 +735,7 @@ mod tests {
                 forwarding.join().unwrap().unwrap(),
                 Election::Forwarded
             ));
-            assert_eq!(forwarded.environment, requested.environment[..2]);
+            assert_eq!(forwarded.environment, requested.environment);
         });
     }
 

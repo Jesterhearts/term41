@@ -421,7 +421,7 @@ pub(crate) fn dectabsr_report(screen: &Screen) -> String {
         .enumerate()
         .filter_map(|(idx, &set)| set.then_some((idx + 1).to_string()))
         .collect::<Vec<_>>()
-        .join(";")
+        .join("/")
 }
 
 fn append_ddd2_payload(out: &mut Vec<u8>) {
@@ -516,12 +516,12 @@ fn dec_restores_leave_live_state_unchanged_until_a_valid_terminator() {
     term.process(b"\x1bP1$t1;1;1;A;@;@;0;1;@;BBB!\x1b\\");
     assert_eq!(term.active.charset, charset);
     assert_eq!(term.cursor(), cursor);
-    term.process(b"\x1bP2$t1;bad\x1b\\");
+    term.process(b"\x1bP2$t1/bad\x1b\\");
     assert_eq!(term.active.tab_stops, stops);
 
     term.process(b"\x1bP1$p\x1b(B\x1b\\");
     assert_ne!(term.active.charset, charset);
-    term.process(b"\x1bP2$t1;5\x1b\\");
+    term.process(b"\x1bP2$t1/5\x1b\\");
     assert!(term.active.tab_stops[0] && term.active.tab_stops[4]);
     assert_eq!(
         term.active.tab_stops.iter().filter(|&&stop| stop).count(),
@@ -680,7 +680,7 @@ pub(crate) fn restore_dectabsr(
         return false;
     };
     let Ok(columns) = text
-        .split(';')
+        .split('/')
         .map(str::parse::<usize>)
         .collect::<Result<Vec<_>, _>>()
     else {
@@ -791,7 +791,7 @@ fn xtgettcap_value(
         "kcbt" | "kB" => Some(b"\x1b[Z"),
         "kf1" | "k1" => Some(b"\x1bOP"),
         "kf2" | "k2" => Some(b"\x1bOQ"),
-        "kf3" | "k3" => Some(b"\x1b[13~"),
+        "kf3" | "k3" => Some(b"\x1bOR"),
         "kf4" | "k4" => Some(b"\x1bOS"),
         "kf5" | "k5" => Some(b"\x1b[15~"),
         "kf6" | "k6" => Some(b"\x1b[17~"),
@@ -1098,7 +1098,7 @@ mod integration_tests {
     fn decrsps_restores_tab_stops() {
         let mut term = TestTerm::new(16, 4, 10, 16, 8);
         term.process(b"\x1b[3g");
-        term.process(b"\x1bP2$t4;9\x1b\\");
+        term.process(b"\x1bP2$t4/9\x1b\\");
         assert!(term.active.tab_stops[3]);
         assert!(term.active.tab_stops[8]);
         assert!(!term.active.tab_stops[7]);

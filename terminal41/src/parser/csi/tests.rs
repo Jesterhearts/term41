@@ -573,7 +573,7 @@ fn decrqpsr_reports_tab_stops() {
     set_cursor_col(&mut screen, 3);
     feed(b"\x1bH", &mut screen, &mut viewport);
     let out = feed_with_output(b"\x1b[2$w", &mut screen, &mut viewport);
-    assert_eq!(out, b"\x1bP2$u4;9\x1b\\");
+    assert_eq!(out, b"\x1bP2$u4/9\x1b\\");
 }
 
 #[test]
