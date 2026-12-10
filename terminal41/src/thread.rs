@@ -155,9 +155,10 @@ impl TerminalThread {
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
         output_drained: Box<dyn FnOnce(TerminalOutputEnd) + Send>,
     ) -> std::io::Result<()> {
-        if self.starting.swap(true, Ordering::AcqRel) {
+        if self.thread_handle.get().is_some() || self.starting.swap(true, Ordering::AcqRel) {
             return Err(std::io::Error::other("terminal thread already running"));
         }
+        self.failed.store(false, Ordering::Release);
 
         let stop = self.stop.clone();
         let failed = self.failed.clone();

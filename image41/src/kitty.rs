@@ -1240,6 +1240,33 @@ mod tests {
     }
 
     #[test]
+    fn a_png_can_use_the_entire_rgba_budget() {
+        use base64::Engine;
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[1, 2, 3, 255])
+            .unwrap();
+        let payload = base64::engine::general_purpose::STANDARD.encode(png);
+        let cmd = parse_command(b"a=t,f=100");
+        assert_eq!(
+            decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 4)
+                .unwrap()
+                .frames[0]
+                .pixels,
+            [1, 2, 3, 255]
+        );
+        assert!(decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 3).is_none());
+        assert!(
+            decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len() - 1, 4).is_none()
+        );
+    }
+
+    #[test]
     fn animation_gap_accepts_the_full_signed_integer_range() {
         assert_eq!(parse_command(b"a=f,z=-2147483648").z_index, i32::MIN);
         assert_eq!(parse_command(b"a=f,z=2147483647").z_index, i32::MAX);

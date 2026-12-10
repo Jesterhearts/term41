@@ -2168,6 +2168,31 @@ mod tests {
     }
 
     #[test]
+    fn scaled_rgba_blit_samples_from_a_fractional_origin() {
+        let pixels = [255, 0, 0, 255, 0, 0, 255, 255];
+        for left in [0.0, 0.75] {
+            let mut buffer = [0; 4];
+            blit_scaled_rgba(
+                &mut buffer,
+                4,
+                1,
+                [left, 0.0, 4.0, 1.0],
+                0.25,
+                0.0,
+                4.0,
+                1.0,
+                2,
+                1,
+                [0, 0, 2, 1],
+                &pixels,
+                1.0,
+            );
+            assert_eq!(buffer[0], if left == 0.0 { 0xff0000 } else { 0 });
+            assert_eq!(buffer[1..], [0xdf0020, 0x60009f, 0x0000ff]);
+        }
+    }
+
+    #[test]
     fn scaled_rgba_blit_alpha_blends_over_existing_pixel() {
         let mut buffer = vec![0x0000ff];
         let pixels = vec![255, 0, 0, 128];

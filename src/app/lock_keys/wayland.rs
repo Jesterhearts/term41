@@ -255,17 +255,25 @@ struct KeymapState {
     state: NonNull<xkb::xkb_state>,
 }
 
+fn read_keymap(
+    fd: OwnedFd,
+    size: u32,
+) -> Option<Vec<u8>> {
+    if size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize];
+    std::fs::File::from(fd).read_exact_at(&mut bytes, 0).ok()?;
+    Some(bytes)
+}
+
 impl KeymapState {
     fn new(
         fd: OwnedFd,
         size: u32,
     ) -> Option<Self> {
         let lib = xkb::xkbcommon_option()?;
-        if size > 4 * 1024 * 1024 {
-            return None;
-        }
-        let mut bytes = vec![0; size as usize];
-        std::fs::File::from(fd).read_exact_at(&mut bytes, 0).ok()?;
+        let bytes = read_keymap(fd, size)?;
         let text = std::ffi::CStr::from_bytes_with_nul(&bytes).ok()?;
         // SAFETY: The keymap text is nul terminated. Each XKB object takes
         // its own reference to the parent object.
@@ -318,5 +326,25 @@ impl Drop for KeymapState {
     fn drop(&mut self) {
         // SAFETY: This releases the reference created by xkb_state_new.
         unsafe { (self.lib.xkb_state_unref)(self.state.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Seek;
+    use std::io::Write;
+
+    #[test]
+    fn reads_duplicated_keymaps_without_moving_the_shared_offset() {
+        let mut file = tempfile::tempfile().unwrap();
+        let keymap = b"xkb_keymap {}\0";
+        file.write_all(keymap).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                super::read_keymap(file.try_clone().unwrap().into(), keymap.len() as u32).unwrap(),
+                keymap
+            );
+            assert_eq!(file.stream_position().unwrap(), keymap.len() as u64);
+        }
     }
 }

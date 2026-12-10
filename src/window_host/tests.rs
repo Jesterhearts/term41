@@ -560,6 +560,58 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
 
 #[cfg(unix)]
 #[test]
+fn history_mutation_removes_selected_completions_from_every_tab() {
+    let (mut host, _) = headless_host();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = history41::open_recovering(&store_dir.path().join("history.sqlite3")).unwrap();
+    let config = config41::CommandEditorConfig::default();
+    history41::store_command(
+        &store,
+        crate::history_runtime::store_request(
+            "cargo clippy --all".into(),
+            store_dir.path().into(),
+            &config,
+        ),
+    )
+    .unwrap();
+    let query = || {
+        history41::recent_commands(&store, history41::HistoryQuery::cwd(store_dir.path(), 10))
+            .unwrap()
+    };
+    let settings = EditorSettings {
+        history_entries: query()
+            .into_iter()
+            .map(|entry| commands41::HistoryEntry::external(entry.command))
+            .collect(),
+        ..Default::default()
+    };
+    let mut ptys = Vec::new();
+    for id in [TabId(1), TabId(2)] {
+        let (mut endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        ptys.push((pty, reader));
+        let editor = &mut endpoint.command_editor;
+        commands41::apply_input(editor, EditorInput::Insert("cargo".into()), &settings);
+        commands41::apply_input(editor, EditorInput::HistoryNext, &settings);
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            Some(" clippy --all")
+        );
+        host.input.endpoints.insert(id, endpoint);
+    }
+    history41::clear_all(&store).unwrap();
+    host.invalidate_persistent_history();
+    assert!(query().is_empty());
+    let settings = EditorSettings::default();
+    for endpoint in host.input.endpoints.values_mut() {
+        let editor = &mut endpoint.command_editor;
+        assert!(editor.displayed_view(&settings).candidates.is_empty());
+        commands41::apply_input(editor, EditorInput::MoveRight, &settings);
+        assert_eq!(editor.view(&settings).text, "cargo");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     use std::time::Duration;
 

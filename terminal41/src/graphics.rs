@@ -2224,6 +2224,31 @@ mod tests {
     }
 
     #[test]
+    fn deferred_relative_upload_rejects_a_recreated_parent_at_the_same_position() {
+        let path = write_temp_payload("replaced-parent", &[255, 0, 0, 255]);
+        let payload = BASE64.encode(path.to_string_lossy().as_bytes());
+        let child = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=2,P=1,Q=7;{payload}\x1b\\");
+        for virtual_parent in [0, 1] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=1;AAAA/w==\x1b\\");
+            let placement = format!("\x1b_Ga=p,i=1,p=7,U={virtual_parent},c=1,r=1,C=1\x1b\\");
+            term.process(placement.as_bytes());
+            term.process(child.as_bytes());
+            let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+            term.process(b"\x1b_Ga=d,d=i,i=1,p=7\x1b\\");
+            term.process(placement.as_bytes());
+            let response = term.inner.apply_prepared_kitty_file(file);
+            assert!(
+                response.host_bytes.ends_with(b";ENOENT\x1b\\"),
+                "virtual={virtual_parent}: {:?}",
+                response.host_bytes
+            );
+            assert!(term.kitty_images().get(2).is_none());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn deferred_root_upload_cannot_replace_newer_pixels_or_placements() {
         let path = write_temp_payload("old-root", &[255, 0, 0, 255]);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());

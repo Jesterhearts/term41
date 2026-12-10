@@ -2208,6 +2208,27 @@ fn completion_unescapes_typed_unquoted_path_prefix() {
 }
 
 #[test]
+fn bash_path_completion_keeps_nonbreaking_spaces_inside_the_word() {
+    let root = unique_test_dir("nonbreaking-space");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("report\u{a0}2026.pdf"), []).unwrap();
+    fs::write(root.join("2026.txt"), []).unwrap();
+    let settings = path_settings(root.clone());
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat report\u{a0}202".into()),
+        &settings,
+    );
+    apply_input(&mut editor, EditorInput::MoveRight, &settings);
+    assert_eq!(
+        editor.view(&settings).text.replace("\\\u{a0}", "\u{a0}"),
+        "cat report\u{a0}2026.pdf"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn completion_decodes_configured_escape_in_unquoted_path_prefix() {
     let root = unique_test_dir("powershell-unescaped-prefix-path");
     fs::create_dir_all(&root).expect("create temp dir");

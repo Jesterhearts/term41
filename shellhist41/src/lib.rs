@@ -415,6 +415,21 @@ fn mark_invalid_history_bytes(raw: &[u8]) -> String {
     text
 }
 
+#[cfg(test)]
+#[test]
+fn malformed_records_do_not_turn_into_unicode_replacement_characters() {
+    let bash = b"#1710000000\nprintf 'first\nfile-\xff'\n#1710000001\nprintf 'file-\xfe'\n#1710000002\nprintf 'file-\xef\xbf\xbd'\n";
+    let zsh = b": 1710000000:0;printf 'first\\\nfile-\xff'\n: 1710000001:0;printf 'file-\xfe'\n: 1710000002:0;printf 'file-\xef\xbf\xbd'\n";
+    assert_eq!(
+        parse_bash_history(&mark_invalid_history_bytes(bash)),
+        ["printf 'file-\u{fffd}'"]
+    );
+    assert_eq!(
+        parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(zsh))),
+        ["printf 'file-\u{fffd}'"]
+    );
+}
+
 fn load_fish_history(
     context: ShellHistoryContext<'_>,
     shell: OsString,

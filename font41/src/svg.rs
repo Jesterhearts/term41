@@ -35,6 +35,28 @@ struct CachedDocument {
     tree: Option<Arc<usvg::Tree>>,
 }
 
+impl SvgCache {
+    fn tree(
+        &self,
+        raw: &[u8],
+        foreground: [u8; 3],
+    ) -> Option<Arc<usvg::Tree>> {
+        let source = (raw.as_ptr() as usize, raw.len());
+        let mut cached = self.0.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_none_or(|doc| doc.source != source || doc.foreground != foreground)
+        {
+            *cached = Some(CachedDocument {
+                source,
+                foreground,
+                tree: parse_svg(raw, foreground).map(Arc::new),
+            });
+        }
+        cached.as_ref()?.tree.clone()
+    }
+}
+
 /// Rasterise a glyph via the font's SVG table.
 pub(crate) fn rasterize_svg(
     font: &FontRef<'_>,
@@ -47,21 +69,7 @@ pub(crate) fn rasterize_svg(
 ) -> Option<RasterizedGlyph> {
     let svg = font.svg().ok()?;
     let raw = svg.glyph_data(GlyphId::new(glyph_id as u32))?;
-    let source = (raw.as_ptr() as usize, raw.len());
-    let tree = {
-        let mut cached = cache.0.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_none_or(|doc| doc.source != source || doc.foreground != foreground)
-        {
-            *cached = Some(CachedDocument {
-                source,
-                foreground,
-                tree: parse_svg(raw, foreground).map(Arc::new),
-            });
-        }
-        cached.as_ref()?.tree.clone()?
-    };
+    let tree = cache.tree(raw, foreground)?;
     let scale = font_scale(font, cell_height);
     let id = format!("glyph{}", glyph_id);
     render_svg(
@@ -89,11 +97,28 @@ fn parse_svg(
     // embedded image decoders, which have their own allocation rules.
     resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
     resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
-    let options = usvg::Options {
-        style_sheet: Some(format!("svg {{ color: #{r:02x}{g:02x}{b:02x}; }}")),
-        ..usvg::Options::default()
+    let options = usvg::Options::default();
+    let text = std::str::from_utf8(svg_bytes).ok()?;
+    let xml_options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
     };
-    usvg::Tree::from_data(svg_bytes, &options, &resolvers).ok()
+    let document = usvg::roxmltree::Document::parse_with_options(text, xml_options).ok()?;
+    let root = document.root_element();
+    if root.attribute("color").is_some() || !text.contains("currentColor") {
+        return usvg::Tree::from_xmltree(&document, &options, &resolvers).ok();
+    }
+
+    // A root presentation attribute supplies the inherited default while
+    // leaving authored styles and descendant color attributes in control.
+    let name_start = root.range().start + 1;
+    let name_end = name_start + text[name_start..].find([' ', '\t', '\n', '\r', '/', '>'])?;
+    let with_foreground = format!(
+        "{} color=\"#{r:02x}{g:02x}{b:02x}\"{}",
+        &text[..name_end],
+        &text[name_end..]
+    );
+    usvg::Tree::from_str(&with_foreground, &options, &resolvers).ok()
 }
 
 /// Returns the decompressed bytes when the input is gzip, `Some(None)` when
@@ -187,6 +212,23 @@ fn font_scale(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_color_follows_foreground_across_cached_renders() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
+            <rect width="4" height="4" fill="green"/>
+            <rect x="4" width="4" height="4" fill="currentColor"/>
+        </svg>"#;
+        let cache = SvgCache::default();
+        for rgb in [[255, 0, 0], [0, 0, 255], [255, 0, 0]] {
+            let tree = cache.tree(svg, rgb).unwrap();
+            let glyph = render_svg(&tree, None, 1.0, 8, 4, 1).unwrap();
+            let pixel = |x, y| glyph.bitmap.as_chunks::<4>().0[y * glyph.width as usize + x];
+            let pad = COLOR_BITMAP_PAD as usize;
+            assert_eq!(pixel(pad + 1, pad + 1), [0, 128, 0, 255]);
+            assert_eq!(pixel(pad + 5, pad + 1), [rgb[0], rgb[1], rgb[2], 255]);
+        }
+    }
 
     #[test]
     fn font_svg_ignores_embedded_images() {

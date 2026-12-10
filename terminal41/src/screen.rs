@@ -1244,10 +1244,10 @@ pub(super) fn clear_visible(
     let bg_source = screen.grid.default_bg_source;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
     grid::sized::erase_split_at(&mut screen.grid, end);
-    for r in first_visible..end {
-        screen.grid.rows[r].clear_styled(fg, fg_source, bg, bg_source);
-        screen.grid.rows[r].wrapped = false;
-        screen.grid.rows[r].line_attr = LineAttr::Normal;
+    for row in screen.grid.rows.range_mut(first_visible..end) {
+        row.clear_styled(fg, fg_source, bg, bg_source);
+        row.wrapped = false;
+        row.line_attr = LineAttr::Normal;
     }
     clear_in_range(&mut screen.images, first_visible, end);
     if let Some(status) = screen.status_line.as_mut() {
@@ -2445,6 +2445,40 @@ mod integration_tests {
             .map(|image| (image.row, image.col))
             .collect();
         assert_eq!(anchors, [(0, 1), (25, 1)]);
+    }
+
+    #[test]
+    fn shrinking_page_stride_drops_only_each_pages_truncated_rows() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[1U\x1b[1V\x1b[25tA");
+        term.process(b"\x1b[1U\x1b[HB\x1b[1V\x1b[1;2HC\x1b[S\x1b[24;1HZ");
+        term.process(b"\x1b[24t");
+        assert_eq!(visible_row_text(&term, 0).trim_end(), "AC");
+        assert_eq!(visible_row_text(&term, 23).trim_end(), "");
+        term.process(b"\x1b[1U");
+        assert_eq!(visible_row_text(&term, 0).trim_end(), "B");
+    }
+
+    #[test]
+    fn terminal_requested_resize_rebases_images_once() {
+        let mut direct = TestTerm::new(5, 30, 0, 16, 8);
+        let mut requested = TestTerm::new(5, 30, 0, 16, 8);
+        for term in [&mut direct, &mut requested] {
+            term.allow_host_resize();
+            term.process(&b"row\r\n".repeat(29));
+            term.process(b"image\x1b[30;1H\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1;/wAA/w==\x1b\\");
+        }
+        direct.process(b"\r\n");
+        direct.resize(5, 24);
+        direct.process(b"\r\n");
+        requested.process(b"\r\n\x1b[24t\r\n");
+
+        let direct_row = direct.active.images.values().next().unwrap().row;
+        let requested_row = requested.active.images.values().next().unwrap().row;
+        assert_eq!(direct_row, 21);
+        assert_eq!(requested_row, direct_row);
+        assert_eq!(visible_row_text(&requested, requested_row as u32), "image");
     }
 
     #[test]
