@@ -213,7 +213,7 @@ fn run(
         match request {
             Request::GetText(kind, reply, wake) => {
                 let result = backend.get(kind);
-                next = finish_write(&idle, after_write);
+                next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
                 if let Some(thread) = wake {
                     thread.unpark();
@@ -221,12 +221,12 @@ fn run(
             }
             Request::ReadText(kind, callback) => {
                 let text = backend.get(kind).ok();
-                next = finish_write(&idle, after_write);
+                next = finish_request(&idle, after_write);
                 callback(text);
             }
             Request::SetText(kind, text, reply) => {
                 let result = backend.set(kind, &text).map(|_| ());
-                next = finish_write(&idle, after_write);
+                next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
             Request::SetSelections(kinds, text, callback) => {
@@ -241,25 +241,25 @@ fn run(
                     })
                     .reduce(WriteOutcome::combine)
                     .unwrap_or(WriteOutcome::System);
-                next = finish_write(&idle, after_write);
+                next = finish_request(&idle, after_write);
                 callback(outcome);
             }
             Request::SetPrimarySelection(text) => {
                 if let Err(error) = backend.set(ClipboardKind::Primary, &text) {
                     log::warn!("could not copy primary selection: {error}");
                 }
-                next = finish_write(&idle, after_write);
+                next = finish_request(&idle, after_write);
             }
             Request::GetImage(reply) => {
                 let result = backend.get_image();
-                next = finish_write(&idle, after_write);
+                next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
         }
     }
 }
 
-fn finish_write(
+fn finish_request(
     idle: &SyncSender<()>,
     after_write: &Mutex<AfterWrite>,
 ) -> Option<Request> {
@@ -461,7 +461,7 @@ mod tests {
         let Request::SetSelections(..) = requests.recv().unwrap() else {
             panic!("expected an accepted write");
         };
-        finish_write(&idle, &worker.after_write);
+        finish_request(&idle, &worker.after_write);
         assert!(worker.pending_write_deadline().is_none());
     }
 
@@ -485,12 +485,12 @@ mod tests {
             retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
             ..Default::default()
         };
-        let Some(Request::SetPrimarySelection(text)) = finish_write(&idle, &worker.after_write)
+        let Some(Request::SetPrimarySelection(text)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("newest copy must run first");
         };
         backend.set(ClipboardKind::Primary, &text).unwrap();
-        let Some(Request::ReadText(kind, callback)) = finish_write(&idle, &worker.after_write)
+        let Some(Request::ReadText(kind, callback)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("paste must run after the copy");
         };
@@ -612,7 +612,7 @@ mod tests {
         let Request::SetSelections(_, written, _) = requests.recv().unwrap() else {
             panic!("expected write request");
         };
-        let Some(Request::GetText(kind, reply, _)) = finish_write(&idle, &worker.after_write)
+        let Some(Request::GetText(kind, reply, _)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("expected the deferred read");
         };
@@ -648,7 +648,8 @@ mod tests {
             panic!("expected the copy first");
         };
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let Some(Request::ReadText(selected, callback)) = finish_write(&idle, &worker.after_write)
+        let Some(Request::ReadText(selected, callback)) =
+            finish_request(&idle, &worker.after_write)
         else {
             panic!("expected a pending paste");
         };
