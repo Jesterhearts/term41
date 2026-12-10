@@ -1171,7 +1171,13 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
         term.process(b"\x1bP1;1;1!z1B63\x1b\\\x1bP2;0;1!z1B5B312A7A\x1b\\");
+        assert_eq!(term.protocol.macros.get(1), Some(b"\x1bc".as_slice()));
+        assert_eq!(term.protocol.macros.get(2), Some(b"\x1b[1*z".as_slice()));
         term.process(b"\x1b%@\x1b[2*z\xc3\xa9");
+        assert!(
+            term.protocol.macros.get(1).is_none(),
+            "the hard reset clears macros"
+        );
         assert_eq!(term.cell_char(0, 0), '\u{e9}');
         assert_eq!(term.cursor(), (0, 1));
     }

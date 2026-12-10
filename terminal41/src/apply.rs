@@ -191,8 +191,7 @@ pub(crate) fn apply(
         }
         dispatch::TerminalAction::Esc(action) => {
             let dispatch::EscAction::Parsed(action) = action;
-            crate::control::apply_esc(terminal, action, effects);
-            dispatch::PendingApplication::None
+            crate::control::apply_esc(terminal, action, effects)
         }
         dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(data)) => {
             graphics::handle_iterm_graphics(

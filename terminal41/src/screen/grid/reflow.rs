@@ -160,7 +160,8 @@ fn grow(
         let s_content = s.reflow_len();
         let limit = (src_col + new_width - dst_col).min(s_content);
         let boundary = s.block_boundary(limit);
-        let n = d.copy_from(s, src_col..boundary, dst_col);
+        let n = boundary - src_col;
+        d.copy_cells_from(s, src_col..boundary, dst_col);
         move_positions_in_copied_range(
             positions,
             src,
@@ -201,7 +202,7 @@ fn grow(
             dst += 1;
             dst_col = 0;
             if dst == src {
-                let content = grid.rows[dst].content_len() as usize;
+                let content = grid.rows[dst].reflow_len();
                 for p in positions.iter_mut().filter(|p| p.row == src) {
                     p.col = p.col.saturating_sub(src_col);
                 }

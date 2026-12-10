@@ -197,12 +197,12 @@ pub(crate) fn apply_esc(
     terminal: &mut Terminal,
     action: crate::parser::ParsedEscAction,
     effects: &mut TerminalEffects,
-) {
+) -> crate::dispatch::PendingApplication {
     if matches!(action, crate::parser::ParsedEscAction::HardReset) {
         terminal.activity = Default::default();
         terminal.shell_prompt_trust.authenticated = false;
         ControlState::new(terminal).hard_reset();
-        return;
+        return crate::dispatch::PendingApplication::ResetTextEncoding;
     }
     crate::parser::esc_apply(
         action,
@@ -215,4 +215,5 @@ pub(crate) fn apply_esc(
         &mut effects.host_bytes,
         &mut terminal.vt52_cursor_addr,
     );
+    crate::dispatch::PendingApplication::None
 }
