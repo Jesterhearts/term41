@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -48,10 +49,11 @@ pub(crate) fn script_cleanup_pending() -> bool {
     LIVE_SUPERVISORS.load(Ordering::Acquire) != 0
 }
 
-struct SupervisorLifetime;
+struct SupervisorLifetime(Arc<AtomicBool>);
 
 impl Drop for SupervisorLifetime {
     fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
         LIVE_SUPERVISORS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -85,6 +87,7 @@ pub(crate) enum StatusText {
 struct ScriptHandle {
     script: ScriptFile,
     source: Option<String>,
+    live: Arc<AtomicBool>,
     permissions: ScriptPermissions,
     tx: mpsc::SyncSender<ScriptInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
@@ -200,7 +203,8 @@ impl ScriptRuntime {
         {
             let handle = match previous.remove(&file.path) {
                 Some(handle)
-                    if source.is_some()
+                    if handle.live.load(Ordering::Acquire)
+                        && source.is_some()
                         && source == handle.source
                         && permissions == handle.permissions =>
                 {
@@ -316,10 +320,12 @@ fn spawn_script(
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
     let thread_output = output.clone();
     let script_path = script.path.clone();
+    let worker_source = source.clone();
     let thread_name = format!("lua-script-{}", script.name);
     let builder = thread::Builder::new().name(thread_name);
     LIVE_SUPERVISORS.fetch_add(1, Ordering::AcqRel);
-    let lifetime = SupervisorLifetime;
+    let live = Arc::new(AtomicBool::new(true));
+    let lifetime = SupervisorLifetime(live.clone());
     if let Err(e) = builder.spawn(move || {
         let _lifetime = lifetime;
         let report = |message| {
@@ -330,9 +336,13 @@ fn spawn_script(
             }
         };
         if let Err(error) = std::env::current_exe().and_then(|executable| {
+            let source = worker_source.ok_or_else(|| {
+                std::io::Error::other(format!("could not read script {}", script_path.display()))
+            })?;
             worker::supervise(
                 &executable,
                 &script_path,
+                source,
                 permissions,
                 &rx,
                 &report,
@@ -360,6 +370,7 @@ fn spawn_script(
     ScriptHandle {
         script,
         source,
+        live,
         permissions,
         last_error: None,
         tx,
@@ -376,21 +387,11 @@ struct ScriptContext {
 
 fn run_script(
     script: ScriptFile,
+    source: String,
     permissions: ScriptPermissions,
     rx: mpsc::Receiver<ScriptInput>,
     mut publish: impl FnMut(ScriptOutput) -> bool,
 ) {
-    let source = match read_script(&script.path) {
-        Ok(source) => source,
-        Err(e) => {
-            publish(ScriptOutput {
-                error: Some(format!("failed to read {}: {e}", script.path.display())),
-                ..ScriptOutput::default()
-            });
-            return;
-        }
-    };
-
     let lua = match sandboxed_lua(permissions) {
         Ok(lua) => lua,
         Err(e) => {
@@ -1112,6 +1113,7 @@ terminal.set_status_text(terminal.current_cwd())
                         path: PathBuf::from(format!("{name}.lua")),
                     },
                     source: Some("return true".to_owned()),
+                    live: Arc::new(AtomicBool::new(true)),
                     permissions: ScriptPermissions::default(),
                     tx,
                     output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
@@ -1201,6 +1203,7 @@ terminal.set_status_text(terminal.current_cwd())
                     ..ScriptFile::default()
                 },
                 source: None,
+                live: Arc::new(AtomicBool::new(true)),
                 permissions: ScriptPermissions::default(),
                 last_error: None,
                 tx,
@@ -1230,6 +1233,7 @@ terminal.set_status_text(terminal.current_cwd())
                     ..ScriptFile::default()
                 },
                 source: None,
+                live: Arc::new(AtomicBool::new(true)),
                 permissions: ScriptPermissions::default(),
                 last_error: None,
                 tx,

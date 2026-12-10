@@ -20,6 +20,25 @@ mod scripting;
 
 const TERM41: &str = env!("CARGO_BIN_EXE_term41");
 
+fn supervise(
+    executable: &Path,
+    script: &Path,
+    permissions: ScriptPermissions,
+    updates: &mpsc::Receiver<scripting::ScriptInput>,
+    report: &impl Fn(scripting::ScriptOutput),
+    input_consumed: &impl Fn(),
+) -> io::Result<()> {
+    scripting::worker::supervise(
+        executable,
+        script,
+        fs::read_to_string(script).unwrap_or_default(),
+        permissions,
+        updates,
+        report,
+        input_consumed,
+    )
+}
+
 struct WorkerDir(PathBuf);
 
 impl WorkerDir {
@@ -59,22 +78,40 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
         ..Default::default()
     })
     .unwrap();
-    let send = RefCell::new(Some(send));
-    scripting::worker::supervise(
-        Path::new(TERM41),
-        &script,
-        ScriptPermissions::default(),
-        &updates,
-        &|output| {
-            assert_eq!(output.error, None);
-            if output.title.as_deref() == Some("pipe round trip") {
-                send.borrow_mut().take();
+    let (report, reports) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            supervise(
+                Path::new(TERM41),
+                &script,
+                ScriptPermissions::default(),
+                &updates,
+                &|output| {
+                    let _ = report.try_send(output);
+                },
+                &|| {},
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        while std::time::Instant::now() < deadline
+            && let Ok(output) =
+                reports.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            let done = output.title.as_deref() == Some("pipe round trip") || output.error.is_some();
+            last = Some(output);
+            if done {
+                break;
             }
-        },
-        &|| {},
-    )
-    .unwrap();
-    assert!(send.into_inner().is_none());
+        }
+        drop(send);
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            last.as_ref().and_then(|output| output.title.as_deref()),
+            Some("pipe round trip"),
+            "{last:?}"
+        );
+    });
 }
 
 #[test]
@@ -98,7 +135,7 @@ fn lua_top_level_sees_the_first_real_tab_snapshot() {
         })
         .unwrap();
         let send = RefCell::new(Some(send));
-        scripting::worker::supervise(
+        supervise(
             Path::new(TERM41),
             &script,
             ScriptPermissions::default(),
@@ -123,7 +160,7 @@ fn lua_execution_budget_starts_with_the_first_snapshot() {
     let (send, updates) = mpsc::channel();
     let (reported, result) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        scripting::worker::supervise(
+        supervise(
             Path::new(TERM41),
             &script,
             ScriptPermissions::default(),
@@ -147,7 +184,7 @@ fn lua_execution_budget_starts_with_the_first_snapshot() {
 #[test]
 fn lua_supervisor_reports_worker_exit_without_a_final_message() {
     let (_send, updates) = mpsc::channel();
-    let error = scripting::worker::supervise(
+    let error = supervise(
         Path::new("/bin/false"),
         Path::new("unused.lua"),
         ScriptPermissions::default(),
@@ -176,7 +213,7 @@ fn lua_timeout_terminates_the_workers_running_shell_command() {
     fs::write(&script, format!("os.execute([=[{command}]=])")).unwrap();
     let (send, updates) = mpsc::channel();
     send.send(scripting::ScriptInput::default()).unwrap();
-    let error = scripting::worker::supervise(
+    let error = supervise(
         Path::new(TERM41),
         &script,
         ScriptPermissions {

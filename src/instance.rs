@@ -44,7 +44,7 @@ const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Launch {
     pub(crate) cwd: Option<OsString>,
     pub(crate) command: Option<Vec<OsString>>,
@@ -98,14 +98,25 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
     if !windows::can_forward_launch()? {
         return Ok(Election::Independent);
     }
-    let root = dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .ok_or_else(|| io::Error::other("no term41 runtime directory"))?;
     #[cfg(unix)]
     let scope = display_scope(|name| std::env::var_os(name));
     #[cfg(windows)]
     let scope = windows::graphical_session_id()?.to_string();
-    let dir = root.join(format!("term41-instance-{scope}"));
+    #[cfg(unix)]
+    let dir = dirs::runtime_dir().map_or_else(
+        || {
+            Path::new("/tmp").join(format!(
+                "term41-{}-instance-{scope}",
+                rustix::process::geteuid().as_raw()
+            ))
+        },
+        |root| root.join(format!("term41-instance-{scope}")),
+    );
+    #[cfg(windows)]
+    let dir = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .ok_or_else(|| io::Error::other("no term41 runtime directory"))?
+        .join(format!("term41-instance-{scope}"));
     elect_in(&dir, launch)
 }
 
@@ -159,7 +170,11 @@ fn elect_in(
             Err(TryLockError::Error(error)) => return Err(error),
         }
         if let Ok(mut stream) = connect(&endpoint_path) {
-            write_frame(&mut stream, launch, MAX_REQUEST_BYTES)?;
+            #[cfg(unix)]
+            let forwarded = forwardable_launch(launch);
+            #[cfg(windows)]
+            let forwarded = launch;
+            write_frame(&mut stream, &forwarded, MAX_REQUEST_BYTES)?;
             // After authentication, only an explicit rejection is safe to
             // retry. A lost reply could mean the requested command already ran.
             let reply =
@@ -180,6 +195,23 @@ fn elect_in(
         }
         thread::sleep(RETRY_INTERVAL);
     }
+}
+
+#[cfg(unix)]
+fn forwardable_launch(launch: &Launch) -> std::borrow::Cow<'_, Launch> {
+    use std::borrow::Cow;
+    if !launch
+        .environment
+        .iter()
+        .any(|(name, value)| name == "WAYLAND_DISPLAY" && !value.is_empty())
+    {
+        return Cow::Borrowed(launch);
+    }
+    let mut forwarded = launch.clone();
+    forwarded
+        .environment
+        .retain(|(name, _)| name != "WAYLAND_SOCKET");
+    Cow::Owned(forwarded)
 }
 
 #[cfg(windows)]

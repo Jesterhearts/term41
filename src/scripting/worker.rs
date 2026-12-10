@@ -37,6 +37,7 @@ const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 pub(crate) fn supervise(
     executable: &Path,
     script_path: &Path,
+    source: String,
     permissions: ScriptPermissions,
     updates: &mpsc::Receiver<ScriptInput>,
     report: &impl Fn(ScriptOutput),
@@ -78,7 +79,15 @@ pub(crate) fn supervise(
     let (output_tx, output_rx) = mpsc::sync_channel::<Option<ScriptOutput>>(1);
     thread::Builder::new()
         .name("script-input".into())
-        .spawn(move || write_messages(input, &input_rx))?;
+        .spawn(move || {
+            let mut input = input;
+            if let Ok(length) = u32::try_from(source.len())
+                && input.write_all(&length.to_le_bytes()).is_ok()
+                && input.write_all(source.as_bytes()).is_ok()
+            {
+                write_messages(input, &input_rx);
+            }
+        })?;
     thread::Builder::new()
         .name("script-output".into())
         .spawn(move || read_messages(output, &output_tx))?;
@@ -187,6 +196,14 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
             return Some(std::process::ExitCode::FAILURE);
         }
     }
+    #[cfg(unix)]
+    if watch_owner().is_err() {
+        return Some(std::process::ExitCode::FAILURE);
+    }
+    let source = match read_source(io::stdin().lock()) {
+        Ok(source) => source,
+        Err(_) => return Some(std::process::ExitCode::FAILURE),
+    };
     let (sender, receiver) = mpsc::sync_channel(1);
     if thread::Builder::new()
         .spawn(move || read_messages(io::stdin(), &sender))
@@ -197,6 +214,7 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
     let mut stdout = io::stdout().lock();
     run_script(
         script,
+        source,
         permissions_from_bits(mask),
         receiver,
         |mut output| {
@@ -215,6 +233,59 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
             std::process::ExitCode::FAILURE
         },
     )
+}
+
+fn read_source(mut input: impl Read) -> io::Result<String> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > super::MAX_SCRIPT_SOURCE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "script exceeds the source size limit",
+        ));
+    }
+    let mut source = vec![0; length];
+    input.read_exact(&mut source)?;
+    String::from_utf8(source).map_err(io::Error::other)
+}
+
+#[cfg(unix)]
+fn watch_owner() -> io::Result<()> {
+    use rustix::event::PollFd;
+    use rustix::event::PollFlags;
+    use rustix::process::Signal;
+    use rustix::process::getpgrp;
+    use rustix::process::getpid;
+    use rustix::process::kill_process_group;
+
+    let group = getpgrp();
+    if group != getpid() {
+        return Err(io::Error::other("Lua worker must lead its process group"));
+    }
+    // Looking for HUP separately from the message reader works even when
+    // Lua is blocked and the input channel is full.
+    thread::Builder::new()
+        .name("script-owner".into())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut fds = [PollFd::new(&stdin, PollFlags::empty())];
+            loop {
+                match rustix::event::poll(&mut fds, None) {
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Ok(_)
+                        if !fds[0]
+                            .revents()
+                            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) =>
+                    {
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            let _ = kill_process_group(group, Signal::KILL);
+        })?;
+    Ok(())
 }
 
 fn read_messages<T: DeserializeOwned>(
