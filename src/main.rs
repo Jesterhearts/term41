@@ -232,7 +232,7 @@ fn popup_rerun_paste(
         return Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Bracketed)));
     }
 
-    if text.contains(['\r', '\n']) {
+    if text.contains(['\r', '\n', '\t']) {
         return None;
     }
 
@@ -391,8 +391,18 @@ fn run_launch(
     start_time: Instant,
     command: Option<Vec<OsString>>,
 ) -> std::io::Result<ExitCode> {
+    let cwd = match std::env::current_dir() {
+        Ok(path) => Some(path.into_os_string()),
+        Err(error) if command.is_some() => {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("could not get the working directory for the requested command: {error}"),
+            ));
+        }
+        Err(_) => None,
+    };
     let launch = instance::Launch {
-        cwd: std::env::current_dir().ok().map(PathBuf::into_os_string),
+        cwd,
         command,
         environment: std::env::vars_os().collect(),
     };

@@ -115,7 +115,7 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
     let dir = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .ok_or_else(|| io::Error::other("no term41 runtime directory"))?
-        .join(format!("term41-instance-{scope}"));
+        .join(format!("term41-instance-v2-{scope}"));
     elect_in(&dir, launch)
 }
 
@@ -165,8 +165,24 @@ fn elect_in(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("master.lock"))?;
+        .open(dir.join("master.lock"));
+    let lock = match lock {
+        Ok(lock) => lock,
+        #[cfg(unix)]
+        Err(error) => {
+            tracing::warn!(
+                "Starting without launch forwarding: {}: {error}",
+                dir.display()
+            );
+            return Ok(Election::Independent);
+        }
+        #[cfg(windows)]
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
     let endpoint_path = dir.join("endpoint-v1");
+    #[cfg(windows)]
+    let endpoint_path = dir.join("endpoint-v2");
     let deadline = Instant::now() + ELECTION_TIMEOUT;
     loop {
         match lock.try_lock() {
@@ -295,7 +311,10 @@ impl Master {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        #[cfg(unix)]
         File::create_new(&self.endpoint_path)?.write_all(&endpoint)?;
+        #[cfg(windows)]
+        windows::create_endpoint(&self.endpoint_path)?.write_all(&endpoint)?;
         Ok(server)
     }
 }

@@ -13,6 +13,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
 use windows_sys::Win32::Security::ACE_HEADER;
@@ -34,14 +36,19 @@ use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PSID;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::TOKEN_GROUPS;
 use windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS;
 use windows_sys::Win32::Security::TOKEN_MANDATORY_LABEL;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_USER;
 use windows_sys::Win32::Security::TokenIntegrityLevel;
+use windows_sys::Win32::Security::TokenLogonSid;
 use windows_sys::Win32::Security::TokenUser;
+use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
@@ -165,19 +172,7 @@ fn create_directory(
     path: &Path,
     sid: PSID,
 ) -> io::Result<()> {
-    let mut sid_string = ptr::null_mut();
-    // SAFETY: The token buffer containing sid is live throughout this call.
-    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sid_allocation = LocalAllocation(sid_string.cast());
-    // SAFETY: Windows returns a null-terminated SID on success.
-    let mut length = 0;
-    while unsafe { *sid_string.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: length counts readable code units before the terminator.
-    let sid = unsafe { std::slice::from_raw_parts(sid_string, length) };
+    let sid = sid_string(sid)?;
     let descriptor: Vec<u16> = "O:"
         .encode_utf16()
         .chain(sid.iter().copied())
@@ -185,14 +180,68 @@ fn create_directory(
         .chain(sid.iter().copied())
         .chain([u16::from(b')'), 0])
         .collect();
-    drop(sid_allocation);
     create_directory_with_descriptor(path, &descriptor)
 }
 
-fn create_directory_with_descriptor(
-    path: &Path,
-    descriptor: &[u16],
-) -> io::Result<()> {
+fn sid_string(sid: PSID) -> io::Result<Vec<u16>> {
+    let mut sid_string = ptr::null_mut();
+    // SAFETY: The token buffer containing sid is live throughout this call.
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _allocation = LocalAllocation(sid_string.cast());
+    // SAFETY: Windows returns a null-terminated SID on success.
+    let mut length = 0;
+    while unsafe { *sid_string.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: length counts readable code units before the terminator.
+    Ok(unsafe { std::slice::from_raw_parts(sid_string, length) }.to_vec())
+}
+
+pub(super) fn create_endpoint(path: &Path) -> io::Result<File> {
+    let token = query_token(TokenLogonSid, size_of::<TOKEN_GROUPS>())?;
+    // SAFETY: The aligned buffer contains the group count and first SID.
+    let groups = unsafe { &*token.as_ptr().cast::<TOKEN_GROUPS>() };
+    if groups.GroupCount != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "missing logon SID",
+        ));
+    }
+    let sid = sid_string(groups.Groups[0].Sid)?;
+    // The launch proof is created with this policy already in force. Scope
+    // access to the logon, deny read-up from low integrity, and remove the
+    // owner's implicit ability to rewrite the DACL in another logon.
+    let descriptor: Vec<u16> = "D:P(A;;RC;;;OW)(A;;FA;;;"
+        .encode_utf16()
+        .chain(sid.iter().copied())
+        .chain(")S:(ML;;NRNW;;;ME)".encode_utf16())
+        .chain([0])
+        .collect();
+    let security = parse_descriptor(&descriptor)?;
+    let attributes = security_attributes(&security);
+    let path = wide_path(path)?;
+    // SAFETY: The terminated path and security descriptor outlive the call.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW transferred ownership of the handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn parse_descriptor(descriptor: &[u16]) -> io::Result<LocalAllocation> {
     if descriptor.last() != Some(&0) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -210,17 +259,33 @@ fn create_directory_with_descriptor(
     {
         return Err(io::Error::last_os_error());
     }
-    let security = LocalAllocation(security);
-    let attributes = SECURITY_ATTRIBUTES {
+    Ok(LocalAllocation(security))
+}
+
+fn security_attributes(security: &LocalAllocation) -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: security.0,
         bInheritHandle: 0,
-    };
+    }
+}
+
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
     if path.contains(&0) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     path.push(0);
+    Ok(path)
+}
+
+fn create_directory_with_descriptor(
+    path: &Path,
+    descriptor: &[u16],
+) -> io::Result<()> {
+    let security = parse_descriptor(descriptor)?;
+    let attributes = security_attributes(&security);
+    let path = wide_path(path)?;
     // SAFETY: The terminated path and descriptor stay live until the call
     // returns.
     if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {

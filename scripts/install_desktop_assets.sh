@@ -71,6 +71,10 @@ default_exec_command() {
 }
 
 quote_exec_path() {
+    case $1 in
+        /*) ;;
+        */*) set -- "$(pwd -P)/$1" ;;
+    esac
     # Exec quoting is decoded after Desktop Entry string escapes. Percent
     # characters also need escaping so the launcher does not expand them.
     # GIO looks up the executable before expanding percent escapes.
