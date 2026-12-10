@@ -91,7 +91,21 @@ pub(crate) fn handle_decrqss(
         b"m" => {
             let screen = &terminal.active;
             let mut parts: Vec<String> = Vec::new();
+            use font41::attrs::CellAttrs;
             let attrs = screen.attrs;
+            for (attribute, parameter) in [
+                (CellAttrs::SINGLE_UNDERLINE, "4"),
+                (CellAttrs::DOUBLE_UNDERLINE, "4:2"),
+                (CellAttrs::CURLY_UNDERLINE, "4:3"),
+                (CellAttrs::DOTTED_UNDERLINE, "4:4"),
+                (CellAttrs::DASHED_UNDERLINE, "4:5"),
+                (CellAttrs::BLINK, "5"),
+                (CellAttrs::RAPID_BLINK, "6"),
+            ] {
+                if attrs.contains(attribute) {
+                    parts.push(parameter.into());
+                }
+            }
             if attrs.contains(font41::attrs::CellAttrs::BOLD) {
                 parts.push("1".into());
             }

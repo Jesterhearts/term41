@@ -924,6 +924,7 @@ fn row_has_visible_content(row: &Row) -> bool {
         || row.output_start
         || row.exit_status.is_some()
         || row.links.iter().any(Option::is_some)
+        || row.has_visible_paint()
 }
 
 pub(super) fn page_count_for_lines(lines_per_page: u32) -> u32 {
@@ -1501,7 +1502,7 @@ fn resize_scrolling_grid(
         if grid
             .rows
             .back()
-            .is_some_and(|r| r.content_len() == 0 && r.sized_text.is_empty())
+            .is_some_and(|r| !r.wrapped && !row_has_visible_content(r))
         {
             grid.rows.pop_back();
         } else {

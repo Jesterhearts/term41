@@ -284,6 +284,17 @@ impl Row {
         }
     }
 
+    pub(crate) fn has_visible_paint(&self) -> bool {
+        let decoration = CellAttrs::REVERSE
+            | CellAttrs::UNDERLINE_MASK
+            | CellAttrs::STRIKETHROUGH
+            | CellAttrs::OVERLINE;
+        self.bg_index
+            .iter()
+            .any(|&source| source != ColorSource::Default)
+            || self.attrs.iter().any(|attrs| attrs.intersects(decoration))
+    }
+
     pub(crate) fn append_text(
         &self,
         output: &mut String,

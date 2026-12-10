@@ -416,6 +416,7 @@ fn search_row(
     row: u32,
 ) -> Option<u64> {
     if search.on_alt_screen {
+        let viewport = screen::screen_viewport(screen, viewport);
         let top = viewport.top_index(screen.grid.rows.len());
         return Some((screen.grid.total_popped + top) as u64 + u64::from(row));
     }
@@ -524,6 +525,7 @@ impl SearchLayout {
     ) -> Self {
         let popped = screen.grid.total_popped as u64;
         if on_alt_screen {
+            let viewport = screen::screen_viewport(screen, viewport);
             let top = viewport.top_index(screen.grid.rows.len());
             let first = popped + top as u64;
             return Self {
@@ -584,13 +586,16 @@ fn scan_rows(
                 .partition_point(|&s| s <= byte)
                 .saturating_sub(1) as u32;
             let end_byte = byte + q.len();
-            let end_col = cell_byte_starts
+            let mut end_col = cell_byte_starts
                 .partition_point(|&s| s < end_byte)
-                .saturating_sub(1) as u32;
+                .saturating_sub(1);
+            while cells.get(end_col + 1).is_some_and(SmolStr::is_empty) {
+                end_col += 1;
+            }
             matches.push(MatchSpan {
                 row: id,
                 start_col,
-                end_col,
+                end_col: end_col as u32,
             });
         }
         true

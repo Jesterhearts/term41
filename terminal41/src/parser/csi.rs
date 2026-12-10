@@ -65,6 +65,30 @@ fn cursor_report_position(
     (row + 1, col + 1)
 }
 
+fn horizontal_absolute(
+    screen: &Screen,
+    col: u32,
+    cols: u32,
+) -> u32 {
+    let col = if screen.origin_mode {
+        (screen.left_margin + col).min(screen.right_margin)
+    } else {
+        col
+    };
+    col.min(cols - 1)
+}
+
+fn vertical_bounds(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> (u32, u32) {
+    if screen.origin_mode {
+        (screen.scroll_top, screen.scroll_bottom)
+    } else {
+        (0, viewport.rows - 1)
+    }
+}
+
 fn first_group_param(
     params: &BorrowedParams<'_>,
     default: u16,
@@ -231,12 +255,10 @@ fn parse_main_plain_csi<'a>(
             top: first_group_param(&params, 1),
             bottom: params.get(1).and_then(|group| group.first().copied()),
         }),
-        's' if modes.declrmm && params.get(0).is_some() => {
-            ParsedCsiAction::Main(MainCsiAction::SetLeftRightMargins {
-                left: first_group_param(&params, 1),
-                right: params.get(1).and_then(|group| group.first().copied()),
-            })
-        }
+        's' if modes.declrmm => ParsedCsiAction::Main(MainCsiAction::SetLeftRightMargins {
+            left: first_group_param(&params, 1),
+            right: params.get(1).and_then(|group| group.first().copied()),
+        }),
         's' => ParsedCsiAction::Main(MainCsiAction::SaveCursor),
         'u' => ParsedCsiAction::Main(MainCsiAction::RestoreCursor),
         'U' => ParsedCsiAction::Main(MainCsiAction::NextPage {
@@ -598,34 +620,29 @@ fn apply_main_csi(
         }
         MainCsiAction::CursorNextLine { count } => {
             let n = count.max(1) as u32;
-            screen.cursor.row = (screen.cursor.row + n).min(viewport.rows - 1);
-            screen.cursor.col = 0;
-            clamp_cursor_to_row_width(screen, &viewport);
+            let (_, bottom) = vertical_bounds(screen, &viewport);
+            screen.cursor.row = (screen.cursor.row + n).min(bottom);
+            screen::ensure_cursor_row_exists(screen, &viewport);
+            screen.cursor.col =
+                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
         }
         MainCsiAction::CursorPreviousLine { count } => {
             let n = count.max(1) as u32;
-            screen.cursor.row = screen.cursor.row.saturating_sub(n);
-            screen.cursor.col = 0;
-            clamp_cursor_to_row_width(screen, &viewport);
+            let (top, _) = vertical_bounds(screen, &viewport);
+            screen.cursor.row = screen.cursor.row.saturating_sub(n).max(top);
+            screen::ensure_cursor_row_exists(screen, &viewport);
+            screen.cursor.col =
+                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
         }
         MainCsiAction::CursorPosition { row, col } => {
             let row = row.max(1) as u32 - 1;
             let col = col.max(1) as u32 - 1;
-            let target_row = if screen.origin_mode {
-                (screen.scroll_top + row).min(screen.scroll_bottom)
-            } else {
-                row.min(viewport.rows - 1)
-            };
+            let (top, bottom) = vertical_bounds(screen, &viewport);
+            let target_row = (top + row).min(bottom);
             let cols = row_display_cols(screen, &viewport, target_row);
             screen.cursor.row = target_row;
             screen::ensure_cursor_row_exists(screen, &viewport);
-            screen.cursor.col = if screen.origin_mode {
-                (screen.left_margin + col)
-                    .min(screen.right_margin)
-                    .min(cols - 1)
-            } else {
-                col.min(cols - 1)
-            };
+            screen.cursor.col = horizontal_absolute(screen, col, cols);
         }
         MainCsiAction::EraseInDisplay { mode } => {
             if mode == 3 && screen::page_memory_active(screen) {
@@ -681,12 +698,17 @@ fn apply_main_csi(
             screen::ensure_cursor_row_exists(screen, &viewport);
             let col = col.max(1) as u32 - 1;
             let cols = current_row_display_cols(screen, &viewport);
-            screen.cursor.col = col.min(cols - 1);
+            screen.cursor.col = horizontal_absolute(screen, col, cols);
         }
         MainCsiAction::CursorForwardRelative { count } => {
             screen::ensure_cursor_row_exists(screen, &viewport);
             let cols = row_display_cols(screen, &viewport, screen.cursor.row);
-            screen.cursor.col = (screen.cursor.col + count.max(1) as u32).min(cols - 1);
+            let right = if screen.origin_mode {
+                screen.right_margin.min(cols - 1)
+            } else {
+                cols - 1
+            };
+            screen.cursor.col = (screen.cursor.col + count.max(1) as u32).min(right);
         }
         MainCsiAction::CursorVerticalRelative { count } => {
             let n = count.max(1) as u32;
@@ -873,11 +895,19 @@ fn apply_main_csi(
         }
         MainCsiAction::SetLeftRightMargins { left, right } => {
             let left = left.max(1) as u32 - 1;
-            let right = right.unwrap_or(viewport.cols as u16).max(1) as u32 - 1;
-            screen.left_margin = left.min(viewport.cols.saturating_sub(1));
-            screen.right_margin = right
-                .min(viewport.cols.saturating_sub(1))
-                .max(screen.left_margin);
+            let right = right
+                .filter(|&right| right != 0)
+                .map_or(viewport.cols, u32::from)
+                - 1;
+            if left >= right || right >= viewport.cols {
+                return;
+            }
+            screen.left_margin = left;
+            screen.right_margin = right;
+            (screen.cursor.row, _) = vertical_bounds(screen, &viewport);
+            screen::ensure_cursor_row_exists(screen, &viewport);
+            screen.cursor.col =
+                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
         }
         MainCsiAction::SaveCursor => {
             screen::save_cursor_slot(screen);

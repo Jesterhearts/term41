@@ -308,7 +308,8 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
 
     let cursor = if terminal.active.offset == 0 && terminal.active.cursor_visible {
         if terminal.active.active_display == ActiveDisplay::Status {
-            view::status_line_cursor_col(&terminal.active).map(|col| (terminal_rows, col))
+            view::status_line_cursor_col(&terminal.active)
+                .map(|col| (terminal_rows, col.min(vp_cols.saturating_sub(1))))
         } else {
             Some((
                 if page_view.is_some() {
@@ -316,7 +317,10 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
                 } else {
                     active_cursor_snapshot_row(terminal, rendered_view_top)
                 },
-                terminal.active.cursor.col,
+                terminal.active.cursor.col.min(
+                    crate::parser::current_row_display_cols(&terminal.active, &terminal.viewport)
+                        - 1,
+                ),
             ))
         }
     } else {
@@ -984,6 +988,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0]
         );
+    }
+
+    #[test]
+    fn painted_blank_rows_survive_height_resize() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(5, 4, 10, 16, 8);
+        term.process(b"\x1b[3;1H\x1b[41m   \x1b[0m\x1b[H");
+        let check = |term: &mut Terminal| {
+            let snap = snapshot_terminal(term);
+            assert_eq!(snap.rows.last().unwrap().screen_row, 2);
+            let row = &snap.rows[2];
+            assert_eq!(&row.bg_source[..3], &[crate::ColorSource::Indexed(1); 3]);
+            assert_ne!(row.bg[0], row.bg[3]);
+        };
+        check(&mut term.inner);
+        term.resize(5, 5);
+        check(&mut term.inner);
+    }
+
+    #[test]
+    fn pending_wrap_draws_cursor_in_the_last_column() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(5, 3, 10, 16, 8);
+        term.process(b"12345");
+        assert_eq!(snapshot_terminal(&mut term.inner).cursor, Some((0, 4)));
+        term.process(b"X");
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(snap.cursor, Some((1, 1)));
+        assert_eq!(snap.rows[1].cells[0], "X");
     }
 
     #[test]

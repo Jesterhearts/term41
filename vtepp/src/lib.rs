@@ -527,9 +527,6 @@ impl Parser {
     ) -> RawAction {
         let params = self.snapshot_params();
         let intermediates = self.snapshot_intermediates();
-        if intermediates.as_slice() == b"!" && action == 'p' {
-            self.text_mode = TextMode::Utf8;
-        }
         RawAction::CsiDispatch {
             params,
             intermediates,

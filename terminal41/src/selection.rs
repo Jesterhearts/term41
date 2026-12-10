@@ -397,6 +397,46 @@ mod integration_tests {
     }
 
     #[test]
+    fn terminal_column_request_clears_selection_before_host_acknowledgement() {
+        let mut term = TestTerm::new(132, 24, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(&[b'A'; 132]);
+        term.process(b"BC");
+        let selection = start_rendered_selection(
+            &term.inner.active,
+            &term.inner.viewport,
+            false,
+            0,
+            23,
+            SelectionMode::Char,
+        )
+        .unwrap();
+        let selection = extend_rendered_selection(
+            &selection,
+            &term.inner.active,
+            &term.inner.viewport,
+            false,
+            1,
+            23,
+        );
+        term.set_selection(selection);
+        assert_eq!(
+            selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
+            Some("BC")
+        );
+        let revision = term.selection_revision();
+
+        term.process(b"\x1b[80$|");
+        let (cols, rows) = term.take_pending_host_resize().unwrap();
+        assert_eq!((cols, rows), (80, 24));
+        assert!(term.selection().is_none());
+        assert_eq!(term.selection_revision(), revision + 1);
+        term.resize(cols, rows);
+        assert!(term.selection().is_none());
+        assert_eq!(term.selection_revision(), revision + 1);
+    }
+
+    #[test]
     fn rendered_mouse_selection_uses_retained_active_rows_after_scrollback_recycling() {
         let mut term = TestTerm::new(8, 3, 2, 16, 8);
         for i in 0..8 {

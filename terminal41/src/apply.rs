@@ -138,6 +138,7 @@ pub(crate) fn apply(
         terminal.snapshot.mark_all();
     }
     let was_on_alt_screen = terminal.on_alt_screen;
+    let old_cols = terminal.viewport.cols;
     if !matches!(action, dispatch::TerminalAction::Basic(_)) {
         terminal.active.grapheme_continuation = false;
     }
@@ -203,6 +204,9 @@ pub(crate) fn apply(
         }
     };
     let terminal = access.terminal();
+    if terminal.viewport.cols != old_cols {
+        terminal.clear_selection();
+    }
     if terminal.on_alt_screen != was_on_alt_screen {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
         terminal.selection = None;
