@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use config41::Config;
@@ -355,6 +356,7 @@ impl WindowHost {
             } => {
                 self.command.recent_history_loading = false;
                 if let Some(entries) = entries {
+                    self.command.recent_history_retry = None;
                     self.command.recent_history = Some(super::RecentHistory {
                         cwd,
                         limit,
@@ -362,11 +364,9 @@ impl WindowHost {
                         received_at: Instant::now(),
                     });
                     refresh_command_editor_view(self);
-                } else if let Some(cached) = self.command.recent_history.as_mut()
-                    && cached.cwd == cwd
-                    && cached.limit == limit
-                {
-                    cached.received_at = Instant::now();
+                } else {
+                    self.command.recent_history_retry =
+                        Some((cwd, limit, Instant::now() + Duration::from_secs(1)));
                 }
             }
             WindowMessage::AllHistoryLoaded(generation, entries) => {

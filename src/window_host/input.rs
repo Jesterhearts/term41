@@ -707,6 +707,11 @@ fn handle_command_editor_input(
     let history_cwd = context.current_dir.clone();
     let history_entries =
         command_editor_history_entries(host, tab_id, &config, history_cwd.as_deref());
+    if matches!(key, Key::Named(NamedKey::Tab)) {
+        host.command
+            .path_completions
+            .retry_exhausted_request(tab_id);
+    }
     let mut write_error = None;
     let (handled, view, submitted_command) = {
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -2418,6 +2423,12 @@ mod tests {
         host.input.active_tab = Some(first);
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         super::super::events::select_input_tab(&mut host, second);
+        host.input.endpoints[&second]
+            .terminal
+            .lock()
+            .update_search(SearchAction::Open);
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         handle_modifiers_changed(&mut host, ModifiersState::empty());
         for id in [first, second] {
             host.input

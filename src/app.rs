@@ -390,6 +390,7 @@ impl AppHost {
                 history_writer: self.history_writer.clone(),
                 recent_history: None,
                 recent_history_loading: false,
+                recent_history_retry: None,
             },
             render: RenderRuntime {
                 input_state: input_state.clone(),

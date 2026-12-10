@@ -355,6 +355,8 @@ pub(crate) struct PathCompletions {
     retry_at: Option<Instant>,
 }
 
+const MAX_PATH_SCAN_FAILURES: u8 = 6;
+
 impl PathCompletions {
     fn update(
         &mut self,
@@ -388,6 +390,17 @@ impl PathCompletions {
         )
     }
 
+    pub(crate) fn retry_exhausted_request(
+        &mut self,
+        id: TabId,
+    ) {
+        if self.retries == MAX_PATH_SCAN_FAILURES
+            && self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
+        {
+            self.retries = 0;
+        }
+    }
+
     fn start(
         &mut self,
         scan: impl FnOnce(PathCompletionRequest) -> PathCompletionResult + Send + 'static,
@@ -398,6 +411,7 @@ impl PathCompletions {
         };
         if self.loading
             || self.result.is_some()
+            || self.retries == MAX_PATH_SCAN_FAILURES
             || self.retry_at.is_some_and(|at| at > Instant::now())
         {
             return Ok(());
@@ -430,9 +444,65 @@ impl PathCompletions {
 
     fn defer_retry(&mut self) {
         let delay = Duration::from_millis(100 << self.retries);
-        self.retry_at = Some(Instant::now() + delay);
-        self.retries = (self.retries + 1).min(6);
+        self.retries += 1;
+        self.retry_at = (self.retries < MAX_PATH_SCAN_FAILURES).then(|| Instant::now() + delay);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_path_scan_can_recover_without_changing_the_request() {
+    use commands41::CommandEditor;
+    use commands41::EditorInput;
+    use commands41::apply_input;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("missing");
+    let settings = EditorSettings {
+        current_dir: Some(directory.clone()),
+        ..Default::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat ./f".into()),
+        &settings,
+    );
+    let request = editor.path_completion_request(&settings).unwrap();
+    let id = TabId(1);
+    let mut paths = PathCompletions::default();
+    paths.update(id, Some(request.clone()));
+    let generation = paths.generation;
+    for _ in 0..MAX_PATH_SCAN_FAILURES {
+        let result = request.clone().scan();
+        assert!(result.scan_failed());
+        paths.finish(id, generation, result);
+    }
+    assert!(paths.retry_at.is_none());
+    paths
+        .start(|_| panic!("automatic retries are exhausted"), |_, _, _| {})
+        .unwrap();
+    assert!(!paths.loading);
+
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("file"), b"").unwrap();
+    paths.retry_exhausted_request(id);
+    let (send, receive) = std::sync::mpsc::channel();
+    paths
+        .start(
+            PathCompletionRequest::scan,
+            move |id, generation, result| {
+                send.send((id, generation, result)).unwrap();
+            },
+        )
+        .unwrap();
+    let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!result.scan_failed());
+    paths.finish(id, generation, result);
+    assert!(matches!(
+        paths.source(id),
+        PathCompletionSource::Background(Some(_))
+    ));
 }
 
 fn start_path_completion(host: &mut WindowHost) {

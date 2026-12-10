@@ -284,7 +284,15 @@ fn persistent_history_entries(
         .as_ref()
         .filter(|recent| recent.cwd == current_dir && recent.limit == limit);
     let entries = cached.map_or_else(Vec::new, |recent| recent.entries.clone());
+    let retry_delayed =
+        host.command
+            .recent_history_retry
+            .as_ref()
+            .is_some_and(|(cwd, failed_limit, retry_at)| {
+                cwd == current_dir && *failed_limit == limit && *retry_at > Instant::now()
+            });
     if !host.command.recent_history_loading
+        && !retry_delayed
         && cached.is_none_or(|recent| recent.received_at.elapsed() >= Duration::from_secs(1))
     {
         let cwd = current_dir.to_owned();

@@ -66,6 +66,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             history_writer: Default::default(),
             recent_history: None,
             recent_history_loading: false,
+            recent_history_retry: None,
         },
         render: RenderRuntime {
             input_state: Default::default(),
@@ -186,6 +187,54 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
 }
 
+#[test]
+fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
+    let (mut host, _) = headless_host();
+    let cwd = std::path::PathBuf::from("directory");
+    let limit = 10;
+    host.handle_message(WindowMessage::RecentHistoryLoaded {
+        cwd: cwd.clone(),
+        limit,
+        entries: None,
+    })
+    .unwrap();
+    assert!(host.command.recent_history.is_none());
+    let (failed_cwd, failed_limit, retry_at) = host.command.recent_history_retry.as_ref().unwrap();
+    assert_eq!((failed_cwd, *failed_limit), (&cwd, limit));
+    assert!(*retry_at > std::time::Instant::now());
+
+    for entries in [
+        Some(vec![commands41::HistoryEntry::external("retained")]),
+        None,
+    ] {
+        host.handle_message(WindowMessage::RecentHistoryLoaded {
+            cwd: cwd.clone(),
+            limit,
+            entries,
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        host.command.recent_history.as_ref().unwrap().entries[0].command,
+        "retained"
+    );
+    host.handle_message(WindowMessage::RecentHistoryLoaded {
+        cwd,
+        limit,
+        entries: Some(Vec::new()),
+    })
+    .unwrap();
+    assert!(
+        host.command
+            .recent_history
+            .as_ref()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(host.command.recent_history_retry.is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
@@ -261,6 +310,70 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
         read_pty_until(&mut reader, b"|", timeout),
         b"\x1b[<35;2;23M\x1b[<0;2;23M\x1b[<0;2;23m|"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.clipboard = clip41::Clipboard::in_memory();
+    term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    let (endpoint, _pty, mut reader) =
+        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    {
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = 1;
+    }
+    host.mouse.pos = (12.0, 40.0);
+
+    let start_paste = |host: &mut WindowHost| {
+        request_local_paste(
+            host,
+            tab,
+            ClipboardKind::Clipboard,
+            LocalPasteDestination::Terminal,
+        )
+    };
+    for press_before_paste in [true, false] {
+        if !press_before_paste {
+            start_paste(&mut host);
+        }
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        if press_before_paste {
+            start_paste(&mut host);
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        }
+        expire_local_pastes(&mut host, Instant::now() + Duration::from_secs(2));
+        if !press_before_paste {
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        }
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        let bytes = read_pty_until(&mut reader, b"|", timeout);
+        if press_before_paste {
+            assert!(bytes.starts_with(b"\x1b[<0;"));
+            assert!(bytes.ends_with(b"m|"));
+            assert_eq!(bytes.iter().filter(|&&byte| byte == 0x1b).count(), 2);
+        } else {
+            assert_eq!(bytes, b"|");
+        }
+    }
 }
 
 #[cfg(unix)]

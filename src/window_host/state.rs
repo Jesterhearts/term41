@@ -492,6 +492,7 @@ pub(crate) struct CommandRuntime {
     pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     pub(crate) recent_history: Option<RecentHistory>,
     pub(crate) recent_history_loading: bool,
+    pub(crate) recent_history_retry: Option<(PathBuf, usize, Instant)>,
 }
 
 pub(crate) struct RecentHistory {
