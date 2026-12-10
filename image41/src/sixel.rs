@@ -226,7 +226,14 @@ fn process_data(
             row.cursor = end;
             Some(consumed)
         }
-        b'"' => Some(1 + process_raster(extent, height, &string[1..], max_bytes)?),
+        b'"' => {
+            let allocated_bands = if extent.band == 0 {
+                rows.len()
+            } else {
+                extent.band + 1
+            };
+            Some(1 + process_raster(extent, allocated_bands * 6, &string[1..], max_bytes)?)
+        }
         b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
         b'$' => {
             if let Some(row) = rows.get_mut(extent.band) {
@@ -414,6 +421,19 @@ const fn default_palette() -> [Srgba<u8>; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_unpainted_background_fits_the_declared_byte_budget() {
+        let raster = b"\"1;1;8;1";
+        let background = Srgb::new(5, 10, 15);
+        let decode =
+            |limit| parse_sixel_with_background(default_sixel_params(), raster, limit, background);
+        let exact = decode(32).unwrap();
+        let roomy = decode(192).unwrap();
+        assert_eq!((exact.width, exact.height), (8, 1));
+        assert_eq!(exact.frames[0].pixels, roomy.frames[0].pixels);
+        assert!(decode(31).is_none());
+    }
 
     #[test]
     fn register_zero_does_not_recolor_unpainted_pixels() {

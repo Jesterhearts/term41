@@ -134,7 +134,7 @@ pub(crate) fn rasterize_glyph(
     else {
         return empty_glyph();
     };
-    rasterize_outline(&outline, scale, font_system.supersample)
+    rasterize_outline(&outline, scale, font_system.supersample, STEM_DARKEN_SS_PX)
 }
 
 fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
@@ -285,6 +285,7 @@ fn rasterize_outline(
     outline: &Outline,
     scale: f32,
     supersample: u32,
+    darkening: f32,
 ) -> RasterizedGlyph {
     // 1x bounds -- these define the output size and bearing so the glyph
     // lands at the same position it would without supersampling.
@@ -311,7 +312,7 @@ fn rasterize_outline(
             let y = y_max * ss as f32 - point.position.y * ss_scale + OUTLINE_INSET_SS_PX;
             (x, y, point.on_curve)
         });
-        append_contour(&mut builder, points, STEM_DARKEN_SS_PX);
+        append_contour(&mut builder, points, darkening);
     }
     let path = builder.finish();
     let mut dt = DrawTarget::new(ss_w, ss_h);
@@ -436,8 +437,10 @@ fn embolden_contour(
 
             let len1 = (e1x * e1x + e1y * e1y).sqrt().max(1e-6);
             let len2 = (e2x * e2x + e2y * e2y).sqrt().max(1e-6);
-            let (n1x, n1y) = (-e1y / len1, e1x / len1);
-            let (n2x, n2y) = (-e2y / len2, e2x / len2);
+            // The rasterizer flips the Y axis before constructing the path.
+            // This puts the unfilled side on the right of each outline edge.
+            let (n1x, n1y) = (e1y / len1, -e1x / len1);
+            let (n2x, n2y) = (e2y / len2, -e2x / len2);
 
             let (ax, ay) = (n1x + n2x, n1y + n2y);
             let alen = (ax * ax + ay * ay).sqrt().max(1e-6);
@@ -459,15 +462,15 @@ fn embolden_contour(
 fn emboldening_grows_outer_outline_and_shrinks_hole() {
     let mut outer = [
         (0., 0., true),
-        (0., 10., true),
-        (10., 10., true),
         (10., 0., true),
+        (10., 10., true),
+        (0., 10., true),
     ];
     let mut hole = [
         (3., 3., true),
-        (7., 3., true),
-        (7., 7., true),
         (3., 7., true),
+        (7., 7., true),
+        (7., 3., true),
     ];
     embolden_contour(&mut outer, 0.4);
     embolden_contour(&mut hole, 0.4);
@@ -475,6 +478,26 @@ fn emboldening_grows_outer_outline_and_shrinks_hole() {
     assert!(outer[2].0 > 10. && outer[2].1 > 10.);
     assert!(hole[0].0 > 3. && hole[0].1 > 3.);
     assert!(hole[2].0 < 7. && hole[2].1 < 7.);
+}
+
+#[cfg(test)]
+#[test]
+fn truetype_rasterization_darkens_a_glyph_with_a_hole() {
+    let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
+    let loca = font.loca(None).unwrap();
+    let glyf = font.glyf().unwrap();
+    let id = GlyphId::new(crate::charmap::charmap_lookup(&font, 'O'));
+    let outline =
+        collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
+    let scale = 19.0 / f32::from(font.head().unwrap().units_per_em());
+    let ink = |amount| {
+        rasterize_outline(&outline, scale, 4, amount)
+            .bitmap
+            .into_iter()
+            .map(u64::from)
+            .sum::<u64>()
+    };
+    assert!(ink(STEM_DARKEN_SS_PX) > ink(0.0));
 }
 
 pub(crate) fn append_contour(

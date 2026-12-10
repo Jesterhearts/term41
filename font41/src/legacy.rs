@@ -872,20 +872,20 @@ fn draw_shade_pattern(
         }
         // Diagonal hatching fills.
         0x1FB98 => {
-            // UL-to-LR stripes: perpendicular coordinate is (x + y).
+            // UL-to-LR stripes: perpendicular coordinate is (x - y).
             for py in 0..h {
                 for px in 0..w {
-                    if ((px / ss) + (py / ss)) % 4 < 2 {
+                    if ((px / ss) as isize - (py / ss) as isize).rem_euclid(4) < 2 {
                         alpha[py * w + px] = 0xFF;
                     }
                 }
             }
         }
         0x1FB99 => {
-            // UR-to-LL stripes: perpendicular coordinate is (x - y).
+            // UR-to-LL stripes: perpendicular coordinate is (x + y).
             for py in 0..h {
                 for px in 0..w {
-                    if ((px / ss) as isize - (py / ss) as isize).rem_euclid(4) < 2 {
+                    if ((px / ss) + (py / ss)) % 4 < 2 {
                         alpha[py * w + px] = 0xFF;
                     }
                 }
