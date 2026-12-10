@@ -18,6 +18,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_prompt_seen=0
   __term41_command_running=0
   __term41_in_prompt=0
+  __term41_empty=
   __term41_last_histcmd=${HISTCMD:-0}
 
   __term41_emit_osc133() {
@@ -82,7 +83,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_prompt_command_end() {
     local __term41_status=$?
     if [ -n "${__term41_original_status+x}" ]; then
-      __term41_prompt_command "$__term41_original_status"
+      __term41_prompt_command "$__term41_original_status" || :
       unset __term41_original_status
     fi
     # Prompt frameworks rebuild PS1 in PROMPT_COMMAND, so attach markers last.
@@ -1316,6 +1317,8 @@ __term41_precmd
     fn bash_scalar_prompt_command_preserves_pipeline_status() {
         let script = format!(
             r#"
+            set -u
+            PS1='prompt> '
             PROMPT_COMMAND='printf "status=%s pipeline=%s\n" "$?" "${{PIPESTATUS[*]}}"'
             {BASH_HOOK}
             false | true
