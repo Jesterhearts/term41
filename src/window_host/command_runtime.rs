@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use commands41::CommandLineView;
 use commands41::EditorSettings;
@@ -350,6 +351,8 @@ pub(crate) struct PathCompletions {
     generation: u64,
     loading: bool,
     result: Option<Arc<PathCompletionResult>>,
+    retries: u8,
+    retry_at: Option<Instant>,
 }
 
 impl PathCompletions {
@@ -369,6 +372,8 @@ impl PathCompletions {
         self.generation = self.generation.wrapping_add(1);
         self.desired = None;
         self.result = None;
+        self.retries = 0;
+        self.retry_at = None;
     }
 
     pub(crate) fn source(
@@ -391,13 +396,17 @@ impl PathCompletions {
         let Some((id, request)) = &self.desired else {
             return Ok(());
         };
-        if self.loading || self.result.is_some() {
+        if self.loading
+            || self.result.is_some()
+            || self.retry_at.is_some_and(|at| at > Instant::now())
+        {
             return Ok(());
         }
         let (id, generation, request) = (*id, self.generation, request.clone());
         thread::Builder::new()
             .name("path-completion".into())
             .spawn(move || deliver(id, generation, scan(request)))?;
+        self.retry_at = None;
         self.loading = true;
         Ok(())
     }
@@ -411,8 +420,18 @@ impl PathCompletions {
         self.loading = false;
         if self.generation == generation && self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
         {
-            self.result = Some(Arc::new(result));
+            if result.scan_failed() {
+                self.defer_retry();
+            } else {
+                self.result = Some(Arc::new(result));
+            }
         }
+    }
+
+    fn defer_retry(&mut self) {
+        let delay = Duration::from_millis(100 << self.retries);
+        self.retry_at = Some(Instant::now() + delay);
+        self.retries = (self.retries + 1).min(6);
     }
 }
 
@@ -429,7 +448,20 @@ fn start_path_completion(host: &mut WindowHost) {
         },
     ) {
         warn!("could not start path completion: {error}");
+        host.command.path_completions.defer_retry();
     }
+}
+
+pub(crate) fn tick_path_completion(host: &mut WindowHost) -> Option<Instant> {
+    if host
+        .command
+        .path_completions
+        .retry_at
+        .is_some_and(|at| at <= Instant::now())
+    {
+        start_path_completion(host);
+    }
+    host.command.path_completions.retry_at
 }
 
 pub(crate) fn finish_path_completion(

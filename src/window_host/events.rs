@@ -155,6 +155,7 @@ impl WindowHost {
         request_due_startup_redraw(&mut self.startup, self.window.as_ref());
         run_selection_autoscroll(self);
         let clipboard_deadline = super::expire_local_pastes(self, Instant::now());
+        let path_completion_deadline = super::command_runtime::tick_path_completion(self);
         if self
             .modals
             .toast_deadline
@@ -169,6 +170,7 @@ impl WindowHost {
             .chain(self.mouse.selection_autoscroll_next)
             .chain(self.modals.toast_deadline)
             .chain(clipboard_deadline)
+            .chain(path_completion_deadline)
             .min()
     }
 
@@ -303,12 +305,12 @@ impl WindowHost {
                 start_terminal,
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
-                if self.input.new_tab_input.is_some()
-                    && self.keyboard.ime_owner == Some(ImeOwner::PendingTab)
-                {
-                    self.keyboard.ime_owner = Some(ImeOwner::Tab(tab_id));
-                }
+                let composing_for_new_tab = self.input.new_tab_input.is_some()
+                    && self.keyboard.ime_owner == Some(ImeOwner::PendingTab);
                 let input = self.finish_tab_change(Some(tab_id));
+                if composing_for_new_tab {
+                    self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
+                }
                 sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
                     send(&mut self.render, RenderEvent::CloseTab(tab_id));
@@ -352,13 +354,20 @@ impl WindowHost {
                 entries,
             } => {
                 self.command.recent_history_loading = false;
-                self.command.recent_history = Some(super::RecentHistory {
-                    cwd,
-                    limit,
-                    entries,
-                    received_at: Instant::now(),
-                });
-                refresh_command_editor_view(self);
+                if let Some(entries) = entries {
+                    self.command.recent_history = Some(super::RecentHistory {
+                        cwd,
+                        limit,
+                        entries,
+                        received_at: Instant::now(),
+                    });
+                    refresh_command_editor_view(self);
+                } else if let Some(cached) = self.command.recent_history.as_mut()
+                    && cached.cwd == cwd
+                    && cached.limit == limit
+                {
+                    cached.received_at = Instant::now();
+                }
             }
             WindowMessage::AllHistoryLoaded(generation, entries) => {
                 super::show_history_deletion(self, generation, entries);
@@ -439,6 +448,7 @@ impl WindowHost {
         tab_id: TabId,
     ) -> Option<super::InputEndpoint> {
         super::input::release_tab_keys(self, tab_id);
+        super::mouse::release_tab_mouse_buttons(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
@@ -526,7 +536,7 @@ impl WindowHost {
         {
             let owner = self.keyboard.ime_owner.take();
             self.keyboard.ime_preedit_active = false;
-            if !matches!(owner, Some(ImeOwner::Tab(_) | ImeOwner::Canceled)) {
+            if !matches!(owner, Some(ImeOwner::Tab(..) | ImeOwner::Canceled)) {
                 input.push(NewTabEvent::ImeCommit(text));
             }
             update_preedit(self, None);
@@ -665,7 +675,7 @@ impl WindowHost {
             }
 
             WindowEvent::ModifiersChanged(mods) => {
-                handle_modifiers_changed(&mut self.input, &mut self.keyboard, mods.state());
+                handle_modifiers_changed(self, mods.state());
                 return;
             }
 
@@ -714,23 +724,24 @@ impl WindowHost {
                     return;
                 }
                 Ime::Preedit(text, cursor) => {
+                    let recipient = super::input::active_ime_owner(self);
                     if !text.is_empty() && !self.keyboard.ime_preedit_active {
-                        self.keyboard.ime_owner = Some(match self.input.active_tab {
-                            Some(tab_id) => ImeOwner::Tab(tab_id),
-                            None if self.input.new_tab_input.is_some() => ImeOwner::PendingTab,
-                            None => ImeOwner::Canceled,
-                        });
+                        self.keyboard.ime_owner = Some(recipient);
                     }
                     self.keyboard.ime_preedit_active = !text.is_empty();
                     let preedit = (!text.is_empty()
-                        && self.keyboard.ime_owner == self.input.active_tab.map(ImeOwner::Tab))
+                        && matches!(recipient, ImeOwner::Tab(..))
+                        && self.keyboard.ime_owner == Some(recipient))
                     .then_some(PreeditState { text, cursor });
                     update_preedit(self, preedit);
                     return;
                 }
                 Ime::Commit(text) => {
                     let owner = self.keyboard.ime_owner.take();
-                    if owner.is_none() || owner == self.input.active_tab.map(ImeOwner::Tab) {
+                    let recipient = super::input::active_ime_owner(self);
+                    if owner.is_none()
+                        || (matches!(recipient, ImeOwner::Tab(..)) && owner == Some(recipient))
+                    {
                         handle_ime_commit(self, &text);
                     }
                     self.keyboard.ime_preedit_active = false;
@@ -802,8 +813,7 @@ fn set_input_tab(
     host.input.active_tab = tab_id;
     if previous != tab_id {
         if host.keyboard.ime_owner.is_some() {
-            if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab(_)))
-                && host.keyboard.ime_owner != tab_id.map(ImeOwner::Tab)
+            if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab(owner, _)) if Some(owner) != tab_id)
             {
                 host.keyboard.ime_owner = Some(ImeOwner::Canceled);
             }

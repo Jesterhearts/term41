@@ -188,6 +188,83 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
 
 #[cfg(unix)]
 #[test]
+fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
+    use std::time::Duration;
+
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let (endpoint, _pty, mut reader) = test_pty(
+        tab,
+        TestTerm::new_80x24().inner,
+        "stty raw -echo; printf ready; exec cat",
+    );
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+
+    open_command_palette(&mut host);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
+    close_command_palette(&host.input, &mut host.render, &host.startup, None);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh|".into())), false);
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"fresh|");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+    term.update_search(view::SearchAction::Open);
+    let (endpoint, _pty, mut reader) =
+        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    {
+        let mut state = host.render.input_state.lock();
+        state.tab_order = vec![tab];
+        state.tab_count = 1;
+        state.cell_width = 8;
+        state.cell_height = 16;
+    }
+    host.metrics.window_size = (640, 408);
+
+    handle_cursor_moved(&mut host, 12.0, 400.0, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+    host.input
+        .endpoints
+        .get_mut(&tab)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+
+    handle_cursor_moved(&mut host, 12.0, 384.0, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    let mut endpoint = host.take_input_endpoint(tab).unwrap();
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    endpoint.writer.write(b"|").unwrap();
+    assert_eq!(
+        read_pty_until(&mut reader, b"|", timeout),
+        b"\x1b[<35;2;23M\x1b[<0;2;23M\x1b[<0;2;23m|"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     use std::time::Duration;
 
@@ -246,7 +323,10 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
         b"queued"
     );
     assert!(host.keyboard.ime_preedit_active);
-    assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Tab(new)));
+    assert_eq!(
+        host.keyboard.ime_owner,
+        Some(ImeOwner::Tab(new, LocalKeyOwner::Terminal(new)))
+    );
     super::events::select_input_tab(&mut host, original);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("next".into())), false);
     for (id, reader) in [(original, &mut original_reader), (new, &mut new_reader)] {

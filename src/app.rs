@@ -484,6 +484,29 @@ impl AppHost {
             self.exit_status = ExitCode::FAILURE;
         }
     }
+
+    fn renderer_stopped(
+        &mut self,
+        address: WindowAddress,
+        result: Result<(), &'static str>,
+    ) {
+        if !self.running_renderers.remove(&address) {
+            return;
+        }
+        if let Err(error) = result {
+            warn!("window renderer stopped: {error}");
+            self.exit_status = ExitCode::FAILURE;
+        }
+        // A native ID can be reused while a destroyed window's renderer
+        // is still finishing. Only close the host for this address.
+        if self
+            .windows
+            .get(&address.id)
+            .is_some_and(|host| host.render.event_proxy.address == address)
+        {
+            self.close_window(address.id, Ok(()));
+        }
+    }
 }
 
 fn show_pending_toast<'a>(
@@ -632,18 +655,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
             }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
-                if !self.running_renderers.remove(&address) {
-                    return;
-                }
-                // A native ID can be reused while a destroyed window's renderer
-                // is still finishing. Only close the host for this address.
-                if self
-                    .windows
-                    .get(&address.id)
-                    .is_some_and(|host| host.render.event_proxy.address == address)
-                {
-                    self.close_window(address.id, result);
-                }
+                self.renderer_stopped(address, result);
             }
             AppEvent::Window(address, message) => {
                 let id = address.id;
@@ -779,6 +791,33 @@ impl ApplicationHandler<AppEvent> for AppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_destroyed_windows_renderer_can_fail_without_closing_its_replacement() {
+        let (send, _) = mpsc::channel();
+        let mut app = AppHost::new(
+            WindowEventSender::Headless(send),
+            None,
+            None,
+            Instant::now(),
+        );
+        let id = WindowId::dummy();
+        let old = WindowAddress { id, generation: 0 };
+        let replacement = WindowAddress { id, generation: 1 };
+        let mut host = crate::window_host::headless_host().0;
+        app.running_renderers.insert(old);
+        app.windows
+            .insert(id, crate::window_host::headless_host().0);
+        app.close_window(id, Ok(()));
+        host.render.event_proxy.address = replacement;
+        app.running_renderers.insert(replacement);
+        app.windows.insert(id, host);
+
+        app.renderer_stopped(old, Err("renderer failed"));
+        assert_eq!(app.exit_status, ExitCode::FAILURE);
+        assert!(app.windows[&id].render.event_proxy.address == replacement);
+        assert!(app.running_renderers.contains(&replacement));
+    }
 
     #[test]
     fn pending_recording_warning_waits_for_the_current_toast() {

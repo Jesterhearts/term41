@@ -881,7 +881,12 @@ pub(crate) fn expire_local_pastes(
         let deadline = pending.requested_at + LOCAL_PASTE_TIMEOUT;
         if now >= deadline {
             let pending = endpoint.pending_local_paste.take().unwrap();
-            canceled_input |= cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
+            canceled_input |= cancel_pending_paste(
+                endpoint,
+                &pending,
+                (&mut host.keyboard, &mut host.mouse),
+                tab_id,
+            );
             active_timed_out |= host.input.active_tab == Some(tab_id);
         } else {
             next_deadline =
@@ -897,13 +902,13 @@ pub(crate) fn expire_local_pastes(
 fn cancel_pending_paste(
     endpoint: &mut InputEndpoint,
     pending: &PendingLocalPaste,
-    keyboard: &mut KeyboardRuntime,
+    devices: (&mut KeyboardRuntime, &mut super::MouseRuntime),
     tab_id: TabId,
 ) -> bool {
     // The queued input may submit a command that depended on the pasted text.
     match pending.destination {
         LocalPasteDestination::Terminal => {
-            settle_deferred_keys(keyboard, tab_id, false);
+            settle_deferred_input(devices, tab_id, false);
             endpoint.writer.cancel_deferred_write()
         }
         LocalPasteDestination::Editor => !pending.editor_actions.is_empty(),
@@ -914,8 +919,8 @@ fn cancel_pending_paste(
     }
 }
 
-fn settle_deferred_keys(
-    keyboard: &mut KeyboardRuntime,
+fn settle_deferred_input(
+    (keyboard, mouse): (&mut KeyboardRuntime, &mut super::MouseRuntime),
     tab_id: TabId,
     committed: bool,
 ) {
@@ -924,6 +929,24 @@ fn settle_deferred_keys(
             return true;
         }
         key.deferred = false;
+        committed
+    });
+    for owner in &mut keyboard.dec_modifier_owners {
+        if let Some(press) = owner
+            && press.tab_id == tab_id
+            && press.deferred
+        {
+            press.deferred = false;
+            if !committed {
+                *owner = None;
+            }
+        }
+    }
+    mouse.reported_presses.retain(|_, press| {
+        if press.tab != tab_id || !press.deferred {
+            return true;
+        }
+        press.deferred = false;
         committed
     });
 }
@@ -972,7 +995,12 @@ pub(crate) fn finish_local_paste(
     if target.destination != LocalPasteDestination::Search
         && endpoint.route.exited.load(Ordering::Acquire)
     {
-        if cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id) {
+        if cancel_pending_paste(
+            endpoint,
+            &pending,
+            (&mut host.keyboard, &mut host.mouse),
+            tab_id,
+        ) {
             show_paste_cancellation(
                 host,
                 "Paste canceled because the child process exited",
@@ -982,7 +1010,12 @@ pub(crate) fn finish_local_paste(
         return;
     }
     if host.input.active_tab != Some(tab_id) {
-        let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
+        let canceled = cancel_pending_paste(
+            endpoint,
+            &pending,
+            (&mut host.keyboard, &mut host.mouse),
+            tab_id,
+        );
         show_paste_cancellation(
             host,
             "Paste canceled because the tab is no longer active",
@@ -991,12 +1024,22 @@ pub(crate) fn finish_local_paste(
         return;
     }
     if requested_at.elapsed() >= LOCAL_PASTE_TIMEOUT {
-        let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
+        let canceled = cancel_pending_paste(
+            endpoint,
+            &pending,
+            (&mut host.keyboard, &mut host.mouse),
+            tab_id,
+        );
         show_paste_cancellation(host, "Clipboard paste request expired", canceled);
         return;
     }
     let Some(text) = text.filter(|text| !text.is_empty()) else {
-        let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
+        let canceled = cancel_pending_paste(
+            endpoint,
+            &pending,
+            (&mut host.keyboard, &mut host.mouse),
+            tab_id,
+        );
         show_paste_cancellation(host, "Clipboard paste returned no text", canceled);
         return;
     };
@@ -1028,8 +1071,12 @@ pub(crate) fn finish_local_paste(
                 let mut terminal = endpoint.terminal.lock();
                 if local_paste_target(&terminal, target.destination) != target {
                     drop(terminal);
-                    let canceled =
-                        cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
+                    let canceled = cancel_pending_paste(
+                        endpoint,
+                        &pending,
+                        (&mut host.keyboard, &mut host.mouse),
+                        tab_id,
+                    );
                     show_paste_cancellation(
                         host,
                         "Paste canceled because the terminal state changed",
@@ -1047,16 +1094,21 @@ pub(crate) fn finish_local_paste(
                 .host_bytes
             };
             if bytes.is_empty() {
-                let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
+                let canceled = cancel_pending_paste(
+                    endpoint,
+                    &pending,
+                    (&mut host.keyboard, &mut host.mouse),
+                    tab_id,
+                );
                 show_paste_cancellation(host, "Clipboard paste contained no usable text", canceled);
             } else if endpoint.writer.finish_deferred_write(&bytes).is_err() {
-                settle_deferred_keys(&mut host.keyboard, tab_id, false);
+                settle_deferred_input((&mut host.keyboard, &mut host.mouse), tab_id, false);
                 show_toast(
                     host,
                     "Could not paste: terminal input is full or closed; queued input canceled",
                 );
             } else {
-                settle_deferred_keys(&mut host.keyboard, tab_id, true);
+                settle_deferred_input((&mut host.keyboard, &mut host.mouse), tab_id, true);
                 super::suspend_shell_editing(endpoint);
                 reset_viewport_and_invalidate(&mut endpoint.terminal.lock());
                 unpark_thread_if_started(&endpoint.terminal_thread);
@@ -1553,10 +1605,7 @@ fn handle_key_press(
     let Some(target) = host.input.endpoints.get_mut(&active_tab_id) else {
         return;
     };
-    let deferred = target
-        .pending_local_paste
-        .as_ref()
-        .is_some_and(|pending| pending.destination == LocalPasteDestination::Terminal);
+    let deferred = super::terminal_paste_pending(target);
 
     if let Some(selector) = dec_udk_selector(&key, host.keyboard.modifiers) {
         let bytes = { target.terminal.lock().user_defined_key(selector) };
@@ -1963,10 +2012,18 @@ fn kitty_event_modifiers(
 }
 
 pub(crate) fn handle_modifiers_changed(
-    input: &mut InputRuntime,
-    keyboard: &mut KeyboardRuntime,
+    host: &mut WindowHost,
     mods: ModifiersState,
 ) {
+    let new_press_tab = match active_ime_owner(host) {
+        super::ImeOwner::Tab(tab, super::LocalKeyOwner::Terminal(_))
+            if host.input.new_tab_input.is_none() =>
+        {
+            Some(tab)
+        }
+        _ => None,
+    };
+    let (input, keyboard) = (&mut host.input, &mut host.keyboard);
     let old = keyboard.modifiers;
     keyboard.modifiers = mods;
 
@@ -1979,13 +2036,18 @@ pub(crate) fn handle_modifiers_changed(
         }
         let pressed = mods.contains(flag);
         if pressed {
-            if let Some(tab) = input.active_tab
-                && write_dec_modifier_report(input, tab, key, true)
-            {
-                *owner = Some(tab);
+            if let Some(tab_id) = new_press_tab {
+                let deferred = input
+                    .endpoints
+                    .get(&tab_id)
+                    .is_some_and(super::terminal_paste_pending);
+                let press = super::ModifierPress { tab_id, deferred };
+                if write_dec_modifier_report(input, press, key, true) {
+                    *owner = Some(press);
+                }
             }
-        } else if let Some(tab) = owner.take() {
-            write_dec_modifier_report(input, tab, key, false);
+        } else if let Some(press) = owner.take() {
+            write_dec_modifier_report(input, press, key, false);
         }
     }
 }
@@ -2001,17 +2063,19 @@ const DEC_MODIFIERS: [(terminal41::DecModifierKey, ModifiersState); 3] = [
 
 fn write_dec_modifier_report(
     input: &mut InputRuntime,
-    tab: TabId,
+    press: super::ModifierPress,
     key: terminal41::DecModifierKey,
     pressed: bool,
 ) -> bool {
-    let Some(target) = input.endpoints.get_mut(&tab) else {
+    let Some(target) = input.endpoints.get_mut(&press.tab_id) else {
         return false;
     };
     let bytes = target.terminal.lock().dec_modifier_key_report(key, pressed);
     if let Some(bytes) = bytes {
-        write_host_bytes(target, bytes, false);
-        return true;
+        if pressed || press.deferred {
+            return target.writer.write(&bytes).is_ok();
+        }
+        return target.writer.write_reply(&bytes).is_ok();
     }
     false
 }
@@ -2044,9 +2108,11 @@ pub(crate) fn release_tab_keys(
         .into_iter()
         .zip(&mut host.keyboard.dec_modifier_owners)
     {
-        if *owner == Some(tab) {
+        if let Some(press) = *owner
+            && press.tab_id == tab
+        {
             *owner = None;
-            write_dec_modifier_report(&mut host.input, tab, key, false);
+            write_dec_modifier_report(&mut host.input, press, key, false);
         }
     }
 }
@@ -2111,7 +2177,7 @@ fn route_local_input(
     let owner = super::modal_input_owner(host);
     if source == InputSource::Keyboard
         && host.keyboard.ime_preedit_active
-        && host.keyboard.ime_owner == host.input.active_tab.map(super::ImeOwner::Tab)
+        && host.keyboard.ime_owner == Some(active_ime_owner(host))
         && matches!(key, Key::Character(_))
         && !matches!(
             owner,
@@ -2186,6 +2252,37 @@ fn route_local_input(
             None
         }
     }
+}
+
+pub(crate) fn active_ime_owner(host: &WindowHost) -> super::ImeOwner {
+    use super::ImeOwner;
+    use super::LocalKeyOwner;
+    let Some(tab) = host.input.active_tab else {
+        return if host.input.new_tab_input.is_some() {
+            ImeOwner::PendingTab
+        } else {
+            ImeOwner::Canceled
+        };
+    };
+    let owner = if let Some(modal) = super::modal_input_owner(host) {
+        LocalKeyOwner::Modal(modal)
+    } else if let Some(endpoint) = host.input.endpoints.get(&tab) {
+        let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
+        let terminal = endpoint.terminal.lock();
+        if search_active(&terminal.search) {
+            LocalKeyOwner::Find(tab)
+        } else if editor_enabled
+            && super::shell_editing_active(endpoint)
+            && command_editor_input_context(&terminal).is_some()
+        {
+            LocalKeyOwner::Editor(tab)
+        } else {
+            LocalKeyOwner::Terminal(tab)
+        }
+    } else {
+        return ImeOwner::Canceled;
+    };
+    ImeOwner::Tab(tab, owner)
 }
 
 fn remove_last_grapheme(query: &mut String) {
@@ -2319,9 +2416,9 @@ mod tests {
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
         host.input.active_tab = Some(first);
-        handle_modifiers_changed(&mut host.input, &mut host.keyboard, ModifiersState::CONTROL);
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         super::super::events::select_input_tab(&mut host, second);
-        handle_modifiers_changed(&mut host.input, &mut host.keyboard, ModifiersState::empty());
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
         for id in [first, second] {
             host.input
                 .endpoints

@@ -179,6 +179,11 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
+    if search_bar_tab_at_pointer(host).is_some() {
+        host.mouse.last_motion_position = None;
+        return;
+    }
+
     if forward_mouse_to_app(&host.keyboard, &mut host.input)
         && let Some(pos) = app_mouse_report_position_at(host, x, y)
     {
@@ -208,7 +213,7 @@ pub(crate) fn handle_cursor_moved(
                     .mouse
                     .reported_presses
                     .get(&button)
-                    .is_some_and(|(id, _)| Some(*id) == host.input.active_tab))
+                    .is_some_and(|press| Some(press.tab) == host.input.active_tab))
             .then_some(button)
         })
         .and_then(terminal_mouse_button)
@@ -392,15 +397,24 @@ pub(crate) fn handle_mouse_input(
 ) {
     if !pressed {
         host.mouse.mouse_buttons.set(button, false);
-        if let Some((tab, press_position)) = host.mouse.reported_presses.remove(&button) {
-            let position = if host.input.active_tab == Some(tab) {
+        if let Some(press) = host.mouse.reported_presses.remove(&button) {
+            let position = if host.input.active_tab == Some(press.tab)
+                && search_bar_tab_at_pointer(host).is_none()
+            {
                 app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
-                    .unwrap_or(press_position)
+                    .unwrap_or(press.position)
             } else {
-                press_position
+                press.position
             };
             if let Some(button) = terminal_mouse_button(button) {
-                send_reported_mouse_button(host, tab, button, MouseEventKind::Release, position);
+                send_reported_mouse_button(
+                    host,
+                    press.tab,
+                    button,
+                    MouseEventKind::Release,
+                    position,
+                    !press.deferred,
+                );
             }
             return;
         }
@@ -472,6 +486,31 @@ fn terminal_mouse_button(button: MouseButton) -> Option<TermMouseButton> {
         MouseButton::Right => Some(TermMouseButton::Right),
         _ => None,
     }
+}
+
+pub(crate) fn release_tab_mouse_buttons(
+    host: &mut WindowHost,
+    tab: TabId,
+) {
+    for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+        if let Some(&press) = host.mouse.reported_presses.get(&button)
+            && press.tab == tab
+        {
+            host.mouse.reported_presses.remove(&button);
+            host.mouse.mouse_buttons.set(button, false);
+            if let Some(button) = terminal_mouse_button(button) {
+                send_reported_mouse_button(
+                    host,
+                    tab,
+                    button,
+                    MouseEventKind::Release,
+                    press.position,
+                    !press.deferred,
+                );
+            }
+        }
+    }
+    host.mouse.last_motion_position = None;
 }
 
 fn handle_modal_mouse_input(
@@ -777,19 +816,31 @@ fn handle_search_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) -> MouseHandling {
-    if !pressed || !matches!(button, MouseButton::Right | MouseButton::Middle) {
+    let Some(tab_id) = search_bar_tab_at_pointer(host) else {
+        return MouseHandling::Unhandled;
+    };
+    if pressed {
+        let kind = match button {
+            MouseButton::Right => Some(ClipboardKind::Clipboard),
+            MouseButton::Middle => Some(ClipboardKind::Primary),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            super::request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
+        }
+    } else if button == MouseButton::Left && host.mouse.left_drag_active {
         return MouseHandling::Unhandled;
     }
-    let Some(tab_id) = host.input.active_tab else {
-        return MouseHandling::Unhandled;
-    };
-    let Some(target) = host.input.endpoints.get(&tab_id) else {
-        return MouseHandling::Unhandled;
-    };
+    MouseHandling::Handled
+}
+
+fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
+    let tab_id = host.input.active_tab?;
+    let target = host.input.endpoints.get(&tab_id)?;
     let rows = {
         let terminal = target.terminal.lock();
         if !terminal41::selection::search_active(&terminal.search) {
-            return MouseHandling::Unhandled;
+            return None;
         }
         terminal.viewport().rows
     };
@@ -801,17 +852,10 @@ fn handle_search_mouse_input(
     };
     let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
     let pitch = renderer41::layout::fitted_cell_pitch(available_h, cell_h);
-    let y = tab_bar as f32 + rows.saturating_sub(1) as f32 * pitch;
-    if !(f64::from(y)..f64::from(y + pitch)).contains(&host.mouse.pos.1) {
-        return MouseHandling::Unhandled;
-    }
-    let kind = if button == MouseButton::Right {
-        ClipboardKind::Clipboard
-    } else {
-        ClipboardKind::Primary
-    };
-    super::request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
-    MouseHandling::Handled
+    let bounds = renderer41::overlay::search_bar_y(rows, pitch, tab_bar as f32);
+    ((0.0..f64::from(host.metrics.window_size.0)).contains(&host.mouse.pos.0)
+        && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&host.mouse.pos.1))
+    .then_some(tab_id)
 }
 
 fn handle_editor_mouse_input(
@@ -883,8 +927,20 @@ fn report_mouse_press_to_app(
         && let Some(pos) = app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
         && let Some(tab) = host.input.active_tab
     {
-        if send_reported_mouse_button(host, tab, term_button, MouseEventKind::Press, pos) {
-            host.mouse.reported_presses.insert(button, (tab, pos));
+        let deferred = host
+            .input
+            .endpoints
+            .get(&tab)
+            .is_some_and(super::terminal_paste_pending);
+        if send_reported_mouse_button(host, tab, term_button, MouseEventKind::Press, pos, false) {
+            host.mouse.reported_presses.insert(
+                button,
+                super::ReportedMousePress {
+                    tab,
+                    position: pos,
+                    deferred,
+                },
+            );
         }
         return MouseHandling::Handled;
     }
@@ -897,24 +953,33 @@ fn send_reported_mouse_button(
     button: TermMouseButton,
     kind: MouseEventKind,
     pos: MouseReportPosition,
+    owed_release: bool,
 ) -> bool {
     let mods = mouse_modifiers(&host.keyboard);
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return false;
     };
-    let sent = emit_host_input(
-        target,
-        HostInput::Mouse(HostMouse {
-            kind,
-            button,
-            col: pos.col,
-            row: pos.row,
-            pixel_x: pos.pixel_x,
-            pixel_y: pos.pixel_y,
-            mods,
-        }),
-        true,
-    );
+    let input = HostInput::Mouse(HostMouse {
+        kind,
+        button,
+        col: pos.col,
+        row: pos.row,
+        pixel_x: pos.pixel_x,
+        pixel_y: pos.pixel_y,
+        mods,
+    });
+    let sent = if owed_release {
+        let mut terminal = target.terminal.lock();
+        let bytes = apply_host_input(&mut terminal, input).host_bytes;
+        let sent = target.writer.write_reply(&bytes).is_ok();
+        if sent && !bytes.is_empty() {
+            reset_viewport_and_invalidate(&mut terminal);
+            crate::unpark_thread_if_started(&target.terminal_thread);
+        }
+        sent
+    } else {
+        emit_host_input(target, input, true)
+    };
     notify_interaction_changed(
         &host.input,
         &mut host.render,
@@ -1215,7 +1280,10 @@ pub(crate) fn handle_mouse_wheel(
         }
         return;
     }
-    if owner.is_some() || is_in_tab_bar(&host.mouse, &host.render) {
+    if owner.is_some()
+        || is_in_tab_bar(&host.mouse, &host.render)
+        || search_bar_tab_at_pointer(host).is_some()
+    {
         return;
     }
     close_gutter_popup(&host.render, &mut host.input);

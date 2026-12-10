@@ -71,7 +71,7 @@ pub(crate) enum WindowMessage {
     RecentHistoryLoaded {
         cwd: PathBuf,
         limit: usize,
-        entries: Vec<HistoryEntry>,
+        entries: Option<Vec<HistoryEntry>>,
     },
     AllHistoryLoaded(u64, Result<Vec<history41::StoredHistoryEntry>, String>),
     HistoryMutationFinished(Result<String, String>),
@@ -519,13 +519,13 @@ pub(crate) struct KeyboardRuntime {
     /// Releases stay paired with the original tab. Repeats reuse the original
     /// key only while its tab remains active.
     pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
-    pub(crate) dec_modifier_owners: [Option<TabId>; 3],
+    pub(crate) dec_modifier_owners: [Option<ModifierPress>; 3],
     pub(crate) local_keys: HashMap<PhysicalKey, LocalKeyOwner>,
     pub(crate) ime_preedit_active: bool,
     pub(crate) ime_owner: Option<ImeOwner>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalKeyOwner {
     Modal(ModalInput),
     Find(TabId),
@@ -535,9 +535,15 @@ pub(crate) enum LocalKeyOwner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImeOwner {
-    Tab(TabId),
+    Tab(TabId, LocalKeyOwner),
     PendingTab,
     Canceled,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ModifierPress {
+    pub(crate) tab_id: TabId,
+    pub(crate) deferred: bool,
 }
 
 #[derive(Clone)]
@@ -562,7 +568,7 @@ pub(crate) enum ForwardedKeyEncoding {
 pub(crate) struct MouseRuntime {
     pub(crate) pos: (f64, f64),
     pub(crate) mouse_buttons: MouseButtonState,
-    pub(crate) reported_presses: HashMap<MouseButton, (TabId, MouseReportPosition)>,
+    pub(crate) reported_presses: HashMap<MouseButton, ReportedMousePress>,
     pub(crate) last_motion_position: Option<(u32, u32)>,
     pub(crate) last_click_time: Option<Instant>,
     pub(crate) last_titlebar_click: Option<(Instant, (f64, f64))>,
@@ -580,6 +586,13 @@ pub(crate) struct MouseRuntime {
     /// one line, so each event has to hand its remainder to the next one or
     /// every event rounds away to zero and scrolling never moves.
     pub(crate) scroll_carry: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReportedMousePress {
+    pub(crate) tab: TabId,
+    pub(crate) position: MouseReportPosition,
+    pub(crate) deferred: bool,
 }
 
 #[derive(Clone, Copy)]

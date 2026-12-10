@@ -13,7 +13,7 @@ pub(crate) struct ShellEditing {
     confirmed: Option<commands41::CommandEditor>,
 }
 
-fn terminal_paste_pending(target: &InputEndpoint) -> bool {
+pub(crate) fn terminal_paste_pending(target: &InputEndpoint) -> bool {
     target
         .pending_local_paste
         .as_ref()
