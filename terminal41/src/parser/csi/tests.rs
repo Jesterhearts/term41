@@ -23,6 +23,14 @@ fn column_edits_stay_inside_the_active_margins() {
 }
 
 #[test]
+fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
+    let mut term = crate::test_support::TestTerm::new(10, 4, 0, 16, 8);
+    term.process(b"\x1b[?69h\x1b[1;5s\x1b[?1049h\x1b[?69l\x1b[?1049l\x1b[?69$pabcdefgh");
+    assert_eq!(term.take_pending_output(), b"\x1b[?69;2$y");
+    assert_eq!(term.row_text(0).trim_end(), "abcdefgh");
+}
+
+#[test]
 fn column_mode_is_reported_and_restored_only_with_resize_permission() {
     use crate::test_support::TestTerm;
     let mut term = TestTerm::new_80x24();

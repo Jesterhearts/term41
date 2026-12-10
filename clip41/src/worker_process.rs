@@ -245,6 +245,13 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
     if !matches!(args, [arg] if arg == WORKER_ARG) {
         return None;
     }
+    Some(run_worker(ArboardClipboard::new, run_request))
+}
+
+fn run_worker<Backend>(
+    open_backend: impl FnOnce() -> Result<Backend, Error>,
+    handle_request: impl Fn(&mut Backend, &[u8]) -> Result<Vec<u8>, Error>,
+) -> ExitCode {
     // Keep observing the owner pipe even while a native clipboard call
     // blocks. There is at most one request per exchange.
     let (send, receive) = mpsc::sync_channel(1);
@@ -263,24 +270,24 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
         })
         .is_err()
     {
-        return Some(ExitCode::FAILURE);
+        return ExitCode::FAILURE;
     }
-    let mut clipboard = match ArboardClipboard::new() {
+    let mut clipboard = match open_backend() {
         Ok(clipboard) => clipboard,
         Err(error) => {
             eprintln!("{error}");
-            return Some(ExitCode::FAILURE);
+            return ExitCode::FAILURE;
         }
     };
     initialized.store(true, Ordering::Release);
     let mut output = io::stdout().lock();
     while let Ok(request) = receive.recv() {
-        let response = run_request(&mut clipboard, &request).unwrap_or_else(error_reply);
+        let response = handle_request(&mut clipboard, &request).unwrap_or_else(error_reply);
         if write_frame(&mut output, &response).is_err() {
             break;
         }
     }
-    Some(ExitCode::SUCCESS)
+    ExitCode::SUCCESS
 }
 
 fn error_reply(error: Error) -> Vec<u8> {
@@ -410,6 +417,66 @@ mod tests {
 
     fn open_test_worker(script: &str) -> ProcessClipboard {
         ProcessClipboard::open_command(Command::new("/bin/sh").args(["-c", script])).unwrap()
+    }
+
+    #[test]
+    fn owner_loss_stops_a_worker_blocked_in_its_backend() {
+        use std::time::Duration;
+        use std::time::Instant;
+        use std::time::SystemTime;
+
+        const READY_FILE: &str = "TERM41_TEST_CLIPBOARD_BLOCKED_BACKEND";
+        if let Some(path) = std::env::var_os(READY_FILE) {
+            let status = run_worker(
+                || Ok(()),
+                |_, _| {
+                    std::fs::write(&path, []).unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                },
+            );
+            assert_eq!(status, ExitCode::SUCCESS);
+            return;
+        }
+
+        let stamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let ready = std::env::temp_dir().join(format!(
+            "term41-clipboard-blocked-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker_process::tests::owner_loss_stops_a_worker_blocked_in_its_backend",
+            ])
+            .env(READY_FILE, &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        write_frame(&mut input, &[PING]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::fs::remove_file(ready).is_ok();
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stopped = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.success();
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(started, "test worker did not reach the backend call");
+        assert!(stopped, "worker did not exit when the owner closed stdin");
     }
 
     #[test]

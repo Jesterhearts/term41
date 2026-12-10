@@ -644,6 +644,35 @@ fn vim_delete_yank_and_paste_use_editor_clipboard() {
 }
 
 #[test]
+fn vim_word_operators_reach_the_end_of_the_last_word() {
+    let settings = EditorSettings::default();
+    for prefix in ["", "alpha "] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(format!("{prefix}beta")),
+            &settings,
+        );
+        set_cursor(&mut editor, prefix.len());
+        vim_text(&mut editor, "y");
+        assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, format!("{prefix}betabeta"));
+
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(format!("{prefix}beta")),
+            &settings,
+        );
+        set_cursor(&mut editor, prefix.len());
+        vim_text(&mut editor, "d");
+        assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, prefix);
+    }
+}
+
+#[test]
 fn vim_yy_yanks_current_line() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();
