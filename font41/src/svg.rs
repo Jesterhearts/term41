@@ -105,7 +105,7 @@ fn parse_svg(
     };
     let document = usvg::roxmltree::Document::parse_with_options(text, xml_options).ok()?;
     let root = document.root_element();
-    if root.attribute("color").is_some() || !text.contains("currentColor") {
+    if root.attribute("color").is_some() {
         return usvg::Tree::from_xmltree(&document, &options, &resolvers).ok();
     }
 
@@ -217,7 +217,7 @@ mod tests {
     fn current_color_follows_foreground_across_cached_renders() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
             <rect width="4" height="4" fill="green"/>
-            <rect x="4" width="4" height="4" fill="currentColor"/>
+            <rect x="4" width="4" height="4" fill="current&#67;olor"/>
         </svg>"#;
         let cache = SvgCache::default();
         for rgb in [[255, 0, 0], [0, 0, 255], [255, 0, 0]] {
