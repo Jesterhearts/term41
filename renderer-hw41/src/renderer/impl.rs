@@ -158,6 +158,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    surface_view_format: wgpu::TextureFormat,
 
     bg_pipeline: BgPipeline,
     bg_image_pipeline: wgpu::RenderPipeline,
@@ -570,6 +571,16 @@ impl Renderer {
             .find(|f| surface_caps.formats.contains(f))
             .copied()
             .unwrap_or(surface_caps.formats[0]);
+        let surface_view_format = surface_format.remove_srgb_suffix();
+        if surface_view_format != surface_format
+            && !adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS)
+        {
+            warn!("GPU surface does not support a non-sRGB view");
+            return None;
+        }
 
         let (alpha_mode, effective_opacity) =
             surface_alpha_config(&surface_caps.alpha_modes, opacity);
@@ -599,7 +610,10 @@ impl Renderer {
                 VSync::Off => wgpu::PresentMode::AutoNoVsync,
             },
             alpha_mode,
-            view_formats: vec![],
+            view_formats: (surface_view_format != surface_format)
+                .then_some(surface_view_format)
+                .into_iter()
+                .collect(),
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &surface_config);
@@ -608,7 +622,7 @@ impl Renderer {
             feature = "vulkan" => pollster::block_on(load_pipeline_cache(
                 &device,
                 &adapter.get_info(),
-                surface_format,
+                surface_view_format,
             )),
             _ => None,
         };
@@ -619,7 +633,7 @@ impl Renderer {
             BgImagePipeline(bg_image_pipeline),
             LayerPipeline(layer_pipeline),
         ) = build_pipeline_for_format(
-            surface_format,
+            surface_view_format,
             &device,
             pipeline_cache,
             &screen_size_layout,
@@ -630,7 +644,7 @@ impl Renderer {
         let terminal_layer = TerminalLayer::new(
             &device,
             image_atlas.bind_group_layout(),
-            surface_format,
+            surface_view_format,
             surface_config.width,
             surface_config.height,
         );
@@ -646,6 +660,7 @@ impl Renderer {
             queue,
             surface,
             surface_config,
+            surface_view_format,
             bg_pipeline,
             bg_image_pipeline,
             fg_pipeline,
@@ -926,9 +941,10 @@ impl Renderer {
                 .map(|deadline| deadline.max(retry_at));
             return None;
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.surface_view_format),
+            ..Default::default()
+        });
         Some(AcquiredFrame(frame, view))
     }
 

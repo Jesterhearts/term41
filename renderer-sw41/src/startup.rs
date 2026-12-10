@@ -1282,7 +1282,7 @@ fn paint_row_decorations(
             row,
             col as usize,
             (cell_x, row_top, cell_w, cell_h),
-            painted.base_fg,
+            painted.fg,
             |(x, y, w, h), color| {
                 fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, 255);
             },
@@ -2223,8 +2223,9 @@ mod tests {
             )
         };
         assert!(tooltip(&images, (13.0, 39.0)).is_none());
-        assert!(tooltip(&images, (11.0, 41.0)).is_none());
-        let overlay = tooltip(&images, (13.0, 41.0)).unwrap();
+        assert!(tooltip(&images, (13.0, 47.0)).is_none());
+        assert!(tooltip(&images, (11.0, 49.0)).is_none());
+        let overlay = tooltip(&images, (13.0, 49.0)).unwrap();
         assert_eq!(overlay.labels[0].cells.concat(), "picture.png");
 
         let mut covering = images[0].clone();
@@ -2232,8 +2233,8 @@ mod tests {
         covering.z_index += 1;
         covering.clip_cell = Some((0, 0));
         images.push(covering);
-        assert!(tooltip(&images, (13.0, 41.0)).is_none());
-        assert!(tooltip(&images, (21.0, 41.0)).is_some());
+        assert!(tooltip(&images, (13.0, 49.0)).is_none());
+        assert!(tooltip(&images, (21.0, 49.0)).is_some());
     }
 
     #[test]

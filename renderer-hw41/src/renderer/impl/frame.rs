@@ -221,6 +221,12 @@ pub(super) fn build_image_geometry(
         if width == 0 || height == 0 {
             continue;
         }
+        let (base_x, base_y) = layout.image_origin(vis);
+        if base_x.max(clip.left) >= (base_x + vis.display_width as f32).min(clip.right)
+            || base_y.max(clip.top) >= (base_y + vis.display_height as f32).min(clip.bottom)
+        {
+            continue;
+        }
         let entry = match renderer.image_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
@@ -234,7 +240,6 @@ pub(super) fn build_image_geometry(
             None => continue,
         };
 
-        let (base_x, base_y) = layout.image_origin(vis);
         let scale_x = vis.display_width as f32 / width as f32;
         let scale_y = vis.display_height as f32 / height as f32;
 
@@ -840,7 +845,7 @@ pub(super) fn append_row_geometry(
             snap_row,
             col as usize,
             (x, y, effective_cell_w, layout.cell_h),
-            painted.base_fg,
+            painted.fg,
             |(x, y, w, h), color| {
                 push_rect(
                     x,
@@ -867,8 +872,8 @@ pub(super) fn append_row_geometry(
             w,
             h,
             pack_color(&color, 255),
-            &mut geometry.decorations.vertices,
-            &mut geometry.decorations.indices,
+            &mut geometry.cursor.vertices,
+            &mut geometry.cursor.indices,
         );
     }
 
@@ -1037,28 +1042,12 @@ pub(super) fn upload_render_geometry(
         &terminal_clear_vertices,
         &terminal_clear_indices,
     );
-    let image_rects = under_text_image_geometry
-        .batches
-        .iter()
-        .flat_map(|batch| batch.vertices.as_chunks::<4>().0)
-        .map(|quad| LayerRect {
-            x: quad[0].pos[0],
-            y: quad[0].pos[1],
-            w: quad[3].pos[0] - quad[0].pos[0],
-            h: quad[3].pos[1] - quad[0].pos[1],
-        })
-        .collect::<Vec<_>>();
     let cutouts = renderer
         .terminal_layer
         .cell_background_rects
         .iter()
         .flatten();
-    let (surface_clear_vertices, surface_clear_indices) = if image_rects.is_empty() {
-        dirty_rect_clear_geometry(cutouts)
-    } else {
-        let outside_images = super::geometry::subtract_rects(cutouts.copied(), &image_rects);
-        dirty_rect_clear_geometry(outside_images.iter())
-    };
+    let (surface_clear_vertices, surface_clear_indices) = dirty_rect_clear_geometry(cutouts);
     renderer.uploads.surface_clear.upload(
         device,
         queue,
@@ -1082,6 +1071,14 @@ pub(super) fn upload_render_geometry(
         "terminal_decorations_idx",
         &geometry.terminal_decoration_vertices,
         &geometry.terminal_decoration_indices,
+    );
+    renderer.uploads.terminal_cursor.upload(
+        device,
+        queue,
+        "terminal_cursor_verts",
+        "terminal_cursor_idx",
+        &geometry.terminal_cursor_vertices,
+        &geometry.terminal_cursor_indices,
     );
     renderer.uploads.bg.upload(
         device,
@@ -1336,6 +1333,7 @@ pub(super) fn update_terminal_layer(
         && !renderer.uploads.terminal_clear.has_indices
         && !renderer.uploads.terminal_bg.has_indices
         && !renderer.uploads.terminal_decorations.has_indices
+        && !renderer.uploads.terminal_cursor.has_indices
         && !renderer.uploads.terminal_fg.is_drawable()
     {
         return;
@@ -1398,6 +1396,12 @@ fn draw_terminal_ink<'a>(
         &renderer.screen_size_bind_group,
         &renderer.glyph_atlas,
         &renderer.uploads.terminal_fg,
+    );
+    draw_bg_upload(
+        pass,
+        &renderer.bg_pipeline.replace,
+        &renderer.screen_size_bind_group,
+        &renderer.uploads.terminal_cursor,
     );
 }
 

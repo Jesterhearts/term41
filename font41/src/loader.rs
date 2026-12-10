@@ -334,7 +334,7 @@ pub(crate) fn load_font(
         return None;
     }
     let metrics = font_em_metrics(&rf, head);
-    let has_colr = rf.colr().is_ok();
+    let has_colr = rf.colr().is_ok() && rf.glyf().is_ok() && rf.loca(None).is_ok();
 
     Some(LoadedFont {
         data,

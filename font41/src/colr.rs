@@ -299,10 +299,11 @@ impl<'a> Painter<'a> {
                     &path,
                     color_line_stops(&line, &self.palette),
                     line.extend(),
-                    p.x0().to_i16() as f32,
-                    p.y0().to_i16() as f32,
-                    p.x1().to_i16() as f32,
-                    p.y1().to_i16() as f32,
+                    [
+                        [p.x0().to_i16() as f32, p.y0().to_i16() as f32],
+                        [p.x1().to_i16() as f32, p.y1().to_i16() as f32],
+                        [p.x2().to_i16() as f32, p.y2().to_i16() as f32],
+                    ],
                 );
             }
             Paint::VarLinearGradient(p) => {
@@ -315,10 +316,11 @@ impl<'a> Painter<'a> {
                     &path,
                     var_color_line_stops(&line, &self.palette),
                     line.extend(),
-                    p.x0().to_i16() as f32,
-                    p.y0().to_i16() as f32,
-                    p.x1().to_i16() as f32,
-                    p.y1().to_i16() as f32,
+                    [
+                        [p.x0().to_i16() as f32, p.y0().to_i16() as f32],
+                        [p.x1().to_i16() as f32, p.y1().to_i16() as f32],
+                        [p.x2().to_i16() as f32, p.y2().to_i16() as f32],
+                    ],
                 );
             }
             Paint::RadialGradient(p) => {
@@ -690,24 +692,33 @@ impl<'a> Painter<'a> {
         path: &Path,
         stops: Vec<ColrStop>,
         extend: Extend,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
+        points: [[f32; 2]; 3],
     ) {
         if stops.is_empty() {
             return;
         }
         let tfm = self.current_transform();
-        let p0 = tfm.transform_point(raqote::Point::new(x0, y0));
-        let p1 = tfm.transform_point(raqote::Point::new(x1, y1));
+        let [p0, p1, p2] = points.map(|[x, y]| tfm.transform_point(raqote::Point::new(x, y)));
+        // The line from p0 to p2 has constant color. Project p1 onto
+        // its normal in device space so skewed paints keep that property.
+        let normal = raqote::Point::new(p2.y - p0.y, p0.x - p2.x);
+        let length_squared = normal.x * normal.x + normal.y * normal.y;
+        let end = if length_squared == 0.0 {
+            p1
+        } else {
+            let projection = ((p1.x - p0.x) * normal.x + (p1.y - p0.y) * normal.y) / length_squared;
+            raqote::Point::new(p0.x + projection * normal.x, p0.y + projection * normal.y)
+        };
+        if end == p0 {
+            return;
+        }
         let grad = Gradient {
             stops: raqote_gradient_stops(&stops),
         };
         let src = Source::new_linear_gradient(
             grad,
             raqote::Point::new(p0.x, p0.y),
-            raqote::Point::new(p1.x, p1.y),
+            end,
             extend_spread(extend),
         );
         self.dt.fill(path, &src, &DrawOptions::default());

@@ -23,7 +23,7 @@ impl ColorTables {
 
 pub(super) fn color_tables(rf: &read_fonts::FontRef<'_>) -> ColorTables {
     ColorTables {
-        colr: rf.colr().is_ok(),
+        colr: rf.colr().is_ok() && rf.glyf().is_ok() && rf.loca(None).is_ok(),
         svg: rf.svg().is_ok(),
         sbix: rf.sbix().is_ok(),
         cbdt: rf.cbdt().is_ok(),

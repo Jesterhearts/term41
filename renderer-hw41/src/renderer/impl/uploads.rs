@@ -210,6 +210,7 @@ pub(super) struct RendererUploads {
     pub(super) terminal_clear: GeometryUpload,
     pub(super) terminal_bg: GeometryUpload,
     pub(super) terminal_decorations: GeometryUpload,
+    pub(super) terminal_cursor: GeometryUpload,
     pub(super) bg: GeometryUpload,
     pub(super) terminal_overlay_bg: GeometryUpload,
     pub(super) overlay_bg: GeometryUpload,
