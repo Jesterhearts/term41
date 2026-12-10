@@ -133,17 +133,19 @@ fn grow(
     let bg = grid.default_bg;
     let bg_source = grid.default_bg_source;
     let mut dst = 0;
-    let mut dst_col = grid.rows[0].content_len() as usize;
+    let mut dst_col = grid.rows[0].reflow_len();
     let mut src = 1;
     let mut src_col: usize = 0;
+    let mut dst_is_scratch = false;
 
     while dst < grid.rows.len() && src < grid.rows.len() {
         grid.rows[dst].resize_styled(new_width as u32, fg, fg_source, bg, bg_source);
 
         if !grid.rows[dst].wrapped {
             dst += 1;
+            dst_is_scratch = dst < src;
             dst_col = if dst == src && grid.rows[dst].wrapped {
-                grid.rows[dst].content_len() as usize
+                grid.rows[dst].reflow_len()
             } else {
                 0
             };
@@ -154,6 +156,7 @@ fn grow(
         }
 
         let (d, s) = split_current_next(grid, dst, src);
+        dst_is_scratch = false;
         if dst_col == 0 {
             d.line_attr = s.line_attr;
         }
@@ -200,6 +203,7 @@ fn grow(
                 grid.rows[dst].wrap_end = Some(dst_col);
             }
             dst += 1;
+            dst_is_scratch = dst < src;
             dst_col = 0;
             if dst == src {
                 let content = grid.rows[dst].reflow_len();
@@ -224,9 +228,18 @@ fn grow(
         }
     }
 
-    grid.rows[dst].resize_styled(new_width as u32, fg, fg_source, bg, bg_source);
-    grid.rows
-        .truncate(dst + if grid.rows[dst].wrapped { 0 } else { 1 });
+    if dst_is_scratch {
+        grid.rows.truncate(dst);
+    } else {
+        grid.rows[dst].resize_styled(new_width as u32, fg, fg_source, bg, bg_source);
+        grid.rows.truncate(dst + 1);
+    }
+    // Trimming blank tail rows before reflow can leave the last retained row
+    // marked as wrapped even though there is no continuation to join.
+    if let Some(last) = grid.rows.back_mut() {
+        last.wrapped = false;
+        last.wrap_end = None;
+    }
 }
 
 fn shrink(
@@ -351,7 +364,7 @@ fn shrink(
                 );
 
                 if to_copy > 0 {
-                    line.copy_from(continuation, 0..to_copy, content);
+                    line.copy_cells_from(continuation, 0..to_copy, content);
                     move_markers_in_copied_range(
                         &mut line,
                         continuation,

@@ -228,7 +228,7 @@ pub(crate) fn copy_rect(
     }
 }
 
-fn erase_wide_at_rect_edges(
+pub(super) fn erase_wide_at_rect_edges(
     grid: &mut Grid,
     row: usize,
     left: usize,

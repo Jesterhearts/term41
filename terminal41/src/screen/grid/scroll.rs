@@ -181,6 +181,7 @@ pub(crate) fn scroll_up_in_rect(
     }
     for row in abs_top..end {
         sized::erase_intersecting(grid, row, l..r, false);
+        super::rect::erase_wide_at_rect_edges(grid, row, l, r);
     }
 
     for row in abs_top..end - n {
@@ -241,6 +242,7 @@ pub(crate) fn scroll_down_in_rect(
     }
     for row in abs_top..=abs_bottom {
         sized::erase_intersecting(grid, row, l..r, false);
+        super::rect::erase_wide_at_rect_edges(grid, row, l, r);
     }
 
     for row in ((abs_top + n)..=abs_bottom).rev() {

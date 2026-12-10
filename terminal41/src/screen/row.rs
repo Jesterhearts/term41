@@ -626,19 +626,6 @@ impl Row {
         self.links.copy_within(src, dest);
     }
 
-    pub(crate) fn copy_from(
-        &mut self,
-        other: &Self,
-        src: std::ops::Range<usize>,
-        dest_offset: usize,
-    ) -> usize {
-        let copy_len = ((other.content_len() as usize).saturating_sub(src.start))
-            .min((self.len() as usize).saturating_sub(dest_offset))
-            .min(src.len());
-        self.copy_cells_from(other, src.start..src.start + copy_len, dest_offset);
-        copy_len
-    }
-
     /// Copy an exact stored range, including any complete block slices.
     /// Lower slices can extend past the end of their row's own text.
     pub(super) fn copy_cells_from(
@@ -964,7 +951,7 @@ mod tests {
         for (i, ch) in "xyz".chars().enumerate() {
             set_cell(&mut src, i, ch);
         }
-        dst.copy_from(&src, 0..3, 2);
+        dst.copy_cells_from(&src, 0..3, 2);
         assert_eq!(row_text(&dst), "  xyz ");
     }
 
@@ -975,9 +962,7 @@ mod tests {
         for (i, ch) in "abcd".chars().enumerate() {
             set_cell(&mut src, i, ch);
         }
-        // Copy from src offset 2 to dst offset 0 -> copies "cd" (length
-        // min(2,5)=2)
-        dst.copy_from(&src, 2..4, 0);
+        dst.copy_cells_from(&src, 2..4, 0);
         assert_eq!(row_text(&dst), "cd   ");
     }
 }
