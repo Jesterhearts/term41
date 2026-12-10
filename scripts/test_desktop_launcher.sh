@@ -16,7 +16,7 @@ chmod +x "$executable"
 
 sh "$root/scripts/install_desktop_assets.sh" --data-home "$scratch/data" --exec-path "$executable"
 gio launch "$scratch/data/applications/term41.desktop"
-for attempt in 1 2 3 4 5; do
+for _attempt in 1 2 3 4 5; do
     if [ -s "$TERM41_LAUNCH_MARKER" ]; then
         test "$(cat "$TERM41_LAUNCH_MARKER")" = "$executable"
         exit

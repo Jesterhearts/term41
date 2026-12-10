@@ -36,6 +36,7 @@ pub(crate) struct HitTargets {
     pub(crate) first_demo: usize,
     pub(crate) run_button: Rect,
     pub(crate) reprobe_button: Rect,
+    pub(crate) controls: Rect,
 }
 
 const DEMO_HEIGHT: u16 = 2;
@@ -83,6 +84,7 @@ pub fn draw(
         first_demo: list_state.offset(),
         run_button: regions.run_button,
         reprobe_button: regions.reprobe_button,
+        controls: regions.controls,
     };
 
     let selected = app.selected_demo();
@@ -121,7 +123,16 @@ pub fn draw(
                 .borders(Borders::ALL),
         )
         .wrap(Wrap { trim: false });
-    frame.render_widget(controls, regions.controls);
+    let max_scroll = controls
+        .line_count(regions.controls.width)
+        .saturating_sub(usize::from(regions.controls.height));
+    app.capability_scroll = app
+        .capability_scroll
+        .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+    frame.render_widget(
+        controls.scroll((app.capability_scroll, 0)),
+        regions.controls,
+    );
 
     let mut status = app.status().to_owned();
     let remaining = usize::from(regions.status.width).saturating_sub(status.width() + 4);

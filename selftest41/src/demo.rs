@@ -895,7 +895,7 @@ fn run_scroll_wrap_demo(
     write!(out, "\x1b[9;12H\x1bENEL")?;
     present_step(out)?;
 
-    write!(out, "\x1b[3;1HRI moves up without changing columns.")?;
+    write!(out, "\x1b[2;1HRI moves up without changing columns.")?;
     write!(out, "\x1b[7;20H\x1bMRI")?;
     present_step(out)?;
 

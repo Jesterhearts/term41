@@ -85,6 +85,8 @@ quote_exec_path() {
     case $1 in
         *%*)
             printf '/bin/sh -c '
+            # The launched shell expands its own positional argument.
+            # shellcheck disable=SC2016
             quote_exec_argument 'exec "$1"'
             printf ' term41 '
             ;;

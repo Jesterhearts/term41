@@ -13,6 +13,7 @@ pub struct App {
     demos: Vec<Demo>,
     selected: usize,
     capabilities: CapabilityReport,
+    pub(crate) capability_scroll: u16,
     status: String,
     should_quit: bool,
 }
@@ -34,7 +35,8 @@ impl App {
             demos,
             selected: 0,
             capabilities,
-            status: String::from("Enter runs the selected feature demo. r reprobes DA1. q quits."),
+            capability_scroll: 0,
+            status: String::from("Enter run | PgUp/PgDn capabilities | r reprobe | q quit"),
             should_quit: false,
         }
     }
@@ -60,6 +62,7 @@ impl App {
         capabilities: CapabilityReport,
     ) {
         self.capabilities = capabilities;
+        self.capability_scroll = 0;
         self.status = String::from("Reprobed terminal capabilities.");
     }
 
@@ -97,6 +100,14 @@ impl App {
                     self.selected = self.demos.len().saturating_sub(1);
                     AppCommand::None
                 }
+                KeyCode::PageUp => {
+                    self.capability_scroll = self.capability_scroll.saturating_sub(4);
+                    AppCommand::None
+                }
+                KeyCode::PageDown => {
+                    self.capability_scroll = self.capability_scroll.saturating_add(4);
+                    AppCommand::None
+                }
                 KeyCode::Enter | KeyCode::Char(' ') => AppCommand::RunSelected,
                 KeyCode::Char('r') => AppCommand::Reprobe,
                 _ => AppCommand::None,
@@ -130,12 +141,16 @@ impl App {
             MouseEventKind::ScrollDown => {
                 if ui::point_in_rect(column, row, targets.menu) {
                     self.select_next();
+                } else if ui::point_in_rect(column, row, targets.controls) {
+                    self.capability_scroll = self.capability_scroll.saturating_add(1);
                 }
                 AppCommand::None
             }
             MouseEventKind::ScrollUp => {
                 if ui::point_in_rect(column, row, targets.menu) {
                     self.select_prev();
+                } else if ui::point_in_rect(column, row, targets.controls) {
+                    self.capability_scroll = self.capability_scroll.saturating_sub(1);
                 }
                 AppCommand::None
             }
@@ -163,6 +178,39 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+
+    #[test]
+    fn terminal_capabilities_fit_at_eighty_columns() {
+        let capabilities =
+            crate::capabilities::parse_da1_reply(b"\x1b[?64;4;7;8;21;22;28;29c").unwrap();
+        let mut app = App::new(crate::demo::catalog(), capabilities);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let rows: Vec<_> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect();
+        let detail = rows[..23]
+            .iter()
+            .map(|row| row.chars().skip(28).take(51).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        for label in [
+            "Sixel graphics",
+            "User-defined keys",
+            "Horizontal",
+            "ANSI color",
+            "Rectangular",
+            "ANSI text locator",
+        ] {
+            assert!(detail.contains(label), "missing {label} in {detail}");
+        }
+        assert!(!rows[23].trim_end().ends_with('|'));
+    }
 
     #[test]
     fn buttons_and_scrolled_menu_hit_the_rendered_targets() {
