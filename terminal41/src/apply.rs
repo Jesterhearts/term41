@@ -63,6 +63,10 @@ pub(crate) fn define_udk(
     params: vtepp::Params,
     payload: &[u8],
 ) {
+    let before = (
+        terminal.protocol.udks.locked(),
+        terminal.protocol.udks.programmed_selectors(),
+    );
     feature::define_udk(
         terminal.udk_feature_enabled(),
         &mut terminal.protocol.udks,
@@ -70,6 +74,13 @@ pub(crate) fn define_udk(
         payload,
         terminal.protocol.limits,
     );
+    let after = (
+        terminal.protocol.udks.locked(),
+        terminal.protocol.udks.programmed_selectors(),
+    );
+    if before != after && terminal.active.status_display == crate::StatusDisplayKind::Indicator {
+        terminal.snapshot.mark_row(terminal.viewport.rows);
+    }
 }
 
 fn legacy_emoji_compatibility_active(terminal: &Terminal) -> bool {
@@ -91,6 +102,7 @@ pub(crate) fn apply(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     mut action: Action<'_>,
     effects: &mut TerminalEffects,
+    popped_before: &mut [usize; 2],
 ) -> dispatch::PendingApplication {
     let terminal = access.terminal();
     if matches!(action, Action::CancelOsc) {
@@ -128,6 +140,24 @@ pub(crate) fn apply(
         &mut terminal.vt52_cursor_addr,
         &mut action,
     );
+    let may_resize = match &action {
+        dispatch::TerminalAction::Csi(crate::CsiAction::Parsed(
+            crate::ParsedCsiAction::ResizeColumns { .. }
+            | crate::ParsedCsiAction::SetScreenLines { .. }
+            | crate::ParsedCsiAction::SetWindowLines { .. }
+            | crate::ParsedCsiAction::SetStatusDisplay { .. },
+        )) => true,
+        dispatch::TerminalAction::Csi(crate::CsiAction::Parsed(
+            crate::ParsedCsiAction::SetPrivateModes { modes, .. }
+            | crate::ParsedCsiAction::RestorePrivateModes { modes },
+        )) => modes.iter().any(|param| param.first() == Some(&3)),
+        _ => false,
+    };
+    if may_resize {
+        // Resize interprets image anchors in the current grid.
+        *popped_before = access.finish_scroll(*popped_before);
+    }
+    let terminal = access.terminal();
     if !private_prompt_marker
         && !matches!(
             action,
@@ -215,13 +245,17 @@ pub(crate) fn apply(
         }
     };
     let terminal = access.terminal();
+    if may_resize {
+        // Resize has already rebased its own row removals.
+        *popped_before = crate::processing::popped_rows(terminal);
+    }
     if terminal.viewport.cols != old_cols {
         terminal.clear_selection();
         terminal.shell_prompt_trust.clear_right_prompt();
     }
     if terminal.on_alt_screen != was_on_alt_screen {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
-        terminal.selection = None;
+        terminal.clear_selection();
         terminal.shell_prompt_trust.authenticated = false;
     }
     terminal

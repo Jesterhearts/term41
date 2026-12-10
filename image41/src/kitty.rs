@@ -275,7 +275,25 @@ pub fn decode_payload_bounded(
 
     let decoded = engine.decode(raw_b64).ok()?;
 
-    decode_data(cmd, decoded, max_bytes)
+    decode_data(cmd, decoded, max_bytes, max_bytes)
+}
+
+/// Bound the encoded payload, inflated file data, and retained pixels
+/// independently.
+pub fn decode_payload_with_limits(
+    cmd: &KittyCommand,
+    raw_b64: &[u8],
+    payload_limit: usize,
+    decoded_limit: usize,
+) -> Option<DecodedImage> {
+    use base64::Engine;
+    if raw_b64.len() > payload_limit {
+        return None;
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .ok()?;
+    decode_data(cmd, data, payload_limit, decoded_limit)
 }
 
 pub fn file_payload_path(raw_b64: &[u8]) -> Option<PathBuf> {
@@ -329,10 +347,25 @@ pub fn decode_file_payload_from_path(
     delete: bool,
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    let path = resolve_file_payload_path(path, delete)?;
-    let file_data = read_file_payload(&path, delete, cmd, max_bytes)?;
+    decode_file_payload_with_limits(cmd, path, delete, max_bytes, max_bytes)
+}
 
-    decode_data(cmd, file_data, max_bytes)
+pub fn decode_file_payload_with_limits(
+    cmd: &KittyCommand,
+    path: &Path,
+    delete: bool,
+    payload_limit: usize,
+    decoded_limit: usize,
+) -> Option<DecodedImage> {
+    let path = resolve_file_payload_path(path, delete)?;
+    let file_limit = if cmd.format == 100 || cmd.compression == b'z' {
+        payload_limit
+    } else {
+        payload_limit.min(decoded_limit)
+    };
+    let file_data = read_file_payload(&path, delete, cmd, file_limit)?;
+
+    decode_data(cmd, file_data, payload_limit, decoded_limit)
 }
 
 #[cfg(unix)]
@@ -459,12 +492,21 @@ fn read_file_payload(
 fn decode_data(
     cmd: &KittyCommand,
     data: Vec<u8>,
-    max_bytes: usize,
+    payload_limit: usize,
+    decoded_limit: usize,
 ) -> Option<DecodedImage> {
+    let data_limit = if cmd.format == 100 {
+        payload_limit
+    } else {
+        if rgba_bytes(cmd.width, cmd.height)? > decoded_limit {
+            return None;
+        }
+        decoded_limit
+    };
     let pixels = if cmd.compression == b'z' {
         let mut inflated = Vec::new();
         flate2::read::ZlibDecoder::new(&data[..])
-            .take((max_bytes as u64).saturating_add(1))
+            .take((data_limit as u64).saturating_add(1))
             .read_to_end(&mut inflated)
             .ok()?;
         inflated
@@ -472,15 +514,12 @@ fn decode_data(
         data
     };
 
-    if pixels.len() > max_bytes {
-        return None;
-    }
-    if cmd.format != 100 && rgba_bytes(cmd.width, cmd.height)? > max_bytes {
+    if pixels.len() > data_limit && (cmd.format != 100 || cmd.compression == b'z') {
         return None;
     }
 
     match cmd.format {
-        100 => crate::decode_png_or_jpeg_bounded(&pixels, max_bytes),
+        100 => crate::decode_png_or_jpeg_bounded(&pixels, decoded_limit),
         24 => decode_rgb(&pixels, cmd.width, cmd.height),
         32 => decode_rgba(&pixels, cmd.width, cmd.height),
         _ => None,

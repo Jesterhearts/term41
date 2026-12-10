@@ -238,14 +238,14 @@ fn shrink(
     let mut source = std::mem::take(&mut grid.rows);
     let mut row = 0;
     while let Some(mut line) = source.pop_front() {
-        let content = line.content_len();
+        let content = line.reflow_len();
         if line.len() > new_width {
-            if content > new_width {
+            if content > new_width as usize {
                 let boundary = line.block_boundary(new_width as usize);
                 // A wide glyph in a one-column terminal keeps its anchor,
                 // as it does when printed directly at that width.
                 let split = if boundary == 0 { 2 } else { boundary };
-                if split > new_width as usize && content as usize == split {
+                if split > new_width as usize && content == split {
                     line.truncate(new_width);
                     line.wrap_end = None;
                     line.has_wide_cells = false;
@@ -338,7 +338,7 @@ fn shrink(
                 }
 
                 let next = row + 1;
-                let next_content = continuation.content_len() as usize;
+                let next_content = continuation.reflow_len();
                 let to_copy = continuation.block_boundary(room.min(next_content));
                 move_positions_in_copied_range(
                     positions,

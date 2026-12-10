@@ -1032,22 +1032,45 @@ pub(super) fn resize_page_memory(
         .display_top
         .min(lines_per_page.saturating_sub(viewport.rows));
     let page0_start = page.page_starts.first().copied().unwrap_or(0);
-    let required_tail_rows = page_count * lines_per_page as usize;
-    let current_tail_rows = screen.grid.rows.len().saturating_sub(page0_start);
-    if current_tail_rows < required_tail_rows {
-        let missing = required_tail_rows - current_tail_rows;
-        for _ in 0..missing {
-            screen.grid.rows.push_back(Row::new_styled(
-                viewport.cols,
-                screen.grid.default_fg,
-                screen.grid.default_fg_source,
-                screen.grid.default_bg,
-                screen.grid.default_bg_source,
-            ));
+    let old_stride = page.lines_per_page as usize;
+    let new_stride = lines_per_page as usize;
+    let retained_pages = page_count.min(page.page_starts.len());
+    if old_stride != new_stride {
+        let retained_rows = old_stride.min(new_stride);
+        for &start in &page.page_starts[..retained_pages] {
+            grid::sized::erase_split_at(&mut screen.grid, start + retained_rows);
         }
-    } else if current_tail_rows > required_tail_rows {
-        grid::sized::erase_split_at(&mut screen.grid, page0_start + required_tail_rows);
-        screen.grid.rows.truncate(page0_start + required_tail_rows);
+
+        let grid = &mut screen.grid;
+        let mut old_rows = grid.rows.split_off(page0_start);
+        for index in 0..page_count {
+            if index < retained_pages {
+                grid.rows.extend(old_rows.drain(..retained_rows));
+                old_rows.drain(..old_stride - retained_rows);
+            }
+            grid.rows
+                .resize_with(page0_start + (index + 1) * new_stride, || {
+                    Row::new_styled(
+                        viewport.cols,
+                        grid.default_fg,
+                        grid.default_fg_source,
+                        grid.default_bg,
+                        grid.default_bg_source,
+                    )
+                });
+        }
+        crate::image::retain_image_roots(&mut screen.images, |image| {
+            let Some(offset) = image.row.checked_sub(page0_start) else {
+                return true;
+            };
+            let index = offset / old_stride;
+            let line = offset % old_stride;
+            if index >= retained_pages || line >= retained_rows {
+                return false;
+            }
+            image.row = page0_start + index * new_stride + line;
+            true
+        });
     }
     page.lines_per_page = lines_per_page;
     page.page_starts = (0..page_count)
@@ -1115,9 +1138,16 @@ pub(super) fn scroll_full_viewport_up(
     viewport: &Viewport,
     lines: u32,
 ) {
-    if page_can_scroll_down(screen, viewport) {
-        scroll_page_down(screen, viewport, lines);
-    } else if page_memory_active(screen) {
+    if let Some(page) = &screen.page_memory {
+        let remaining = page
+            .lines_per_page
+            .saturating_sub(viewport.rows + page.display_top);
+        let advance = lines.min(remaining);
+        scroll_page_down(screen, viewport, advance);
+        let lines = lines - advance;
+        if lines == 0 {
+            return;
+        }
         let view = screen_viewport(screen, viewport);
         // At the end of a page, eject rows within the view without shifting
         // the backing indices of the other pages.
@@ -1205,22 +1235,21 @@ pub(super) fn clear_visible(
     screen: &mut Screen,
     viewport: &Viewport,
 ) {
-    let first_visible = screen
-        .grid
-        .rows
-        .len()
-        .saturating_sub(viewport.rows as usize);
+    let view = screen_viewport(screen, viewport);
+    let first_visible = view.top_index(screen.grid.rows.len());
+    let end = (first_visible + view.rows as usize).min(screen.grid.rows.len());
     let fg = screen.grid.default_fg;
     let fg_source = screen.grid.default_fg_source;
     let bg = screen.grid.default_bg;
     let bg_source = screen.grid.default_bg_source;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
-    for r in first_visible..screen.grid.rows.len() {
+    grid::sized::erase_split_at(&mut screen.grid, end);
+    for r in first_visible..end {
         screen.grid.rows[r].clear_styled(fg, fg_source, bg, bg_source);
         screen.grid.rows[r].wrapped = false;
         screen.grid.rows[r].line_attr = LineAttr::Normal;
     }
-    clear_in_range(&mut screen.images, first_visible, screen.grid.rows.len());
+    clear_in_range(&mut screen.images, first_visible, end);
     if let Some(status) = screen.status_line.as_mut() {
         status.row.clear_styled(fg, fg_source, bg, bg_source);
         status.row.wrapped = false;
@@ -2397,6 +2426,42 @@ mod integration_tests {
         assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
         assert_eq!(visible_row_text(&term, 4), "     ");
+    }
+
+    #[test]
+    fn growing_page_stride_preserves_adjacent_pages() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"A\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1;/wAA/w==\x1b\\");
+        term.process(b"\x1b[1UB\x1b_Ga=T,f=32,s=1,v=1,i=2,C=1;AP8A/w==\x1b\\\x1b[1V");
+        term.resize(80, 25);
+        assert_eq!(visible_row_text(&term, 0).trim_end(), "A");
+        assert_eq!(visible_row_text(&term, 24).trim_end(), "");
+        term.process(b"\x1b[1U");
+        assert_eq!(visible_row_text(&term, 0).trim_end(), "B");
+        let anchors: Vec<_> = term
+            .active
+            .images
+            .values()
+            .map(|image| (image.row, image.col))
+            .collect();
+        assert_eq!(anchors, [(0, 1), (25, 1)]);
+    }
+
+    #[test]
+    fn counted_scroll_consumes_the_remainder_at_a_page_boundary() {
+        let mut counted = TestTerm::new_80x24();
+        let mut repeated = TestTerm::new_80x24();
+        for term in [&mut counted, &mut repeated] {
+            term.allow_host_resize();
+            term.process(b"\x1b[1U\x1b[1V\x1b[25tA\r\nB\r\nC");
+        }
+        counted.process(b"\x1b[2S");
+        repeated.process(b"\x1b[S\x1b[S");
+        assert_eq!(
+            visible_row_text(&counted, 0),
+            visible_row_text(&repeated, 0)
+        );
+        assert_eq!(visible_row_text(&counted, 0).trim_end(), "C");
     }
 
     #[test]

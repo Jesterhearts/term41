@@ -3,6 +3,7 @@
 use atoi::FromRadix10Checked;
 use palette::Hsla;
 use palette::IntoColor;
+use palette::Srgb;
 use palette::Srgba;
 use vtepp::Params;
 
@@ -50,6 +51,21 @@ pub fn parse_sixel(
     string: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
+    let color = default_palette()[0];
+    parse_sixel_with_background(
+        params,
+        string,
+        max_bytes,
+        Srgb::new(color.red, color.green, color.blue),
+    )
+}
+
+pub fn parse_sixel_with_background(
+    params: Params,
+    string: &[u8],
+    max_bytes: usize,
+    background: Srgb<u8>,
+) -> Option<DecodedImage> {
     let mut palette = default_palette();
     let mut palette_entry = 0;
 
@@ -57,6 +73,11 @@ pub fn parse_sixel(
         .iter()
         .nth(1)
         .is_some_and(|p| p.first().is_some_and(|p| *p == 1));
+    let background = if transparent {
+        Srgba::new(0, 0, 0, 0)
+    } else {
+        Srgba::new(background.red, background.green, background.blue, 255)
+    };
 
     let preset = params.iter().next().and_then(|p| p.first()).copied();
     let pixel_aspect = match preset {
@@ -82,7 +103,7 @@ pub fn parse_sixel(
             &mut rows,
             &mut extent,
             &string[cursor..],
-            transparent,
+            background,
             max_bytes,
             &mut paint_remaining,
         )?;
@@ -104,11 +125,6 @@ pub fn parse_sixel(
         let display_height = height.checked_mul(pan)?.div_ceil(short);
         let bytes = checked_size(display_width, display_height, max_bytes)?;
         let mut pixels = Vec::with_capacity(bytes);
-        let background = if transparent {
-            Srgba::new(0, 0, 0, 0)
-        } else {
-            palette[0]
-        };
         for y in 0..display_height {
             let source_y = y * height / display_height;
             let band = rows.get(source_y / 6);
@@ -131,7 +147,6 @@ pub fn parse_sixel(
     }
     let mut pixels = vec![0u8; checked_size(width, height, max_bytes)?];
     if !transparent {
-        let background = palette[0];
         for pixel in pixels[rows.len() * 6 * width * 4..].as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[
                 background.red,
@@ -173,16 +188,11 @@ fn process_data(
     rows: &mut Vec<SixelRow>,
     extent: &mut RasterExtent,
     string: &[u8],
-    transparent: bool,
+    background: Srgba<u8>,
     max_bytes: usize,
     paint_remaining: &mut usize,
 ) -> Option<usize> {
     let height = ((extent.band + 1) * 6).max(extent.declared_height);
-    let row_color = if transparent {
-        Srgba::new(0, 0, 0, 0)
-    } else {
-        palette[0]
-    };
     match string[0] {
         0x3F..=0x7E | b'!' => {
             let (byte, count, consumed) = if string[0] == b'!' {
@@ -195,7 +205,7 @@ fn process_data(
                 (string[0], 1, 1)
             };
             if rows.len() == extent.band {
-                rows.push(SixelRow::new(row_color));
+                rows.push(SixelRow::new(background));
             }
             let row = &mut rows[extent.band];
             let end = row.cursor.checked_add(count)?;
@@ -203,7 +213,7 @@ fn process_data(
                 return None;
             }
             let mask = byte - 0x3F;
-            if mask != 0 || !transparent {
+            if mask != 0 || background.alpha != 0 {
                 let width = extent.width.max(end);
                 checked_size(width, height, max_bytes)?;
                 extent.width = width;
@@ -231,7 +241,7 @@ fn process_data(
                 max_bytes,
             )?;
             if rows.len() == extent.band {
-                rows.push(SixelRow::new(row_color));
+                rows.push(SixelRow::new(background));
             }
             extent.band += 1;
             Some(1)
@@ -404,6 +414,17 @@ const fn default_palette() -> [Srgba<u8>; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_zero_does_not_recolor_unpainted_pixels() {
+        let raster = b"\"1;1;1;12#0;2;100;0;0?-#0;2;0;100;0?";
+        let bg = Srgb::new(0, 0, 255);
+        let opaque = parse_sixel_with_background(default_sixel_params(), raster, 48, bg).unwrap();
+        assert_eq!(opaque.frames[0].pixels, [0, 0, 255, 255].repeat(12));
+        let transparent = sixel_params(b"\x1bP7;1q");
+        let image = parse_sixel_with_background(transparent, raster, 48, bg).unwrap();
+        assert_eq!(image.frames[0].pixels, [0; 48]);
+    }
 
     #[test]
     fn leading_blank_band_keeps_the_first_pixel_on_row_six() {

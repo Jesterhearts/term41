@@ -891,7 +891,8 @@ fn apply_main_csi(
             } else {
                 0
             };
-            screen.cursor.col = 0;
+            screen.cursor.col =
+                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
         }
         MainCsiAction::SetLeftRightMargins { left, right } => {
             let left = left.max(1) as u32 - 1;
@@ -1148,8 +1149,7 @@ pub(crate) fn csi_apply(
                         viewport.cols = new_cols;
                         *pending_resize = Some((new_cols, host_rows));
                         if !modes.decncsm {
-                            let view = screen::screen_viewport(screen, viewport);
-                            screen::clear_visible(screen, &view);
+                            screen::clear_visible(screen, viewport);
                         }
                         screen.scroll_top = 0;
                         screen.scroll_bottom = rows.saturating_sub(1);

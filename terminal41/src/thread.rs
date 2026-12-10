@@ -20,6 +20,7 @@ use crate::runtime;
 
 /// Handle to a running terminal thread. Signals the thread to stop on drop.
 pub struct TerminalThread {
+    starting: AtomicBool,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     /// Thread handle populated by the terminal thread after it starts.
@@ -49,6 +50,7 @@ impl TerminalThread {
     /// can unpark the terminal thread.
     pub fn new() -> Self {
         Self {
+            starting: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             thread_handle: Arc::new(OnceLock::new()),
@@ -153,7 +155,7 @@ impl TerminalThread {
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
         output_drained: Box<dyn FnOnce(TerminalOutputEnd) + Send>,
     ) -> std::io::Result<()> {
-        if self.thread_handle.get().is_some() {
+        if self.starting.swap(true, Ordering::AcqRel) {
             return Err(std::io::Error::other("terminal thread already running"));
         }
 
@@ -191,6 +193,7 @@ impl TerminalThread {
             });
         if let Err(err) = result {
             self.failed.store(true, Ordering::Release);
+            self.starting.store(false, Ordering::Release);
             return Err(err);
         }
         Ok(())

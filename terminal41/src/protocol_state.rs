@@ -42,8 +42,7 @@ pub struct TerminalImageState {
     /// Kitty graphics protocol image store. Images transmitted via `a=t`
     /// live here until placed or deleted.
     pub kitty_images: image41::kitty::KittyImageStore,
-    pub(crate) pending_kitty_roots:
-        std::collections::HashMap<crate::graphics::KittyRootKey, std::sync::Weak<()>>,
+    pub(crate) pending_kitty_roots: std::collections::HashMap<u32, std::sync::Weak<()>>,
     /// Accumulates chunks for multi-part kitty graphics transmissions.
     pub kitty_chunked: image41::kitty::ChunkedTransmission,
     /// Accumulates chunks for multi-part iTerm2 graphics transmissions

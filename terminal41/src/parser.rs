@@ -1541,15 +1541,16 @@ mod integration_tests {
     fn deccolm_set_resizes_to_132_and_clears() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.allow_host_resize();
-        term.process(b"hello");
+        term.process(b"A\x1b[5UF\x1b[5V");
         assert_eq!(term.viewport.cols, 80);
         term.process(b"\x1b[?40h\x1b[?3h");
         assert_eq!(term.viewport.cols, 132);
         assert_eq!(term.active.cursor.row, 0);
         assert_eq!(term.active.cursor.col, 0);
         assert_eq!(term.active.scroll_top, 0);
-        let first_vis = term.active.grid.rows.len().saturating_sub(24);
-        assert_eq!(term.active.grid.rows[first_vis].cells[0].as_str(), " ");
+        let pages = term.active.page_memory.as_ref().unwrap();
+        assert_eq!(term.active.grid.rows[pages.page_starts[0]].cells[0], " ");
+        assert_eq!(term.active.grid.rows[pages.page_starts[5]].cells[0], "F");
     }
 
     #[test]

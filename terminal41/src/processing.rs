@@ -247,7 +247,7 @@ impl TerminalAccess<'_, '_> {
         }
     }
 
-    fn finish_scroll(
+    pub(crate) fn finish_scroll(
         &mut self,
         mut before: [usize; 2],
     ) -> [usize; 2] {
@@ -265,7 +265,7 @@ impl TerminalAccess<'_, '_> {
     }
 }
 
-fn popped_rows(terminal: &Terminal) -> [usize; 2] {
+pub(crate) fn popped_rows(terminal: &Terminal) -> [usize; 2] {
     let mut rows = [
         terminal.active.grid.total_popped,
         terminal.stash.grid.total_popped,
@@ -403,7 +403,8 @@ impl TerminalProcessor {
                         {
                             popped_before = access.finish_scroll(popped_before);
                         }
-                        pending = apply::apply(&mut access, action, &mut effects);
+                        pending =
+                            apply::apply(&mut access, action, &mut effects, &mut popped_before);
                         match pending {
                             dispatch::PendingApplication::ResetTextEncoding => {
                                 parser.reset_text_encoding();

@@ -176,7 +176,7 @@ pub struct RelativePlacement {
     pub(crate) col_offset: i32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlacementParent {
     Physical(u64),
     /// Without matching cells the child is hidden, but the parent still
@@ -357,7 +357,7 @@ pub(crate) fn rebase_images_after_front_trim(
 
 /// Grid edits act on absolute anchors. A relative placement survives whenever
 /// its root survives, even if the child's projected cell leaves the grid.
-fn retain_image_roots(
+pub(super) fn retain_image_roots(
     images: &mut BTreeMap<u64, PlacedImage>,
     mut keep: impl FnMut(&mut PlacedImage) -> bool,
 ) {

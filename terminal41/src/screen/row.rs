@@ -562,7 +562,7 @@ impl Row {
         start..end
     }
 
-    fn grapheme_span_at(
+    pub(super) fn grapheme_span_at(
         &self,
         col: usize,
     ) -> Option<std::ops::Range<usize>> {
@@ -714,9 +714,8 @@ impl Row {
         &mut self,
         snap: &Self,
         dst_start: usize,
+        copy_len: usize,
     ) {
-        let avail = self.cells.len().saturating_sub(dst_start);
-        let copy_len = snap.cells.len().min(avail);
         if copy_len == 0 {
             return;
         }

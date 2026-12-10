@@ -102,9 +102,10 @@ pub(crate) fn handle_kitty_graphics(
             _ => false,
         } {
         access.without_lock(|| {
-            image41::kitty::decode_payload_bounded(
+            image41::kitty::decode_payload_with_limits(
                 &cmd,
                 &cmd.payload,
+                limits.kitty_graphics_payload_bytes,
                 kitty_decode_limit(&cmd, limits),
             )
         })
@@ -130,7 +131,7 @@ pub(crate) fn handle_kitty_graphics(
         &mut effects.kitty_file_requests
     };
     let request_start = file_requests.len();
-    let root = KittyRootKey::from_transmission(&cmd);
+    let root = replacement_id(&cmd);
     let previous_identity = root.and_then(|_| root_identity(store, &cmd));
     let replaced_virtual = (cmd.action == b'p' && !cmd.virtual_placement && cmd.placement_id != 0)
         .then(|| store.resolve_existing_id(&cmd))
@@ -140,12 +141,11 @@ pub(crate) fn handle_kitty_graphics(
         let pending = &mut terminal.images.pending_kitty_roots;
         match cmd.delete.to_ascii_lowercase() {
             b'i' if cmd.image_id != 0 => {
-                pending.remove(&KittyRootKey::Id(cmd.image_id));
+                pending.remove(&cmd.image_id);
             }
             b'n' if cmd.image_number != 0 => {
-                pending.remove(&KittyRootKey::Number(cmd.image_number));
                 if let Some(id) = store.resolve_existing_id(&cmd) {
-                    pending.remove(&KittyRootKey::Id(id));
+                    pending.remove(&id);
                 }
             }
             _ => {}
@@ -340,25 +340,9 @@ impl KittyFileRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum KittyRootKey {
-    Id(u32),
-    Number(u32),
-}
-
-impl KittyRootKey {
-    fn from_transmission(cmd: &image41::kitty::KittyCommand) -> Option<Self> {
-        if !matches!(cmd.action, b't' | b'T') {
-            return None;
-        }
-        if cmd.image_id != 0 {
-            Some(Self::Id(cmd.image_id))
-        } else if cmd.image_number != 0 {
-            Some(Self::Number(cmd.image_number))
-        } else {
-            None
-        }
-    }
+fn replacement_id(cmd: &image41::kitty::KittyCommand) -> Option<u32> {
+    // A number labels a new image. Only explicit IDs can replace an image.
+    (matches!(cmd.action, b't' | b'T') && cmd.image_id != 0).then_some(cmd.image_id)
 }
 
 fn root_identity(
@@ -395,6 +379,7 @@ struct KittyDisplayTarget {
     document_base: u64,
     grid_size: (u32, u32),
     anchor: (usize, u32, bool),
+    parent: Option<PlacementParent>,
 }
 
 fn display_target(
@@ -409,6 +394,7 @@ fn display_target(
         document_base: screen::active_block_document_base(screen),
         grid_size: (viewport.cols, viewport.rows),
         anchor: placement_anchor(cmd, screen, viewport, store)?,
+        parent: relative_placement(cmd, screen, store)?.map(|placement| placement.parent),
     })
 }
 
@@ -530,10 +516,11 @@ fn store_kitty_image(
 }
 
 fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::DecodedImage> {
-    image41::kitty::decode_file_payload_from_path(
+    image41::kitty::decode_file_payload_with_limits(
         &request.cmd,
         &request.path,
         request.delete,
+        request.limits.kitty_graphics_payload_bytes,
         kitty_decode_limit(&request.cmd, request.limits),
     )
 }
@@ -561,7 +548,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
     }
     if let Some(revision) = &request.root {
         let cmd = &request.cmd;
-        let key = KittyRootKey::from_transmission(cmd).expect("root transmission has a key");
+        let key = replacement_id(cmd).expect("root transmission has an explicit ID");
         let current = terminal.images.pending_kitty_roots.get(&key);
         if current.is_none_or(|current| {
             !std::sync::Weak::ptr_eq(current, &std::sync::Arc::downgrade(&revision.ticket))
@@ -2208,6 +2195,32 @@ mod tests {
             );
         }
         std::fs::remove_file(payload).unwrap();
+    }
+
+    #[test]
+    fn two_approved_uploads_with_one_image_number_get_distinct_ids() {
+        let path = write_temp_payload("numbered", &[255, 0, 0, 255]);
+        let payload = BASE64.encode(path.to_string_lossy().as_bytes());
+        let upload = format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,I=9;{payload}\x1b\\");
+        let mut term = TestTerm::new_80x24();
+        term.process(upload.as_bytes());
+        term.process(upload.as_bytes());
+        let mut ids = Vec::new();
+        for request in std::mem::take(&mut term.effects.kitty_file_requests) {
+            let response = term.inner.apply_kitty_file_request(request);
+            assert!(response.host_bytes.ends_with(b";OK\x1b\\"));
+            let query = image41::kitty::parse_command(b"I=9");
+            ids.push(term.kitty_images().resolve_existing_id(&query).unwrap());
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        term.process(b"\x1b_Ga=d,d=N,I=9\x1b\\");
+        let query = image41::kitty::parse_command(b"I=9");
+        assert_eq!(
+            term.kitty_images().resolve_existing_id(&query),
+            Some(ids[0])
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
