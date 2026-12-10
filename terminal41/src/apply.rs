@@ -371,12 +371,13 @@ pub fn place_sixel_image(
     let display_height = image.height;
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let row = screen::active_row_index(&terminal.active, &terminal.viewport);
+    let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
     let image_rows = layout.rows;
     let Some(image) = crate::image::retain_inline_replacement(
         &mut terminal.active,
         image,
         terminal.protocol.limits.inline_graphics_decoded_bytes,
-        row,
+        (row, col),
         image_rows.max(1) as usize,
         terminal.cell_height,
     ) else {
@@ -398,7 +399,7 @@ pub fn place_sixel_image(
             kitty_placement_id: None,
             relative_to: None,
             row,
-            col: crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport),
+            col,
             display_width,
             display_height,
             cell_x_offset: 0,

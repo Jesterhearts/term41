@@ -133,6 +133,28 @@ fn rasterize_colr_v1<'a>(
     layout: &ColrLayout,
 ) -> Option<RasterizedGlyph> {
     let (root_paint, root_id) = colr.v1_base_glyph(GlyphId::new(glyph_id as u32))?;
+    let clip = colr
+        .v1_clip_box(GlyphId::new(glyph_id as u32))
+        .map(|bounds| {
+            let left = bounds.x_min().to_i16() as f32;
+            let right = bounds.x_max().to_i16() as f32;
+            let bottom = bounds.y_min().to_i16() as f32;
+            let top = bounds.y_max().to_i16() as f32;
+            let corners = [(left, bottom), (right, bottom), (right, top), (left, top)];
+            let mut path = PathBuilder::new();
+            for (index, (x, y)) in corners.into_iter().enumerate() {
+                let point = layout
+                    .base_transform
+                    .transform_point(raqote::Point::new(x, y));
+                if index == 0 {
+                    path.move_to(point.x, point.y);
+                } else {
+                    path.line_to(point.x, point.y);
+                }
+            }
+            path.close();
+            path.finish()
+        });
     let width = layout.size.sample_width;
     let height = layout.size.sample_height;
 
@@ -145,7 +167,7 @@ fn rasterize_colr_v1<'a>(
         width,
         height,
         transforms: vec![layout.base_transform],
-        current_path: None,
+        current_path: clip,
         outer_paths: Vec::new(),
         visited: HashSet::new(),
         paint_depth: 0,
@@ -212,7 +234,7 @@ struct Painter<'a> {
     width: i32,
     height: i32,
     transforms: Vec<Transform>,
-    /// Path set by a `PaintGlyph` so a subsequent fill knows what to draw.
+    /// Base clip box or the current `PaintGlyph` outline.
     current_path: Option<Path>,
     outer_paths: Vec<Path>,
     /// Paint ids we've already walked - cycle guard for `PaintColrGlyph`.
@@ -1182,4 +1204,26 @@ fn skew(
 fn rotation(radians: f32) -> Transform {
     let (s, c) = radians.sin_cos();
     Transform::new(c, s, -s, c, 0.0, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_box_alone_bounds_a_colr_solid_fill() {
+        // Both glyphs use the same solid paint and rectangle in font units.
+        // Glyph 1 defines the rectangle as a ClipBox; glyph 2 uses PaintGlyph.
+        let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
+        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3]).unwrap();
+        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3]).unwrap();
+        assert_eq!(clipped.bitmap, outlined.bitmap);
+        let pixel = |x, y| {
+            let offset = ((y * clipped.width + x) * 4) as usize;
+            &clipped.bitmap[offset..offset + 4]
+        };
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(10, 9), [255, 0, 0, 255]);
+        assert_eq!(pixel(clipped.width - 1, clipped.height - 1), [0, 0, 0, 0]);
+    }
 }

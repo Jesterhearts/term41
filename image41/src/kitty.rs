@@ -35,6 +35,11 @@ use animation::StoredImage;
 /// the action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyCommand {
+    /// Whether the control block contains metadata beyond action and
+    /// continuation.
+    pub has_command_header: bool,
+    /// Whether the action was explicit in the control block.
+    pub has_explicit_action: bool,
     /// `a` - action (default `t`).
     pub action: u8,
     /// `e` - action whose supported options a feature query asks about.
@@ -105,6 +110,8 @@ pub struct KittyCommand {
 impl Default for KittyCommand {
     fn default() -> Self {
         Self {
+            has_command_header: false,
+            has_explicit_action: false,
             action: b't',
             feature_query: None,
             format: 32,
@@ -165,6 +172,8 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
             let key = &kv[..eq];
             let val = &kv[eq + 1..];
             if key.len() == 1 {
+                cmd.has_command_header |= !matches!(key[0], b'a' | b'm' | b'q');
+                cmd.has_explicit_action |= key[0] == b'a';
                 apply_key(&mut cmd, key[0], val);
             }
         }
@@ -1126,6 +1135,18 @@ pub enum ChunkedTransmissionError {
 }
 
 impl ChunkedTransmission {
+    pub fn discard_interrupted_transmission(
+        &mut self,
+        command: &KittyCommand,
+    ) {
+        if self.cmd.as_ref().is_some_and(|pending| {
+            command.has_command_header
+                || (command.has_explicit_action && command.action != pending.action)
+        }) {
+            self.clear();
+        }
+    }
+
     /// Create an empty chunk accumulator.
     pub fn new() -> Self {
         Self::default()
@@ -1144,6 +1165,7 @@ impl ChunkedTransmission {
         cmd: KittyCommand,
         max_payload_bytes: usize,
     ) -> Result<Option<KittyCommand>, ChunkedTransmissionError> {
+        self.discard_interrupted_transmission(&cmd);
         let more = cmd.more;
         let quiet = cmd.quiet;
         if self.payload.len().saturating_add(cmd.payload.len()) > max_payload_bytes {

@@ -46,6 +46,7 @@ pub(crate) fn handle_kitty_graphics(
         send_kitty_feature_reply(&parsed, action, c1_mode, pending_output);
         return;
     }
+    chunked.discard_interrupted_transmission(&parsed);
     if parsed.action != b'd'
         && chunked.payload.len().saturating_add(parsed.payload.len())
             > limits.kitty_graphics_payload_bytes
@@ -1000,7 +1001,9 @@ fn commit_kitty_placement(
     let (row, col) = (placement.row, placement.col);
     screen.images.insert(placement.id, placement);
 
-    if move_cursor && screen::active_row_index(screen, viewport) == row && screen.cursor.col == col
+    if move_cursor
+        && screen::active_row_index(screen, viewport) == row
+        && crate::parser::visible_cursor_column(screen, viewport) == col
     {
         crate::image::advance_cursor_after_inline_image(screen, viewport, rows);
         let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
@@ -1738,7 +1741,7 @@ fn handle_kitty_delete(
         }
         b'c' => {
             let cursor_row = screen::active_row_index(screen, viewport);
-            let cursor_col = screen.cursor.col;
+            let cursor_col = crate::parser::visible_cursor_column(screen, viewport);
             remove_positioned_kitty(
                 &mut screen.images,
                 store,
@@ -1992,11 +1995,12 @@ fn place_iterm_image(
         return;
     };
     let row = screen::active_row_index(screen, viewport);
+    let col = crate::parser::visible_cursor_column(screen, viewport);
     let Some(image) = crate::image::retain_inline_replacement(
         screen,
         image,
         inline_limit,
-        row,
+        (row, col),
         layout.rows as usize,
         cell_height,
     ) else {
@@ -2022,7 +2026,7 @@ fn place_iterm_image(
             kitty_placement_id: None,
             relative_to: None,
             row,
-            col: crate::parser::visible_cursor_column(screen, viewport),
+            col,
             display_width: layout.width,
             display_height: layout.height,
             cell_x_offset: layout.x,
@@ -2102,6 +2106,18 @@ mod tests {
             term.kitty_images().get(12).unwrap().frames[0].pixels,
             [0, 255, 0, 255]
         );
+    }
+
+    #[test]
+    fn a_new_upload_replaces_an_unfinished_transmission_before_checking_size() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.limits.kitty_graphics_payload_bytes = 8;
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=8;AP8A/w==\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=8;OK\x1b\\");
+        assert!(term.kitty_images().get(7).is_none());
+        term.process(b"\x1b_Ga=p,i=8,C=1\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
     }
 
     #[test]
@@ -2614,6 +2630,18 @@ mod tests {
             assert_eq!((placements[0].screen_row, placements[0].screen_col), (0, 4));
             term.process(b"X");
             assert_eq!(term.cell_char(1, 0), 'X');
+        }
+    }
+
+    #[test]
+    fn kitty_cursor_movement_and_deletion_agree_at_the_right_margin() {
+        for position in [b"\x1b[1;5H".as_slice(), b"abcde"] {
+            let mut term = TestTerm::new(5, 4, 50, 16, 8);
+            term.process(position);
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,r=2;/wAA/w==\x1b\\");
+            assert_eq!(term.cursor(), (2, 4));
+            term.process(b"\x1b[1;1Habcde\x1b_Ga=d,d=c\x1b\\");
+            assert!(visible_images(&term).is_empty());
         }
     }
 

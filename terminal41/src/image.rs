@@ -597,12 +597,11 @@ pub(super) fn retain_inline_replacement(
     screen: &mut Screen,
     image: DecodedImage,
     limit: usize,
-    row: usize,
+    (row, col): (usize, u32),
     rows: usize,
     cell_height: u32,
 ) -> Option<PlacedImageData> {
     let budget = &screen.inline_image_budget;
-    let col = screen.cursor.col;
     let bytes = decoded_bytes(&image)?;
     let used = budget.0.bytes.load(Ordering::Relaxed);
     if used.saturating_add(bytes) > limit {
