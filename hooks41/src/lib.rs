@@ -57,7 +57,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_prompt_command() {
-    local __term41_status=$?
+    local __term41_status=${1-$?}
     local __term41_histcmd=${HISTCMD:-0}
     __term41_in_prompt=1
     if [ "${__term41_prompt_seen:-0}" = 1 ] && {
@@ -81,6 +81,10 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
 
   __term41_prompt_command_end() {
     local __term41_status=$?
+    if [ -n "${__term41_original_status+x}" ]; then
+      __term41_prompt_command "$__term41_original_status"
+      unset __term41_original_status
+    fi
     # Prompt frameworks rebuild PS1 in PROMPT_COMMAND, so attach markers last.
     __term41_wrap_prompt
     __term41_in_prompt=0
@@ -91,9 +95,9 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if [ "${__term41_in_prompt:-0}" = 1 ]; then
       return
     fi
-    if [ "${BASH_COMMAND:-}" = "__term41_prompt_command" ]; then
-      return
-    fi
+    case "${BASH_COMMAND:-}" in
+      __term41_prompt_command*|*'__term41_original_status=$?'*) return ;;
+    esac
     if [ "${__term41_command_running:-0}" = 0 ]; then
       __term41_command_running=1
       __term41_emit_osc133 C
@@ -103,13 +107,18 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_prompt_decl="$(declare -p PROMPT_COMMAND 2>/dev/null)"
   case "$__term41_prompt_decl" in
     declare\ -a*|declare\ -ax*)
-      PROMPT_COMMAND=(__term41_prompt_command "${PROMPT_COMMAND[@]}" __term41_prompt_command_end)
+      __term41_user_prompts=("${PROMPT_COMMAND[@]}")
+      __term41_first_prompt="${__term41_user_prompts[0]-}"
+      PROMPT_COMMAND=('eval "${__term41_empty:0:$((__term41_original_status=$?,__term41_in_prompt=1,0))}$__term41_first_prompt"' "${__term41_user_prompts[@]:1}" __term41_prompt_command_end)
+      unset __term41_user_prompts
       ;;
     *)
       if [ -n "${PROMPT_COMMAND:-}" ]; then
-        PROMPT_COMMAND="__term41_prompt_command
-${PROMPT_COMMAND}
-__term41_prompt_command_end"
+        __term41_first_prompt=$PROMPT_COMMAND
+        # Expansion captures the exit status without running an extra command.
+        # eval hands the existing prompt both that status and PIPESTATUS.
+        PROMPT_COMMAND='eval "${__term41_empty:0:$((__term41_original_status=$?,__term41_in_prompt=1,0))}$__term41_first_prompt"
+__term41_prompt_command_end'
       else
         PROMPT_COMMAND="__term41_prompt_command; __term41_prompt_command_end"
       fi
@@ -175,6 +184,9 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     __term41_prompt_seen=1
     if [[ ${PROMPT:-} != *']133;B'* ]]; then
       PROMPT="${PROMPT-%m%# }%{"$'\e]133;B\a'"%}"
+    fi
+    if [[ -n ${RPROMPT:-} && $RPROMPT != *']133;R;'* ]]; then
+      RPROMPT="%{"$'\e]133;R;start\a'"%}${RPROMPT}%{"$'\e]133;R;end\a'"%}"
     fi
     __term41_emit_cwd
     printf '\e]133;A\a'
@@ -244,16 +256,24 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         end
     end
 
+    set -g __term41_new_prompt 1
     if functions -q fish_prompt
         functions -c fish_prompt __term41_original_fish_prompt
-        function fish_prompt
+    end
+    function __term41_restore_status
+        return $argv[1]
+    end
+    function fish_prompt
+        set -l __term41_status $status
+        if set -q __term41_new_prompt
+            printf '\e]133;A\a'
+            set -e __term41_new_prompt
+        end
+        if functions -q __term41_original_fish_prompt
+            __term41_restore_status $__term41_status
             __term41_original_fish_prompt
-            printf '\e]133;B\a'
         end
-    else
-        function fish_prompt
-            printf '\e]133;B\a'
-        end
+        printf '\e]133;B\a'
     end
 
     function __term41_preexec --on-event fish_preexec
@@ -267,13 +287,12 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
             printf '\e]133;D;%s\a' $__term41_status
         end
         __term41_emit_cwd
-        printf '\e]133;A\a'
+        set -g __term41_new_prompt 1
         set -g __term41_command_running 0
         return $__term41_status
     end
 
     __term41_emit_cwd
-    printf '\e]133;A\a'
 end
 "#;
 
@@ -887,6 +906,7 @@ fn install_fish_hooks(
         program: shell_path,
         args: vec![
             OsString::from("--login"),
+            OsString::from("--features=no-mark-prompt"),
             OsString::from("--init-command"),
             OsString::from(format!("source {}", fish_quote(&hook_path))),
         ],
@@ -921,6 +941,8 @@ fn write_hook(
     let path = temp_dir.join(name);
     let contents = contents
         .trim_start()
+        .replace("133;R;start", &format!("133;R;start;term41={prompt_token}"))
+        .replace("133;R;end", &format!("133;R;end;term41={prompt_token}"))
         .replace("133;B", &format!("133;B;term41={prompt_token}"));
     fs::write(&path, contents)?;
     Ok(path)
@@ -1276,6 +1298,32 @@ __term41_precmd
             assert!(text.contains(r"\033]133;A"));
             assert!(text.contains(r"\033]133;B"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires bash on PATH; run the shell integration tests explicitly"]
+    fn bash_scalar_prompt_command_preserves_pipeline_status() {
+        let script = format!(
+            r#"
+            PROMPT_COMMAND='printf "status=%s pipeline=%s\n" "$?" "${{PIPESTATUS[*]}}"'
+            {BASH_HOOK}
+            false | true
+            eval "$PROMPT_COMMAND"
+            set -o pipefail
+            false | true
+            eval "$PROMPT_COMMAND"
+            "#
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("status=0 pipeline=1 0"), "{stdout:?}");
+        assert!(stdout.contains("status=1 pipeline=1 0"), "{stdout:?}");
     }
 
     #[cfg(unix)]

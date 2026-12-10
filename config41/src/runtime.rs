@@ -284,10 +284,11 @@ fn watch_config_events(
             .any(|path| paths.completions.contains(path));
         let completion_parent_changed = path_tree_changed
             && event.paths.iter().any(|path| {
-                paths
-                    .completions
-                    .iter()
-                    .any(|file| file != path && file.starts_with(path))
+                paths.completion_links.contains(path)
+                    || paths
+                        .completions
+                        .iter()
+                        .any(|file| file != path && file.starts_with(path))
             });
         if touches_target_parent || completion_parent_changed {
             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
@@ -358,6 +359,7 @@ struct WatchPaths {
     config_target: Option<PathBuf>,
     config_links: BTreeSet<PathBuf>,
     completions: BTreeSet<PathBuf>,
+    completion_links: BTreeSet<PathBuf>,
     external_dirs: BTreeSet<PathBuf>,
 }
 
@@ -415,6 +417,10 @@ impl WatchPaths {
         let files = current.map_or(&[][..], |config| {
             config.command_editor.completion_files.as_slice()
         });
+        self.completion_links.clear();
+        for path in files {
+            collect_link_paths(path, &mut self.completion_links);
+        }
         self.completions = files
             .iter()
             .flat_map(|path| {
@@ -436,6 +442,7 @@ impl WatchPaths {
         let dirs: BTreeSet<_> = self
             .completions
             .iter()
+            .chain(&self.completion_links)
             .chain(self.config_target.iter())
             .chain(&self.config_links)
             .filter_map(|path| path.parent())

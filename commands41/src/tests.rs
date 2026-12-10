@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn insertion_before_a_combining_mark_leaves_the_cursor_after_the_grapheme() {
+    let mut editor = CommandEditor::new();
+    let settings = EditorSettings::default();
+    for input in [
+        EditorInput::Insert("\u{301}".into()),
+        EditorInput::MoveHome,
+        EditorInput::Insert("e".into()),
+    ] {
+        apply_input(&mut editor, input, &settings);
+    }
+    assert_eq!(editor.buffer, "e\u{301}");
+    assert_eq!(editor.cursor, editor.buffer.len());
+    apply_input(&mut editor, EditorInput::Backspace, &settings);
+    assert!(editor.buffer.is_empty());
+    apply_input(&mut editor, EditorInput::Undo, &settings);
+    assert_eq!(editor.buffer, "e\u{301}");
+    assert_eq!(editor.cursor, editor.buffer.len());
+}
+
+#[test]
+fn imported_history_completes_commands_but_not_arguments() {
+    let settings = EditorSettings {
+        history_entries: vec![HistoryEntry::external("cargo test")],
+        ..EditorSettings::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("echo car".into()),
+        &settings,
+    );
+    assert_eq!(editor.displayed_view(&settings).completion, None);
+    apply_input(&mut editor, EditorInput::MoveRight, &settings);
+    assert_eq!(editor.buffer, "echo car");
+    editor.clear();
+    apply_input(&mut editor, EditorInput::Insert("car".into()), &settings);
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("go test")
+    );
+}
+
 fn settings(words: &[&str]) -> EditorSettings {
     EditorSettings {
         completion_words: words.iter().map(|word| (*word).to_owned()).collect(),

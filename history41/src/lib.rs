@@ -313,11 +313,24 @@ pub fn store_command(
     store: &HistoryStore,
     request: StoreCommandRequest,
 ) -> Result<(), HistoryError> {
+    let key = DirectoryKey::resolve(&request.cwd);
+    store_command_in_directory(store, request, key)
+}
+
+/// Store a command using the directory identity captured at submission.
+pub fn store_command_in_directory(
+    store: &HistoryStore,
+    request: StoreCommandRequest,
+    key: DirectoryKey,
+) -> Result<(), HistoryError> {
     if should_skip_command(&request) {
         return Ok(());
     }
 
-    let cwd = resolve_cwd(&request.cwd);
+    let cwd = ResolvedCwd {
+        key: key.0,
+        display: path_to_string(&request.cwd),
+    };
     let submitted_at_millis = system_time_to_millis(request.submitted_at);
     let submitted_at_sql = millis_to_sql(submitted_at_millis)?;
     for delay in STORE_RETRY_DELAYS {

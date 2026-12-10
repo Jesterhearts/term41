@@ -101,6 +101,17 @@ pub(crate) fn apply(
     }
     let trusted_prompt_before = terminal.trusted_shell_prompt();
     if let Action::OscDispatch(bytes) = &action {
+        if let Some(marker) = bytes.strip_prefix(b"133;R;") {
+            if trusted_prompt_before {
+                let row = screen::active_row_index(&terminal.active, &terminal.viewport)
+                    + terminal.active.grid.total_popped;
+                terminal
+                    .shell_prompt_trust
+                    .observe_right_prompt(marker, (row as u64, terminal.active.cursor.col));
+                effects.input_context_changed |= terminal.shell_prompt_trust.right_prompt.is_some();
+            }
+            return dispatch::PendingApplication::None;
+        }
         terminal.shell_prompt_trust.observe(
             bytes,
             terminal.metadata.shell_integration_phase,

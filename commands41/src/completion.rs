@@ -283,7 +283,7 @@ fn word_matches(
     {
         prefix_completion_candidates(prefix, candidates)
     } else {
-        word_completion_matches(&editor.history, settings, prefix)
+        prefix_completion_candidates(prefix, settings.completion_words.clone())
     };
     (!candidates.is_empty()).then_some(CompletionMatches {
         history: false,
@@ -346,14 +346,6 @@ fn encode_executable_name(
         word.push(ch);
     }
     word
-}
-
-fn word_completion_matches(
-    history: &history::EditorHistory,
-    settings: &EditorSettings,
-    query: &str,
-) -> Vec<CompletionCandidate> {
-    prefix_completion_candidates(query, word_completion_candidates(history, settings))
 }
 
 fn prefix_completion_candidates(
@@ -546,27 +538,6 @@ fn structured_completion_candidates(
         .iter()
         .find(|subcommand| subcommand.name == words[1])?;
     Some(subcommand.arguments.clone())
-}
-
-fn word_completion_candidates(
-    history: &history::EditorHistory,
-    settings: &EditorSettings,
-) -> Vec<String> {
-    let mut out =
-        history::command_candidates(history, &settings.history_entries, settings.max_history);
-    for word in &settings.completion_words {
-        push_unique(&mut out, word);
-    }
-    out
-}
-
-fn push_unique(
-    out: &mut Vec<String>,
-    value: &str,
-) {
-    if !value.is_empty() && !out.iter().any(|existing| existing == value) {
-        out.push(value.to_owned());
-    }
 }
 
 #[derive(Debug, Clone)]

@@ -32,9 +32,10 @@ impl HistoryWriter {
         &mut self,
         request: StoreCommandRequest,
     ) {
+        let key = history41::DirectoryKey::resolve(&request.cwd);
         if !self.submit(move |store| match store {
             Ok(store) => {
-                if let Err(error) = history41::store_command(store, request) {
+                if let Err(error) = history41::store_command_in_directory(store, request, key) {
                     warn!("persistent command history write failed: {error}");
                 }
             }

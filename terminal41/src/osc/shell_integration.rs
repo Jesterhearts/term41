@@ -15,6 +15,8 @@ use crate::screen::grid::Viewport;
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
+    right_prompt_start: Option<(u64, u32)>,
+    pub(crate) right_prompt: Option<(u64, std::ops::Range<u32>)>,
 }
 
 impl std::fmt::Debug for ShellPromptTrust {
@@ -41,10 +43,15 @@ impl ShellPromptTrust {
             return;
         }
         let (kind, args) = split_osc(rest);
+        if parse_lifecycle(kind, args).is_some() {
+            self.right_prompt_start = None;
+            self.right_prompt = None;
+        }
         match parse_lifecycle(kind, args) {
             Some(ShellIntegrationAction::CommandStart) => {
                 self.authenticated = protocol == b"133"
-                    && phase == ShellIntegrationPhase::Prompt
+                    && (phase == ShellIntegrationPhase::Prompt
+                        || phase == ShellIntegrationPhase::Command && self.authenticated)
                     && args.strip_prefix(b"term41=").is_some_and(|token| {
                         self.token
                             .as_ref()
@@ -53,6 +60,37 @@ impl ShellPromptTrust {
             }
             Some(_) => self.authenticated = false,
             None => {}
+        }
+    }
+
+    pub(crate) fn observe_right_prompt(
+        &mut self,
+        marker: &[u8],
+        pos: (u64, u32),
+    ) {
+        let (edge, token) = split_osc(marker);
+        if !self.authenticated
+            || token.strip_prefix(b"term41=").is_none_or(|token| {
+                self.token
+                    .as_ref()
+                    .is_none_or(|expected| token != expected.as_bytes())
+            })
+        {
+            return;
+        }
+        match edge {
+            b"start" => {
+                self.right_prompt = None;
+                self.right_prompt_start = Some(pos);
+            }
+            b"end" => {
+                self.right_prompt = self
+                    .right_prompt_start
+                    .take()
+                    .filter(|&(row, col)| row == pos.0 && col < pos.1)
+                    .map(|(row, col)| (row, col..pos.1));
+            }
+            _ => {}
         }
     }
 }

@@ -1,3 +1,4 @@
+use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::CommandEditor;
@@ -68,6 +69,13 @@ pub fn apply_input(
 ) -> EditOutcome {
     let before = editor.selection;
     let outcome = apply_editor_input(editor, input, settings);
+    if outcome == EditOutcome::Updated {
+        editor.cursor = boundary_at_or_after(&editor.buffer, editor.cursor);
+        if let Some(selection) = &mut editor.selection {
+            selection.anchor = boundary_at_or_after(&editor.buffer, selection.anchor);
+            selection.head = boundary_at_or_after(&editor.buffer, selection.head);
+        }
+    }
     undo::finish_edit(editor);
     if editor.selection != before {
         editor.selection_revision = editor.selection_revision.wrapping_add(1);
@@ -389,7 +397,26 @@ fn valid_boundary(
     text: &str,
     cursor: usize,
 ) -> Option<usize> {
-    (cursor <= text.len() && text.is_char_boundary(cursor)).then_some(cursor)
+    (cursor <= text.len() && text.is_char_boundary(cursor))
+        .then(|| boundary_at_or_after(text, cursor))
+}
+
+fn boundary_at_or_after(
+    text: &str,
+    cursor: usize,
+) -> usize {
+    let mut grapheme = GraphemeCursor::new(cursor, text.len(), true);
+    if grapheme
+        .is_boundary(text, 0)
+        .expect("the full buffer supplies grapheme context")
+    {
+        cursor
+    } else {
+        grapheme
+            .next_boundary(text, 0)
+            .expect("the full buffer supplies grapheme context")
+            .unwrap_or(text.len())
+    }
 }
 
 pub(crate) fn replace_selection_or_insert(

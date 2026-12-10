@@ -564,12 +564,23 @@ pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
     let absolute = (terminal.active.grid.total_popped + local) as u64;
     meta.command_row == Some(absolute)
         && terminal.active.cursor.col == col
-        && terminal
-            .active
-            .grid
-            .rows
-            .get(local)
-            .is_some_and(|row| row.content_len() <= col)
+        && terminal.active.grid.rows.get(local).is_some_and(|row| {
+            if row.content_len() <= col {
+                return true;
+            }
+            let Some((right_row, right)) = &terminal.shell_prompt_trust.right_prompt else {
+                return false;
+            };
+            *right_row == absolute
+                && right.start > col
+                && row.sized_text.is_empty()
+                && row
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .skip(col as usize)
+                    .all(|(index, cell)| cell == " " || right.contains(&(index as u32)))
+        })
 }
 
 /// Identify the prompt across archived command blocks, whose active grids
