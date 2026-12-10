@@ -264,9 +264,13 @@ mod tests {
 
         let mut writer = spawn_history_writer(root.path().join("history.sqlite3"), || {}).unwrap();
         let (unblock, blocked) = mpsc::channel();
-        assert!(writer.submit(move |_| {
+        let (entered, started) = mpsc::channel();
+        assert!(writer.submit(move |store| {
+            store.unwrap();
+            entered.send(()).unwrap();
             let _ = blocked.recv();
         }));
+        started.recv_timeout(Duration::from_secs(15)).unwrap();
         writer.enqueue(store_request(
             "cargo doc".into(),
             before.clone(),
@@ -295,7 +299,7 @@ mod tests {
             };
             send.send((recent(before), recent(after))).unwrap();
         }));
-        let (before, after) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (before, after) = receive.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].command, "cargo doc");
         assert_eq!(after.len(), 1);
