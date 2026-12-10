@@ -36,9 +36,9 @@ limit, including the sum of all encoded parts.
 
 Each completed transfer from the active tab needs approval. The permission popup shows a suggested
 filename and the decoded byte count. Approving opens the system save dialog, where the user chooses
-the destination. To replace an existing file, `term41` shows a second popup with the selected path.
-Closing or leaving the tab cancels a pending save. The terminal output cannot choose a destination
-or grant permission for future downloads.
+the destination. If that file already exists, `term41` keeps it and saves the download under a
+numbered name such as `report (1).txt`. Closing or leaving the tab cancels a pending save. The
+terminal output cannot choose a destination or grant permission for future downloads.
 
 Completed downloads wait in memory for approval. Each window queues at most three permission
 requests behind the current prompt or save.

@@ -106,7 +106,7 @@ pub fn format_status(
     let mut out = String::from("DA1 ");
     for label in &labels {
         if push_segment(&mut out, label.short, width) {
-            return out;
+            return truncate(out.trim_end(), width);
         }
     }
 
@@ -205,9 +205,19 @@ fn level_label(level: u16) -> Option<LevelLabel> {
 
 fn feature_label(code: u16) -> Option<FeatureLabel> {
     match code {
+        4 => Some(FeatureLabel {
+            short: "Sixel",
+            long: "Sixel graphics (4)",
+            sort_key: code,
+        }),
         7 => Some(FeatureLabel {
             short: "DRCS",
             long: "DRCS / soft chars (7)",
+            sort_key: code,
+        }),
+        8 => Some(FeatureLabel {
+            short: "UDK",
+            long: "User-defined keys (8)",
             sort_key: code,
         }),
         21 => Some(FeatureLabel {

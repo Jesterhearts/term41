@@ -15,6 +15,7 @@ workspace:
     # PowerShell runs separately because it is not in the Debian package repository.
     - cargo test --locked -p hooks41 -- --ignored --skip powershell_hook_reports_prompt_and_command_lifecycle
     - cargo test --locked -p term41 --no-default-features
+    - cargo test --locked -p image41 --no-default-features
 
 minimum-rust:
   stage: test
@@ -47,7 +48,7 @@ windows:
   inherit:
     default: false
   script:
-    - cargo check --locked -p term41 --all-targets
+    - cargo check --locked -p term41 -p selftest41 --all-targets
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
     - cargo test --locked -p term41 --no-default-features --bin term41 output_recording::tests
@@ -59,7 +60,7 @@ macos:
   inherit:
     default: false
   script:
-    - cargo check --locked -p term41 --all-targets
+    - cargo check --locked -p term41 -p selftest41 --all-targets
     - cargo test --locked -p term41 --test macos_gpu_startup
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests

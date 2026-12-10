@@ -302,7 +302,15 @@ fn query_and_print(
 ) -> io::Result<()> {
     out.write_all(request)?;
     out.flush()?;
-    match read_reply(request, timeout) {
+    print_query_reply(out, label, read_reply(request, timeout))
+}
+
+fn print_query_reply(
+    out: &mut impl Write,
+    label: &str,
+    reply: io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    match reply {
         Ok(reply) => line(out, &format!("{label}: {}", format_reply(&reply))),
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
             line(out, &format!("{label}: <reply truncated>"))
@@ -360,15 +368,13 @@ fn run_identity_demo(
         b"\x1b[5n",
         Duration::from_millis(200),
     )?;
-    write!(out, "\x1b[6;11H")?;
+    let cpr = b"\x1b[6n";
+    write!(out, "\x1b7\x1b[6;11H")?;
+    out.write_all(cpr)?;
     out.flush()?;
-    query_and_print(
-        out,
-        read_reply,
-        "  CPR 6n",
-        b"\x1b[6n",
-        Duration::from_millis(200),
-    )?;
+    let reply = read_reply(cpr, Duration::from_millis(200));
+    out.write_all(b"\x1b8")?;
+    print_query_reply(out, "  CPR 6n", reply)?;
     query_and_print(
         out,
         read_reply,
@@ -644,40 +650,39 @@ fn run_tabs_demo(out: &mut impl Write) -> io::Result<()> {
         out,
         "Ruler:    1.......2.......3.......4.......5.......6.......7.......8",
     )?;
-    write!(out, "\x1b[3;1Hdefault:\tA\tB\tC")?;
+    write!(out, "\x1b[5;1Hdefault:\tA\tB\tC")?;
     present_step(out)?;
 
-    line(out, "")?;
+    write!(out, "\x1b[7;1H")?;
     line(
         out,
         "Clearing all tab stops and setting custom stops at columns 12, 20, and 28.",
     )?;
     write!(out, "\x1b[3g")?;
-    write!(out, "\x1b[6;12H\x1bH\x1b[6;20H\x1bH\x1b[6;28H\x1bH")?;
-    write!(out, "\x1b[7;1Hcustom:\tA\tB\tC")?;
+    write!(out, "\x1b[8;12H\x1bH\x1b[8;20H\x1bH\x1b[8;28H\x1bH")?;
+    write!(out, "\x1b[8;1Hcustom:\tA\tB\tC")?;
     present_step(out)?;
 
-    line(out, "")?;
+    write!(out, "\x1b[10;1H")?;
     line(
         out,
         "CHT should advance to the next stop; CBT should move back to the previous one.",
     )?;
-    write!(out, "\x1b[9;1Horigin")?;
-    write!(out, "\x1b[9;1H\x1b[1Iafter CHT")?;
-    write!(out, "\x1b[9;20H\x1b[1Zafter CBT")?;
+    write!(out, "\x1b[11;1Horigin\x1b[1Iafter CHT")?;
+    write!(out, "\x1b[12;20H\x1b[1Zafter CBT")?;
     present_step(out)?;
 
-    line(out, "")?;
+    write!(out, "\x1b[14;1H")?;
     line(
         out,
         "TBC should remove just the current stop first, then all stops.",
     )?;
-    write!(out, "\x1b[6;20H\x1b[0g")?;
-    write!(out, "\x1b[11;1Hafter TBC(0):\tA\tB\tC")?;
+    write!(out, "\x1b[15;20H\x1b[0g")?;
+    write!(out, "\x1b[15;1HTBC(0):\tA\tB\tC")?;
     present_step(out)?;
 
     write!(out, "\x1b[3g")?;
-    write!(out, "\x1b[12;1Hafter TBC(3):\tA\tB\tC")?;
+    write!(out, "\x1b[16;1HTBC(3):\tA\tB\tC")?;
     out.flush()?;
     Ok(())
 }
@@ -685,23 +690,23 @@ fn run_tabs_demo(out: &mut impl Write) -> io::Result<()> {
 fn run_cursor_margins_edit_demo(out: &mut impl Write) -> io::Result<()> {
     heading(out, "Cursor, Margins & Edit Controls")?;
     line(out, "Setting tab stop at column 12, then using CHT/CBT.")?;
-    write!(out, "\x1b[1;12H\x1bH")?;
-    write!(out, "\x1b[2;1Htab:\t<- HTS target")?;
-    write!(out, "\x1b[2;18H\x1b[1Z<- CBT")?;
+    write!(out, "\x1b[3g\x1b[4;12H\x1bH")?;
+    write!(out, "\x1b[4;1Htab:\x1b[1I<- CHT")?;
+    write!(out, "\x1b[5;18H\x1b[1Z<- CBT")?;
     present_step(out)?;
-    blank(out)?;
+    write!(out, "\x1b[7;1H")?;
     line(out, "Testing insert mode and character insert/delete.")?;
-    write!(out, "\x1b[4;1Habcdef")?;
-    write!(out, "\x1b[4;3H\x1b[4hX\x1b[4l")?;
-    write!(out, "\x1b[5;1H123456")?;
-    write!(out, "\x1b[5;3H\x1b[2@<<\x1b[2P")?;
+    write!(out, "\x1b[8;1Habcdef")?;
+    write!(out, "\x1b[8;3H\x1b[4hX\x1b[4l")?;
+    write!(out, "\x1b[9;1H123456")?;
+    write!(out, "\x1b[9;3H\x1b[2@<<\x1b[2P")?;
     present_step(out)?;
-    blank(out)?;
+    write!(out, "\x1b[10;1H")?;
     line(
         out,
         "Testing scroll region, origin mode, and left/right margins.",
     )?;
-    write!(out, "\x1b[7;16r\x1b[?6h")?;
+    write!(out, "\x1b[11;23r\x1b[?6h")?;
     write!(out, "\x1b[1;1Horigin-relative top of region")?;
     write!(out, "\x1b[?69h\x1b[10;30s")?;
     write!(out, "\x1b[9;1Hleft/right margin mode active")?;
@@ -882,28 +887,19 @@ fn run_scroll_wrap_demo(
     write!(out, "\x1b[8;1Hrow 8 seed")?;
     present_step(out)?;
 
-    line(out, "")?;
-    line(
-        out,
-        "IND should move down in the current column and scroll at the bottom margin.",
-    )?;
+    write!(out, "\x1b[4;1HIND moves down without changing columns.")?;
     write!(out, "\x1b[8;5H\x1bDIND")?;
     present_step(out)?;
 
-    line(out, "")?;
-    line(out, "NEL should move to the next line at column 1.")?;
-    write!(out, "\x1b[7;12H\x1bENEL")?;
+    write!(out, "\x1b[5;1HNEL moves to the next line at column 1.")?;
+    write!(out, "\x1b[9;12H\x1bENEL")?;
     present_step(out)?;
 
-    line(out, "")?;
-    line(
-        out,
-        "RI should move upward and scroll backward at the top margin.",
-    )?;
-    write!(out, "\x1b[6;20H\x1bMRI")?;
+    write!(out, "\x1b[3;1HRI moves up without changing columns.")?;
+    write!(out, "\x1b[7;20H\x1bMRI")?;
     present_step(out)?;
 
-    line(out, "")?;
+    write!(out, "\x1b[11;1H")?;
     line(
         out,
         "Autowrap on: a run at the right edge should continue on the next line.",
@@ -913,25 +909,22 @@ fn run_scroll_wrap_demo(
     write!(out, "\x1b[12;{start_col}HWRAP-ON-ABCDE")?;
     present_step(out)?;
 
-    line(out, "")?;
-    line(
+    write!(
         out,
-        "Autowrap off: the rightmost column should be overwritten instead of wrapping.",
+        "\x1b[14;1HAutowrap off: the rightmost cell is overwritten."
     )?;
     write!(out, "\x1b[?7l")?;
-    write!(out, "\x1b[14;{start_col}HWRAP-OFF-ABCDE")?;
+    write!(out, "\x1b[15;{start_col}HWRAP-OFF-ABCDE")?;
     write!(out, "\x1b[?7h\x1b[?7r")?;
     present_step(out)?;
 
-    line(out, "")?;
-    line(
+    write!(
         out,
-        "REP should repeat the last graphic character across the row.",
+        "\x1b[16;1HREP repeats the preceding character: *\x1b[10b"
     )?;
-    write!(out, "\x1b[16;1H*\x1b[10b")?;
     present_step(out)?;
 
-    line(out, "")?;
+    write!(out, "\x1b[17;1H")?;
     line(
         out,
         "Now restricting the scroll region and exercising IND/RI inside it.",

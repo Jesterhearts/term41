@@ -81,12 +81,20 @@ quote_exec_path() {
             set -- "$current/$1"
             ;;
     esac
-    # Exec quoting is decoded after Desktop Entry string escapes. Percent
-    # characters also need escaping so the launcher does not expand them.
     # GIO looks up the executable before expanding percent escapes.
     case $1 in
-        *%*) printf 'env -- ' ;;
+        *%*)
+            printf '/bin/sh -c '
+            quote_exec_argument 'exec "$1"'
+            printf ' term41 '
+            ;;
     esac
+    quote_exec_argument "$1"
+}
+
+quote_exec_argument() {
+    # Exec quoting is decoded after Desktop Entry string escapes. Percent
+    # characters also need escaping so the launcher does not expand them.
     TERM41_EXEC_PATH="$1" awk 'BEGIN {
         path = ENVIRON["TERM41_EXEC_PATH"]
         printf "\""
@@ -100,7 +108,7 @@ quote_exec_path() {
             else if (c == "\n") printf "\\n"
             else printf "%s", c
         }
-        print "\""
+        printf "\""
     }'
 }
 

@@ -16,6 +16,7 @@ use ratatui::widgets::ListItem;
 use ratatui::widgets::ListState;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::capabilities;
@@ -122,11 +123,12 @@ pub fn draw(
         .wrap(Wrap { trim: false });
     frame.render_widget(controls, regions.controls);
 
-    let status = format!(
-        "{}    {}",
-        app.status(),
-        capabilities::format_status(app.capabilities(), regions.status.width as usize)
-    );
+    let mut status = app.status().to_owned();
+    let remaining = usize::from(regions.status.width).saturating_sub(status.width() + 4);
+    if remaining >= "DA1 VT300-L3".len() {
+        status.push_str("    ");
+        status.push_str(&capabilities::format_status(app.capabilities(), remaining));
+    }
     let status = Paragraph::new(status)
         .style(Style::default().bg(Color::DarkGray).fg(Color::White))
         .block(Block::default());
@@ -145,9 +147,9 @@ pub fn layout_regions(area: Rect) -> Regions {
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(12),
+            Constraint::Min(6),
             Constraint::Length(3),
-            Constraint::Length(6),
+            Constraint::Length(10),
         ])
         .split(body[1]);
     let buttons = Layout::default()
