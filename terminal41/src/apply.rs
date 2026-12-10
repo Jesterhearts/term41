@@ -193,6 +193,8 @@ pub(crate) fn apply(
     }
     let was_on_alt_screen = terminal.on_alt_screen;
     let old_cols = terminal.viewport.cols;
+    // Image decoding can release the terminal lock. Preserve the reading
+    // position when advancing the cursor after the image is placed instead.
     let reading_position = (!may_resize
         && !was_on_alt_screen
         && !matches!(

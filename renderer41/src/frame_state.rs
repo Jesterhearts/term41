@@ -83,6 +83,18 @@ pub fn suspended_terminal_snapshot(
     snap
 }
 
+/// Draw the window chrome even if a synchronized update began before the
+/// first terminal frame. No terminal text or images have been committed yet.
+pub fn initial_synchronized_snapshot(incoming: &TermSnapshot) -> TermSnapshot {
+    let mut snap = incoming.clone();
+    snap.rows
+        .retain(|row| Some(row.screen_row) == snap.status_line_row);
+    snap.cursor = None;
+    snap.command_editor_hidden = true;
+    snap.reset_cached_rows = true;
+    snap
+}
+
 /// Apply the pinned prompt after deciding whether to reuse the terminal area.
 pub fn apply_sticky_prompt(
     snap: &mut TermSnapshot,

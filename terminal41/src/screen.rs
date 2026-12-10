@@ -1749,6 +1749,26 @@ mod integration_tests {
     }
 
     #[test]
+    fn shrinking_then_growing_does_not_add_space_before_a_wrapped_wide_glyph() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process("abcdefg\u{597d}".as_bytes());
+        term.resize(6, 4);
+        term.resize(10, 4);
+        assert_eq!(term.row_text(0), "abcdefg\u{597d} ");
+    }
+
+    #[test]
+    fn a_sized_text_continuation_replaces_previously_printed_spaces() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[2;1Habc ");
+        assert!(term.visible_row(1).printed_spaces[3]);
+        term.process(b"\x1b[1;4H\x1b]66;s=2:w=2;AB\x07");
+        let row = term.visible_row(1);
+        assert!(row.sized_text_at(3).is_some());
+        assert!(!row.printed_spaces[3]);
+    }
+
+    #[test]
     fn reading_position_survives_output_and_command_archival() {
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\r\nfive");

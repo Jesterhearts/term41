@@ -164,8 +164,9 @@ pub(crate) fn copy_rect(
                     slice.col -= src_left;
                     snap.sized_text.push(slice);
                 } else {
-                    snap.cells[start - src_left..end - src_left]
-                        .fill_with(crate::screen::row::blank_cell);
+                    let blank = start - src_left..end - src_left;
+                    snap.cells[blank.clone()].fill_with(crate::screen::row::blank_cell);
+                    snap.printed_spaces[blank].fill(false);
                 }
             }
             for cut in [src_left, end] {
@@ -221,9 +222,10 @@ pub(crate) fn copy_rect(
                 slice.col += dst_left;
                 grid.rows[abs].insert_text_slice(slice);
             } else {
-                grid.rows[abs].cells
-                    [dst_left + columns.start.min(count)..dst_left + columns.end.min(count)]
-                    .fill_with(crate::screen::row::blank_cell);
+                let blank = dst_left + columns.start.min(count)..dst_left + columns.end.min(count);
+                let row = &mut grid.rows[abs];
+                row.cells[blank.clone()].fill_with(crate::screen::row::blank_cell);
+                row.printed_spaces[blank].fill(false);
             }
         }
     }

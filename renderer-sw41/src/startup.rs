@@ -2666,6 +2666,22 @@ mod tests {
         assert!(resumed.visible_images.is_empty());
     }
 
+    #[test]
+    fn an_initial_synchronized_frame_keeps_chrome_without_showing_partial_text() {
+        let mut incoming = test_snapshot(10, 2, &[0, 1, 2]);
+        incoming.total_rows = 3;
+        incoming.status_line_row = Some(2);
+        incoming.current_title = Some("Shell".to_owned());
+        incoming.cursor = Some((1, 0));
+        incoming.synchronized_update_active = true;
+        let first = renderer41::frame_state::initial_synchronized_snapshot(&incoming);
+        assert_eq!(first.current_title.as_deref(), Some("Shell"));
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.rows[0].screen_row, 2);
+        assert!(first.cursor.is_none());
+        assert!(first.reset_cached_rows);
+    }
+
     pub(super) fn test_snapshot(
         cols: u32,
         rows: u32,

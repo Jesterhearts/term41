@@ -1242,21 +1242,21 @@ impl RenderHost {
         let route = &self.tabs[active_idx].route;
         let frozen = snap.synchronized_update_active;
         let frozen_scene = if frozen {
-            let Some(scene) = route.presented.lock().clone() else {
-                return;
-            };
-            snap = std::borrow::Cow::Owned(renderer41::frame_state::suspended_terminal_snapshot(
-                &scene.snapshot,
-                &snap,
-            ));
-            Some(scene)
+            let scene = route.presented.lock().clone();
+            snap = std::borrow::Cow::Owned(match &scene {
+                Some(scene) => {
+                    renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snap)
+                }
+                None => renderer41::frame_state::initial_synchronized_snapshot(&snap),
+            });
+            scene
         } else {
             None
         };
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
-            frozen,
+            frozen_scene.is_some(),
             renderer.terminal_layer_needs_repaint(),
         );
         let was_suspended = self.terminal_area_suspended;
@@ -1342,9 +1342,11 @@ impl RenderHost {
             self.last_visible_images = images;
             sticky_prompt_row
         });
-        if let Some(scene) = &frozen_scene {
+        if frozen {
             self.last_visible_images.clear();
-            self.last_visible_images.extend_from_slice(&scene.images);
+            if let Some(scene) = &frozen_scene {
+                self.last_visible_images.extend_from_slice(&scene.images);
+            }
         }
         self.terminal_area_suspended = frozen;
         if !suspend_terminal_area && (frozen || was_suspended) {

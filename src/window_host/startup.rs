@@ -137,13 +137,16 @@ pub(crate) fn present_startup_frame(
     }
     let image_sampled_at = Instant::now();
     let (mut snap, visible_images) = if frozen {
-        let Some(scene) = tab.route.presented.lock().clone() else {
-            return false;
-        };
-        (
-            renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snapshot),
-            scene.images.to_vec(),
-        )
+        match tab.route.presented.lock().clone() {
+            Some(scene) => (
+                renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snapshot),
+                scene.images.to_vec(),
+            ),
+            None => (
+                renderer41::frame_state::initial_synchronized_snapshot(&snapshot),
+                Vec::new(),
+            ),
+        }
     } else {
         let mut snap = (*snapshot).clone();
         let terminal = tab.terminal.lock();

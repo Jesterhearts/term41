@@ -248,6 +248,7 @@ impl SizedWriter<'_> {
                     clear_overlapping_cells(row, columns.start, columns.end);
                 }
                 row.cells[columns.clone()].fill_with(blank_cell);
+                row.printed_spaces[columns.clone()].fill(false);
                 fill_row_style(row, col, width, style);
             }
             row.insert_text_slice(TextSlice {
