@@ -18,6 +18,7 @@ use history41::StoreCommandRequest;
 const HISTORY_WRITE_QUEUE_SIZE: usize = 1024;
 const GLOBAL_HISTORY_RETENTION_MULTIPLIER: usize = 20;
 const HISTORY_OPEN_MAX_WAIT: Duration = Duration::from_secs(4);
+const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct HistoryWriter {
     tx: Option<mpsc::SyncSender<HistoryJob>>,
@@ -91,7 +92,10 @@ impl Drop for HistoryWriter {
     }
 }
 
-pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
+pub(crate) fn spawn_history_writer(
+    path: PathBuf,
+    external_change: impl FnMut() + Send + 'static,
+) -> Option<HistoryWriter> {
     let (tx, rx) = mpsc::sync_channel::<HistoryJob>(HISTORY_WRITE_QUEUE_SIZE);
     let closing = Arc::new(AtomicBool::new(false));
     let worker_closing = closing.clone();
@@ -104,6 +108,7 @@ pub(crate) fn spawn_history_writer(path: PathBuf) -> Option<HistoryWriter> {
                 history41::open_recovering,
                 Duration::from_secs(1),
                 &worker_closing,
+                external_change,
             )
         })
         .map_err(|error| {
@@ -125,11 +130,35 @@ fn run_history_jobs(
     mut open: impl FnMut(&Path) -> Result<HistoryStore, history41::HistoryError>,
     retry_delay: Duration,
     closing: &AtomicBool,
+    mut external_change: impl FnMut(),
 ) {
-    let mut store = None;
+    let mut store: Option<HistoryStore> = None;
     let mut failure = None;
     let mut retry_at = Instant::now();
-    while let Ok(job) = rx.recv() {
+    let mut external_version = None;
+    let mut refresh_at = Instant::now();
+    loop {
+        let job = if let Some(store) = &store {
+            let now = Instant::now();
+            if now >= refresh_at {
+                if let Ok(version) = history41::external_data_version(store)
+                    && external_version
+                        .replace(version)
+                        .is_some_and(|previous| version != previous)
+                {
+                    external_change();
+                }
+                refresh_at = now + HISTORY_REFRESH_INTERVAL;
+            }
+            match rx.recv_timeout(refresh_at.saturating_duration_since(Instant::now())) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(job) = rx.recv() else { break };
+            job
+        };
         while store.is_none() {
             if let Some(error) = &failure {
                 let now = Instant::now();
@@ -145,7 +174,11 @@ fn run_history_jobs(
                 }
             }
             match open(path) {
-                Ok(opened) => store = Some(opened),
+                Ok(opened) => {
+                    external_version = history41::external_data_version(&opened).ok();
+                    refresh_at = Instant::now() + HISTORY_REFRESH_INTERVAL;
+                    store = Some(opened);
+                }
                 Err(error) => {
                     failure = Some(error);
                     retry_at = Instant::now() + retry_delay;
@@ -196,6 +229,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_external_history_mutation_notifies_an_idle_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let external_store = history41::open_recovering(&path).unwrap();
+        let (notify, changes) = mpsc::channel();
+        let mut writer = spawn_history_writer(path, move || {
+            let _ = notify.send(());
+        })
+        .unwrap();
+        writer.enqueue(store_request(
+            "cargo check".into(),
+            dir.path().into(),
+            &CommandEditorConfig::default(),
+        ));
+        let (ready, ready_rx) = mpsc::channel();
+        assert!(writer.submit(move |store| {
+            ready
+                .send(history41::all_commands(store.unwrap()).unwrap().len())
+                .unwrap();
+        }));
+        assert_eq!(ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        history41::clear_all(&external_store).unwrap();
+        changes.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
     fn queued_history_keeps_the_directory_selected_at_submission() {
         let root = tempfile::tempdir().unwrap();
         let before = root.path().join("before");
@@ -203,7 +262,7 @@ mod tests {
         std::fs::create_dir(&before).unwrap();
         std::fs::create_dir(&after).unwrap();
 
-        let mut writer = spawn_history_writer(root.path().join("history.sqlite3")).unwrap();
+        let mut writer = spawn_history_writer(root.path().join("history.sqlite3"), || {}).unwrap();
         let (unblock, blocked) = mpsc::channel();
         assert!(writer.submit(move |_| {
             let _ = blocked.recv();
@@ -272,6 +331,7 @@ mod tests {
             },
             Duration::ZERO,
             &AtomicBool::new(false),
+            || {},
         );
         assert_eq!(opens, 1);
         assert_eq!(received.try_iter().count(), 2);
@@ -318,6 +378,7 @@ mod tests {
                 },
                 Duration::from_millis(20),
                 &worker_closing,
+                || {},
             );
         });
         let mut writer = HistoryWriter {

@@ -461,6 +461,15 @@ pub fn recent_commands(
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
+/// A token that changes when another connection commits to this database.
+/// Compare tokens from the same store only.
+pub fn external_data_version(store: &HistoryStore) -> Result<i64, HistoryError> {
+    Ok(store
+        .writer
+        .lock()
+        .pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
 pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, HistoryError> {
     let conn = store.reader.lock();
     let mut stmt = conn.prepare(

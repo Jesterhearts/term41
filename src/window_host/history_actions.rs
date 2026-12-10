@@ -25,6 +25,7 @@ use super::scroll_history_deletion_view;
 use super::set_history_deletion_query;
 use super::show_toast;
 use super::update_history_confirmation_view;
+use crate::app::WindowProxy;
 use crate::history_runtime;
 
 #[cfg(all(test, unix))]
@@ -297,36 +298,39 @@ fn persistent_history_entries(
         let cwd = current_dir.to_owned();
         let proxy = host.render.event_proxy.clone();
         let writer = &mut *host.command.history_writer.borrow_mut();
-        host.command.recent_history_loading = history_writer(writer).is_some_and(|writer| {
-            writer.submit(move |store| {
-                let entries = store
-                    .ok()
-                    .and_then(|store| {
-                        history41::recent_commands(
-                            store,
-                            history41::HistoryQuery {
-                                cwd: cwd.clone(),
-                                limit,
-                                include_global_fallback: true,
-                            },
-                        )
-                        .map_err(|error| debug!("persistent command history unavailable: {error}"))
+        host.command.recent_history_loading =
+            history_writer(writer, &proxy).is_some_and(|writer| {
+                writer.submit(move |store| {
+                    let entries = store
                         .ok()
-                    })
-                    .map(|entries| {
-                        entries
-                            .into_iter()
-                            .rev()
-                            .map(|entry| HistoryEntry::external(entry.command))
-                            .collect()
+                        .and_then(|store| {
+                            history41::recent_commands(
+                                store,
+                                history41::HistoryQuery {
+                                    cwd: cwd.clone(),
+                                    limit,
+                                    include_global_fallback: true,
+                                },
+                            )
+                            .map_err(|error| {
+                                debug!("persistent command history unavailable: {error}")
+                            })
+                            .ok()
+                        })
+                        .map(|entries| {
+                            entries
+                                .into_iter()
+                                .rev()
+                                .map(|entry| HistoryEntry::external(entry.command))
+                                .collect()
+                        });
+                    proxy.send_event(WindowMessage::RecentHistoryLoaded {
+                        cwd,
+                        limit,
+                        entries,
                     });
-                proxy.send_event(WindowMessage::RecentHistoryLoaded {
-                    cwd,
-                    limit,
-                    entries,
-                });
-            })
-        });
+                })
+            });
     }
     entries
 }
@@ -338,18 +342,21 @@ pub(crate) fn enqueue_persistent_command_history(
     config: &CommandEditorConfig,
 ) {
     let mut writer = host.command.history_writer.borrow_mut();
-    let Some(writer) = history_writer(&mut writer) else {
+    let Some(writer) = history_writer(&mut writer, &host.render.event_proxy) else {
         return;
     };
     writer.enqueue(history_runtime::store_request(command, cwd, config));
 }
 
-fn history_writer(
-    writer: &mut Option<history_runtime::HistoryWriter>
-) -> Option<&mut history_runtime::HistoryWriter> {
+fn history_writer<'a>(
+    writer: &'a mut Option<history_runtime::HistoryWriter>,
+    proxy: &WindowProxy,
+) -> Option<&'a mut history_runtime::HistoryWriter> {
     if writer.is_none() {
-        *writer =
-            history_runtime::history_db_path().and_then(history_runtime::spawn_history_writer);
+        let proxy = proxy.clone();
+        *writer = history_runtime::history_db_path().and_then(|path| {
+            history_runtime::spawn_history_writer(path, move || proxy.history_changed())
+        });
     }
     writer.as_mut()
 }
@@ -401,7 +408,7 @@ pub(crate) fn open_history_deletion(host: &mut WindowHost) {
     let proxy = host.render.event_proxy.clone();
     let queued = {
         let mut writer = host.command.history_writer.borrow_mut();
-        history_writer(&mut writer).is_some_and(|writer| {
+        history_writer(&mut writer, &proxy).is_some_and(|writer| {
             writer.submit(move |store| {
                 let entries = store
                     .map_err(|error| format!("Persistent history is not available: {error}"))
@@ -466,7 +473,7 @@ pub(crate) fn submit_history_mutation(
     let proxy = host.render.event_proxy.clone();
     let queued = {
         let mut writer = host.command.history_writer.borrow_mut();
-        history_writer(&mut writer).is_some_and(|writer| {
+        history_writer(&mut writer, &proxy).is_some_and(|writer| {
             writer.submit(move |store| {
                 let result = store
                     .map_err(|error| format!("Persistent history is not available: {error}"))
