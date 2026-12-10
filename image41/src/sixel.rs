@@ -267,12 +267,14 @@ fn process_raster(
             usize::from_radix_10_checked(value).0
         }
     };
-    let pan = next(1)?.max(1);
-    let pad = next(1)?.max(1);
+    let aspect = next(1)
+        .zip(next(1))
+        .map(|(pan, pad)| (pan.max(1), pad.max(1)));
     extent.width = extent.width.max(next(0)?);
     extent.declared_height = extent.declared_height.max(next(0)?);
     checked_size(extent.width, height.max(extent.declared_height), max_bytes)?;
-    extent.pixel_aspect = Some((pan, pad));
+    // An unrepresentable aspect ratio does not invalidate the raster size.
+    extent.pixel_aspect = aspect;
     Some(processed)
 }
 
@@ -440,6 +442,19 @@ mod tests {
         assert_eq!((tall.width, tall.height), (1, 12));
         assert_eq!(tall.frames[0].pixels, square.frames[0].pixels.repeat(2));
         assert!(parse_sixel(default_sixel_params(), b"\"2;1~", 47).is_none());
+    }
+
+    #[test]
+    fn an_out_of_range_aspect_value_keeps_the_raster_at_square_pixels() {
+        let square = parse_sixel(default_sixel_params(), b"\"1;1;2;6~", 48).unwrap();
+        let overflow = parse_sixel(
+            default_sixel_params(),
+            b"\"999999999999999999999999999999999999999999;2;2;6~",
+            48,
+        )
+        .unwrap();
+        assert_eq!((overflow.width, overflow.height), (2, 6));
+        assert_eq!(overflow.frames[0].pixels, square.frames[0].pixels);
     }
 
     #[test]

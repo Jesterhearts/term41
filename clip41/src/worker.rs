@@ -216,19 +216,16 @@ fn run(
             }
             Request::SetSelections(kinds, text, callback) => {
                 use super::WriteOutcome;
-                let mut outcome = WriteOutcome::System;
-                for kind in kinds {
-                    match backend.set(kind, &text) {
-                        Ok(WriteOutcome::LocalOnly) if outcome == WriteOutcome::System => {
-                            outcome = WriteOutcome::LocalOnly
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
+                let outcome = kinds
+                    .into_iter()
+                    .map(|kind| {
+                        backend.set(kind, &text).unwrap_or_else(|error| {
                             log::warn!("clipboard set failed: {error}");
-                            outcome = WriteOutcome::Failed;
-                        }
-                    }
-                }
+                            WriteOutcome::Failed
+                        })
+                    })
+                    .reduce(WriteOutcome::combine)
+                    .unwrap_or(WriteOutcome::System);
                 next = finish_write(&idle, after_write);
                 callback(outcome);
             }
@@ -381,6 +378,23 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_write_is_reported_even_if_another_selection_is_local_only() {
+        use super::super::WriteOutcome;
+        assert_eq!(
+            WriteOutcome::System.combine(WriteOutcome::LocalOnly),
+            WriteOutcome::System
+        );
+        assert_eq!(
+            WriteOutcome::LocalOnly.combine(WriteOutcome::System),
+            WriteOutcome::System
+        );
+        assert_eq!(
+            WriteOutcome::System.combine(WriteOutcome::Failed),
+            WriteOutcome::Failed
+        );
+    }
 
     #[test]
     fn an_accepted_write_has_a_deadline_until_the_worker_completes_it() {

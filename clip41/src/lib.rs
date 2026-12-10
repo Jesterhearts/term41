@@ -40,9 +40,26 @@ pub enum ClipboardKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteOutcome {
+    /// No write failed. If any selections were requested, at least one
+    /// system selection was updated.
     System,
+    /// All requested selections were updated only in the local buffer.
     LocalOnly,
+    /// At least one requested selection could not be written.
     Failed,
+}
+
+impl WriteOutcome {
+    fn combine(
+        self,
+        other: Self,
+    ) -> Self {
+        match (self, other) {
+            (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
+            (Self::System, _) | (_, Self::System) => Self::System,
+            (Self::LocalOnly, Self::LocalOnly) => Self::LocalOnly,
+        }
+    }
 }
 
 pub enum ClipboardRead {
