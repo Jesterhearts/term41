@@ -105,7 +105,7 @@ pub(crate) fn handle_kitty_graphics(
             image41::kitty::decode_payload_bounded(
                 &cmd,
                 &cmd.payload,
-                limits.kitty_graphics_storage_bytes,
+                kitty_decode_limit(&cmd, limits),
             )
         })
     } else {
@@ -136,6 +136,21 @@ pub(crate) fn handle_kitty_graphics(
         .then(|| store.resolve_existing_id(&cmd))
         .flatten()
         .filter(|&id| store.virtual_placement(id, cmd.placement_id).is_some());
+    if cmd.action == b'd' && cmd.placement_id == 0 {
+        let pending = &mut terminal.images.pending_kitty_roots;
+        match cmd.delete.to_ascii_lowercase() {
+            b'i' if cmd.image_id != 0 => {
+                pending.remove(&KittyRootKey::Id(cmd.image_id));
+            }
+            b'n' if cmd.image_number != 0 => {
+                pending.remove(&KittyRootKey::Number(cmd.image_number));
+                if let Some(id) = store.resolve_existing_id(&cmd) {
+                    pending.remove(&KittyRootKey::Id(id));
+                }
+            }
+            _ => {}
+        }
+    }
     match cmd.action {
         b'q' => handle_kitty_query(
             &cmd,
@@ -477,6 +492,7 @@ fn store_kitty_image(
     screen: &mut Screen,
     stash: &mut Screen,
     palette: &ColorPalette,
+    mut protected: HashSet<u32>,
 ) -> Result<(), &'static str> {
     if id == 0 {
         return Ok(());
@@ -488,7 +504,7 @@ fn store_kitty_image(
         referenced.extend(lifecycle_ops::referenced_kitty_image_ids(
             stash, store, palette,
         ));
-        let protected = store.resolve_existing_id(cmd).into_iter().collect();
+        protected.extend(store.resolve_existing_id(cmd));
         store.store_with_eviction(
             id,
             image,
@@ -518,8 +534,19 @@ fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::Deco
         &request.cmd,
         &request.path,
         request.delete,
-        request.limits.kitty_graphics_storage_bytes,
+        kitty_decode_limit(&request.cmd, request.limits),
     )
+}
+
+fn kitty_decode_limit(
+    cmd: &image41::kitty::KittyCommand,
+    limits: TerminalLimits,
+) -> usize {
+    if cmd.action == b'T' && cmd.image_id == 0 && cmd.image_number == 0 && !cmd.virtual_placement {
+        limits.inline_graphics_decoded_bytes
+    } else {
+        limits.kitty_graphics_storage_bytes
+    }
 }
 
 pub(crate) fn apply_decoded_kitty_file_request(
@@ -555,7 +582,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
     let limits = terminal.protocol.limits;
     if decoded.as_ref().is_some_and(|image| {
         crate::image::decoded_bytes(image)
-            .is_none_or(|bytes| bytes > limits.kitty_graphics_storage_bytes)
+            .is_none_or(|bytes| bytes > kitty_decode_limit(&request.cmd, limits))
     }) {
         send_kitty_response(
             &request.cmd,
@@ -637,7 +664,17 @@ pub(crate) fn apply_decoded_kitty_file_request(
         }
         (KittyFileAction::Transmit, Some(image)) => {
             let id = store.resolve_transmission_id(&cmd);
-            match store_kitty_image(store, &cmd, id, image, limits, screen, stash, palette) {
+            match store_kitty_image(
+                store,
+                &cmd,
+                id,
+                image,
+                limits,
+                screen,
+                stash,
+                palette,
+                HashSet::new(),
+            ) {
                 Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
                 Err(message) => {
                     send_kitty_response(&cmd, id, false, message, request.c1_mode, pending_output)
@@ -664,55 +701,21 @@ pub(crate) fn apply_decoded_kitty_file_request(
             }
             let (row, col, move_cursor) = target.anchor;
             let id = store.resolve_transmission_id(&cmd);
-            if let Err(message) = store_kitty_image(
-                store,
-                &cmd,
-                id,
-                image.clone(),
-                limits,
-                screen,
-                stash,
-                palette,
-            ) {
-                send_kitty_response(&cmd, id, false, message, request.c1_mode, pending_output);
-                return;
-            }
-            if cmd.virtual_placement {
-                match store_kitty_virtual_placement(
-                    store,
-                    screen,
-                    &cmd,
-                    id,
-                    (cell_width, cell_height),
-                ) {
-                    Ok(()) => {
-                        send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output)
-                    }
-                    Err(message) => send_kitty_response(
-                        &cmd,
-                        id,
-                        false,
-                        message,
-                        request.c1_mode,
-                        pending_output,
-                    ),
-                }
-                return;
-            }
-            match place_kitty_image_at(
+            match transmit_kitty_placement(
                 image,
                 &cmd,
                 id,
                 store,
                 screen,
+                stash,
                 viewport,
                 next_image_id,
-                cell_height,
-                cell_width,
+                (cell_width, cell_height),
                 row,
                 col,
                 move_cursor && !cmd.no_move_cursor,
-                limits.inline_graphics_decoded_bytes,
+                limits,
+                palette,
             ) {
                 Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
                 Err(message) => {
@@ -787,13 +790,55 @@ fn place_kitty_image_at(
     move_cursor: bool,
     inline_limit: usize,
 ) -> Result<(), &'static str> {
+    let prepared = prepare_kitty_placement(
+        image,
+        cmd,
+        kitty_image_id,
+        store,
+        screen,
+        (cell_width, cell_height),
+        row,
+        col,
+        inline_limit,
+        false,
+    )?;
+    commit_kitty_placement(
+        prepared,
+        store,
+        screen,
+        viewport,
+        next_image_id,
+        move_cursor,
+    );
+    Ok(())
+}
+
+struct PreparedKittyPlacement {
+    placement: PlacedImage,
+    existing: Option<u64>,
+    rows: u32,
+    cols: u32,
+}
+
+fn prepare_kitty_placement(
+    image: image41::DecodedImage,
+    cmd: &image41::kitty::KittyCommand,
+    kitty_image_id: u32,
+    store: &image41::kitty::KittyImageStore,
+    screen: &mut Screen,
+    cell_size: (u32, u32),
+    row: usize,
+    col: u32,
+    inline_limit: usize,
+    replace_root: bool,
+) -> Result<PreparedKittyPlacement, &'static str> {
     if cmd.virtual_placement {
         return Err("EINVAL");
     }
 
     // A second placement command for the same image generation moves the
     // placement. A new transmission with the same image ID has a new identity.
-    let existing = if kitty_image_id != 0 && cmd.placement_id != 0 {
+    let previous_slot = if kitty_image_id != 0 && cmd.placement_id != 0 {
         find_physical_placement(&screen.images, store, kitty_image_id, cmd.placement_id)
             .or_else(|| {
                 screen.scrollback_blocks.iter().rev().find_map(|block| {
@@ -804,6 +849,7 @@ fn place_kitty_image_at(
     } else {
         None
     };
+    let existing = previous_slot.filter(|_| !replace_root);
     let relative_to = relative_placement(cmd, screen, store)?;
     if relative_to.is_none()
         && screen
@@ -815,6 +861,7 @@ fn place_kitty_image_at(
                     && placement.row == row
                     && placement.col == col
                     && Some(placement.id) != existing
+                    && !(replace_root && placement.kitty_image_id == Some(kitty_image_id))
             })
             .nth(15)
             .is_some()
@@ -845,7 +892,7 @@ fn place_kitty_image_at(
         cell_span: (cmd.columns, cmd.rows),
         offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
     };
-    let layout = geometry.layout((cell_width, cell_height)).ok_or("EINVAL")?;
+    let layout = geometry.layout(cell_size).ok_or("EINVAL")?;
 
     let (image, placement_charge) = if kitty_image_id == 0 {
         crate::image::retain_inline_kitty(
@@ -855,7 +902,7 @@ fn place_kitty_image_at(
         )
         .ok_or("ENOSPC")?
     } else {
-        let placement_charge = existing
+        let placement_charge = previous_slot
             .and_then(|id| {
                 screen.images.get(&id).or_else(|| {
                     screen
@@ -878,39 +925,16 @@ fn place_kitty_image_at(
         (image, placement_charge)
     };
 
-    if kitty_image_id != 0 && cmd.placement_id != 0 {
-        if let Some(parent) = existing
-            && let Some(block) = screen
-                .scrollback_blocks
-                .iter_mut()
-                .rev()
-                .find(|block| block.images.contains_key(&parent))
-        {
-            crate::image::move_relative_descendants(&mut block.images, &mut screen.images, parent);
-        }
-        remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
-        if store
-            .virtual_placement(kitty_image_id, cmd.placement_id)
-            .is_some()
-        {
-            store.remove_virtual_placements(kitty_image_id, Some(cmd.placement_id));
-            remove_detached_screen_placements(screen, store);
-        }
-    }
-
-    let id = existing.unwrap_or_else(|| {
-        let id = *next_image_id;
-        *next_image_id += 1;
-        id
-    });
-    screen.images.insert(
-        id,
-        PlacedImage {
+    Ok(PreparedKittyPlacement {
+        existing,
+        rows: layout.rows,
+        cols: layout.cols,
+        placement: PlacedImage {
             image,
             placement_charge: Some(placement_charge),
             kitty_geometry: Some(geometry),
             name: None,
-            id,
+            id: 0,
             kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
             is_kitty: true,
             kitty_placement_id: (kitty_image_id != 0 && cmd.placement_id != 0)
@@ -925,17 +949,65 @@ fn place_kitty_image_at(
             z_index: cmd.z_index,
             placed_at: Instant::now(),
         },
-    );
-    store.mark_image_updated(kitty_image_id);
+    })
+}
+
+fn commit_kitty_placement(
+    prepared: PreparedKittyPlacement,
+    store: &mut image41::kitty::KittyImageStore,
+    screen: &mut Screen,
+    viewport: &Viewport,
+    next_image_id: &mut u64,
+    move_cursor: bool,
+) {
+    let PreparedKittyPlacement {
+        mut placement,
+        existing,
+        rows,
+        cols,
+    } = prepared;
+    if let Some(kitty_image_id) = placement.kitty_image_id
+        && let Some(placement_id) = placement.kitty_placement_id
+    {
+        if let Some(parent) = existing
+            && let Some(block) = screen
+                .scrollback_blocks
+                .iter_mut()
+                .rev()
+                .find(|block| block.images.contains_key(&parent))
+        {
+            crate::image::move_relative_descendants(&mut block.images, &mut screen.images, parent);
+        }
+        remove_kitty_physical_placement(screen, kitty_image_id, placement_id);
+        if store
+            .virtual_placement(kitty_image_id, placement_id)
+            .is_some()
+        {
+            store.remove_virtual_placements(kitty_image_id, Some(placement_id));
+            remove_detached_screen_placements(screen, store);
+        }
+    }
+
+    placement.id = existing.unwrap_or_else(|| {
+        let id = *next_image_id;
+        *next_image_id += 1;
+        id
+    });
+    if let Some(kitty_image_id) = placement.kitty_image_id {
+        if let crate::image::PlacedImageData::Kitty { generation, .. } = &mut placement.image {
+            *generation = store.image_generation(kitty_image_id);
+        }
+        store.mark_image_updated(kitty_image_id);
+    }
+    let (row, col) = (placement.row, placement.col);
+    screen.images.insert(placement.id, placement);
 
     if move_cursor && screen::active_row_index(screen, viewport) == row && screen.cursor.col == col
     {
-        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows);
+        crate::image::advance_cursor_after_inline_image(screen, viewport, rows);
         let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
-        screen.cursor.col = col.saturating_add(layout.cols).min(right);
+        screen.cursor.col = col.saturating_add(cols).min(right);
     }
-
-    Ok(())
 }
 
 fn virtual_descendants_after_placement(
@@ -977,10 +1049,27 @@ fn store_kitty_virtual_placement(
     kitty_image_id: u32,
     cell_size: (u32, u32),
 ) -> Result<(), &'static str> {
-    if kitty_image_id == 0 || cmd.parent_image_id != 0 || cmd.parent_placement_id != 0 {
+    let image = store.get(kitty_image_id).ok_or("ENOENT")?;
+    validate_virtual_placement(image, cmd, kitty_image_id, cell_size)?;
+    store
+        .store_virtual_placement(kitty_image_id, cmd)
+        .map_err(|_| "ENOSPC")?;
+    if cmd.placement_id != 0 {
+        remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
+        remove_detached_screen_placements(screen, store);
+    }
+    Ok(())
+}
+
+fn validate_virtual_placement(
+    image: &image41::DecodedImage,
+    cmd: &image41::kitty::KittyCommand,
+    image_id: u32,
+    cell_size: (u32, u32),
+) -> Result<(), &'static str> {
+    if image_id == 0 || cmd.parent_image_id != 0 || cmd.parent_placement_id != 0 {
         return Err("EINVAL");
     }
-    let image = store.get(kitty_image_id).ok_or("ENOENT")?;
     let [_, _, width, height] =
         image41::kitty::source_rect(image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
     crate::image::kitty_image_layout(
@@ -990,14 +1079,95 @@ fn store_kitty_virtual_placement(
         (cmd.cell_x_offset, cmd.cell_y_offset),
     )
     .ok_or("EINVAL")?;
-    store
-        .store_virtual_placement(kitty_image_id, cmd)
-        .map_err(|_| "ENOSPC")?;
-    if cmd.placement_id != 0 {
-        remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
-        remove_detached_screen_placements(screen, store);
-    }
     Ok(())
+}
+
+fn transmit_kitty_placement(
+    image: image41::DecodedImage,
+    cmd: &image41::kitty::KittyCommand,
+    id: u32,
+    store: &mut image41::kitty::KittyImageStore,
+    screen: &mut Screen,
+    stash: &mut Screen,
+    viewport: &Viewport,
+    next_image_id: &mut u64,
+    cell_size: (u32, u32),
+    row: usize,
+    col: u32,
+    move_cursor: bool,
+    limits: TerminalLimits,
+    palette: &ColorPalette,
+) -> Result<(), &'static str> {
+    if cmd.virtual_placement {
+        validate_virtual_placement(&image, cmd, id, cell_size)?;
+        if !store.can_add_virtual_after_transmit(id) {
+            return Err("ENOSPC");
+        }
+        store_kitty_image(
+            store,
+            cmd,
+            id,
+            image,
+            limits,
+            screen,
+            stash,
+            palette,
+            HashSet::new(),
+        )?;
+        // The store holds fewer placements after replacing the old root.
+        return store.store_virtual_placement(id, cmd).map_err(|_| "ENOSPC");
+    }
+
+    let prepared = prepare_kitty_placement(
+        image.clone(),
+        cmd,
+        id,
+        store,
+        screen,
+        cell_size,
+        row,
+        col,
+        limits.inline_graphics_decoded_bytes,
+        id != 0,
+    )?;
+    let protected = placement_parent_images(screen, prepared.placement.relative_to)?;
+    if id != 0 && protected.contains(&id) {
+        return Err("ENOPARENT");
+    }
+    store_kitty_image(
+        store, cmd, id, image, limits, screen, stash, palette, protected,
+    )?;
+    commit_kitty_placement(
+        prepared,
+        store,
+        screen,
+        viewport,
+        next_image_id,
+        move_cursor,
+    );
+    Ok(())
+}
+
+fn placement_parent_images(
+    screen: &Screen,
+    mut relative: Option<RelativePlacement>,
+) -> Result<HashSet<u32>, &'static str> {
+    let mut images = HashSet::new();
+    // The placement was already checked for cycles and depth.
+    while let Some(anchor) = relative {
+        match anchor.parent {
+            PlacementParent::Physical(id) => {
+                let parent = screen.images.get(&id).ok_or("ENOPARENT")?;
+                images.extend(parent.kitty_image_id);
+                relative = parent.relative_to;
+            }
+            PlacementParent::Virtual(parent) => {
+                images.insert(parent.image_id);
+                break;
+            }
+        }
+    }
+    Ok(images)
 }
 
 fn remove_kitty_physical_placement(
@@ -1302,9 +1472,17 @@ fn handle_kitty_transmit(
     let id = store.resolve_transmission_id(cmd);
     match decoded {
         Some(image) => {
-            if let Err(message) =
-                store_kitty_image(store, cmd, id, image, limits, screen, stash, palette)
-            {
+            if let Err(message) = store_kitty_image(
+                store,
+                cmd,
+                id,
+                image,
+                limits,
+                screen,
+                stash,
+                palette,
+                HashSet::new(),
+            ) {
                 send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
                 return;
             }
@@ -1354,14 +1532,18 @@ fn handle_kitty_transmit_display(
         );
         return;
     }
-    match display_target(screen_epoch, cmd, screen, viewport, store).and_then(|target| {
-        make_file_request(
-            cmd,
-            KittyFileAction::TransmitDisplay(target),
-            c1_mode,
-            limits,
-        )
-    }) {
+    let target = display_target(screen_epoch, cmd, screen, viewport, store);
+    match target
+        .as_ref()
+        .map_err(|message| *message)
+        .and_then(|target| {
+            make_file_request(
+                cmd,
+                KittyFileAction::TransmitDisplay(target.clone()),
+                c1_mode,
+                limits,
+            )
+        }) {
         Ok(Some(request)) => {
             handle_file_request(request, file_permission, pending_output, file_requests);
             return;
@@ -1382,45 +1564,22 @@ fn handle_kitty_transmit_display(
     let id = store.resolve_transmission_id(cmd);
     match decoded {
         Some(image) => {
-            if let Err(message) = store_kitty_image(
-                store,
-                cmd,
-                id,
-                image.clone(),
-                limits,
-                screen,
-                stash,
-                palette,
-            ) {
-                send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
-                return;
-            }
-            if cmd.virtual_placement {
-                match store_kitty_virtual_placement(
-                    store,
-                    screen,
-                    cmd,
-                    id,
-                    (cell_width, cell_height),
-                ) {
-                    Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
-                    Err(message) => {
-                        send_kitty_response(cmd, id, false, message, c1_mode, pending_output)
-                    }
-                }
-                return;
-            }
-            let placed = place_kitty_image(
+            let (row, col, move_cursor) = target.unwrap().anchor;
+            let placed = transmit_kitty_placement(
                 image,
                 cmd,
                 id,
                 store,
                 screen,
+                stash,
                 viewport,
                 next_image_id,
-                cell_height,
-                cell_width,
-                limits.inline_graphics_decoded_bytes,
+                (cell_width, cell_height),
+                row,
+                col,
+                move_cursor && !cmd.no_move_cursor,
+                limits,
+                palette,
             );
             match placed {
                 Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
@@ -2060,6 +2219,86 @@ mod tests {
     }
 
     #[test]
+    fn invalid_kitty_replacement_preserves_pixels_and_placement() {
+        let path = write_temp_payload("invalid-replacement", &[0, 255, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,p=9,C=1;/wAA/w==\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        let id = visible_images(&term)[0].id;
+        term.take_pending_output();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,p=9,x=2,C=1;AP8A/w==\x1b\\");
+        assert!(term.take_pending_output().ends_with(b";EINVAL\x1b\\"));
+        term.process(
+            format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47,p=9,x=2,C=1;{encoded}\x1b\\").as_bytes(),
+        );
+        let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+        assert!(
+            term.inner
+                .apply_prepared_kitty_file(file)
+                .host_bytes
+                .ends_with(b";EINVAL\x1b\\")
+        );
+        assert_eq!(
+            term.kitty_images().get(47).unwrap().frames[0].pixels,
+            [255, 0, 0, 255]
+        );
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, id);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deleting_one_pending_kitty_root_does_not_cancel_others() {
+        let path = write_temp_payload("deleted-pending", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        for id in [47, 48] {
+            term.process(
+                format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i={id},C=1;{encoded}\x1b\\").as_bytes(),
+            );
+        }
+        let requests = std::mem::take(&mut term.effects.kitty_file_requests);
+        assert_eq!(requests.len(), 2);
+        term.process(b"\x1b_Ga=d,d=I,i=47\x1b\\");
+        for request in requests {
+            term.inner.apply_prepared_kitty_file(request.prepare());
+        }
+        assert!(term.kitty_images().get(47).is_none());
+        assert!(term.kitty_images().get(48).is_some());
+        assert_eq!(visible_images(&term).len(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn anonymous_kitty_display_does_not_use_the_reusable_storage_budget() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.limits.kitty_graphics_storage_bytes = 0;
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=47;/wAA/w==\x1b\\");
+        assert!(term.kitty_images().get(47).is_none());
+    }
+
+    #[test]
+    fn kitty_anchor_does_not_depend_on_read_boundaries() {
+        let scroll = b"one\r\ntwo\r\nthree\r\nfour\r\nfive";
+        let place = b"\x1b[4;2H\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\";
+        for split in [false, true] {
+            let mut term = TestTerm::new(8, 4, 0, 16, 8);
+            if split {
+                term.process(scroll);
+                term.process(place);
+            } else {
+                term.process(&[scroll.as_slice(), place.as_slice()].concat());
+            }
+            let images = visible_images(&term);
+            assert_eq!((images[0].screen_row, images[0].screen_col), (3, 1));
+        }
+    }
+
+    #[test]
     fn deferred_root_upload_preserves_newer_frame_and_placement_changes() {
         let path = write_temp_payload("older-root-update", &[255, 0, 0, 255]);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
@@ -2189,12 +2428,12 @@ mod tests {
             },
         );
 
-        term.process(b"\x1bPq~~~~~\x1b\\");
-        term.process(b"\x1bPq!3~\x1b\\");
+        term.process(b"\x1bP7q~~~~~\x1b\\");
+        term.process(b"\x1bP7q!3~\x1b\\");
         assert!(visible_images(&term).is_empty());
         assert_eq!(term.active.cursor.row, 0);
 
-        term.process(b"\x1bPq!2~\x1b\\");
+        term.process(b"\x1bP7q!2~\x1b\\");
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
         assert_eq!((images[0].display_width, images[0].display_height), (2, 6));

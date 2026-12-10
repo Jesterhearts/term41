@@ -900,6 +900,18 @@ impl KittyImageStore {
         Ok(())
     }
 
+    /// A new transmission replaces all virtual placements of its image.
+    pub fn can_add_virtual_after_transmit(
+        &self,
+        image_id: u32,
+    ) -> bool {
+        self.virtual_placements.len() < MAX_VIRTUAL_PLACEMENTS
+            || self
+                .virtual_placements
+                .keys()
+                .any(|(id, _)| *id == image_id)
+    }
+
     /// Invalidates lookups that map placeholder text to virtual placements.
     pub fn virtual_placement_revision(&self) -> u64 {
         self.virtual_placement_revision
