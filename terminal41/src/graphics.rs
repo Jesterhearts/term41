@@ -800,7 +800,7 @@ fn place_kitty_image_at(
         row,
         col,
         inline_limit,
-        false,
+        None,
     )?;
     commit_kitty_placement(
         prepared,
@@ -830,7 +830,7 @@ fn prepare_kitty_placement(
     row: usize,
     col: u32,
     inline_limit: usize,
-    replace_root: bool,
+    replacement_stash: Option<&Screen>,
 ) -> Result<PreparedKittyPlacement, &'static str> {
     if cmd.virtual_placement {
         return Err("EINVAL");
@@ -849,6 +849,7 @@ fn prepare_kitty_placement(
     } else {
         None
     };
+    let replace_root = replacement_stash.is_some();
     let existing = previous_slot
         .filter(|_| !replace_root)
         .map(|image| image.id);
@@ -907,20 +908,18 @@ fn prepare_kitty_placement(
         let placement_charge = previous_slot
             .and_then(|placement| placement.placement_charge.clone())
             .or_else(|| {
-                if !replace_root {
-                    return None;
-                }
-                // Replacing the root removes its previous placements, so
-                // transfer one of their charges without releasing it early.
-                screen
-                    .images
-                    .values()
-                    .chain(
-                        screen
+                let stash = replacement_stash?;
+                // Both screens share this budget, and replacing a root
+                // removes all its old placements from either screen.
+                [&*screen, stash]
+                    .into_iter()
+                    .flat_map(|screen| {
+                        let archived = screen
                             .scrollback_blocks
                             .iter()
-                            .flat_map(|block| block.images.values()),
-                    )
+                            .flat_map(|block| block.images.values());
+                        screen.images.values().chain(archived)
+                    })
                     .filter(|placement| placement.kitty_image_id == Some(kitty_image_id))
                     .find_map(|placement| placement.placement_charge.clone())
             })
@@ -1140,7 +1139,7 @@ fn transmit_kitty_placement(
         row,
         col,
         limits.inline_graphics_decoded_bytes,
-        id != 0,
+        (id != 0).then_some(&*stash),
     )?;
     let protected = placement_parent_images(screen, prepared.placement.relative_to)?;
     if id != 0 && protected.contains(&id) {
@@ -2263,17 +2262,28 @@ mod tests {
 
     #[test]
     fn replacing_an_image_can_reuse_its_placement_budget() {
-        let mut term = TestTerm::new_80x24();
-        term.protocol.limits.inline_graphics_decoded_bytes = crate::image::PlacementCharge::BYTES;
-        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;/wAA/w==\x1b\\");
-        assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
-        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;AP8A/w==\x1b\\");
-        assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
-        assert_eq!(visible_images(&term).len(), 1);
-        assert_eq!(
-            term.kitty_images().get(47).unwrap().frames[0].pixels,
-            [0, 255, 0, 255]
-        );
+        for switch_screens in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            term.protocol.limits.inline_graphics_decoded_bytes =
+                crate::image::PlacementCharge::BYTES;
+            if switch_screens {
+                term.process(b"\x1b[?47h");
+            }
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;/wAA/w==\x1b\\");
+            assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+            if switch_screens {
+                term.process(b"\x1b[?47l");
+                assert_eq!(term.stash.images.len(), 1);
+            }
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;AP8A/w==\x1b\\");
+            assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+            assert_eq!(visible_images(&term).len(), 1);
+            assert!(term.stash.images.is_empty());
+            assert_eq!(
+                term.kitty_images().get(47).unwrap().frames[0].pixels,
+                [0, 255, 0, 255]
+            );
+        }
     }
 
     #[test]
