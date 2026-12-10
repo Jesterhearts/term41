@@ -430,6 +430,10 @@ impl TerminalProcessor {
                     self.repeat = Some((status_line, remaining));
                 }
                 dispatch::PendingApplication::Macro(id) => {
+                    if stack_depth == 1 {
+                        self.remaining_macro_bytes = 1024 * 1024;
+                        self.remaining_macro_invocations = 256;
+                    }
                     let protocol = &access.terminal().protocol;
                     if self.remaining_macro_invocations > 0
                         && stack_depth <= protocol.limits.macro_invocation_depth.min(32)
@@ -461,10 +465,6 @@ impl TerminalProcessor {
                     self.macro_inputs.pop();
                 }
             }
-        }
-        if root_offset == data.len() && !self.has_pending_work() {
-            self.remaining_macro_bytes = 1024 * 1024;
-            self.remaining_macro_invocations = 256;
         }
         flush_deferred_palette_rows(access.terminal());
         access.finish_scroll(popped_before);

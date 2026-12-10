@@ -38,6 +38,12 @@ pub(crate) fn reflow_rows(
     } else {
         reflow_linear_rows(grid, new_width, positions, max_rows);
     }
+    // Trimming blank tail rows before reflow can leave the last retained row
+    // marked as wrapped even though there is no continuation to join.
+    if let Some(last) = grid.rows.back_mut() {
+        last.wrapped = false;
+        last.wrap_end = None;
+    }
 }
 
 fn reflow_linear_rows(
@@ -233,12 +239,6 @@ fn grow(
     } else {
         grid.rows[dst].resize_styled(new_width as u32, fg, fg_source, bg, bg_source);
         grid.rows.truncate(dst + 1);
-    }
-    // Trimming blank tail rows before reflow can leave the last retained row
-    // marked as wrapped even though there is no continuation to join.
-    if let Some(last) = grid.rows.back_mut() {
-        last.wrapped = false;
-        last.wrap_end = None;
     }
 }
 

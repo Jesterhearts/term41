@@ -2273,7 +2273,7 @@ mod integration_tests {
             let mut term = TestTerm::new(5, 3, 100, 16, 8);
             term.process(b"ABCDE\r\nFGHIJ");
             term.resize(5, 5);
-            term.process(b"\x1b[?69h\x1b[2;4s\x1b[H");
+            term.process(b"\x1b[?69h\x1b[2;4s\x1b[1;2H");
             term.process(command);
 
             for (row, expected) in expected_rows.into_iter().enumerate() {
@@ -2287,13 +2287,54 @@ mod integration_tests {
     fn csi_line_edits_with_horizontal_margins_use_active_page() {
         let mut term = TestTerm::new(5, 5, 100, 16, 8);
         term.process(b"12345\x1b[1UABCDE\r\nFGHIJ");
-        term.process(b"\x1b[?69h\x1b[2;4s\x1b[H\x1b[M");
+        term.process(b"\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b[M");
 
         assert_eq!(visible_row_text(&term, 0), "AGHIE");
         assert_eq!(visible_row_text(&term, 1), "F   J");
 
         term.process(b"\x1b[1V");
         assert_eq!(visible_row_text(&term, 0), "12345");
+    }
+
+    #[test]
+    fn csi_line_edits_ignore_a_cursor_outside_the_horizontal_margins() {
+        for command in [b"\x1b[L", b"\x1b[M"] {
+            let mut term = TestTerm::new(5, 3, 100, 16, 8);
+            term.process(b"ABCDE\r\nFGHIJ\x1b[?69h\x1b[2;4s\x1b[1;1H");
+            term.process(command);
+            assert_eq!(visible_row_text(&term, 0), "ABCDE");
+            assert_eq!(visible_row_text(&term, 1), "FGHIJ");
+        }
+    }
+
+    #[test]
+    fn rectangles_and_relative_tabs_use_the_current_origin() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[?6h");
+        term.process(b"\x1b[65;1;1;1;1$x\x1b[1;1;1;1;1;2;2;1$v");
+        assert_eq!(visible_row_text(&term, 0), "          ");
+        assert_eq!(visible_row_text(&term, 1), "  A       ");
+        assert_eq!(visible_row_text(&term, 2), "   A      ");
+        term.process(b"\x1b[H\tT");
+        assert_eq!(visible_row_text(&term, 1), "  A  T    ");
+        term.process(b"\x1b[H\x08B");
+        assert_eq!(visible_row_text(&term, 1), "  B  T    ");
+        term.process(b"\x1b[H\x1b[2IZ\x1b[2ZX");
+        assert_eq!(visible_row_text(&term, 1), "  X  Z    ");
+    }
+
+    #[test]
+    fn cursor_report_distinguishes_pending_wrap_from_addressing_outside_the_margin() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;6HX\x1b[6n\x1b[1;7H\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;6R\x1b[1;7R");
+    }
+
+    #[test]
+    fn tab_and_backspace_respect_horizontal_margins_without_origin_mode() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;3H\tT\x1b[1;3H\x08B");
+        assert_eq!(visible_row_text(&term, 0), "  B  T    ");
     }
 
     #[test]

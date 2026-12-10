@@ -1,6 +1,6 @@
 use super::AsciiControlBytes;
 use super::clamp_cursor_to_row_width;
-use super::current_row_display_cols;
+use super::cursor_tab_columns;
 use super::next_tab_stop;
 use crate::charset::GraphicSetSlot;
 use crate::screen;
@@ -47,12 +47,14 @@ pub(crate) fn execute_with_scrollback_policy(
             screen.last_char = None;
         }
         AsciiControlBytes::Backspace => {
-            clamp_cursor_to_row_width(screen, viewport);
-            screen.cursor.col = screen.cursor.col.saturating_sub(1);
+            let (left, _) = cursor_tab_columns(screen, viewport);
+            screen.cursor.col = super::visible_cursor_column(screen, viewport)
+                .saturating_sub(1)
+                .max(left);
             screen.last_char = None;
         }
         AsciiControlBytes::HorizontalTab => {
-            let cols = current_row_display_cols(screen, viewport);
+            let (_, cols) = cursor_tab_columns(screen, viewport);
             screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);
             screen.last_char = None;
         }

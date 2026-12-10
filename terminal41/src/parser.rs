@@ -702,16 +702,43 @@ fn next_tab_stop(
 fn prev_tab_stop(
     tab_stops: &[bool],
     start_col: u32,
+    left: u32,
 ) -> u32 {
-    if start_col == 0 {
-        return 0;
-    }
-    for c in (0..start_col as usize).rev() {
+    for c in (left as usize..start_col as usize).rev() {
         if tab_stops[c] {
             return c as u32;
         }
     }
-    0
+    left
+}
+
+pub(crate) fn visible_cursor_column(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    screen
+        .cursor
+        .col
+        .min(write::main_print_cols(screen, viewport) - 1)
+}
+
+fn cursor_tab_columns(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> (u32, u32) {
+    let cols = current_row_display_cols(screen, viewport);
+    let col = visible_cursor_column(screen, viewport);
+    let left = if col >= screen.left_margin {
+        screen.left_margin.min(cols - 1)
+    } else {
+        0
+    };
+    let right = if col <= screen.right_margin {
+        cols.min(screen.right_margin + 1)
+    } else {
+        cols
+    };
+    (left, right)
 }
 
 /// Fast path for a batched run of printable ASCII bytes (0x20..=0x7E).
@@ -1224,6 +1251,33 @@ mod integration_tests {
         term.process(b"\x1bP1;1;1!z414243\x1b\\");
         term.process(b"\x1b[1*z");
         assert!(visible_text(&term).trim().is_empty());
+    }
+
+    #[test]
+    fn independent_macro_invocations_do_not_share_a_read_budget() {
+        let run = |chunked| {
+            let mut term = TestTerm::new(300, 3, 100, 16, 8);
+            settings::set_feature_permissions(
+                &mut term.inner.protocol,
+                FeaturePermissions {
+                    macros: ProgramAllowlist::AllowAll,
+                    ..FeaturePermissions::default()
+                },
+            );
+            term.process(b"\x1bP1;1;1!z41\x1b\\");
+            let invocations = b"\x1b[1*z".repeat(280);
+            if chunked {
+                for chunk in invocations.chunks(17) {
+                    term.process(chunk);
+                }
+            } else {
+                term.process(&invocations);
+            }
+            visible_text(&term).trim().to_owned()
+        };
+        let expected = "A".repeat(280);
+        assert_eq!(run(true), expected);
+        assert_eq!(run(false), expected);
     }
 
     #[test]

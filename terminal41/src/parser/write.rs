@@ -661,18 +661,16 @@ fn put_8bit_byte_impl(
     byte: u8,
     insert_mode: bool,
 ) {
-    let ch = if charset::gr_charset_requires_translation(&screen.charset, screen.nrc_mode) {
-        let charset = screen.charset.gr_charset();
-        charset::translate_gr_byte(byte, charset, screen.nrc_mode, screen.upss).unwrap_or_else(
-            || {
-                let ch = char::from(byte);
-                SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
-            },
-        )
-    } else {
+    let ch = charset::translate_gr_byte(
+        byte,
+        screen.charset.gr_charset(),
+        screen.nrc_mode,
+        screen.upss,
+    )
+    .unwrap_or_else(|| {
         let ch = char::from(byte);
         SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
-    };
+    });
     put_char_impl(screen, viewport, target, ch, insert_mode, false);
 }
 

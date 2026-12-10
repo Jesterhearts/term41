@@ -524,10 +524,15 @@ impl SearchLayout {
         on_alt_screen: bool,
     ) -> Self {
         let popped = screen.grid.total_popped as u64;
-        if on_alt_screen {
+        if on_alt_screen || screen::page_memory_active(screen) {
             let viewport = screen::screen_viewport(screen, viewport);
             let top = viewport.top_index(screen.grid.rows.len());
-            let first = popped + top as u64;
+            let base = if on_alt_screen {
+                popped
+            } else {
+                screen::active_block_document_base(screen)
+            };
+            let first = base + top as u64;
             return Self {
                 first,
                 active_start: first,

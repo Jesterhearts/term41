@@ -24,7 +24,7 @@ pub(super) enum ItermQuery {
 }
 
 pub(super) fn parse(rest: &[u8]) -> ParsedOscAction<'_> {
-    if rest.starts_with(b"ReportCellSize") {
+    if rest == b"ReportCellSize" {
         return ParsedOscAction::ItermQuery(ItermQuery::ReportCellSize);
     }
     if rest == b"Capabilities" {

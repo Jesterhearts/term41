@@ -49,10 +49,7 @@ fn cursor_report_position(
     viewport: &Viewport,
     on_alt_screen: bool,
 ) -> (u32, u32) {
-    let col = screen
-        .cursor
-        .col
-        .min(current_row_display_cols(screen, viewport) - 1);
+    let col = super::visible_cursor_column(screen, viewport);
     if screen.origin_mode {
         return (
             screen.cursor.row.saturating_sub(screen.scroll_top) + 1,
@@ -722,7 +719,7 @@ fn apply_main_csi(
         }
         MainCsiAction::InsertLines { count } => {
             let n = count.max(1) as u32;
-            if screen.cursor.row >= screen.scroll_top && screen.cursor.row <= screen.scroll_bottom {
+            if cursor_inside_line_edit_region(screen, modes.declrmm) {
                 let top = screen.cursor.row;
                 if modes.declrmm {
                     grid::scroll_down_in_rect(
@@ -749,7 +746,7 @@ fn apply_main_csi(
         }
         MainCsiAction::DeleteLines { count } => {
             let n = count.max(1) as u32;
-            if screen.cursor.row >= screen.scroll_top && screen.cursor.row <= screen.scroll_bottom {
+            if cursor_inside_line_edit_region(screen, modes.declrmm) {
                 let top = screen.cursor.row;
                 if modes.declrmm {
                     grid::scroll_up_in_rect(
@@ -938,14 +935,15 @@ fn apply_main_csi(
             screen.cursor.col = 0;
         }
         MainCsiAction::CursorForwardTabulation { count } => {
-            let cols = current_row_display_cols(screen, &viewport);
+            let (_, cols) = super::cursor_tab_columns(screen, &viewport);
             for _ in 0..count.max(1) {
                 screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);
             }
         }
         MainCsiAction::CursorBackwardTabulation { count } => {
+            let (left, _) = super::cursor_tab_columns(screen, &viewport);
             for _ in 0..count.max(1) {
-                screen.cursor.col = prev_tab_stop(&screen.tab_stops, screen.cursor.col);
+                screen.cursor.col = prev_tab_stop(&screen.tab_stops, screen.cursor.col, left);
             }
         }
         MainCsiAction::TabClear { mode } => {
@@ -975,6 +973,15 @@ fn apply_main_csi(
             }
         }
     }
+}
+
+fn cursor_inside_line_edit_region(
+    screen: &Screen,
+    horizontal_margins: bool,
+) -> bool {
+    (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
+        && (!horizontal_margins
+            || (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col))
 }
 
 fn cancels_pending_wrap(action: &ParsedCsiAction<'_>) -> bool {
@@ -1020,7 +1027,8 @@ pub(crate) fn csi_apply(
     effects: &mut crate::TerminalEffects,
 ) {
     if cancels_pending_wrap(&action) {
-        clamp_cursor_to_row_width(state.screens.active, state.screens.viewport);
+        state.screens.active.cursor.col =
+            super::visible_cursor_column(state.screens.active, state.screens.viewport);
         state.screens.active.last_char = None;
     }
     if let ParsedCsiAction::Main(action) = action {
@@ -1109,6 +1117,26 @@ pub(crate) fn csi_apply(
                         ) && saved == *on_alt_screen)
                             || (mode == mode::PrivateMode::VisibilityReporting
                                 && saved == modes.visibility_reporting)
+                            || (!saved
+                                && matches!(
+                                    mode,
+                                    mode::PrivateMode::X10Mouse
+                                        | mode::PrivateMode::NormalMouse
+                                        | mode::PrivateMode::ButtonEventMouse
+                                        | mode::PrivateMode::AnyEventMouse
+                                        | mode::PrivateMode::Utf8Mouse
+                                        | mode::PrivateMode::SgrMouse
+                                        | mode::PrivateMode::UrxvtMouse
+                                        | mode::PrivateMode::SgrPixelsMouse
+                                )
+                                && query_private_mode(
+                                    modes,
+                                    screen,
+                                    *on_alt_screen,
+                                    dec_color,
+                                    cursor_style,
+                                    mode,
+                                ) == 2)
                         {
                             continue;
                         }
@@ -1346,6 +1374,16 @@ pub(crate) fn csi_apply(
             let view = screen::screen_viewport(screen, viewport);
             let rows = view.rows;
             let cols = view.cols;
+            let (row_origin, col_origin) = if screen.origin_mode {
+                (screen.scroll_top, screen.left_margin)
+            } else {
+                (0, 0)
+            };
+            let coordinate = |value: Option<&u16>, default, origin| {
+                u32::from(value.copied().unwrap_or(default).max(1)) - 1 + origin
+            };
+            let last_row = |value| coordinate(value, rows as u16, row_origin).min(rows - 1);
+            let last_col = |value| coordinate(value, cols as u16, col_origin).min(cols - 1);
             let p: Vec<u16> = params
                 .iter()
                 .filter_map(|group| group.first().copied())
@@ -1356,12 +1394,10 @@ pub(crate) fn csi_apply(
                 ParsedCsiAction::ChangeRectAttrs { .. } | ParsedCsiAction::ReverseRectAttrs { .. }
             ) && screen.attr_change_extent == grid::AttrChangeExtent::Stream
             {
-                let start_row = p.first().copied().unwrap_or(1).max(1) as u32 - 1;
-                let start_col = p.get(1).copied().unwrap_or(1).max(1) as u32 - 1;
-                let end_row = (p.get(2).copied().unwrap_or(rows as u16).max(1) as u32 - 1)
-                    .min(rows.saturating_sub(1));
-                let end_col = (p.get(3).copied().unwrap_or(cols as u16).max(1) as u32 - 1)
-                    .min(cols.saturating_sub(1));
+                let start_row = coordinate(p.first(), 1, row_origin);
+                let start_col = coordinate(p.get(1), 1, col_origin);
+                let end_row = last_row(p.get(2));
+                let end_col = last_col(p.get(3));
                 if start_row > end_row || (start_row == end_row && start_col > end_col) {
                     return;
                 }
@@ -1400,12 +1436,10 @@ pub(crate) fn csi_apply(
             } else {
                 (0, p.as_slice())
             };
-            let rect_top = coords.first().copied().unwrap_or(1).max(1) as u32 - 1;
-            let rect_left = coords.get(1).copied().unwrap_or(1).max(1) as u32 - 1;
-            let rect_bottom = (coords.get(2).copied().unwrap_or(rows as u16).max(1) as u32 - 1)
-                .min(rows.saturating_sub(1));
-            let rect_right = (coords.get(3).copied().unwrap_or(cols as u16).max(1) as u32 - 1)
-                .min(cols.saturating_sub(1));
+            let rect_top = coordinate(coords.first(), 1, row_origin);
+            let rect_left = coordinate(coords.get(1), 1, col_origin);
+            let rect_bottom = last_row(coords.get(2));
+            let rect_right = last_col(coords.get(3));
 
             if rect_top > rect_bottom || rect_left > rect_right {
                 return;
@@ -1460,8 +1494,8 @@ pub(crate) fn csi_apply(
                 }
                 ParsedCsiAction::CopyRect { .. } => {
                     let src_page = p.get(4).copied().unwrap_or(1);
-                    let dst_top = p.get(5).copied().unwrap_or(1).max(1) as u32 - 1;
-                    let dst_left = p.get(6).copied().unwrap_or(1).max(1) as u32 - 1;
+                    let dst_top = coordinate(p.get(5), 1, row_origin);
+                    let dst_left = coordinate(p.get(6), 1, col_origin);
                     let dst_page = p.get(7).copied().unwrap_or(1);
                     if src_page > 1 || dst_page > 1 {
                         screen::ensure_page_memory(screen, viewport);
@@ -1736,7 +1770,7 @@ pub(crate) fn csi_apply(
             if modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation() {
                 return;
             }
-            conformance::write_dcs(pending_output, modes.c1_mode, format_args!("!|000000000"));
+            conformance::write_dcs(pending_output, modes.c1_mode, format_args!("!|00000000"));
         }
     }
 }

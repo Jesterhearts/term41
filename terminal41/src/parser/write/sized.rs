@@ -147,7 +147,7 @@ impl SizedWriter<'_> {
         }
 
         screen::ensure_cursor_row_exists(screen, viewport);
-        let cols = current_row_display_cols(screen, viewport) as usize;
+        let cols = main_print_cols(screen, viewport) as usize;
         if screen.cursor.col as usize + width > cols {
             if screen.autowrap {
                 let row = screen::active_row_index(screen, viewport);
@@ -155,7 +155,7 @@ impl SizedWriter<'_> {
                 let wrap_end = (col < cols && col >= screen.grid.rows[row].content_len() as usize)
                     .then_some(col);
                 soft_wrap(screen, viewport, self.preserve_scrollback, wrap_end);
-            } else if width <= cols {
+            } else if width <= cols.saturating_sub(screen.left_margin as usize) {
                 screen.cursor.col = (cols - width) as u32;
             } else {
                 return;
@@ -259,6 +259,16 @@ impl SizedWriter<'_> {
             });
         }
         screen.cursor.col += width as u32;
+        if let Some(last) = text.graphemes(true).next_back() {
+            set_target_last_char(
+                screen,
+                WriteTarget::Main {
+                    preserve_top_origin_scrollback: self.preserve_scrollback,
+                },
+                SmolStr::new(last),
+                crate::sized_grapheme_width(last),
+            );
+        }
     }
 }
 
@@ -274,7 +284,7 @@ pub(super) fn skip_lower_slices(
         screen::ensure_cursor_row_exists(screen, viewport);
         let row = screen::active_row_index(screen, viewport);
         let col = screen.cursor.col as usize;
-        let cols = current_row_display_cols(screen, viewport) as usize;
+        let cols = main_print_cols(screen, viewport) as usize;
         if col + width > cols {
             return None;
         }

@@ -562,7 +562,7 @@ fn rendered_command_text_range(
     let start = rendered_command_start_point(prompt, screen)?;
     let end = rendered_output_start_point(prompt, screen)
         .map(|output| {
-            if output.row > start.row && !rendered_row_continues_line(screen, output.row) {
+            if output.row > start.row && rendered_row_has_only_padding_before(screen, output) {
                 text_point_from_row_start(output.row)
             } else {
                 output
@@ -572,13 +572,23 @@ fn rendered_command_text_range(
     text_range(start, end)
 }
 
-fn rendered_row_continues_line(
+fn rendered_row_has_only_padding_before(
     screen: &Screen,
-    row: u64,
+    point: TextPoint,
 ) -> bool {
-    row.checked_sub(1)
+    let wraps_from_previous = point
+        .row
+        .checked_sub(1)
         .and_then(|row| rendered_row_info(screen, row))
-        .is_some_and(|previous| previous.row.wrapped)
+        .is_some_and(|previous| previous.row.wrapped);
+    !wraps_from_previous
+        && rendered_row_info(screen, point.row).is_some_and(|info| {
+            info.row
+                .cells
+                .iter()
+                .take(point.col as usize)
+                .all(|cell| cell.trim().is_empty())
+        })
 }
 
 fn rendered_output_text_range(
@@ -1562,6 +1572,23 @@ mod tests {
         assert_eq!(document.blocks[1].state, CommandBlockState::Running);
         assert_eq!(document.blocks[1].prompt.active_abs_row, Some(0));
         assert!(document.blocks[0].prompt.rendered_row < document.blocks[1].prompt.rendered_row);
+    }
+
+    #[test]
+    fn command_blocks_keep_the_last_hard_broken_command_line() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n-l\x1b]133;C\x07");
+        let command = |term: &TestTerm| {
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0]
+                .command
+                .as_ref()
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(command(&term), "ls\n-l");
+        term.process(b"\r\noutput\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(command(&term), "ls\n-l");
     }
 
     #[test]
