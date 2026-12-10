@@ -415,7 +415,12 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
                 4,
             );
         }
-        host.handle_tab_message(tab, TabMessage::SelectionCopied { success, clear });
+        let outcome = if success {
+            clip41::WriteOutcome::System
+        } else {
+            clip41::WriteOutcome::Failed
+        };
+        host.handle_tab_message(tab, TabMessage::SelectionCopied { outcome, clear });
         assert_eq!(
             selected_text(&host.input.endpoints[&tab].command_editor).as_deref(),
             (!success || reselect).then_some("copy"),

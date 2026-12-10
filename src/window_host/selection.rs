@@ -102,8 +102,8 @@ pub(crate) fn copy_active_selection_to_clipboard(
     let proxy = host.render.event_proxy.clone();
     let started = terminal
         .clipboard
-        .write_text_async(vec![kind], text, move |success| {
-            proxy.send_tab_event(tab_id, TabMessage::SelectionCopied { success, clear });
+        .write_text_async(vec![kind], text, move |outcome| {
+            proxy.send_tab_event(tab_id, TabMessage::SelectionCopied { outcome, clear });
         });
     drop(terminal);
     if !started {
@@ -126,12 +126,19 @@ pub(crate) enum CopySelection {
 pub(crate) fn finish_copy_selection(
     host: &mut WindowHost,
     tab_id: TabId,
-    success: bool,
+    outcome: clip41::WriteOutcome,
     clear: Option<(CopySelection, String)>,
 ) {
-    if !success {
-        show_toast(host, "Could not copy the selection");
-        return;
+    match outcome {
+        clip41::WriteOutcome::System => {}
+        clip41::WriteOutcome::LocalOnly => {
+            show_toast(host, "Copied within term41 only");
+            return;
+        }
+        clip41::WriteOutcome::Failed => {
+            show_toast(host, "Could not copy the selection");
+            return;
+        }
     }
     let Some((selection, text)) = clear else {
         return;

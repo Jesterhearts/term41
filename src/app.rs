@@ -739,10 +739,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
             keyboard.dispatch();
         }
         let finishing_windows = self.initial_launch.is_none() && self.running_renderers.is_empty();
+        let clipboard_pending =
+            clip41::pending_write_deadline().is_some_and(|at| Instant::now() < at);
         let cleanup_pending = pty_pipe41::child_cleanup_pending()
             || crate::scripting::script_cleanup_pending()
             || crate::output_recording::recordings_in_progress()
-            || crate::window_host::download_cleanup_pending();
+            || crate::window_host::download_cleanup_pending()
+            || clipboard_pending;
         if finishing_windows
             && !cleanup_pending
             && self.server.as_ref().is_none_or(Server::close_if_idle)

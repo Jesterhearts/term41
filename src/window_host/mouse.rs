@@ -1339,8 +1339,7 @@ pub(crate) fn execute_tab_menu_action(
 ) {
     match action {
         TabMenuAction::NewTab => {
-            let cwd = super::input::local_launch_directory(host, tab_id);
-            super::events::open_input_tab(host, cwd);
+            super::events::open_input_tab_from(host, tab_id);
         }
         TabMenuAction::CloseTab => send(&mut host.render, RenderEvent::CloseTab(tab_id)),
         TabMenuAction::CloseOtherTabs => {
@@ -1511,10 +1510,10 @@ pub(crate) fn execute_popup_action(
                     terminal.clipboard.write_text_async(
                         vec![ClipboardKind::Clipboard],
                         text,
-                        move |success| {
+                        move |outcome| {
                             proxy.send_tab_event(
                                 tab_id,
-                                super::TabMessage::SelectionCopied { success, clear },
+                                super::TabMessage::SelectionCopied { outcome, clear },
                             )
                         },
                     )

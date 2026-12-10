@@ -51,7 +51,6 @@ use super::WindowHost;
 use super::WindowMessage;
 use super::accept_command_palette_selection;
 use super::action_owner;
-use super::active_input_target;
 use super::cancel_confirmation;
 use super::clear_terminal_selection_for_tab;
 use super::close_command_palette;
@@ -1932,42 +1931,85 @@ pub(crate) fn handle_modifiers_changed(
     let old = keyboard.modifiers;
     keyboard.modifiers = mods;
 
-    let Some(target) = active_input_target(input) else {
-        return;
-    };
-
-    let changes = [
-        (
-            terminal41::DecModifierKey::LeftShift,
-            old.shift_key(),
-            mods.shift_key(),
-        ),
-        (
-            terminal41::DecModifierKey::Ctrl,
-            old.control_key(),
-            mods.control_key(),
-        ),
-        (
-            terminal41::DecModifierKey::LeftAltFunction,
-            old.alt_key(),
-            mods.alt_key(),
-        ),
-    ];
-
-    let bytes = {
-        let terminal = target.terminal.lock();
-        let mut bytes = Vec::new();
-        for (key, was_pressed, is_pressed) in changes {
-            if was_pressed == is_pressed {
-                continue;
-            }
-            if let Some(report) = terminal.dec_modifier_key_report(key, is_pressed) {
-                bytes.extend(report);
-            }
+    for ((key, flag), owner) in DEC_MODIFIERS
+        .into_iter()
+        .zip(&mut keyboard.dec_modifier_owners)
+    {
+        if old.contains(flag) == mods.contains(flag) {
+            continue;
         }
-        bytes
+        let pressed = mods.contains(flag);
+        if pressed {
+            if let Some(tab) = input.active_tab
+                && write_dec_modifier_report(input, tab, key, true)
+            {
+                *owner = Some(tab);
+            }
+        } else if let Some(tab) = owner.take() {
+            write_dec_modifier_report(input, tab, key, false);
+        }
+    }
+}
+
+const DEC_MODIFIERS: [(terminal41::DecModifierKey, ModifiersState); 3] = [
+    (terminal41::DecModifierKey::LeftShift, ModifiersState::SHIFT),
+    (terminal41::DecModifierKey::Ctrl, ModifiersState::CONTROL),
+    (
+        terminal41::DecModifierKey::LeftAltFunction,
+        ModifiersState::ALT,
+    ),
+];
+
+fn write_dec_modifier_report(
+    input: &mut InputRuntime,
+    tab: TabId,
+    key: terminal41::DecModifierKey,
+    pressed: bool,
+) -> bool {
+    let Some(target) = input.endpoints.get_mut(&tab) else {
+        return false;
     };
-    write_host_bytes(target, bytes, false);
+    let bytes = target.terminal.lock().dec_modifier_key_report(key, pressed);
+    if let Some(bytes) = bytes {
+        write_host_bytes(target, bytes, false);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn release_tab_keys(
+    host: &mut WindowHost,
+    tab: TabId,
+) {
+    let keys: Vec<_> = host
+        .keyboard
+        .forwarded_keys
+        .iter()
+        .filter_map(|(&physical, forwarded)| {
+            if forwarded.tab_id == tab
+                && let ForwardedKeyEncoding::Terminal { key, .. } = &forwarded.encoding
+            {
+                Some((physical, key.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (physical, logical) in keys {
+        handle_key_release(host, physical, &logical);
+    }
+    host.keyboard
+        .forwarded_keys
+        .retain(|_, forwarded| forwarded.tab_id != tab);
+    for ((key, _), owner) in DEC_MODIFIERS
+        .into_iter()
+        .zip(&mut host.keyboard.dec_modifier_owners)
+    {
+        if *owner == Some(tab) {
+            *owner = None;
+            write_dec_modifier_report(&mut host.input, tab, key, false);
+        }
+    }
 }
 
 pub(crate) fn sync_modifier_key_from_keyboard_event(

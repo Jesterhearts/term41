@@ -94,8 +94,8 @@ impl WindowHost {
             TabMessage::RecordingFinished(result) => {
                 super::recording::finish_recording(self, result)
             }
-            TabMessage::SelectionCopied { success, clear } => {
-                super::selection::finish_copy_selection(self, id, success, clear);
+            TabMessage::SelectionCopied { outcome, clear } => {
+                super::selection::finish_copy_selection(self, id, outcome, clear);
             }
             TabMessage::ShellHistoryLoaded { limit, entries } => {
                 if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
@@ -438,6 +438,7 @@ impl WindowHost {
         &mut self,
         tab_id: TabId,
     ) -> Option<super::InputEndpoint> {
+        super::input::release_tab_keys(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
@@ -585,7 +586,10 @@ impl WindowHost {
                     update_hovered_tab_bar_button(&self.render, None);
                     self.render.input_state.lock().image_hover_pointer = None;
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
-                    self.keyboard.forwarded_keys.clear();
+                    let tabs: Vec<_> = self.input.endpoints.keys().copied().collect();
+                    for tab in tabs {
+                        super::input::release_tab_keys(self, tab);
+                    }
                     self.keyboard.local_keys.clear();
                     if !x11_tab_drag_has_pointer_grab(self) {
                         self.render.input_state.lock().tab_drag = None;
@@ -879,6 +883,18 @@ pub(crate) fn open_input_tab(
                 .map(|input| input.launch.environment.clone())
         })
         .unwrap_or_else(|| host.input.launch_environment.clone());
+    queue_input_tab(host, crate::session::SessionLaunch { cwd, environment });
+}
+
+pub(crate) fn open_input_tab_from(
+    host: &mut WindowHost,
+    tab: TabId,
+) {
+    let Some(endpoint) = host.input.endpoints.get(&tab) else {
+        return;
+    };
+    let environment = endpoint.shell_history.environment.clone();
+    let cwd = super::input::local_launch_directory(host, tab);
     queue_input_tab(host, crate::session::SessionLaunch { cwd, environment });
 }
 

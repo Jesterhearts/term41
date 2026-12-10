@@ -10,8 +10,8 @@
 //! keeping the terminal locked for the platform's full timeout.
 
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::task::Poll;
 
@@ -36,6 +36,13 @@ pub enum ClipboardKind {
     Clipboard,
     /// The X11/Wayland primary selection, usually pasted with middle click.
     Primary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    System,
+    LocalOnly,
+    Failed,
 }
 
 pub enum ClipboardRead {
@@ -83,6 +90,16 @@ enum Backend {
     InMemory(Mutex<Selections>),
 }
 
+static CLIPBOARD: OnceLock<Arc<Backend>> = OnceLock::new();
+
+/// Deadline for an accepted clipboard write, if one is still running.
+pub fn pending_write_deadline() -> Option<std::time::Instant> {
+    match CLIPBOARD.get()?.as_ref() {
+        Backend::Real(worker) => worker.pending_write_deadline(),
+        Backend::InMemory(_) => None,
+    }
+}
+
 #[derive(Default)]
 struct Selections {
     clipboard: String,
@@ -117,7 +134,7 @@ impl Clipboard {
     /// The platform worker is initialized on first use. When the platform
     /// clipboard is unavailable, requests share an in-memory clipboard.
     pub fn new() -> Self {
-        static CLIPBOARD: LazyLock<Arc<Backend>> = LazyLock::new(|| match worker::spawn() {
+        let backend = CLIPBOARD.get_or_init(|| match worker::spawn() {
             Ok(worker) => Arc::new(Backend::Real(worker)),
             Err(e) => {
                 warn!("clipboard unavailable, falling back to in-memory: {e}");
@@ -125,7 +142,7 @@ impl Clipboard {
             }
         });
         Self {
-            backend: Arc::clone(&CLIPBOARD),
+            backend: Arc::clone(backend),
         }
     }
 
@@ -246,7 +263,7 @@ impl Clipboard {
         &mut self,
         kinds: Vec<ClipboardKind>,
         text: String,
-        callback: impl FnOnce(bool) + Send + 'static,
+        callback: impl FnOnce(WriteOutcome) + Send + 'static,
     ) -> bool {
         match self.backend.as_ref() {
             Backend::Real(worker) => {
@@ -264,7 +281,7 @@ impl Clipboard {
                         selections.set(kind, &text);
                     }
                 }
-                callback(true);
+                callback(WriteOutcome::LocalOnly);
             }
         }
         true
@@ -319,14 +336,15 @@ pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
 #[cfg(target_os = "linux")]
 fn raw_clipboard_bytes(mime: &str) -> Option<Vec<u8>> {
     use std::process::Command;
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Some(bytes) = bounded_clipboard_output(Command::new("wl-paste").args([
+    if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return bounded_clipboard_output(Command::new("wl-paste").args([
             "--no-newline",
             "--type",
             mime,
-        ]))
-    {
-        return Some(bytes);
+        ]));
     }
     if std::env::var_os("DISPLAY").is_some()
         && let Some(bytes) = bounded_clipboard_output(Command::new("xclip").args([

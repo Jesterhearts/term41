@@ -57,6 +57,7 @@ pub(crate) use crate::renderer::pasted_background::effective_bg_path;
 #[cfg(feature = "hardware-accelerated")]
 use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::read_wallpaper_paste;
+use crate::renderer::pasted_background::wallpaper_generation;
 use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 use crate::renderer::tab_ui::other_tab_ids;
@@ -178,7 +179,6 @@ pub struct RenderHost {
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
     wallpaper_paste: Option<mpsc::Receiver<std::io::Result<WallpaperPaste>>>,
-    ignore_wallpaper_paste: bool,
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
@@ -242,7 +242,6 @@ impl RenderHost {
             render_thread_handle,
             ime_cursor_area: None,
             wallpaper_paste: None,
-            ignore_wallpaper_paste: false,
             input_state,
             should_exit: false,
         }
@@ -776,15 +775,15 @@ impl RenderHost {
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         let render_thread = std::thread::current();
+        let generation = wallpaper_generation();
         let worker = std::thread::Builder::new()
             .name("wallpaper-paste".into())
             .spawn(move || {
-                let _ = sender.send(read_wallpaper_paste());
+                let _ = sender.send(read_wallpaper_paste(generation));
                 render_thread.unpark();
             });
         if worker.is_ok() {
             self.wallpaper_paste = Some(receiver);
-            self.ignore_wallpaper_paste = false;
         }
     }
 
@@ -800,14 +799,12 @@ impl RenderHost {
             }
         };
         self.wallpaper_paste = None;
-        if self.ignore_wallpaper_paste {
-            return;
-        }
         match result.and_then(WallpaperPaste::save) {
-            Ok(path) => {
+            Ok(Some(path)) => {
                 info!("background: pasted image saved to {}", path.display());
                 self.update_background(Some(path), true);
             }
+            Ok(None) => {}
             Err(error) => {
                 warn!("paste-as-background: {error}");
                 self.fire_ui_bell();
@@ -822,7 +819,6 @@ impl RenderHost {
     }
 
     fn restore_configured_background(&mut self) {
-        self.ignore_wallpaper_paste = true;
         self.update_background(self.config.background_image.clone(), false);
     }
 

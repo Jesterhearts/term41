@@ -122,7 +122,7 @@ pub(crate) enum TabMessage {
     RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
     RecordingFinished(crate::output_recording::RecordingResult),
     SelectionCopied {
-        success: bool,
+        outcome: clip41::WriteOutcome,
         clear: Option<(super::selection::CopySelection, String)>,
     },
     ShellHistoryLoaded {
@@ -519,6 +519,7 @@ pub(crate) struct KeyboardRuntime {
     /// Releases stay paired with the original tab. Repeats reuse the original
     /// key only while its tab remains active.
     pub(crate) forwarded_keys: HashMap<PhysicalKey, ForwardedKey>,
+    pub(crate) dec_modifier_owners: [Option<TabId>; 3],
     pub(crate) local_keys: HashMap<PhysicalKey, LocalKeyOwner>,
     pub(crate) ime_preedit_active: bool,
     pub(crate) ime_owner: Option<ImeOwner>,
@@ -532,7 +533,7 @@ pub(crate) enum LocalKeyOwner {
     Terminal(TabId),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImeOwner {
     Tab(TabId),
     PendingTab,

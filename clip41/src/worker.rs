@@ -24,7 +24,7 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
-pub(super) type WriteCallback = Box<dyn FnOnce(bool) + Send>;
+pub(super) type WriteCallback = Box<dyn FnOnce(super::WriteOutcome) + Send>;
 
 enum Request {
     GetText(ClipboardKind, Reply<String>, Option<thread::Thread>),
@@ -47,6 +47,12 @@ pub(super) struct ClipboardWorker {
 struct AfterWrite {
     write_deadline: Option<Instant>,
     read: Option<(Request, Instant)>,
+}
+
+impl ClipboardWorker {
+    pub(super) fn pending_write_deadline(&self) -> Option<Instant> {
+        self.after_write.lock().unwrap().write_deadline
+    }
 }
 
 fn worker_channels() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
@@ -131,17 +137,22 @@ impl WorkerBackend {
         &mut self,
         kind: ClipboardKind,
         text: &str,
-    ) -> Result<(), arboard::Error> {
+    ) -> Result<super::WriteOutcome, arboard::Error> {
+        use super::WriteOutcome;
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
             self.fallback.set(kind, text);
-            return Ok(());
+            return Ok(WriteOutcome::LocalOnly);
         }
         let result = match &mut self.clipboard {
-            Some(PlatformClipboard::Direct(clipboard)) => set_real(clipboard, kind, text),
-            Some(PlatformClipboard::Process(clipboard)) => clipboard.set(kind, text),
+            Some(PlatformClipboard::Direct(clipboard)) => {
+                set_real(clipboard, kind, text).map(|()| WriteOutcome::System)
+            }
+            Some(PlatformClipboard::Process(clipboard)) => {
+                clipboard.set(kind, text).map(|()| WriteOutcome::System)
+            }
             None => {
                 self.fallback.set(kind, text);
-                Ok(())
+                Ok(WriteOutcome::LocalOnly)
             }
         };
         self.release_failed_worker();
@@ -199,20 +210,27 @@ fn run(
                 callback(text);
             }
             Request::SetText(kind, text, reply) => {
-                let result = backend.set(kind, &text);
+                let result = backend.set(kind, &text).map(|_| ());
                 next = finish_write(&idle, after_write);
                 let _ = reply.send(result);
             }
             Request::SetSelections(kinds, text, callback) => {
-                let mut success = true;
+                use super::WriteOutcome;
+                let mut outcome = WriteOutcome::System;
                 for kind in kinds {
-                    if let Err(error) = backend.set(kind, &text) {
-                        log::warn!("clipboard set failed: {error}");
-                        success = false;
+                    match backend.set(kind, &text) {
+                        Ok(WriteOutcome::LocalOnly) if outcome == WriteOutcome::System => {
+                            outcome = WriteOutcome::LocalOnly
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            log::warn!("clipboard set failed: {error}");
+                            outcome = WriteOutcome::Failed;
+                        }
                     }
                 }
                 next = finish_write(&idle, after_write);
-                callback(success);
+                callback(outcome);
             }
             Request::GetImage(reply) => {
                 let result = backend.get_image();
@@ -363,6 +381,40 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_accepted_write_has_a_deadline_until_the_worker_completes_it() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        assert!(worker.pending_write_deadline().is_none());
+        begin_set_selections(
+            &worker,
+            vec![ClipboardKind::Clipboard],
+            "copy".into(),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        assert!(
+            worker
+                .pending_write_deadline()
+                .is_some_and(|at| Instant::now() < at)
+        );
+        let Request::SetSelections(..) = requests.recv().unwrap() else {
+            panic!("expected an accepted write");
+        };
+        finish_write(&idle, &worker.after_write);
+        assert!(worker.pending_write_deadline().is_none());
+    }
+
+    #[test]
+    fn a_worker_without_a_system_backend_reports_a_local_copy() {
+        let mut backend = WorkerBackend::default();
+        assert_eq!(
+            backend.set(ClipboardKind::Clipboard, "draft").unwrap(),
+            super::super::WriteOutcome::LocalOnly
+        );
+        assert_eq!(backend.get(ClipboardKind::Clipboard).unwrap(), "draft");
+    }
 
     #[test]
     fn stalled_read_times_out_without_queueing_later_requests() {

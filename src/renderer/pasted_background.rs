@@ -6,7 +6,11 @@ use std::sync::atomic::Ordering;
 use config41::Config;
 
 static NEXT_PASTE: AtomicU64 = AtomicU64::new(0);
-static PASTE_FILES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static PASTE_FILES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+
+pub(super) fn wallpaper_generation() -> u64 {
+    *PASTE_FILES.lock()
+}
 
 /// Directory where `PasteAsBackground` persists images.
 /// `~/.local/share/term41/` on Linux, `~/Library/Application Support/term41/`
@@ -43,7 +47,8 @@ pub(super) fn find_pasted_background() -> Option<PathBuf> {
 /// Delete every `pasted_background.*` file in the data directory so a
 /// fresh paste doesn't leave a stale file from a previous format.
 pub(super) fn clear_pasted_backgrounds() {
-    let _guard = PASTE_FILES.lock();
+    let mut generation = PASTE_FILES.lock();
+    *generation = generation.wrapping_add(1);
     remove_pasted_backgrounds_except(None);
 }
 
@@ -94,16 +99,20 @@ fn encode_png_rgba(
 }
 
 pub(super) struct WallpaperPaste {
+    generation: u64,
     staging: PathBuf,
     destination: PathBuf,
 }
 
 impl WallpaperPaste {
-    pub(super) fn save(self) -> std::io::Result<PathBuf> {
-        let _guard = PASTE_FILES.lock();
+    pub(super) fn save(self) -> std::io::Result<Option<PathBuf>> {
+        let generation = PASTE_FILES.lock();
+        if *generation != self.generation {
+            return Ok(None);
+        }
         std::fs::rename(&self.staging, &self.destination)?;
         remove_pasted_backgrounds_except(Some(&self.destination));
-        Ok(self.destination.clone())
+        Ok(Some(self.destination.clone()))
     }
 }
 
@@ -113,7 +122,7 @@ impl Drop for WallpaperPaste {
     }
 }
 
-pub(super) fn read_wallpaper_paste() -> std::io::Result<WallpaperPaste> {
+pub(super) fn read_wallpaper_paste(generation: u64) -> std::io::Result<WallpaperPaste> {
     let (extension, bytes) = clipboard_wallpaper()?;
     let destination = pasted_background_path(extension)
         .ok_or_else(|| std::io::Error::other("no data directory is available"))?;
@@ -135,6 +144,7 @@ pub(super) fn read_wallpaper_paste() -> std::io::Result<WallpaperPaste> {
     }
     let mut file = file.open(&staging)?;
     let paste = WallpaperPaste {
+        generation,
         staging,
         destination,
     };

@@ -149,6 +149,7 @@ pub struct Terminal {
     pub default_status_display: StatusDisplayKind,
     /// User-selected legacy emoji compatibility mode.
     pub emoji_compatibility_mode: EmojiCompatibilityMode,
+    pub(crate) emoji_mode_overridden: bool,
     /// Security-sensitive optional protocol state and feature storage.
     pub protocol: TerminalProtocolState,
     /// Row-level snapshot invalidation state. The dirty rows live in one
@@ -280,6 +281,7 @@ impl Terminal {
             vt52_cursor_addr: Vt52CursorAddr::Idle,
             default_status_display,
             emoji_compatibility_mode: EmojiCompatibilityMode::Auto,
+            emoji_mode_overridden: false,
             protocol: TerminalProtocolState {
                 feature_permissions,
                 limits,
@@ -474,6 +476,7 @@ impl Terminal {
 
     /// Cycle the runtime emoji compatibility mode and return the new mode.
     pub fn cycle_emoji_compatibility_mode(&mut self) -> EmojiCompatibilityMode {
+        self.emoji_mode_overridden = true;
         self.emoji_compatibility_mode = self.emoji_compatibility_mode.next();
         self.emoji_compatibility_mode
     }
