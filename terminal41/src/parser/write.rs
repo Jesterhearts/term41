@@ -1186,7 +1186,7 @@ fn fit_char_to_target(
                             // Exclude the unused space before the wide glyph,
                             // but keep written cells if the cursor was moved
                             // back into this row.
-                            screen.cursor.col.max(screen.grid.rows[row].content_len()) as usize
+                            (screen.cursor.col as usize).max(screen.grid.rows[row].printed_len())
                         })
                     });
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);

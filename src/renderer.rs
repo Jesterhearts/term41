@@ -1866,6 +1866,82 @@ fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_pty_with_wakeup;
+
+    let (window, messages) = headless_host();
+    let ids = [TabId(1), TabId(2)];
+    let mut renderer = RenderHost::new(
+        mpsc::channel().1,
+        mpsc::channel().1,
+        Default::default(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        Config::default(),
+        window.render.input_state.clone(),
+        Default::default(),
+        ids[0],
+        None,
+    );
+    let mut endpoints = Vec::new();
+    for id in ids {
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let worker = Arc::new(terminal41::TerminalThread::new());
+        let (endpoint, pty, reader) = test_pty_with_wakeup(
+            id,
+            terminal,
+            "printf ready; exec cat",
+            worker.thread_handle.clone(),
+        );
+        if id == ids[0] {
+            let (finished, timeout) = mpsc::channel();
+            worker
+                .spawn_with_shutdown(
+                    "failed-display-test".into(),
+                    endpoint.terminal.clone(),
+                    reader,
+                    publisher,
+                    Box::new(|| {}),
+                    Box::new(|_| panic!("output callback failed")),
+                    Box::new(|_| {}),
+                    Box::new(move |end| finished.send(end).unwrap()),
+                )
+                .unwrap();
+            assert_eq!(
+                timeout.recv_timeout(Duration::from_secs(5)).unwrap(),
+                terminal41::TerminalOutputEnd::WorkerFailed
+            );
+            assert!(worker.has_failed());
+        }
+        renderer.tabs.push(Tab {
+            id,
+            terminal: endpoint.terminal.clone(),
+            snapshot_output: endpoint.snapshot_output.clone(),
+            route: endpoint.route.clone(),
+            pty,
+            window_sync_epoch: 0,
+            terminal_thread: worker,
+        });
+        endpoints.push(endpoint);
+    }
+
+    renderer.request_close_window(None, false);
+    let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(message, AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs)) if tabs == ids)
+    );
+    drop(endpoints);
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn last_tab_close_waits_for_a_recording_past_the_app_shutdown_deadline() {
     use std::io::Write;
     use std::time::Duration;

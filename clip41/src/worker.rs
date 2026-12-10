@@ -511,6 +511,19 @@ mod tests {
         assert_eq!(backend.get(ClipboardKind::Clipboard).unwrap(), "draft");
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn local_primary_copy_and_paste_do_not_connect_to_the_system_clipboard() {
+        let mut backend = WorkerBackend::default();
+        assert_eq!(
+            backend.set(ClipboardKind::Primary, "primary").unwrap(),
+            super::super::WriteOutcome::LocalOnly
+        );
+        assert_eq!(backend.get(ClipboardKind::Primary).unwrap(), "primary");
+        assert!(backend.clipboard.is_none());
+        assert!(backend.retry_at.is_none());
+    }
+
     #[test]
     fn stalled_read_times_out_without_queueing_later_requests() {
         let (worker, requests, idle) = worker_channels();

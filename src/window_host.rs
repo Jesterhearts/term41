@@ -54,3 +54,5 @@ pub(crate) use tests::headless_host;
 pub(crate) use tests::read_pty_until;
 #[cfg(all(test, unix))]
 pub(crate) use tests::test_pty;
+#[cfg(all(test, unix))]
+pub(crate) use tests::test_pty_with_wakeup;

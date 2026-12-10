@@ -146,7 +146,7 @@ pub(crate) fn request_window_size_for_tab(
     if let (Some(fitted_cols), Some(fitted_rows)) = (
         content_width.checked_div(cell_width),
         content_height.checked_div(cell_height),
-    ) && (fitted_cols.max(1), fitted_rows.max(1)) == (cols, rows)
+    ) && (fitted_cols, fitted_rows) == (cols, rows)
     {
         return;
     }

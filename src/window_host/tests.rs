@@ -734,13 +734,26 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
 #[cfg(unix)]
 pub(crate) fn test_pty(
     id: TabId,
-    mut terminal: Terminal,
+    terminal: Terminal,
     script: &str,
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
-    use std::sync::Arc;
-    use std::sync::OnceLock;
+    test_pty_with_wakeup(
+        id,
+        terminal,
+        script,
+        std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
+    )
+}
 
-    let thread = Arc::new(OnceLock::from(std::thread::current()));
+#[cfg(unix)]
+pub(crate) fn test_pty_with_wakeup(
+    id: TabId,
+    mut terminal: Terminal,
+    script: &str,
+    thread: std::sync::Arc<std::sync::OnceLock<std::thread::Thread>>,
+) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
+    use std::sync::Arc;
+
     let (pty, writer, reader) = pty_pipe41::Pty::spawn(
         id,
         terminal.viewport().cols,

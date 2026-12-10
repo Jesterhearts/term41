@@ -1813,6 +1813,10 @@ mod integration_tests {
         assert_eq!(term.cell_char(35, 0), ' ');
         term.process(b"\x1b[36;1H\n");
         assert_eq!(term.cell_char(35, 0), 'X');
+        term.process(b"\x1b[1V\x1b[37;1;37;1;2;10;1;1$v");
+        assert_eq!(term.cell_char(9, 0), 'X');
+        term.process(b"\x1bc");
+        assert_eq!(term.total_rows(), 36);
         assert!(term.effects.resize_request.is_none());
     }
 
