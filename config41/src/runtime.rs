@@ -290,7 +290,8 @@ fn watch_config_events(
                         .iter()
                         .any(|file| file != path && file.starts_with(path))
             });
-        if touches_target_parent || completion_parent_changed {
+        if (touches_link && path_tree_changed) || touches_target_parent || completion_parent_changed
+        {
             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
             pending_path_change = true;
             deadline = Some(Instant::now() + DEBOUNCE);

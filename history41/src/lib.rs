@@ -575,6 +575,8 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
 
         CREATE INDEX IF NOT EXISTS commands_by_cwd_recent
             ON commands_by_cwd (cwd_key, submitted_millis DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS commands_by_cwd_insertion_order
+            ON commands_by_cwd (cwd_key, id DESC);
 
         CREATE TABLE IF NOT EXISTS commands_global (
             id INTEGER PRIMARY KEY,
@@ -663,7 +665,7 @@ fn most_recent_cwd_command(
             SELECT id, command, submitted_millis
             FROM commands_by_cwd
             WHERE cwd_key = ?1
-            ORDER BY submitted_millis DESC, id DESC
+            ORDER BY id DESC
             LIMIT 1
             ",
             params![cwd_key],
@@ -807,6 +809,8 @@ fn trim_cwd_table(
     cwd_key: &str,
     limit: usize,
 ) -> Result<(), HistoryError> {
+    // Row IDs follow insertion order even if the wall clock runs backward.
+    // Consecutive repeats update the newest directory row in place.
     tx.execute(
         "\
         DELETE FROM commands_by_cwd
@@ -814,7 +818,7 @@ fn trim_cwd_table(
             SELECT id
             FROM commands_by_cwd
             WHERE cwd_key = ?1
-            ORDER BY submitted_millis DESC, id DESC
+            ORDER BY id DESC
             LIMIT -1 OFFSET ?2
         )
         ",
@@ -868,7 +872,7 @@ fn trim_global_table(
         WHERE id IN (
             SELECT id
             FROM commands_global
-            ORDER BY submitted_millis DESC, id DESC
+            ORDER BY id DESC
             LIMIT -1 OFFSET ?1
         )
         ",
@@ -1123,6 +1127,34 @@ mod tests {
         assert_eq!(commands(global_entries), ["b4", "a3", "a2", "a1"]);
         assert_eq!(commands(local_with_fallback), ["a3", "a2", "b4", "a1"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retention_preserves_the_latest_write_after_the_clock_moves_backward() {
+        let root = temp_root("retention_clock_rollback");
+        let database = root.join("history.sqlite3");
+        let retention = HistoryRetention {
+            max_entries_per_cwd: 2,
+            max_global_entries: 2,
+        };
+        {
+            let store = open(&database).unwrap();
+            for (command, time) in [("oldest", 100), ("middle", 101), ("latest", 50)] {
+                store_with_retention(&store, command, root.clone(), time, retention);
+            }
+        }
+
+        let store = open(&database).unwrap();
+        for cwd in [&root, &root.join("other")] {
+            let entries = recent_commands(&store, HistoryQuery::cwd(cwd.clone(), 10)).unwrap();
+            assert_eq!(
+                entries[1].submitted_at,
+                UNIX_EPOCH + Duration::from_secs(50)
+            );
+            assert_eq!(commands(entries), ["middle", "latest"]);
+        }
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -293,7 +293,15 @@ fn apply_vim_operator_motion(
     operator: VimOperator,
     motion: VimMotion,
 ) -> EditOutcome {
-    let Some(mut target) = vim_motion_target(editor, motion) else {
+    let mut target = vim_motion_target(editor, motion);
+    if matches!(
+        motion,
+        VimMotion::WordStart | VimMotion::WhitespaceWordStart
+    ) {
+        let (_, line_end) = current_line_range(&editor.buffer, editor.cursor);
+        target = Some(target.map_or(line_end, |next| next.min(line_end)));
+    }
+    let Some(target) = target else {
         return EditOutcome::Ignored;
     };
     if matches!(motion, VimMotion::LineUp | VimMotion::LineDown) {
@@ -312,13 +320,6 @@ fn apply_vim_operator_motion(
                 EditOutcome::Updated
             }
         };
-    }
-    if matches!(
-        motion,
-        VimMotion::WordStart | VimMotion::WhitespaceWordStart
-    ) {
-        let (_, line_end) = current_line_range(&editor.buffer, editor.cursor);
-        target = target.min(line_end);
     }
     let (start, end) = ordered_range(editor.cursor, target);
     if start == end {

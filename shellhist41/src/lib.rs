@@ -293,8 +293,22 @@ fn read_history_tail(
         path: &Path,
         provider: ShellHistorySource,
     ) -> io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        let mut file = fs::File::from(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        #[cfg(not(unix))]
         let mut file = fs::File::open(path)?;
-        let start = file.metadata()?.len().saturating_sub(MAX_HISTORY_BYTES - 1);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "history is not a regular file",
+            ));
+        }
+        let start = metadata.len().saturating_sub(MAX_HISTORY_BYTES - 1);
         let timestamped_bash = if start != 0 && provider == ShellHistorySource::Bash {
             // An oversized entry can start before the entire tail. Sample
             // the start for evidence of timestamped history without scanning
