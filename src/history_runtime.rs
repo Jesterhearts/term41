@@ -44,6 +44,8 @@ impl HistoryJob {
 }
 
 impl HistoryWriter {
+    /// Queue the reported directory along with the command. Resolve its
+    /// filesystem identity on the worker so a mount cannot block input.
     pub(crate) fn enqueue(
         &mut self,
         request: StoreCommandRequest,

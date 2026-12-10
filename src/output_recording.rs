@@ -376,15 +376,14 @@ fn write_recording(
     let abandoned = || matches!(*end.lock(), RecordingEnd::Abandoned);
     for chunk in receiver {
         if abandoned() {
-            return RecordingEnd::Abandoned;
+            break;
         }
         if let Err(error) = writer.write_all(&chunk) {
             return RecordingEnd::Io(error);
         }
     }
-    if abandoned() {
-        return RecordingEnd::Abandoned;
-    }
+    // Abandoning drops queued chunks and releases the shutdown wait. The
+    // worker can still flush bytes it already accepted if storage responds.
     let flushed = writer.flush();
     let end = std::mem::replace(&mut *end.lock(), RecordingEnd::Complete);
     match (end, flushed) {
@@ -868,6 +867,20 @@ mod tests {
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::Abandoned
         ));
+    }
+
+    #[test]
+    fn abandoning_flushes_accepted_bytes_without_writing_queued_chunks() {
+        let mut writer = BufWriter::new(Vec::new());
+        writer.write_all(b"accepted").unwrap();
+        let (send, queued) = mpsc::sync_channel(1);
+        send.send(b"queued".to_vec().into_boxed_slice()).unwrap();
+        drop(send);
+        assert!(matches!(
+            write_recording(&mut writer, queued, &Mutex::new(RecordingEnd::Abandoned)),
+            RecordingEnd::Abandoned
+        ));
+        assert_eq!(writer.get_ref(), b"accepted");
     }
 
     #[test]

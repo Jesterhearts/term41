@@ -377,7 +377,8 @@ pub fn store_command(
     store_command_in_directory(store, request, key)
 }
 
-/// Store a command using the directory identity captured at submission.
+/// Store a command under an already resolved directory identity. The
+/// request's path is retained for display.
 pub fn store_command_in_directory(
     store: &HistoryStore,
     request: StoreCommandRequest,
