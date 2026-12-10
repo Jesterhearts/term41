@@ -839,17 +839,19 @@ fn prepare_kitty_placement(
     // A second placement command for the same image generation moves the
     // placement. A new transmission with the same image ID has a new identity.
     let previous_slot = if kitty_image_id != 0 && cmd.placement_id != 0 {
-        find_physical_placement(&screen.images, store, kitty_image_id, cmd.placement_id)
-            .or_else(|| {
+        find_physical_placement(&screen.images, store, kitty_image_id, cmd.placement_id).or_else(
+            || {
                 screen.scrollback_blocks.iter().rev().find_map(|block| {
                     find_physical_placement(&block.images, store, kitty_image_id, cmd.placement_id)
                 })
-            })
-            .map(|image| image.id)
+            },
+        )
     } else {
         None
     };
-    let existing = previous_slot.filter(|_| !replace_root);
+    let existing = previous_slot
+        .filter(|_| !replace_root)
+        .map(|image| image.id);
     let relative_to = relative_placement(cmd, screen, store)?;
     if relative_to.is_none()
         && screen
@@ -903,15 +905,25 @@ fn prepare_kitty_placement(
         .ok_or("ENOSPC")?
     } else {
         let placement_charge = previous_slot
-            .and_then(|id| {
-                screen.images.get(&id).or_else(|| {
-                    screen
-                        .scrollback_blocks
-                        .iter()
-                        .find_map(|block| block.images.get(&id))
-                })
-            })
             .and_then(|placement| placement.placement_charge.clone())
+            .or_else(|| {
+                if !replace_root {
+                    return None;
+                }
+                // Replacing the root removes its previous placements, so
+                // transfer one of their charges without releasing it early.
+                screen
+                    .images
+                    .values()
+                    .chain(
+                        screen
+                            .scrollback_blocks
+                            .iter()
+                            .flat_map(|block| block.images.values()),
+                    )
+                    .filter(|placement| placement.kitty_image_id == Some(kitty_image_id))
+                    .find_map(|placement| placement.placement_charge.clone())
+            })
             .or_else(|| {
                 screen
                     .inline_image_budget
@@ -2247,6 +2259,21 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].id, id);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replacing_an_image_can_reuse_its_placement_budget() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.limits.inline_graphics_decoded_bytes = crate::image::PlacementCharge::BYTES;
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;/wAA/w==\x1b\\");
+        assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=47,C=1;AP8A/w==\x1b\\");
+        assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+        assert_eq!(visible_images(&term).len(), 1);
+        assert_eq!(
+            term.kitty_images().get(47).unwrap().frames[0].pixels,
+            [0, 255, 0, 255]
+        );
     }
 
     #[test]
