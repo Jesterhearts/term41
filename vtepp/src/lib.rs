@@ -220,6 +220,7 @@ enum RawAction {
     /// inside DCS). The iterator wraps this into a one-byte slice from the
     /// input buffer.
     PutByte,
+    PutCharsetIntroducer(u8),
     Unhook,
     CancelDcs,
 }
@@ -411,6 +412,7 @@ pub struct Parser {
     // graphics protocol (ESC _ G ...).
     apc_buf: Vec<u8>,
     escaping_string: Option<State>,
+    dcs_charset_restore: bool,
     string_overflow: bool,
 }
 
@@ -447,6 +449,7 @@ impl Parser {
             osc_buf: Vec::new(),
             apc_buf: Vec::new(),
             escaping_string: None,
+            dcs_charset_restore: false,
             string_overflow: false,
         }
     }
@@ -683,6 +686,13 @@ impl Parser {
             if byte == b'\\' {
                 self.state = State::Ground;
                 return self.finish_string(state, true);
+            }
+            if state == State::DcsPassthrough
+                && self.dcs_charset_restore
+                && matches!(byte, b'(' | b')')
+            {
+                self.state = state;
+                return Some(RawAction::PutCharsetIntroducer(byte));
             }
             if let Some(cancel) = self.finish_string(state, false) {
                 self.pending_byte = Some(byte);
@@ -1121,14 +1131,7 @@ impl Parser {
                 self.state = State::DcsParam;
                 None
             }
-            0x40..=0x7E => {
-                self.state = State::DcsPassthrough;
-                Some(RawAction::Hook {
-                    params: self.snapshot_params(),
-                    intermediates: self.snapshot_intermediates(),
-                    action: byte as char,
-                })
-            }
+            0x40..=0x7E => Some(self.dcs_hook(byte)),
             0x7F => None,
             _ => None,
         }
@@ -1161,14 +1164,7 @@ impl Parser {
                 self.state = State::DcsIgnore;
                 None
             }
-            0x40..=0x7E => {
-                self.state = State::DcsPassthrough;
-                Some(RawAction::Hook {
-                    params: self.snapshot_params(),
-                    intermediates: self.snapshot_intermediates(),
-                    action: byte as char,
-                })
-            }
+            0x40..=0x7E => Some(self.dcs_hook(byte)),
             0x7F => None,
             _ => None,
         }
@@ -1188,16 +1184,28 @@ impl Parser {
                 self.state = State::DcsIgnore;
                 None
             }
-            0x40..=0x7E => {
-                self.state = State::DcsPassthrough;
-                Some(RawAction::Hook {
-                    params: self.snapshot_params(),
-                    intermediates: self.snapshot_intermediates(),
-                    action: byte as char,
-                })
-            }
+            0x40..=0x7E => Some(self.dcs_hook(byte)),
             0x7F => None,
             _ => None,
+        }
+    }
+
+    fn dcs_hook(
+        &mut self,
+        byte: u8,
+    ) -> RawAction {
+        let params = self.snapshot_params();
+        let intermediates = self.snapshot_intermediates();
+        // DECRSTS carries literal character-set designations. Keep them
+        // inside this DCS until it terminates, including across reads.
+        self.dcs_charset_restore = byte == b'p'
+            && intermediates.as_slice() == b"$"
+            && params.iter().next().and_then(|group| group.first()) == Some(&1);
+        self.state = State::DcsPassthrough;
+        RawAction::Hook {
+            params,
+            intermediates,
+            action: char::from(byte),
         }
     }
 
@@ -1483,6 +1491,8 @@ impl<'a> ParseIter<'a> {
             },
             // The byte that produced this was at self.pos - 1.
             RawAction::PutByte => Action::Put(&self.data[self.pos - 1..self.pos]),
+            RawAction::PutCharsetIntroducer(b'(') => Action::Put(b"\x1b("),
+            RawAction::PutCharsetIntroducer(_) => Action::Put(b"\x1b)"),
             RawAction::Unhook => Action::Unhook,
             RawAction::CancelDcs => Action::CancelDcs,
         }

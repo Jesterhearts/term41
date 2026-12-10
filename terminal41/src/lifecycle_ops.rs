@@ -1364,11 +1364,12 @@ mod tests {
 
     #[test]
     fn completed_sixel_output_does_not_overlap_the_next_prompt() {
-        for height in [6_u32, 30, 48, 66, 96] {
+        for (preset, bands, height) in [(7, 1, 6), (2, 1, 30), (0, 4, 48), (7, 11, 66), (0, 8, 96)]
+        {
             let mut term = TestTerm::new(40, 4, 100, 16, 8);
             term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07cat image.six\r\n\x1b]133;C\x07");
-            let bands = "~-".repeat((height / 6 - 1) as usize);
-            term.process(format!("\x1bPq{bands}~\x1b\\").as_bytes());
+            let bands = "~-".repeat(bands - 1);
+            term.process(format!("\x1bP{preset}q{bands}~\x1b\\").as_bytes());
 
             term.process(b"\x1b]133;D;0\x07\r\x1b]133;A\x07$ next\x1b]133;B\x07");
 

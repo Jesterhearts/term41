@@ -337,13 +337,13 @@ pub(crate) fn insert_cols(
     grid: &mut Grid,
     viewport: &Viewport,
     images: &mut BTreeMap<u64, PlacedImage>,
-    cursor_col: u32,
+    columns: std::ops::Range<u32>,
     top: u32,
     bottom: u32,
     n: u32,
 ) {
-    let cols = viewport.cols as usize;
-    let col = cursor_col as usize;
+    let cols = columns.end as usize;
+    let col = columns.start as usize;
     let n = (n as usize).min(cols.saturating_sub(col));
     if n == 0 {
         return;
@@ -367,13 +367,13 @@ pub(crate) fn delete_cols(
     grid: &mut Grid,
     viewport: &Viewport,
     images: &mut BTreeMap<u64, PlacedImage>,
-    cursor_col: u32,
+    columns: std::ops::Range<u32>,
     top: u32,
     bottom: u32,
     n: u32,
 ) {
-    let cols = viewport.cols as usize;
-    let col = cursor_col as usize;
+    let cols = columns.end as usize;
+    let col = columns.start as usize;
     let n = (n as usize).min(cols.saturating_sub(col));
     if n == 0 {
         return;

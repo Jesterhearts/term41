@@ -443,52 +443,29 @@ pub(crate) fn dectsr_payload(screen: &Screen) -> Vec<u8> {
     payload
 }
 
-fn parse_dectsr_payload(payload: &[u8]) -> Vec<&[u8]> {
-    let mut controls = Vec::new();
-    let mut i = 0;
-    while i + 2 < payload.len() {
-        if payload[i] == 0x1b
-            && matches!(payload[i + 1], b'(' | b')')
-            && matches!(payload[i + 2], b'1' | b'B')
-        {
-            controls.push(&payload[i..i + 3]);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    controls
-}
-
 pub(crate) fn restore_dectsr(
     payload: &[u8],
     screen: &mut Screen,
 ) -> bool {
-    let controls = parse_dectsr_payload(payload);
-    if controls.is_empty() {
+    if payload.is_empty() {
         return false;
     }
 
-    let mut restored = false;
-    for control in controls {
+    let mut charset = screen.charset;
+    for control in payload.chunks(3) {
         match control {
-            b"\x1b)1" => restored = true,
+            b"\x1b)1" => {}
             b"\x1b)B" => {
-                screen
-                    .charset
-                    .designate(charset::GraphicSetSlot::G1, charset::CharacterSet::Ascii);
-                restored = true;
+                charset.designate(charset::GraphicSetSlot::G1, charset::CharacterSet::Ascii)
             }
             b"\x1b(B" => {
-                screen
-                    .charset
-                    .designate(charset::GraphicSetSlot::G0, charset::CharacterSet::Ascii);
-                restored = true;
+                charset.designate(charset::GraphicSetSlot::G0, charset::CharacterSet::Ascii)
             }
-            _ => {}
+            _ => return false,
         }
     }
-    restored
+    screen.charset = charset;
+    true
 }
 
 fn parse_deccir_designators(mut bytes: &[u8]) -> Option<[Vec<u8>; 4]> {
@@ -517,6 +494,39 @@ fn decode_charset_sizes(bytes: &[u8]) -> Option<[drcs::CharsetSize; 4]> {
             drcs::CharsetSize::Cs94
         }
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn dec_restores_leave_live_state_unchanged_until_a_valid_terminator() {
+    use crate::test_support::TestTerm;
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b(0\x1b[3;4H");
+    let charset = term.active.charset;
+    let cursor = term.cursor();
+    let stops = term.active.tab_stops.clone();
+
+    term.process(b"\x1bP1$p\x1b");
+    term.process(b"(B");
+    assert_eq!(term.active.charset, charset);
+    term.process(b"\x18");
+    assert_eq!(term.active.charset, charset);
+    term.process(b"\x1bP1$p\x1b(Bbad\x1b\\");
+    assert_eq!(term.active.charset, charset);
+    term.process(b"\x1bP1$t1;1;1;A;@;@;0;1;@;BBB!\x1b\\");
+    assert_eq!(term.active.charset, charset);
+    assert_eq!(term.cursor(), cursor);
+    term.process(b"\x1bP2$t1;bad\x1b\\");
+    assert_eq!(term.active.tab_stops, stops);
+
+    term.process(b"\x1bP1$p\x1b(B\x1b\\");
+    assert_ne!(term.active.charset, charset);
+    term.process(b"\x1bP2$t1;5\x1b\\");
+    assert!(term.active.tab_stops[0] && term.active.tab_stops[4]);
+    assert_eq!(
+        term.active.tab_stops.iter().filter(|&&stop| stop).count(),
+        2
+    );
 }
 
 pub(crate) fn restore_deccir(
@@ -566,48 +576,39 @@ pub(crate) fn restore_deccir(
         return false;
     }
 
-    if let Some(page_memory) = screen.page_memory.as_mut() {
-        page_memory.active_page = page
-            .saturating_sub(1)
-            .min(page_memory.page_count().saturating_sub(1));
-    }
-    screen.cursor.row = row.saturating_sub(1).min(viewport.rows.saturating_sub(1));
-    screen.cursor.col = col.saturating_sub(1).min(viewport.cols.saturating_sub(1));
-
     let srend_bits = decode_report_byte(*srend.first().unwrap_or(&0x40)).unwrap_or(0);
-    screen.attrs.remove(
+    let mut attrs = screen.attrs;
+    attrs.remove(
         font41::attrs::CellAttrs::BOLD
             | font41::attrs::CellAttrs::BLINK
             | font41::attrs::CellAttrs::RAPID_BLINK
             | font41::attrs::CellAttrs::REVERSE,
     );
     if srend_bits & 1 != 0 {
-        screen.attrs.insert(font41::attrs::CellAttrs::BOLD);
+        attrs.insert(font41::attrs::CellAttrs::BOLD);
     }
     if srend_bits & 2 != 0 {
-        screen
-            .attrs
-            .insert(font41::attrs::CellAttrs::SINGLE_UNDERLINE);
+        attrs.insert(font41::attrs::CellAttrs::SINGLE_UNDERLINE);
     } else {
-        screen.attrs &= !font41::attrs::CellAttrs::UNDERLINE_MASK;
+        attrs &= !font41::attrs::CellAttrs::UNDERLINE_MASK;
     }
     if srend_bits & 4 != 0 {
-        screen.attrs.insert(font41::attrs::CellAttrs::BLINK);
+        attrs.insert(font41::attrs::CellAttrs::BLINK);
     }
     if srend_bits & 8 != 0 {
-        screen.attrs.insert(font41::attrs::CellAttrs::REVERSE);
+        attrs.insert(font41::attrs::CellAttrs::REVERSE);
     }
 
     let satt_bits = decode_report_byte(*satt.first().unwrap_or(&0x40)).unwrap_or(0);
     if satt_bits & 1 != 0 {
-        screen.attrs.insert(font41::attrs::CellAttrs::PROTECTED);
+        attrs.insert(font41::attrs::CellAttrs::PROTECTED);
     } else {
-        screen.attrs.remove(font41::attrs::CellAttrs::PROTECTED);
+        attrs.remove(font41::attrs::CellAttrs::PROTECTED);
     }
 
     let sflag_bits = decode_report_byte(*sflag.first().unwrap_or(&0x40)).unwrap_or(0);
-    screen.origin_mode = sflag_bits & 1 != 0;
-    screen.charset.single_shift = match sflag_bits & 0b110 {
+    let mut charset_state = screen.charset;
+    charset_state.single_shift = match sflag_bits & 0b110 {
         0b010 => Some(charset::GraphicSetSlot::G2),
         0b100 => Some(charset::GraphicSetSlot::G3),
         _ => None,
@@ -649,10 +650,21 @@ pub(crate) fn restore_deccir(
         let Some(charset) = charset else {
             return false;
         };
-        screen.charset.designate(slot, charset);
+        charset_state.designate(slot, charset);
     }
-    screen.charset.set_gl(gl);
-    screen.charset.set_gr(gr);
+    charset_state.set_gl(gl);
+    charset_state.set_gr(gr);
+
+    if let Some(page_memory) = screen.page_memory.as_mut() {
+        page_memory.active_page = page
+            .saturating_sub(1)
+            .min(page_memory.page_count().saturating_sub(1));
+    }
+    screen.cursor.row = row.saturating_sub(1).min(viewport.rows.saturating_sub(1));
+    screen.cursor.col = col.saturating_sub(1).min(viewport.cols.saturating_sub(1));
+    screen.attrs = attrs;
+    screen.origin_mode = sflag_bits & 1 != 0;
+    screen.charset = charset_state;
     true
 }
 
@@ -660,17 +672,22 @@ pub(crate) fn restore_dectabsr(
     payload: &[u8],
     screen: &mut Screen,
 ) -> bool {
-    screen.tab_stops.fill(false);
     if payload.is_empty() {
+        screen.tab_stops.fill(false);
         return true;
     }
     let Ok(text) = std::str::from_utf8(payload) else {
         return false;
     };
-    for part in text.split(';') {
-        let Some(col) = part.parse::<usize>().ok() else {
-            return false;
-        };
+    let Ok(columns) = text
+        .split(';')
+        .map(str::parse::<usize>)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    screen.tab_stops.fill(false);
+    for col in columns {
         let idx = col.saturating_sub(1);
         if idx < screen.tab_stops.len() {
             screen.tab_stops[idx] = true;

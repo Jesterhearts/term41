@@ -300,15 +300,13 @@ impl Row {
         if self.wrapped {
             return content;
         }
-        let decoration = CellAttrs::REVERSE
-            | CellAttrs::UNDERLINE_MASK
-            | CellAttrs::STRIKETHROUGH
-            | CellAttrs::OVERLINE;
         (content..self.cells.len())
             .rev()
             .find(|&col| {
-                self.bg_index[col] != ColorSource::Default
-                    || self.attrs[col].intersects(decoration)
+                self.fg_index[col] != ColorSource::Default
+                    || self.bg_index[col] != ColorSource::Default
+                    || !self.attrs[col].is_empty()
+                    || self.underline_color[col].is_some()
                     || self.links[col].is_some()
             })
             .map_or(content, |col| col + 1)

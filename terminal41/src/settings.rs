@@ -335,6 +335,31 @@ mod tests {
     }
 
     #[test]
+    fn alt_status_line_does_not_shorten_primary_scrollback_retention() {
+        let mut term = TestTerm::new(8, 4, 0, 16, 8);
+        term.process(b"one\r\ntwo\r\nthree\r\nfour");
+        let rows: Vec<_> = (0..4).map(|row| term.row_text(row)).collect();
+        term.process(b"\x1b[?1049h\x1b[2$~");
+        assert_eq!(term.viewport().rows, 3);
+        term.set_scrollback_policy(0);
+        term.process(b"\x1b[?1049l");
+        assert_eq!(
+            (0..4).map(|row| term.row_text(row)).collect::<Vec<_>>(),
+            rows
+        );
+    }
+
+    #[test]
+    fn trimming_plain_scrollback_returns_a_scrolled_view_to_the_cursor() {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
+        term.active.offset = 3;
+        term.set_scrollback_policy(0);
+        assert_eq!(term.active.offset, 0);
+        assert!(term.active.cursor_visible);
+    }
+
+    #[test]
     fn set_palette_updates_grid_defaults_and_existing_default_cells() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"ab");

@@ -6,6 +6,40 @@ use super::*;
 use crate::parser::execute;
 use crate::parser::test_support::*;
 
+#[test]
+fn column_edits_stay_inside_the_active_margins() {
+    use crate::test_support::TestTerm;
+    for (edit, expected) in [(b'}', "ABC DEFHIJ"), (b'~', "ABCEFG HIJ")] {
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        term.process(b"0123456789\r\nABCDEFGHIJ\r\nabcdefghij\r\n!@#$%^&*()");
+        term.process(b"\x1b[2;3r\x1b[?69h\x1b[3;7s\x1b[1;4H");
+        term.process(&[0x1b, b'[', b'\'', edit]);
+        assert_eq!(term.row_text(1), "ABCDEFGHIJ");
+        term.process(b"\x1b[2;4H");
+        term.process(&[0x1b, b'[', b'\'', edit]);
+        assert_eq!(term.row_text(1), expected);
+        assert_eq!(term.row_text(0), "0123456789");
+    }
+}
+
+#[test]
+fn column_mode_is_reported_and_restored_only_with_resize_permission() {
+    use crate::test_support::TestTerm;
+    let mut term = TestTerm::new_80x24();
+    term.allow_host_resize();
+    term.process(b"\x1b[?40h\x1b[?3h\x1b[?3s\x1b[?3$p");
+    assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
+    assert_eq!(term.viewport().cols, 132);
+    term.process(b"\x1b[?3l");
+    term.protocol.feature_permissions.host_resize = false;
+    term.process(b"\x1b[?3r\x1b[?3$p");
+    assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
+    assert_eq!(term.viewport().cols, 80);
+    term.allow_host_resize();
+    term.process(b"\x1b[?3r");
+    assert_eq!(term.viewport().cols, 132);
+}
+
 fn set_cursor_col(
     screen: &mut Screen,
     col: u32,

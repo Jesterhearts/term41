@@ -159,6 +159,7 @@ pub(super) fn query_private_mode(
         mode::PrivateMode::Decom => screen.origin_mode,
         mode::PrivateMode::Decawm => screen.autowrap,
         mode::PrivateMode::AllowDeccolm => modes.allow_deccolm,
+        mode::PrivateMode::Deccolm => modes.deccolm_saved_cols.is_some(),
         mode::PrivateMode::Decatcum => dec_color.alternate_underline_text,
         mode::PrivateMode::Decatcbm => dec_color.alternate_blink_text,
         mode::PrivateMode::Decbbsm => dec_color.bold_blink_affects_background,
@@ -184,7 +185,6 @@ pub(super) fn query_private_mode(
         mode::PrivateMode::ColorSchemeReporting => modes.color_scheme_reporting,
         mode::PrivateMode::VisibilityReporting => modes.visibility_reporting,
         mode::PrivateMode::InBandResize => modes.in_band_resize.is_some(),
-        _ => return 0,
     };
     if enabled { 1 } else { 2 }
 }

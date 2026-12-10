@@ -1085,16 +1085,34 @@ pub(crate) fn csi_apply(
         ParsedCsiAction::Main(_) => {
             unreachable!("main CSI actions are applied before state is split")
         }
-        ParsedCsiAction::SetPrivateModes {
-            enable,
-            modes: params,
-        } => {
+        ParsedCsiAction::SetPrivateModes { modes: params, .. }
+        | ParsedCsiAction::RestorePrivateModes { modes: params } => {
             for p in params.iter() {
                 let Some(mode) = p
                     .first()
                     .and_then(|&value| mode::PrivateMode::try_from(value).ok())
                 else {
                     continue;
+                };
+                let enable = match action {
+                    ParsedCsiAction::SetPrivateModes { enable, .. } => enable,
+                    _ => {
+                        let Some(&saved) = saved_modes.get(&mode) else {
+                            continue;
+                        };
+                        if (matches!(
+                            mode,
+                            mode::PrivateMode::AltScreen
+                                | mode::PrivateMode::AltScreenClear
+                                | mode::PrivateMode::AltScreenSave
+                        ) && saved == *on_alt_screen)
+                            || (mode == mode::PrivateMode::VisibilityReporting
+                                && saved == modes.visibility_reporting)
+                        {
+                            continue;
+                        }
+                        saved
+                    }
                 };
                 match mode {
                     mode::PrivateMode::Deccolm => {
@@ -1172,47 +1190,6 @@ pub(crate) fn csi_apply(
                     mode,
                 );
                 saved_modes.insert(mode, state == 1);
-            }
-        }
-        ParsedCsiAction::RestorePrivateModes { modes: params } => {
-            for p in params.iter() {
-                let Some(mode) = p
-                    .first()
-                    .and_then(|&value| mode::PrivateMode::try_from(value).ok())
-                else {
-                    continue;
-                };
-                if let Some(&saved) = saved_modes.get(&mode) {
-                    if matches!(
-                        mode,
-                        mode::PrivateMode::AltScreen
-                            | mode::PrivateMode::AltScreenClear
-                            | mode::PrivateMode::AltScreenSave
-                    ) && saved == *on_alt_screen
-                    {
-                        continue;
-                    }
-                    if mode == mode::PrivateMode::VisibilityReporting
-                        && saved == modes.visibility_reporting
-                    {
-                        continue;
-                    }
-                    apply_private_mode(
-                        modes,
-                        screen,
-                        stash,
-                        viewport,
-                        on_alt_screen,
-                        saved_alt_cursor_style,
-                        cursor_style,
-                        dec_color,
-                        mode,
-                        saved,
-                        view_hidden,
-                        (cell_width, cell_height),
-                        pending_output,
-                    );
-                }
             }
         }
         ParsedCsiAction::SelectiveEraseDisplay { mode } => {
@@ -1658,25 +1635,28 @@ pub(crate) fn csi_apply(
             0 | 2 => screen.attrs.remove(CellAttrs::PROTECTED),
             _ => {}
         },
-        ParsedCsiAction::InsertColumns { count } => {
+        ParsedCsiAction::InsertColumns { count } | ParsedCsiAction::DeleteColumns { count } => {
+            let (left, right) = if modes.declrmm {
+                (screen.left_margin, screen.right_margin)
+            } else {
+                (0, viewport.cols.saturating_sub(1))
+            };
+            if !(left..=right).contains(&screen.cursor.col)
+                || !(screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
+            {
+                return;
+            }
             let view = screen::screen_viewport(screen, viewport);
-            grid::insert_cols(
+            let edit = if matches!(action, ParsedCsiAction::InsertColumns { .. }) {
+                grid::insert_cols
+            } else {
+                grid::delete_cols
+            };
+            edit(
                 &mut screen.grid,
                 &view,
                 &mut screen.images,
-                screen.cursor.col,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                count.max(1) as u32,
-            );
-        }
-        ParsedCsiAction::DeleteColumns { count } => {
-            let view = screen::screen_viewport(screen, viewport);
-            grid::delete_cols(
-                &mut screen.grid,
-                &view,
-                &mut screen.images,
-                screen.cursor.col,
+                screen.cursor.col..right.saturating_add(1).min(view.cols),
                 screen.scroll_top,
                 screen.scroll_bottom,
                 count.max(1) as u32,

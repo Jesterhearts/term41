@@ -1249,6 +1249,25 @@ mod tests {
     }
 
     #[test]
+    fn widening_keeps_painted_spaces_at_the_end_of_a_wrapped_line() {
+        use font41::attrs::CellAttrs;
+
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(6, 3, 10, 16, 8);
+        term.process(b"abcdefg\x1b[4;41m   \x1b[0m");
+        term.resize(12, 3);
+        let snap = snapshot_terminal(&mut term.inner);
+        let row = snap.rows.iter().find(|row| row.cells[0] == "a").unwrap();
+        for col in 7..10 {
+            assert_eq!(row.cells[col], " ");
+            assert!(row.attrs[col].contains(CellAttrs::SINGLE_UNDERLINE));
+            assert_eq!(row.bg[col], term.palette.ansi[1]);
+        }
+        assert!(row.attrs[10..].iter().all(|attrs| attrs.is_empty()));
+    }
+
+    #[test]
     fn relative_cursor_motion_cannot_cross_the_margin_it_moves_toward() {
         use crate::test_support::TestTerm;
 

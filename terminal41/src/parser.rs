@@ -1167,6 +1167,16 @@ mod integration_tests {
     }
 
     #[test]
+    fn reset_in_a_nested_macro_restores_the_callers_utf8_decoder() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        term.process(b"\x1bP1;1;1!z1B63\x1b\\\x1bP2;0;1!z1B5B312A7A\x1b\\");
+        term.process(b"\x1b%@\x1b[2*z\xc3\xa9");
+        assert_eq!(term.cell_char(0, 0), '\u{e9}');
+        assert_eq!(term.cursor(), (0, 1));
+    }
+
+    #[test]
     fn macro_storage_limit_rejects_oversized_definitions() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         settings::set_feature_permissions(

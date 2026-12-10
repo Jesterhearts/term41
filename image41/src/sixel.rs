@@ -58,7 +58,17 @@ pub fn parse_sixel(
         .nth(1)
         .is_some_and(|p| p.first().is_some_and(|p| *p == 1));
 
-    let mut extent = RasterExtent::default();
+    let preset = params.iter().next().and_then(|p| p.first()).copied();
+    let pixel_aspect = match preset {
+        Some(2) => (5, 1),
+        Some(3 | 4) => (3, 1),
+        Some(7..=9) => (1, 1),
+        _ => (2, 1),
+    };
+    let mut extent = RasterExtent {
+        pixel_aspect: Some(pixel_aspect),
+        ..RasterExtent::default()
+    };
     let mut rows = vec![];
     // Overdrawing the same pixels does not grow the output, but still costs
     // work. Allow several full passes over a canvas that fills the byte budget.
@@ -405,11 +415,28 @@ mod tests {
     }
 
     fn default_sixel_params() -> Params {
+        sixel_params(b"\x1bP7q")
+    }
+
+    fn sixel_params(header: &[u8]) -> Params {
         let mut parser = vtepp::Parser::new();
-        let Some(vtepp::Action::Hook { params, .. }) = parser.parse(b"\x1bPq").next() else {
+        let Some(vtepp::Action::Hook { params, .. }) = parser.parse(header).next() else {
             panic!("expected a sixel hook");
         };
         params
+    }
+
+    #[test]
+    fn header_aspect_is_used_until_overridden() {
+        for (header, height) in [
+            (b"\x1bPq".as_slice(), 12),
+            (b"\x1bP2q", 30),
+            (b"\x1bP7q", 6),
+        ] {
+            let params = sixel_params(header);
+            assert_eq!(parse_sixel(params, b"~", 120).unwrap().height, height);
+            assert_eq!(parse_sixel(params, b"\"1;1~", 24).unwrap().height, 6);
+        }
     }
 
     #[test]
