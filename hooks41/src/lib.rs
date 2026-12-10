@@ -275,6 +275,16 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         end
         printf '\e]133;B\a'
     end
+    if functions -q fish_right_prompt
+        functions -c fish_right_prompt __term41_original_fish_right_prompt
+        function fish_right_prompt
+            set -l __term41_status $status
+            printf '\e]133;R;start\a'
+            __term41_restore_status $__term41_status
+            __term41_original_fish_right_prompt
+            printf '\e]133;R;end\a'
+        end
+    end
 
     function __term41_preexec --on-event fish_preexec
         printf '\e]133;C\a'

@@ -31,6 +31,11 @@ impl std::fmt::Debug for ShellPromptTrust {
 }
 
 impl ShellPromptTrust {
+    pub(crate) fn clear_right_prompt(&mut self) {
+        self.right_prompt_start = None;
+        self.right_prompt = None;
+    }
+
     /// Observe lifecycle markers separately from ordinary prompt decoration.
     pub(crate) fn observe(
         &mut self,
@@ -43,11 +48,11 @@ impl ShellPromptTrust {
             return;
         }
         let (kind, args) = split_osc(rest);
-        if parse_lifecycle(kind, args).is_some() {
-            self.right_prompt_start = None;
-            self.right_prompt = None;
+        let action = parse_lifecycle(kind, args);
+        if action.is_some() {
+            self.clear_right_prompt();
         }
-        match parse_lifecycle(kind, args) {
+        match action {
             Some(ShellIntegrationAction::CommandStart) => {
                 self.authenticated = protocol == b"133"
                     && (phase == ShellIntegrationPhase::Prompt

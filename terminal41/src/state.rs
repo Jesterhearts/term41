@@ -220,6 +220,11 @@ impl Terminal {
         palette: ColorPalette,
     ) -> Self {
         let cols = cols.max(1);
+        if self.viewport.cols != cols
+            || self.viewport.rows + screen::status_line_rows(&self.active) != rows
+        {
+            self.shell_prompt_trust.clear_right_prompt();
+        }
         let rows = rows.max(MIN_MAIN_ROWS);
         let default_status_display = match default_status_display {
             StatusLineMode::Off => StatusDisplayKind::None,

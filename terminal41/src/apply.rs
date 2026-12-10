@@ -217,6 +217,7 @@ pub(crate) fn apply(
     let terminal = access.terminal();
     if terminal.viewport.cols != old_cols {
         terminal.clear_selection();
+        terminal.shell_prompt_trust.clear_right_prompt();
     }
     if terminal.on_alt_screen != was_on_alt_screen {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
