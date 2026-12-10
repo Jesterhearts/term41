@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -44,6 +45,7 @@ struct RecordingQueue {
     sender: Option<mpsc::SyncSender<Box<[u8]>>>,
     end: Arc<Mutex<RecordingEnd>>,
     remaining: usize,
+    activity: RecordingActivity,
 }
 
 struct RecordingJob {
@@ -62,6 +64,7 @@ pub(crate) struct PreparedRecording {
 #[derive(Debug)]
 pub(crate) enum RecordingEnd {
     Complete,
+    Abandoned,
     SizeLimit,
     WriterBehind,
     DrainTimeout,
@@ -93,18 +96,33 @@ pub(crate) struct RecordingResult {
     _activity: RecordingActivity,
 }
 
-pub(crate) struct RecordingActivity;
+#[derive(Clone)]
+pub(crate) struct RecordingActivity(Arc<ActiveRecording>);
+
+struct ActiveRecording(AtomicBool);
 
 impl RecordingActivity {
     pub(crate) fn new() -> Self {
         PENDING_RECORDINGS.fetch_add(1, Ordering::AcqRel);
-        Self
+        Self(Arc::new(ActiveRecording(AtomicBool::new(true))))
+    }
+
+    fn finish(&self) {
+        self.0.finish();
     }
 }
 
-impl Drop for RecordingActivity {
+impl ActiveRecording {
+    fn finish(&self) {
+        if self.0.swap(false, Ordering::AcqRel) {
+            PENDING_RECORDINGS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for ActiveRecording {
     fn drop(&mut self) {
-        PENDING_RECORDINGS.fetch_sub(1, Ordering::AcqRel);
+        self.finish();
     }
 }
 
@@ -262,10 +280,11 @@ impl RecorderControl {
         let (sender, receiver) = mpsc::sync_channel(RECORDING_QUEUE_CHUNKS);
         let end = Arc::new(Mutex::new(RecordingEnd::TerminalWorkerFailed));
         let control = Arc::downgrade(&self.state);
+        let activity = RecordingActivity::new();
         let job = RecordingJob {
             receiver,
             end: end.clone(),
-            activity: RecordingActivity::new(),
+            activity: activity.clone(),
             finished: Box::new(move |result| {
                 if let Some(control) = control.upgrade() {
                     control.lock().active.take();
@@ -282,6 +301,7 @@ impl RecorderControl {
             sender: Some(sender),
             end,
             remaining: MAX_RECORDING_BYTES,
+            activity,
         });
         Ok(())
     }
@@ -290,6 +310,14 @@ impl RecorderControl {
     pub(crate) fn stop(&self) {
         if let Some(active) = self.state.lock().active.as_mut() {
             close_queue(active, RecordingEnd::Complete);
+        }
+    }
+
+    pub(crate) fn abandon(&self) {
+        if let Some(active) = self.state.lock().active.as_mut() {
+            *active.end.lock() = RecordingEnd::Abandoned;
+            active.sender.take();
+            active.activity.finish();
         }
     }
 
@@ -345,14 +373,24 @@ fn write_recording(
     receiver: mpsc::Receiver<Box<[u8]>>,
     end: &Mutex<RecordingEnd>,
 ) -> RecordingEnd {
+    let abandoned = || matches!(*end.lock(), RecordingEnd::Abandoned);
     for chunk in receiver {
+        if abandoned() {
+            return RecordingEnd::Abandoned;
+        }
         if let Err(error) = writer.write_all(&chunk) {
             return RecordingEnd::Io(error);
         }
     }
-    match writer.flush() {
-        Ok(()) => std::mem::replace(&mut *end.lock(), RecordingEnd::Complete),
-        Err(error) => RecordingEnd::Io(error),
+    if abandoned() {
+        return RecordingEnd::Abandoned;
+    }
+    let flushed = writer.flush();
+    let end = std::mem::replace(&mut *end.lock(), RecordingEnd::Complete);
+    match (end, flushed) {
+        (RecordingEnd::Abandoned, _) => RecordingEnd::Abandoned,
+        (end, Ok(())) => end,
+        (_, Err(error)) => RecordingEnd::Io(error),
     }
 }
 
@@ -786,6 +824,49 @@ mod tests {
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::Io(error) if error.to_string() == "test flush failure"
+        ));
+    }
+
+    #[test]
+    fn abandoning_during_a_blocked_flush_reports_a_partial_recording() {
+        struct GatedFlush(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Write for GatedFlush {
+            fn write(
+                &mut self,
+                bytes: &[u8],
+            ) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(TIMEOUT).unwrap();
+                Ok(())
+            }
+        }
+        let (flushing, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (recorder, completed) = recording_with_writer(GatedFlush(flushing, blocked));
+        recorder.write_chunk(b"prefix");
+        recorder.stop();
+        started.recv_timeout(TIMEOUT).unwrap();
+        recorder.abandon();
+        assert!(
+            !recorder
+                .state
+                .lock()
+                .active
+                .as_ref()
+                .unwrap()
+                .activity
+                .0
+                .0
+                .load(Ordering::Acquire)
+        );
+        release.send(()).unwrap();
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Abandoned
         ));
     }
 

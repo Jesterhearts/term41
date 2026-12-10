@@ -63,6 +63,9 @@ pub(crate) fn prepare_recording_start(
         &host.startup,
         host.window.as_ref(),
     );
+    if host.input.active_tab != Some(id) {
+        return;
+    }
     let Some(target) = host.input.endpoints.get_mut(&id) else {
         super::show_toast(host, "The recording tab has closed");
         return;
@@ -134,13 +137,80 @@ pub(crate) fn finish_recording(
     host: &mut WindowHost,
     result: RecordingResult,
 ) {
+    if let Some(RecordingPopupState::FinishingWindow { confirmed }) = &host.modals.recording_popup
+        && host
+            .input
+            .endpoints
+            .values()
+            .all(|endpoint| !endpoint.recorder.is_busy())
+    {
+        close_after_recordings(host, confirmed.clone());
+    }
     super::show_toast(host, recording_result_message(&result));
+}
+
+pub(crate) fn finalize_recordings_before_close(
+    host: &mut WindowHost,
+    confirmed: Vec<TabId>,
+) {
+    if host
+        .input
+        .endpoints
+        .values()
+        .all(|endpoint| !endpoint.recorder.is_busy())
+    {
+        close_after_recordings(host, confirmed);
+        return;
+    }
+    for endpoint in host.input.endpoints.values() {
+        endpoint.recorder.stop();
+    }
+    host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow { confirmed });
+    update_recording_popup_view(
+        host,
+        Some(RecordingPopupView {
+            lines: vec![
+                "Finishing output recordings".into(),
+                "The window will close when the files are ready.".into(),
+                "Press Enter to leave partial files and close.".into(),
+                "Press Escape to keep the window open.".into(),
+            ],
+        }),
+    );
+}
+
+pub(crate) fn abandon_recordings_and_close(
+    host: &mut WindowHost,
+    confirmed: Vec<TabId>,
+) {
+    for endpoint in host.input.endpoints.values() {
+        endpoint.recorder.abandon();
+    }
+    close_after_recordings(host, confirmed);
+}
+
+fn close_after_recordings(
+    host: &mut WindowHost,
+    confirmed: Vec<TabId>,
+) {
+    dismiss_recording_popup(
+        &mut host.modals,
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+    super::send(
+        &mut host.render,
+        crate::renderer::RenderEvent::CloseWindowAfterRecordings(confirmed),
+    );
 }
 
 pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
     let path = result.path.display();
     match &result.end {
         RecordingEnd::Complete => format!("Recorded to {path}."),
+        RecordingEnd::Abandoned => format!("Recording abandoned. Partial recording: {path}."),
         RecordingEnd::SizeLimit => format!("Recording reached its size limit. Saved to {path}."),
         RecordingEnd::WriterBehind => {
             format!("Storage could not keep up. Partial recording: {path}.")

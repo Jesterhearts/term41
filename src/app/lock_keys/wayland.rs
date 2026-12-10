@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::io::Read;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
 
 use terminal41::KittyKeys;
@@ -261,11 +261,11 @@ impl KeymapState {
         size: u32,
     ) -> Option<Self> {
         let lib = xkb::xkbcommon_option()?;
-        let mut bytes = Vec::new();
-        std::fs::File::from(fd)
-            .take(u64::from(size).min(4 * 1024 * 1024))
-            .read_to_end(&mut bytes)
-            .ok()?;
+        if size > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut bytes = vec![0; size as usize];
+        std::fs::File::from(fd).read_exact_at(&mut bytes, 0).ok()?;
         let text = std::ffi::CStr::from_bytes_with_nul(&bytes).ok()?;
         // SAFETY: The keymap text is nul terminated. Each XKB object takes
         // its own reference to the parent object.

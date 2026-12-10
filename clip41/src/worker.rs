@@ -155,6 +155,9 @@ impl WorkerBackend {
                 Ok(WriteOutcome::LocalOnly)
             }
         };
+        if matches!(result, Ok(WriteOutcome::System)) {
+            self.fallback.set(kind, text);
+        }
         self.release_failed_worker();
         result
     }

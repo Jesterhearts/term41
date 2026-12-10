@@ -52,12 +52,12 @@ pub(crate) use crate::renderer::input_encoding::latin_shortcut_letter;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_named;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_numpad_character;
 use crate::renderer::pasted_background::PreparedWallpaperPaste;
+use crate::renderer::pasted_background::begin_wallpaper_paste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 pub(crate) use crate::renderer::pasted_background::effective_bg_path;
 #[cfg(feature = "hardware-accelerated")]
 use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::read_wallpaper_paste;
-use crate::renderer::pasted_background::wallpaper_generation;
 use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
 use crate::renderer::tab_ui::other_tab_ids;
@@ -113,6 +113,7 @@ pub(crate) enum RenderEvent {
     CloseTab(TabId),
     CloseOtherTabs(TabId),
     CloseWindowConfirmed(Vec<TabId>),
+    CloseWindowAfterRecordings(Vec<TabId>),
     RestoreConfiguredBackground,
     /// The window's DPI scale factor changed (e.g. moved to a different
     /// monitor). The render thread rescales font metrics and re-rasterizes
@@ -622,6 +623,7 @@ impl RenderHost {
         let image = self
             .last_visible_images
             .iter()
+            .filter(|_| !self.terminal_area_suspended)
             .filter_map(|image| image.next_frame_in)
             .min();
         cursor_blinks
@@ -683,7 +685,8 @@ impl RenderHost {
                 }
             }
             RenderEvent::CloseOtherTabs(tab_id) => self.close_other_tabs(*tab_id),
-            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(tabs),
+            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(tabs, false),
+            RenderEvent::CloseWindowAfterRecordings(tabs) => self.request_close_window(tabs, true),
             RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
             RenderEvent::CloseTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
@@ -755,7 +758,7 @@ impl RenderHost {
         }
 
         match action {
-            Action::CloseWindow => self.request_close_window(&[]),
+            Action::CloseWindow => self.request_close_window(&[], false),
             Action::PasteAsBackground => {
                 self.handle_paste_as_background();
             }
@@ -775,7 +778,7 @@ impl RenderHost {
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         let render_thread = std::thread::current();
-        let generation = wallpaper_generation();
+        let generation = begin_wallpaper_paste();
         let worker = std::thread::Builder::new()
             .name("wallpaper-paste".into())
             .spawn(move || {
@@ -987,8 +990,7 @@ impl RenderHost {
             &self.config,
             &self.font_system,
             self.render_thread_handle.clone(),
-            self.proxy.clone(),
-            false,
+            self.proxy.event_sender(),
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -1373,6 +1375,8 @@ impl RenderHost {
             });
         let status = if tab.terminal_thread.has_failed() {
             Some("Terminal worker failed".to_owned())
+        } else if tab.route.output_read_failed.load(Ordering::Acquire) {
+            Some("Terminal output failed; input disabled".to_owned())
         } else {
             exit_status.map(|status| format!("Command exited: {status}"))
         };
@@ -1566,6 +1570,7 @@ impl RenderHost {
     fn request_close_window(
         &mut self,
         confirmed: &[TabId],
+        recordings_finished: bool,
     ) {
         let live_tabs: Vec<_> = self
             .tabs
@@ -1578,6 +1583,11 @@ impl RenderHost {
         if window_close_needs_confirmation(&live_tabs, confirmed) {
             self.proxy
                 .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
+            return;
+        }
+        if !recordings_finished {
+            self.proxy
+                .send_event(WindowMessage::FinalizeRecordingsBeforeClose(live_tabs));
             return;
         }
         for idx in (0..self.tabs.len()).rev() {

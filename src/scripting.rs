@@ -100,10 +100,18 @@ pub(crate) struct ScriptRuntime {
     scripts: Vec<ScriptHandle>,
     latest_input: Option<ScriptInput>,
     pending: Option<PendingScripts>,
+    next_scan: Option<ScriptScan>,
 }
 
 struct PendingScripts {
     files: mpsc::Receiver<std::io::Result<Vec<ScriptSource>>>,
+    render_thread: Arc<OnceLock<Thread>>,
+    superseded: bool,
+}
+
+struct ScriptScan {
+    directory: PathBuf,
+    permissions: BTreeMap<String, ScriptPermissions>,
     render_thread: Arc<OnceLock<Thread>>,
 }
 
@@ -130,11 +138,9 @@ impl ScriptRuntime {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<OnceLock<Thread>>,
     ) {
-        self.pending = None;
-        let Some(scripts_dir) = scripts_dir else {
+        if scripts_dir.is_none() {
             self.scripts.clear();
-            return;
-        };
+        }
         // Revoked permissions take effect even if reading the new files is
         // slow.
         self.scripts.retain(|script| {
@@ -144,13 +150,33 @@ impl ScriptRuntime {
                 .unwrap_or_default()
                 == script.permissions
         });
-        let permissions = permissions.clone();
-        let render_thread = render_thread_handle.clone();
+        self.next_scan = scripts_dir.map(|directory| ScriptScan {
+            directory,
+            permissions: permissions.clone(),
+            render_thread: render_thread_handle,
+        });
+        if let Some(pending) = &mut self.pending {
+            pending.superseded = true;
+        } else {
+            self.start_discovery();
+        }
+    }
+
+    fn start_discovery(&mut self) {
+        let Some(ScriptScan {
+            directory,
+            permissions,
+            render_thread,
+        }) = self.next_scan.take()
+        else {
+            return;
+        };
+        let worker_thread = render_thread.clone();
         let (ready, files) = mpsc::channel();
         let scan = thread::Builder::new()
             .name("lua-discovery".into())
             .spawn(move || {
-                let sources = discover_script_files(&scripts_dir).map(|files| {
+                let sources = discover_script_files(&directory).map(|files| {
                     files
                         .into_iter()
                         .map(|file| {
@@ -166,7 +192,7 @@ impl ScriptRuntime {
                         .collect()
                 });
                 if ready.send(sources).is_ok()
-                    && let Some(thread) = render_thread.get()
+                    && let Some(thread) = worker_thread.get()
                 {
                     thread.unpark();
                 }
@@ -177,7 +203,8 @@ impl ScriptRuntime {
         }
         self.pending = Some(PendingScripts {
             files,
-            render_thread: render_thread_handle,
+            render_thread,
+            superseded: false,
         });
     }
 
@@ -185,20 +212,24 @@ impl ScriptRuntime {
         let Some(pending) = self.pending.as_ref() else {
             return;
         };
-        let files = match pending.files.try_recv() {
-            Ok(Ok(files)) => files,
-            Ok(Err(error)) => {
-                log::warn!("could not scan Lua script directory: {error}");
-                self.pending = None;
-                return;
-            }
+        let result = match pending.files.try_recv() {
+            Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.pending = None;
-                return;
-            }
+            Err(mpsc::TryRecvError::Disconnected) => None,
         };
         let pending = self.pending.take().unwrap();
+        self.start_discovery();
+        if pending.superseded {
+            return;
+        }
+        let files = match result {
+            Some(Ok(files)) => files,
+            Some(Err(error)) => {
+                log::warn!("could not scan Lua script directory: {error}");
+                return;
+            }
+            None => return,
+        };
         let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.scripts)
             .into_iter()
             .map(|handle| (handle.script.path.clone(), handle))
@@ -1178,6 +1209,7 @@ terminal.set_status_text(terminal.current_cwd())
             pending: Some(PendingScripts {
                 files,
                 render_thread: Arc::default(),
+                superseded: false,
             }),
             ..ScriptRuntime::default()
         };
@@ -1217,12 +1249,13 @@ terminal.set_status_text(terminal.current_cwd())
             pending: Some(PendingScripts {
                 files,
                 render_thread: Arc::default(),
+                superseded: false,
             }),
             ..ScriptRuntime::default()
         };
         runtime.reload(None, &BTreeMap::new(), Arc::default());
 
-        assert!(ready.send(Ok(Vec::new())).is_err());
+        assert!(ready.send(Ok(Vec::new())).is_ok());
         runtime.update(ScriptInput::default());
         assert!(runtime.is_empty());
     }

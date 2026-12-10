@@ -110,6 +110,7 @@ pub(crate) enum WindowMessage {
         gutter: bool,
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
+    FinalizeRecordingsBeforeClose(Vec<TabId>),
     ShowToast(String),
     DownloadFinished(std::io::Result<super::downloads::SaveOutcome>),
 }
@@ -295,6 +296,7 @@ pub(crate) struct PermissionModalState {
 
 pub(crate) enum RecordingPopupState {
     PendingStart { tab_id: TabId, path: PathBuf },
+    FinishingWindow { confirmed: Vec<TabId> },
 }
 
 #[derive(Default)]

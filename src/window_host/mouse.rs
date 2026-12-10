@@ -1560,10 +1560,8 @@ pub(crate) fn execute_popup_action(
                 let text = match item_idx {
                     1 => command_block_command_for_prompt(popup.prompt, metas, screen)
                         .map(popup_rerun_command_text),
-                    2 => command_and_output_text_for_prompt(popup.prompt, metas, screen)
-                        .map(|text| text.trim().to_owned()),
-                    _ => output_text_for_prompt(popup.prompt, metas, screen)
-                        .map(|text| text.trim().to_owned()),
+                    2 => command_and_output_text_for_prompt(popup.prompt, metas, screen),
+                    _ => output_text_for_prompt(popup.prompt, metas, screen),
                 };
                 let clear = terminal.selection().cloned().and_then(|selection| {
                     let text = terminal41::selection::selection_text(Some(&selection), screen)?;

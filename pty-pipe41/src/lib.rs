@@ -400,6 +400,7 @@ impl Pty {
         let pump_stop = stop_pump.clone();
         let output = Arc::new(parking_lot::Mutex::new(PumpOutput::Reading));
         let pump_output = output.clone();
+        let disable_input = pty_writer.disable_input_on_read_failure();
         let child_exited_at = Arc::new(OnceLock::new());
         let watcher_exited_at = child_exited_at.clone();
         let child_consumer = data_thread.clone();
@@ -417,6 +418,7 @@ impl Pty {
                     pump_pending_read,
                     pump_stop,
                     &pump_output,
+                    disable_input,
                 );
                 if let Some(consumer) = data_thread.get() {
                     consumer.unpark();
@@ -726,6 +728,17 @@ fn watch_child(
 }
 
 impl PtyWriter {
+    fn disable_input_on_read_failure(&self) -> impl FnOnce() + Send + use<> {
+        let queue = self.queue.clone();
+        let stop = self.stop.clone();
+        let pump = self.pump.clone();
+        move || {
+            queue.lock().closed = true;
+            stop.store(true, Ordering::Release);
+            pump.unpark();
+        }
+    }
+
     fn spawn(writer: impl Write + Send + 'static) -> io::Result<Self> {
         Self::spawn_with_capacity(writer, MAX_QUEUED_INPUT)
     }
@@ -971,6 +984,7 @@ fn pump_reader(
     pending_read: Arc<AtomicBool>,
     stop_pump: Arc<AtomicBool>,
     output: &parking_lot::Mutex<PumpOutput>,
+    disable_input: impl FnOnce(),
 ) {
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = false;
@@ -997,6 +1011,7 @@ fn pump_reader(
                 let mut output = output.lock();
                 if matches!(*output, PumpOutput::Reading) {
                     debug!("PTY read failed: {error}");
+                    disable_input();
                     *output = PumpOutput::Ended(PtyOutputEnd::ReadFailed);
                 }
                 break;
@@ -1198,6 +1213,52 @@ mod tests {
 
     struct SendBytes(mpsc::Sender<Vec<u8>>);
 
+    #[test]
+    fn a_fatal_read_preserves_buffered_output_and_closes_input() {
+        let (send, receive) = mpsc::channel();
+        let mut writer = PtyWriter::spawn(SendBytes(send)).unwrap();
+        writer.write(b"before").unwrap();
+        assert_eq!(receive.recv_timeout(TEST_TIMEOUT).unwrap(), b"before");
+        let (tx, mut rx) = cueue(MAX_BUFFER).unwrap();
+        let output = parking_lot::Mutex::new(PumpOutput::Reading);
+        let source = io::Cursor::new(b"prefix");
+        struct BrokenReader<R>(R, usize);
+        impl<R: Read> Read for BrokenReader<R> {
+            fn read(
+                &mut self,
+                buffer: &mut [u8],
+            ) -> io::Result<usize> {
+                if self.1 == 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let len = buffer.len().min(self.1);
+                let count = self.0.read(&mut buffer[..len])?;
+                self.1 -= count;
+                Ok(count)
+            }
+        }
+        pump_reader(
+            Instant::now(),
+            BrokenReader(source, 6),
+            tx,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            &output,
+            writer.disable_input_on_read_failure(),
+        );
+        assert_eq!(rx.read_chunk(), b"prefix");
+        assert!(matches!(
+            *output.lock(),
+            PumpOutput::Ended(PtyOutputEnd::ReadFailed)
+        ));
+        assert_eq!(
+            writer.write(b"after").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(receive.try_recv().is_err());
+    }
+
     impl Write for SendBytes {
         fn write(
             &mut self,
@@ -1354,6 +1415,7 @@ mod tests {
                 pump_pending_read,
                 pump_stop,
                 &pump_output,
+                || {},
             );
             consumer.unpark();
             done_tx.send(()).unwrap();

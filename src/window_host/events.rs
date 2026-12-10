@@ -63,8 +63,14 @@ pub(crate) fn create_window(
     cell_width: u32,
     cell_height: u32,
     opacity: f32,
+    gutter: bool,
 ) -> Result<Arc<Window>, OsError> {
-    let pixel_width = INITIAL_COLS * cell_width + compute_gutter_width(cell_width);
+    let gutter_width = if gutter {
+        compute_gutter_width(cell_width)
+    } else {
+        0
+    };
+    let pixel_width = INITIAL_COLS * cell_width + gutter_width;
     let pixel_height = INITIAL_ROWS * cell_height + renderer41::layout::tab_bar_height(cell_height);
     // Logical size keeps the same visual area on monitors at different scales.
     let attrs = Window::default_attributes()
@@ -373,14 +379,7 @@ impl WindowHost {
                 super::show_history_deletion(self, generation, entries);
             }
             WindowMessage::HistoryMutationFinished(result) => {
-                let message = match result {
-                    Ok(message) => {
-                        self.command.recent_history = None;
-                        refresh_command_editor_view(self);
-                        message
-                    }
-                    Err(message) => message,
-                };
+                let message = result.unwrap_or_else(|message| message);
                 show_toast(self, message);
             }
             WindowMessage::CommandCatalogLoaded(catalog) => {
@@ -425,6 +424,9 @@ impl WindowHost {
             }
             WindowMessage::ShowCloseWindowConfirmation(tabs) => {
                 super::open_close_window_confirmation(self, tabs);
+            }
+            WindowMessage::FinalizeRecordingsBeforeClose(tabs) => {
+                super::recording::finalize_recordings_before_close(self, tabs);
             }
         }
         Ok(())
@@ -615,6 +617,7 @@ impl WindowHost {
                     let tabs: Vec<_> = self.input.endpoints.keys().copied().collect();
                     for tab in tabs {
                         super::input::release_tab_keys(self, tab);
+                        super::release_tab_mouse_buttons(self, tab);
                     }
                     self.keyboard.local_keys.clear();
                     if !x11_tab_drag_has_pointer_grab(self) {
@@ -823,6 +826,18 @@ fn set_input_tab(
         host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
         super::stop_selection_drag(&mut host.mouse);
+        if matches!(
+            host.modals.recording_popup,
+            Some(super::RecordingPopupState::PendingStart { .. })
+        ) {
+            super::dismiss_recording_popup(
+                &mut host.modals,
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+            );
+        }
     }
     host.input.active_tab = tab_id;
     if previous != tab_id {

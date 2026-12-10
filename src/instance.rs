@@ -267,6 +267,19 @@ fn create_private_dir(dir: &Path) -> io::Result<PrivateDir> {
 }
 
 impl Master {
+    pub(crate) fn listen_or_release(
+        self,
+        notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+    ) -> Option<(Self, Server)> {
+        match self.listen(notify) {
+            Ok(server) => Some((self, server)),
+            Err(error) => {
+                warn!("Could not publish launch listener; opening locally: {error}");
+                None
+            }
+        }
+    }
+
     pub(crate) fn listen(
         &self,
         notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
@@ -646,6 +659,24 @@ mod tests {
             Election::Independent
         ));
         assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
+    }
+
+    #[test]
+    fn a_publication_failure_releases_the_elected_lock() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+            panic!("fresh election did not elect a master");
+        };
+        fs::create_dir(&master.endpoint_path).unwrap();
+        assert!(
+            master
+                .listen_or_release(|_, _| panic!("no endpoint published"))
+                .is_none()
+        );
+        assert!(matches!(
+            elect_in(&dir.0, &launch(1)).unwrap(),
+            Election::Master(_)
+        ));
     }
 
     #[cfg(unix)]

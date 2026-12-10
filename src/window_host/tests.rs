@@ -538,18 +538,23 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
     let (mut host, _) = headless_host();
     let original = TabId(1);
     let replacement = TabId(2);
+    let (endpoint, _original_pty, _original_reader) =
+        test_pty(original, TestTerm::new_80x24().inner, "exec cat");
+    host.input.endpoints.insert(original, endpoint);
     let (endpoint, _pty, _reader) = test_pty(replacement, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(replacement, endpoint);
     host.input.active_tab = Some(original);
     show_recording_start_popup(&mut host, original, "original.rec".into());
     activate_input_tab(&mut host, Some(replacement));
-    assert!(handle_recording_popup_key(
+    assert!(!handle_recording_popup_key(
         &mut host,
         &Key::Named(NamedKey::Enter)
     ));
-    let endpoint = &host.input.endpoints[&replacement];
-    assert!(!endpoint.recording_start_pending);
-    assert!(!endpoint.recorder.is_busy());
+    for id in [original, replacement] {
+        let endpoint = &host.input.endpoints[&id];
+        assert!(!endpoint.recording_start_pending);
+        assert!(!endpoint.recorder.is_busy());
+    }
     assert!(host.modals.recording_popup.is_none());
 }
 
@@ -671,6 +676,7 @@ pub(crate) fn test_pty(
             .into(),
             exited: Default::default(),
             output_drained: Default::default(),
+            output_read_failed: Default::default(),
             retain_on_exit: false,
             exit_status: Default::default(),
             reported_exit: Default::default(),

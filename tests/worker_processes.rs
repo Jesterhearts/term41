@@ -477,15 +477,28 @@ fn clipboard_worker_answers_ping_and_exits_on_input_close() {
 #[cfg(target_os = "linux")]
 #[test]
 fn clipboard_worker_exits_when_the_system_clipboard_is_unavailable() {
-    let output = Command::new(TERM41)
+    let mut worker = Command::new(TERM41)
         .arg("--internal-clipboard-worker")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .env_remove("XDG_RUNTIME_DIR")
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while worker.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("clipboard backend did not report startup failure");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = worker.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty(), "expected a backend diagnostic");
 }

@@ -116,8 +116,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
             &config,
             &fonts,
             Default::default(),
-            host.render.event_proxy.clone(),
-            false,
+            host.render.event_proxy.event_sender(),
         )
         .unwrap();
         host.input.endpoints.insert(tab_id, session.endpoint);
@@ -472,6 +471,9 @@ pub(crate) fn submit_history_mutation(
                 let result = store
                     .map_err(|error| format!("Persistent history is not available: {error}"))
                     .and_then(|store| mutate_history(store, confirmation));
+                if result.is_ok() {
+                    proxy.history_changed();
+                }
                 proxy.send_event(WindowMessage::HistoryMutationFinished(result));
             })
         })

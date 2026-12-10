@@ -136,6 +136,23 @@ pub(crate) fn handle_recording_popup_key(
             }
             _ => false,
         },
+        RecordingPopupState::FinishingWindow { confirmed } => match key {
+            Key::Named(NamedKey::Enter) => {
+                super::recording::abandon_recordings_and_close(host, confirmed.clone());
+                true
+            }
+            Key::Named(NamedKey::Escape) => {
+                dismiss_recording_popup(
+                    &mut host.modals,
+                    &host.input,
+                    &mut host.render,
+                    &host.startup,
+                    host.window.as_ref(),
+                );
+                true
+            }
+            _ => false,
+        },
     }
 }
 

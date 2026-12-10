@@ -180,6 +180,7 @@ mod tests {
                 }),
                 exited: Default::default(),
                 output_drained: Default::default(),
+                output_read_failed: Default::default(),
                 retain_on_exit: false,
                 exit_status: Mutex::default(),
                 reported_exit: Default::default(),

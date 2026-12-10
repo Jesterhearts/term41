@@ -11,8 +11,10 @@ static NEXT_PASTE: AtomicU64 = AtomicU64::new(0);
 static PASTE_FILES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 const SAVED_WALLPAPER: &str = "pasted_background.image";
 
-pub(super) fn wallpaper_generation() -> u64 {
-    *PASTE_FILES.lock()
+pub(super) fn begin_wallpaper_paste() -> u64 {
+    let mut generation = PASTE_FILES.lock();
+    *generation = generation.wrapping_add(1);
+    *generation
 }
 
 /// Directory where `PasteAsBackground` persists images.

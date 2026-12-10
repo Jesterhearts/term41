@@ -26,6 +26,8 @@ use terminal41::TerminalThread;
 use terminal41::io::clipboard::ClipboardRequest;
 use terminal41::settings;
 
+use crate::app::AppEvent;
+use crate::app::WindowEventSender;
 use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
@@ -73,6 +75,7 @@ pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
     pub(crate) exited: AtomicBool,
     pub(crate) output_drained: AtomicBool,
+    pub(crate) output_read_failed: AtomicBool,
     pub(crate) retain_on_exit: bool,
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
@@ -130,8 +133,7 @@ pub(crate) fn spawn_session(
     config: &Config,
     fonts: &FontSystem,
     render_thread_handle: Arc<OnceLock<Thread>>,
-    proxy: WindowProxy,
-    startup_redraw: bool,
+    events: WindowEventSender,
 ) -> io::Result<Session> {
     let SessionRequest {
         id,
@@ -165,10 +167,11 @@ pub(crate) fn spawn_session(
     let route = Arc::new(SessionRoute {
         view: Mutex::new(SessionView {
             renderer: render_thread_handle,
-            startup_redraw: startup_redraw.then(|| proxy.clone()),
+            startup_redraw: None,
         }),
         exited: AtomicBool::new(false),
         output_drained: AtomicBool::new(false),
+        output_read_failed: AtomicBool::new(false),
         retain_on_exit: command.is_some(),
         exit_status: Mutex::default(),
         reported_exit: AtomicBool::default(),
@@ -273,15 +276,20 @@ pub(crate) fn spawn_session(
                     pending.extend(requests, process_group);
                     drop(pending);
                     if notify {
-                        proxy.send_tab_event(id, TabMessage::PermissionRequestsReady);
+                        events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
                     }
                 }
                 if !effects.is_empty() {
-                    proxy.send_tab_event(id, TabMessage::TerminalEffects(effects));
+                    events.send(AppEvent::Tab(id, TabMessage::TerminalEffects(effects)));
                 }
             }),
             Box::new(move |end| {
                 crate::perf_ctrl_c::forget_tab(id);
+                if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::ReadFailed) {
+                    drain_route
+                        .output_read_failed
+                        .store(true, Ordering::Release);
+                }
                 finish_recording.finish_session(RecordingEnd::from(end));
                 drain_route.output_drained.store(true, Ordering::Release);
                 unpark_thread_if_started(&drain_route.view.lock().renderer);
