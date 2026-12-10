@@ -38,6 +38,18 @@ type HistoryEntryMap = LinkedHashMap<String, HistoryEntry>;
 pub struct HistoryStore {
     reader: Arc<Mutex<Connection>>,
     writer: Arc<Mutex<Connection>>,
+    _live_lock: Arc<HeldLock>,
+}
+
+#[derive(Debug)]
+struct HeldLock(fs::File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // On Unix a child between fork and exec can briefly inherit this
+        // descriptor. Release ownership even if that copy is still open.
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,23 +239,16 @@ impl From<rusqlite::Error> for HistoryError {
 }
 
 pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
-    open_store(path, false)
+    open_with_recovery(path, false)
 }
 
-fn open_store(
-    path: &Path,
-    private_parent: bool,
-) -> Result<HistoryStore, HistoryError> {
-    prepare_parent(path, private_parent)?;
+fn open_store(path: &Path) -> Result<(Connection, Connection), HistoryError> {
     #[cfg(unix)]
     create_private_database(path)?;
     let writer = open_connection(path)?;
     initialize_schema(&writer)?;
     let reader = open_connection(path)?;
-    Ok(HistoryStore {
-        reader: Arc::new(Mutex::new(reader)),
-        writer: Arc::new(Mutex::new(writer)),
-    })
+    Ok((reader, writer))
 }
 
 fn prepare_parent(
@@ -275,34 +280,78 @@ fn prepare_parent(
 /// Preserve a corrupt database and its sidecars, then open a fresh database.
 /// On Unix, restrict access to the database directory as well as the file.
 /// Call this only for a dedicated directory owned by the application.
-/// Returns a `WouldBlock` I/O error if another process is opening the database.
+/// Returns a `WouldBlock` I/O error if another process is opening the database,
+/// or if recovery is needed while another store is still using it.
 pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
-    prepare_parent(path, true)?;
+    open_with_recovery(path, true)
+}
+
+fn open_with_recovery(
+    path: &Path,
+    recover: bool,
+) -> Result<HistoryStore, HistoryError> {
+    open_with(path, recover, open_store)
+}
+
+fn open_with(
+    path: &Path,
+    recover: bool,
+    mut open_store: impl FnMut(&Path) -> Result<(Connection, Connection), HistoryError>,
+) -> Result<HistoryStore, HistoryError> {
+    prepare_parent(path, recover)?;
+    let open_lock = lock_file(path, ".open.lock")?;
+    if recover {
+        try_lock_result(open_lock.try_lock())?;
+    } else {
+        open_lock.lock()?;
+    }
+    let _open_lock = HeldLock(open_lock);
+    let live_lock = HeldLock(lock_file(path, ".live.lock")?);
+    // The open lock prevents another opener from acquiring a shared lock
+    // between quarantine and taking our lifetime lock.
+    let (reader, writer) = match open_store(path) {
+        Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
+            if recover
+                && matches!(
+                    error.code,
+                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+                ) =>
+        {
+            try_lock_result(live_lock.0.try_lock())?;
+            quarantine_database(path)?;
+            let connections = open_store(path)?;
+            live_lock.0.unlock()?;
+            connections
+        }
+        result => result?,
+    };
+    try_lock_result(live_lock.0.try_lock_shared())?;
+    Ok(HistoryStore {
+        reader: Arc::new(Mutex::new(reader)),
+        writer: Arc::new(Mutex::new(writer)),
+        _live_lock: Arc::new(live_lock),
+    })
+}
+
+fn lock_file(
+    path: &Path,
+    suffix: &str,
+) -> std::io::Result<fs::File> {
     let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".open.lock");
-    let lock = fs::File::options()
+    lock_name.push(suffix);
+    fs::File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_name)?;
-    // The lock outlives a rename of the database and its sidecars.
-    lock.try_lock().map_err(|error| match error {
+        .open(lock_name)
+}
+
+fn try_lock_result(result: Result<(), std::fs::TryLockError>) -> std::io::Result<()> {
+    result.map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => std::io::ErrorKind::WouldBlock.into(),
         std::fs::TryLockError::Error(error) => error,
-    })?;
-    match open_store(path, true) {
-        Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
-            if matches!(
-                error.code,
-                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
-            ) =>
-        {
-            quarantine_database(path)?;
-            open_store(path, true)
-        }
-        result => result,
-    }
+    })
 }
 
 fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
@@ -561,6 +610,11 @@ pub struct DirectoryKey(String);
 impl DirectoryKey {
     pub fn resolve(path: &Path) -> Self {
         Self(resolve_cwd(path).key)
+    }
+
+    /// Use a physical path reported by the shell without resolving it again.
+    pub fn from_physical_path(path: &Path) -> Self {
+        Self(native_path_key(path))
     }
 }
 
@@ -979,6 +1033,93 @@ fn sql_millis_to_system_time(millis: i64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovering_open_defers_replacement_until_the_last_store_closes() {
+        use std::io::BufRead;
+        use std::io::Write;
+        use std::process::Stdio;
+
+        const CHILD_DATABASE: &str = "TERM41_TEST_LIVE_HISTORY_DATABASE";
+        if let Some(path) = std::env::var_os(CHILD_DATABASE) {
+            let store = open(Path::new(&path)).unwrap();
+            println!("history store is live");
+            std::io::stdout().flush().unwrap();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut String::new())
+                .unwrap();
+            drop(store);
+            return;
+        }
+
+        let root = temp_root("recovering_open_defers_replacement");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let clone = store.clone();
+        let other = open_recovering(&path).unwrap();
+        drop((store, other));
+        let injected_open = || {
+            let mut first = true;
+            open_with(&path, true, |path| {
+                if std::mem::take(&mut first) {
+                    Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                        None,
+                    )
+                    .into())
+                } else {
+                    open_store(path)
+                }
+            })
+        };
+        assert!(matches!(
+            injected_open(),
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .all(|entry| !entry.unwrap().path().is_dir())
+        );
+        drop(clone);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::recovering_open_defers_replacement_until_the_last_store_closes",
+                "--nocapture",
+            ])
+            .env(CHILD_DATABASE, &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            (&mut stdout)
+                .lines()
+                .any(|line| line.unwrap().contains("history store is live"))
+        );
+        assert!(matches!(
+            injected_open(),
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .all(|entry| !entry.unwrap().path().is_dir())
+        );
+        drop(stdin);
+        std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+        assert!(child.wait().unwrap().success());
+        injected_open().unwrap();
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().is_dir())
+        );
+    }
 
     #[test]
     fn recovering_open_preserves_corrupt_history() {
