@@ -44,9 +44,7 @@ pub(super) enum HistoryNavigation {
 #[derive(Debug, Clone)]
 struct CachedHistory {
     external: Vec<HistoryEntry>,
-    limit: usize,
     entries: std::sync::Arc<[String]>,
-    words: std::sync::Arc<[String]>,
 }
 
 pub(super) fn clear(history: &mut EditorHistory) {
@@ -63,7 +61,8 @@ pub(super) fn previous(
     external: &[HistoryEntry],
     limit: usize,
 ) -> Option<HistoryNavigation> {
-    let commands = commands(history, external, limit);
+    let commands = commands(history, external);
+    let commands = &commands[commands.len().saturating_sub(limit)..];
     if is_navigating(history) {
         return match commands
             .iter()
@@ -85,7 +84,8 @@ pub(super) fn next(
     limit: usize,
 ) -> Option<HistoryNavigation> {
     history.draft.as_ref()?;
-    let commands = commands(history, external, limit);
+    let commands = commands(history, external);
+    let commands = &commands[commands.len().saturating_sub(limit)..];
     commands
         .iter()
         .position(|command| command == current_buffer)
@@ -115,36 +115,31 @@ pub(super) fn push(
 pub(super) fn command_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
-    limit: usize,
 ) -> Vec<String> {
-    commands(history, external, limit)
-        .iter()
-        .rev()
-        .cloned()
-        .collect()
+    commands(history, external).iter().rev().cloned().collect()
 }
 
 pub(super) fn command_word_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
-    limit: usize,
+    escape_character: char,
 ) -> Vec<String> {
-    ensure_candidates(history, external, limit);
-    history
-        .candidates
-        .borrow()
-        .as_ref()
-        .expect("history cached")
-        .words
-        .to_vec()
+    let entries = commands(history, external);
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .iter()
+        .rev()
+        .filter_map(|command| crate::shell_words::first_shell_word(command, escape_character))
+        .filter(|word| seen.insert(*word))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
-    limit: usize,
 ) -> std::sync::Arc<[String]> {
-    ensure_candidates(history, external, limit);
+    ensure_candidates(history, external);
     history
         .candidates
         .borrow()
@@ -157,12 +152,11 @@ fn commands(
 fn ensure_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
-    limit: usize,
 ) {
     let mut cache = history.candidates.borrow_mut();
     if cache
         .as_ref()
-        .is_some_and(|cache| cache.limit == limit && cache.external == external)
+        .is_some_and(|cache| cache.external == external)
     {
         return;
     }
@@ -173,23 +167,12 @@ fn ensure_candidates(
         .rev()
         .chain(external.iter().rev().map(|entry| &entry.command))
         .filter(|command| !command.trim().is_empty() && seen.insert(command.as_str()))
-        .take(limit)
         .cloned()
         .collect();
     entries.reverse();
-    seen.clear();
-    let words = entries
-        .iter()
-        .rev()
-        .filter_map(|command| command.split_whitespace().next())
-        .filter(|word| seen.insert(word))
-        .map(str::to_owned)
-        .collect();
     *cache = Some(CachedHistory {
         external: external.to_vec(),
-        limit,
         entries: entries.into(),
-        words,
     });
 }
 
@@ -243,10 +226,9 @@ mod tests {
         push(&mut history, "cargo check", 20);
 
         assert_eq!(
-            command_candidates(&history, &external, 20),
+            command_candidates(&history, &external),
             ["cargo check", "cargo test"]
         );
-        assert_eq!(command_candidates(&history, &external, 1), ["cargo check"]);
     }
 
     #[test]

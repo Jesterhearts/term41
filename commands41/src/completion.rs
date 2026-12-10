@@ -298,17 +298,15 @@ fn command_history_completion_candidates(
     settings: &EditorSettings,
     query: &str,
 ) -> Vec<CompletionCandidate> {
-    prefix_then_fuzzy_completion_candidates(
+    let mut candidates = prefix_then_fuzzy_completion_candidates(
         query,
-        history::command_candidates(
-            &editor.history,
-            &settings.history_entries,
-            settings.max_history,
-        )
-        .into_iter()
-        .map(CommandWord::authored)
-        .collect(),
-    )
+        history::command_candidates(&editor.history, &settings.history_entries)
+            .into_iter()
+            .map(CommandWord::authored)
+            .collect(),
+    );
+    candidates.truncate(settings.max_history);
+    candidates
 }
 
 fn command_word_completion_matches(
@@ -479,7 +477,7 @@ fn command_completion_candidates(
     let mut out = history::command_word_candidates(
         &editor.history,
         &settings.history_entries,
-        settings.max_history,
+        settings.escape_character,
     );
     out.extend(settings.completion_words.iter().cloned());
     out.extend(

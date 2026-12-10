@@ -17,11 +17,47 @@ pub(crate) fn current_completion_word(
     Some((start, &buffer[start..cursor]))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct CompletionWordScan {
     start: usize,
     quote: Option<char>,
     escaping_next: bool,
+}
+
+impl CompletionWordScan {
+    fn consume(
+        &mut self,
+        ch: char,
+        escape_character: char,
+    ) -> bool {
+        if self.escaping_next {
+            self.escaping_next = false;
+            return false;
+        }
+        match self.quote {
+            Some(quote) if ch == quote => self.quote = None,
+            Some('"') if ch == escape_character => self.escaping_next = true,
+            Some(_) => {}
+            None if ch == escape_character => self.escaping_next = true,
+            None if matches!(ch, '\'' | '"') => self.quote = Some(ch),
+            None if ch.is_whitespace() || is_operator_char(ch) => return true,
+            None => {}
+        }
+        false
+    }
+}
+
+pub(crate) fn first_shell_word(
+    command: &str,
+    escape_character: char,
+) -> Option<&str> {
+    let command = command.trim_start();
+    let mut scan = CompletionWordScan::default();
+    let end = command
+        .char_indices()
+        .find_map(|(index, ch)| scan.consume(ch, escape_character).then_some(index))
+        .unwrap_or(command.len());
+    (end > 0 && scan.quote.is_none() && !scan.escaping_next).then(|| &command[..end])
 }
 
 fn scan_completion_word(
@@ -29,48 +65,13 @@ fn scan_completion_word(
     cursor: usize,
     escape_character: char,
 ) -> CompletionWordScan {
-    let mut start = 0;
-    let mut quote = None;
-    let mut escaped = false;
-
+    let mut scan = CompletionWordScan::default();
     for (idx, ch) in buffer[..cursor].char_indices() {
-        let next = idx + ch.len_utf8();
-        if escaped {
-            escaped = false;
-            continue;
-        }
-
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                }
-            }
-            Some('"') => {
-                if ch == escape_character {
-                    escaped = true;
-                } else if ch == '"' {
-                    quote = None;
-                }
-            }
-            Some(_) => {}
-            None => {
-                if ch == escape_character {
-                    escaped = true;
-                } else if ch == '\'' || ch == '"' {
-                    quote = Some(ch);
-                } else if ch.is_whitespace() || is_operator_char(ch) {
-                    start = next;
-                }
-            }
+        if scan.consume(ch, escape_character) {
+            scan.start = idx + ch.len_utf8();
         }
     }
-
-    CompletionWordScan {
-        start,
-        quote,
-        escaping_next: escaped,
-    }
+    scan
 }
 
 fn cursor_at_completion_word_end(

@@ -306,11 +306,13 @@ fn persistent_history_entries(
                         .map_err(|error| debug!("persistent command history unavailable: {error}"))
                         .ok()
                     })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .rev()
-                    .map(|entry| HistoryEntry::external(entry.command))
-                    .collect();
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .rev()
+                            .map(|entry| HistoryEntry::external(entry.command))
+                            .collect()
+                    });
                 proxy.send_event(WindowMessage::RecentHistoryLoaded {
                     cwd,
                     limit,

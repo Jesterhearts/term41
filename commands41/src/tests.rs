@@ -966,6 +966,56 @@ fn right_arrow_accepts_full_visible_history_completion() {
 }
 
 #[test]
+fn history_completion_matches_before_applying_the_recall_limit() {
+    let mut editor = CommandEditor::new();
+    let settings = EditorSettings {
+        max_history: 2,
+        history_entries: ["unique shell command", "persistent one", "persistent two"]
+            .map(HistoryEntry::external)
+            .into(),
+        ..EditorSettings::default()
+    };
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("unique sh".into()),
+        &settings,
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::MoveRight, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.view(&settings).text, "unique shell command");
+}
+
+#[test]
+fn history_completes_an_entire_quoted_or_escaped_executable_word() {
+    for (history, prefix, expected) in [
+        (
+            "'custom command' --help",
+            "echo ok; 'cust",
+            "echo ok; 'custom command'",
+        ),
+        (
+            r"custom\ command --help",
+            "echo ok; cust",
+            r"echo ok; custom\ command",
+        ),
+    ] {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings {
+            history_entries: vec![HistoryEntry::external(history)],
+            ..EditorSettings::default()
+        };
+        apply_input(&mut editor, EditorInput::Insert(prefix.into()), &settings);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, expected);
+    }
+}
+
+#[test]
 fn accepting_a_completion_does_not_replace_selected_text_with_only_the_suffix() {
     let settings = EditorSettings {
         history_entries: vec![HistoryEntry::external("cargo test")],

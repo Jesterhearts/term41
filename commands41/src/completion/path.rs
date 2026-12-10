@@ -30,7 +30,7 @@ pub struct PathCompletionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathCompletionResult {
     request: PathCompletionRequest,
-    candidates: Vec<PathCompletionCandidate>,
+    candidates: Option<Vec<PathCompletionCandidate>>,
 }
 
 impl PathCompletionRequest {
@@ -39,12 +39,18 @@ impl PathCompletionRequest {
         const MAX_DIRECTORY_ENTRIES: usize = 100_000;
         const MAX_PATH_CANDIDATES: usize = 256;
         let candidates =
-            path_completion_candidates(&self, MAX_DIRECTORY_ENTRIES, MAX_PATH_CANDIDATES)
-                .unwrap_or_default();
+            path_completion_candidates(&self, MAX_DIRECTORY_ENTRIES, MAX_PATH_CANDIDATES);
         PathCompletionResult {
             request: self,
             candidates,
         }
+    }
+}
+
+impl PathCompletionResult {
+    /// A failed directory scan may succeed if retried.
+    pub fn scan_failed(&self) -> bool {
+        self.candidates.is_none()
     }
 }
 
@@ -133,7 +139,7 @@ pub(super) fn path_completion_offer(
         }
         crate::PathCompletionSource::Background(result) => {
             let result = result.as_ref().filter(|result| result.request == request)?;
-            result.candidates.clone()
+            result.candidates.clone()?
         }
     };
     let word = request.word;

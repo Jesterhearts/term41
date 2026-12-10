@@ -114,6 +114,66 @@ pub struct StoredHistoryEntry {
     pub key: HistoryEntryKey,
 }
 
+impl StoredHistoryEntry {
+    /// An unambiguous directory label, including for previously stored paths
+    /// whose display spelling lost native bytes.
+    pub fn directory_label(&self) -> String {
+        let key = &self.key.cwd_key;
+        if let Some(units) = key.strip_prefix("\0unix:")
+            && let Some(bytes) =
+                parse_native_path_units(units, 2, |part| u8::from_str_radix(part, 16).ok())
+        {
+            use std::fmt::Write;
+            let mut label = String::new();
+            for chunk in bytes.utf8_chunks() {
+                label.push_str(&chunk.valid().replace('\\', "\\\\"));
+                for byte in chunk.invalid() {
+                    write!(label, "\\x{byte:02x}").unwrap();
+                }
+            }
+            return label;
+        }
+        if let Some(units) = key.strip_prefix("\0utf16:")
+            && let Some(units) =
+                parse_native_path_units(units, 4, |part| u16::from_str_radix(part, 16).ok())
+        {
+            use std::fmt::Write;
+            let mut label = String::new();
+            for unit in char::decode_utf16(units) {
+                match unit {
+                    Ok('\\') => label.push_str("\\\\"),
+                    Ok(ch) => label.push(ch),
+                    Err(error) => {
+                        write!(label, "\\u{{{:04x}}}", error.unpaired_surrogate()).unwrap()
+                    }
+                }
+            }
+            return label;
+        }
+        if key.starts_with("\0legacy:") {
+            return format!(
+                "\\legacy: {}",
+                self.cwd.to_string_lossy().replace('\\', "\\\\")
+            );
+        }
+        key.replace('\\', "\\\\")
+    }
+}
+
+fn parse_native_path_units<T>(
+    text: &str,
+    width: usize,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<Vec<T>> {
+    if !text.len().is_multiple_of(width) || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len())
+        .step_by(width)
+        .map(|start| parse(&text[start..start + width]))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HistoryEntryKey {
     cwd_key: String,
@@ -1003,6 +1063,32 @@ mod tests {
         }
         assert!(all_commands(&store).unwrap().is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_deletion_labels_distinguish_existing_native_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = temp_root("history_deletion_labels");
+        let database = root.join("history.sqlite3");
+        let a = root.join(OsString::from_vec(b"dir-\x80".to_vec()));
+        let b = root.join(OsString::from_vec(b"dir-\x81".to_vec()));
+        {
+            let store = open(&database).unwrap();
+            store_at(&store, "same command", a, 1);
+            store_at(&store, "same command", b, 2);
+        }
+        let store = open(&database).unwrap();
+        let entries = all_commands(&store).unwrap();
+        assert_eq!(entries[0].cwd, entries[1].cwd);
+        assert!(entries[0].directory_label().ends_with(r"dir-\x81"));
+        assert!(entries[1].directory_label().ends_with(r"dir-\x80"));
+        delete_entries(&store, std::slice::from_ref(&entries[1].key)).unwrap();
+        assert_eq!(all_commands(&store).unwrap(), entries[..1]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

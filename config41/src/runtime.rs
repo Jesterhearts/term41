@@ -563,6 +563,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reloads_when_the_external_target_of_a_dangling_config_link_is_created() {
+        check_dangling_config_link(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reloads_when_regular_config_is_replaced_with_a_dangling_link() {
+        check_dangling_config_link(true);
+    }
+
+    #[cfg(unix)]
+    fn check_dangling_config_link(replace: bool) {
         let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!(
             "term41-dangling-config-{}-{stamp}",
@@ -574,7 +585,11 @@ mod tests {
         let target = external.join("missing/config.toml");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir(&external).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        if replace {
+            std::fs::write(&path, "font_size = 19").unwrap();
+        } else {
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+        }
         let current = Mutex::new(Some(Config::default()));
         std::thread::scope(|scope| {
             let (sender, events) = mpsc::channel();
@@ -588,8 +603,9 @@ mod tests {
             .unwrap();
             let mut paths = WatchPaths::default();
             paths.refresh(&mut watcher, &path, current.lock().as_ref());
-            assert!(
-                paths
+            assert_eq!(
+                replace,
+                !paths
                     .external_dirs
                     .contains(&external.canonicalize().unwrap())
             );
@@ -599,6 +615,14 @@ mod tests {
                     let _ = changed.send(());
                 });
             });
+            if replace {
+                reload_from(&current, &path).unwrap();
+                let replacement = base.join("replacement");
+                std::os::unix::fs::symlink(&target, &replacement).unwrap();
+                std::fs::rename(replacement, &path).unwrap();
+                assert!(changes.recv_timeout(Duration::from_millis(350)).is_err());
+                assert_eq!(current.lock().as_ref().unwrap().font_size, 19.0);
+            }
             std::fs::create_dir(target.parent().unwrap()).unwrap();
             std::fs::write(target, "font_size = 33").unwrap();
             changes.recv_timeout(Duration::from_secs(5)).unwrap();

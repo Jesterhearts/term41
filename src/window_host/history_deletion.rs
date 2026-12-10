@@ -53,10 +53,13 @@ pub(crate) fn history_deletion_view(
 ) -> HistoryDeletionView {
     let entries = entries
         .into_iter()
-        .map(|entry| HistoryDeletionEntry {
-            command: entry.command,
-            cwd: entry.cwd.to_string_lossy().into_owned(),
-            key: entry.key,
+        .map(|entry| {
+            let cwd = entry.directory_label();
+            HistoryDeletionEntry {
+                command: entry.command,
+                cwd,
+                key: entry.key,
+            }
         })
         .collect();
     let mut view = HistoryDeletionView {
