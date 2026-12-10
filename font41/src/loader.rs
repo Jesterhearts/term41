@@ -29,7 +29,7 @@ pub(crate) struct LoadedFont {
     /// over text fonts that might also have a monochrome outline for the
     /// same codepoint.
     pub(crate) is_color: bool,
-    pub(crate) has_colr: bool,
+    pub(crate) foreground_color: bool,
     /// True when the face was loaded as a bold weight variant (fontdb
     /// weight >= 600). Combined with `is_italic` at render time to decide
     /// whether a cell's BOLD attribute still needs synthesis on top.
@@ -334,7 +334,8 @@ pub(crate) fn load_font(
         return None;
     }
     let metrics = font_em_metrics(&rf, head);
-    let has_colr = rf.colr().is_ok() && rf.glyf().is_ok() && rf.loca(None).is_ok();
+    let foreground_color =
+        rf.svg().is_ok() || (rf.colr().is_ok() && rf.glyf().is_ok() && rf.loca(None).is_ok());
 
     Some(LoadedFont {
         data,
@@ -343,7 +344,7 @@ pub(crate) fn load_font(
         units_per_em,
         metrics,
         is_color,
-        has_colr,
+        foreground_color,
         is_bold,
         is_italic,
         svg_cache: Default::default(),

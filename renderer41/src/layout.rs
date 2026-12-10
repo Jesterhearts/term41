@@ -302,13 +302,21 @@ pub fn command_completion_layout(
     layout: &FrameLayout,
 ) -> Option<CommandCompletionLayout> {
     let (cursor_row, cursor_col) = snap.cursor?;
+    let (x, y, _, _) = cursor_cell_rect(snap, (cursor_row, cursor_col), layout);
     let block_offset_rows = (layout.block_y_offset / layout.cell_h).round().max(0.0) as u32;
     Some(CommandCompletionLayout {
-        x: layout.gutter_px + cursor_col as f32 * layout.cell_w,
-        y: terminal_row_y(cursor_row, layout),
+        x,
+        y,
         cursor_row: cursor_row.saturating_add(block_offset_rows),
-        cols: snap.viewport_cols.saturating_sub(cursor_col) as usize,
+        cols: snap
+            .viewport_cols
+            .saturating_sub(((x - layout.gutter_px) / layout.cell_w).round() as u32)
+            as usize,
     })
+}
+
+pub fn status_border_thickness(cell_height: f32) -> f32 {
+    1.0_f32.max((cell_height * 0.04).round())
 }
 
 pub fn command_completion_list_y(

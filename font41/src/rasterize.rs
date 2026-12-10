@@ -98,6 +98,7 @@ pub(crate) fn rasterize_glyph(
         target_w,
         font_system.cell_height,
         font_system.supersample,
+        foreground,
     ) {
         debug!("rasterized SVG glyph {glyph_index} for cell span {cells_wide}");
         return position_color_bitmap(glyph, font_system.ascent);

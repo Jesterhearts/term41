@@ -31,6 +31,7 @@ pub(crate) struct SvgCache(Mutex<Option<CachedDocument>>);
 
 struct CachedDocument {
     source: (usize, usize),
+    foreground: [u8; 3],
     tree: Option<Arc<usvg::Tree>>,
 }
 
@@ -42,16 +43,21 @@ pub(crate) fn rasterize_svg(
     cell_width: u32,
     cell_height: u32,
     supersample: u32,
+    foreground: [u8; 3],
 ) -> Option<RasterizedGlyph> {
     let svg = font.svg().ok()?;
     let raw = svg.glyph_data(GlyphId::new(glyph_id as u32))?;
     let source = (raw.as_ptr() as usize, raw.len());
     let tree = {
         let mut cached = cache.0.lock().unwrap();
-        if cached.as_ref().is_none_or(|doc| doc.source != source) {
+        if cached
+            .as_ref()
+            .is_none_or(|doc| doc.source != source || doc.foreground != foreground)
+        {
             *cached = Some(CachedDocument {
                 source,
-                tree: parse_svg(raw).map(Arc::new),
+                foreground,
+                tree: parse_svg(raw, foreground).map(Arc::new),
             });
         }
         cached.as_ref()?.tree.clone()?
@@ -68,7 +74,10 @@ pub(crate) fn rasterize_svg(
     )
 }
 
-fn parse_svg(raw: &[u8]) -> Option<usvg::Tree> {
+fn parse_svg(
+    raw: &[u8],
+    [r, g, b]: [u8; 3],
+) -> Option<usvg::Tree> {
     let decompressed = maybe_decompress(raw).or_else(|| {
         log::debug!("Skipping invalid or oversized SVG font document");
         None
@@ -80,7 +89,11 @@ fn parse_svg(raw: &[u8]) -> Option<usvg::Tree> {
     // embedded image decoders, which have their own allocation rules.
     resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
     resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
-    usvg::Tree::from_data(svg_bytes, &usvg::Options::default(), &resolvers).ok()
+    let options = usvg::Options {
+        style_sheet: Some(format!("svg {{ color: #{r:02x}{g:02x}{b:02x}; }}")),
+        ..usvg::Options::default()
+    };
+    usvg::Tree::from_data(svg_bytes, &options, &resolvers).ok()
 }
 
 /// Returns the decompressed bytes when the input is gzip, `Some(None)` when
@@ -182,7 +195,7 @@ mod tests {
             <image id="embedded" width="8" height="8"
                 href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='8'%20height='8'%3E%3Crect%20width='8'%20height='8'/%3E%3C/svg%3E"/>
         </svg>"#;
-        let tree = parse_svg(svg).unwrap();
+        let tree = parse_svg(svg, [0; 3]).unwrap();
         assert!(tree.node_by_id("glyph1").is_some());
         assert!(tree.node_by_id("embedded").is_none());
     }
@@ -192,7 +205,7 @@ mod tests {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
             <path id="glyph1" d="M0 0 L8 1.7 L3.4 8 Z" fill="red" fill-opacity=".5"/>
         </svg>"#;
-        let tree = parse_svg(svg).unwrap();
+        let tree = parse_svg(svg, [0; 3]).unwrap();
         for node in [None, Some(tree.node_by_id("glyph1").unwrap())] {
             let native = render_svg(&tree, node, 1.0, 10, 8, 1).unwrap();
             let sampled = render_svg(&tree, node, 1.0, 10, 8, 4).unwrap();

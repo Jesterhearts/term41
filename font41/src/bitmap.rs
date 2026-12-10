@@ -142,10 +142,10 @@ fn place_emoji(
 
     // Pick the source -> pixel scale. Start from the font-metric ratio that
     // fits the emoji's natural line height into `cell_height`, then cap it
-    // by the width budget so a width=1 cluster doesn't overflow into the
-    // neighbouring cell. The height fallback (no `hhea`) keeps the emoji at
+    // by both cell dimensions so the glyph fits. The height fallback (no
+    // `hhea`) keeps the emoji at
     // cell height - better than collapsing.
-    let mut scale = match font.hhea() {
+    let scale = match font.hhea() {
         Ok(hhea) => {
             let ascent_units = hhea.ascender().to_i16() as f32;
             let descent_units = -hhea.descender().to_i16() as f32;
@@ -160,10 +160,9 @@ fn place_emoji(
         }
         Err(_) => cell_height as f32 / src.height() as f32,
     };
-    let natural_w = src.width() as f32 * scale;
-    if natural_w > cell_width as f32 {
-        scale *= cell_width as f32 / natural_w;
-    }
+    let scale = scale
+        .min(cell_width as f32 / src.width() as f32)
+        .min(cell_height as f32 / src.height() as f32);
 
     let scaled_w = src.width() as f32 * scale;
     let scaled_h = src.height() as f32 * scale;

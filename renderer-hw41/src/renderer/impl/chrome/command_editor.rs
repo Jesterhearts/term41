@@ -16,13 +16,17 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
+    ghost_fg: &mut FgGeometry,
 ) {
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
     for paint in command_completion(snap, editor, layout, &style) {
         match paint {
             CompletionPaint::Rects(rects) => push_card_paint(rects, bg_vertices, bg_indices),
-            CompletionPaint::Label { label, .. } => {
-                render_overlay_label(renderer, font_system, &label, layout, fg);
+            CompletionPaint::Label { label, ghost, .. } => {
+                // The ghost precedes the card, even where the card covers the
+                // cursor row.
+                let target = if ghost { &mut *ghost_fg } else { &mut *fg };
+                render_overlay_label(renderer, font_system, &label, layout, target);
             }
         }
     }

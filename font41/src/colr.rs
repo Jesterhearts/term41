@@ -146,6 +146,7 @@ fn rasterize_colr_v1<'a>(
         height,
         transforms: vec![layout.base_transform],
         current_path: None,
+        outer_paths: Vec::new(),
         visited: HashSet::new(),
         paint_depth: 0,
         paints_left: 1024,
@@ -177,6 +178,7 @@ fn rasterize_colr_v0<'a>(
         height,
         transforms: vec![layout.base_transform],
         current_path: None,
+        outer_paths: Vec::new(),
         visited: HashSet::new(),
         paint_depth: 0,
         paints_left: 1024,
@@ -212,6 +214,7 @@ struct Painter<'a> {
     transforms: Vec<Transform>,
     /// Path set by a `PaintGlyph` so a subsequent fill knows what to draw.
     current_path: Option<Path>,
+    outer_paths: Vec<Path>,
     /// Paint ids we've already walked - cycle guard for `PaintColrGlyph`.
     visited: HashSet<usize>,
     paint_depth: usize,
@@ -660,9 +663,12 @@ impl<'a> Painter<'a> {
         let Some(path) = self.extract_outline(glyph_id) else {
             return;
         };
-        let prev = self.current_path.replace(path);
+        let nested = self.current_path.is_some();
+        if let Some(parent) = self.current_path.replace(path) {
+            self.outer_paths.push(parent);
+        }
         self.paint(paint);
-        self.current_path = prev;
+        self.current_path = if nested { self.outer_paths.pop() } else { None };
     }
 
     fn paint_colr_v0_layer(
@@ -684,7 +690,21 @@ impl<'a> Painter<'a> {
         let src = Source::Solid(SolidSource::from_unpremultiplied_argb(
             rgba[3], rgba[0], rgba[1], rgba[2],
         ));
-        self.dt.fill(path, &src, &DrawOptions::default());
+        self.fill_clipped(path, &src);
+    }
+
+    fn fill_clipped(
+        &mut self,
+        path: &Path,
+        source: &Source<'_>,
+    ) {
+        for parent in &self.outer_paths {
+            self.dt.push_clip(parent);
+        }
+        self.dt.fill(path, source, &DrawOptions::default());
+        for _ in &self.outer_paths {
+            self.dt.pop_clip();
+        }
     }
 
     fn fill_linear_gradient(
@@ -721,7 +741,7 @@ impl<'a> Painter<'a> {
             end,
             extend_spread(extend),
         );
-        self.dt.fill(path, &src, &DrawOptions::default());
+        self.fill_clipped(path, &src);
     }
 
     fn fill_radial_gradient(
@@ -739,25 +759,22 @@ impl<'a> Painter<'a> {
         if stops.is_empty() {
             return;
         }
-        let tfm = self.current_transform();
-        let c0 = tfm.transform_point(raqote::Point::new(x0, y0));
-        let c1 = tfm.transform_point(raqote::Point::new(x1, y1));
-        // Raqote's two-circle radial gradient accepts scalar radii. COLR
-        // permits arbitrary transforms; use the mean axis scale as the same
-        // pragmatic approximation the previous implementation used.
-        let scale_est = (tfm.m11.hypot(tfm.m12) + tfm.m21.hypot(tfm.m22)) * 0.5;
+        let Some(to_paint) = self.current_transform().inverse() else {
+            return;
+        };
         let grad = Gradient {
             stops: raqote_gradient_stops(&stops),
         };
-        let src = Source::new_two_circle_radial_gradient(
+        let src = Source::TwoCircleRadialGradient(
             grad,
-            raqote::Point::new(c0.x, c0.y),
-            radius0 * scale_est,
-            raqote::Point::new(c1.x, c1.y),
-            radius1 * scale_est,
             extend_spread(extend),
+            raqote::Point::new(x0, y0),
+            radius0,
+            raqote::Point::new(x1, y1),
+            radius1,
+            to_paint,
         );
-        self.dt.fill(path, &src, &DrawOptions::default());
+        self.fill_clipped(path, &src);
     }
 
     fn fill_sweep_gradient(
@@ -773,7 +790,13 @@ impl<'a> Painter<'a> {
         if stops.is_empty() {
             return;
         }
+        let Some(to_paint) = self.current_transform().inverse() else {
+            return;
+        };
         let mut mask = DrawTarget::new(self.width, self.height);
+        for parent in &self.outer_paths {
+            mask.push_clip(parent);
+        }
         mask.fill(
             path,
             &Source::Solid(SolidSource::from_unpremultiplied_argb(255, 255, 255, 255)),
@@ -783,8 +806,6 @@ impl<'a> Painter<'a> {
             },
         );
 
-        let tfm = self.current_transform();
-        let center = tfm.transform_point(raqote::Point::new(center_x, center_y));
         let start = (start_angle + 1.0) * std::f32::consts::PI;
         let end = (end_angle + 1.0) * std::f32::consts::PI;
         let mask_pixels = mask.get_data();
@@ -796,8 +817,10 @@ impl<'a> Painter<'a> {
                 if coverage == 0 {
                     continue;
                 }
-                let px = x as f32 + 0.5 - center.x;
-                let py = center.y - (y as f32 + 0.5);
+                let point =
+                    to_paint.transform_point(raqote::Point::new(x as f32 + 0.5, y as f32 + 0.5));
+                let px = point.x - center_x;
+                let py = point.y - center_y;
                 let angle = py.atan2(px).rem_euclid(std::f32::consts::TAU);
                 let t = sweep_offset(angle, start, end, extend);
                 let rgba = sample_color_line(&stops, t);
@@ -837,12 +860,12 @@ impl<'a> Painter<'a> {
             height: self.height,
             data: &composed_data,
         };
-        if let Some(path) = &self.current_path {
+        for path in self.outer_paths.iter().chain(&self.current_path) {
             self.dt.push_clip(path);
         }
         self.dt
             .draw_image_at(0.0, 0.0, &image, &DrawOptions::default());
-        if self.current_path.is_some() {
+        for _ in self.outer_paths.iter().chain(&self.current_path) {
             self.dt.pop_clip();
         }
     }

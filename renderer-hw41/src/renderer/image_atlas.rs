@@ -64,6 +64,7 @@ pub struct ImageTile {
     /// Offset of this tile's top-left within the source image (in pixels).
     pub src_x: u32,
     pub src_y: u32,
+    pub padding: [u32; 4],
 }
 
 pub struct ImageEntry {
@@ -262,12 +263,13 @@ fn allocate_tile(
     ));
     atlas.pages[page_index]
         .packer
-        .allocate(region.width, region.height)
+        .allocate(region.upload_width(), region.upload_height())
         .map(|alloc| ImageTile {
             page_index,
             alloc,
             src_x: region.src_x,
             src_y: region.src_y,
+            padding: region.padding,
         })
 }
 
@@ -276,12 +278,16 @@ fn allocate_in_existing_pages(
     region: &TileRegion,
 ) -> Option<ImageTile> {
     for (page_index, page) in atlas.pages.iter_mut().enumerate() {
-        if let Some(alloc) = page.packer.allocate(region.width, region.height) {
+        if let Some(alloc) = page
+            .packer
+            .allocate(region.upload_width(), region.upload_height())
+        {
             return Some(ImageTile {
                 page_index,
                 alloc,
                 src_x: region.src_x,
                 src_y: region.src_y,
+                padding: region.padding,
             });
         }
     }
@@ -356,6 +362,28 @@ struct TileRegion {
     src_y: u32,
     width: u32,
     height: u32,
+    padding: [u32; 4],
+}
+
+impl TileRegion {
+    fn upload_width(&self) -> u32 {
+        self.width + self.padding[0] + self.padding[2]
+    }
+
+    fn upload_height(&self) -> u32 {
+        self.height + self.padding[1] + self.padding[3]
+    }
+}
+
+fn tile_span(
+    start: u32,
+    length: u32,
+    max: u32,
+) -> (u32, u32, u32) {
+    let before = u32::from(start > 0);
+    let remaining = length - start;
+    let after = u32::from(remaining > max - before);
+    (remaining.min(max - before - after), before, after)
 }
 
 /// Split an image into tiles no larger than `max` on each side. Images that
@@ -368,15 +396,16 @@ fn tile_regions(
     let mut tiles = Vec::new();
     let mut y = 0;
     while y < image_height {
-        let h = (image_height - y).min(max);
+        let (h, top, bottom) = tile_span(y, image_height, max);
         let mut x = 0;
         while x < image_width {
-            let w = (image_width - x).min(max);
+            let (w, left, right) = tile_span(x, image_width, max);
             tiles.push(TileRegion {
                 src_x: x,
                 src_y: y,
                 width: w,
                 height: h,
+                padding: [left, top, right, bottom],
             });
             x += w;
         }
@@ -433,8 +462,8 @@ fn upload_tile(
     // the right distance between rows.
     let bytes_per_pixel = 4;
     let row_stride = image_width * bytes_per_pixel;
-    let offset = (src_y + tile.src_y) as usize * row_stride as usize
-        + (src_x + tile.src_x) as usize * bytes_per_pixel as usize;
+    let offset = (src_y + tile.src_y - tile.padding[1]) as usize * row_stride as usize
+        + (src_x + tile.src_x - tile.padding[0]) as usize * bytes_per_pixel as usize;
     let tile_stride = tile.alloc.width * bytes_per_pixel;
     let mut premultiplied = Vec::with_capacity(tile_stride as usize * tile.alloc.height as usize);
     for row in pixels[offset..]
@@ -755,21 +784,22 @@ mod tests {
     }
 
     #[test]
-    fn exact_multiple_tiles_evenly() {
-        let tiles = tile_regions(4096, 2048, 2048);
+    fn magnified_tile_edges_have_neighbor_texels_on_each_side_of_the_seam() {
+        let tiles = tile_regions(2049, 1, 2048);
         assert_eq!(tiles.len(), 2);
-        assert_eq!((tiles[0].src_x, tiles[0].width), (0, 2048));
-        assert_eq!((tiles[1].src_x, tiles[1].width), (2048, 2048));
+        assert_eq!((tiles[0].src_x, tiles[0].width), (0, 2047));
+        assert_eq!((tiles[1].src_x, tiles[1].width), (2047, 2));
+        assert_eq!(tiles[0].padding, [0, 0, 1, 0]);
+        assert_eq!(tiles[1].padding, [1, 0, 0, 0]);
     }
 
     #[test]
     fn non_multiple_produces_remainder_tiles() {
         let tiles = tile_regions(3000, 2500, 2048);
-        // 3000 -> 2048 + 952; 2500 -> 2048 + 452; total 4 tiles.
         assert_eq!(tiles.len(), 4);
-        assert!(tiles.iter().any(|t| t.width == 952 && t.height == 2048));
-        assert!(tiles.iter().any(|t| t.width == 952 && t.height == 452));
-        assert!(tiles.iter().any(|t| t.width == 2048 && t.height == 452));
+        assert!(tiles.iter().any(|t| t.width == 953 && t.height == 2047));
+        assert!(tiles.iter().any(|t| t.width == 953 && t.height == 453));
+        assert!(tiles.iter().any(|t| t.width == 2047 && t.height == 453));
     }
 
     #[test]

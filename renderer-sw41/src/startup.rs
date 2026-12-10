@@ -1305,7 +1305,9 @@ fn paint_command_editor(
     for paint in command_completion(snap, editor, layout, &style) {
         match paint {
             CompletionPaint::Rects(rects) => paint_card_spans(buffer, width, height, rects),
-            CompletionPaint::Label { label, background } => {
+            CompletionPaint::Label {
+                label, background, ..
+            } => {
                 let row = label_row_from_cells(label.cells, label.color, background, false);
                 paint_shaped_label(
                     font_system,
@@ -1340,10 +1342,29 @@ fn paint_status_line_chrome(
     let color = pack_rgb(snap.palette.status_line_fg);
     let gutter_w = layout.gutter_px.round() as i32;
     let total_w = width as i32;
-    fill_rect(buffer, width, height, 0, y, total_w, 1, color);
-    fill_rect(buffer, width, height, 0, y + cell_h - 1, total_w, 1, color);
-    fill_rect(buffer, width, height, 0, y, 1, cell_h, color);
-    fill_rect(buffer, width, height, total_w - 1, y, 1, cell_h, color);
+    let border = renderer41::layout::status_border_thickness(layout.cell_h) as i32;
+    fill_rect(buffer, width, height, 0, y, total_w, border, color);
+    fill_rect(
+        buffer,
+        width,
+        height,
+        0,
+        y + cell_h - border,
+        total_w,
+        border,
+        color,
+    );
+    fill_rect(buffer, width, height, 0, y, border, cell_h, color);
+    fill_rect(
+        buffer,
+        width,
+        height,
+        total_w - border,
+        y,
+        border,
+        cell_h,
+        color,
+    );
 
     if gutter_w <= 0 {
         return;
@@ -1397,11 +1418,11 @@ fn paint_cached_background(
         buffer,
         width,
         height,
-        [0, 0, width as i32, height as i32],
-        (width as i32 - dst_w) / 2,
-        (height as i32 - dst_h) / 2,
-        dst_w,
-        dst_h,
+        [0.0, 0.0, width as f32, height as f32],
+        ((width as i32 - dst_w) / 2) as f32,
+        ((height as i32 - dst_h) / 2) as f32,
+        dst_w as f32,
+        dst_h as f32,
         frame.width as usize,
         frame.height as usize,
         [0, 0, frame.width as usize, frame.height as usize],
@@ -1436,11 +1457,11 @@ fn paint_visible_images(
             buffer,
             width,
             height,
-            [clip.left, clip.top, clip.right, clip.bottom].map(|edge| edge.round() as i32),
-            dst_x.round() as i32,
-            dst_y.round() as i32,
-            image.display_width as i32,
-            image.display_height as i32,
+            [clip.left, clip.top, clip.right, clip.bottom],
+            dst_x,
+            dst_y,
+            image.display_width as f32,
+            image.display_height as f32,
             image.image.width as usize,
             image.image.height as usize,
             image.source_bounds().map(|edge| edge as usize),
@@ -1454,18 +1475,18 @@ fn blit_scaled_rgba(
     buffer: &mut [u32],
     width: usize,
     height: usize,
-    [clip_left, clip_top, clip_right, clip_bottom]: [i32; 4],
-    dst_x: i32,
-    dst_y: i32,
-    dst_w: i32,
-    dst_h: i32,
+    [clip_left, clip_top, clip_right, clip_bottom]: [f32; 4],
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
     stride: usize,
     rows: usize,
     [source_x, source_y, src_w, src_h]: [usize; 4],
     pixels: &[u8],
     dim: f32,
 ) {
-    if dst_w <= 0 || dst_h <= 0 {
+    if dst_w <= 0.0 || dst_h <= 0.0 {
         return;
     }
     let expected = stride.saturating_mul(rows).saturating_mul(4);
@@ -1479,30 +1500,22 @@ fn blit_scaled_rgba(
     }
     let pixels = &pixels[(source_y * stride + source_x) * 4..];
 
-    let min_x = dst_x.max(clip_left).max(0) as usize;
-    let min_y = dst_y.max(clip_top).max(0) as usize;
-    let max_x = dst_x
-        .saturating_add(dst_w)
-        .min(clip_right)
-        .min(width as i32)
-        .max(0) as usize;
-    let max_y = dst_y
-        .saturating_add(dst_h)
-        .min(clip_bottom)
-        .min(height as i32)
-        .max(0) as usize;
+    // A pixel belongs to the quad when its center is within both bounds.
+    let first_pixel = |edge: f32| (edge - 0.5).ceil() as usize;
+    let min_x = first_pixel(dst_x.max(clip_left));
+    let min_y = first_pixel(dst_y.max(clip_top));
+    let max_x = first_pixel((dst_x + dst_w).min(clip_right)).min(width);
+    let max_y = first_pixel((dst_y + dst_h).min(clip_bottom)).min(height);
     if min_x >= max_x || min_y >= max_y {
         return;
     }
 
-    let scale_x = src_w as f32 / dst_w as f32;
-    let scale_y = src_h as f32 / dst_h as f32;
+    let scale_x = src_w as f32 / dst_w;
+    let scale_y = src_h as f32 / dst_h;
     for y in min_y..max_y {
-        let src_y =
-            (((y as i32 - dst_y) as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let src_y = ((y as f32 + 0.5 - dst_y) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
         for x in min_x..max_x {
-            let src_x =
-                (((x as i32 - dst_x) as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let src_x = ((x as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
             let [r, g, b, alpha] = sample_bilinear_rgba(pixels, stride, src_w, src_h, src_x, src_y);
             let idx = y * width + x;
             let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
@@ -1983,11 +1996,11 @@ mod tests {
             &mut buffer,
             2,
             2,
-            [0, 0, 2, 2],
-            -1,
-            -1,
-            2,
-            2,
+            [0.0, 0.0, 2.0, 2.0],
+            -1.0,
+            -1.0,
+            2.0,
+            2.0,
             1,
             1,
             [0, 0, 1, 1],
@@ -2136,11 +2149,11 @@ mod tests {
             &mut buffer,
             2,
             2,
-            [0, 1, 2, 2],
-            0,
-            0,
-            2,
-            2,
+            [0.0, 1.0, 2.0, 2.0],
+            0.0,
+            0.0,
+            2.0,
+            2.0,
             1,
             1,
             [0, 0, 1, 1],
@@ -2162,11 +2175,11 @@ mod tests {
             &mut buffer,
             1,
             1,
-            [0, 0, 1, 1],
-            0,
-            0,
-            1,
-            1,
+            [0.0, 0.0, 1.0, 1.0],
+            0.0,
+            0.0,
+            1.0,
+            1.0,
             1,
             1,
             [0, 0, 1, 1],

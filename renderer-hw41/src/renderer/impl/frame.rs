@@ -245,10 +245,19 @@ pub(super) fn build_image_geometry(
 
         for tile in &entry.tiles {
             let a = &tile.alloc;
-            let x = base_x + tile.src_x as f32 * scale_x;
-            let y = base_y + tile.src_y as f32 * scale_y;
-            let w = a.width as f32 * scale_x;
-            let h = a.height as f32 * scale_y;
+            let [left, top, right, bottom] = tile.padding;
+            let x = base_x + (tile.src_x - left) as f32 * scale_x;
+            let y = base_y + (tile.src_y - top) as f32 * scale_y;
+            let tile_clip = ClipRect {
+                left: clip.left.max(base_x + tile.src_x as f32 * scale_x),
+                top: clip.top.max(base_y + tile.src_y as f32 * scale_y),
+                right: clip
+                    .right
+                    .min(base_x + (tile.src_x + a.width - left - right) as f32 * scale_x),
+                bottom: clip
+                    .bottom
+                    .min(base_y + (tile.src_y + a.height - top - bottom) as f32 * scale_y),
+            };
             let u0 = a.x as f32 / IMAGE_ATLAS_SIZE as f32;
             let v0 = a.y as f32 / IMAGE_ATLAS_SIZE as f32;
             let u1 = (a.x + a.width) as f32 / IMAGE_ATLAS_SIZE as f32;
@@ -257,15 +266,15 @@ pub(super) fn build_image_geometry(
                 ImageQuad {
                     left: x,
                     top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    right: x + a.width as f32 * scale_x,
+                    bottom: y + a.height as f32 * scale_y,
                     u0,
                     v0,
                     u1,
                     v1,
                     z,
                 },
-                clip,
+                tile_clip,
             ) else {
                 continue;
             };
@@ -659,6 +668,7 @@ pub(super) fn build_render_geometry(
             &mut geometry.overlay_bg_vertices,
             &mut geometry.overlay_bg_indices,
             &mut geometry.overlay_fg,
+            &mut geometry.terminal_overlay_fg,
         );
     }
 

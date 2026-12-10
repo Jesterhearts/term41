@@ -404,7 +404,8 @@ impl FontSystem {
             .unwrap_or(self.final_font.is_color)
     }
 
-    /// Foreground to include in raster cache keys for fonts with COLR paints.
+    /// Foreground to include in raster cache keys for COLR and SVG color
+    /// glyphs.
     pub fn colr_foreground(
         &self,
         font_index: usize,
@@ -414,7 +415,7 @@ impl FontSystem {
             return None;
         }
         let font = loader::load_font_candidate(font_index, &self.fonts.faces, &self.final_font)?;
-        font.as_loaded().has_colr.then_some(rgb)
+        font.as_loaded().foreground_color.then_some(rgb)
     }
 
     /// Convert a pixel viewport into terminal grid dimensions.

@@ -14,7 +14,11 @@ use crate::layout::truncate_command_label;
 
 pub enum CompletionPaint {
     Rects(Vec<CardPaint>),
-    Label { label: Label, background: Srgb<u8> },
+    Label {
+        label: Label,
+        background: Srgb<u8>,
+        ghost: bool,
+    },
 }
 
 /// Paint operations in order: ghost text, popup card, then each candidate.
@@ -38,6 +42,7 @@ pub fn command_completion(
                 Srgb::new(125, 136, 155),
             ),
             background: snap.palette.bg,
+            ghost: true,
         });
     }
     if editor.candidates.is_empty() {
@@ -92,6 +97,7 @@ pub fn command_completion(
                 color,
             ),
             background: style.surface,
+            ghost: false,
         });
     }
     paint

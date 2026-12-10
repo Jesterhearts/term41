@@ -16,7 +16,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let border = pack_color(&snap.palette.status_line_fg, 255);
     let left = 0.0;
     let width = renderer.surface_config.width as f32;
-    let thickness = 1.0_f32.max((layout.cell_h * 0.04).round());
+    let thickness = renderer41::layout::status_border_thickness(layout.cell_h);
     push_rect(left, y, width, thickness, border, bg_vertices, bg_indices);
     push_rect(
         left,
