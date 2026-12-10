@@ -881,7 +881,7 @@ pub(crate) fn expire_local_pastes(
         let deadline = pending.requested_at + LOCAL_PASTE_TIMEOUT;
         if now >= deadline {
             let pending = endpoint.pending_local_paste.take().unwrap();
-            canceled_input |= cancel_pending_paste(endpoint, &pending);
+            canceled_input |= cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
             active_timed_out |= host.input.active_tab == Some(tab_id);
         } else {
             next_deadline =
@@ -897,16 +897,35 @@ pub(crate) fn expire_local_pastes(
 fn cancel_pending_paste(
     endpoint: &mut InputEndpoint,
     pending: &PendingLocalPaste,
+    keyboard: &mut KeyboardRuntime,
+    tab_id: TabId,
 ) -> bool {
     // The queued input may submit a command that depended on the pasted text.
     match pending.destination {
-        LocalPasteDestination::Terminal => endpoint.writer.cancel_deferred_write(),
+        LocalPasteDestination::Terminal => {
+            settle_deferred_keys(keyboard, tab_id, false);
+            endpoint.writer.cancel_deferred_write()
+        }
         LocalPasteDestination::Editor => !pending.editor_actions.is_empty(),
         LocalPasteDestination::Search => {
             apply_search_paste(endpoint, None, pending);
             false
         }
     }
+}
+
+fn settle_deferred_keys(
+    keyboard: &mut KeyboardRuntime,
+    tab_id: TabId,
+    committed: bool,
+) {
+    keyboard.forwarded_keys.retain(|_, key| {
+        if key.tab_id != tab_id || !key.deferred {
+            return true;
+        }
+        key.deferred = false;
+        committed
+    });
 }
 
 fn show_paste_cancellation(
@@ -953,7 +972,7 @@ pub(crate) fn finish_local_paste(
     if target.destination != LocalPasteDestination::Search
         && endpoint.route.exited.load(Ordering::Acquire)
     {
-        if cancel_pending_paste(endpoint, &pending) {
+        if cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id) {
             show_paste_cancellation(
                 host,
                 "Paste canceled because the child process exited",
@@ -963,7 +982,7 @@ pub(crate) fn finish_local_paste(
         return;
     }
     if host.input.active_tab != Some(tab_id) {
-        let canceled = cancel_pending_paste(endpoint, &pending);
+        let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
         show_paste_cancellation(
             host,
             "Paste canceled because the tab is no longer active",
@@ -972,12 +991,12 @@ pub(crate) fn finish_local_paste(
         return;
     }
     if requested_at.elapsed() >= LOCAL_PASTE_TIMEOUT {
-        let canceled = cancel_pending_paste(endpoint, &pending);
+        let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
         show_paste_cancellation(host, "Clipboard paste request expired", canceled);
         return;
     }
     let Some(text) = text.filter(|text| !text.is_empty()) else {
-        let canceled = cancel_pending_paste(endpoint, &pending);
+        let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
         show_paste_cancellation(host, "Clipboard paste returned no text", canceled);
         return;
     };
@@ -1009,7 +1028,8 @@ pub(crate) fn finish_local_paste(
                 let mut terminal = endpoint.terminal.lock();
                 if local_paste_target(&terminal, target.destination) != target {
                     drop(terminal);
-                    let canceled = cancel_pending_paste(endpoint, &pending);
+                    let canceled =
+                        cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
                     show_paste_cancellation(
                         host,
                         "Paste canceled because the terminal state changed",
@@ -1027,14 +1047,16 @@ pub(crate) fn finish_local_paste(
                 .host_bytes
             };
             if bytes.is_empty() {
-                let canceled = cancel_pending_paste(endpoint, &pending);
+                let canceled = cancel_pending_paste(endpoint, &pending, &mut host.keyboard, tab_id);
                 show_paste_cancellation(host, "Clipboard paste contained no usable text", canceled);
             } else if endpoint.writer.finish_deferred_write(&bytes).is_err() {
+                settle_deferred_keys(&mut host.keyboard, tab_id, false);
                 show_toast(
                     host,
                     "Could not paste: terminal input is full or closed; queued input canceled",
                 );
             } else {
+                settle_deferred_keys(&mut host.keyboard, tab_id, true);
                 super::suspend_shell_editing(endpoint);
                 reset_viewport_and_invalidate(&mut endpoint.terminal.lock());
                 unpark_thread_if_started(&endpoint.terminal_thread);
@@ -1531,6 +1553,10 @@ fn handle_key_press(
     let Some(target) = host.input.endpoints.get_mut(&active_tab_id) else {
         return;
     };
+    let deferred = target
+        .pending_local_paste
+        .as_ref()
+        .is_some_and(|pending| pending.destination == LocalPasteDestination::Terminal);
 
     if let Some(selector) = dec_udk_selector(&key, host.keyboard.modifiers) {
         let bytes = { target.terminal.lock().user_defined_key(selector) };
@@ -1544,6 +1570,7 @@ fn handle_key_press(
                 &mut host.keyboard,
                 physical,
                 active_tab_id,
+                deferred,
                 ForwardedKeyEncoding::Sequence(bytes),
             );
             notify_interaction_changed(
@@ -1601,6 +1628,7 @@ fn handle_key_press(
             &mut host.keyboard,
             physical,
             active_tab_id,
+            deferred,
             ForwardedKeyEncoding::Terminal {
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
@@ -1668,6 +1696,7 @@ fn handle_key_press(
             &mut host.keyboard,
             physical,
             active_tab_id,
+            deferred,
             ForwardedKeyEncoding::Terminal {
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
@@ -1735,7 +1764,11 @@ pub(crate) fn handle_key_release(
         return;
     };
     reset_viewport_and_invalidate(&mut target.terminal.lock());
-    let _ = target.writer.write(&bytes);
+    if forwarded.deferred {
+        let _ = target.writer.write(&bytes);
+    } else {
+        let _ = target.writer.write_reply(&bytes);
+    }
     notify_interaction_changed(
         &host.input,
         &mut host.render,
@@ -1748,11 +1781,17 @@ fn record_forwarded_key(
     keyboard: &mut KeyboardRuntime,
     physical: PhysicalKey,
     tab_id: TabId,
+    deferred: bool,
     encoding: ForwardedKeyEncoding,
 ) {
-    keyboard
-        .forwarded_keys
-        .insert(physical, ForwardedKey { tab_id, encoding });
+    keyboard.forwarded_keys.insert(
+        physical,
+        ForwardedKey {
+            tab_id,
+            deferred,
+            encoding,
+        },
+    );
 }
 
 fn forward_recorded_repeat(
@@ -2470,6 +2509,20 @@ mod tests {
                     break;
                 }
             }
+            let enter = Key::Named(NamedKey::Enter);
+            let physical = PhysicalKey::Code(KeyCode::Enter);
+            if expected == b"|" {
+                handle_key_press(
+                    &mut host,
+                    enter.clone(),
+                    KeyLocation::Standard,
+                    physical,
+                    true,
+                    enter.clone(),
+                    None,
+                );
+            }
+            handle_key_release(&mut host, physical, &enter);
             host.input
                 .endpoints
                 .get_mut(&tab)
@@ -2479,6 +2532,16 @@ mod tests {
                 .unwrap();
             assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
         }
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::Enter),
+            false,
+            Key::Named(NamedKey::Enter),
+            None,
+        );
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
     }
 
     #[cfg(unix)]

@@ -535,9 +535,11 @@ impl WindowHost {
         if matches!(
             &event,
             WindowEvent::KeyboardInput {
+                event: key,
                 is_synthetic: false,
                 ..
-            }
+            } if key.state == ElementState::Pressed
+                || !self.keyboard.forwarded_keys.contains_key(&key.physical_key)
         ) && let Some(input) = &mut self.input.new_tab_input
         {
             input.push(NewTabEvent::Input(

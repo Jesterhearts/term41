@@ -268,16 +268,25 @@ pub fn paste(
     bracketed_paste: bool,
     text: &str,
 ) {
-    const PASTE_END: &str = "\x1b[201~";
-    const PASTE_END_C1: &str = "\u{009b}201~";
     if bracketed_paste {
         conformance::write_csi(pending_output, c1_mode, format_args!("200~"));
     }
-    for chunk in text
-        .split(PASTE_END)
-        .flat_map(|chunk| chunk.split(PASTE_END_C1))
-    {
+    let body_start = pending_output.len();
+    for chunk in text.split_inclusive('~') {
         pending_output.extend_from_slice(chunk.as_bytes());
+        let body = &pending_output[body_start..];
+        if body.ends_with(b"\x1b[201~") {
+            pending_output.truncate(pending_output.len() - b"\x1b[201~".len());
+        } else if body.ends_with(b"\x9b201~") {
+            // A byte-oriented receiver can see CSI inside a UTF-8 character.
+            // Remove the whole character to keep the remaining body valid
+            // UTF-8.
+            let mut start = pending_output.len() - b"\x9b201~".len();
+            while pending_output[start] & 0xc0 == 0x80 {
+                start -= 1;
+            }
+            pending_output.truncate(start);
+        }
     }
     if bracketed_paste {
         conformance::write_csi(pending_output, c1_mode, format_args!("201~"));
@@ -416,5 +425,31 @@ mod tests {
             term.take_pending_output(),
             b"\x1b[200~evilinjection\x1b[201~"
         );
+    }
+
+    #[test]
+    fn paste_scrubs_end_markers_after_joining_filtered_text() {
+        for c1_mode in [C1Mode::SevenBit, C1Mode::EightBit] {
+            for forced in [false, true] {
+                let mut term = TestTerm::new(80, 24, 100, 16, 8);
+                if !forced {
+                    term.process(b"\x1b[?2004h");
+                }
+                if c1_mode == C1Mode::EightBit {
+                    term.process(b"\x1b G");
+                }
+                let text = "before\x1b[\u{009b}201~201~\u{011b}201~after";
+                if forced {
+                    term.paste_text_bracketed(text);
+                } else {
+                    term.paste_text(text);
+                }
+                let mut expected = Vec::new();
+                conformance::write_csi(&mut expected, c1_mode, format_args!("200~"));
+                expected.extend_from_slice(b"beforeafter");
+                conformance::write_csi(&mut expected, c1_mode, format_args!("201~"));
+                assert_eq!(term.take_pending_output(), expected);
+            }
+        }
     }
 }

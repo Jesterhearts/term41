@@ -543,6 +543,7 @@ pub(crate) enum ImeOwner {
 #[derive(Clone)]
 pub(crate) struct ForwardedKey {
     pub(crate) tab_id: TabId,
+    pub(crate) deferred: bool,
     pub(crate) encoding: ForwardedKeyEncoding,
 }
 
