@@ -31,11 +31,13 @@ use windows_sys::Win32::Security::GetSecurityDescriptorControl;
 use windows_sys::Win32::Security::GetSidSubAuthority;
 use windows_sys::Win32::Security::GetSidSubAuthorityCount;
 use windows_sys::Win32::Security::GetTokenInformation;
+use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::OBJECT_INHERIT_ACE;
 use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PSID;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::SYSTEM_MANDATORY_LABEL_ACE;
 use windows_sys::Win32::Security::TOKEN_GROUPS;
 use windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS;
 use windows_sys::Win32::Security::TOKEN_MANDATORY_LABEL;
@@ -58,6 +60,9 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
+use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_READ_UP;
+use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 
@@ -121,17 +126,23 @@ pub(super) fn create_private_dir(path: &Path) -> io::Result<PrivateDir> {
 pub(super) fn can_forward_launch() -> io::Result<bool> {
     let token = query_token(TokenIntegrityLevel, size_of::<TOKEN_MANDATORY_LABEL>())?;
     // SAFETY: Windows returned an aligned label with a valid SID inside token.
-    let rid = unsafe {
-        let sid = (*token.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-        let count = *GetSidSubAuthorityCount(sid);
-        let last = count
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("empty integrity SID"))?;
-        *GetSidSubAuthority(sid, u32::from(last))
-    };
+    let rid =
+        unsafe { integrity_rid((*token.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid) }?;
     // Only ordinary launches participate in IPC. Other integrity levels
     // start their own sessions without exposing a forwarding endpoint.
     Ok(rid == SECURITY_MANDATORY_MEDIUM_RID as u32)
+}
+
+// The SID must be valid and live for the duration of the call.
+unsafe fn integrity_rid(sid: PSID) -> io::Result<u32> {
+    // SAFETY: The caller supplies a valid SID, and the index is in its
+    // subauthority list.
+    unsafe {
+        let last = (*GetSidSubAuthorityCount(sid))
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("empty integrity SID"))?;
+        Ok(*GetSidSubAuthority(sid, u32::from(last)))
+    }
 }
 
 fn query_token(
@@ -216,7 +227,7 @@ pub(super) fn create_endpoint(path: &Path) -> io::Result<File> {
     let descriptor: Vec<u16> = "D:P(A;;RC;;;OW)(A;;FA;;;"
         .encode_utf16()
         .chain(sid.iter().copied())
-        .chain(")S:(ML;;NRNW;;;ME)".encode_utf16())
+        .chain(")S:P(ML;;NRNW;;;ME)".encode_utf16())
         .chain([0])
         .collect();
     let security = parse_descriptor(&descriptor)?;
@@ -238,7 +249,56 @@ pub(super) fn create_endpoint(path: &Path) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: CreateFileW transferred ownership of the handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    let endpoint = unsafe { File::from_raw_handle(handle) };
+    if !has_endpoint_integrity_label(&endpoint)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "launch endpoint lacks the required integrity label",
+        ));
+    }
+    Ok(endpoint)
+}
+
+fn has_endpoint_integrity_label(endpoint: &File) -> io::Result<bool> {
+    let mut label = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: The handle and output pointers are valid. The returned
+    // descriptor owns the ACL that contains the integrity label.
+    let status = unsafe {
+        GetSecurityInfo(
+            endpoint.as_raw_handle(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut label,
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let _descriptor = LocalAllocation(descriptor);
+    // SAFETY: The descriptor is still live. Read the label only after
+    // checking the entry's type.
+    unsafe {
+        if label.is_null() || (*label).AceCount != 1 {
+            return Ok(false);
+        }
+        let mut ace = ptr::null_mut();
+        if GetAce(label, 0, &mut ace) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if u32::from((*ace.cast::<ACE_HEADER>()).AceType) != SYSTEM_MANDATORY_LABEL_ACE_TYPE {
+            return Ok(false);
+        }
+        let ace = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
+        let policy = SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+        Ok((*ace).Mask & policy == policy
+            && integrity_rid(ptr::addr_of_mut!((*ace).SidStart).cast())?
+                == SECURITY_MANDATORY_MEDIUM_RID as u32)
+    }
 }
 
 fn parse_descriptor(descriptor: &[u16]) -> io::Result<LocalAllocation> {
@@ -356,6 +416,22 @@ fn is_private(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::DuplicateTokenEx;
+    use windows_sys::Win32::Security::GetLengthSid;
+    use windows_sys::Win32::Security::ImpersonateLoggedOnUser;
+    use windows_sys::Win32::Security::RevertToSelf;
+    use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
+    use windows_sys::Win32::Security::SecurityImpersonation;
+    use windows_sys::Win32::Security::SetTokenInformation;
+    use windows_sys::Win32::Security::TOKEN_ADJUST_DEFAULT;
+    use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+    use windows_sys::Win32::Security::TOKEN_IMPERSONATE;
+    use windows_sys::Win32::Security::TokenImpersonation;
+    use windows_sys::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
+
     use super::*;
     use crate::instance::tests::TestDir;
 
@@ -367,5 +443,92 @@ mod tests {
         let error = create_private_dir(&scratch.0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("not private"));
+    }
+
+    #[test]
+    fn endpoint_proof_cannot_be_read_at_low_integrity() {
+        let scratch = TestDir::unused_path();
+        let _directory = create_private_dir(&scratch.0).unwrap();
+        let path = scratch.0.join("endpoint-v2");
+        create_endpoint(&path).unwrap().write_all(b"proof").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"proof");
+
+        let low_token = low_integrity_token();
+        struct RevertImpersonation;
+        impl Drop for RevertImpersonation {
+            fn drop(&mut self) {
+                // SAFETY: This guard is dropped on the thread that started
+                // impersonating.
+                if unsafe { RevertToSelf() } == 0 {
+                    std::process::abort();
+                }
+            }
+        }
+        // SAFETY: The impersonation token stays live throughout the call.
+        assert_ne!(
+            unsafe { ImpersonateLoggedOnUser(low_token.as_raw_handle()) },
+            0
+        );
+        let guard = RevertImpersonation;
+        let result = std::fs::read(&path);
+        drop(guard);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    fn low_integrity_token() -> OwnedHandle {
+        let mut source = ptr::null_mut();
+        // SAFETY: Windows writes a token handle into source.
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut source) },
+            0
+        );
+        // SAFETY: A successful call transfers ownership.
+        let source = unsafe { OwnedHandle::from_raw_handle(source) };
+        let mut token = ptr::null_mut();
+        // SAFETY: source is a live token and token points to valid output
+        // storage.
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    source.as_raw_handle(),
+                    TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_IMPERSONATE,
+                    ptr::null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut token,
+                )
+            },
+            0
+        );
+        // SAFETY: A successful call transfers ownership.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let low_sid: Vec<u16> = "S-1-16-4096".encode_utf16().chain([0]).collect();
+        let mut sid = ptr::null_mut();
+        // SAFETY: The SID string is terminated and the output pointer is valid.
+        assert_ne!(
+            unsafe { ConvertStringSidToSidW(low_sid.as_ptr(), &mut sid) },
+            0
+        );
+        let _sid = LocalAllocation(sid);
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        // SAFETY: The label and its SID stay live during the call. Windows
+        // expects the size of the structure plus the referenced SID.
+        assert_ne!(
+            unsafe {
+                SetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenIntegrityLevel,
+                    ptr::from_ref(&label).cast(),
+                    size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(sid),
+                )
+            },
+            0
+        );
+        token
     }
 }

@@ -149,16 +149,7 @@ fn elect_in(
 ) -> io::Result<Election> {
     let private_dir = match create_private_dir(dir) {
         Ok(private_dir) => private_dir,
-        #[cfg(unix)]
-        Err(error) => {
-            tracing::warn!(
-                "Starting without launch forwarding: {}: {error}",
-                dir.display()
-            );
-            return Ok(Election::Independent);
-        }
-        #[cfg(windows)]
-        Err(error) => return Err(error),
+        Err(error) => return election_setup_failed(dir, error),
     };
     let lock = File::options()
         .read(true)
@@ -168,16 +159,7 @@ fn elect_in(
         .open(dir.join("master.lock"));
     let lock = match lock {
         Ok(lock) => lock,
-        #[cfg(unix)]
-        Err(error) => {
-            tracing::warn!(
-                "Starting without launch forwarding: {}: {error}",
-                dir.display()
-            );
-            return Ok(Election::Independent);
-        }
-        #[cfg(windows)]
-        Err(error) => return Err(error),
+        Err(error) => return election_setup_failed(dir, error),
     };
     #[cfg(unix)]
     let endpoint_path = dir.join("endpoint-v1");
@@ -194,7 +176,7 @@ fn elect_in(
                 }));
             }
             Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::Error(error)) => return election_setup_failed(dir, error),
         }
         if let Ok(mut stream) = connect(&endpoint_path) {
             #[cfg(unix)]
@@ -221,6 +203,21 @@ fn elect_in(
             return Err(io::Error::other("timed out waiting for the term41 master"));
         }
         thread::sleep(RETRY_INTERVAL);
+    }
+}
+
+fn election_setup_failed(
+    dir: &Path,
+    error: io::Error,
+) -> io::Result<Election> {
+    if cfg!(unix) {
+        tracing::warn!(
+            "Starting without launch forwarding: {}: {error}",
+            dir.display()
+        );
+        Ok(Election::Independent)
+    } else {
+        Err(error)
     }
 }
 
@@ -649,6 +646,19 @@ mod tests {
             Election::Independent
         ));
         assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_election_lock_does_not_prevent_startup() {
+        let dir = TestDir::new();
+        let lock = dir.0.join("master.lock");
+        fs::create_dir(&lock).unwrap();
+        assert!(matches!(
+            elect_in(&dir.0, &launch(0)).unwrap(),
+            Election::Independent
+        ));
+        assert!(lock.is_dir());
     }
 
     #[cfg(unix)]
