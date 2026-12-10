@@ -349,7 +349,9 @@ fn discover_script_files(scripts_dir: &Path) -> std::io::Result<Vec<ScriptFile>>
                 }),
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    log::warn!("could not inspect Lua script {}: {error}", path.display())
+                }
             }
         }
     }
@@ -906,6 +908,24 @@ fn publish_script_output_if_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_uninspectable_entry_does_not_hide_healthy_script_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let changed = root.path().join("changed.lua");
+        let removed = root.path().join("removed.lua");
+        fs::write(&changed, "return 1").unwrap();
+        fs::write(&removed, "return 2").unwrap();
+        assert_eq!(discover_script_files(root.path()).unwrap().len(), 2);
+        std::os::unix::fs::symlink("loop.lua", root.path().join("loop.lua")).unwrap();
+        fs::write(&changed, "return 3").unwrap();
+        fs::remove_file(removed).unwrap();
+        let files = discover_script_files(root.path()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, changed);
+        assert_eq!(read_script(&files[0].path).unwrap(), "return 3");
+    }
 
     #[test]
     fn sandbox_only_loads_text_chunks() {

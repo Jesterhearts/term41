@@ -304,6 +304,7 @@ fn command_history_completion_candidates(
             .into_iter()
             .map(CommandWord::authored)
             .collect(),
+        |_| false,
     );
     candidates.truncate(settings.max_history);
     candidates
@@ -317,6 +318,14 @@ fn command_word_completion_matches(
     let mut candidates = prefix_then_fuzzy_completion_candidates(
         query,
         command_completion_candidates(editor, settings),
+        |candidate| {
+            if let Some(path) = settings.command_paths.get(&candidate.text) {
+                encode_executable_path(path, settings) != query
+            } else {
+                candidate.literal_executable
+                    && encode_executable_name(&candidate.text, settings) != query
+            }
+        },
     );
     for candidate in &mut candidates {
         if let Some(path) = settings.command_paths.get(&candidate.text) {
@@ -387,10 +396,13 @@ fn prefix_completion_candidates(
 fn prefix_then_fuzzy_completion_candidates(
     query: &str,
     candidates: Vec<CommandWord>,
+    keep_exact: impl Fn(&CommandWord) -> bool,
 ) -> Vec<CompletionCandidate> {
     let mut out = candidates
         .iter()
-        .filter(|candidate| candidate.text != query && candidate.text.starts_with(query))
+        .filter(|candidate| {
+            candidate.text.starts_with(query) && (candidate.text != query || keep_exact(candidate))
+        })
         .take(MAX_COMPLETION_CANDIDATES)
         .map(|candidate| {
             candidate

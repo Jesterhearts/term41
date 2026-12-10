@@ -19,6 +19,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_command_running=0
   __term41_in_prompt=0
   __term41_empty=
+  __term41_ps0_prefix=
   __term41_last_histcmd=${HISTCMD:-0}
 
   __term41_emit_osc133() {
@@ -108,6 +109,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     fi
     # Prompt frameworks rebuild PS1 in PROMPT_COMMAND, so attach markers last.
     __term41_wrap_prompt
+    __term41_update_ps0
     __term41_in_prompt=0
     return "$__term41_status"
   }
@@ -122,6 +124,24 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if [ "${__term41_command_running:-0}" = 0 ]; then
       __term41_command_running=1
       __term41_emit_osc133 C
+    fi
+  }
+
+  __term41_update_ps0() {
+    # Remove only our contribution before honoring the current promptvars setting.
+    PS0=${PS0-}
+    PS0=${PS0#"$__term41_ps0_prefix"}
+    __term41_ps0_prefix=
+    if __term41_bash_supports_ps0 && shopt -q promptvars; then
+      case "$PS0" in
+        *"]133;C"*) ;;
+        *) __term41_ps0_prefix='\033]133;C\007' ;;
+      esac
+      # shellcheck disable=SC2016
+      __term41_ps0_prefix='${__term41_command_running:0:$((__term41_command_running=1,0))}'"$__term41_ps0_prefix"
+      PS0="$__term41_ps0_prefix$PS0"
+    elif [ -z "$(trap -p DEBUG)" ]; then
+      trap '__term41_preexec' DEBUG
     fi
   }
 
@@ -147,18 +167,7 @@ __term41_prompt_command_end'
   esac
   unset __term41_prompt_decl
 
-  if __term41_bash_supports_ps0; then
-    case "${PS0-}" in
-      *"]133;C"*) ;;
-      *) PS0='\033]133;C\007'"${PS0-}" ;;
-    esac
-    # PS0 runs when Bash accepts a command. DEBUG also runs during prompt
-    # redraws, so use an empty substring to set the flag without printing it.
-    # shellcheck disable=SC2016
-    PS0='${__term41_command_running:0:$((__term41_command_running=1,0))}'"${PS0-}"
-  elif [ -z "$(trap -p DEBUG)" ]; then
-    trap '__term41_preexec' DEBUG
-  fi
+  __term41_update_ps0
 fi
 "#;
 
@@ -336,11 +345,11 @@ end
 "#;
 
 const POWERSHELL_HOOK: &str = r#"
-if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
+if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global -ValueOnly -ErrorAction Ignore)) {
     $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $true
     $global:__term41PromptSeen = $false
     $global:__term41CommandRunning = $false
-    $global:__term41LastError = $Error[0]
+    $global:__term41LastError = if ($Error.Count -gt 0) { $Error[0] }
     $global:__term41OriginalPrompt = (Get-Command prompt -CommandType Function).ScriptBlock
     $global:__term41OriginalPSConsoleHostReadLine = $null
     $term41ReadLineCommand = Get-Command PSConsoleHostReadLine -CommandType Function -ErrorAction SilentlyContinue
@@ -455,7 +464,8 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
             $term41PromptText = (& $global:__term41OriginalPrompt) -join ""
             $term41Exit = 0
         } else {
-            $term41NativeExit, $term41Error, $term41PromptText = $global:LASTEXITCODE, $Error[0], ((& $global:__term41OriginalPrompt) -join "")
+            $term41NativeExit, $term41Errors, $term41PromptText = $ExecutionContext.SessionState.PSVariable.GetValue('LASTEXITCODE'), $Error.GetRange(0, [Math]::Min(1, $Error.Count)), ((& $global:__term41OriginalPrompt) -join "")
+            $term41Error = if ($term41Errors.Count -gt 0) { $term41Errors[0] }
             $term41NewError = $null -ne $term41Error -and -not [object]::ReferenceEquals($term41Error, $global:__term41LastError)
             $term41NativeError = $term41NewError -and $term41Error.Exception.GetType().Name -eq 'NativeCommandExitException'
             $term41Exit = if ($term41NativeExit -is [int] -and $term41NativeExit -ne 0 -and (-not $term41NewError -or $term41NativeError)) {
@@ -470,7 +480,7 @@ if (-not $global:__TERM41_SHELL_INTEGRATION_INSTALLED) {
         }
         $global:__term41PromptSeen = $true
         $global:__term41CommandRunning = $false
-        $global:__term41LastError = $Error[0]
+        $global:__term41LastError = if ($Error.Count -gt 0) { $Error[0] }
         __term41EmitCwd
         __term41EmitHistoryPath
         [Console]::Write("$([char]27)]133;A`a")
@@ -1477,6 +1487,50 @@ __term41_precmd
         assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash; run the shell integration tests explicitly"]
+    fn bash_tracks_commands_without_prompt_expansion_or_history() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let root = create_temp_dir().unwrap();
+        let profile = root.join("bashrc");
+        fs::write(
+            &profile,
+            format!("shopt -u promptvars\nset +o history\nPS1='term41-test> '\n{BASH_HOOK}"),
+        )
+        .unwrap();
+        let mut bash = std::process::Command::new("bash")
+            .args(["--noprofile", "--rcfile"])
+            .arg(profile)
+            .arg("-i")
+            .env_remove("BASH_ENV")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        bash.stdin
+            .take()
+            .unwrap()
+            .write_all(b"printf 'command output\\n'\nfalse\nexit 0\n")
+            .unwrap();
+        let output = bash.wait_with_output().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("command output\n"));
+        assert!(!stdout.contains("${__term41_command_running:"));
+        assert!(!stderr.contains("${__term41_command_running:"));
+        let completed: Vec<_> = osc133_markers(&stdout)
+            .into_iter()
+            .filter(|marker| marker.starts_with("D;"))
+            .collect();
+        assert_eq!(completed, ["D;0", "D;1"]);
+    }
+
     #[test]
     #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
     fn fish_hook_reports_prompt_and_command_lifecycle() {
@@ -1594,7 +1648,7 @@ __term41_precmd
         let script = format!(
             r#"
             $ErrorActionPreference = 'Stop'
-            $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $false
+            Set-StrictMode -Version Latest
             function global:prompt {{ if ($?) {{ 'success prompt> ' }} else {{ 'failure prompt> ' }} }}
             function global:PSConsoleHostReadLine {{ 'echo sample' }}
             {POWERSHELL_HOOK}

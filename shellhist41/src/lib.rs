@@ -241,7 +241,7 @@ fn detect_shell_provider(shell: Option<&OsStr>) -> Option<ShellHistorySource> {
         .and_then(OsStr::to_str)
         .unwrap_or_default();
     match name.to_ascii_lowercase().as_str() {
-        "bash" => Some(ShellHistorySource::Bash),
+        "bash" | "bash.exe" => Some(ShellHistorySource::Bash),
         "zsh" => Some(ShellHistorySource::Zsh),
         "fish" => Some(ShellHistorySource::Fish),
         "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
@@ -887,6 +887,31 @@ mod tests {
             parse_zsh_history(": 1710000000:0;cargo check\ncargo test\n"),
             ["cargo check", "cargo test"]
         );
+    }
+
+    #[test]
+    fn git_bash_loads_histfile_when_atuin_is_disabled() {
+        let history =
+            std::env::temp_dir().join(format!("term41-git-bash-{}.history", std::process::id()));
+        std::fs::write(&history, "cargo check\n").unwrap();
+        let environment = [
+            ("SHELL".into(), "C:/Program Files/Git/bin/bash.exe".into()),
+            ("HISTFILE".into(), history.clone().into_os_string()),
+        ];
+        let result = load_shell_history(
+            ShellHistoryContext {
+                environment: Some(&environment),
+                cwd: None,
+            },
+            &ShellHistoryOptions {
+                prefer_atuin: false,
+                ..Default::default()
+            },
+        );
+        std::fs::remove_file(history).unwrap();
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "cargo check");
     }
 
     #[test]

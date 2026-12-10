@@ -115,10 +115,13 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
         |root| root.join(format!("term41-instance-{scope}")),
     );
     #[cfg(windows)]
-    let dir = dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .ok_or_else(|| io::Error::other("no term41 runtime directory"))?
-        .join(format!("term41-instance-v2-{scope}"));
+    let dir = {
+        let Some(root) = dirs::runtime_dir().or_else(dirs::cache_dir) else {
+            warn!("Starting without launch forwarding: no term41 runtime directory");
+            return Ok(Election::Independent);
+        };
+        root.join(format!("term41-instance-v2-{scope}"))
+    };
     elect_in(&dir, launch)
 }
 
@@ -159,7 +162,7 @@ fn elect_before(
 ) -> io::Result<Election> {
     let private_dir = match create_private_dir(dir) {
         Ok(private_dir) => private_dir,
-        Err(error) => return election_setup_failed(dir, error),
+        Err(error) => return Ok(election_setup_failed(dir, error)),
     };
     let lock = File::options()
         .read(true)
@@ -169,7 +172,7 @@ fn elect_before(
         .open(dir.join("master.lock"));
     let lock = match lock {
         Ok(lock) => lock,
-        Err(error) => return election_setup_failed(dir, error),
+        Err(error) => return Ok(election_setup_failed(dir, error)),
     };
     #[cfg(unix)]
     let endpoint_path = dir.join("endpoint-v1");
@@ -185,7 +188,7 @@ fn elect_before(
                 }));
             }
             Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return election_setup_failed(dir, error),
+            Err(TryLockError::Error(error)) => return Ok(election_setup_failed(dir, error)),
         }
         let connection_error = match connect(&endpoint_path) {
             Ok(mut stream) => {
@@ -230,16 +233,12 @@ fn elect_before(
 fn election_setup_failed(
     dir: &Path,
     error: io::Error,
-) -> io::Result<Election> {
-    if cfg!(unix) {
-        tracing::warn!(
-            "Starting without launch forwarding: {}: {error}",
-            dir.display()
-        );
-        Ok(Election::Independent)
-    } else {
-        Err(error)
-    }
+) -> Election {
+    tracing::warn!(
+        "Starting without launch forwarding: {}: {error}",
+        dir.display()
+    );
+    Election::Independent
 }
 
 #[cfg(windows)]
@@ -668,7 +667,6 @@ mod tests {
         assert!(error.to_string().contains("incomplete term41 endpoint"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_unusable_election_directory_does_not_prevent_startup() {
         let dir = TestDir::new();
@@ -699,7 +697,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_unusable_election_lock_does_not_prevent_startup() {
         let dir = TestDir::new();

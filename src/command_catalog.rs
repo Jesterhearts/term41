@@ -70,18 +70,18 @@ impl CommandCatalog {
         let extensions = None;
         let mut commands = commands_in_dirs(dirs, extensions);
         let mut paths = BTreeMap::new();
-        for (name, path) in commands_in_dirs(configured_dirs, extensions) {
-            if !commands.contains_key(&name)
+        for (comparison_key, (name, path)) in commands_in_dirs(configured_dirs, extensions) {
+            if !commands.contains_key(&comparison_key)
                 && let Some(path) = path
                     .to_str()
                     .filter(|path| !path.chars().any(char::is_control))
             {
                 paths.insert(name.clone(), path.to_owned());
-                commands.insert(name, path.into());
+                commands.insert(comparison_key, (name, path.into()));
             }
         }
         Self {
-            names: commands.into_keys().collect(),
+            names: commands.into_values().map(|(name, _)| name).collect(),
             paths: Arc::new(paths),
             key,
         }
@@ -132,13 +132,16 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    commands_in_dirs(dirs, extensions).into_keys().collect()
+    commands_in_dirs(dirs, extensions)
+        .into_values()
+        .map(|(name, _)| name)
+        .collect()
 }
 
 fn commands_in_dirs<I, P>(
     dirs: I,
     extensions: Option<&OsStr>,
-) -> BTreeMap<String, PathBuf>
+) -> BTreeMap<String, (String, PathBuf)>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
@@ -153,7 +156,7 @@ where
 fn collect_commands(
     dir: &Path,
     extensions: Option<&OsStr>,
-    commands: &mut BTreeMap<String, PathBuf>,
+    commands: &mut BTreeMap<String, (String, PathBuf)>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -167,17 +170,32 @@ fn collect_commands(
             continue;
         };
         if let Some((command, rank)) = command_name(&name, extensions) {
-            let candidate = (rank, entry.path());
+            let candidate = (rank, entry.path(), command.to_owned());
             let best = local
-                .entry(command.to_owned())
+                .entry(command_comparison_key(command))
                 .or_insert_with(|| candidate.clone());
             if candidate < *best {
                 *best = candidate;
             }
         }
     }
-    for (command, (_, path)) in local {
-        commands.entry(command).or_insert(path);
+    for (key, (_, path, command)) in local {
+        commands.entry(key).or_insert((command, path));
+    }
+}
+
+fn command_comparison_key(command: &str) -> String {
+    if cfg!(windows) {
+        command
+            .chars()
+            .map(|ch| {
+                let mut upper = ch.to_uppercase();
+                let first = upper.next().unwrap_or(ch);
+                if upper.next().is_some() { ch } else { first }
+            })
+            .collect()
+    } else {
+        command.to_owned()
     }
 }
 
@@ -239,6 +257,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn path_wins_over_a_configured_command_with_different_capitalization() {
+        let root = tempfile::tempdir().unwrap();
+        let on_path = root.path().join("path");
+        let configured = root.path().join("configured");
+        for (directory, filename) in [(&on_path, "Tool.exe"), (&configured, "tool.exe")] {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join(filename), "").unwrap();
+        }
+        let catalog = CommandCatalog::load(CatalogKey {
+            binary_dirs: vec![configured],
+            path: Some(std::env::join_paths([on_path]).unwrap()),
+            extensions: Some(".EXE".into()),
+            ..Default::default()
+        });
+        assert_eq!(catalog.names().as_ref(), ["Tool"]);
+        assert!(catalog.paths().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn extension_priority_breaks_ties_within_the_first_search_directory() {
         let root = unique_test_dir("pathext-order");
         let first = root.join("first");
@@ -252,7 +290,7 @@ mod tests {
         }
         for (extensions, expected) in [(".EXE;.CMD", executable), (".CMD;.EXE", command)] {
             assert_eq!(
-                commands_in_dirs([&first, &second], Some(OsStr::new(extensions)))["tool"],
+                commands_in_dirs([&first, &second], Some(OsStr::new(extensions)))["TOOL"].1,
                 expected
             );
         }
