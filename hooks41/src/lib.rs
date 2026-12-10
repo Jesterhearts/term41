@@ -115,7 +115,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_preexec() {
-    if [ "${__term41_in_prompt:-0}" = 1 ] || [[ "${FUNCNAME[1]-}" == __term41_* ]]; then
+    if [ "${__term41_in_prompt:-0}" = 1 ] || [[ "${1-${FUNCNAME[1]-}}" == __term41_* ]]; then
       return
     fi
     case "${BASH_COMMAND:-}" in
@@ -125,6 +125,26 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       __term41_command_running=1
       __term41_emit_osc133 C
     fi
+  }
+
+  __term41_after_user_debug() {
+    local __term41_debug_status=$1
+    # With extdebug, a failing DEBUG handler tells Bash to skip the command.
+    if [ "$__term41_debug_status" = 0 ] || ! shopt -q extdebug; then
+      __term41_preexec "${FUNCNAME[1]-}"
+    fi
+    return "$__term41_debug_status"
+  }
+
+  __term41_install_debug() {
+    if [ -z "$1" ]; then
+      builtin trap '__term41_preexec' DEBUG
+      return
+    fi
+    # Decode Bash's quoted trap listing as arguments, without running its body.
+    builtin eval "set -- ${1#trap -- }"
+    # Run the user's code first so it sees the original status and PIPESTATUS.
+    builtin trap "$1"$'\n''__term41_after_user_debug "$?"' DEBUG
   }
 
   __term41_update_ps0() {
@@ -166,11 +186,9 @@ __term41_prompt_command_end'
   unset __term41_prompt_decl
 
   __term41_update_ps0
-  # The DEBUG fallback is active if PS0 cannot set the running flag.
-  # Query the trap at top level so Bash does not hide a user's existing trap.
-  if [ -z "$(trap -p DEBUG)" ] &&
-     { [[ $- == *i* ]] || ! __term41_bash_supports_ps0; }; then
-    trap '__term41_preexec' DEBUG
+  # Query at top level so Bash does not hide a user's existing DEBUG trap.
+  if [[ $- == *i* ]] || ! __term41_bash_supports_ps0; then
+    __term41_install_debug "$(builtin trap -p DEBUG)"
   fi
 fi
 "#;
@@ -1502,7 +1520,15 @@ __term41_precmd
         let profile = root.join("bashrc");
         fs::write(
             &profile,
-            format!("shopt -u promptvars\nset +o history\nPS1='term41-test> '\n{BASH_HOOK}"),
+            format!(
+                concat!(
+                    "shopt -u promptvars\nset +o history\nPS1='term41-test> '\n",
+                    "trap '[[ $BASH_COMMAND != false ]] || printf \"user DEBUG handler\\n\"' \
+                     DEBUG\n",
+                    "{}",
+                ),
+                BASH_HOOK
+            ),
         )
         .unwrap();
         let mut bash = std::process::Command::new("bash")
@@ -1526,6 +1552,7 @@ __term41_precmd
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stdout.contains("command output\n"));
+        assert!(stdout.contains("user DEBUG handler\n"));
         assert!(!stdout.contains("${__term41_command_running:"));
         assert!(!stderr.contains("${__term41_command_running:"));
         let completed: Vec<_> = osc133_markers(&stdout)
