@@ -218,4 +218,7 @@ pub(super) struct RenderGeometry {
     pub(super) top_overlay_bg_vertices: Vec<BgVertex>,
     pub(super) top_overlay_bg_indices: Vec<u32>,
     pub(super) top_overlay_fg: FgGeometry,
+    pub(super) dialog_bg_vertices: Vec<BgVertex>,
+    pub(super) dialog_bg_indices: Vec<u32>,
+    pub(super) dialog_fg: FgGeometry,
 }

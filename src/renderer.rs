@@ -51,7 +51,7 @@ pub(crate) use crate::renderer::input_encoding::kitty_encode_input;
 pub(crate) use crate::renderer::input_encoding::latin_shortcut_letter;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_named;
 pub(crate) use crate::renderer::input_encoding::legacy_encode_numpad_character;
-use crate::renderer::pasted_background::WallpaperPaste;
+use crate::renderer::pasted_background::PreparedWallpaperPaste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
 pub(crate) use crate::renderer::pasted_background::effective_bg_path;
 #[cfg(feature = "hardware-accelerated")]
@@ -178,7 +178,7 @@ pub struct RenderHost {
     /// hammering it every frame would churn without value.
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
-    wallpaper_paste: Option<mpsc::Receiver<std::io::Result<WallpaperPaste>>>,
+    wallpaper_paste: Option<mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>>,
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
@@ -799,21 +799,44 @@ impl RenderHost {
             }
         };
         self.wallpaper_paste = None;
-        match result.and_then(WallpaperPaste::save) {
-            Ok(Some(path)) => {
-                info!("background: pasted image saved to {}", path.display());
-                self.update_background(Some(path), true);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                warn!("paste-as-background: {error}");
-                self.fire_ui_bell();
-            }
+        if let Err(error) = result.and_then(|paste| self.commit_wallpaper_paste(paste)) {
+            warn!("paste-as-background: {error}");
+            self.fire_ui_bell();
         }
     }
 
+    fn commit_wallpaper_paste(
+        &mut self,
+        paste: PreparedWallpaperPaste,
+    ) -> std::io::Result<()> {
+        let PreparedWallpaperPaste {
+            file,
+            playback,
+            first,
+        } = paste;
+        #[cfg(feature = "hardware-accelerated")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            return renderer.commit_background(
+                file.destination().to_path_buf(),
+                self.config.background_opacity,
+                playback,
+                &first,
+                || file.save().map(|path| path.is_some()),
+            );
+        }
+        drop((playback, first));
+        if let Some(path) = file.save()? {
+            self.update_background(Some(path), true);
+        }
+        Ok(())
+    }
+
     fn handle_clear_pasted_background(&mut self) {
-        clear_pasted_backgrounds();
+        if let Err(error) = clear_pasted_backgrounds() {
+            warn!("could not clear pasted wallpaper: {error}");
+            self.fire_ui_bell();
+            return;
+        }
         self.restore_configured_background();
         self.proxy.pasted_background_cleared();
     }

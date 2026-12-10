@@ -96,9 +96,13 @@ fn paint_terminal_thumbnail(
     );
     let source_cols = snap.viewport_cols.max(1) as usize;
     let source_rows = snap.total_rows.max(1) as usize;
+    let block_offset = renderer41::layout::terminal_block_y_offset_rows(&snap.rows, snap);
     for y in 0..ROWS {
-        let row_idx = y * source_rows / ROWS;
-        let Some(row) = snap.rows.get(row_idx) else {
+        let display_row = (y * source_rows / ROWS) as u32;
+        let Some(row) = snap.rows.iter().find(|row| {
+            renderer41::layout::snapshot_display_row(row.screen_row, snap, block_offset)
+                == display_row
+        }) else {
             continue;
         };
         let visible_cols = visible_row_cols(snap, row) as usize;

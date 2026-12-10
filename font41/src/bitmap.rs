@@ -18,9 +18,6 @@ use read_fonts::FontRef;
 use read_fonts::TableProvider;
 use read_fonts::tables::bitmap::BitmapContent;
 use read_fonts::tables::bitmap::BitmapDataFormat;
-use read_fonts::tables::bitmap::BitmapSize;
-use read_fonts::tables::cblc::Cblc;
-use read_fonts::tables::sbix::Sbix;
 use read_fonts::types::GlyphId;
 use read_fonts::types::Tag;
 use resvg::tiny_skia::FilterQuality;
@@ -41,15 +38,15 @@ pub fn rasterize_sbix(
     cell_height: u32,
 ) -> Option<RasterizedGlyph> {
     let sbix = font.sbix().ok()?;
-    let strike = pick_sbix_strike(&sbix, cell_height)?;
-    let glyph_data = strike
-        .glyph_data(GlyphId::new(glyph_id as u32))
-        .ok()
-        .flatten()?;
-    if glyph_data.graphic_type() != Tag::new(b"png ") {
-        return None;
-    }
-    let pixmap = decode_png(glyph_data.data())?;
+    let strikes = sbix.strikes();
+    let mut ranked: Vec<_> = (0..strikes.len())
+        .filter_map(|i| strikes.get(i).ok())
+        .collect();
+    ranked.sort_by_key(|strike| strike_rank(strike.ppem().into(), cell_height));
+    let pixmap = ranked.iter().find_map(|strike| {
+        let glyph = strike.glyph_data(GlyphId::new(glyph_id.into())).ok()??;
+        (glyph.graphic_type() == Tag::new(b"png ")).then(|| decode_png(glyph.data()))?
+    })?;
     Some(place_emoji(font, pixmap, cell_width, cell_height))
 }
 
@@ -64,79 +61,29 @@ pub fn rasterize_cbdt(
 ) -> Option<RasterizedGlyph> {
     let cblc = font.cblc().ok()?;
     let cbdt = font.cbdt().ok()?;
-    let size = pick_cblc_size(&cblc, cell_height)?;
-    let location = size
-        .location(cblc.offset_data(), GlyphId::new(glyph_id as u32))
-        .ok()?;
-    if location.is_empty() {
-        return None;
-    }
-    let bitmap_data = cbdt.data(&location).ok()?;
-    let bytes = match &bitmap_data.content {
-        BitmapContent::Data(BitmapDataFormat::Png, bytes) => *bytes,
-        // Raw bitmap and composite formats are spec-legal for CBDT but
-        // Noto/Apple/Microsoft all ship PNG. Skip - the outline fallback
-        // will produce something monochrome if anything.
-        _ => return None,
-    };
-    let pixmap = decode_png(bytes)?;
+    let mut ranked: Vec<_> = cblc.bitmap_sizes().iter().collect();
+    ranked.sort_by_key(|size| strike_rank(size.ppem_y().into(), cell_height));
+    let pixmap = ranked.into_iter().find_map(|size| {
+        let location = size
+            .location(cblc.offset_data(), GlyphId::new(glyph_id.into()))
+            .ok()?;
+        if location.is_empty() {
+            return None;
+        }
+        match cbdt.data(&location).ok()?.content {
+            BitmapContent::Data(BitmapDataFormat::Png, bytes) => decode_png(bytes),
+            _ => None,
+        }
+    })?;
     Some(place_emoji(font, pixmap, cell_width, cell_height))
 }
 
-/// Pick the sbix strike closest to `cell_height` without going below it. Apple
-/// Color Emoji ships ppem steps like 32/64/96/128/160; for a 24 px cell we
-/// want the 32 strike (downscaling is cheaper than upscaling), and for a 200
-/// px cell we fall back to the largest strike available rather than scaling
-/// the smallest one up.
-fn pick_sbix_strike<'a>(
-    sbix: &Sbix<'a>,
+// Prefer downscaling to upscaling, then the nearest strike on that side.
+fn strike_rank(
+    ppem: u32,
     cell_height: u32,
-) -> Option<read_fonts::tables::sbix::Strike<'a>> {
-    let strikes = sbix.strikes();
-    let n = strikes.len();
-    if n == 0 {
-        return None;
-    }
-
-    let mut best_above: Option<(u16, usize)> = None;
-    let mut best_below: Option<(u16, usize)> = None;
-    for i in 0..n {
-        let Ok(strike) = strikes.get(i) else { continue };
-        let ppem = strike.ppem();
-        if ppem as u32 >= cell_height {
-            if best_above.is_none_or(|(p, _)| ppem < p) {
-                best_above = Some((ppem, i));
-            }
-        } else if best_below.is_none_or(|(p, _)| ppem > p) {
-            best_below = Some((ppem, i));
-        }
-    }
-
-    let idx = best_above.or(best_below)?.1;
-    strikes.get(idx).ok()
-}
-
-/// Same strike-picking policy as sbix, but for the `BitmapSize` records in
-/// the CBLC table. We key off `ppem_y` since it drives vertical scaling and
-/// most strikes are square.
-fn pick_cblc_size<'a>(
-    cblc: &Cblc<'a>,
-    cell_height: u32,
-) -> Option<&'a BitmapSize> {
-    let sizes = cblc.bitmap_sizes();
-    let mut best_above: Option<(u8, &BitmapSize)> = None;
-    let mut best_below: Option<(u8, &BitmapSize)> = None;
-    for size in sizes {
-        let ppem = size.ppem_y();
-        if ppem as u32 >= cell_height {
-            if best_above.is_none_or(|(p, _)| ppem < p) {
-                best_above = Some((ppem, size));
-            }
-        } else if best_below.is_none_or(|(p, _)| ppem > p) {
-            best_below = Some((ppem, size));
-        }
-    }
-    best_above.or(best_below).map(|(_, s)| s)
+) -> (bool, u32) {
+    (ppem < cell_height, ppem.abs_diff(cell_height))
 }
 
 /// Decode PNG bytes into a `tiny_skia::Pixmap`. We route through the `png`

@@ -23,6 +23,7 @@ use crate::svg;
 
 pub(crate) const MAX_GLYPH_PIXELS: u32 = 4 * 1024 * 1024;
 pub(crate) const COLOR_BITMAP_PAD: u32 = 2;
+pub(crate) const MISSING_FONT_INDEX: usize = usize::MAX - 2;
 
 pub(crate) fn rasterize_glyph(
     font_system: &FontSystem,
@@ -32,6 +33,9 @@ pub(crate) fn rasterize_glyph(
     drcs: Option<drcs::Context<'_>>,
     foreground: [u8; 3],
 ) -> RasterizedGlyph {
+    if font_index == MISSING_FONT_INDEX {
+        return missing_glyph(font_system);
+    }
     // Legacy shapes (block elements, braille, sextants, SFLC 1/8 blocks)
     // bypass the font entirely -- they render as cell-filling solid tiles
     // so "pixel art" built from them tiles seamlessly across neighbouring
@@ -130,6 +134,27 @@ pub(crate) fn rasterize_glyph(
         return empty_glyph();
     };
     rasterize_outline(&outline, scale, font_system.supersample)
+}
+
+fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
+    let width = (font_system.cell_width / 2).max(1);
+    let height = (font_system.cell_height / 2).max(1);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+            pixels.extend_from_slice(&[0, 0, 0, if border { 255 } else { 0 }]);
+        }
+    }
+    RasterizedGlyph {
+        bitmap: pixels,
+        width,
+        height,
+        bearing_x: ((font_system.cell_width - width) / 2) as i32,
+        bearing_y: font_system.ascent.round() as i32
+            - ((font_system.cell_height - height) / 2) as i32,
+        is_color: false,
+    }
 }
 
 fn position_color_bitmap(

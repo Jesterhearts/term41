@@ -252,7 +252,10 @@ impl FontSystem {
         &self,
         glyph: &ShapedGlyph,
     ) -> Option<(f32, f32)> {
-        if matches!(glyph.font_index, legacy::FONT_INDEX | drcs::FONT_INDEX) {
+        if matches!(
+            glyph.font_index,
+            legacy::FONT_INDEX | drcs::FONT_INDEX | rasterize::MISSING_FONT_INDEX
+        ) {
             return None;
         }
         let candidate =
@@ -348,7 +351,10 @@ impl FontSystem {
         &self,
         font_index: usize,
     ) -> bool {
-        if font_index == legacy::FONT_INDEX {
+        if matches!(
+            font_index,
+            legacy::FONT_INDEX | rasterize::MISSING_FONT_INDEX
+        ) {
             return false;
         }
         self.fonts
@@ -365,7 +371,10 @@ impl FontSystem {
         &self,
         font_index: usize,
     ) -> bool {
-        if font_index == legacy::FONT_INDEX {
+        if matches!(
+            font_index,
+            legacy::FONT_INDEX | rasterize::MISSING_FONT_INDEX
+        ) {
             return false;
         }
         self.fonts
@@ -382,7 +391,10 @@ impl FontSystem {
         &self,
         font_index: usize,
     ) -> bool {
-        if font_index == legacy::FONT_INDEX {
+        if matches!(
+            font_index,
+            legacy::FONT_INDEX | rasterize::MISSING_FONT_INDEX
+        ) {
             return false;
         }
         self.fonts

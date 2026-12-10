@@ -622,9 +622,9 @@ pub(super) fn build_render_geometry(
                 surface_size,
             ),
             &chrome_layout,
-            &mut geometry.top_overlay_bg_vertices,
-            &mut geometry.top_overlay_bg_indices,
-            &mut geometry.top_overlay_fg,
+            &mut geometry.dialog_bg_vertices,
+            &mut geometry.dialog_bg_indices,
+            &mut geometry.dialog_fg,
         );
     }
 
@@ -641,9 +641,9 @@ pub(super) fn build_render_geometry(
                 surface_size,
             ),
             &chrome_layout,
-            &mut geometry.top_overlay_bg_vertices,
-            &mut geometry.top_overlay_bg_indices,
-            &mut geometry.top_overlay_fg,
+            &mut geometry.dialog_bg_vertices,
+            &mut geometry.dialog_bg_indices,
+            &mut geometry.dialog_fg,
         );
     }
 
@@ -696,14 +696,17 @@ pub(super) fn build_render_geometry(
         geometry.top_overlay_bg_vertices.clear();
         geometry.top_overlay_bg_indices.clear();
         geometry.top_overlay_fg = Default::default();
+        geometry.dialog_bg_vertices.clear();
+        geometry.dialog_bg_indices.clear();
+        geometry.dialog_fg = Default::default();
         render_overlay(
             renderer,
             font_system,
             modal,
             &chrome_layout,
-            &mut geometry.top_overlay_bg_vertices,
-            &mut geometry.top_overlay_bg_indices,
-            &mut geometry.top_overlay_fg,
+            &mut geometry.dialog_bg_vertices,
+            &mut geometry.dialog_bg_indices,
+            &mut geometry.dialog_fg,
         );
     }
 
@@ -1112,6 +1115,14 @@ pub(super) fn upload_render_geometry(
         &geometry.top_overlay_bg_vertices,
         &geometry.top_overlay_bg_indices,
     );
+    renderer.uploads.dialog_bg.upload(
+        device,
+        queue,
+        "dialog_bg_verts",
+        "dialog_bg_idx",
+        &geometry.dialog_bg_vertices,
+        &geometry.dialog_bg_indices,
+    );
     upload_fg_geometry(
         device,
         queue,
@@ -1136,6 +1147,12 @@ pub(super) fn upload_render_geometry(
         queue,
         &mut renderer.uploads.top_overlay_fg,
         &geometry.top_overlay_fg,
+    );
+    upload_fg_geometry(
+        device,
+        queue,
+        &mut renderer.uploads.dialog_fg,
+        &geometry.dialog_fg,
     );
     upload_image_geometry(
         device,
@@ -1285,6 +1302,7 @@ pub(super) fn submit_render_passes(
             &renderer.uploads.top_overlay_bg,
             &renderer.uploads.top_overlay_fg,
         ),
+        (&renderer.uploads.dialog_bg, &renderer.uploads.dialog_fg),
     ];
     if overlay_layers
         .iter()

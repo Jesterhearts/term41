@@ -781,6 +781,33 @@ impl Renderer {
         self.load_background(path, opacity, true);
     }
 
+    /// Build the new background before committing its saved file.
+    pub fn commit_background(
+        &mut self,
+        path: std::path::PathBuf,
+        opacity: f32,
+        playback: image41::background::BackgroundPlayback,
+        first: &image41::background::BackgroundFrame,
+        save: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<()> {
+        let background = Background::from_loaded(
+            &self.device,
+            &self.queue,
+            &self.bg_image_layout,
+            path,
+            opacity.clamp(0.0, 1.0),
+            (self.surface_config.width, self.surface_config.height),
+            playback,
+            first,
+        )
+        .ok_or_else(|| std::io::Error::other("wallpaper exceeds the renderer's texture size"))?;
+        if save()? {
+            self.background_load = None;
+            self.install_background(Some(background));
+        }
+        Ok(())
+    }
+
     fn load_background(
         &mut self,
         path: Option<&std::path::Path>,
@@ -1065,6 +1092,7 @@ impl Renderer {
     pub fn reset_glyph_atlas(&mut self) {
         self.glyph_atlas.clear();
         self.row_geometry_cache.clear();
+        self.terminal_layer.needs_full_repaint = true;
     }
 
     pub fn invalidate_terminal_rows(&mut self) {

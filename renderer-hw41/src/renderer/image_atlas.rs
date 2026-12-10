@@ -9,10 +9,11 @@
 //! Eviction has two triggers: all allocated pages are full and the page limit
 //! has been reached (handled by popping the LRU and returning each of its tile
 //! regions to its page until the new allocation fits), and a full cache
-//! (handled by `insert()` returning the evicted entry, whose tiles we then
-//! free). The page cap keeps a single terminal process from pinning excessive
+//! (entries used by the current frame may temporarily spill into a separate
+//! map). The page cap keeps a single terminal process from pinning excessive
 //! GPU texture memory during long inline-image or animated-image sessions.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
@@ -81,6 +82,7 @@ pub struct ImageAtlas {
     pages: Vec<ImageAtlasPage>,
     cache: Lru<ImageKey, ImageEntry>,
     frame_pins: HashSet<ImageKey>,
+    frame_images: HashMap<ImageKey, ImageEntry>,
 }
 
 impl ImageAtlas {
@@ -119,6 +121,7 @@ impl ImageAtlas {
             pages: Vec::new(),
             cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
             frame_pins: HashSet::new(),
+            frame_images: HashMap::new(),
         }
     }
 
@@ -131,6 +134,9 @@ impl ImageAtlas {
 
     pub fn end_frame(&mut self) {
         self.frame_pins.clear();
+        for (_, entry) in self.frame_images.drain() {
+            free_tiles(&mut self.pages, &entry.tiles);
+        }
     }
 
     pub fn bind_group(
@@ -186,14 +192,8 @@ impl ImageAtlas {
             return self.cache.get(&key);
         }
 
-        if self.cache.len() >= self.cache.capacity()
-            && !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins)
-        {
-            warn!(
-                "image {image_id:?} frame {frame_index} cannot be cached; all atlas entries are \
-                 already used by this frame"
-            );
-            return None;
+        if self.frame_images.contains_key(&key) {
+            return self.frame_images.get(&key);
         }
 
         let regions = tile_regions(width, height, IMAGE_ATLAS_SIZE);
@@ -229,12 +229,7 @@ impl ImageAtlas {
         if self.cache.len() >= self.cache.capacity()
             && !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins)
         {
-            free_tiles(&mut self.pages, &tiles);
-            warn!(
-                "image {image_id:?} frame {frame_index} cannot be cached; all atlas entries are \
-                 already used by this frame"
-            );
-            return None;
+            return Some(self.frame_images.entry(key).or_insert(ImageEntry { tiles }));
         }
 
         let evicted = self.cache.insert(key, ImageEntry { tiles });
@@ -483,8 +478,37 @@ mod tests {
 
     use super::*;
 
-    const RED_SIXEL: &[u8] = b"\x1bPq#1;2;100;0;0~\x1b\\";
-    const BLUE_SIXEL: &[u8] = b"\x1bPq#1;2;0;0;100~\x1b\\";
+    const RED_SIXEL: &[u8] = b"\x1bP7q#1;2;100;0;0~\x1b\\";
+    const BLUE_SIXEL: &[u8] = b"\x1bP7q#1;2;0;0;100~\x1b\\";
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn one_frame_can_use_more_images_than_the_persistent_cache_holds() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        atlas.begin_frame();
+        let mut tiles = HashSet::new();
+        for index in 0..=CACHE_CAPACITY {
+            let image = DecodedImage::single_frame(1, 1, vec![index as u8, 12, 34, 255]);
+            let entry = atlas
+                .ensure_cached(
+                    &device,
+                    &queue,
+                    TabId(1),
+                    ImageSourceId::Inline(index as u64),
+                    0,
+                    &image,
+                    [0, 0, 1, 1],
+                )
+                .expect("image fits in the atlas texture");
+            let tile = entry.tiles[0];
+            assert!(tiles.insert((tile.page_index, tile.alloc.x, tile.alloc.y)));
+        }
+        assert_eq!(atlas.frame_images.len(), 1);
+        atlas.end_frame();
+        assert!(atlas.frame_images.is_empty());
+        assert_eq!(atlas.cache.len(), CACHE_CAPACITY);
+    }
 
     #[test]
     #[ignore = "requires a graphics adapter"]

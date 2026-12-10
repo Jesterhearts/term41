@@ -200,13 +200,33 @@ pub fn snapshot_row_y(
     snap: &TermSnapshot,
     layout: &FrameLayout,
 ) -> f32 {
-    let terminal_offset =
-        if snap.status_line_row == Some(row) || sticky_prompt_row_at_top(row, snap) {
-            0.0
-        } else {
-            layout.block_y_offset
-        };
+    let terminal_offset = if snapshot_row_is_fixed(row, snap) {
+        0.0
+    } else {
+        layout.block_y_offset
+    };
     row as f32 * layout.cell_h + layout.tab_bar_h + terminal_offset
+}
+
+/// Map a stored row to a viewport row, including the bottom alignment of a
+/// short primary screen.
+pub fn snapshot_display_row(
+    row: u32,
+    snap: &TermSnapshot,
+    block_offset: u32,
+) -> u32 {
+    if snapshot_row_is_fixed(row, snap) {
+        row
+    } else {
+        row.saturating_add(block_offset)
+    }
+}
+
+fn snapshot_row_is_fixed(
+    row: u32,
+    snap: &TermSnapshot,
+) -> bool {
+    snap.status_line_row == Some(row) || sticky_prompt_row_at_top(row, snap)
 }
 
 fn sticky_prompt_row_at_top(

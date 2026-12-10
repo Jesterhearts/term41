@@ -4,9 +4,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use config41::Config;
+use image41::background::BackgroundFrame;
+use image41::background::BackgroundPlayback;
 
 static NEXT_PASTE: AtomicU64 = AtomicU64::new(0);
 static PASTE_FILES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+const SAVED_WALLPAPER: &str = "pasted_background.image";
 
 pub(super) fn wallpaper_generation() -> u64 {
     *PASTE_FILES.lock()
@@ -20,17 +23,16 @@ fn pasted_background_dir() -> Option<PathBuf> {
     config41::data_dir_path()
 }
 
-/// Build the full pasted-background path for a given file extension.
-fn pasted_background_path(ext: &str) -> Option<PathBuf> {
-    pasted_background_dir().map(|d| d.join(format!("pasted_background.{ext}")))
-}
-
 /// Find an existing pasted-background file, regardless of extension.
 /// Returns the first match found; there should only ever be one because
 /// saving a new file removes other variants.
 pub(super) fn find_pasted_background() -> Option<PathBuf> {
     let _guard = PASTE_FILES.lock();
     let dir = pasted_background_dir()?;
+    let saved = dir.join(SAVED_WALLPAPER);
+    if saved.is_file() {
+        return Some(saved);
+    }
     let entries = std::fs::read_dir(&dir).ok()?;
     for entry in entries.flatten() {
         if entry
@@ -46,29 +48,38 @@ pub(super) fn find_pasted_background() -> Option<PathBuf> {
 
 /// Delete every `pasted_background.*` file in the data directory so a
 /// fresh paste doesn't leave a stale file from a previous format.
-pub(super) fn clear_pasted_backgrounds() {
+pub(super) fn clear_pasted_backgrounds() -> std::io::Result<()> {
     let mut generation = PASTE_FILES.lock();
+    remove_pasted_backgrounds_except(None)?;
     *generation = generation.wrapping_add(1);
-    remove_pasted_backgrounds_except(None);
+    Ok(())
 }
 
-fn remove_pasted_backgrounds_except(keep: Option<&Path>) {
+fn remove_pasted_backgrounds_except(keep: Option<&Path>) -> std::io::Result<()> {
     let Some(dir) = pasted_background_dir() else {
-        return;
+        return Ok(());
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         if keep.is_none_or(|keep| keep != entry.path())
             && entry
                 .file_name()
                 .to_str()
                 .is_some_and(|n| n.starts_with("pasted_background."))
         {
-            let _ = std::fs::remove_file(entry.path());
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
     }
+    Ok(())
 }
 
 /// Resolve which background image to actually load: pasted-image-on-disk
@@ -104,14 +115,27 @@ pub(super) struct WallpaperPaste {
     destination: PathBuf,
 }
 
+pub(super) struct PreparedWallpaperPaste {
+    pub(super) file: WallpaperPaste,
+    pub(super) playback: BackgroundPlayback,
+    pub(super) first: std::sync::Arc<BackgroundFrame>,
+}
+
 impl WallpaperPaste {
+    #[cfg(feature = "hardware-accelerated")]
+    pub(super) fn destination(&self) -> &Path {
+        &self.destination
+    }
+
     pub(super) fn save(self) -> std::io::Result<Option<PathBuf>> {
         let generation = PASTE_FILES.lock();
         if *generation != self.generation {
             return Ok(None);
         }
         std::fs::rename(&self.staging, &self.destination)?;
-        remove_pasted_backgrounds_except(Some(&self.destination));
+        if let Err(error) = remove_pasted_backgrounds_except(Some(&self.destination)) {
+            tracing::warn!("could not remove an older pasted wallpaper: {error}");
+        }
         Ok(Some(self.destination.clone()))
     }
 }
@@ -122,9 +146,10 @@ impl Drop for WallpaperPaste {
     }
 }
 
-pub(super) fn read_wallpaper_paste(generation: u64) -> std::io::Result<WallpaperPaste> {
-    let (extension, bytes) = clipboard_wallpaper()?;
-    let destination = pasted_background_path(extension)
+pub(super) fn read_wallpaper_paste(generation: u64) -> std::io::Result<PreparedWallpaperPaste> {
+    let bytes = clipboard_wallpaper()?;
+    let destination = pasted_background_dir()
+        .map(|dir| dir.join(SAVED_WALLPAPER))
         .ok_or_else(|| std::io::Error::other("no data directory is available"))?;
     let dir = destination
         .parent()
@@ -151,16 +176,24 @@ pub(super) fn read_wallpaper_paste(generation: u64) -> std::io::Result<Wallpaper
     let written = std::io::Write::write_all(&mut file, &bytes);
     drop(file);
     written?;
-    Ok(paste)
+    let mut playback = BackgroundPlayback::open(&paste.staging)?;
+    let first = playback
+        .first_frame()
+        .ok_or_else(|| std::io::Error::other("could not decode the pasted wallpaper"))?;
+    Ok(PreparedWallpaperPaste {
+        file: paste,
+        playback,
+        first,
+    })
 }
 
-fn clipboard_wallpaper() -> std::io::Result<(&'static str, std::sync::Arc<[u8]>)> {
+fn clipboard_wallpaper() -> std::io::Result<std::sync::Arc<[u8]>> {
     if let Some(bytes) = clip41::get_raw_image_bytes()
-        && let Some(kind) = infer::get(&bytes)
+        && infer::get(&bytes).is_some()
     {
         let bytes = std::sync::Arc::<[u8]>::from(bytes);
         if image41::background::supports_wallpaper(bytes.clone()) {
-            return Ok((kind.extension(), bytes));
+            return Ok(bytes);
         }
     }
     let image = clip41::Clipboard::new()
@@ -168,5 +201,5 @@ fn clipboard_wallpaper() -> std::io::Result<(&'static str, std::sync::Arc<[u8]>)
         .map_err(std::io::Error::other)?;
     let mut data = Vec::new();
     encode_png_rgba(&mut data, image.width, image.height, &image.rgba)?;
-    Ok(("png", data.into()))
+    Ok(data.into())
 }

@@ -118,6 +118,16 @@ impl Overlay {
     }
 }
 
+/// Vertical bounds of the Find bar in window pixels.
+pub fn search_bar_y(
+    viewport_rows: u32,
+    cell_height: f32,
+    tab_bar_height: f32,
+) -> std::ops::Range<f32> {
+    let top = viewport_rows.saturating_sub(1) as f32 * cell_height + tab_bar_height;
+    top..top + cell_height
+}
+
 pub fn search_bar(
     snap: &TermSnapshot,
     layout: &FrameLayout,
@@ -147,7 +157,7 @@ pub fn search_bar(
         .map(crate::text::chrome_grapheme_width)
         .sum();
     let caret_col = (6 + query_width as u32).min(cols - 1);
-    let y = (rows - 1) as f32 * layout.cell_h + layout.tab_bar_h;
+    let y = search_bar_y(rows, layout.cell_h, layout.tab_bar_h).start;
     let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
     overlay.rect(

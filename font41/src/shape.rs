@@ -112,6 +112,23 @@ pub(crate) fn shape_row(
         },
     );
 
+    for (col, (cell, covered)) in cells.iter().zip(has_glyph).enumerate() {
+        if !covered
+            && cell
+                .chars()
+                .any(|ch| !ch.is_whitespace() && !ch.is_control())
+        {
+            result.push(ShapedGlyph {
+                glyph_id: 0,
+                font_index: crate::rasterize::MISSING_FONT_INDEX,
+                col: col as u16,
+                cells_wide: glyph_cells_wide(cells, col as u16, col as u16),
+                x_offset: 0.0,
+                x_advance: font_system.cell_width as f32,
+                y_offset: 0.0,
+            });
+        }
+    }
     result
 }
 
