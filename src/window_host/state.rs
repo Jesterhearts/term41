@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -52,7 +53,7 @@ use crate::session::SessionRoute;
 pub(crate) enum WindowMessage {
     CancelTabClosures(Vec<TabId>),
     PreparedSoftwareBackground {
-        path: std::path::PathBuf,
+        path: PathBuf,
         opacity: f32,
         playback: image41::background::BackgroundPlayback,
         first: Arc<image41::background::BackgroundFrame>,
@@ -174,7 +175,7 @@ pub(crate) struct PendingLocalPaste {
 pub(crate) enum DeferredEditorAction {
     Key {
         key: Key,
-        produced_text: Option<smol_str::SmolStr>,
+        produced_text: Option<SmolStr>,
         modifiers: ModifiersState,
         ime: bool,
     },
@@ -463,7 +464,7 @@ pub(crate) struct StartupState {
 
 pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
-    pub(crate) closing_tabs: std::collections::HashSet<TabId>,
+    pub(crate) closing_tabs: HashSet<TabId>,
     pub(crate) active_tab: Option<TabId>,
     pub(crate) pending_tab_changes: usize,
     pub(crate) new_tab_input: Option<NewTabInput>,

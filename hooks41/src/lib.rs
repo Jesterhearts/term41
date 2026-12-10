@@ -115,7 +115,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_preexec() {
-    if [ "${__term41_in_prompt:-0}" = 1 ]; then
+    if [ "${__term41_in_prompt:-0}" = 1 ] || [[ "${FUNCNAME[1]-}" == __term41_* ]]; then
       return
     fi
     case "${BASH_COMMAND:-}" in

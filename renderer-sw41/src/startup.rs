@@ -918,9 +918,7 @@ fn cursor_visible_for_frame(
     if !snap.cursor_style.blink {
         return true;
     }
-    let half = CURSOR_BLINK_HALF_PERIOD.as_secs_f32();
-    let phase = (elapsed.as_secs_f32() / half) as u64;
-    phase & 1 == 0
+    !blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD)
 }
 
 fn next_startup_redraw_deadline(
