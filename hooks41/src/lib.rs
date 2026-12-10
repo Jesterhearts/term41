@@ -140,8 +140,6 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       # shellcheck disable=SC2016
       __term41_ps0_prefix='${__term41_command_running:0:$((__term41_command_running=1,0))}'"$__term41_ps0_prefix"
       PS0="$__term41_ps0_prefix$PS0"
-    elif [ -z "$(trap -p DEBUG)" ]; then
-      trap '__term41_preexec' DEBUG
     fi
   }
 
@@ -168,6 +166,12 @@ __term41_prompt_command_end'
   unset __term41_prompt_decl
 
   __term41_update_ps0
+  # The DEBUG fallback is active if PS0 cannot set the running flag.
+  # Query the trap at top level so Bash does not hide a user's existing trap.
+  if [ -z "$(trap -p DEBUG)" ] &&
+     { [[ $- == *i* ]] || ! __term41_bash_supports_ps0; }; then
+    trap '__term41_preexec' DEBUG
+  fi
 fi
 "#;
 

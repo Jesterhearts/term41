@@ -274,6 +274,27 @@ impl Clipboard {
         self.write_text_async(kinds, text, |_| {})
     }
 
+    /// Copy the newest mouse selection, merging copies while the worker is
+    /// busy.
+    pub fn set_primary_selection(
+        &mut self,
+        text: String,
+    ) {
+        match self.backend.as_ref() {
+            Backend::Real(worker) => {
+                if let Err(error) = worker::set_primary_selection(worker, text) {
+                    warn!("could not copy primary selection: {error}");
+                }
+            }
+            Backend::InMemory(selections) => {
+                selections
+                    .lock()
+                    .unwrap()
+                    .set(ClipboardKind::Primary, &text);
+            }
+        }
+    }
+
     /// Run the callback when the accepted write completes. An in-memory
     /// write can complete inline. Rejected requests do not call the callback.
     pub fn write_text_async(

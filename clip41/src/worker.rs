@@ -31,6 +31,7 @@ enum Request {
     ReadText(ClipboardKind, TextCallback),
     SetText(ClipboardKind, String, Reply<()>),
     SetSelections(Vec<ClipboardKind>, String, WriteCallback),
+    SetPrimarySelection(String),
     GetImage(Reply<ClipboardImage>),
 }
 
@@ -47,6 +48,7 @@ pub(super) struct ClipboardWorker {
 struct AfterWrite {
     write_deadline: Option<Instant>,
     read: Option<(Request, Instant)>,
+    primary_selection: Option<String>,
 }
 
 impl ClipboardWorker {
@@ -83,6 +85,7 @@ struct WorkerBackend {
     clipboard: Option<PlatformClipboard>,
     fallback: Selections,
     retry_at: Option<Instant>,
+    primary_write_failed: bool,
 }
 
 enum PlatformClipboard {
@@ -121,9 +124,13 @@ impl WorkerBackend {
         &mut self,
         kind: ClipboardKind,
     ) -> Result<String, arboard::Error> {
+        if kind == ClipboardKind::Primary && self.primary_write_failed {
+            return Err(arboard::Error::ContentNotAvailable);
+        }
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
             return Ok(self.fallback.slot(kind).clone());
         }
+        self.reconnect();
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind),
@@ -143,6 +150,7 @@ impl WorkerBackend {
             self.fallback.set(kind, text);
             return Ok(WriteOutcome::LocalOnly);
         }
+        self.reconnect();
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => {
                 set_real(clipboard, kind, text).map(|()| WriteOutcome::System)
@@ -158,11 +166,15 @@ impl WorkerBackend {
         if matches!(result, Ok(WriteOutcome::System)) {
             self.fallback.set(kind, text);
         }
+        if kind == ClipboardKind::Primary {
+            self.primary_write_failed = result.is_err();
+        }
         self.release_failed_worker();
         result
     }
 
     fn get_image(&mut self) -> Result<ClipboardImage, arboard::Error> {
+        self.reconnect();
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => clipboard.get_image().and_then(|image| {
                 if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
@@ -198,18 +210,18 @@ fn run(
     let mut backend = WorkerBackend::default();
     let mut next = None;
     while let Some(request) = next.take().or_else(|| requests.recv().ok()) {
-        backend.reconnect();
         match request {
             Request::GetText(kind, reply, wake) => {
                 let result = backend.get(kind);
-                complete(&idle, reply, result);
+                next = finish_write(&idle, after_write);
+                let _ = reply.send(result);
                 if let Some(thread) = wake {
                     thread.unpark();
                 }
             }
             Request::ReadText(kind, callback) => {
                 let text = backend.get(kind).ok();
-                let _ = idle.send(());
+                next = finish_write(&idle, after_write);
                 callback(text);
             }
             Request::SetText(kind, text, reply) => {
@@ -232,9 +244,16 @@ fn run(
                 next = finish_write(&idle, after_write);
                 callback(outcome);
             }
+            Request::SetPrimarySelection(text) => {
+                if let Err(error) = backend.set(ClipboardKind::Primary, &text) {
+                    log::warn!("could not copy primary selection: {error}");
+                }
+                next = finish_write(&idle, after_write);
+            }
             Request::GetImage(reply) => {
                 let result = backend.get_image();
-                complete(&idle, reply, result);
+                next = finish_write(&idle, after_write);
+                let _ = reply.send(result);
             }
         }
     }
@@ -245,6 +264,9 @@ fn finish_write(
     after_write: &Mutex<AfterWrite>,
 ) -> Option<Request> {
     let mut state = after_write.lock().unwrap();
+    if let Some(text) = state.primary_selection.take() {
+        return Some(Request::SetPrimarySelection(text));
+    }
     state.write_deadline = None;
     let expired = match state.read.take() {
         // The read owns the idle token before the write reports completion.
@@ -259,6 +281,7 @@ fn finish_write(
     None
 }
 
+#[cfg(test)]
 fn complete<T>(
     idle: &SyncSender<()>,
     reply: Reply<T>,
@@ -287,6 +310,15 @@ fn admit(
     let idle = worker.idle.lock().unwrap().try_recv();
     let now = Instant::now();
     if matches!(idle, Err(mpsc::TryRecvError::Empty))
+        && let Request::SetPrimarySelection(text) = request
+    {
+        // Merge mouse selections while the worker is busy. A paste that
+        // follows the selection must wait for this copy as well.
+        state.primary_selection = Some(text);
+        state.write_deadline = Some(now + REQUEST_TIMEOUT);
+        return Ok(());
+    }
+    if matches!(idle, Err(mpsc::TryRecvError::Empty))
         && read_after_write
         && state.read.is_none()
         && state.write_deadline.is_some_and(|deadline| now < deadline)
@@ -298,7 +330,10 @@ fn admit(
         mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
         mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
     })?;
-    let writing = matches!(&request, Request::SetText(..) | Request::SetSelections(..));
+    let writing = matches!(
+        &request,
+        Request::SetText(..) | Request::SetSelections(..) | Request::SetPrimarySelection(_)
+    );
     worker
         .requests
         .try_send(request)
@@ -372,6 +407,13 @@ pub(super) fn begin_set_selections(
     send(worker, Request::SetSelections(kinds, text, callback))
 }
 
+pub(super) fn set_primary_selection(
+    worker: &ClipboardWorker,
+    text: String,
+) -> Result<(), String> {
+    send(worker, Request::SetPrimarySelection(text))
+}
+
 pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     send(worker, Request::GetImage(reply_tx))?;
@@ -424,8 +466,44 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_waits_for_the_newest_automatic_primary_copy() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        set_primary_selection(&worker, "first".into()).unwrap();
+        assert!(
+            matches!(requests.recv().unwrap(), Request::SetPrimarySelection(text) if text == "first")
+        );
+        set_primary_selection(&worker, "intermediate".into()).unwrap();
+        set_primary_selection(&worker, "newest".into()).unwrap();
+        let (send, receive) = mpsc::channel();
+        assert!(read_text_async(
+            &worker,
+            ClipboardKind::Primary,
+            Box::new(move |text| send.send(text).unwrap())
+        ));
+        let mut backend = WorkerBackend {
+            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
+            ..Default::default()
+        };
+        let Some(Request::SetPrimarySelection(text)) = finish_write(&idle, &worker.after_write)
+        else {
+            panic!("newest copy must run first");
+        };
+        backend.set(ClipboardKind::Primary, &text).unwrap();
+        let Some(Request::ReadText(kind, callback)) = finish_write(&idle, &worker.after_write)
+        else {
+            panic!("paste must run after the copy");
+        };
+        callback(backend.get(kind).ok());
+        assert_eq!(receive.recv().unwrap().as_deref(), Some("newest"));
+    }
+
+    #[test]
     fn a_worker_without_a_system_backend_reports_a_local_copy() {
-        let mut backend = WorkerBackend::default();
+        let mut backend = WorkerBackend {
+            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
+            ..Default::default()
+        };
         assert_eq!(
             backend.set(ClipboardKind::Clipboard, "draft").unwrap(),
             super::super::WriteOutcome::LocalOnly
