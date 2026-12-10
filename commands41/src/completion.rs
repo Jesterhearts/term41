@@ -281,9 +281,9 @@ fn word_matches(
         command_word_completion_matches(editor, settings, prefix)
     } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
     {
-        prefix_completion_candidates(prefix, candidates)
+        prefix_completion_candidates(prefix, &candidates)
     } else {
-        prefix_completion_candidates(prefix, settings.completion_words.clone())
+        prefix_completion_candidates(prefix, &settings.completion_words)
     };
     (!candidates.is_empty()).then_some(CompletionMatches {
         history: false,
@@ -350,11 +350,14 @@ fn encode_executable_name(
 
 fn prefix_completion_candidates(
     query: &str,
-    candidates: Vec<String>,
+    candidates: &[String],
 ) -> Vec<CompletionCandidate> {
+    let mut seen = std::collections::HashSet::new();
     candidates
-        .into_iter()
-        .filter(|candidate| candidate != query && candidate.starts_with(query))
+        .iter()
+        .filter(|candidate| candidate.as_str() != query && candidate.starts_with(query))
+        .filter(|candidate| seen.insert(candidate.as_str()))
+        .cloned()
         .map(CompletionCandidate::prefix)
         .collect()
 }
