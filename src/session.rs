@@ -137,6 +137,8 @@ pub(crate) struct SessionRequest {
 /// The terminal and child watcher outlive changes in render ownership.
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
+    /// The last complete scene survives surface replacement and tab moves.
+    pub(crate) presented: Mutex<Option<PresentedTerminalScene>>,
     pub(crate) exited: AtomicBool,
     pub(crate) output_drained: AtomicBool,
     pub(crate) output_read_failed: AtomicBool,
@@ -145,6 +147,12 @@ pub(crate) struct SessionRoute {
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
     pub(crate) pending_permissions: Mutex<PendingPermissions>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PresentedTerminalScene {
+    pub(crate) snapshot: Arc<terminal41::TermSnapshot>,
+    pub(crate) images: Arc<[terminal41::VisibleImage]>,
 }
 
 #[derive(Default)]
@@ -230,6 +238,7 @@ pub(crate) fn spawn_session(
     let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.thread_handle.clone();
     let route = Arc::new(SessionRoute {
+        presented: Mutex::default(),
         view: Mutex::new(SessionView {
             renderer: render_thread_handle,
             startup_redraw: None,

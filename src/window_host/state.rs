@@ -51,6 +51,12 @@ use crate::session::SessionRoute;
 /// Messages addressed to one window on the event loop thread.
 pub(crate) enum WindowMessage {
     CancelTabClosures(Vec<TabId>),
+    PreparedSoftwareBackground {
+        path: std::path::PathBuf,
+        opacity: f32,
+        playback: image41::background::BackgroundPlayback,
+        first: Arc<image41::background::BackgroundFrame>,
+    },
     OpenWindow(crate::session::SessionLaunch),
     MoveTab(TabId, TabDestination),
     DropTab(TabId, (f64, f64)),

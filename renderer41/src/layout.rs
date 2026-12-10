@@ -98,9 +98,14 @@ impl FrameLayout {
         let rows = snap
             .viewport_rows
             .saturating_sub(u32::from(snap.search_active));
+        let top = if sticky_prompt_row_at_top(0, snap) {
+            self.tab_bar_h + self.cell_h
+        } else {
+            self.tab_bar_h
+        };
         ClipRect {
             left: self.gutter_px,
-            top: self.tab_bar_h,
+            top,
             right: width.min(self.gutter_px + snap.viewport_cols as f32 * self.cell_w),
             bottom: height.min(self.tab_bar_h + rows as f32 * self.cell_h),
         }
@@ -110,7 +115,7 @@ impl FrameLayout {
         &self,
         image: &VisibleImage,
     ) -> (f32, f32, f32, f32) {
-        let (x_offset, y_offset, width, height) = image.placeholder_fit.map_or_else(
+        let (x_offset, y_offset, width, height) = image.cell_fit.map_or_else(
             || {
                 (
                     image.cell_x_offset as f32,

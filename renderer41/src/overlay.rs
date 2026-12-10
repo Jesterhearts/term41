@@ -150,14 +150,35 @@ pub fn search_bar(
         0 => "  (no match)".to_owned(),
         count => format!("  ({}/{count})", search.active_idx + 1),
     };
-    let text = format!("Find: {}{counter}", search.query);
-    let cells = crate::text::chrome_cells(&text, cols as usize);
-    let query_width: usize = search
+    let trailing_width = search
         .query
         .graphemes(true)
-        .map(crate::text::chrome_grapheme_width)
-        .sum();
-    let caret_col = (6 + query_width as u32).min(cols - 1);
+        .next_back()
+        .map(crate::text::chrome_grapheme_width);
+    let prefix = match trailing_width {
+        Some(width) if cols as usize <= 6 + width => "",
+        Some(_) => "Find: ",
+        None => &"Find: "[..6.min(cols as usize - 1)],
+    };
+    let mut query_width = 0;
+    let mut query_start = search.query.len();
+    let available = cols as usize - prefix.len() - 1;
+    for (start, grapheme) in search.query.grapheme_indices(true).rev() {
+        let width = crate::text::chrome_grapheme_width(grapheme);
+        if query_width + width > available {
+            break;
+        }
+        query_start = start;
+        query_width += width;
+    }
+    let caret_col = prefix.len() + query_width;
+    let counter = if query_start == 0 && caret_col + counter.len() <= cols as usize {
+        counter.as_str()
+    } else {
+        ""
+    };
+    let text = format!("{prefix}{}{counter}", &search.query[query_start..]);
+    let cells = crate::text::chrome_cells(&text, cols as usize);
     let y = search_bar_y(rows, layout.cell_h, layout.tab_bar_h).start;
     let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));

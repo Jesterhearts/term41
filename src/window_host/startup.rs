@@ -128,12 +128,24 @@ pub(crate) fn present_startup_frame(
         .find(|tab| tab.id == tab_id)
         .map(|tab| fit_startup_tab(tab, presenter, size));
     let snapshot = tab.snapshot_output.lock().read().clone();
-    let mut snap = (*snapshot).clone();
-    if startup_grid.is_some_and(|grid| grid != (snap.viewport_cols, snap.total_rows)) {
+    let frozen = snapshot.synchronized_update_active;
+    if !frozen
+        && startup_grid.is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
+    {
         // The PTY thread requests a redraw when it publishes the resized grid.
         return false;
     }
-    let (sticky_prompt_row, visible_images) = {
+    let image_sampled_at = Instant::now();
+    let (mut snap, visible_images) = if frozen {
+        let Some(scene) = tab.route.presented.lock().clone() else {
+            return false;
+        };
+        (
+            renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snapshot),
+            scene.images.to_vec(),
+        )
+    } else {
+        let mut snap = (*snapshot).clone();
         let terminal = tab.terminal.lock();
         if !terminal.matches_render_snapshot(&snap) {
             return false;
@@ -146,10 +158,11 @@ pub(crate) fn present_startup_frame(
             terminal.cell_width(),
             terminal.kitty_images(),
             terminal.palette(),
-            Instant::now(),
+            image_sampled_at,
         )
         .collect::<Vec<_>>();
-        (sticky_prompt, images)
+        renderer41::frame_state::apply_sticky_prompt(&mut snap, sticky_prompt);
+        (snap, images)
     };
     let (hovered_button, tab_context_menu, gutter_popup) =
         startup_interaction_snapshot(&host.render);
@@ -169,12 +182,17 @@ pub(crate) fn present_startup_frame(
     };
     let maximized = window.is_maximized();
 
+    let committed = (!frozen).then(|| crate::session::PresentedTerminalScene {
+        snapshot: Arc::new(snap.clone()),
+        images: visible_images.clone().into(),
+    });
     let delay = presenter.present(
         window,
         tab_id,
         snap,
-        sticky_prompt_row,
+        None,
         visible_images,
+        image_sampled_at,
         &tabs,
         host.metrics.new_tab_text.clone(),
         hovered_button,
@@ -185,8 +203,11 @@ pub(crate) fn present_startup_frame(
         maximized,
     );
     let success = delay.is_ok();
+    if success && let Some(committed) = committed {
+        *tab.route.presented.lock() = Some(committed);
+    }
     host.startup.next_redraw = match delay {
-        Ok(delay) => delay.map(|delay| Instant::now() + delay.max(Duration::from_millis(1))),
+        Ok(deadline) => deadline,
         Err(_) => Some(Instant::now() + Duration::from_millis(16)),
     };
     success

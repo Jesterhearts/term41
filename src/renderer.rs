@@ -161,8 +161,6 @@ pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     last_rendered_tab_id: Option<TabId>,
     #[cfg(feature = "hardware-accelerated")]
-    last_terminal_snapshot: Option<Arc<terminal41::TermSnapshot>>,
-    #[cfg(feature = "hardware-accelerated")]
     terminal_area_suspended: bool,
     #[cfg(feature = "hardware-accelerated")]
     last_visible_images: Vec<VisibleImage>,
@@ -236,8 +234,6 @@ impl RenderHost {
             last_software_script: None,
             #[cfg(feature = "hardware-accelerated")]
             last_rendered_tab_id: None,
-            #[cfg(feature = "hardware-accelerated")]
-            last_terminal_snapshot: None,
             #[cfg(feature = "hardware-accelerated")]
             terminal_area_suspended: false,
             #[cfg(feature = "hardware-accelerated")]
@@ -849,14 +845,19 @@ impl RenderHost {
             return renderer.commit_background(
                 file.destination().to_path_buf(),
                 self.config.background_opacity,
-                playback,
+                playback.clone(),
                 &first,
-                || file.save().map(|path| path.is_some()),
+                || file.save(&playback).map(|path| path.is_some()),
             );
         }
-        drop((playback, first));
-        if let Some(path) = file.save()? {
-            self.update_background(Some(path), true);
+        if let Some(path) = file.save(&playback)? {
+            self.proxy
+                .send_event(WindowMessage::PreparedSoftwareBackground {
+                    path,
+                    opacity: self.config.background_opacity,
+                    playback,
+                    first,
+                });
         }
         Ok(())
     }
@@ -1238,22 +1239,27 @@ impl RenderHost {
             .map(|tab| tab.snapshot_output.lock().read().clone())
             .collect();
         let mut snap = std::borrow::Cow::Borrowed(snapshots[active_idx].as_ref());
+        let route = &self.tabs[active_idx].route;
+        let frozen = snap.synchronized_update_active;
+        let frozen_scene = if frozen {
+            let Some(scene) = route.presented.lock().clone() else {
+                return;
+            };
+            snap = std::borrow::Cow::Owned(renderer41::frame_state::suspended_terminal_snapshot(
+                &scene.snapshot,
+                &snap,
+            ));
+            Some(scene)
+        } else {
+            None
+        };
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
-            snap.synchronized_update_active,
+            frozen,
             renderer.terminal_layer_needs_repaint(),
         );
         let was_suspended = self.terminal_area_suspended;
-        if suspend_terminal_area {
-            let presented = self
-                .last_terminal_snapshot
-                .as_ref()
-                .expect("presented terminal");
-            snap = std::borrow::Cow::Owned(renderer41::frame_state::suspended_terminal_snapshot(
-                presented, &snap,
-            ));
-        }
 
         let (tab_drag, slot) = {
             let state = self.input_state.lock();
@@ -1297,7 +1303,7 @@ impl RenderHost {
             tab_menu: tab_context_menu.as_ref().map(|m| (m.x, m.hovered_item)),
         };
 
-        let terminal_geometry = if suspend_terminal_area {
+        let terminal_geometry = if frozen {
             None
         } else {
             let geometry = debug_span!("reading terminal state").in_scope(|| {
@@ -1336,8 +1342,12 @@ impl RenderHost {
             self.last_visible_images = images;
             sticky_prompt_row
         });
-        self.terminal_area_suspended = suspend_terminal_area;
-        if !suspend_terminal_area && was_suspended {
+        if let Some(scene) = &frozen_scene {
+            self.last_visible_images.clear();
+            self.last_visible_images.extend_from_slice(&scene.images);
+        }
+        self.terminal_area_suspended = frozen;
+        if !suspend_terminal_area && (frozen || was_suspended) {
             renderer.invalidate_terminal_rows();
         }
         if sticky_prompt_row.is_some() {
@@ -1371,10 +1381,14 @@ impl RenderHost {
             command_editor.as_ref(),
             suspend_terminal_area,
         );
-        if !suspend_terminal_area {
-            self.last_terminal_snapshot = Some(match snap {
+        if !frozen {
+            let snapshot = match snap {
                 std::borrow::Cow::Borrowed(_) => snapshots[active_idx].clone(),
                 std::borrow::Cow::Owned(value) => Arc::new(value),
+            };
+            *route.presented.lock() = Some(crate::session::PresentedTerminalScene {
+                snapshot,
+                images: self.last_visible_images.clone().into(),
             });
         }
     }

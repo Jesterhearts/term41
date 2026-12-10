@@ -47,12 +47,28 @@ pub struct BackgroundFrame {
 /// number. Playback runs while at least one view is alive. The decoder only
 /// keeps the current frame and one upcoming frame, so a slow view can skip
 /// frames without stalling playback.
+#[derive(Clone)]
 pub struct BackgroundPlayback {
     source: Arc<PlaybackLease>,
     seen: u64,
 }
 
 impl BackgroundPlayback {
+    /// Save a staged source while keeping its decoder available at the new
+    /// path.
+    pub fn rename_source(
+        &self,
+        staging: &Path,
+        destination: &Path,
+    ) -> io::Result<()> {
+        let (_, file) = open_source_file(staging)?;
+        let mut sources = SOURCES.lock().unwrap();
+        std::fs::rename(staging, destination)?;
+        let key = source_key(destination.canonicalize()?, &file)?;
+        sources.insert(key, Arc::downgrade(&self.source));
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         open_playback(path, false)
     }
@@ -149,10 +165,18 @@ fn open_source_file(path: &Path) -> io::Result<(SourceKey, File)> {
         ));
     }
     let file = File::open(&path)?;
+    let key = source_key(path, &file)?;
+    Ok((key, file))
+}
+
+fn source_key(
+    path: PathBuf,
+    file: &File,
+) -> io::Result<SourceKey> {
     // Use the opened file's metadata so an atomic replacement cannot key the
     // decoder on one file while the worker reads a different file.
     let metadata = file.metadata()?;
-    let key = SourceKey {
+    Ok(SourceKey {
         path,
         len: metadata.len(),
         modified: metadata.modified().ok(),
@@ -165,8 +189,7 @@ fn open_source_file(path: &Path) -> io::Result<(SourceKey, File)> {
         ),
         #[cfg(not(unix))]
         created: metadata.created().ok(),
-    };
-    Ok((key, file))
+    })
 }
 
 #[derive(Default)]
@@ -405,6 +428,33 @@ mod tests {
             drop(playback);
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[cfg(feature = "oxideav")]
+    #[test]
+    fn a_saved_animation_shares_its_decoder_until_the_file_is_replaced() {
+        use base64::Engine;
+
+        let dir =
+            std::env::temp_dir().join(format!("term41-saved-wallpaper-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let staging = dir.join("staged.image");
+        let saved = dir.join("saved.image");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(
+            "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAGQAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBGQABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7"
+        ).unwrap();
+        std::fs::write(&staging, &bytes).unwrap();
+        let mut playback = BackgroundPlayback::open(&staging).unwrap();
+        assert!(playback.first_frame().unwrap().delay.is_some());
+        playback.rename_source(&staging, &saved).unwrap();
+        let second = BackgroundPlayback::open(&saved).unwrap();
+        assert!(Arc::ptr_eq(&playback.source, &second.source));
+
+        std::fs::write(&staging, &bytes).unwrap();
+        std::fs::rename(&staging, &saved).unwrap();
+        let replacement = BackgroundPlayback::open(&saved).unwrap();
+        assert!(!Arc::ptr_eq(&playback.source, &replacement.source));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

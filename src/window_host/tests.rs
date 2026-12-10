@@ -771,6 +771,7 @@ pub(crate) fn test_pty(
         pending_local_paste: None,
         shell_history: Default::default(),
         route: Arc::new(crate::session::SessionRoute {
+            presented: Default::default(),
             view: crate::session::SessionView {
                 renderer: Default::default(),
                 startup_redraw: None,

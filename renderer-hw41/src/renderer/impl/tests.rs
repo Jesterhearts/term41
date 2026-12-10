@@ -738,7 +738,7 @@ mod geometry_tests {
             screen_row,
             screen_col: screen_col as i32,
             clip_cell: None,
-            placeholder_fit: None,
+            cell_fit: None,
             cell_x_offset,
             cell_y_offset,
             display_width: 1,

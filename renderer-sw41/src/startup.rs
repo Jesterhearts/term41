@@ -103,8 +103,6 @@ struct StartupFrame {
 
 struct PresentedTerminal {
     tab: TabId,
-    size: winit::dpi::PhysicalSize<u32>,
-    font_generation: u64,
     snap: TermSnapshot,
     images: Vec<VisibleImage>,
     block_y_offset_rows: u32,
@@ -217,7 +215,8 @@ impl StartupPresenter {
         self.font_system = fonts;
         self.gutter_enabled = gutter;
         self.glyph_cache.clear();
-        self.terminal.presented = None;
+        self.terminal.rows.clear();
+        self.terminal.row_generations.clear();
     }
 
     pub fn set_background(
@@ -242,6 +241,21 @@ impl StartupPresenter {
         self.bell_started = Some(Instant::now());
     }
 
+    pub fn set_prepared_background(
+        &mut self,
+        path: PathBuf,
+        dim: f32,
+        playback: BackgroundPlayback,
+        first: Arc<BackgroundFrame>,
+    ) {
+        self.background = Some(CachedBackground {
+            path,
+            playback,
+            frame: Some(first),
+            dim: dim.clamp(0.0, 1.0),
+        });
+    }
+
     pub fn present(
         &mut self,
         window: &Arc<Window>,
@@ -249,6 +263,7 @@ impl StartupPresenter {
         snap: TermSnapshot,
         sticky_prompt_row: Option<RowSnapshot>,
         visible_images: Vec<VisibleImage>,
+        image_sampled_at: Instant,
         tabs: &[TabBarEntry<'_>],
         new_tab_text: SmolStr,
         hovered_button: Option<TabBarHover>,
@@ -257,7 +272,7 @@ impl StartupPresenter {
         command_editor: Option<&commands41::CommandLineView>,
         overlays: &Overlays,
         maximized: bool,
-    ) -> Result<Option<Duration>, softbuffer::SoftBufferError> {
+    ) -> Result<Option<Instant>, softbuffer::SoftBufferError> {
         let size = window.inner_size();
         let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
         let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
@@ -283,14 +298,23 @@ impl StartupPresenter {
         };
         let (mut frame, terminal_suspended, prepared) = self.terminal.prepare_frame(
             tab_id,
-            size,
-            self.font_system.font_generation(),
             snap,
             sticky_prompt_row,
             visible_images,
             self.app_started,
         );
         let snap = &frame.snap;
+        let terminal_deadline = prepared
+            .as_ref()
+            .filter(|_| !snap.synchronized_update_active)
+            .and_then(|prepared| {
+                next_startup_redraw_deadline(
+                    &frame,
+                    self.app_started,
+                    prepared.frame_time,
+                    image_sampled_at,
+                )
+            });
         if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
             !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
                 && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
@@ -327,20 +351,25 @@ impl StartupPresenter {
             buffer.as_mut(),
             pack_rgb(renderer41::paint::terminal_base_background(&frame.snap)),
         );
-        let background_delay = self.background.as_mut().and_then(|background| {
+        let background_deadline = self.background.as_mut().and_then(|background| {
             if let Some(frame) = background.playback.advance() {
                 background.frame = Some(frame);
             }
             if let Some(frame) = &background.frame {
                 paint_cached_background(buffer.as_mut(), width, height, frame, background.dim);
             }
-            background.playback.next_frame_in()
+            let sampled_at = Instant::now();
+            background
+                .playback
+                .next_frame_in()
+                .map(|delay| sampled_at + delay)
         });
         let has_wallpaper = self
             .background
             .as_ref()
             .is_some_and(|bg| bg.frame.is_some());
         let has_background = has_wallpaper || !under_background.is_empty();
+        let tab_sampled_at = Instant::now();
         let tab_tooltip = paint_tab_bar(
             &mut self.font_system,
             &frame.snap,
@@ -353,7 +382,7 @@ impl StartupPresenter {
             tab_bar_h,
             hovered_button,
             maximized,
-            self.app_started.elapsed(),
+            tab_sampled_at.duration_since(self.app_started),
         );
         paint_visible_images(
             buffer.as_mut(),
@@ -540,8 +569,10 @@ impl StartupPresenter {
             &layout,
             image_clip,
         );
-        let bell_delay = self.bell_started.and_then(|started| {
-            let alpha = renderer41::frame_state::bell_flash_alpha(started.elapsed())?;
+        let bell_deadline = self.bell_started.and_then(|started| {
+            let sampled_at = Instant::now();
+            let alpha =
+                renderer41::frame_state::bell_flash_alpha(sampled_at.duration_since(started))?;
             fill_rect_rgba(
                 buffer.as_mut(),
                 width,
@@ -550,7 +581,7 @@ impl StartupPresenter {
                 Srgb::new(255, 255, 255),
                 alpha,
             );
-            Some(Duration::from_millis(16))
+            Some(sampled_at + Duration::from_millis(16))
         });
 
         let chrome_layout = FrameLayout {
@@ -674,18 +705,21 @@ impl StartupPresenter {
             info!("TTFP: {} ms", self.app_started.elapsed().as_millis());
         }
 
-        let started = self.app_started;
-        let spark_delay = tabs
+        let spark_deadline = tabs
             .iter()
             .any(|entry| matches!(entry, TabBarEntry::Tab(tab) if activity_animates(tab.activity)))
-            .then(|| duration_until_next_phase(started.elapsed(), TAB_SPARK_INTERVAL));
-        Ok((!terminal_suspended)
-            .then(|| next_startup_redraw_delay(&frame, started))
-            .flatten()
+            .then(|| {
+                tab_sampled_at
+                    + duration_until_next_phase(
+                        tab_sampled_at.duration_since(self.app_started),
+                        TAB_SPARK_INTERVAL,
+                    )
+            });
+        Ok(terminal_deadline
             .into_iter()
-            .chain(spark_delay)
-            .chain(background_delay)
-            .chain(bell_delay)
+            .chain(spark_deadline)
+            .chain(background_deadline)
+            .chain(bell_deadline)
             .min())
     }
 }
@@ -694,22 +728,16 @@ impl TerminalFrameCache {
     fn prepare_frame(
         &mut self,
         tab: TabId,
-        size: winit::dpi::PhysicalSize<u32>,
-        font_generation: u64,
         mut snap: TermSnapshot,
         sticky_prompt_row: Option<RowSnapshot>,
         mut images: Vec<VisibleImage>,
         started: Instant,
     ) -> (StartupFrame, bool, Option<PresentedTerminal>) {
         let now = Instant::now();
-        let suspended = self.presented.as_ref().filter(|previous| {
-            renderer41::should_suspend_terminal_area(
-                tab,
-                Some(previous.tab),
-                snap.synchronized_update_active,
-                previous.size != size || previous.font_generation != font_generation,
-            )
-        });
+        let suspended = self
+            .presented
+            .as_ref()
+            .filter(|previous| previous.tab == tab && snap.synchronized_update_active);
         let terminal_suspended = suspended.is_some();
         let (frame_time, block_y_offset_rows, prepared) = if let Some(previous) = suspended {
             // Let the status line update without applying the incoming
@@ -739,8 +767,6 @@ impl TerminalFrameCache {
             self.apply_rows(&snap);
             let prepared = PresentedTerminal {
                 tab,
-                size,
-                font_generation,
                 snap: snap.clone(),
                 images: images.clone(),
                 block_y_offset_rows,
@@ -897,12 +923,14 @@ fn cursor_visible_for_frame(
     phase & 1 == 0
 }
 
-fn next_startup_redraw_delay(
+fn next_startup_redraw_deadline(
     frame: &StartupFrame,
     started: Instant,
-) -> Option<Duration> {
+    frame_time: Instant,
+    image_sampled_at: Instant,
+) -> Option<Instant> {
     let mut delay = None;
-    let elapsed = started.elapsed();
+    let elapsed = frame_time.duration_since(started);
     if startup_frame_has_cursor_blink(frame) {
         delay = Some(duration_until_next_phase(elapsed, CURSOR_BLINK_HALF_PERIOD));
     }
@@ -914,15 +942,17 @@ fn next_startup_redraw_delay(
         let rapid_delay = duration_until_next_phase(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
         delay = Some(delay.map_or(rapid_delay, |d| d.min(rapid_delay)));
     }
-    if let Some(image_delay) = frame
-        .visible_images
-        .iter()
-        .filter_map(|image| image.next_frame_in)
-        .min()
-    {
-        delay = Some(delay.map_or(image_delay, |d| d.min(image_delay)));
-    }
     delay
+        .map(|delay| frame_time + delay)
+        .into_iter()
+        .chain(
+            frame
+                .visible_images
+                .iter()
+                .filter_map(|image| image.next_frame_in)
+                .map(|delay| image_sampled_at + delay),
+        )
+        .min()
 }
 
 fn startup_frame_has_cursor_blink(frame: &StartupFrame) -> bool {
@@ -2063,7 +2093,7 @@ mod tests {
             screen_row: 0,
             screen_col: 0,
             clip_cell: None,
-            placeholder_fit: None,
+            cell_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
             display_width: 2,
@@ -2314,6 +2344,129 @@ mod tests {
     }
 
     #[test]
+    fn pinned_prompt_clips_image_paint_and_hit_testing_to_the_rows_below() {
+        let mut term = terminal41::test_support::TestTerm::new(2, 2, 10, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=2,r=2,C=1;/wAA/w==\x1b\\");
+        let mut images: Vec<_> = terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .collect();
+        images[0].name = Some("test image".into());
+        let mut snap = test_snapshot(2, 2, &[0, 1]);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 8.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        for pinned in [true, false] {
+            Arc::make_mut(&mut snap.rows[0]).sticky_prompt = pinned;
+            let clip = layout.terminal_image_clip(&snap, 16.0, 16.0);
+            let mut pixels = [0u32; 16 * 16];
+            paint_visible_images(&mut pixels, 16, 16, &images, &layout, clip);
+            assert_eq!(pixels[0], if pinned { 0 } else { 0xff0000 });
+            assert_eq!(pixels[8 * 16], 0xff0000);
+            let style = renderer41::card::CardStyle::new(term.palette(), layout.cell_h);
+            let hit = |y| {
+                renderer41::overlay::image_tooltip(
+                    &images,
+                    (4.0, y),
+                    &layout,
+                    &style,
+                    (16.0, 16.0),
+                    clip,
+                )
+                .is_some()
+            };
+            assert_eq!(hit(4.0), !pinned);
+            assert!(hit(12.0));
+        }
+    }
+
+    #[test]
+    fn physical_kitty_rows_use_the_same_fitted_pitch_as_placeholders() {
+        let mut term = terminal41::test_support::TestTerm::new(5, 3, 10, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,r=2,C=1;/wAA/w==\x1b\\\x1b[1;2H\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        let images: Vec<_> = terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .collect();
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 50.0 / 3.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        let physical = &images[0];
+        let mut placeholder = physical.clone();
+        placeholder.clip_cell = Some((0, 0));
+        assert_eq!(layout.image_rect(physical), layout.image_rect(&placeholder));
+        assert!((layout.image_rect(physical).3 - 2.0 * layout.cell_h).abs() < 0.001);
+        assert_eq!(layout.image_rect(&images[1]).3, 1.0);
+    }
+
+    #[test]
+    fn software_redraw_deadlines_are_calculated_from_when_the_frame_was_sampled() {
+        let started = Instant::now();
+        let sampled = started + Duration::from_millis(499);
+        let presented = started + Duration::from_millis(501);
+        let mut snap = test_snapshot(4, 3, &[0]);
+        snap.cursor = Some((0, 0));
+        snap.cursor_style.blink = true;
+        let frame = build_startup_frame(snap, Vec::new(), 0, sampled.duration_since(started));
+        assert!(frame.cursor_visible);
+        let deadline = next_startup_redraw_deadline(&frame, started, sampled, sampled).unwrap();
+        assert_eq!(deadline, started + Duration::from_millis(500));
+        assert!(deadline < presented);
+    }
+
+    #[test]
+    fn find_keeps_the_query_suffix_and_caret_visible_when_text_is_wide() {
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        for (cols, query, expected, caret) in [
+            (12, "abcdefg", "Find: cdefg", 11),
+            (12, "abcdef\u{754c}", "Find: def\u{754c}", 11),
+            (12, "abcdef", "Find: bcdef", 11),
+            (5, "abcdef\u{754c}", "ef\u{754c}", 4),
+        ] {
+            let mut snap = test_snapshot(cols, 2, &[0, 1]);
+            snap.search = Some(terminal41::SearchSnapshot {
+                query: query.to_owned(),
+                pending: false,
+                match_count: 1,
+                active_idx: 0,
+            });
+            let overlay =
+                renderer41::overlay::search_bar(&snap, &layout, cols as f32 * layout.cell_w);
+            assert_eq!(overlay.labels[0].cells.concat(), expected);
+            assert_eq!(overlay.rects[1].rect.0, caret as f32 * layout.cell_w);
+        }
+    }
+
+    #[test]
     fn kitty_animation_paints_selected_pixels_and_stops_redraws_after_playback() {
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         term.process(
@@ -2352,7 +2505,10 @@ mod tests {
             let clip = layout.terminal_image_clip(&frame.snap, 1.0, 1.0);
             paint_visible_images(&mut buffer, 1, 1, &frame.visible_images, &layout, clip);
             assert_eq!(buffer[0], expected);
-            assert_eq!(next_startup_redraw_delay(&frame, now).is_some(), animating);
+            assert_eq!(
+                next_startup_redraw_deadline(&frame, now, now, now).is_some(),
+                animating
+            );
         }
     }
 
@@ -2427,20 +2583,16 @@ mod tests {
         snap.total_rows = 5;
         snap.status_line_row = Some(4);
         snap.cursor = Some((0, 0));
-        let size = winit::dpi::PhysicalSize::new(80, 96);
-
-        let (frame, _, _) =
-            cache.prepare_frame(TabId(1), size, 0, snap, None, Vec::new(), Instant::now());
+        let (frame, _, _) = cache.prepare_frame(TabId(1), snap, None, Vec::new(), Instant::now());
 
         assert_eq!(frame.snap.rows.len(), 5);
         assert_eq!(frame.block_y_offset_rows, 3);
     }
 
     #[test]
-    fn sticky_prompt_does_not_bypass_synchronized_output() {
+    fn repainting_during_synchronized_output_keeps_the_committed_text_and_images() {
         let started = Instant::now();
         let tab = TabId(1);
-        let size = winit::dpi::PhysicalSize::new(80, 48);
         let mut cache = TerminalFrameCache::default();
         let mut snap = test_snapshot(10, 2, &[0, 1, 2]);
         snap.total_rows = 3;
@@ -2461,7 +2613,7 @@ mod tests {
             screen_row: 1,
             screen_col: 0,
             clip_cell: None,
-            placeholder_fit: None,
+            cell_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
             display_width: 1,
@@ -2472,8 +2624,6 @@ mod tests {
         };
         let (first, suspended, prepared) = cache.prepare_frame(
             tab,
-            size,
-            0,
             snap.clone(),
             Some(sticky.clone()),
             vec![image],
@@ -2494,15 +2644,10 @@ mod tests {
         row.generation += 1;
         row.cells[0] = SmolStr::new_inline("S");
         sticky.cells[0] = SmolStr::new_inline("Q");
-        let (frozen, suspended, prepared) = cache.prepare_frame(
-            tab,
-            size,
-            0,
-            snap.clone(),
-            Some(sticky.clone()),
-            Vec::new(),
-            started,
-        );
+        cache.rows.clear();
+        cache.row_generations.clear();
+        let (frozen, suspended, prepared) =
+            cache.prepare_frame(tab, snap.clone(), Some(sticky.clone()), Vec::new(), started);
         assert!(suspended);
         assert!(!frozen.snap.screen_reverse);
         assert_eq!(frozen.snap.rows[0].cells[0], "P");
@@ -2514,7 +2659,7 @@ mod tests {
 
         snap.synchronized_update_active = false;
         let (resumed, suspended, _) =
-            cache.prepare_frame(tab, size, 0, snap, Some(sticky), Vec::new(), started);
+            cache.prepare_frame(tab, snap, Some(sticky), Vec::new(), started);
         assert!(!suspended);
         assert!(resumed.snap.screen_reverse);
         assert_eq!(resumed.snap.rows[0].cells[0], "Q");

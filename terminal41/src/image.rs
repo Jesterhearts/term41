@@ -554,7 +554,7 @@ pub struct VisibleImage {
     /// cell, given as (screen row, screen column).
     pub clip_cell: Option<(u32, u32)>,
     /// Cell bounds and offsets to fit again at the renderer's actual row pitch.
-    pub placeholder_fit: Option<PlaceholderFit>,
+    pub cell_fit: Option<ImageCellFit>,
     /// Pixel offset from the placement cell.
     pub cell_x_offset: u32,
     /// Pixel offset from the placement cell.
@@ -574,7 +574,7 @@ pub struct VisibleImage {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct PlaceholderFit {
+pub struct ImageCellFit {
     pub columns: u32,
     pub rows: u32,
     pub x_offset: u32,
@@ -713,6 +713,7 @@ pub(crate) fn advance_cursor_after_inline_image(
     }
 
     let rows = rows.min(MAX_PLACEMENT_CELLS);
+    let reading_position = screen::reading_position(screen, viewport);
     let bottom = viewport.rows - 1;
     let move_down = rows.min(bottom.saturating_sub(screen.cursor.row));
     if move_down != 0 {
@@ -738,6 +739,7 @@ pub(crate) fn advance_cursor_after_inline_image(
         }
     }
     screen.cursor.col = 0;
+    screen::restore_reading_position(screen, viewport, reading_position);
 }
 
 /// Translate images whose top row lies within `[abs_top, abs_bottom]` by

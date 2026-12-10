@@ -175,6 +175,7 @@ mod tests {
             window_sync_epoch: 0,
             terminal_thread,
             route: Arc::new(crate::session::SessionRoute {
+                presented: Mutex::default(),
                 view: Mutex::new(crate::session::SessionView {
                     renderer: Arc::new(OnceLock::new()),
                     startup_redraw: None,

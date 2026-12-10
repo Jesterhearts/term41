@@ -499,7 +499,16 @@ fn append_visible_physical_images(
             screen_row: (rendered_row - viewport_top as i64) as i32,
             screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             clip_cell: None,
-            placeholder_fit: None,
+            cell_fit: img.kitty_geometry.and_then(|geometry| {
+                let (columns, rows) = geometry.cell_span;
+                let (x_offset, y_offset) = geometry.offsets;
+                (columns != 0 || rows != 0).then_some(crate::image::ImageCellFit {
+                    columns,
+                    rows,
+                    x_offset,
+                    y_offset,
+                })
+            }),
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
             display_width: img.display_width,
@@ -867,7 +876,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                     screen_row: screen_row - cell.row as i32,
                     screen_col: col as i32 - cell.col as i32,
                     clip_cell: Some((screen_row as u32, col as u32)),
-                    placeholder_fit: Some(crate::image::PlaceholderFit {
+                    cell_fit: Some(crate::image::ImageCellFit {
                         columns: placement.columns,
                         rows: placement.rows,
                         x_offset: placement.cell_x_offset,
@@ -1295,7 +1304,7 @@ mod tests {
             screen_row,
             screen_col: screen_col as i32,
             clip_cell: None,
-            placeholder_fit: None,
+            cell_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
             display_width: 1,

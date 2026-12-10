@@ -71,6 +71,7 @@ pub fn suspended_terminal_snapshot(
     incoming: &TermSnapshot,
 ) -> TermSnapshot {
     let mut snap = presented.clone();
+    snap.synchronized_update_active = incoming.synchronized_update_active;
     if presented.viewport_cols == incoming.viewport_cols
         && let Some(status) = presented.status_line_row
         && incoming.status_line_row == Some(status)

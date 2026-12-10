@@ -274,6 +274,19 @@ impl WindowHost {
                     window.request_redraw();
                 }
             }
+            WindowMessage::PreparedSoftwareBackground {
+                path,
+                opacity,
+                playback,
+                first,
+            } => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter.set_prepared_background(path, opacity, playback, first);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowMessage::SoftwareBell => {
                 if let Some(presenter) = &mut self.startup.presenter {
                     presenter.notify_bell();

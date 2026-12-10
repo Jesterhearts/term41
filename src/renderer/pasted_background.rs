@@ -144,12 +144,15 @@ impl WallpaperPaste {
         &self.destination
     }
 
-    pub(super) fn save(self) -> std::io::Result<Option<PathBuf>> {
+    pub(super) fn save(
+        self,
+        playback: &BackgroundPlayback,
+    ) -> std::io::Result<Option<PathBuf>> {
         let generation = PASTE_FILES.lock();
         if *generation != self.generation {
             return Ok(None);
         }
-        std::fs::rename(&self.staging, &self.destination)?;
+        playback.rename_source(&self.staging, &self.destination)?;
         if let Err(error) = remove_pasted_backgrounds_except(Some(&self.destination)) {
             tracing::warn!("could not remove an older pasted wallpaper: {error}");
         }
