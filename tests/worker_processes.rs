@@ -196,6 +196,92 @@ fn lua_supervisor_reports_worker_exit_without_a_final_message() {
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }
 
+#[test]
+fn lua_worker_runs_the_discovered_source_even_if_the_file_changes() {
+    let dir = WorkerDir::new();
+    let script = dir.0.join("changed.lua");
+    let source = "require('terminal').set_current_tab_title('discovered')".to_owned();
+    fs::write(&script, "error('different source')").unwrap();
+    let (send, updates) = mpsc::channel();
+    send.send(scripting::ScriptInput::default()).unwrap();
+    let send = RefCell::new(Some(send));
+    scripting::worker::supervise(
+        Path::new(TERM41),
+        &script,
+        source,
+        ScriptPermissions::default(),
+        &updates,
+        &|output| {
+            assert_eq!(output.title.as_deref(), Some("discovered"));
+            send.borrow_mut().take();
+        },
+        &|| {},
+    )
+    .unwrap();
+    assert!(send.into_inner().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disconnected_lua_owner_stops_a_blocked_shell_command() {
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+
+    let dir = WorkerDir::new();
+    let pid_file = dir.0.join("command.pid");
+    let source = format!(
+        "os.execute([=[sleep 30 & echo $! > '{}'; wait]=])",
+        pid_file.display()
+    );
+    let mut worker = Command::new(TERM41)
+        .arg("--internal-lua-worker")
+        .arg(dir.0.join("inline.lua"))
+        .arg("2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    input
+        .write_all(&(source.len() as u32).to_le_bytes())
+        .unwrap();
+    input.write_all(source.as_bytes()).unwrap();
+    serde_json::to_writer(&mut input, &scripting::ScriptInput::default()).unwrap();
+    input.write_all(b"\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let shell = loop {
+        if let Some(pid) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break Some(pid);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let disconnected = loop {
+        if worker.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            let _ = rustix::process::kill_process_group(
+                rustix::process::Pid::from_child(&worker),
+                rustix::process::Signal::KILL,
+            );
+            worker.wait().unwrap();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(disconnected, "worker did not stop after owner disconnect");
+    assert_shell_stopped(shell.expect("shell command did not start"));
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn lua_timeout_terminates_the_workers_running_shell_command() {

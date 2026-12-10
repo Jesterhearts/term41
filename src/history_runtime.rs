@@ -181,6 +181,54 @@ fn global_retention_limit(max_entries_per_cwd: usize) -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn queued_history_keeps_the_directory_selected_at_submission() {
+        let root = tempfile::tempdir().unwrap();
+        let before = root.path().join("before");
+        let after = root.path().join("after");
+        let link = root.path().join("current");
+        std::fs::create_dir(&before).unwrap();
+        std::fs::create_dir(&after).unwrap();
+        std::os::unix::fs::symlink(&before, &link).unwrap();
+
+        let mut writer = spawn_history_writer(root.path().join("history.sqlite3")).unwrap();
+        let (unblock, blocked) = mpsc::channel();
+        assert!(writer.submit(move |_| {
+            let _ = blocked.recv();
+        }));
+        writer.enqueue(store_request(
+            "cargo doc".into(),
+            link.clone(),
+            &CommandEditorConfig::default(),
+        ));
+        let next = root.path().join("next");
+        std::os::unix::fs::symlink(&after, &next).unwrap();
+        std::fs::rename(next, link).unwrap();
+        unblock.send(()).unwrap();
+
+        let (send, receive) = mpsc::channel();
+        assert!(writer.submit(move |store| {
+            let store = store.unwrap();
+            let recent = |cwd| {
+                history41::recent_commands(
+                    store,
+                    history41::HistoryQuery {
+                        cwd,
+                        limit: 10,
+                        include_global_fallback: false,
+                    },
+                )
+                .unwrap()
+            };
+            send.send((recent(before), recent(after))).unwrap();
+        }));
+        let (before, after) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].command, "cargo doc");
+        assert!(after.is_empty());
+    }
+
     #[test]
     fn global_retention_scales_from_per_directory_limit() {
         assert_eq!(global_retention_limit(0), 20);

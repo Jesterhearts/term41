@@ -1127,6 +1127,8 @@ terminal.set_status_text(terminal.current_cwd())
         let (kept, kept_mailbox) = script("kept");
         let (removed, removed_mailbox) = script("removed");
         let (changed, changed_mailbox) = script("changed");
+        let (stopped, stopped_mailbox) = script("stopped");
+        stopped.live.store(false, Ordering::Release);
         let (ready, files) = mpsc::channel();
         ready
             .send(vec![
@@ -1140,10 +1142,15 @@ terminal.set_status_text(terminal.current_cwd())
                     source: Some("return false".to_owned()),
                     permissions: changed.permissions,
                 },
+                ScriptSource {
+                    file: stopped.script.clone(),
+                    source: stopped.source.clone(),
+                    permissions: stopped.permissions,
+                },
             ])
             .unwrap();
         let mut runtime = ScriptRuntime {
-            scripts: vec![kept, removed, changed],
+            scripts: vec![kept, removed, changed, stopped],
             pending: Some(PendingScripts {
                 files,
                 render_thread: Arc::default(),
@@ -1165,7 +1172,11 @@ terminal.set_status_text(terminal.current_cwd())
             changed_mailbox.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
-        assert_eq!(runtime.scripts.len(), 2);
+        assert!(matches!(
+            stopped_mailbox.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert_eq!(runtime.scripts.len(), 3);
         assert_eq!(runtime.scripts[1].source.as_deref(), Some("return false"));
 
         runtime.update(input);
