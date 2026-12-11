@@ -13,6 +13,7 @@ use crate::image::PlacedImage;
 use crate::image::clear_anchored_cells;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Grid;
+use crate::screen::row::CellSpace;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_rect(
@@ -44,7 +45,7 @@ pub(crate) fn fill_rect(
         row.may_have_kitty_placeholder |= ch.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
         for c in left..right_excl {
             row.cells[c] = ch.clone();
-            row.printed_spaces[c] = ch == " ";
+            row.spaces[c] = CellSpace::from_printed_space(ch == " ");
             row.fg[c] = fg;
             row.fg_index[c] = fg_index;
             row.bg[c] = bg;
@@ -151,6 +152,11 @@ pub(crate) fn copy_rect(
             let count = (src_right_excl - src_left).min(dst_cols.saturating_sub(dst_left));
             let end = (src_left + count).min(source.cells.len());
             let mut snap = source.snap_range(src_left, end);
+            for space in &mut snap.spaces {
+                if *space == CellSpace::ResizePadding {
+                    *space = CellSpace::Ordinary;
+                }
+            }
             // DECCRA copies a row slice, which cannot reproduce a block
             // spanning several rows or only partly inside the rectangle.
             for slice in &source.sized_text {
@@ -167,7 +173,7 @@ pub(crate) fn copy_rect(
                 } else {
                     let blank = start - src_left..end - src_left;
                     snap.cells[blank.clone()].fill_with(crate::screen::row::blank_cell);
-                    snap.printed_spaces[blank].fill(false);
+                    snap.spaces[blank].fill(CellSpace::Ordinary);
                 }
             }
             for cut in [src_left, end] {
@@ -227,7 +233,7 @@ pub(crate) fn copy_rect(
                 let blank = dst_left + columns.start.min(count)..dst_left + columns.end.min(count);
                 let row = &mut grid.rows[abs];
                 row.cells[blank.clone()].fill_with(crate::screen::row::blank_cell);
-                row.printed_spaces[blank].fill(false);
+                row.spaces[blank].fill(CellSpace::Ordinary);
             }
         }
     }

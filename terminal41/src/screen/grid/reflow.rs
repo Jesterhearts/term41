@@ -296,7 +296,7 @@ fn shrink(
                 let first_slice = line.sized_text.partition_point(|slice| slice.col < split);
                 let mut overflow = Row {
                     cells,
-                    printed_spaces: line.printed_spaces.split_off(split),
+                    spaces: line.spaces.split_off(split),
                     fg: line.fg.split_off(split),
                     fg_index: line.fg_index.split_off(split),
                     bg: line.bg.split_off(split),

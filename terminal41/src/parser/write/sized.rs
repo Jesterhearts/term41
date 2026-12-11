@@ -248,7 +248,7 @@ impl SizedWriter<'_> {
                     clear_overlapping_cells(row, columns.start, columns.end, style);
                 }
                 row.cells[columns.clone()].fill_with(blank_cell);
-                row.printed_spaces[columns.clone()].fill(false);
+                row.spaces[columns.clone()].fill(crate::screen::row::CellSpace::Ordinary);
                 fill_row_style(row, col, width, style);
             }
             row.insert_text_slice(TextSlice {

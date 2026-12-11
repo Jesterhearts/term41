@@ -960,7 +960,6 @@ fn grid_content_rows_len(grid: &Grid) -> usize {
 fn row_has_pty_backed_content(row: &Row) -> bool {
     !row.sized_text.is_empty()
         || row.cells.iter().any(|cell| cell != " ")
-        || row.has_wide_cells
         || row.exit_status.is_some()
         || row.links.iter().any(Option::is_some)
 }
@@ -968,7 +967,6 @@ fn row_has_pty_backed_content(row: &Row) -> bool {
 fn row_has_visible_content(row: &Row) -> bool {
     !row.sized_text.is_empty()
         || row.cells.iter().any(|cell| cell != " ")
-        || row.has_wide_cells
         || row.prompt_start
         || row.output_start
         || row.exit_status.is_some()
@@ -1895,11 +1893,14 @@ mod integration_tests {
     fn a_sized_text_continuation_replaces_previously_printed_spaces() {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b[2;1Habc ");
-        assert!(term.visible_row(1).printed_spaces[3]);
+        assert_eq!(
+            term.visible_row(1).spaces[3],
+            super::row::CellSpace::Printed
+        );
         term.process(b"\x1b[1;4H\x1b]66;s=2:w=2;AB\x07");
         let row = term.visible_row(1);
         assert!(row.sized_text_at(3).is_some());
-        assert!(!row.printed_spaces[3]);
+        assert_ne!(row.spaces[3], super::row::CellSpace::Printed);
     }
 
     #[test]
@@ -2063,6 +2064,27 @@ mod integration_tests {
         term.resize(4, 4);
         term.process(b"B");
         assert_eq!(term.visible_row(0).cells(), &["A", "\u{754c}", "", "B"]);
+    }
+
+    #[test]
+    fn resizing_with_erase_color_keeps_visible_lines_and_full_scrollback() {
+        for scrollback in [0, 1] {
+            let mut term = TestTerm::new(4, 2, scrollback, 16, 8);
+            if scrollback != 0 {
+                term.process(b"log\r\n");
+            }
+            term.process(b"old\r\nnow\x1b[41m");
+            term.resize(8, 2);
+            assert_ne!(term.visible_row(0).bg[3], term.visible_row(0).bg[4]);
+            term.process(b"\x1b[0m");
+            term.resize(4, 2);
+
+            assert_eq!(visible_row_text(&term, 0), "old ");
+            assert_eq!(visible_row_text(&term, 1), "now ");
+            if scrollback != 0 {
+                assert_eq!(term.active.grid.rows[0].cells(), &["l", "o", "g", " "]);
+            }
+        }
     }
 
     #[test]

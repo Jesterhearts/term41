@@ -55,6 +55,23 @@ impl LineAttr {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CellSpace {
+    Ordinary,
+    Printed,
+    ResizePadding,
+}
+
+impl CellSpace {
+    pub(crate) fn from_printed_space(printed: bool) -> Self {
+        if printed {
+            Self::Printed
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
 /// A terminal row stored as struct-of-arrays for cache-friendly access.
 /// Each cell holds a grapheme cluster or the text anchored by an explicit
 /// OSC 66 block. Combining marks are stored alongside their base character.
@@ -62,8 +79,9 @@ impl LineAttr {
 pub struct Row {
     /// Grapheme cluster stored in each cell.
     pub(crate) cells: Vec<SmolStr>,
-    /// Spaces written by the application, as distinct from unused cells.
-    pub(crate) printed_spaces: Vec<bool>,
+    /// Printed spaces anchor text; resize padding may be painted but must not
+    /// reflow.
+    pub(crate) spaces: Vec<CellSpace>,
     /// Per-cell foreground colors.
     pub(crate) fg: Vec<Srgb<u8>>,
     /// Color source for each foreground.
@@ -245,7 +263,7 @@ impl Row {
         let n = cols as usize;
         Self {
             cells: vec![blank_cell(); n],
-            printed_spaces: vec![false; n],
+            spaces: vec![CellSpace::Ordinary; n],
             fg: vec![fg; n],
             fg_index: vec![fg_source; n],
             bg: vec![bg; n],
@@ -295,10 +313,11 @@ impl Row {
             | CellAttrs::UNDERLINE_MASK
             | CellAttrs::STRIKETHROUGH
             | CellAttrs::OVERLINE;
-        self.bg_index
-            .iter()
-            .any(|&source| source != ColorSource::Default)
-            || self.attrs.iter().any(|attrs| attrs.intersects(decoration))
+        self.spaces.iter().enumerate().any(|(col, &space)| {
+            space != CellSpace::ResizePadding
+                && (self.bg_index[col] != ColorSource::Default
+                    || self.attrs[col].intersects(decoration))
+        })
     }
 
     pub(crate) fn reflow_len(&self) -> usize {
@@ -322,18 +341,19 @@ impl Row {
         &self,
         content: usize,
     ) -> usize {
-        let printed = self.printed_spaces[content..]
+        let printed = self.spaces[content..]
             .iter()
-            .rposition(|&printed| printed)
+            .rposition(|&space| space == CellSpace::Printed)
             .map_or(content, |col| content + col + 1);
         (printed..self.cells.len())
             .rev()
             .find(|&col| {
-                self.fg_index[col] != ColorSource::Default
-                    || self.bg_index[col] != ColorSource::Default
-                    || !self.attrs[col].is_empty()
-                    || self.underline_color[col].is_some()
-                    || self.links[col].is_some()
+                self.spaces[col] != CellSpace::ResizePadding
+                    && (self.fg_index[col] != ColorSource::Default
+                        || self.bg_index[col] != ColorSource::Default
+                        || !self.attrs[col].is_empty()
+                        || self.underline_color[col].is_some()
+                        || self.links[col].is_some())
             })
             .map_or(printed, |col| col + 1)
     }
@@ -343,9 +363,9 @@ impl Row {
         if self.wrapped {
             return content;
         }
-        self.printed_spaces[content..]
+        self.spaces[content..]
             .iter()
-            .rposition(|&printed| printed)
+            .rposition(|&space| space == CellSpace::Printed)
             .map_or(content, |col| content + col + 1)
     }
 
@@ -362,7 +382,7 @@ impl Row {
                 .clone()
                 .rev()
                 .find(|&col| {
-                    self.printed_spaces[col]
+                    self.spaces[col] == CellSpace::Printed
                         || (self.cells[col] != " " && !self.cells[col].is_empty())
                 })
                 .map_or(columns.start, |col| col + 1);
@@ -420,7 +440,7 @@ impl Row {
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.resize(new_len, blank_cell());
-        self.printed_spaces.resize(new_len, false);
+        self.spaces.resize(new_len, CellSpace::ResizePadding);
         self.fg.resize(new_len, fg);
         self.fg_index.resize(new_len, fg_source);
         self.bg.resize(new_len, bg);
@@ -454,7 +474,7 @@ impl Row {
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.truncate(new_len);
-        self.printed_spaces.truncate(new_len);
+        self.spaces.truncate(new_len);
         self.fg.truncate(new_len);
         self.fg_index.truncate(new_len);
         self.bg.truncate(new_len);
@@ -483,6 +503,7 @@ impl Row {
         self.sized_text.clear();
         self.wrap_end = None;
         self.clear_expanded_range(0..self.cells.len(), fg, fg_source, bg, bg_source);
+        self.has_wide_cells = false;
         self.may_have_kitty_placeholder = false;
         // A full-row wipe drops the row's semantic (OSC 133) marks. Partial
         // clears via `clear_range` leave them alone, so apps that use SGR to
@@ -569,7 +590,7 @@ impl Row {
             self.clipped_wide = false;
         }
         self.cells[range.clone()].fill(blank_cell());
-        self.printed_spaces[range.clone()].fill(false);
+        self.spaces[range.clone()].fill(CellSpace::Ordinary);
         self.fg[range.clone()].fill(fg);
         self.fg_index[range.clone()].fill(fg_source);
         self.bg[range.clone()].fill(bg);
@@ -598,7 +619,7 @@ impl Row {
                     self.clipped_wide = false;
                 }
                 self.cells[i] = blank_cell();
-                self.printed_spaces[i] = false;
+                self.spaces[i] = CellSpace::Ordinary;
                 self.fg[i] = fg;
                 self.fg_index[i] = fg_source;
                 self.bg[i] = bg;
@@ -705,7 +726,7 @@ impl Row {
             }
         }
         self.fg.copy_within(src.clone(), dest);
-        self.printed_spaces.copy_within(src.clone(), dest);
+        self.spaces.copy_within(src.clone(), dest);
         self.fg_index.copy_within(src.clone(), dest);
         self.bg.copy_within(src.clone(), dest);
         self.bg_index.copy_within(src.clone(), dest);
@@ -729,7 +750,7 @@ impl Row {
             self.clipped_wide = self.cells.len() == 1 && src.start == 0 && other.clipped_wide;
         }
         self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
-        self.printed_spaces[dest.clone()].copy_from_slice(&other.printed_spaces[src.clone()]);
+        self.spaces[dest.clone()].copy_from_slice(&other.spaces[src.clone()]);
         self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
         self.fg_index[dest.clone()].copy_from_slice(&other.fg_index[src.clone()]);
         self.bg[dest.clone()].copy_from_slice(&other.bg[src.clone()]);
@@ -764,7 +785,7 @@ impl Row {
 
         Self {
             cells: self.cells[left..right_excl].to_vec(),
-            printed_spaces: self.printed_spaces[left..right_excl].to_vec(),
+            spaces: self.spaces[left..right_excl].to_vec(),
             fg: self.fg[left..right_excl].to_vec(),
             fg_index: self.fg_index[left..right_excl].to_vec(),
             bg: self.bg[left..right_excl].to_vec(),
@@ -806,8 +827,7 @@ impl Row {
             self.clipped_wide = self.len() == 1 && snap.clipped_wide;
         }
         self.cells[dst_start..dst_start + copy_len].clone_from_slice(&snap.cells[..copy_len]);
-        self.printed_spaces[dst_start..dst_start + copy_len]
-            .copy_from_slice(&snap.printed_spaces[..copy_len]);
+        self.spaces[dst_start..dst_start + copy_len].copy_from_slice(&snap.spaces[..copy_len]);
         self.fg[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg[..copy_len]);
         self.fg_index[dst_start..dst_start + copy_len].copy_from_slice(&snap.fg_index[..copy_len]);
         self.bg[dst_start..dst_start + copy_len].copy_from_slice(&snap.bg[..copy_len]);
@@ -845,6 +865,7 @@ impl Row {
         col: usize,
         sgr_params: &[u16],
     ) {
+        let previous = self.attrs[col];
         for &p in sgr_params {
             match p {
                 0 => {
@@ -860,6 +881,9 @@ impl Row {
                 27 => self.attrs[col].remove(CellAttrs::REVERSE),
                 _ => {}
             }
+        }
+        if self.attrs[col] != previous && self.spaces[col] == CellSpace::ResizePadding {
+            self.spaces[col] = CellSpace::Ordinary;
         }
     }
 
@@ -903,6 +927,9 @@ impl Row {
         }
         if flags.is_empty() && !toggle_ul {
             return;
+        }
+        if self.spaces[col] == CellSpace::ResizePadding {
+            self.spaces[col] = CellSpace::Ordinary;
         }
         self.attrs[col] ^= flags;
         if toggle_ul {

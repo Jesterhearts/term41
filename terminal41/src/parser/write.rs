@@ -896,8 +896,8 @@ fn write_ascii_chunk(
     for (cell, &b) in row.cells[col..col + chunk.len()].iter_mut().zip(chunk) {
         *cell = ascii_cell(b);
     }
-    for (printed, &byte) in row.printed_spaces[col..end].iter_mut().zip(chunk) {
-        *printed = byte == b' ';
+    for (space, &byte) in row.spaces[col..end].iter_mut().zip(chunk) {
+        *space = crate::screen::row::CellSpace::from_printed_space(byte == b' ');
     }
     fill_row_style(row, col, chunk.len(), style);
 }
@@ -998,8 +998,8 @@ fn write_styled_glyph(
         clear_overlapping_cells(row, col, col + width, style);
     }
     row.cells[col] = s.clone();
-    row.printed_spaces[col..col + width].fill(false);
-    row.printed_spaces[col] = s == " ";
+    row.spaces[col..col + width].fill(crate::screen::row::CellSpace::Ordinary);
+    row.spaces[col] = crate::screen::row::CellSpace::from_printed_space(s == " ");
     row.may_have_kitty_placeholder |= s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
     if width > 1 {
         row.cells[col + 1..col + width].fill(continuation_cell());
