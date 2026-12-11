@@ -84,6 +84,13 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
     let abs_bottom = first_visible + bottom as usize;
     let n = (n as usize).min(bottom as usize + 1);
     let insert_at = abs_bottom + 1;
+    if insert_at < grid.rows.len() {
+        let absolute_row = grid.total_popped + insert_at;
+        grid.first_shifted_row = Some(
+            grid.first_shifted_row
+                .map_or(absolute_row, |old| old.min(absolute_row)),
+        );
+    }
     sized::erase_split_at(grid, insert_at);
     for _ in 0..n {
         grid.rows.insert(

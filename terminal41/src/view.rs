@@ -179,7 +179,19 @@ impl crate::Terminal {
     }
 
     pub(crate) fn validate_retained_selection(&mut self) {
+        let shifted = self.active.grid.first_shifted_row.take();
         if self.selection.as_ref().is_some_and(|selection| {
+            if let Some(shifted) = shifted {
+                let row = if selection.rendered {
+                    screen::active_block_document_base(&self.active)
+                        .saturating_add(shifted.saturating_sub(self.active.grid.total_popped) as u64)
+                } else {
+                    shifted as u64
+                };
+                if selection.ordered().1.row >= row {
+                    return true;
+                }
+            }
             [selection.anchor, selection.head, selection.origin]
                 .iter()
                 .any(|point| {

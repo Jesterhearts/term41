@@ -292,6 +292,7 @@ impl Screen {
                 total_popped: 0,
                 sized_text_changed: false,
                 combined_predecessor_row: None,
+                first_shifted_row: None,
                 default_fg: fg,
                 default_fg_source: ColorSource::Default,
                 default_bg: bg,
@@ -502,6 +503,7 @@ pub(super) fn start_command_block(
         total_popped: 0,
         sized_text_changed: false,
         combined_predecessor_row: None,
+        first_shifted_row: None,
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
@@ -3048,9 +3050,18 @@ mod integration_tests {
     fn primary_top_origin_partial_scroll_region_preserves_ejected_line_in_scrollback() {
         let mut term = TestTerm::new(5, 4, 100, 16, 8);
         term.process(b"\x1b[1;1HAAAAA\x1b[2;1HBBBBB\x1b[3;1HCCCCC\x1b[4;1HDDDDD");
+        let start =
+            start_selection(&term.active, &term.viewport, 0, 3, SelectionMode::Char).unwrap();
+        let selection = extend_selection(&start, &term.active, &term.viewport, 4, 3);
+        assert_eq!(
+            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            Some("DDDDD"),
+        );
+        term.set_selection(selection);
 
         term.process(b"\x1b[1;3r\x1b[3;1H\n");
 
+        assert!(term.selection().is_none());
         assert_eq!(term.active.grid.scrollback_len(&term.viewport), 1);
         assert_eq!(grid_row_text(&term, 0), "AAAAA");
         assert_eq!(visible_row_text(&term, 0), "BBBBB");
