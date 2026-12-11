@@ -2110,7 +2110,8 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=11,m=1;/wAA\x1b\\");
         term.process(b"\x1b_Gm=0;/w==\x18");
-        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=12;AP8A/w==\x1b\\");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=12,m=1;AP8A\x1b\\");
+        term.process(b"\x1b_Gm=0;/w==\x1b\\");
         assert!(term.kitty_images().get(11).is_none());
         assert_eq!(
             term.kitty_images().get(12).unwrap().frames[0].pixels,
@@ -2597,6 +2598,12 @@ mod tests {
         term.process(b"\x1b]1337;FilePart=x\x07\x1b]1337;FileEnd\x07");
         term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
         term.process(b"\x1b]1337;FilePart=Yg==\x18\x1b]1337;FileEnd\x07");
+        assert!(term.effects.iterm_downloads.is_empty());
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=Y\x07");
+        term.process(b"\x1b]1337;FilePart=w==\x07\x1b]1337;FileEnd\x07");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        assert_eq!(term.effects.iterm_downloads.pop().unwrap().bytes, b"c");
+
         term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
         term.process(b"\x1bc\x1b]1337;FileEnd\x07");
         assert!(term.effects.iterm_downloads.is_empty());
