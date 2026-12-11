@@ -67,7 +67,7 @@ impl LaunchDirectorySource {
             .working_directory()
             .filter(|dir| dir.is_dir())
             .or_else(|| self.reported.as_ref().filter(|dir| dir.is_dir()).cloned())
-            .or_else(|| self.initial.clone())
+            .or_else(|| self.initial.as_ref().filter(|dir| dir.is_dir()).cloned())
             .or_else(|| self.home.as_ref().filter(|dir| dir.is_dir()).cloned())
     }
 

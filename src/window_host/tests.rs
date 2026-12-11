@@ -584,6 +584,130 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
 
 #[cfg(unix)]
 #[test]
+fn outside_middle_press_dismisses_tab_menu_before_reporting_both_clicks() {
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let id = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    let (endpoint, _pty, mut reader) =
+        test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+    {
+        let mut state = host.render.input_state.lock();
+        state.tab_order = vec![id];
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_context_menu = Some(crate::renderer::TabContextMenu {
+            tab_id: id,
+            x: 32.0,
+            hovered_item: None,
+        });
+    }
+    host.mouse.pos = (16.0, 32.0);
+    handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+    assert!(host.render.input_state.lock().tab_context_menu.is_none());
+    handle_mouse_input(&mut host, false, MouseButton::Middle, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    host.input
+        .endpoints
+        .get_mut(&id)
+        .unwrap()
+        .writer
+        .write(b"!")
+        .unwrap();
+    assert_eq!(
+        read_pty_until(&mut reader, b"!", timeout),
+        b"\x1b[<1;3;1M\x1b[<1;3;1m\x1b[<0;3;1M\x1b[<0;3;1m!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let initial = root.path().join("project");
+    let home = root.path().join("home");
+    std::fs::create_dir(&initial).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let (pty, _writer, mut reader) = pty_pipe41::Pty::spawn(
+        TabId(1),
+        80,
+        24,
+        8,
+        16,
+        None,
+        Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "pwd -P; exec cat".into(),
+        ]),
+        None,
+        false,
+        Some(initial.clone()),
+        std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
+        |_, _| {},
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let initial_output = format!("{}\r\n", initial.canonicalize().unwrap().display());
+    assert_eq!(
+        read_pty_until(&mut reader, initial_output.as_bytes(), timeout),
+        initial_output.as_bytes(),
+    );
+    std::fs::remove_dir(&initial).unwrap();
+    let mut source = crate::session::LaunchDirectorySource {
+        foreground: pty.foreground(),
+        reported: Some(initial.clone()),
+        initial: Some(initial.clone()),
+        home: Some(home.clone()),
+        argument: Some(initial.to_str().unwrap().to_owned()),
+    };
+    let prepare = |source| {
+        crate::session::SessionLaunch {
+            directory_source: Some(source),
+            ..Default::default()
+        }
+        .prepare()
+    };
+    assert_eq!(
+        prepare(source.clone()).err().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    source.argument = None;
+    let launch = prepare(source).unwrap();
+    assert_eq!(launch.cwd.as_deref(), Some(home.as_path()));
+    let (_child, _writer, mut reader) = pty_pipe41::Pty::spawn(
+        TabId(2),
+        80,
+        24,
+        8,
+        16,
+        None,
+        Some(vec!["/bin/sh".into(), "-c".into(), "pwd -P".into()]),
+        None,
+        false,
+        launch.cwd,
+        std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
+        |_, _| {},
+    )
+    .unwrap();
+    let expected = format!("{}\r\n", home.canonicalize().unwrap().display());
+    assert_eq!(
+        read_pty_until(&mut reader, expected.as_bytes(), timeout),
+        expected.as_bytes()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn recording_confirmation_cannot_start_on_the_replacement_tab() {
     let (mut host, _) = headless_host();
     let original = TabId(1);

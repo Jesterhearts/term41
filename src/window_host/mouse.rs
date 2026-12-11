@@ -767,12 +767,8 @@ fn handle_popup_mouse_input(
             host.mouse.pos.0,
             host.mouse.pos.1,
         );
-        if button != MouseButton::Left {
-            return if item.is_some() {
-                MouseHandling::Handled
-            } else {
-                MouseHandling::Unhandled
-            };
+        if button != MouseButton::Left && item.is_some() {
+            return MouseHandling::Handled;
         }
         if let Some((action, tab_id, _)) = item {
             execute_tab_menu_action(host, action, tab_id);
@@ -784,7 +780,9 @@ fn handle_popup_mouse_input(
             &host.startup,
             host.window.as_ref(),
         );
-        return MouseHandling::Handled;
+        if button == MouseButton::Left {
+            return MouseHandling::Handled;
+        }
     }
 
     if pressed
