@@ -322,6 +322,42 @@ fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
     }
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn canceling_window_close_allows_recording_again_after_late_preparation() {
+    use terminal41::test_support::TestTerm;
+    use winit::keyboard::Key;
+    use winit::keyboard::NamedKey;
+
+    let (mut host, _) = super::tests::headless_host();
+    let dir = tempfile::tempdir().unwrap();
+    let active = TabId(1);
+    let pending = TabId(2);
+    let spawn = |id| super::tests::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    let (active_endpoint, _active_pty, _active_reader) = spawn(active);
+    let (pending_endpoint, _pending_pty, _pending_reader) = spawn(pending);
+    host.input.endpoints.insert(active, active_endpoint);
+    host.input.endpoints.insert(pending, pending_endpoint);
+    for endpoint in host.input.endpoints.values_mut() {
+        endpoint.recording_start = RecordingStart::Preparing;
+    }
+    let prepared = |name| PreparedRecording::with_test_writer(dir.path().join(name), Vec::new());
+    finish_recording_start(&mut host, active, prepared("active.rec"));
+    finalize_recordings_before_close(&mut host, vec![active, pending], vec![active, pending]);
+    assert!(super::input::handle_recording_popup_key(
+        &mut host,
+        &Key::Named(NamedKey::Escape)
+    ));
+
+    finish_recording_start(&mut host, pending, prepared("canceled.rec"));
+    let endpoint = host.input.endpoints.get_mut(&pending).unwrap();
+    assert!(endpoint.recording_start == RecordingStart::Idle);
+    assert!(!endpoint.recorder.is_busy());
+    endpoint.recording_start = RecordingStart::Preparing;
+    finish_recording_start(&mut host, pending, prepared("new.rec"));
+    assert!(host.input.endpoints[&pending].recorder.is_busy());
+}
+
 pub(crate) fn dismiss_recording_popup(
     modals: &mut ModalRuntime,
     input: &InputRuntime,

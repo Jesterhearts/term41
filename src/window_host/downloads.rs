@@ -222,7 +222,9 @@ fn save_staged_download(
         .parent()
         .filter(|_| path.is_absolute())
         .ok_or_else(|| io::Error::other("The save location is not an absolute path"))?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".term41-download-")
+        .tempfile_in(parent)?;
     stage(&mut staged, &bytes)?;
     // Cancellation and the commit compete for the same one-use approval.
     if !approval.swap(false, Ordering::AcqRel) {

@@ -1458,7 +1458,9 @@ pub(crate) fn run_local_action(
             true
         }
         Action::ToggleOutputRecording => {
-            if target.recording_start != super::state::RecordingStart::Idle {
+            if target.recording_start == super::state::RecordingStart::Canceled {
+                show_toast(host, "Waiting for canceled recording setup to finish");
+            } else if target.recording_start == super::state::RecordingStart::Preparing {
                 show_toast(host, "Preparing output recording");
             } else if target.recorder.is_busy() {
                 target.recorder.stop();

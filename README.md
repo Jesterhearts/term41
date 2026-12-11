@@ -120,6 +120,10 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | iTerm2 custom buttons                                | Unplanned | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
 | OSC 1337 current-directory / user-var style metadata | Supported | `CurrentDir` and `SetUserVar` record untrusted session metadata.                                          |
 
+Closing the last window cancels any download that has not started its final save. If the destination
+stops responding, term41 exits after a short grace period. A file named `.term41-download-*` may
+remain in the chosen folder if the drive did not respond in time for cleanup.
+
 `OSC 1337;CurrentDir=<path>` updates the same directory metadata as OSC 7. It accepts an absolute
 path or a `file://` URI; an empty value clears the report.
 
