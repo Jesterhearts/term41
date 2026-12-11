@@ -1706,7 +1706,7 @@ __term41_precmd
             ("zsh", ZSH_HOOK, "SAVEHIST=10"),
         ] {
             let script = format!(
-                "{hook}\n{enable}\nHISTFILE='startup selected'; __term41_emit_history \
+                "{hook}\n{enable}\nHISTFILE='h\u{f6}ry selected'; __term41_emit_history \
                  /work\nunset HISTFILE; __term41_emit_history /work"
             );
             let output = std::process::Command::new(program)
@@ -1717,7 +1717,7 @@ __term41_precmd
             assert!(output.status.success(), "{output:?}");
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(stdout.contains(&format!(
-                "\x1b]133;H;{program};file://localhost/work/startup%20selected\x07"
+                "\x1b]133;H;{program};file://localhost/work/h%C3%B6ry%20selected\x07"
             )));
             assert!(stdout.contains("\x1b]133;H;disabled\x07"));
         }
