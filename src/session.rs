@@ -200,7 +200,17 @@ fn a_different_synchronized_capture_is_presented_even_if_rows_are_unchanged() {
 
     terminal.process(b"\x1b[?2026l\x1b[?2026h");
     let (_, next) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
-    let (_, changed) = scene_for_synchronized_update(next.output_buffer(), presented);
+    let next = next.output_buffer();
+    let mut presented = presented.unwrap();
+    // Toggling mode 2026 also invalidates the row cache. Equalize the
+    // generations to check that capture identity alone triggers the repaint.
+    Arc::make_mut(&mut presented.snapshot).generation = next
+        .synchronized_scene
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .generation;
+    let (_, changed) = scene_for_synchronized_update(next, Some(presented));
     assert!(changed);
 }
 
