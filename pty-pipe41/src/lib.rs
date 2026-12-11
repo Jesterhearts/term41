@@ -1173,6 +1173,8 @@ fn unix_master_io(
 
 #[cfg(unix)]
 fn cancel_poll(cancel: Option<&std::os::unix::net::UnixStream>) {
+    // Call after setting the stop condition. The peer remains readable
+    // permanently, so the poll loop must exit on its next iteration.
     if let Some(cancel) = cancel {
         let _ = cancel.shutdown(std::net::Shutdown::Write);
     }

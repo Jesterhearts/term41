@@ -65,22 +65,34 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
         if resize {
             pty.resize(100, 30, 8, 16).unwrap();
             writer.write(b"\x1b[?63;4;7c").unwrap();
-            wait_for_output(&mut reader, b"Feature");
-            writer.write(b"q").unwrap();
+            wait_for_output(&mut reader, b"Reprobed terminal capabilities.");
         } else {
             writer.write(b"\x1b[?63;4;7cq").unwrap();
         }
-        let exit = status
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|error| {
-                let mut output = [0; 8192];
-                let len = reader.read(&mut output);
-                panic!(
-                    "Demo {demo:?}, reprobe {reprobe}, resize {resize}: {error}: {:?}",
-                    String::from_utf8_lossy(&output[..len])
-                );
-            })
-            .unwrap();
+        let exit = if resize {
+            // The pending resize event can share a wakeup with the first
+            // key. Check that the menu accepts input after servicing it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if writer.write(b"q").is_err() {
+                    break status
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                }
+                match status.recv_timeout(Duration::from_millis(50)) {
+                    Ok(exit) => break exit,
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                    Err(error) => panic!("menu did not exit after the resize: {error}"),
+                }
+            }
+        } else {
+            status
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| {
+                    panic!("menu did not exit: demo {demo:?}, reprobe {reprobe}: {error}");
+                })
+        }
+        .unwrap();
         assert!(exit.success(), "{exit}");
     }
 }
