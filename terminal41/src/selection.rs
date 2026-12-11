@@ -509,8 +509,7 @@ mod integration_tests {
     #[test]
     fn selection_spans_rows_with_newline_separator() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        write_row(&mut term, 0, "abc");
-        write_row(&mut term, 1, "def");
+        term.process(b"abc  \r\ndef");
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
@@ -527,7 +526,7 @@ mod integration_tests {
         );
         assert_eq!(
             selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
-            Some("abc\ndef")
+            Some("abc  \ndef")
         );
     }
 

@@ -286,27 +286,13 @@ pub(super) fn shift_row_cells(
     dest: usize,
 ) {
     sized::prepare_column_shift(grid, row, affected.clone(), source.clone(), dest);
-    let line = &mut grid.rows[row];
-    for cut in [affected.start, affected.end, source.start, source.end] {
-        line.erase_wide_at_cut(
-            cut,
-            grid.default_fg,
-            grid.default_fg_source,
-            grid.default_bg,
-            grid.default_bg_source,
-        );
-    }
-    let moved_end = dest + source.len();
-    line.copy_within(source, dest);
-    for range in [affected.start..dest, moved_end..affected.end] {
-        line.clear_expanded_range(
-            range,
-            grid.default_fg,
-            grid.default_fg_source,
-            grid.default_bg,
-            grid.default_bg_source,
-        );
-    }
+    grid.rows[row].shift_cells(
+        affected,
+        source,
+        dest,
+        (grid.default_fg, grid.default_fg_source),
+        (grid.default_bg, grid.default_bg_source),
+    );
 }
 
 pub(crate) fn erase_chars(

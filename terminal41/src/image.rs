@@ -121,6 +121,7 @@ pub struct PlacedImage {
     pub image: PlacedImageData,
     pub(crate) placement_charge: Option<Arc<PlacementCharge>>,
     pub(crate) kitty_geometry: Option<KittyPlacementGeometry>,
+    pub(crate) sixel_cell_height: Option<u32>,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
     /// Terminal-local image id used for storage and renderer diffing.
@@ -351,11 +352,12 @@ pub(crate) fn rebase_images_after_front_trim(
     popped: usize,
 ) {
     retain_image_roots(images, |image| {
-        let Some(row) = image.row.checked_sub(popped) else {
-            return false;
-        };
-        image.row = row;
-        true
+        if let Some(row) = image.row.checked_sub(popped) {
+            image.row = row;
+            true
+        } else {
+            image.trim_sixel_top(popped - image.row, 0)
+        }
     });
 }
 
@@ -392,10 +394,29 @@ pub(crate) fn positioned_anchor(
 }
 
 impl PlacedImage {
+    fn trim_sixel_top(
+        &mut self,
+        rows: usize,
+        new_row: usize,
+    ) -> bool {
+        let Some(cell_height) = self.sixel_cell_height else {
+            return false;
+        };
+        let pixels = u32::try_from(rows)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(cell_height);
+        self.display_height = self.display_height.saturating_sub(pixels);
+        self.row = new_row;
+        self.display_height != 0
+    }
+
     pub(crate) fn update_cell_size(
         &mut self,
         cell_size: (u32, u32),
     ) {
+        if self.sixel_cell_height.is_some() {
+            self.sixel_cell_height = Some(cell_size.1);
+        }
         if let Some(geometry) = self.kitty_geometry {
             let Some(layout) = geometry.layout(cell_size) else {
                 self.display_width = 0;
@@ -533,7 +554,7 @@ pub struct VisibleImage {
     pub image: DecodedImage,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
-    /// Kitty source crop, when this snapshot still references the full frame.
+    /// Source crop, when this snapshot still references the full frame.
     pub source_rect: Option<[u32; 4]>,
     /// Renderer cache identity, including the shared image's frame revision.
     pub id: u64,
@@ -757,7 +778,10 @@ pub(super) fn shift_in_region(
             return true;
         }
         let new_row = img.row as i64 + delta;
-        if new_row < abs_top as i64 || new_row > abs_bottom as i64 {
+        if new_row < abs_top as i64 {
+            return img.trim_sixel_top((abs_top as i64 - new_row) as usize, abs_top);
+        }
+        if new_row > abs_bottom as i64 {
             return false;
         }
         img.row = new_row as usize;
@@ -1052,6 +1076,7 @@ mod tests {
                 image,
                 placement_charge: None,
                 kitty_geometry: None,
+                sixel_cell_height: None,
                 name: None,
                 id,
                 kitty_image_id: None,

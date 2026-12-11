@@ -67,13 +67,12 @@ pub(super) fn status_shift_chars(
     if count == 0 {
         return;
     }
-    status.row.copy_within(col..cols - count, col + count);
-    status.row.clear_range_styled(
-        col..col + count,
-        status.fg,
-        status.fg_index,
-        status.bg,
-        status.bg_index,
+    status.row.shift_cells(
+        col..cols,
+        col..cols - count,
+        col + count,
+        (status.fg, status.fg_index),
+        (status.bg, status.bg_index),
     );
 }
 
@@ -87,13 +86,12 @@ pub(super) fn status_delete_chars(
     if count == 0 {
         return;
     }
-    status.row.copy_within(col + count..cols, col);
-    status.row.clear_range_styled(
-        cols - count..cols,
-        status.fg,
-        status.fg_index,
-        status.bg,
-        status.bg_index,
+    status.row.shift_cells(
+        col..cols,
+        col + count..cols,
+        col,
+        (status.fg, status.fg_index),
+        (status.bg, status.bg_index),
     );
 }
 

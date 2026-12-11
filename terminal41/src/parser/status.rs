@@ -105,11 +105,6 @@ pub(crate) fn apply_status_line_csi(
             cursor.row = 0;
             cursor.col = (col.max(1) as u32 - 1).min(cols - 1);
         }
-        StatusLineCsiAction::EraseDisplay => {
-            status
-                .row
-                .clear_styled(status.fg, status.fg_index, status.bg, status.bg_index);
-        }
         StatusLineCsiAction::EraseInLine { mode } => {
             let col = cursor.col as usize;
             let len = cols as usize;
@@ -169,8 +164,8 @@ mod tests {
     fn status_line_counts_match_the_main_screen() {
         use crate::test_support::TestTerm;
 
-        for command in ['@', 'C', 'D', 'G', '`', 'K', 'P', 'X', 'b'] {
-            for count in ["", "0", "2"] {
+        for command in ['@', 'C', 'D', 'G', '`', 'J', 'K', 'P', 'X', 'b'] {
+            for count in ["", "0", "1", "2"] {
                 let mut main = TestTerm::new_80x24();
                 let mut status = TestTerm::new_80x24();
                 status.process(b"\x1b[2$~\x1b[1$}");

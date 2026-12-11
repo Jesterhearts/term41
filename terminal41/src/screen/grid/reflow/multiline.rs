@@ -124,11 +124,16 @@ fn reflow_row(
 }
 
 fn source_text_end(row: &Row) -> usize {
-    let ordinary_end = row
+    let text_end = row
         .cells
         .iter()
         .rposition(|cell| cell != " ")
         .map_or(0, |col| col + 1);
+    let ordinary_end = if row.wrapped {
+        text_end
+    } else {
+        row.unwrapped_reflow_len(text_end)
+    };
     let wrap_end = if row.wrapped {
         row.wrap_end.unwrap_or_else(|| {
             if row.sized_text.iter().all(|slice| slice.row_offset == 0) {

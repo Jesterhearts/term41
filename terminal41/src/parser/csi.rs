@@ -124,8 +124,7 @@ fn parse_status_line_plain_csi<'a>(
         'H' | 'f' => ParsedCsiAction::StatusLine(StatusLineCsiAction::CursorPosition {
             col: nth_group_param(&params, 1, 1),
         }),
-        'J' => ParsedCsiAction::StatusLine(StatusLineCsiAction::EraseDisplay),
-        'K' => ParsedCsiAction::StatusLine(StatusLineCsiAction::EraseInLine {
+        'J' | 'K' => ParsedCsiAction::StatusLine(StatusLineCsiAction::EraseInLine {
             mode: first_group_param(&params, 0),
         }),
         'P' => ParsedCsiAction::StatusLine(StatusLineCsiAction::DeleteChars { count }),

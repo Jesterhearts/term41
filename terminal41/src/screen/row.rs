@@ -303,7 +303,18 @@ impl Row {
         if self.wrapped {
             return content;
         }
-        (content..self.cells.len())
+        self.unwrapped_reflow_len(content)
+    }
+
+    pub(crate) fn unwrapped_reflow_len(
+        &self,
+        content: usize,
+    ) -> usize {
+        let printed = self.printed_spaces[content..]
+            .iter()
+            .rposition(|&printed| printed)
+            .map_or(content, |col| content + col + 1);
+        (printed..self.cells.len())
             .rev()
             .find(|&col| {
                 self.fg_index[col] != ColorSource::Default
@@ -312,7 +323,7 @@ impl Row {
                     || self.underline_color[col].is_some()
                     || self.links[col].is_some()
             })
-            .map_or(content, |col| col + 1)
+            .map_or(printed, |col| col + 1)
     }
 
     pub(crate) fn printed_len(&self) -> usize {
@@ -335,10 +346,14 @@ impl Row {
         let mut end = columns.end;
         if trim {
             // An explicit space is an anchored character, not row padding.
-            let text_end = self.cells[columns.clone()]
-                .iter()
-                .rposition(|cell| cell != " " && !cell.is_empty())
-                .map_or(columns.start, |index| columns.start + index + 1);
+            let text_end = columns
+                .clone()
+                .rev()
+                .find(|&col| {
+                    self.printed_spaces[col]
+                        || (self.cells[col] != " " && !self.cells[col].is_empty())
+                })
+                .map_or(columns.start, |col| col + 1);
             end = self
                 .sized_text
                 .iter()
@@ -348,6 +363,24 @@ impl Row {
         }
         for cell in &self.cells[columns.start..end] {
             output.push_str(cell);
+        }
+    }
+
+    pub(crate) fn shift_cells(
+        &mut self,
+        affected: std::ops::Range<usize>,
+        source: std::ops::Range<usize>,
+        dest: usize,
+        fg: (Srgb<u8>, ColorSource),
+        bg: (Srgb<u8>, ColorSource),
+    ) {
+        for cut in [affected.start, affected.end, source.start, source.end] {
+            self.erase_wide_at_cut(cut, fg.0, fg.1, bg.0, bg.1);
+        }
+        let moved_end = dest + source.len();
+        self.copy_within(source, dest);
+        for range in [affected.start..dest, moved_end..affected.end] {
+            self.clear_expanded_range(range, fg.0, fg.1, bg.0, bg.1);
         }
     }
 

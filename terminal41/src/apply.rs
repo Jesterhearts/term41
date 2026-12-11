@@ -394,6 +394,7 @@ pub fn place_sixel_image(
             image,
             placement_charge: None,
             kitty_geometry: None,
+            sixel_cell_height: Some(terminal.cell_height),
             name: None,
             id,
             kitty_image_id: None,

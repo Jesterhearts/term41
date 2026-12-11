@@ -935,6 +935,7 @@ fn prepare_kitty_placement(
             image,
             placement_charge: Some(placement_charge),
             kitty_geometry: Some(geometry),
+            sixel_cell_height: None,
             name: None,
             id: 0,
             kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
@@ -2019,6 +2020,7 @@ fn place_iterm_image(
             image,
             placement_charge: None,
             kitty_geometry: None,
+            sixel_cell_height: None,
             name: cmd
                 .name
                 .as_deref()
@@ -2795,6 +2797,21 @@ mod tests {
         assert_eq!((images[0].image.width, images[0].image.height), (4, 48));
         assert_eq!(images[0].image.frames[0].pixels.last(), Some(&255));
         assert_eq!(term.cell_char(3, 0), 'X');
+    }
+
+    #[test]
+    fn sixel_keeps_its_visible_rows_after_the_anchor_is_recycled() {
+        for history in [0, 1] {
+            let mut term = TestTerm::new(10, 3, history, 16, 8);
+            term.process(b"\x1bPq\"1;1;4;48~\x1b\\");
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].screen_row, if history == 0 { 0 } else { -1 });
+            assert_eq!(images[0].display_height, if history == 0 { 32 } else { 48 });
+            assert_eq!(term.cursor(), (2, 0));
+            term.process(b"\r\n\r\n\r\n");
+            assert!(visible_images(&term).is_empty());
+        }
     }
 
     #[test]

@@ -1966,6 +1966,18 @@ mod integration_tests {
     }
 
     #[test]
+    fn resizing_multiline_text_keeps_styled_spaces_and_pending_wrap() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\x1b[42m  \x1b[0m");
+        let green = term.visible_row(0).bg[2];
+        term.resize(4, 4);
+        assert_eq!(term.visible_row(0).bg[2..], [green, green]);
+        term.process(b"X");
+        assert_eq!(term.visible_row(0).cells()[3], " ");
+        assert_eq!(term.visible_row(1).cells()[2], "X");
+    }
+
+    #[test]
     fn resize_tracks_the_cursor_after_a_multiline_text_block() {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"abc\x1b]66;s=2;A\x07");
@@ -3051,6 +3063,7 @@ mod integration_tests {
                 image,
                 placement_charge: None,
                 kitty_geometry: None,
+                sixel_cell_height: None,
                 name: None,
                 id,
                 kitty_image_id: None,

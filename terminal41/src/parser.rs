@@ -384,7 +384,6 @@ pub(super) enum StatusLineCsiAction<'a> {
     CursorBackward { count: u16 },
     CursorHorizontalAbsolute { col: u16 },
     CursorPosition { col: u16 },
-    EraseDisplay,
     EraseInLine { mode: u16 },
     DeleteChars { count: u16 },
     EraseChars { count: u16 },

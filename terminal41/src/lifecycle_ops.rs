@@ -470,7 +470,15 @@ fn append_visible_physical_images(
                     let (frame_index, next_frame_in) = image.frame_timing(elapsed);
                     (
                         image.clone(),
-                        None,
+                        (img.sixel_cell_height.is_some() && img.display_height < image.height)
+                            .then(|| {
+                                [
+                                    0,
+                                    image.height - img.display_height,
+                                    image.width,
+                                    img.display_height,
+                                ]
+                            }),
                         img.id,
                         None,
                         frame_index,
@@ -1348,6 +1356,7 @@ mod tests {
                 image,
                 placement_charge: None,
                 kitty_geometry: None,
+                sixel_cell_height: None,
                 name: None,
                 id,
                 kitty_image_id: None,
