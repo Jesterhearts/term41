@@ -3,7 +3,12 @@ set -eu
 
 work=$(mktemp -d)
 pid=
+terminal=
 cleanup() {
+    if [ -n "$terminal" ]; then
+        kill "$terminal" 2>/dev/null || true
+        wait "$terminal" 2>/dev/null || true
+    fi
     if [ -n "$pid" ]; then
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -54,3 +59,48 @@ if ! grep -E 'wl_registry.*\.bind\(.*"zwlr_data_control_manager_v1"' "$work/clip
     cat "$work/clipboard.log" >&2
     exit 1
 fi
+
+export XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data"
+mkdir -p "$XDG_CONFIG_HOME/term41"
+cargo build --locked -p term41 --no-default-features --features wayland-data-control
+term41="${CARGO_TARGET_DIR:-target}/debug/term41"
+sh scripts/install_desktop_assets.sh --exec-path "$(realpath "$term41")"
+# The command running inside each PTY expands its own output directory.
+# shellcheck disable=SC2016
+report_grid='
+    stty size > "$1/initial-size"
+    sleep 1
+    stty size > "$1/settled-size"
+'
+"$term41" -- /bin/sh -c "$report_grid" sh "$work" > "$work/term41.log" 2>&1 &
+terminal=$!
+SWAYSOCK=$(find "$work" -name 'sway-ipc.*.sock' -print -quit)
+export SWAYSOCK
+app_id=
+attempt=0
+while [ -z "$app_id" ] && [ "$attempt" -lt 50 ]; do
+    app_id=$(swaymsg -t get_tree -r | jq -r --argjson pid "$terminal" \
+        '.. | objects | select(.pid == $pid and .app_id != null) | .app_id')
+    attempt=$((attempt + 1))
+    [ -n "$app_id" ] || sleep 0.1
+done
+test -n "$app_id"
+test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
+
+check_grid() {
+    attempt=0
+    while [ ! -s "$1/settled-size" ] && [ "$attempt" -lt 50 ]; do
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    if ! cmp "$1/initial-size" "$1/settled-size"; then
+        cat "$1/initial-size" "$1/settled-size" "$work/term41.log" >&2
+        exit 1
+    fi
+}
+check_grid "$work"
+mkdir "$work/forwarded"
+timeout 15 "$term41" -- /bin/sh -c "$report_grid" sh "$work/forwarded"
+check_grid "$work/forwarded"
+swaymsg -t get_tree -r | jq -e --argjson pid "$terminal" \
+    '[.. | objects | select(.pid == $pid and .app_id != null)] | length == 2' >/dev/null

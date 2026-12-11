@@ -39,7 +39,7 @@ wayland-clipboard:
   stage: test
   before_script:
     - apt-get update
-    - apt-get install -y --no-install-recommends libxkbcommon-dev sway
+    - apt-get install -y --no-install-recommends desktop-file-utils jq libxkbcommon-dev sway
   script:
     - sh scripts/test_wayland_clipboard.sh
 
@@ -54,6 +54,8 @@ windows:
     - 'cargo test --locked -p term41 --no-default-features --bin term41 instance::'
     - 'cargo test --locked -p term41 --no-default-features --bin term41 command_catalog::'
     - cargo test --locked -p commands41 --lib
+    - cargo test --locked -p config41 native_watcher_reads_the_completed_split_save
+    - cargo test --locked -p terminal41 an_unconfirmed_settings_reload_keeps_existing_scrollback
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
     - cargo test --locked -p term41 --no-default-features --bin term41 output_recording::tests
@@ -67,6 +69,8 @@ macos:
   script:
     - cargo check --locked -p term41 -p selftest41 --all-targets
     - cargo test --locked -p term41 --test macos_gpu_startup
+    - cargo test --locked -p config41 native_watcher_reads_the_completed_split_save
+    - cargo test --locked -p terminal41 an_unconfirmed_settings_reload_keeps_existing_scrollback
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
     - cargo test --locked -p term41 --no-default-features --test worker_processes
