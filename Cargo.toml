@@ -6,7 +6,6 @@ rust-version = "1.95.0"
 license      = "Unlicense"
 
 [workspace]
-exclude = ["vendor/portable-pty"]
 members = [
   "clip41",
   "commands41",
@@ -26,6 +25,7 @@ members = [
   "vte-mode41",
   "vtepp",
 ]
+exclude = ["vendor/portable-pty"]
 
 [workspace.dependencies]
 base64               = "0.23.1"
