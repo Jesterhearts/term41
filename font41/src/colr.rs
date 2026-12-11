@@ -830,6 +830,7 @@ impl<'a> Painter<'a> {
 
         let start = (start_angle + 1.0) * std::f32::consts::PI;
         let end = (end_angle + 1.0) * std::f32::consts::PI;
+        let span = end - start;
         let mask_pixels = mask.get_data();
         let dst = self.dt.get_data_mut();
         for y in 0..self.height {
@@ -844,8 +845,12 @@ impl<'a> Painter<'a> {
                 let px = point.x - center_x;
                 let py = point.y - center_y;
                 let angle = py.atan2(px).rem_euclid(std::f32::consts::TAU);
-                let t = sweep_offset(angle, start, end, extend);
-                let rgba = sample_color_line(&stops, t);
+                let offset = if span.abs() < f32::EPSILON {
+                    1.0
+                } else {
+                    (angle - start) / span
+                };
+                let rgba = sample_color_line(&stops, offset, extend);
                 let src = premul_rgba_to_argb(apply_alpha(rgba, coverage as f32 / 255.0));
                 dst[idx] = src_over(src, dst[idx]);
             }
@@ -1050,43 +1055,32 @@ fn extend_spread(extend: Extend) -> Spread {
     }
 }
 
-fn sweep_offset(
-    angle: f32,
-    start: f32,
-    end: f32,
-    extend: Extend,
-) -> f32 {
-    let span = end - start;
-    if span.abs() < f32::EPSILON {
-        return 1.0;
-    }
-    let raw = (angle - start) / span;
-    match extend {
-        Extend::Pad => raw.clamp(0.0, 1.0),
-        Extend::Repeat => raw.rem_euclid(1.0),
-        Extend::Reflect => {
-            let reflected = raw.rem_euclid(2.0);
-            if reflected <= 1.0 {
-                reflected
-            } else {
-                2.0 - reflected
-            }
-        }
-        _ => raw.clamp(0.0, 1.0),
-    }
-}
-
 fn sample_color_line(
     stops: &[ColrStop],
     offset: f32,
+    extend: Extend,
 ) -> [u8; 4] {
-    if stops.is_empty() {
+    let (Some(&first), Some(last)) = (stops.first(), stops.last()) else {
         return [0, 0, 0, 0];
+    };
+    let start = first.position;
+    let span = last.position - start;
+    let offset = if span > 0.0 {
+        match extend {
+            Extend::Repeat => start + (offset - start).rem_euclid(span),
+            Extend::Reflect => {
+                let reflected = (offset - start).rem_euclid(2.0 * span);
+                start + reflected.min(2.0 * span - reflected)
+            }
+            _ => offset,
+        }
+    } else {
+        offset
+    };
+    if offset <= first.position {
+        return first.rgba;
     }
-    let mut prev = stops[0];
-    if offset <= prev.position {
-        return prev.rgba;
-    }
+    let mut prev = first;
     for &next in &stops[1..] {
         if offset <= next.position {
             let span = (next.position - prev.position).max(f32::EPSILON);
@@ -1096,6 +1090,32 @@ fn sample_color_line(
         prev = next;
     }
     prev.rgba
+}
+
+#[cfg(test)]
+#[test]
+fn sweep_extensions_use_the_interval_between_the_color_stops() {
+    for start in [0.0, 0.125] {
+        let stops = [
+            ColrStop {
+                position: start,
+                rgba: [0, 0, 0, 255],
+            },
+            ColrStop {
+                position: start + 0.5,
+                rgba: [200, 0, 0, 255],
+            },
+        ];
+        let offset = start + 0.625;
+        assert_eq!(
+            sample_color_line(&stops, offset, Extend::Repeat),
+            [50, 0, 0, 255]
+        );
+        assert_eq!(
+            sample_color_line(&stops, offset, Extend::Reflect),
+            [150, 0, 0, 255]
+        );
+    }
 }
 
 fn lerp_rgba(

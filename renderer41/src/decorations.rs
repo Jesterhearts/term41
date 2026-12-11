@@ -22,22 +22,23 @@ pub fn cell_decoration_spans(
     if underline.is_empty() && row.has_link[col] {
         underline = CellAttrs::SINGLE_UNDERLINE;
     }
-    let slice = row.sized_text_at(col);
+    let (size, row_offset) = row.sized_text_at(col).map_or_else(
+        || row.line_attr.text_layout(),
+        |slice| (slice.size, slice.row_offset),
+    );
+    let rows = size.rows();
     let thickness = (h * 0.06).max(1.0);
-    if !underline.is_empty() && slice.is_none_or(|slice| slice.row_offset + 1 == slice.size.rows())
-    {
+    if !underline.is_empty() && row_offset + 1 == rows {
         let underline_color = row.underline_color[col].unwrap_or(color);
         underline_spans(underline, x, y + h - thickness, w, thickness, h, |rect| {
             emit(rect, underline_color);
         });
     }
-    if attrs.contains(CellAttrs::OVERLINE) && slice.is_none_or(|slice| slice.row_offset == 0) {
+    if attrs.contains(CellAttrs::OVERLINE) && row_offset == 0 {
         emit((x, y, w, thickness), color);
     }
-    if attrs.contains(CellAttrs::STRIKETHROUGH)
-        && slice.is_none_or(|slice| slice.row_offset == slice.size.rows() / 2)
-    {
-        let line_y = if slice.is_some_and(|slice| slice.size.rows() % 2 == 0) {
+    if attrs.contains(CellAttrs::STRIKETHROUGH) && row_offset == rows / 2 {
+        let line_y = if rows % 2 == 0 {
             y
         } else {
             y + (h - thickness) * 0.5
@@ -146,4 +147,25 @@ fn curly_underline_does_not_damage_the_next_row() {
             },
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn double_height_line_decorations_use_the_correct_halves() {
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    term.process(b"\x1b#3\x1b[4;9;53mA\r\n\x1b#4A");
+    let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let snap = snapshots.read();
+    let mut positions = Vec::new();
+    for (index, row) in snap.rows.iter().take(2).enumerate() {
+        cell_decoration_spans(
+            snap,
+            row,
+            0,
+            (0.0, index as f32 * 16.0, 16.0, 16.0),
+            Srgb::new(255, 255, 255),
+            |(_, y, _, _), _| positions.push(y),
+        );
+    }
+    assert_eq!(positions, [0.0, 31.0, 16.0]);
 }

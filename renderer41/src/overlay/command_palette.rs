@@ -148,7 +148,12 @@ pub fn command_palette(
         style.control,
     );
 
-    let query = crate::text::chrome_cells(&palette_view.query, text_cells);
+    let query_text = if palette_view.show_cursor {
+        query_suffix(&palette_view.query, text_cells)
+    } else {
+        &palette_view.query
+    };
+    let query = crate::text::chrome_cells(query_text, text_cells);
     let query_cells = query.len();
     overlay.labels.push(Label {
         cells: query,
@@ -160,7 +165,7 @@ pub fn command_palette(
     if palette_view.show_cursor && text_cells > 0 {
         overlay.rect(
             (
-                text_x + query_cells as f32 * layout.cell_w,
+                (text_x + query_cells as f32 * layout.cell_w).min(panel_x + panel_w - 1.0),
                 query_y + 2.0,
                 1.0,
                 (layout.cell_h - 4.0).max(1.0),
@@ -197,9 +202,43 @@ pub fn command_palette(
     overlay
 }
 
+fn query_suffix(
+    query: &str,
+    capacity: usize,
+) -> &str {
+    let mut remaining = capacity;
+    let mut start = query.len();
+    for (index, grapheme) in query.grapheme_indices(true).rev() {
+        let width = crate::text::chrome_grapheme_width(grapheme);
+        let Some(rest) = remaining.checked_sub(width) else {
+            break;
+        };
+        remaining = rest;
+        start = index;
+    }
+    &query[start..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_paths_show_their_distinct_endings_in_the_query() {
+        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        let layout = FrameLayout::new(&fonts, 0, true, 320);
+        let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
+        for ending in ["-one", "\u{754c}-two"] {
+            let view = CommandPaletteView {
+                query: format!("Open new tab in dir: /{}{}", "x".repeat(96), ending),
+                labels: vec!["Open new tab in dir:".into()],
+                selected: 0,
+                show_cursor: true,
+            };
+            let overlay = command_palette(&view, &layout, &style, (900.0, 320.0));
+            assert!(overlay.labels[0].cells.concat().ends_with(ending));
+        }
+    }
 
     #[test]
     fn wide_query_and_labels_respect_the_panel_columns() {

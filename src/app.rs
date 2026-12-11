@@ -125,6 +125,11 @@ impl WindowProxy {
         self.proxy.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn address(&self) -> WindowAddress {
+        self.address
+    }
+
     pub(crate) fn send_event(
         &self,
         message: WindowMessage,

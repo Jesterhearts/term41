@@ -56,6 +56,9 @@ pub(crate) fn handle_window_picker_key(
     key: &Key,
 ) -> bool {
     let mut state = host.render.input_state.lock();
+    let cell = (state.cell_width as f32, state.cell_height as f32);
+    let tab_bar_h = renderer41::layout::tab_bar_height(state.cell_height) as f32;
+    let (width, height) = host.metrics.window_size;
     let Some(picker) = state.window_picker.as_mut() else {
         return false;
     };
@@ -64,6 +67,14 @@ pub(crate) fn handle_window_picker_key(
             state.window_picker = None;
         }
         Key::Named(NamedKey::Enter) => {
+            if !renderer41::overlay::command_palette_can_accept(
+                &picker.render_view(),
+                cell,
+                (width as f32, height as f32),
+                tab_bar_h,
+            ) {
+                return true;
+            }
             let picker = state.window_picker.take().unwrap();
             let selected = picker.selected;
             drop(state);
@@ -138,4 +149,31 @@ fn refresh(host: &mut WindowHost) {
         &host.startup,
         host.window.as_ref(),
     );
+}
+
+#[cfg(test)]
+#[test]
+fn enter_only_moves_the_tab_when_a_destination_is_visible() {
+    let (mut host, events) = super::tests::headless_host();
+    host.render.input_state.lock().cell_width = 8;
+    host.render.input_state.lock().cell_height = 16;
+    let window = host.render.event_proxy.address();
+    open_window_picker(&mut host, TabId(1), vec![(window, "Other window".into())]);
+    let tab_bar = renderer41::layout::tab_bar_height(16);
+    host.metrics.window_size = (360, tab_bar + 16);
+    assert!(handle_window_picker_key(
+        &mut host,
+        &Key::Named(NamedKey::Enter)
+    ));
+    assert!(host.render.input_state.lock().window_picker.is_some());
+    assert!(events.try_recv().is_err());
+    host.metrics.window_size.1 += 16;
+    assert!(handle_window_picker_key(
+        &mut host,
+        &Key::Named(NamedKey::Enter)
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(crate::app::AppEvent::Window(_, WindowMessage::MoveTab(..)))
+    ));
 }

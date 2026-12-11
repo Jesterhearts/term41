@@ -228,6 +228,7 @@ pub fn preedit(
     overlay.rect((x, bottom - underline_h, width, underline_h), underline);
 
     if let Some((start, end)) = preedit.cursor {
+        let collapsed = start == end;
         let (start, end) = preedit_grapheme_range(&preedit.text, start, end, cells.len());
         if end > start {
             let segment_h = (layout.cell_h * 0.14).max(2.5);
@@ -238,6 +239,13 @@ pub fn preedit(
                     (end - start) as f32 * layout.cell_w,
                     segment_h,
                 ),
+                underline,
+            );
+        } else if collapsed {
+            let right = layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w;
+            let caret_x = (x + start as f32 * layout.cell_w).min(right - 1.0);
+            overlay.rect(
+                (caret_x, y + 2.0, 1.0, (layout.cell_h - 4.0).max(1.0)),
                 underline,
             );
         }
@@ -274,6 +282,41 @@ fn preedit_grapheme_range(
 mod tests {
     use super::preedit_grapheme_range;
     use super::*;
+
+    #[test]
+    fn preedit_draws_a_caret_or_a_selection_only_when_ime_reports_one() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+        };
+        let text = "\u{754c}z";
+        let draw = |cursor| {
+            preedit(
+                snap,
+                &crate::PreeditState {
+                    text: text.into(),
+                    cursor,
+                },
+                &layout,
+            )
+        };
+        let after_wide = "\u{754c}".len();
+        let before = draw(Some((0, 0)));
+        let after = draw(Some((after_wide, after_wide)));
+        let selected = draw(Some((0, after_wide)));
+        assert_eq!(draw(None).rects.len(), 2);
+        assert_eq!(before.rects[2].rect.0, 12.0);
+        assert_eq!(after.rects[2].rect.0, 28.0);
+        assert_eq!(after.rects[2].rect.2, 1.0);
+        assert_eq!(selected.rects[2].rect.2, 16.0);
+    }
 
     #[test]
     fn cards_fit_wide_paths_and_hints_in_a_narrow_surface() {

@@ -19,7 +19,7 @@ use renderer41::paint::tab_tooltip_y;
 use smol_str::SmolStr;
 use terminal41::TermSnapshot;
 
-use super::blit_glyph;
+use super::blit_glyph_region;
 use super::dilate_alpha;
 use super::fill_rect;
 use super::pack_rgb;
@@ -172,17 +172,27 @@ pub(super) fn paint_tab_label(
     if glyphs.is_empty() {
         return;
     }
+    let control = centered_width.map(|width| (x, x + width));
     let x = centered_width.map_or(x, |w| centered_ink_origin_x(x, w, left, right));
     let y = fitted_ink_origin_y(y, font_system.cell_height as f32, top, bottom);
     for (gx, gy, raster) in glyphs {
-        blit_glyph(
+        let gx = (x + gx).floor();
+        let gy = (y + gy).floor();
+        let Some(span) = renderer41::paint::label_glyph_span(gx, raster.width as f32, control)
+        else {
+            continue;
+        };
+        let tex_x = span.start - gx..span.end - gx;
+        let glyph_h = raster.height as f32;
+        blit_glyph_region(
             buffer,
             width,
             height,
-            (x + gx).floor() as i32,
-            (y + gy).floor() as i32,
+            (span, tex_x),
+            (gy..gy + glyph_h, 0.0..glyph_h),
             &raster,
             color,
+            (0.0, 0.0),
         );
     }
 }

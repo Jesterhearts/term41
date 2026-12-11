@@ -689,7 +689,11 @@ pub fn build_tab_bar_plan(
             Some(TabBarHover::NewTab) => hover_bg,
             _ => inactive_bg,
         }),
-        label: new_tab_text,
+        label: crate::layout::truncate_command_label(
+            &new_tab_text,
+            (layout.new_tab_button.width / cell_w).round() as usize,
+        )
+        .into(),
     };
 
     let button_labels = [
@@ -877,6 +881,20 @@ pub fn centered_ink_origin_x(
     ink_right: f32,
 ) -> f32 {
     region_x + (region_w - (ink_right - ink_left)) * 0.5 - ink_left
+}
+
+/// Clip a glyph to the horizontal extent of a centered control label.
+pub fn label_glyph_span(
+    x: f32,
+    width: f32,
+    control: Option<(f32, f32)>,
+) -> Option<std::ops::Range<f32>> {
+    let mut span = x..x + width;
+    if let Some((left, right)) = control {
+        span.start = span.start.max(left);
+        span.end = span.end.min(right);
+    }
+    (span.start < span.end).then_some(span)
 }
 
 pub fn shape_chrome_label(
@@ -1487,6 +1505,23 @@ mod tests {
             10.0,
         );
         assert_eq!(hovered.new_tab_button.bg, window_hover.buttons[1].bg);
+    }
+
+    #[test]
+    fn new_tab_labels_and_their_ink_fit_the_hit_region() {
+        let palette = ColorPalette::default();
+        for label in ["Open new tab", "\u{754c}\u{754c}\u{754c}"] {
+            let plan = build_tab_bar_plan(&[], &palette, label.into(), None, false, 200.0, 10.0);
+            let button = plan.new_tab_button;
+            assert!(button.label.ends_with('\u{2026}'));
+            assert!(crate::text::chrome_cells(&button.label, usize::MAX).len() <= 4);
+            let left = button.x;
+            let right = left + button.width;
+            assert_eq!(
+                label_glyph_span(left - 2.0, button.width + 4.0, Some((left, right))),
+                Some(left..right)
+            );
+        }
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
         });
     }
 
+    let control = centered_width.map(|width| (x, x + width));
     let x = match (centered_width, label_ink_bounds(&glyphs, cell_w)) {
         (Some(width), Some((left, right))) => centered_ink_origin_x(x, width, left, right),
         _ => x,
@@ -64,7 +65,31 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
         let gy = y + baseline - glyph.slot.bearing_y as f32 - glyph.y_offset;
         let gy = gy.floor();
 
-        super::super::geometry::push_label_quad(fg, glyph.slot, gx, gy, color);
+        let slot = glyph.slot;
+        let Some(span) = renderer41::paint::label_glyph_span(gx, slot.width() as f32, control)
+        else {
+            continue;
+        };
+        let (u, v) = (slot.x() as f32, slot.y() as f32);
+        let bottom = gy + slot.height() as f32;
+        super::super::geometry::push_fg_quad(
+            fg,
+            slot.page_index,
+            [
+                [span.start, gy],
+                [span.end, gy],
+                [span.start, bottom],
+                [span.end, bottom],
+            ],
+            [
+                u + (span.start - gx),
+                v,
+                u + (span.end - gx),
+                v + slot.height() as f32,
+            ],
+            color,
+            slot.is_color,
+        );
     }
 }
 use renderer41::paint::shape_chrome_label;
