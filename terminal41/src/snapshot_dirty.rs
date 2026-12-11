@@ -196,12 +196,17 @@ pub(crate) fn mark_snapshot_dirty_after(
     scope: SnapshotDirtyScope,
 ) {
     let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
+    let predecessor = terminal.active.grid.combined_predecessor_row.take();
     if scope == SnapshotDirtyScope::None {
         return;
     }
     let mut after = snapshot_dirty_baseline(terminal);
     if terminal.search.active && !terminal.search.query.is_empty() {
         mark_search_dirty(terminal, before, after, scope, sized_text_changed);
+        if let Some(row) = predecessor {
+            let row = after.document_origin + (after.total_popped + row) as u64;
+            terminal.search.invalidate_rows(row..row + 1);
+        }
     }
     match scope {
         SnapshotDirtyScope::None => return,
@@ -226,6 +231,15 @@ pub(crate) fn mark_snapshot_dirty_after(
         return;
     }
     capture_cursor_row(terminal, &mut after);
+    if let Some(row) = predecessor {
+        let completed = screen::completed_block_rendered_rows_len(&terminal.active) as u32;
+        if let Some(row) = terminal
+            .snapshot
+            .published_row(completed.saturating_add(row as u32))
+        {
+            terminal.snapshot.mark_row(row);
+        }
+    }
 
     match before.active_display {
         screen::ActiveDisplay::Main => {

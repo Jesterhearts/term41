@@ -1325,16 +1325,20 @@ fn try_extend_prev_main_cell(
     s: &str,
     legacy_emoji_compatibility: bool,
 ) -> Option<(SmolStr, usize)> {
+    let active_row = screen::active_row_index(screen, viewport);
     let (prev_row, mut prev_col) = if screen.cursor.col > 0 && screen.cursor.col <= viewport.cols {
-        let row = screen::active_row_index(screen, viewport);
-        (row, (screen.cursor.col - 1) as usize)
+        (active_row, (screen.cursor.col - 1) as usize)
     } else if screen.cursor.col == 0 {
-        let row = screen::active_row_index(screen, viewport);
-        if row == 0 || !screen.grid.rows[row].wrapped {
+        let prev_row = active_row.checked_sub(1)?;
+        let row = &screen.grid.rows[prev_row];
+        if !row.wrapped {
             return None;
         }
-        let prev_row = row - 1;
-        let last_col = screen.grid.rows[prev_row].cells.len().saturating_sub(1);
+        let last_col = row
+            .wrap_end
+            .unwrap_or(row.cells.len())
+            .min(row.cells.len())
+            .checked_sub(1)?;
         (prev_row, last_col)
     } else {
         return None;
@@ -1352,7 +1356,11 @@ fn try_extend_prev_main_cell(
         "Trying to extend previous cell at row {}, col {} with {:?} in {:?}",
         prev_row, prev_col, s, row.cells
     );
-    try_extend_row_cell(row, prev_col, s, legacy_emoji_compatibility)
+    let result = try_extend_row_cell(row, prev_col, s, legacy_emoji_compatibility)?;
+    if prev_row != active_row {
+        screen.grid.combined_predecessor_row = Some(prev_row);
+    }
+    Some(result)
 }
 
 fn extend_sized_predecessor(

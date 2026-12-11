@@ -291,6 +291,7 @@ impl Screen {
                 scrollback_limit,
                 total_popped: 0,
                 sized_text_changed: false,
+                combined_predecessor_row: None,
                 default_fg: fg,
                 default_fg_source: ColorSource::Default,
                 default_bg: bg,
@@ -500,6 +501,7 @@ pub(super) fn start_command_block(
         scrollback_limit: screen.grid.scrollback_limit,
         total_popped: 0,
         sized_text_changed: false,
+        combined_predecessor_row: None,
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
@@ -1746,6 +1748,46 @@ mod integration_tests {
         term.resize(4, 3);
         term.process(b"X");
         assert_eq!(term.row_text(0), "abcX");
+    }
+
+    #[test]
+    fn line_edits_inside_margins_preserve_printed_spaces_across_resize() {
+        for (text_row, edit, moved_row) in [(2, 'M', 1), (1, 'L', 2)] {
+            let mut term = TestTerm::new(8, 4, 10, 16, 8);
+            term.process(
+                format!(
+                    "\x1b[{text_row};1Habc \
+                     \x1b[?69h\x1b[1;5s\x1b[1;1H\x1b[{edit}\x1b[?69l\x1b[{moved_row};5H"
+                )
+                .as_bytes(),
+            );
+            term.resize(4, 4);
+            term.process(b"X");
+            assert_eq!(term.row_text(moved_row - 1), "abc ");
+            assert_eq!(term.cell_char(moved_row, 0), 'X');
+        }
+    }
+
+    #[test]
+    fn partial_scroll_in_a_tall_page_keeps_header_and_footer_fixed() {
+        for scroll in [b"\x1b[2S".as_slice(), b"\x1b[S\x1b[S".as_slice()] {
+            let mut term = TestTerm::new_80x24();
+            term.allow_host_resize();
+            term.process(b"\x1b[1 P\x1b[25tH\r\nA\r\nB\r\nC\r\nF\x1b[2;4r");
+            term.process(scroll);
+            for (row, expected) in ['H', 'C', ' ', ' ', 'F'].into_iter().enumerate() {
+                assert_eq!(term.cell_char(row as u32, 0), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn soft_reset_disables_margin_and_replacement_modes_in_both_buffers() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[?69h\x1b[1;5s\x1b[?42h\x1b[?1049h\x1b[!p\x1b[?1049l");
+        term.process(b"\x1b[?69$p\x1b[?42$p\x1b(Aabcdefgh#");
+        assert_eq!(term.take_pending_output(), b"\x1b[?69;2$y\x1b[?42;2$y");
+        assert_eq!(term.row_text(0), "abcdefgh# ");
     }
 
     #[test]

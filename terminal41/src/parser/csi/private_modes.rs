@@ -18,6 +18,33 @@ use crate::report::TextAreaSize;
 use crate::report::write_visibility_report;
 use crate::screen;
 
+pub(super) fn set_left_right_margin_mode(
+    modes: &mut TerminalModes,
+    screens: [&mut Screen; 2],
+    viewport: &Viewport,
+    enable: bool,
+) {
+    modes.declrmm = enable;
+    if !enable {
+        for screen in screens {
+            screen.left_margin = 0;
+            screen.right_margin = viewport.cols.saturating_sub(1);
+        }
+    }
+}
+
+pub(super) fn set_national_replacement_mode(
+    modes: &mut TerminalModes,
+    screens: [&mut Screen; 2],
+    enable: bool,
+) {
+    modes.decnrcm = enable;
+    for screen in screens {
+        screen.nrc_mode = enable;
+        screen.charset = charset::CharsetState::new();
+    }
+}
+
 pub(super) fn apply_private_mode(
     modes: &mut TerminalModes,
     screen: &mut Screen,
@@ -45,19 +72,9 @@ pub(super) fn apply_private_mode(
     } else if mode == mode::PrivateMode::Decncsm {
         modes.decncsm = enable;
     } else if mode == mode::PrivateMode::Declrmm {
-        modes.declrmm = enable;
-        if !enable {
-            for screen in [&mut *screen, &mut *stash] {
-                screen.left_margin = 0;
-                screen.right_margin = viewport.cols.saturating_sub(1);
-            }
-        }
+        set_left_right_margin_mode(modes, [screen, stash], viewport, enable);
     } else if mode == mode::PrivateMode::Decnrcm {
-        modes.decnrcm = enable;
-        for screen in [&mut *screen, &mut *stash] {
-            screen.nrc_mode = enable;
-            screen.charset = charset::CharsetState::new();
-        }
+        set_national_replacement_mode(modes, [screen, stash], enable);
     } else if mode == mode::PrivateMode::BracketedPaste {
         modes.bracketed_paste = enable;
     } else if mode == mode::PrivateMode::FocusReporting {

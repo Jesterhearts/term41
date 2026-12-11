@@ -185,31 +185,8 @@ pub(crate) fn scroll_up_in_rect(
     }
 
     for row in abs_top..end - n {
-        let src = row + n;
-        let has_wide_cells = grid.rows[src].has_wide_cells;
-        let may_have_kitty_placeholder = grid.rows[src].may_have_kitty_placeholder;
-        let cells = grid.rows[src].cells[l..r].to_vec();
-        let fg = grid.rows[src].fg[l..r].to_vec();
-        let fg_index = grid.rows[src].fg_index[l..r].to_vec();
-        let bg = grid.rows[src].bg[l..r].to_vec();
-        let bg_index = grid.rows[src].bg_index[l..r].to_vec();
-        let attrs = grid.rows[src].attrs[l..r].to_vec();
-        let ul_color = grid.rows[src].underline_color[l..r].to_vec();
-        let underline_index = grid.rows[src].underline_index[l..r].to_vec();
-        let links = grid.rows[src].links[l..r].to_vec();
-
-        grid.rows[row].invalidate_kitty_placeholders();
-        grid.rows[row].cells[l..r].clone_from_slice(&cells);
-        grid.rows[row].has_wide_cells |= has_wide_cells;
-        grid.rows[row].may_have_kitty_placeholder |= may_have_kitty_placeholder;
-        grid.rows[row].fg[l..r].copy_from_slice(&fg);
-        grid.rows[row].fg_index[l..r].copy_from_slice(&fg_index);
-        grid.rows[row].bg[l..r].copy_from_slice(&bg);
-        grid.rows[row].bg_index[l..r].copy_from_slice(&bg_index);
-        grid.rows[row].attrs[l..r].copy_from_slice(&attrs);
-        grid.rows[row].underline_color[l..r].copy_from_slice(&ul_color);
-        grid.rows[row].underline_index[l..r].copy_from_slice(&underline_index);
-        grid.rows[row].links[l..r].clone_from_slice(&links);
+        let cells = grid.rows[row + n].snap_range(l, r);
+        grid.rows[row].paste_range(&cells, l, cells.cells.len());
     }
 
     for row in end - n..end {
@@ -246,31 +223,8 @@ pub(crate) fn scroll_down_in_rect(
     }
 
     for row in ((abs_top + n)..=abs_bottom).rev() {
-        let src = row - n;
-        let has_wide_cells = grid.rows[src].has_wide_cells;
-        let may_have_kitty_placeholder = grid.rows[src].may_have_kitty_placeholder;
-        let cells = grid.rows[src].cells[l..r].to_vec();
-        let fg = grid.rows[src].fg[l..r].to_vec();
-        let fg_index = grid.rows[src].fg_index[l..r].to_vec();
-        let bg = grid.rows[src].bg[l..r].to_vec();
-        let bg_index = grid.rows[src].bg_index[l..r].to_vec();
-        let attrs = grid.rows[src].attrs[l..r].to_vec();
-        let ul_color = grid.rows[src].underline_color[l..r].to_vec();
-        let underline_index = grid.rows[src].underline_index[l..r].to_vec();
-        let links = grid.rows[src].links[l..r].to_vec();
-
-        grid.rows[row].invalidate_kitty_placeholders();
-        grid.rows[row].cells[l..r].clone_from_slice(&cells);
-        grid.rows[row].has_wide_cells |= has_wide_cells;
-        grid.rows[row].may_have_kitty_placeholder |= may_have_kitty_placeholder;
-        grid.rows[row].fg[l..r].copy_from_slice(&fg);
-        grid.rows[row].fg_index[l..r].copy_from_slice(&fg_index);
-        grid.rows[row].bg[l..r].copy_from_slice(&bg);
-        grid.rows[row].bg_index[l..r].copy_from_slice(&bg_index);
-        grid.rows[row].attrs[l..r].copy_from_slice(&attrs);
-        grid.rows[row].underline_color[l..r].copy_from_slice(&ul_color);
-        grid.rows[row].underline_index[l..r].copy_from_slice(&underline_index);
-        grid.rows[row].links[l..r].clone_from_slice(&links);
+        let cells = grid.rows[row - n].snap_range(l, r);
+        grid.rows[row].paste_range(&cells, l, cells.cells.len());
     }
 
     for row in abs_top..(abs_top + n) {

@@ -837,9 +837,9 @@ fn apply_main_csi(
                 );
             } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
                 screen::scroll_full_viewport_up(screen, &viewport, n);
-            } else if screen::page_can_scroll_down(screen, &viewport) {
-                screen::scroll_page_down(screen, &viewport, n);
             } else {
+                let preserve_top_origin_scrollback =
+                    preserve_top_origin_scrollback && !screen::page_memory_active(screen);
                 grid::scroll_up_in_region_with_scrollback_policy(
                     &mut screen.grid,
                     &viewport,
@@ -1732,23 +1732,20 @@ pub(crate) fn csi_apply(
             sync_screen_erase_defaults(screen, dec_color);
             screen.scroll_top = 0;
             screen.scroll_bottom = viewport.rows.saturating_sub(1);
-            screen.left_margin = 0;
-            screen.right_margin = viewport.cols.saturating_sub(1);
+            private_modes::set_left_right_margin_mode(modes, [screen, stash], viewport, false);
+            private_modes::set_national_replacement_mode(modes, [screen, stash], false);
             screen.saved_cursor = None;
             screen.current_hyperlink = None;
             screen.cursor_visible = true;
             screen.last_char = None;
             screen.tab_stops = screen::init_tab_stops(viewport.cols);
             screen.origin_mode = false;
-            screen.nrc_mode = false;
             screen.upss = charset::UserPreferredSupplementalSet::DecSupplemental;
             screen.autowrap = true;
             screen.app_cursor_keys = false;
             screen.attr_change_extent = grid::AttrChangeExtent::Stream;
             screen.app_keypad = false;
-            screen.charset = charset::CharsetState::new();
             modes.insert_mode = false;
-            modes.declrmm = false;
             *cursor_style = default_cursor_style;
         }
         ParsedCsiAction::ReportUserPreferredSupplementalSet => {

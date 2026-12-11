@@ -80,6 +80,9 @@ pub(crate) fn erase_in_display(
     images: &mut BTreeMap<u64, PlacedImage>,
     mode: u16,
 ) {
+    if matches!(mode, 0 | 2) {
+        grid.ensure_viewport_rows(viewport);
+    }
     let active = grid.active_row_index(cursor, viewport);
     let first_visible = viewport.top_index(grid.rows.len());
     let visible_end = (first_visible + viewport.rows as usize).min(grid.rows.len());

@@ -1481,6 +1481,46 @@ mod tests {
         assert_eq!(snap.rows.len(), 5);
         assert_eq!(snapshot_row_text(&snap.rows[0]), "A    ");
         assert_eq!(snapshot_row_text(&snap.rows[4]), "     ");
+
+        for (erase, first_erased_row) in [(b"\x1b[0J", 1), (b"\x1b[2J", 0)] {
+            let mut terminal = super::tests::terminal();
+            processor.process_bytes(&mut terminal, b"\x1b[?1049hA");
+            terminal.resize(5, 5);
+            processor.process_bytes(&mut terminal, b"\x1b[2;1H\x1b[41m");
+            processor.process_bytes(&mut terminal, erase);
+            processor.process_bytes(&mut terminal, b"\x1b[0m");
+            let snap = snapshot_terminal(&mut terminal);
+            for (index, row) in snap.rows.iter().enumerate() {
+                let expected = if index < first_erased_row {
+                    crate::ColorSource::Default
+                } else {
+                    crate::ColorSource::Indexed(1)
+                };
+                assert!(row.bg_source.iter().all(|color| *color == expected));
+            }
+        }
+    }
+
+    #[test]
+    fn combining_at_the_start_of_a_row_only_changes_a_soft_wrapped_predecessor() {
+        for (position, expected) in [
+            (b"abcde\x1b[2;1H".as_slice(), "d\u{301}"),
+            (b"abcd\r\n".as_slice(), "d"),
+        ] {
+            let mut terminal = terminal();
+            let mut processor = TerminalProcessor::new();
+            terminal.resize(4, 3);
+            processor.process_bytes(&mut terminal, b"\x1b[?1049h");
+            processor.process_bytes(&mut terminal, position);
+            let before = snapshot_terminal(&mut terminal);
+            processor.process_bytes(&mut terminal, "\u{301}".as_bytes());
+            let after = snapshot_terminal(&mut terminal);
+            assert_eq!(after.rows[0].cells[3].as_str(), expected);
+            assert_eq!(
+                before.rows[0].generation != after.rows[0].generation,
+                expected != "d",
+            );
+        }
     }
 
     #[test]
