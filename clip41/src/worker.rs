@@ -47,6 +47,7 @@ pub(super) struct ClipboardWorker {
 #[derive(Default)]
 struct AfterWrite {
     write_deadline: Option<Instant>,
+    selection_before_read: Option<String>,
     read: Option<(Request, Instant)>,
     primary_selection: Option<String>,
 }
@@ -264,21 +265,32 @@ fn finish_request(
     after_write: &Mutex<AfterWrite>,
 ) -> Option<Request> {
     let mut state = after_write.lock().unwrap();
-    if let Some(text) = state.primary_selection.take() {
+    if let Some(text) = state.selection_before_read.take() {
         return Some(Request::SetPrimarySelection(text));
     }
-    state.write_deadline = None;
     let expired = match state.read.take() {
         // The read owns the idle token before the write reports completion.
-        Some((read, deadline)) if Instant::now() < deadline => return Some(read),
+        Some((read, deadline)) if Instant::now() < deadline => {
+            if state.primary_selection.is_none() {
+                state.write_deadline = None;
+            }
+            return Some(read);
+        }
         expired => expired,
     };
-    let _ = idle.send(());
+    let next = state
+        .primary_selection
+        .take()
+        .map(Request::SetPrimarySelection);
+    if next.is_none() {
+        state.write_deadline = None;
+        let _ = idle.send(());
+    }
     drop(state);
     if let Some((Request::ReadText(_, callback), _)) = expired {
         callback(None);
     }
-    None
+    next
 }
 
 #[cfg(test)]
@@ -323,6 +335,7 @@ fn admit(
         && state.read.is_none()
         && state.write_deadline.is_some_and(|deadline| now < deadline)
     {
+        state.selection_before_read = state.primary_selection.take();
         state.read = Some((request, now + REQUEST_TIMEOUT));
         return Ok(());
     }
@@ -481,6 +494,7 @@ mod tests {
             ClipboardKind::Primary,
             Box::new(move |text| send.send(text).unwrap())
         ));
+        set_primary_selection(&worker, "later".into()).unwrap();
         let mut backend = WorkerBackend {
             retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
             ..Default::default()
@@ -496,6 +510,12 @@ mod tests {
         };
         callback(backend.get(kind).ok());
         assert_eq!(receive.recv().unwrap().as_deref(), Some("newest"));
+        let Some(Request::SetPrimarySelection(text)) = finish_request(&idle, &worker.after_write)
+        else {
+            panic!("the later copy must run after the paste");
+        };
+        backend.set(ClipboardKind::Primary, &text).unwrap();
+        assert_eq!(backend.get(ClipboardKind::Primary).unwrap(), "later");
     }
 
     #[test]
