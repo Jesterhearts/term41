@@ -1361,29 +1361,48 @@ mod kitty_encode_tests {
     }
 
     #[test]
-    fn advertised_f3_matches_legacy_key_encoding() {
+    fn advertised_navigation_keys_match_application_mode_encoding() {
         let mut terminal = terminal41::test_support::TestTerm::new_80x24();
-        terminal.process(b"\x1bP+q6b6633\x1b\\");
-        let output = terminal.take_pending_output();
-        let value = output
-            .strip_prefix(b"\x1bP1+r6b6633=")
-            .unwrap()
-            .strip_suffix(b"\x1b\\")
-            .unwrap();
-        let encoded = legacy_encode_named(
-            NamedKey::F3,
-            KeyLocation::Standard,
-            ModifiersState::empty(),
-            false,
-            false,
-            C1Mode::SevenBit,
-        )
-        .unwrap();
-        let hex = encoded
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        assert!(value.eq_ignore_ascii_case(hex.as_bytes()));
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        terminal.process(b"\x1b[?1h\x1b=");
+        let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
+        let app_keypad = terminal41::view::app_keypad(terminal.active());
+        for (name, key, normal) in [
+            ("kcuu1", NamedKey::ArrowUp, b"\x1b[A"),
+            ("kcud1", NamedKey::ArrowDown, b"\x1b[B"),
+            ("kcuf1", NamedKey::ArrowRight, b"\x1b[C"),
+            ("kcub1", NamedKey::ArrowLeft, b"\x1b[D"),
+            ("khome", NamedKey::Home, b"\x1b[H"),
+            ("kend", NamedKey::End, b"\x1b[F"),
+            ("kf3", NamedKey::F3, b"\x1bOR"),
+        ] {
+            let capability = hex(name.as_bytes());
+            terminal.process(format!("\x1bP+q{capability}\x1b\\").as_bytes());
+            let output = terminal.take_pending_output();
+            let value = output
+                .strip_prefix(format!("\x1bP1+r{capability}=").as_bytes())
+                .unwrap()
+                .strip_suffix(b"\x1b\\")
+                .unwrap();
+            let encode = |app_cursor, app_keypad| {
+                legacy_encode_named(
+                    key,
+                    KeyLocation::Standard,
+                    ModifiersState::empty(),
+                    app_cursor,
+                    app_keypad,
+                    C1Mode::SevenBit,
+                )
+                .unwrap()
+            };
+            assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor, app_keypad)).as_bytes()));
+            assert_eq!(encode(false, false), normal);
+        }
     }
 
     #[test]

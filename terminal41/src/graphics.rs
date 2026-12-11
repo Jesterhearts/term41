@@ -138,16 +138,19 @@ pub(crate) fn handle_kitty_graphics(
         .then(|| store.resolve_existing_id(&cmd))
         .flatten()
         .filter(|&id| store.virtual_placement(id, cmd.placement_id).is_some());
-    if cmd.action == b'd' && cmd.placement_id == 0 {
+    if cmd.action == b'd' {
         let pending = &mut terminal.images.pending_kitty_roots;
         match cmd.delete.to_ascii_lowercase() {
-            b'i' if cmd.image_id != 0 => {
+            b'i' if cmd.placement_id == 0 && cmd.image_id != 0 => {
                 pending.remove(&cmd.image_id);
             }
-            b'n' if cmd.image_number != 0 => {
+            b'n' if cmd.placement_id == 0 && cmd.image_number != 0 => {
                 if let Some(id) = store.resolve_existing_id(&cmd) {
                     pending.remove(&id);
                 }
+            }
+            b'r' if cmd.delete == b'R' => {
+                pending.retain(|id, _| !(cmd.src_x..=cmd.src_y).contains(id));
             }
             _ => {}
         }
@@ -2398,6 +2401,34 @@ mod tests {
             let images = visible_images(&term);
             assert_eq!((images[0].screen_row, images[0].screen_col), (3, 1));
         }
+    }
+
+    #[test]
+    fn kitty_image_uses_the_cursor_rows_physical_column() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[1;3H\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        term.process(b"\x1b[2;1H\x1b#6\x1b[2;3H\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        let images = visible_images(&term);
+        assert_eq!(images[0].screen_col, 2);
+        assert_eq!(images[1].screen_col, 4);
+    }
+
+    #[test]
+    fn a_kitty_range_delete_invalidates_pending_roots_in_that_range() {
+        let path = write_temp_payload("range-delete", &[255, 0, 0, 255]);
+        let payload = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        for id in [4, 6] {
+            term.process(format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,i={id};{payload}\x1b\\").as_bytes());
+        }
+        term.process(b"\x1b_Ga=d,d=R,x=3,y=5\x1b\\");
+        let requests = std::mem::take(&mut term.effects.kitty_file_requests);
+        for request in requests {
+            term.inner.apply_prepared_kitty_file(request.prepare());
+        }
+        assert!(term.kitty_images().get(4).is_none());
+        assert!(term.kitty_images().get(6).is_some());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

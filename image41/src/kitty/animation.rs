@@ -163,7 +163,12 @@ fn playback_position(
             .min(image.frames[0].gap);
         return position;
     }
-    let cycle: Duration = image.frames.iter().map(|frame| frame.gap).sum();
+    let (cycle, timed_frames) = image
+        .frames
+        .iter()
+        .fold((Duration::ZERO, 0), |(cycle, count), frame| {
+            (cycle + frame.gap, count + usize::from(!frame.gap.is_zero()))
+        });
     if cycle.is_zero() {
         return position;
     }
@@ -194,7 +199,12 @@ fn playback_position(
         let last = position.index + 1 == image.frames.len();
         if elapsed < gap {
             position.elapsed = elapsed;
-            if !(last && image.mode == PlaybackMode::Loading) {
+            let changes_frame = match image.mode {
+                PlaybackMode::Loading => !last,
+                PlaybackMode::Running => timed_frames > 1,
+                PlaybackMode::Stopped => false,
+            };
+            if changes_frame {
                 position.next_frame_in = Some(gap - elapsed);
             }
             return position;

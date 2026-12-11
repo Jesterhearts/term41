@@ -249,6 +249,27 @@ fn zero_gap_animation_does_not_spin() {
 }
 
 #[test]
+fn continuous_playback_only_schedules_a_change_to_a_different_frame() {
+    let now = Instant::now();
+    let mut store = store();
+    append(&mut store, [0, 255, 0, 255], "z=40", now);
+    control(&mut store, "r=1,z=-1,s=3", now);
+    let later = now + Duration::from_secs(100);
+    let sample = store.presentation(7, later).unwrap();
+    assert_eq!(sample.image.frames[0].pixels, [0, 255, 0, 255]);
+    assert_eq!(sample.next_frame_in, None);
+    append(&mut store, [0, 0, 255, 255], "z=20", later);
+    assert_eq!(
+        store.presentation(7, later).unwrap().next_frame_in,
+        Some(Duration::from_millis(40))
+    );
+    assert_eq!(
+        pixels(&store, later + Duration::from_millis(40)),
+        [0, 0, 255, 255]
+    );
+}
+
+#[test]
 fn invalid_control_frame_numbers_do_not_block_valid_controls() {
     let now = Instant::now();
     let mut store = store();

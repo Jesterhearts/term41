@@ -379,6 +379,7 @@ fn visible_physical_images(
         append_visible_physical_images(
             &mut visible,
             &screen.images,
+            &screen.grid.rows,
             0,
             cell_height,
             viewport_top,
@@ -395,6 +396,7 @@ fn visible_physical_images(
         append_visible_physical_images(
             &mut visible,
             &block.images,
+            &block.grid.rows,
             rendered_base,
             cell_height,
             viewport_top,
@@ -408,6 +410,7 @@ fn visible_physical_images(
     append_visible_physical_images(
         &mut visible,
         &screen.images,
+        &screen.grid.rows,
         rendered_base,
         cell_height,
         viewport_top,
@@ -423,6 +426,7 @@ fn visible_physical_images(
 fn append_visible_physical_images(
     visible: &mut Vec<VisibleImage>,
     images: &BTreeMap<u64, PlacedImage>,
+    rows: &std::collections::VecDeque<crate::Row>,
     rendered_base: usize,
     cell_height: u32,
     viewport_top: usize,
@@ -449,6 +453,15 @@ fn append_visible_physical_images(
         if rendered_row >= viewport_bottom as i64 || img_bottom <= viewport_top as i64 {
             continue;
         }
+        let col = if img.is_kitty {
+            let scale = usize::try_from(row)
+                .ok()
+                .and_then(|row| rows.get(row))
+                .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
+            col.saturating_mul(i64::from(scale))
+        } else {
+            col
+        };
         let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
             match &img.image {
                 crate::PlacedImageData::Inline(image) => {

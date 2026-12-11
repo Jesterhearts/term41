@@ -304,6 +304,7 @@ fn decode_background(
             }
         }
     }
+    drop(input);
     if worker.0.state.lock().unwrap().finished {
         return;
     }
@@ -425,8 +426,29 @@ mod tests {
             let first = playback.first_frame().unwrap();
             assert_eq!(first.delay.is_some(), animated);
             assert_eq!(playback.next_frame_in().is_some(), animated);
-            drop(playback);
+            #[cfg(target_os = "linux")]
+            if animated {
+                let source_path = path.canonicalize().unwrap();
+                assert!(
+                    std::fs::read_dir("/proc/self/fd")
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .filter_map(|fd| fd.path().read_link().ok())
+                        .all(|target| target != source_path)
+                );
+            }
             std::fs::remove_file(path).unwrap();
+            if animated {
+                let shared = &playback.source.0;
+                let (state, _) = shared.changed.wait_timeout_while(
+                    shared.state.lock().unwrap(),
+                    Duration::from_secs(5),
+                    |state| state.sequence == playback.seen && !state.finished,
+                ).unwrap();
+                assert!(state.sequence > playback.seen);
+                drop(state);
+                assert!(playback.advance().is_some());
+            }
         }
     }
 
