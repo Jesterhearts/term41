@@ -55,8 +55,7 @@ impl From<&terminal41::VisibleImage> for ImageSourceId {
 
 /// A single rectangular tile of an image in the atlas.
 ///
-/// Images smaller than [`IMAGE_ATLAS_SIZE`] on both axes produce exactly one
-/// tile covering the whole image; larger images produce a grid.
+/// Images can be split into a grid to fit or share an atlas page.
 #[derive(Clone, Copy)]
 pub struct ImageTile {
     pub page_index: usize,
@@ -197,7 +196,7 @@ impl ImageAtlas {
             return self.frame_images.get(&key);
         }
 
-        let regions = tile_regions(width, height, IMAGE_ATLAS_SIZE);
+        let regions = tile_regions(width, height, packed_tile_side(width, height));
         let mut tiles: Vec<ImageTile> = Vec::with_capacity(regions.len());
 
         for region in &regions {
@@ -239,6 +238,22 @@ impl ImageAtlas {
         }
         self.frame_pins.insert(key);
         self.cache.get(&key)
+    }
+}
+
+fn packed_tile_side(
+    width: u32,
+    height: u32,
+) -> u32 {
+    let half_page = IMAGE_ATLAS_SIZE / 2;
+    let largest = width.max(height);
+    // When both dimensions exceed half a page by a little, a single
+    // rectangle leaves unusable strips on two sides. Quarter-page tiles
+    // from different images can share a shelf, including their edge padding.
+    if width.min(height) > half_page && largest <= half_page + half_page / 8 {
+        half_page
+    } else {
+        IMAGE_ATLAS_SIZE
     }
 }
 
@@ -509,6 +524,78 @@ mod tests {
 
     const RED_SIXEL: &[u8] = b"\x1bP7q#1;2;100;0;0~\x1b\\";
     const BLUE_SIXEL: &[u8] = b"\x1bP7q#1;2;0;0;100~\x1b\\";
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn thirteen_distinct_1080_pixel_images_fit_in_one_frame() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        atlas.begin_frame();
+        for id in 0..13 {
+            let image =
+                DecodedImage::single_frame(1080, 1080, [id as u8, 12, 34, 255].repeat(1080 * 1080));
+            let entry = atlas
+                .ensure_cached(
+                    &device,
+                    &queue,
+                    TabId(1),
+                    ImageSourceId::Inline(id),
+                    0,
+                    &image,
+                    [0, 0, 1080, 1080],
+                )
+                .expect("every image in the contact sheet fits");
+            let pixels: u32 = entry
+                .tiles
+                .iter()
+                .map(|tile| {
+                    let [l, t, r, b] = tile.padding;
+                    (tile.alloc.width - l - r) * (tile.alloc.height - t - b)
+                })
+                .sum();
+            assert_eq!(pixels, 1080 * 1080);
+        }
+        atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn large_square_images_leave_room_for_a_narrow_image() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        atlas.begin_frame();
+        let square = DecodedImage::single_frame(1536, 1536, vec![255; 1536 * 1536 * 4]);
+        for id in 0..12 {
+            assert!(
+                atlas
+                    .ensure_cached(
+                        &device,
+                        &queue,
+                        TabId(1),
+                        ImageSourceId::Inline(id),
+                        0,
+                        &square,
+                        [0, 0, 1536, 1536],
+                    )
+                    .is_some()
+            );
+        }
+        let narrow = DecodedImage::single_frame(512, 700, vec![255; 512 * 700 * 4]);
+        assert!(
+            atlas
+                .ensure_cached(
+                    &device,
+                    &queue,
+                    TabId(1),
+                    ImageSourceId::Inline(12),
+                    0,
+                    &narrow,
+                    [0, 0, 512, 700],
+                )
+                .is_some()
+        );
+        atlas.end_frame();
+    }
 
     #[test]
     #[ignore = "requires a graphics adapter"]
