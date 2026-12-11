@@ -17,6 +17,8 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
 
 use arboard::Clipboard as ArboardClipboard;
 use arboard::Error;
@@ -40,6 +42,7 @@ const PING: u8 = 0;
 const READ_TEXT: u8 = 1;
 const WRITE_TEXT: u8 = 2;
 const READ_IMAGE: u8 = 3;
+const SHUTDOWN: u8 = 4;
 const OK: u8 = 0;
 const UNAVAILABLE: u8 = 1;
 const BACKEND_FAILED: u8 = 2;
@@ -53,29 +56,53 @@ static CHILDREN: Mutex<WorkerChildren> = Mutex::new(WorkerChildren {
     children: Vec::new(),
 });
 
-type WorkerChild = Mutex<Option<Child>>;
+struct WorkerChild {
+    child: Mutex<Option<Child>>,
+    exchanges: mpsc::SyncSender<Exchange>,
+}
 
 struct WorkerChildren {
     closed: bool,
     children: Vec<Weak<WorkerChild>>,
 }
 
-/// Terminate and reap platform workers independently of outstanding requests.
+/// Ask platform workers to release clipboard ownership, then reap them.
 /// Once called, this process cannot start another platform clipboard worker.
 pub fn shutdown_platform_workers() {
     let mut registry = CHILDREN.lock().unwrap();
     registry.closed = true;
-    for child in registry
+    let children: Vec<_> = registry
         .children
         .drain(..)
         .filter_map(|child| child.upgrade())
-    {
-        stop_child(&child);
+        .collect();
+    drop(registry);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    for worker in &children {
+        let (reply, _) = mpsc::sync_channel(1);
+        let _ = worker.exchanges.try_send((vec![SHUTDOWN], reply, deadline));
+    }
+    for worker in children {
+        if let Some(mut child) = worker.child.lock().unwrap().take() {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
 fn stop_child(child: &WorkerChild) {
-    let child = child.lock().unwrap().take();
+    let child = child.child.lock().unwrap().take();
     if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
@@ -93,24 +120,30 @@ pub(crate) fn worker_executable() -> Option<&'static Path> {
     WORKER.get().map(PathBuf::as_path)
 }
 
-type Exchange = (Vec<u8>, mpsc::SyncSender<io::Result<Vec<u8>>>);
+type Exchange = (Vec<u8>, mpsc::SyncSender<io::Result<Vec<u8>>>, Instant);
 
 pub(crate) struct ProcessClipboard {
     child: Arc<WorkerChild>,
-    exchanges: mpsc::SyncSender<Exchange>,
     failed: bool,
 }
 
 impl ProcessClipboard {
-    pub(crate) fn open(executable: &Path) -> Result<Self, Error> {
-        Self::open_command(Command::new(executable).arg(WORKER_ARG))
+    pub(crate) fn open(
+        executable: &Path,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        Self::open_command(Command::new(executable).arg(WORKER_ARG), deadline)
     }
 
-    fn open_command(command: &mut Command) -> Result<Self, Error> {
+    fn open_command(
+        command: &mut Command,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
         let mut registry = CHILDREN.lock().unwrap();
         if registry.closed {
             return Err(platform_error("Clipboard worker is shutting down"));
         }
+        check_deadline(deadline)?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -119,21 +152,23 @@ impl ProcessClipboard {
             .map_err(platform_error)?;
         let input = child.stdin.take().expect("piped clipboard worker input");
         let output = child.stdout.take().expect("piped clipboard worker output");
-        let child = Arc::new(Mutex::new(Some(child)));
+        let (exchanges, requests) = mpsc::sync_channel(1);
+        let child = Arc::new(WorkerChild {
+            child: Mutex::new(Some(child)),
+            exchanges,
+        });
         registry.children.retain(|child| child.strong_count() != 0);
         registry.children.push(Arc::downgrade(&child));
         drop(registry);
-        let (exchanges, requests) = mpsc::sync_channel(1);
         let mut clipboard = Self {
             child,
-            exchanges,
             failed: false,
         };
         std::thread::Builder::new()
             .name("clipboard-transport".into())
             .spawn(move || run_transport(input, output, requests))
             .map_err(platform_error)?;
-        clipboard.exchange(vec![PING])?;
+        clipboard.exchange_before(vec![PING], deadline)?;
         Ok(clipboard)
     }
 
@@ -149,6 +184,7 @@ impl ProcessClipboard {
         &mut self,
         kind: ClipboardKind,
         text: &str,
+        deadline: Instant,
     ) -> Result<(), Error> {
         if text.len() > TEXT_FRAME_LIMIT - 2 {
             return Err(platform_error("Clipboard text is too large"));
@@ -156,7 +192,7 @@ impl ProcessClipboard {
         let mut request = Vec::with_capacity(2 + text.len());
         request.extend([WRITE_TEXT, encode_selection(kind)]);
         request.extend(text.as_bytes());
-        self.exchange(request).map(|_| ())
+        self.exchange_before(request, deadline).map(|_| ())
     }
 
     pub(crate) fn get_image(&mut self) -> Result<ClipboardImage, Error> {
@@ -187,12 +223,24 @@ impl ProcessClipboard {
         &mut self,
         request: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
+        self.exchange_before(request, Instant::now() + crate::worker::REQUEST_TIMEOUT)
+    }
+
+    fn exchange_before(
+        &mut self,
+        request: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, Error> {
+        check_deadline(deadline)?;
         let (reply, result) = mpsc::sync_channel(1);
-        self.exchanges.try_send((request, reply)).map_err(|error| {
-            self.failed = true;
-            platform_error(error)
-        })?;
-        match result.recv_timeout(crate::worker::REQUEST_TIMEOUT) {
+        self.child
+            .exchanges
+            .try_send((request, reply, deadline))
+            .map_err(|error| {
+                self.failed = true;
+                platform_error(error)
+            })?;
+        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(mut frame)) if frame.first() == Some(&OK) => {
                 frame.remove(0);
                 Ok(frame)
@@ -226,6 +274,14 @@ impl ProcessClipboard {
     }
 }
 
+pub(crate) fn check_deadline(deadline: Instant) -> Result<(), Error> {
+    if Instant::now() < deadline {
+        Ok(())
+    } else {
+        Err(platform_error("Clipboard request timed out"))
+    }
+}
+
 impl Drop for ProcessClipboard {
     fn drop(&mut self) {
         stop_child(&self.child);
@@ -237,7 +293,11 @@ fn run_transport(
     mut output: impl Read,
     requests: mpsc::Receiver<Exchange>,
 ) {
-    while let Ok((request, reply)) = requests.recv() {
+    while let Ok((request, reply, deadline)) = requests.recv() {
+        if Instant::now() >= deadline {
+            let _ = reply.send(Err(io::ErrorKind::TimedOut.into()));
+            continue;
+        }
         let result = write_frame(&mut input, &request).and_then(|()| read_frame(&mut output));
         let failed = result.is_err();
         let _ = reply.send(result);
@@ -334,6 +394,13 @@ fn run_worker<Backend>(
     initialized.store(true, Ordering::Release);
     let mut output = io::stdout().lock();
     while let Ok(request) = receive.recv() {
+        if request == [SHUTDOWN] {
+            // Arboard hands clipboard contents to the X11 clipboard manager
+            // when its last handle is dropped.
+            drop(clipboard);
+            let _ = write_frame(&mut output, &[OK]);
+            return ExitCode::SUCCESS;
+        }
         let response = handle_request(&mut clipboard, &request).unwrap_or_else(error_reply);
         if write_frame(&mut output, &response).is_err() {
             break;
@@ -468,7 +535,11 @@ mod tests {
     use super::*;
 
     fn open_test_worker(script: &str) -> ProcessClipboard {
-        ProcessClipboard::open_command(Command::new("/bin/sh").args(["-c", script])).unwrap()
+        ProcessClipboard::open_command(
+            Command::new("/bin/sh").args(["-c", script]),
+            Instant::now() + crate::worker::REQUEST_TIMEOUT,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -578,10 +649,10 @@ printf '\005\000\000\000\002lost'
         let mut worker =
             open_test_worker("printf '\\001\\000\\000\\000\\000'\nIFS= read -r unused");
         let child = worker.child.clone();
-        let pid = child.lock().unwrap().as_ref().unwrap().id();
+        let pid = child.child.lock().unwrap().as_ref().unwrap().id();
         let read = std::thread::spawn(move || worker.get(ClipboardKind::Clipboard));
         stop_child(&child);
-        assert!(child.lock().unwrap().is_none());
+        assert!(child.child.lock().unwrap().is_none());
         assert!(read.join().unwrap().is_err());
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
@@ -596,7 +667,7 @@ printf '\005\000\000\000\002lost'
         assert!(worker.failed());
 
         let pid = {
-            let mut child = worker.child.lock().unwrap();
+            let mut child = worker.child.child.lock().unwrap();
             let child = child.as_mut().unwrap();
             assert!(child.try_wait().unwrap().is_none());
             child.id()

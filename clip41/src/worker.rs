@@ -96,9 +96,9 @@ enum PlatformClipboard {
 }
 
 impl PlatformClipboard {
-    fn open() -> Result<Self, arboard::Error> {
+    fn open(deadline: Instant) -> Result<Self, arboard::Error> {
         if let Some(executable) = super::worker_process::worker_executable() {
-            ProcessClipboard::open(executable).map(Self::Process)
+            ProcessClipboard::open(executable, deadline).map(Self::Process)
         } else {
             ArboardClipboard::new().map(Self::Direct)
         }
@@ -114,13 +114,16 @@ impl WorkerBackend {
         self.write_failed[usize::from(kind == ClipboardKind::Primary)] = failed;
     }
 
-    fn reconnect(&mut self) {
+    fn reconnect(
+        &mut self,
+        deadline: Instant,
+    ) {
         if self.clipboard.is_none()
             && self
                 .retry_at
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
-            match PlatformClipboard::open() {
+            match PlatformClipboard::open(deadline) {
                 Ok(clipboard) => self.clipboard = Some(clipboard),
                 Err(error) => {
                     log::debug!("Clipboard unavailable; using the local buffer: {error}");
@@ -141,7 +144,7 @@ impl WorkerBackend {
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
             return Ok(self.fallback.slot(kind).clone());
         }
-        self.reconnect();
+        self.reconnect(Instant::now() + REQUEST_TIMEOUT);
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind),
@@ -155,21 +158,34 @@ impl WorkerBackend {
         &mut self,
         kind: ClipboardKind,
         text: &str,
+        deadline: Instant,
     ) -> Result<super::WriteOutcome, arboard::Error> {
         use super::WriteOutcome;
+        if Instant::now() >= deadline {
+            self.set_write_result(kind, true);
+            return Err(arboard::Error::Unknown {
+                description: "Clipboard request timed out".into(),
+            });
+        }
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
             self.fallback.set(kind, text);
             self.set_write_result(kind, false);
             return Ok(WriteOutcome::LocalOnly);
         }
-        self.reconnect();
+        self.reconnect(deadline);
+        if Instant::now() >= deadline {
+            self.set_write_result(kind, true);
+            return Err(arboard::Error::Unknown {
+                description: "Clipboard request timed out".into(),
+            });
+        }
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => {
                 set_real(clipboard, kind, text).map(|()| WriteOutcome::System)
             }
-            Some(PlatformClipboard::Process(clipboard)) => {
-                clipboard.set(kind, text).map(|()| WriteOutcome::System)
-            }
+            Some(PlatformClipboard::Process(clipboard)) => clipboard
+                .set(kind, text, deadline)
+                .map(|()| WriteOutcome::System),
             None => {
                 self.fallback.set(kind, text);
                 Ok(WriteOutcome::LocalOnly)
@@ -188,15 +204,13 @@ impl WorkerBackend {
         text: &str,
         deadline: Instant,
     ) {
-        if Instant::now() >= deadline {
-            self.set_write_result(ClipboardKind::Primary, true);
-        } else if let Err(error) = self.set(ClipboardKind::Primary, text) {
+        if let Err(error) = self.set(ClipboardKind::Primary, text, deadline) {
             log::warn!("could not copy primary selection: {error}");
         }
     }
 
     fn get_image(&mut self) -> Result<ClipboardImage, arboard::Error> {
-        self.reconnect();
+        self.reconnect(Instant::now() + REQUEST_TIMEOUT);
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => clipboard.get_image().and_then(|image| {
                 if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
@@ -257,21 +271,18 @@ fn run(
                 callback(text);
             }
             Request::SetText(kind, text, reply) => {
-                let result = backend.set(kind, &text).map(|_| ());
+                let result = backend
+                    .set(kind, &text, Instant::now() + REQUEST_TIMEOUT)
+                    .map(|_| ());
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
             Request::SetSelections(kinds, text, callback, deadline) => {
                 use super::WriteOutcome;
-                let expired = Instant::now() >= deadline;
                 let outcome = kinds
                     .into_iter()
                     .map(|kind| {
-                        if expired {
-                            backend.set_write_result(kind, true);
-                            return WriteOutcome::Failed;
-                        }
-                        backend.set(kind, &text).unwrap_or_else(|error| {
+                        backend.set(kind, &text, deadline).unwrap_or_else(|error| {
                             log::warn!("clipboard set failed: {error}");
                             WriteOutcome::Failed
                         })
@@ -555,13 +566,17 @@ mod tests {
         );
         let read = begin_get_text(&worker, kind, None, true).unwrap();
 
-        backend.set(kind, &first).unwrap();
+        backend
+            .set(kind, &first, Instant::now() + REQUEST_TIMEOUT)
+            .unwrap();
         let Some(Request::SetSelections(_, second, _, _)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("second write")
         };
-        backend.set(kind, &second).unwrap();
+        backend
+            .set(kind, &second, Instant::now() + REQUEST_TIMEOUT)
+            .unwrap();
         let Some(Request::GetText(kind, reply, _)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("read")
@@ -596,7 +611,13 @@ mod tests {
         else {
             panic!("newest copy must run first");
         };
-        backend.set(ClipboardKind::Primary, &text).unwrap();
+        backend
+            .set(
+                ClipboardKind::Primary,
+                &text,
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+            .unwrap();
         let Some(Request::ReadText(kind, callback)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("paste must run after the copy");
@@ -608,7 +629,13 @@ mod tests {
         else {
             panic!("the later copy must run after the paste");
         };
-        backend.set(ClipboardKind::Primary, &text).unwrap();
+        backend
+            .set(
+                ClipboardKind::Primary,
+                &text,
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+            .unwrap();
         assert_eq!(backend.get(ClipboardKind::Primary, false).unwrap(), "later");
     }
 
@@ -653,7 +680,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            backend.set(ClipboardKind::Clipboard, "draft").unwrap(),
+            backend
+                .set(
+                    ClipboardKind::Clipboard,
+                    "draft",
+                    Instant::now() + REQUEST_TIMEOUT
+                )
+                .unwrap(),
             super::super::WriteOutcome::LocalOnly
         );
         assert_eq!(
@@ -667,7 +700,13 @@ mod tests {
     fn local_primary_copy_and_paste_do_not_connect_to_the_system_clipboard() {
         let mut backend = WorkerBackend::default();
         assert_eq!(
-            backend.set(ClipboardKind::Primary, "primary").unwrap(),
+            backend
+                .set(
+                    ClipboardKind::Primary,
+                    "primary",
+                    Instant::now() + REQUEST_TIMEOUT
+                )
+                .unwrap(),
             super::super::WriteOutcome::LocalOnly
         );
         assert_eq!(
