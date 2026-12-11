@@ -380,7 +380,13 @@ fn shell_history_entries(
         history.loaded = None;
         history.next_load = None;
     }
-    if reported == Some(ShellHistoryFile::Disabled) {
+    if reported == Some(ShellHistoryFile::Disabled)
+        && !(shellhist41::ShellHistoryContext {
+            environment: history.environment.as_deref(),
+            cwd: history.directory.as_deref(),
+        })
+        .has_atuin_session()
+    {
         return Vec::new();
     }
     let limit = config.max_history;
@@ -395,27 +401,32 @@ fn shell_history_entries(
         let worker = thread::Builder::new()
             .name("shell-history".into())
             .spawn(move || {
+                let context = shellhist41::ShellHistoryContext {
+                    environment: environment.as_deref(),
+                    cwd: directory.as_deref(),
+                };
+                let options = shellhist41::ShellHistoryOptions {
+                    max_entries: limit,
+                    ..shellhist41::ShellHistoryOptions::default()
+                };
                 let entries = match &reported {
-                    Some(ShellHistoryFile::Bash(path)) => {
-                        shellhist41::load_history_file(path, ShellHistorySource::Bash, limit)
-                    }
-                    Some(ShellHistoryFile::Zsh(path)) => {
-                        shellhist41::load_history_file(path, ShellHistorySource::Zsh, limit)
-                    }
                     Some(ShellHistoryFile::PowerShell(path)) => {
                         shellhist41::load_powershell_history_file(path, limit)
                     }
-                    Some(ShellHistoryFile::Disabled) => Ok(Vec::new()),
-                    None => shellhist41::load_shell_history(
-                        shellhist41::ShellHistoryContext {
-                            environment: environment.as_deref(),
-                            cwd: directory.as_deref(),
-                        },
-                        &shellhist41::ShellHistoryOptions {
-                            max_entries: limit,
-                            ..shellhist41::ShellHistoryOptions::default()
-                        },
+                    Some(ShellHistoryFile::Bash(path)) => shellhist41::load_reported_shell_history(
+                        context,
+                        &options,
+                        Some((path, ShellHistorySource::Bash)),
                     ),
+                    Some(ShellHistoryFile::Zsh(path)) => shellhist41::load_reported_shell_history(
+                        context,
+                        &options,
+                        Some((path, ShellHistorySource::Zsh)),
+                    ),
+                    Some(ShellHistoryFile::Disabled) => {
+                        shellhist41::load_reported_shell_history(context, &options, None)
+                    }
+                    None => shellhist41::load_shell_history(context, &options),
                 }
                 .map(|entries| {
                     entries

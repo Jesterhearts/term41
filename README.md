@@ -605,8 +605,9 @@ Notes:
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands
   discovered from the window's launch `PATH` plus `[command_editor]` `binary_dirs`, JSON command
-  completion files, and paths relative to the shell's OSC-reported current directory. JSON
-  completion files are configured with
+  completion files, and paths relative to the shell's current directory. When the prompt reports
+  both its logical and physical directory, term41 uses the physical directory for filesystem lookups
+  and keeps the logical path for display. JSON completion files are configured with
   `completion_files = ["~/.config/term41/completions/cargo.json"]` and may contain one command
   object, a list of command objects, or `{ "commands": [...] }`. Each command object uses `command`
   and `subcommands`; subcommands may be an array like
@@ -617,9 +618,10 @@ Notes:
   `merge_extra_dirs = false` to make `binary_dirs` replace the default list. Set
   `deep_history_integration = true` to let `shellhist41` attempt read-only discovery of the active
   shell history and merge those entries into editor history navigation and completion. It currently
-  supports bash, zsh, fish, PowerShell/PowerShell Core, and Atuin-backed history when Atuin is
-  active. Discovered commands are offered only where a shell command can start, so they do not
-  pollute normal argument completion. For history completions, Tab accepts the next
+  supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and Atuin-backed history when Atuin is
+  active. Bash, Zsh, and PowerShell hooks report their current history file and whether native
+  history is disabled. Discovered commands are offered only where a shell command can start, so they
+  do not pollute normal argument completion. For history completions, Tab accepts the next
   whitespace-delimited token or path element, while Right accepts the full visible history item.
   When a filesystem path has multiple matches, Tab cycles the ghost candidate and Right accepts the
   active one; ambiguous completions show up to five ranked matches near the shell cursor, and

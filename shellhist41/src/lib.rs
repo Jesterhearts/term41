@@ -66,6 +66,10 @@ pub struct ShellHistoryContext<'a> {
 }
 
 impl ShellHistoryContext<'_> {
+    pub fn has_atuin_session(self) -> bool {
+        self.var("ATUIN_SESSION").is_some() || self.var("ATUIN_HISTORY_ID").is_some()
+    }
+
     fn var(
         self,
         name: &str,
@@ -205,18 +209,11 @@ pub fn load_shell_history(
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     let shell = context.shell();
-    let mut last_error = None;
-    let atuin_present =
-        context.var("ATUIN_SESSION").is_some() || context.var("ATUIN_HISTORY_ID").is_some();
-    if options.prefer_atuin
-        && atuin_present
-        && let Some(program) = context.find_on_path("atuin")
-    {
-        match load_atuin_history(context, &program, options) {
-            Ok(entries) => return Ok(entries),
-            Err(error) => last_error = Some(error),
-        }
-    }
+    let last_error = match active_atuin_history(context, options) {
+        Some(Ok(entries)) => return Ok(entries),
+        Some(Err(error)) => Some(error),
+        None => None,
+    };
 
     match (detect_shell_provider(shell.as_deref()), shell) {
         (Some(provider @ (ShellHistorySource::Bash | ShellHistorySource::Zsh)), _) => {
@@ -228,6 +225,33 @@ pub fn load_shell_history(
         }
         (_, shell) => Err(last_error.unwrap_or(ShellHistoryError::UnsupportedShell(shell))),
     }
+}
+
+/// Read the history source reported by a shell. `None` means native file
+/// history is disabled. An active Atuin session still takes precedence.
+pub fn load_reported_shell_history(
+    context: ShellHistoryContext<'_>,
+    options: &ShellHistoryOptions,
+    file: Option<(&Path, ShellHistorySource)>,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    if let Some(Ok(entries)) = active_atuin_history(context, options) {
+        return Ok(entries);
+    }
+    match file {
+        Some((path, source)) => load_history_file(path, source, options.max_entries),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn active_atuin_history(
+    context: ShellHistoryContext<'_>,
+    options: &ShellHistoryOptions,
+) -> Option<Result<Vec<ShellHistoryEntry>, ShellHistoryError>> {
+    if !options.prefer_atuin || !context.has_atuin_session() {
+        return None;
+    }
+    let program = context.find_on_path("atuin")?;
+    Some(load_atuin_history(context, &program, options))
 }
 
 pub fn detect_current_shell() -> Option<ShellHistorySource> {
@@ -263,7 +287,7 @@ fn load_file_history(
 }
 
 /// Read an effective history path reported by a running shell.
-pub fn load_history_file(
+fn load_history_file(
     path: &Path,
     provider: ShellHistorySource,
     limit: usize,
@@ -1079,6 +1103,34 @@ mod tests {
             commands,
             (81..=100).map(|n| format!("entry {n}")).collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reported_native_history_does_not_disable_an_active_atuin_session() {
+        let root =
+            std::env::temp_dir().join(format!("term41-atuin-reported-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let program =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atuin-provider.sh");
+        std::os::unix::fs::symlink(program, root.join("atuin")).unwrap();
+        let environment = [
+            ("ATUIN_SESSION".into(), "example".into()),
+            ("PATH".into(), root.clone().into_os_string()),
+        ];
+        let context = ShellHistoryContext {
+            environment: Some(&environment),
+            cwd: Some(&root),
+        };
+        let options = ShellHistoryOptions {
+            max_entries: 20,
+            ..Default::default()
+        };
+        let entries = load_reported_shell_history(context, &options, None).unwrap();
+        let newest = entries.last().unwrap();
+        assert_eq!(newest.source, ShellHistorySource::Atuin);
+        assert_eq!(newest.command, "entry 100");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
