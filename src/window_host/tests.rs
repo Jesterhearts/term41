@@ -1076,6 +1076,50 @@ fn downloads_use_the_permission_queue_only_for_the_active_tab() {
 
 #[cfg(unix)]
 #[test]
+fn download_overflow_from_both_queues_is_reported_together() {
+    let (mut host, _) = headless_host();
+    let id = TabId(1);
+    let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    let route = endpoint.route.clone();
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+
+    request_permission(
+        &mut host,
+        id,
+        PermissionRequest::OpenLink("https://example.com".into()),
+    );
+    route.pending_permissions.lock().files = terminal41::TerminalEffects {
+        iterm_downloads: (1..=4)
+            .map(|number| terminal41::ItermDownload {
+                suggested_name: Some(format!("{number}.txt")),
+                bytes: vec![number],
+            })
+            .collect(),
+        dropped_iterm_downloads: 1,
+        ..Default::default()
+    };
+    super::receive_permission_requests(&mut host, id);
+
+    let queued = &host.modals.queued_permission_requests;
+    let names: Vec<_> = queued
+        .iter()
+        .map(|(_, request)| match request {
+            PermissionRequest::ItermDownload(download) => {
+                download.suggested_name.as_deref().unwrap()
+            }
+            _ => panic!("unexpected queued permission"),
+        })
+        .collect();
+    assert_eq!(names, ["1.txt", "2.txt", "3.txt"]);
+    assert_eq!(
+        host.render.input_state.lock().toast.as_ref().unwrap().text,
+        "2 downloads dropped: approval queue is full"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn canceling_recording_finalization_resumes_pending_permissions() {
     let (mut host, _) = headless_host();
     let id = TabId(1);

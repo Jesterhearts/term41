@@ -1960,7 +1960,7 @@ pub(crate) fn handle_iterm_graphics(
                 bytes: cmd.payload,
             });
         } else {
-            tracing::debug!("Discarded an iTerm2 download because the terminal batch is full");
+            effects.dropped_iterm_downloads = effects.dropped_iterm_downloads.saturating_add(1);
         }
         return;
     }
@@ -2557,6 +2557,29 @@ mod tests {
         assert_eq!(downloads[1].bytes, b"bc");
         assert!(visible_images(&term).is_empty());
         assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn iterm_download_batches_keep_the_first_four_and_count_overflow() {
+        let downloads = [
+            "\x1b]1337;File=name=YQ==:YQ==\x07",
+            "\x1b]1337;File=name=Yg==:Yg==\x07",
+            "\x1b]1337;File=name=Yw==:Yw==\x07",
+            "\x1b]1337;File=name=ZA==:ZA==\x07",
+            "\x1b]1337;File=name=ZQ==:ZQ==\x07",
+        ];
+        for split in [0, 3] {
+            let mut term = TestTerm::new_80x24();
+            term.process(downloads[..split].concat().as_bytes());
+            term.process(downloads[split..].concat().as_bytes());
+            let offers = &term.effects.iterm_downloads;
+            let names: Vec<_> = offers
+                .iter()
+                .map(|offer| offer.suggested_name.as_deref().unwrap())
+                .collect();
+            assert_eq!(names, ["a", "b", "c", "d"]);
+            assert_eq!(term.effects.dropped_iterm_downloads, 1);
+        }
     }
 
     #[test]

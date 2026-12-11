@@ -83,7 +83,6 @@ use super::permission_key_decision;
 use super::plain_control_character_key;
 use super::refresh_command_editor_view_for_tab;
 use super::report_unhandled_action;
-use super::request_permission;
 use super::request_window_grid_size;
 use super::scroll_host_history_deletion;
 use super::send;
@@ -455,6 +454,7 @@ pub(crate) fn apply_terminal_effects(
         clipboard_requests,
         kitty_file_requests,
         iterm_downloads,
+        dropped_iterm_downloads,
     } = effects;
     let _ = target.writer.write_reply(&host_bytes);
     for reply in clipboard_replies {
@@ -473,6 +473,7 @@ pub(crate) fn apply_terminal_effects(
         clipboard_requests.is_empty()
             && kitty_file_requests.is_empty()
             && iterm_downloads.is_empty()
+            && dropped_iterm_downloads == 0
     );
     let has_cached_editor_view = {
         let state = host.render.input_state.lock();
@@ -491,6 +492,7 @@ pub(crate) fn receive_permission_requests(
         return;
     };
     let pending = std::mem::take(&mut *target.route.pending_permissions.lock());
+    let mut dropped = pending.files.dropped_iterm_downloads;
     for request in pending
         .clipboard
         .into_iter()
@@ -510,8 +512,11 @@ pub(crate) fn receive_permission_requests(
                 .map(PermissionRequest::ItermDownload),
         )
     {
-        request_permission(host, tab_id, request);
+        if super::permissions::queue_permission_request(host, tab_id, request) {
+            dropped = dropped.saturating_add(1);
+        }
     }
+    super::permissions::notify_dropped_downloads(host, dropped);
 }
 
 pub(crate) fn resolve_permission_request(

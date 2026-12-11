@@ -43,6 +43,8 @@ pub struct TerminalEffects {
     pub kitty_file_requests: Vec<KittyFileRequest>,
     /// Host-driven downloads that need app-level approval.
     pub iterm_downloads: Vec<ItermDownload>,
+    /// Completed downloads dropped because a pending request batch was full.
+    pub dropped_iterm_downloads: usize,
 }
 
 impl TerminalEffects {
@@ -57,6 +59,7 @@ impl TerminalEffects {
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
             && self.iterm_downloads.is_empty()
+            && self.dropped_iterm_downloads == 0
     }
 
     /// Merge another batch into this one, preserving the latest resize
@@ -87,11 +90,10 @@ impl TerminalEffects {
             }
         }
         let available = MAX_PERMISSION_REQUESTS.saturating_sub(self.iterm_downloads.len());
-        if other.iterm_downloads.len() > available {
-            tracing::debug!(
-                "Discarded iTerm2 downloads because the pending request limit was reached"
-            );
-        }
+        self.dropped_iterm_downloads = self
+            .dropped_iterm_downloads
+            .saturating_add(other.dropped_iterm_downloads)
+            .saturating_add(other.iterm_downloads.len().saturating_sub(available));
         self.iterm_downloads
             .extend(other.iterm_downloads.into_iter().take(available));
     }

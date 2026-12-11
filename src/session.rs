@@ -343,6 +343,7 @@ pub(crate) fn spawn_session(
                     clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
                     kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),
                     iterm_downloads: std::mem::take(&mut effects.iterm_downloads),
+                    dropped_iterm_downloads: std::mem::take(&mut effects.dropped_iterm_downloads),
                     ..TerminalEffects::default()
                 };
                 if !requests.is_empty() {

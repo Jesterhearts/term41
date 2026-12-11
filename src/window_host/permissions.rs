@@ -66,16 +66,41 @@ pub(crate) fn request_permission(
     tab_id: TabId,
     request: PermissionRequest,
 ) {
+    if queue_permission_request(host, tab_id, request) {
+        notify_dropped_downloads(host, 1);
+    }
+}
+
+pub(super) fn notify_dropped_downloads(
+    host: &mut WindowHost,
+    dropped: usize,
+) {
+    match dropped {
+        0 => {}
+        1 => super::show_toast(host, "Download dropped: approval queue is full"),
+        _ => super::show_toast(
+            host,
+            format!("{dropped} downloads dropped: approval queue is full"),
+        ),
+    }
+}
+
+/// Returns true if a download was dropped because the approval queue was full.
+pub(super) fn queue_permission_request(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: PermissionRequest,
+) -> bool {
     if host.input.active_tab != Some(tab_id) {
         resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
-        return;
+        return false;
     }
     if matches!(
         request,
         PermissionRequest::Clipboard(terminal41::ClipboardRequest::Read { .. }, None)
     ) {
         super::show_toast(host, UNVERIFIED_CLIPBOARD_READ);
-        return;
+        return false;
     }
     let modal = host.modals.permission_modal.as_ref();
     if modal.is_some()
@@ -96,24 +121,21 @@ pub(crate) fn request_permission(
                 .iter()
                 .any(|(tab, queued)| *tab == tab_id && queued.coalesces_with(&request))
         {
-            return;
+            return false;
         }
         if pending.len() >= 3 {
-            if matches!(
+            let dropped_download = matches!(
                 request,
                 PermissionRequest::ItermDownload(_) | PermissionRequest::SaveDownloadCopy { .. }
-            ) {
-                tracing::debug!(
-                    "Discarded an iTerm2 download because the permission queue is full"
-                );
-            }
+            );
             resolve_permission_request(host, tab_id, request, PermissionDecision::Deny);
-        } else {
-            pending.push_back((tab_id, request));
+            return dropped_download;
         }
-        return;
+        pending.push_back((tab_id, request));
+        return false;
     }
     show_permission_modal(host, tab_id, request);
+    false
 }
 
 fn show_permission_modal(
