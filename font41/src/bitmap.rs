@@ -18,8 +18,8 @@ use read_fonts::FontRef;
 use read_fonts::TableProvider;
 use read_fonts::tables::bitmap::BitmapContent;
 use read_fonts::tables::bitmap::BitmapDataFormat;
+use read_fonts::tables::sbix::Strike;
 use read_fonts::types::GlyphId;
-use read_fonts::types::Tag;
 use resvg::tiny_skia::FilterQuality;
 use resvg::tiny_skia::Pixmap;
 use resvg::tiny_skia::PixmapPaint;
@@ -32,13 +32,11 @@ pub(crate) fn has_png_bitmap(
     glyph: GlyphId,
 ) -> bool {
     if let Ok(sbix) = font.sbix()
-        && sbix.strikes().iter().filter_map(Result::ok).any(|strike| {
-            strike
-                .glyph_data(glyph)
-                .ok()
-                .flatten()
-                .is_some_and(|data| data.graphic_type() == Tag::new(b"png "))
-        })
+        && sbix
+            .strikes()
+            .iter()
+            .filter_map(Result::ok)
+            .any(|strike| sbix_png(&strike, glyph).is_some())
     {
         return true;
     }
@@ -57,6 +55,24 @@ pub(crate) fn has_png_bitmap(
     false
 }
 
+fn sbix_png<'a>(
+    strike: &Strike<'a>,
+    mut glyph: GlyphId,
+) -> Option<&'a [u8]> {
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let data = strike.glyph_data(glyph).ok()??;
+        match data.graphic_type().to_be_bytes() {
+            [b'p', b'n', b'g', b' '] => return Some(data.data()),
+            [b'd', b'u', b'p', b'e'] if seen.insert(glyph) => {
+                let target = u16::from_be_bytes(data.data().try_into().ok()?);
+                glyph = GlyphId::new(u32::from(target));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Rasterise a glyph via the font's `sbix` table. Returns `None` when the
 /// font lacks `sbix`, the glyph has no entry, or the payload is not in a
 /// format we decode (we accept PNG only - JPEG/TIFF are spec-legal but vanish
@@ -73,10 +89,9 @@ pub fn rasterize_sbix(
         .filter_map(|i| strikes.get(i).ok())
         .collect();
     ranked.sort_by_key(|strike| strike_rank(strike.ppem().into(), cell_height));
-    let pixmap = ranked.iter().find_map(|strike| {
-        let glyph = strike.glyph_data(GlyphId::new(glyph_id.into())).ok()??;
-        (glyph.graphic_type() == Tag::new(b"png ")).then(|| decode_png(glyph.data()))?
-    })?;
+    let pixmap = ranked
+        .iter()
+        .find_map(|strike| decode_png(sbix_png(strike, GlyphId::new(glyph_id.into()))?))?;
     Some(place_emoji(font, pixmap, cell_width, cell_height))
 }
 
@@ -133,11 +148,28 @@ fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
     );
     let mut reader = decoder.read_info().ok()?;
 
-    let mut rgba = vec![0u8; reader.output_buffer_size()?];
-    let frame = reader.next_frame(&mut rgba).ok()?;
+    let mut decoded = vec![0u8; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut decoded).ok()?;
     let width = frame.width;
     let height = frame.height;
-    rgba.truncate(frame.buffer_size());
+    decoded.truncate(frame.buffer_size());
+    let mut rgba = match frame.color_type {
+        png::ColorType::Rgba => decoded,
+        png::ColorType::Rgb => decoded
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        png::ColorType::Grayscale => decoded.into_iter().flat_map(|g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => decoded
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[g, a]| [g, g, g, a])
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
 
     // png gives us straight (non-premultiplied) RGBA. The atlas (and shader)
     // expect premultiplied RGBA on the color path - matches what raqote

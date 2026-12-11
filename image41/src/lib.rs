@@ -260,6 +260,18 @@ fn decode_jpeg_bounded(
     if expected_len > max_bytes {
         return None;
     }
+    if decoder.input_colorspace() == Some(ColorSpace::RGB) {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::RGB));
+        let rgb = decoder.decode().ok()?;
+        if rgb.len() != expected_len / 4 * 3 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(expected_len);
+        for pixel in rgb.as_chunks::<3>().0 {
+            pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+        }
+        return Some(DecodedImage::single_frame(width, height, pixels));
+    }
     let pixels = decoder.decode().ok()?;
     if pixels.len() != expected_len {
         return None;
@@ -293,6 +305,26 @@ pub(crate) const SMALL_JPEG_B64: &str = concat!(
 mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
+
+    #[test]
+    fn rgb_jpeg_decodes_with_opaque_alpha_and_respects_the_rgba_budget() {
+        let data = BASE64
+            .decode(concat!(
+                "/9j/7gAOQWRvYmUAZAAAAAAA/\
+                 9sAQwAIBgYHBgUIBwcHCQkICgwUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHC",
+                "g3KSwwMTQ0NB8nOT04MjwuMzQy/8AAEQgACAAIA1IRAEcRAEIRAP/\
+                 EABYAAAMAAAAAAAAAAAAAAAAAAAQGB//EABQQ",
+                "AQAAAAAAAAAAAAAAAAAAAAD/2gAMA1IARwBCAAA/AIiUhj//2Q==",
+            ))
+            .unwrap();
+        let image = decode_jpeg_bounded(&data, 8 * 8 * 4).unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
+        let rgba = &image.frames[0].pixels;
+        for pixel in rgba.as_chunks::<4>().0 {
+            assert_eq!(*pixel, [18, 83, 140, 255]);
+        }
+        assert!(decode_jpeg_bounded(&data, 8 * 8 * 3).is_none());
+    }
 
     use super::*;
 

@@ -344,7 +344,7 @@ fn rasterize_outline(
     }
 }
 
-fn supersampled_dimensions(
+pub(crate) fn supersampled_dimensions(
     width: i32,
     height: i32,
     supersample: u32,

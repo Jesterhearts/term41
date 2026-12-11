@@ -31,6 +31,7 @@ struct SixelRow {
 struct RasterExtent {
     width: usize,
     declared_height: usize,
+    painted_height: usize,
     band: usize,
     pixel_aspect: Option<(usize, usize)>,
 }
@@ -115,7 +116,12 @@ pub fn parse_sixel_with_background(
     } else {
         extent.band + 1
     };
-    let height = (bands * 6).max(extent.declared_height);
+    let raster_height = if !transparent && extent.declared_height == 0 {
+        bands * 6
+    } else {
+        extent.painted_height
+    };
+    let height = raster_height.max(extent.declared_height);
     if width == 0 || height == 0 {
         return None;
     }
@@ -147,7 +153,12 @@ pub fn parse_sixel_with_background(
     }
     let mut pixels = vec![0u8; checked_size(width, height, max_bytes)?];
     if !transparent {
-        for pixel in pixels[rows.len() * 6 * width * 4..].as_chunks_mut::<4>().0 {
+        for pixel in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .skip(rows.len() * 6 * width)
+        {
             pixel.copy_from_slice(&[
                 background.red,
                 background.green,
@@ -160,13 +171,16 @@ pub fn parse_sixel_with_background(
     for (idy, row) in rows.into_iter().enumerate() {
         let default_color = row.default_color;
         for (offset_y, row) in row.pixels.into_iter().enumerate() {
+            let pixel_row = idy * 6 + offset_y;
+            if pixel_row >= height {
+                break;
+            }
             for (idx, pixel) in row
                 .into_iter()
                 .chain(std::iter::repeat(default_color))
                 .take(width)
                 .enumerate()
             {
-                let pixel_row = idy * 6 + offset_y;
                 pixels[(pixel_row * width + idx) * 4] = pixel.red;
                 pixels[(pixel_row * width + idx) * 4 + 1] = pixel.green;
                 pixels[(pixel_row * width + idx) * 4 + 2] = pixel.blue;
@@ -192,7 +206,14 @@ fn process_data(
     max_bytes: usize,
     paint_remaining: &mut usize,
 ) -> Option<usize> {
-    let height = ((extent.band + 1) * 6).max(extent.declared_height);
+    let opaque = background.alpha != 0;
+    let min_height = extent.declared_height.max(extent.painted_height);
+    let band_padded = opaque && extent.declared_height == 0;
+    let height = if band_padded {
+        min_height.max((extent.band + 1) * 6)
+    } else {
+        min_height
+    };
     match string[0] {
         0x3F..=0x7E | b'!' => {
             let (byte, count, consumed) = if string[0] == b'!' {
@@ -213,9 +234,13 @@ fn process_data(
                 return None;
             }
             let mask = byte - 0x3F;
-            if mask != 0 || background.alpha != 0 {
+            if mask != 0 {
+                let last_pixel = extent.band * 6 + (u8::BITS - mask.leading_zeros()) as usize;
+                extent.painted_height = extent.painted_height.max(last_pixel);
+            }
+            if mask != 0 || opaque {
                 let width = extent.width.max(end);
-                checked_size(width, height, max_bytes)?;
+                checked_size(width, height.max(extent.painted_height), max_bytes)?;
                 extent.width = width;
             }
             if mask != 0 {
@@ -232,7 +257,12 @@ fn process_data(
             } else {
                 extent.band + 1
             };
-            Some(1 + process_raster(extent, allocated_bands * 6, &string[1..], max_bytes)?)
+            let height = if band_padded {
+                allocated_bands * 6
+            } else {
+                extent.painted_height
+            };
+            Some(1 + process_raster(extent, height, &string[1..], max_bytes)?)
         }
         b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
         b'$' => {
@@ -242,11 +272,17 @@ fn process_data(
             Some(1)
         }
         b'-' => {
-            checked_size(
-                extent.width.max(1),
-                height.max((extent.band + 2) * 6),
-                max_bytes,
-            )?;
+            let next_band_row = (extent.band + 1) * 6;
+            if next_band_row >= MAX_AXIS {
+                return None;
+            }
+            if band_padded {
+                checked_size(
+                    extent.width.max(1),
+                    height.max(next_band_row + 6),
+                    max_bytes,
+                )?;
+            }
             if rows.len() == extent.band {
                 rows.push(SixelRow::new(background));
             }
@@ -457,6 +493,15 @@ mod tests {
 
     fn default_sixel_params() -> Params {
         sixel_params(b"\x1bP7q")
+    }
+
+    #[test]
+    fn declared_partial_band_does_not_round_height_up() {
+        for header in [b"\x1bP7q".as_slice(), b"\x1bP7;1q"] {
+            let image = parse_sixel(sixel_params(header), b"\"1;1;1;16~-~-N", 64).unwrap();
+            assert_eq!((image.width, image.height), (1, 16));
+            assert_eq!(image.frames[0].pixels.len(), 64);
+        }
     }
 
     fn sixel_params(header: &[u8]) -> Params {

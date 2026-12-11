@@ -297,22 +297,18 @@ impl<'a> Painter<'a> {
                 }
             }
             Paint::Solid(p) => {
-                if let Some(path) = self.current_path.clone() {
-                    let rgba = apply_alpha(
-                        palette_color(&self.palette, p.palette_index()),
-                        p.alpha().to_f32(),
-                    );
-                    self.fill_solid(&path, rgba);
-                }
+                let rgba = apply_alpha(
+                    palette_color(&self.palette, p.palette_index()),
+                    p.alpha().to_f32(),
+                );
+                self.fill_current_solid(rgba);
             }
             Paint::VarSolid(p) => {
-                if let Some(path) = self.current_path.clone() {
-                    let rgba = apply_alpha(
-                        palette_color(&self.palette, p.palette_index()),
-                        p.alpha().to_f32(),
-                    );
-                    self.fill_solid(&path, rgba);
-                }
+                let rgba = apply_alpha(
+                    palette_color(&self.palette, p.palette_index()),
+                    p.alpha().to_f32(),
+                );
+                self.fill_current_solid(rgba);
             }
             Paint::LinearGradient(p) => {
                 let path = match &self.current_path {
@@ -715,6 +711,19 @@ impl<'a> Painter<'a> {
         self.fill_clipped(path, &src);
     }
 
+    fn fill_current_solid(
+        &mut self,
+        rgba: [u8; 4],
+    ) {
+        let path = self.current_path.clone().unwrap_or_else(|| {
+            // A composite can use an unbounded source and a glyph-shaped mask.
+            let mut path = PathBuilder::new();
+            path.rect(0.0, 0.0, self.width as f32, self.height as f32);
+            path.finish()
+        });
+        self.fill_solid(&path, rgba);
+    }
+
     fn fill_clipped(
         &mut self,
         path: &Path,
@@ -754,13 +763,15 @@ impl<'a> Painter<'a> {
         if end == p0 {
             return;
         }
-        let grad = Gradient {
-            stops: raqote_gradient_stops(&stops),
-        };
+        let (first, last) = gradient_domain(&stops, extend);
+        if last <= first {
+            return;
+        }
+        let grad = raqote_gradient(&stops, first, last);
         let src = Source::new_linear_gradient(
             grad,
-            raqote::Point::new(p0.x, p0.y),
-            end,
+            p0.lerp(end, first),
+            p0.lerp(end, last),
             extend_spread(extend),
         );
         self.fill_clipped(path, &src);
@@ -784,16 +795,20 @@ impl<'a> Painter<'a> {
         let Some(to_paint) = self.current_transform().inverse() else {
             return;
         };
-        let grad = Gradient {
-            stops: raqote_gradient_stops(&stops),
-        };
+        let (first, last) = gradient_domain(&stops, extend);
+        if last <= first {
+            return;
+        }
+        let grad = raqote_gradient(&stops, first, last);
+        let c0 = raqote::Point::new(x0, y0);
+        let c1 = raqote::Point::new(x1, y1);
         let src = Source::TwoCircleRadialGradient(
             grad,
             extend_spread(extend),
-            raqote::Point::new(x0, y0),
-            radius0,
-            raqote::Point::new(x1, y1),
-            radius1,
+            c0.lerp(c1, first),
+            lerp(radius0, radius1, first),
+            c0.lerp(c1, last),
+            lerp(radius0, radius1, last),
             to_paint,
         );
         self.fill_clipped(path, &src);
@@ -1001,7 +1016,8 @@ fn color_line_stops(
     line: &ColorLine,
     palette: &ColrPalette,
 ) -> Vec<ColrStop> {
-    line.color_stops()
+    let mut stops: Vec<_> = line
+        .color_stops()
         .iter()
         .map(|stop| {
             let rgba = apply_alpha(
@@ -1013,14 +1029,17 @@ fn color_line_stops(
                 rgba,
             }
         })
-        .collect()
+        .collect();
+    stops.sort_by(|left, right| left.position.total_cmp(&right.position));
+    stops
 }
 
 fn var_color_line_stops(
     line: &VarColorLine,
     palette: &ColrPalette,
 ) -> Vec<ColrStop> {
-    line.color_stops()
+    let mut stops: Vec<_> = line
+        .color_stops()
         .iter()
         .map(|stop| {
             let rgba = apply_alpha(
@@ -1032,17 +1051,54 @@ fn var_color_line_stops(
                 rgba,
             }
         })
-        .collect()
+        .collect();
+    stops.sort_by(|left, right| left.position.total_cmp(&right.position));
+    stops
 }
 
-fn raqote_gradient_stops(stops: &[ColrStop]) -> Vec<GradientStop> {
-    stops
-        .iter()
-        .map(|stop| GradientStop {
-            position: stop.position,
-            color: raqote::Color::new(stop.rgba[3], stop.rgba[0], stop.rgba[1], stop.rgba[2]),
+fn gradient_domain(
+    stops: &[ColrStop],
+    extend: Extend,
+) -> (f32, f32) {
+    let first = stops[0].position;
+    let last = stops[stops.len() - 1].position;
+    if matches!(extend, Extend::Repeat | Extend::Reflect) && stops.len() > 1 {
+        (first, last)
+    } else {
+        (first.min(0.0), last.max(1.0))
+    }
+}
+
+fn raqote_gradient(
+    stops: &[ColrStop],
+    first: f32,
+    last: f32,
+) -> Gradient {
+    let mut result = Vec::with_capacity(stops.len());
+    let mut push = |position, [r, g, b, a]: [u8; 4]| {
+        result.push(GradientStop {
+            position: (position - first) / (last - first),
+            color: raqote::Color::new(a, r, g, b),
         })
-        .collect()
+    };
+    push(stops[0].position, stops[0].rgba);
+    for pair in stops.windows(2) {
+        let [left, right] = [pair[0], pair[1]];
+        // Raqote uses an 8-bit gradient lookup table. Sample the linear-light
+        // curve before handing it stops in the target's sRGB color space.
+        let segments = (((right.position - left.position) / (last - first)) * 128.0)
+            .ceil()
+            .clamp(1.0, 128.0) as u32;
+        for step in 1..segments {
+            let t = step as f32 / segments as f32;
+            push(
+                lerp(left.position, right.position, t),
+                lerp_rgba(left.rgba, right.rgba, t),
+            );
+        }
+        push(right.position, right.rgba);
+    }
+    Gradient { stops: result }
 }
 
 fn extend_spread(extend: Extend) -> Spread {
@@ -1109,13 +1165,37 @@ fn sweep_extensions_use_the_interval_between_the_color_stops() {
         let offset = start + 0.625;
         assert_eq!(
             sample_color_line(&stops, offset, Extend::Repeat),
-            [50, 0, 0, 255]
+            [106, 0, 0, 255]
         );
         assert_eq!(
             sample_color_line(&stops, offset, Extend::Reflect),
-            [150, 0, 0, 255]
+            [176, 0, 0, 255]
         );
     }
+}
+
+#[test]
+#[cfg(test)]
+fn transparent_stop_does_not_add_color_to_a_fade() {
+    assert_eq!(
+        lerp_rgba([255, 0, 0, 255], [0, 0, 255, 0], 0.5),
+        [255, 0, 0, 128]
+    );
+    let stops = [
+        ColrStop {
+            position: 0.25,
+            rgba: [255, 0, 0, 255],
+        },
+        ColrStop {
+            position: 0.75,
+            rgba: [0, 0, 255, 0],
+        },
+    ];
+    let (first, last) = gradient_domain(&stops, Extend::Repeat);
+    assert_eq!((first, last), (0.25, 0.75));
+    let gradient = raqote_gradient(&stops, first, last);
+    assert_eq!(gradient.stops.first().unwrap().position, 0.0);
+    assert_eq!(gradient.stops.last().unwrap().position, 1.0);
 }
 
 fn lerp_rgba(
@@ -1123,20 +1203,45 @@ fn lerp_rgba(
     b: [u8; 4],
     t: f32,
 ) -> [u8; 4] {
-    [
-        lerp_u8(a[0], b[0], t),
-        lerp_u8(a[1], b[1], t),
-        lerp_u8(a[2], b[2], t),
-        lerp_u8(a[3], b[3], t),
-    ]
+    let a_alpha = f32::from(a[3]) / 255.0;
+    let b_alpha = f32::from(b[3]) / 255.0;
+    let alpha = lerp(a_alpha, b_alpha, t);
+    if alpha <= 0.0 {
+        return [0; 4];
+    }
+    let mut rgba = [0, 0, 0, (alpha * 255.0).round() as u8];
+    for channel in 0..3 {
+        let from = srgb_to_linear(a[channel]) * a_alpha;
+        let to = srgb_to_linear(b[channel]) * b_alpha;
+        rgba[channel] = linear_to_srgb(lerp(from, to, t) / alpha);
+    }
+    rgba
 }
 
-fn lerp_u8(
-    a: u8,
-    b: u8,
+fn lerp(
+    a: f32,
+    b: f32,
     t: f32,
-) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+) -> f32 {
+    a + (b - a) * t
+}
+
+fn srgb_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> u8 {
+    let encoded = if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round() as u8
 }
 
 fn premul_rgba_to_argb(rgba: [u8; 4]) -> u32 {

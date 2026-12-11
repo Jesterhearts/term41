@@ -567,6 +567,8 @@ fn apply_shaped_output(
         let output_before = state.result.len();
         let mut pen_x = 0.0;
         let mut missing_glyph = false;
+        let needs_color = inputs.pass == 0 && inputs.preferred[col as usize].is_none();
+        let mut has_color_glyph = false;
         for (info, pos) in group.iter().zip(&positions[first..next]) {
             let glyph_id = info.glyph_id as u16;
             let x_offset = pen_x + pos.x_offset as f32 * scale;
@@ -575,6 +577,10 @@ fn apply_shaped_output(
             if glyph_id == 0 {
                 missing_glyph = true;
                 continue;
+            }
+            if needs_color {
+                has_color_glyph |=
+                    crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id);
             }
             if !inputs.loaded.has_truetype_outlines
                 && inputs.cells[col as usize].as_str() != " "
@@ -604,7 +610,9 @@ fn apply_shaped_output(
                 y_offset,
             });
         }
-        if missing_glyph && state.result.len() != output_before {
+        if needs_color && !has_color_glyph {
+            state.result.truncate(output_before);
+        } else if missing_glyph && state.result.len() != output_before {
             let glyphs = state.result.split_off(output_before);
             state.partial.entry(col).or_insert(PartialCluster {
                 last_col: max_col,
