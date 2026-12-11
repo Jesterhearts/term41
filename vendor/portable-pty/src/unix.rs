@@ -168,19 +168,6 @@ fn inherited_fd_limit() -> RawFd {
 fn mark_inherited_fds_close_on_exec(limit: RawFd) -> io::Result<()> {
     // Rust's spawn error pipe must stay open until exec succeeds or reports
     // an error. Mark leaked host descriptors instead of closing them here.
-    #[cfg(target_os = "linux")]
-    if unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        )
-    } == 0
-    {
-        return Ok(());
-    }
-
     for fd in 3..limit {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if flags == -1 {

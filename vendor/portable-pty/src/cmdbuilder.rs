@@ -612,11 +612,10 @@ impl CommandBuilder {
         &self,
         candidate: &Path,
     ) -> Option<OsString> {
-        if candidate.is_file() {
-            return Some(candidate.as_os_str().to_owned());
-        }
         if candidate.extension().is_some() {
-            return None;
+            return candidate
+                .is_file()
+                .then(|| candidate.as_os_str().to_owned());
         }
         let extensions = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
         std::env::split_paths(extensions).find_map(|extension| {
@@ -646,6 +645,9 @@ impl CommandBuilder {
                 candidate.is_absolute(),
                 "Ambiguous executable path: {exe:?}"
             );
+            if candidate.is_file() {
+                return Ok(candidate.into_os_string());
+            }
             return Ok(self
                 .executable_candidate(&candidate)
                 .unwrap_or_else(|| candidate.into_os_string()));

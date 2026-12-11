@@ -1814,6 +1814,64 @@ mod tests {
     }
 
     #[test]
+    fn native_shell_writes_reads_and_exits() {
+        #[cfg(unix)]
+        let command = [
+            "/bin/sh",
+            "-c",
+            "printf term41-ready; read -r line; printf 'term41-%s' \"$line\"",
+        ];
+        #[cfg(windows)]
+        let command = ["cmd.exe", "/D", "/Q", "/K", "echo term41-ready"];
+        #[cfg(unix)]
+        let (input, status) = (b"reply\r".as_slice(), 0);
+        #[cfg(windows)]
+        let (input, status) = (b"echo term41-r^eply\rexit /B 259\r".as_slice(), 259);
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (_pty, mut writer, mut reader) = Pty::spawn(
+            42u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(command.map(OsString::from).into()),
+            None,
+            false,
+            None,
+            Arc::new(OnceLock::from(thread::current())),
+            move |_, status| {
+                let _ = exit_tx.send(status.map(|status| status.exit_code()));
+            },
+        )
+        .unwrap();
+        let read_until = |reader: &mut PtyReader, marker: &[u8]| {
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            let mut output = Vec::new();
+            loop {
+                reader.clear_pending();
+                let mut buf = [0; 4096];
+                let read = reader.read(&mut buf);
+                output.extend_from_slice(&buf[..read]);
+                if output.windows(marker.len()).any(|bytes| bytes == marker) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing {marker:?} in {output:?}"
+                );
+                if read == 0 {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+        };
+        read_until(&mut reader, b"term41-ready");
+        writer.write(input).unwrap();
+        read_until(&mut reader, b"term41-reply");
+        assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), Some(status));
+    }
+
+    #[test]
     fn closing_a_full_pump_drains_its_staged_chunk() {
         struct ObservedReads(mpsc::Sender<()>);
 
