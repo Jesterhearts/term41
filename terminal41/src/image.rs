@@ -170,6 +170,9 @@ pub(crate) struct KittyPlacementGeometry {
     pub(crate) source_size: (u32, u32),
     pub(crate) cell_span: (u32, u32),
     pub(crate) offsets: (u32, u32),
+    pub(crate) cell_height: u32,
+    pub(crate) clipped_rows: u32,
+    pub(crate) clipped_pixels: u32,
 }
 
 impl KittyPlacementGeometry {
@@ -280,8 +283,11 @@ fn walk_parent_anchors(
             return Err("ENOPARENT");
         }
         let Some(relative) = parent.relative_to else {
+            let clipped_rows = parent
+                .kitty_geometry
+                .map_or(0, |geometry| geometry.clipped_rows);
             return Ok(PlacementAnchor::Grid(
-                parent.row as i64 + row_offset,
+                parent.row as i64 - i64::from(clipped_rows) + row_offset,
                 i64::from(parent.col) + col_offset,
             ));
         };
@@ -363,7 +369,7 @@ pub(crate) fn rebase_images_after_front_trim(
             image.row = row;
             true
         } else {
-            image.trim_sixel_top(popped - image.row, 0)
+            image.trim_top(popped - image.row, 0)
         }
     });
 }
@@ -401,18 +407,30 @@ pub(crate) fn positioned_anchor(
 }
 
 impl PlacedImage {
-    fn trim_sixel_top(
+    fn trim_top(
         &mut self,
         rows: usize,
         new_row: usize,
     ) -> bool {
-        let Some(cell_height) = self.sixel_cell_height else {
+        let cell_height = if let Some(geometry) = &mut self.kitty_geometry {
+            geometry.clipped_rows = geometry
+                .clipped_rows
+                .saturating_add(u32::try_from(rows).unwrap_or(u32::MAX));
+            geometry.cell_height
+        } else if let Some(cell_height) = self.sixel_cell_height {
+            cell_height
+        } else {
             return false;
         };
         let pixels = u32::try_from(rows)
             .unwrap_or(u32::MAX)
             .saturating_mul(cell_height);
-        self.display_height = self.display_height.saturating_sub(pixels);
+        let clipped = pixels.saturating_sub(self.cell_y_offset);
+        self.cell_y_offset = self.cell_y_offset.saturating_sub(pixels);
+        self.display_height = self.display_height.saturating_sub(clipped);
+        if let Some(geometry) = &mut self.kitty_geometry {
+            geometry.clipped_pixels = geometry.clipped_pixels.saturating_add(clipped);
+        }
         self.row = new_row;
         self.display_height != 0
     }
@@ -424,16 +442,19 @@ impl PlacedImage {
         if self.sixel_cell_height.is_some() {
             self.sixel_cell_height = Some(cell_size.1);
         }
-        if let Some(geometry) = self.kitty_geometry {
+        if let Some(geometry) = &mut self.kitty_geometry {
             let Some(layout) = geometry.layout(cell_size) else {
                 self.display_width = 0;
                 self.display_height = 0;
                 return;
             };
             self.display_width = layout.width;
-            self.display_height = layout.height;
+            geometry.cell_height = cell_size.1;
+            let pixels_above_anchor = geometry.clipped_rows.saturating_mul(cell_size.1);
+            geometry.clipped_pixels = pixels_above_anchor.saturating_sub(layout.y);
+            self.display_height = layout.height.saturating_sub(geometry.clipped_pixels);
             self.cell_x_offset = layout.x;
-            self.cell_y_offset = layout.y;
+            self.cell_y_offset = layout.y.saturating_sub(pixels_above_anchor);
         }
     }
 
@@ -587,6 +608,9 @@ pub struct VisibleImage {
     pub cell_x_offset: u32,
     /// Pixel offset from the placement cell.
     pub cell_y_offset: u32,
+    /// Pixels above the retained top edge. Render the full source at its
+    /// original scale and clip at this edge to keep fractional source rows.
+    pub clipped_top_px: u32,
     /// Final rendered pixel width (see [`PlacedImage::display_width`]).
     pub display_width: u32,
     /// Final rendered pixel height (see [`PlacedImage::display_height`]).
@@ -786,7 +810,7 @@ pub(super) fn shift_in_region(
         }
         let new_row = img.row as i64 + delta;
         if new_row < abs_top as i64 {
-            return img.trim_sixel_top((abs_top as i64 - new_row) as usize, abs_top);
+            return img.trim_top((abs_top as i64 - new_row) as usize, abs_top);
         }
         if new_row > abs_bottom as i64 {
             return false;

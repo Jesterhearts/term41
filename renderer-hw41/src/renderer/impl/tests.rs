@@ -795,6 +795,7 @@ mod geometry_tests {
             cell_fit: None,
             cell_x_offset,
             cell_y_offset,
+            clipped_top_px: 0,
             display_width: 1,
             display_height: 1,
             frame_index: 0,

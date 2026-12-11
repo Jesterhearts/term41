@@ -68,10 +68,14 @@ pub fn image_render_order(
 
 impl ClipRect {
     pub fn for_image(
-        self,
+        mut self,
         image: &terminal41::VisibleImage,
         layout: &FrameLayout,
     ) -> Self {
+        if image.clipped_top_px != 0 {
+            let (_, y, _, _) = layout.image_rect(image);
+            self.top = self.top.max(y + image.clipped_top_px as f32);
+        }
         let Some((row, col)) = image.clip_cell else {
             return self;
         };
@@ -148,9 +152,10 @@ impl FrameLayout {
         );
         (
             image.screen_col as f32 * self.cell_w + self.gutter_px + x_offset,
-            image.screen_row as f32 * self.cell_h + self.tab_bar_h + self.block_y_offset + y_offset,
+            image.screen_row as f32 * self.cell_h + self.tab_bar_h + self.block_y_offset + y_offset
+                - image.clipped_top_px as f32,
             width,
-            height,
+            height + image.clipped_top_px as f32,
         )
     }
 
