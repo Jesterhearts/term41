@@ -2614,6 +2614,8 @@ mod tests {
         }
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_some());
+        super::super::open_close_window_confirmation(&mut host, vec![id]);
+        assert!(host.modals.pending_close_confirmation.is_some());
         store("cargo test --workspace");
         assert!(matches!(
             events.recv_timeout(timeout).unwrap(),
@@ -2633,6 +2635,11 @@ mod tests {
                 .len(),
             2,
         );
+        press(&mut host, NamedKey::Escape, KeyCode::Escape);
+        assert!(matches!(
+            host.modals.confirmation,
+            Some(super::super::Confirmation::CloseWindow(_))
+        ));
         press(&mut host, NamedKey::Escape, KeyCode::Escape);
         handle_ime_commit(&mut host, "after");
         assert_eq!(read_pty_until(&mut reader, b"after", timeout), b"after");

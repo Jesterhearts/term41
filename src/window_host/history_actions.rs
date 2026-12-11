@@ -730,6 +730,11 @@ pub(crate) fn show_history_deletion(
 pub(crate) fn close_history_deletion(host: &mut WindowHost) {
     host.modals.invalidate_history_lookup();
     host.render.input_state.lock().history_deletion = None;
+    if host.modals.confirmation.is_none() {
+        // A database refresh can return from confirmation to the filter
+        // while a window-close request is waiting behind the dialog.
+        super::show_pending_close_confirmation(host);
+    }
     notify_interaction_changed(
         &host.input,
         &mut host.render,
