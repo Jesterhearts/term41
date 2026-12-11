@@ -525,7 +525,10 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
 
     function global:__term41EmitCwd {
         $term41Location = Get-Location
-        if ($term41Location.Provider.Name -ne 'FileSystem') { return }
+        if ($term41Location.Provider.Name -ne 'FileSystem') {
+            [Console]::Write("$([char]27)]7;`a")
+            return
+        }
         $term41Logical = $term41Location.ProviderPath
         [Console]::Write("$([char]27)]7;$(__term41PathUri $term41Logical)`a")
         try {

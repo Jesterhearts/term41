@@ -719,7 +719,7 @@ fn restrict_chunk_loaders(
         r#"
         local filesystem = ...
         local original_load, original_loadfile = load, loadfile
-        local find, raise = string.find, error
+        local find, raise, value_type = string.find, error, type
         local function text_mode(mode)
             if mode == nil or find(mode, 't', 1, true) then return 't' end
             return ''
@@ -730,6 +730,9 @@ fn restrict_chunk_loaders(
         end
         if filesystem then
             local function load_text_file(filename, mode, ...)
+                if value_type(filename) ~= 'string' then
+                    return nil, 'expected an explicit filename'
+                end
                 return original_loadfile(filename, text_mode(mode), ...)
             end
             loadfile = load_text_file

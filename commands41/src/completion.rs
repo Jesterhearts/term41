@@ -293,7 +293,14 @@ fn word_matches(
         settings.escape_character,
         settings.path_completion_syntax,
     ) {
-        command_word_completion_matches(editor, settings, prefix)
+        let explicit_call = settings.escape_character == '`'
+            && buffer[..word_start]
+                .trim_end_matches([' ', '\t'])
+                .ends_with('&')
+            && !buffer[..word_start]
+                .trim_end_matches([' ', '\t'])
+                .ends_with("&&");
+        command_word_completion_matches(editor, settings, prefix, explicit_call)
     } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
     {
         structured = true;
@@ -332,13 +339,14 @@ fn command_word_completion_matches(
     editor: &CommandEditor,
     settings: &EditorSettings,
     query: &str,
+    explicit_call: bool,
 ) -> Vec<CompletionCandidate> {
     let mut candidates = prefix_then_fuzzy_completion_candidates(
         query,
         command_completion_candidates(editor, settings),
         |candidate| {
             if let Some(path) = settings.command_paths.get(&candidate.text) {
-                encode_executable_path(path, settings) != query
+                encode_executable_path(path, settings, explicit_call) != query
             } else {
                 candidate.literal_executable
                     && encode_executable_name(&candidate.text, settings) != query
@@ -347,7 +355,7 @@ fn command_word_completion_matches(
     );
     for candidate in &mut candidates {
         if let Some(path) = settings.command_paths.get(&candidate.text) {
-            candidate.text = encode_executable_path(path, settings);
+            candidate.text = encode_executable_path(path, settings, explicit_call);
             candidate.literal_executable = true;
         } else if candidate.literal_executable {
             candidate.text = encode_executable_name(&candidate.text, settings);
@@ -359,9 +367,11 @@ fn command_word_completion_matches(
 fn encode_executable_path(
     path: &str,
     settings: &EditorSettings,
+    explicit_call: bool,
 ) -> String {
     if settings.escape_character == '`' {
-        return format!("& '{}'", escape_powershell_single_quoted(path));
+        let operator = if explicit_call { "" } else { "& " };
+        return format!("{operator}'{}'", escape_powershell_single_quoted(path));
     }
     encode_executable_name(path, settings)
 }
