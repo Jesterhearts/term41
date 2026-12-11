@@ -194,7 +194,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     fi
   }
 
-  __term41_prompt_decl="$(declare -p PROMPT_COMMAND 2>/dev/null)"
+  __term41_prompt_decl="$(declare -p PROMPT_COMMAND 2>/dev/null)" || __term41_prompt_decl=
   case "$__term41_prompt_decl" in
     declare\ -a*|declare\ -ax*)
       __term41_user_prompts=("${PROMPT_COMMAND[@]}")
@@ -1314,6 +1314,8 @@ mod tests {
         fs::write(
             home.join(".bash_profile"),
             r#"shopt -q login_shell && [[ ! -o posix ]] && export TERM41_PROFILE_RAN=1
+unset PROMPT_COMMAND
+set -e
 "#,
         )
         .unwrap();
