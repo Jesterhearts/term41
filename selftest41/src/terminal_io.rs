@@ -436,13 +436,19 @@ fn capture_input_bytes(deadline: Instant) -> io::Result<Option<Vec<u8>>> {
         let timeout = remaining.min(Duration::from_millis(25));
         let mut poll_fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
         let timeout = Timespec::try_from(timeout).map_err(io::Error::other)?;
-        let ready = rustix::event::poll(&mut poll_fds, Some(&timeout)).map_err(io::Error::other)?;
+        let ready = match rustix::event::poll(&mut poll_fds, Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => result.map_err(io::Error::other)?,
+        };
         if ready == 0 {
             continue;
         }
 
         let mut buf = [0u8; 256];
-        let read = rustix::io::read(fd, &mut buf).map_err(io::Error::other)?;
+        let read = match rustix::io::read(fd, &mut buf) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => result.map_err(io::Error::other)?,
+        };
         if read == 0 {
             return Ok(None);
         }
@@ -666,13 +672,21 @@ fn read_terminal_reply_from_fd(
         let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
-        if rustix::event::poll(&mut fds, Some(&timeout)).map_err(io::Error::other)? == 0 {
+        let ready = match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => result.map_err(io::Error::other)?,
+        };
+        if ready == 0 {
             break;
         }
         // Leave input after the reply in the TTY, including partial key
         // sequences.
         let mut byte = [0];
-        if rustix::io::read(fd, &mut byte).map_err(io::Error::other)? == 0 {
+        let read = match rustix::io::read(fd, &mut byte) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => result.map_err(io::Error::other)?,
+        };
+        if read == 0 {
             break;
         }
         if let Some(frame) = &mut clipboard {

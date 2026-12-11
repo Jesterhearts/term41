@@ -12,15 +12,16 @@ use pty_pipe41::PtyReader;
 
 #[test]
 fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
-    for (demo, reprobe) in [
-        (None, false),
-        (None, true),
-        (Some((12, b"\x1b[?1004;2004r".as_slice())), true),
-        (Some((9, b"\x1b[?1003;1006;2004r".as_slice())), true),
+    for (demo, reprobe, resize) in [
+        (None, false, false),
+        (None, true, false),
+        (None, true, true),
+        (Some((12, b"\x1b[?1004;2004r".as_slice())), true, false),
+        (Some((9, b"\x1b[?1003;1006;2004r".as_slice())), true, false),
     ] {
         let (completed, status) = mpsc::channel();
         let environment = [("TERM".into(), "xterm-256color".into())];
-        let (_pty, mut writer, mut reader) = Pty::spawn(
+        let (pty, mut writer, mut reader) = Pty::spawn(
             1u64,
             80,
             24,
@@ -61,10 +62,24 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
             writer.write(keys).unwrap();
             wait_for_output(&mut reader, query);
         }
-        writer.write(b"\x1b[?63;4;7cq").unwrap();
+        if resize {
+            pty.resize(100, 30, 8, 16).unwrap();
+            writer.write(b"\x1b[?63;4;7c").unwrap();
+            wait_for_output(&mut reader, b"Feature");
+            writer.write(b"q").unwrap();
+        } else {
+            writer.write(b"\x1b[?63;4;7cq").unwrap();
+        }
         let exit = status
             .recv_timeout(Duration::from_secs(5))
-            .unwrap()
+            .unwrap_or_else(|error| {
+                let mut output = [0; 8192];
+                let len = reader.read(&mut output);
+                panic!(
+                    "Demo {demo:?}, reprobe {reprobe}, resize {resize}: {error}: {:?}",
+                    String::from_utf8_lossy(&output[..len])
+                );
+            })
             .unwrap();
         assert!(exit.success(), "{exit}");
     }
