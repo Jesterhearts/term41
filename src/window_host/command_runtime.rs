@@ -208,11 +208,7 @@ pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
 
 impl WindowHost {
     pub(crate) fn invalidate_persistent_history(&mut self) {
-        if self.render.input_state.lock().history_deletion.is_some() {
-            super::close_history_deletion(self);
-        } else {
-            self.modals.invalidate_history_lookup();
-        }
+        super::history_actions::refresh_history_deletion(self);
         self.command.recent_history = None;
         self.command.recent_history_retry = None;
         for endpoint in self.input.endpoints.values_mut() {

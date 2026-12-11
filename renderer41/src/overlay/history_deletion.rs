@@ -4,17 +4,34 @@ use crate::card::CardStyle;
 use crate::layout::FrameLayout;
 use crate::layout::truncate_command_label;
 
+const HEADER_ROWS: usize = 5;
+
+#[cfg(test)]
+#[test]
+fn short_history_panel_keeps_only_whole_result_rows() {
+    assert_eq!(history_deletion_visible_rows(119.0, 24.0, 16.0), 0);
+    assert_eq!(history_deletion_visible_rows(120.0, 24.0, 16.0), 1);
+    assert_eq!(history_deletion_visible_rows(152.0, 24.0, 16.0), 1);
+}
+
+fn panel_top(
+    surface_h: f32,
+    tab_bar_h: f32,
+    cell_h: f32,
+) -> f32 {
+    // Give up the top margin before taking space from the first result.
+    let margin = ((surface_h - tab_bar_h) / cell_h).floor() - (HEADER_ROWS + 1) as f32;
+    tab_bar_h + margin.clamp(0.0, 3.0) * cell_h
+}
+
 pub fn history_deletion_visible_rows(
     surface_h: f32,
     tab_bar_h: f32,
     cell_h: f32,
 ) -> usize {
-    let panel_y = tab_bar_h + 3.0 * cell_h;
-    if panel_y >= surface_h {
-        return 0;
-    }
+    let panel_y = panel_top(surface_h, tab_bar_h, cell_h);
     let available_rows = ((surface_h - panel_y) / cell_h).floor() as usize;
-    available_rows.saturating_sub(6).max(1)
+    available_rows.saturating_sub(HEADER_ROWS)
 }
 
 pub fn history_deletion(
@@ -29,9 +46,9 @@ pub fn history_deletion(
     let text_cells = width_cells.saturating_sub(4);
     let panel_w = width_cells as f32 * layout.cell_w;
     let panel_x = ((surface_w - panel_w) * 0.5).floor().max(0.0);
-    let panel_y = layout.tab_bar_h + 3.0 * layout.cell_h;
+    let panel_y = panel_top(surface_h, layout.tab_bar_h, layout.cell_h);
     let row_capacity = history_deletion_visible_rows(surface_h, layout.tab_bar_h, layout.cell_h);
-    if row_capacity == 0 {
+    if panel_y + HEADER_ROWS as f32 * layout.cell_h > surface_h {
         return overlay;
     }
 
@@ -39,7 +56,7 @@ pub fn history_deletion(
     let first_row = history_view
         .scroll
         .min(history_view.rows.len().saturating_sub(visible_rows));
-    let panel_h = (visible_rows + 6) as f32 * layout.cell_h;
+    let panel_h = (visible_rows + HEADER_ROWS) as f32 * layout.cell_h;
 
     let border = style.border;
     let text_fg = style.text;
@@ -84,10 +101,12 @@ pub fn history_deletion(
         ),
         text_fg,
     );
-    let instructions = truncate_command_label(
-        "Type to filter. Enter reviews deletion. Escape cancels.",
-        text_cells,
-    );
+    let instructions = if history_view.ready {
+        "Type to filter. Enter reviews deletion. Escape cancels."
+    } else {
+        "History changed. Escape cancels."
+    };
+    let instructions = truncate_command_label(instructions, text_cells);
     overlay.label(
         &instructions,
         panel_x + layout.cell_w,
@@ -155,9 +174,9 @@ fn render_history_deletion_scrollbar(
     style: &CardStyle,
     overlay: &mut Overlay,
 ) {
-    let visible = visible_rows.max(1);
+    let visible = visible_rows;
     let total = history_view.rows.len();
-    if total <= visible {
+    if visible == 0 || total <= visible {
         return;
     }
     let track_h = visible as f32 * cell_h;

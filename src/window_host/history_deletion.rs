@@ -20,10 +20,18 @@ pub(crate) struct HistoryDeletionEntry {
 
 #[derive(Clone)]
 pub(crate) struct HistoryDeletionView {
+    pub(crate) load: HistoryDeletionLoad,
     pub(crate) query: String,
     pub(crate) entries: Vec<HistoryDeletionEntry>,
     pub(crate) displayed: Vec<usize>,
     pub(crate) scroll: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryDeletionLoad {
+    Ready,
+    Pending(u64),
+    Stale,
 }
 
 impl HistoryDeletionView {
@@ -41,6 +49,7 @@ impl HistoryDeletionView {
             })
             .collect();
         renderer41::HistoryDeletionView {
+            ready: self.load == HistoryDeletionLoad::Ready,
             query: self.query.clone(),
             rows,
             scroll: self.scroll,
@@ -63,6 +72,7 @@ pub(crate) fn history_deletion_view(
         })
         .collect();
     let mut view = HistoryDeletionView {
+        load: HistoryDeletionLoad::Ready,
         query: String::new(),
         entries,
         displayed: Vec::new(),
@@ -145,7 +155,11 @@ pub(crate) fn scroll_history_deletion_view(
     delta: isize,
     visible_rows: usize,
 ) {
-    let max_scroll = view.displayed.len().saturating_sub(visible_rows.max(1));
+    if visible_rows == 0 {
+        return;
+    }
+    let max_scroll = view.displayed.len().saturating_sub(visible_rows);
+    view.scroll = view.scroll.min(max_scroll);
     if delta < 0 {
         view.scroll = view.scroll.saturating_sub(delta.unsigned_abs());
     } else {

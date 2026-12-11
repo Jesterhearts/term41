@@ -86,6 +86,9 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
             send(&mut host.render, RenderEvent::CloseWindowConfirmed(tabs))
         }
         Confirmation::History(confirmation) => {
+            if matches!(confirmation, super::HistoryConfirmation::DeleteEntries(_)) {
+                super::close_history_deletion(host);
+            }
             submit_history_mutation(host, confirmation);
             show_pending_close_confirmation(host);
         }
@@ -93,6 +96,14 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
 }
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
+    if matches!(
+        host.modals.confirmation,
+        Some(Confirmation::History(
+            super::HistoryConfirmation::DeleteEntries(_)
+        ))
+    ) {
+        super::close_history_deletion(host);
+    }
     host.modals.confirmation = None;
     update_history_confirmation_view(host, None);
     show_pending_close_confirmation(host);

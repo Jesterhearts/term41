@@ -2504,6 +2504,122 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn external_history_change_keeps_the_filter_and_pty_input_separate() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+        use crate::history_runtime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let external = history41::open(&path).unwrap();
+        let store = |command: &str| {
+            history41::store_command(
+                &external,
+                history_runtime::store_request(
+                    command.into(),
+                    dir.path().to_owned(),
+                    &config41::CommandEditorConfig::default(),
+                ),
+            )
+            .unwrap();
+        };
+        store("cargo build");
+        let (mut host, events) = headless_host();
+        let proxy = host.render.event_proxy.clone();
+        *host.command.history_writer.borrow_mut() =
+            history_runtime::spawn_history_writer(path, move || proxy.history_changed());
+        let id = TabId(1);
+        let timeout = std::time::Duration::from_secs(5);
+        let (endpoint, _pty, mut reader) = test_pty(
+            id,
+            TestTerm::new_80x24().inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        handle_ime_commit(&mut host, "unsubmitted draft");
+        assert_eq!(
+            read_pty_until(&mut reader, b"unsubmitted draft", timeout),
+            b"unsubmitted draft"
+        );
+
+        let load_history = |host: &mut WindowHost| {
+            let AppEvent::Window(_, message @ WindowMessage::AllHistoryLoaded(..)) =
+                events.recv_timeout(timeout).unwrap()
+            else {
+                panic!("expected history rows");
+            };
+            host.handle_message(message).unwrap();
+        };
+        super::super::history_actions::open_history_deletion(&mut host);
+        load_history(&mut host);
+        handle_ime_commit(&mut host, "cargo");
+        store("cargo test");
+        assert!(matches!(
+            events.recv_timeout(timeout).unwrap(),
+            AppEvent::HistoryChanged
+        ));
+        host.invalidate_persistent_history();
+        handle_ime_commit(&mut host, " test");
+        let press = |host: &mut WindowHost, key: NamedKey, code: KeyCode| {
+            let key = Key::Named(key);
+            let physical = PhysicalKey::Code(code);
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                false,
+                key.clone(),
+                None,
+            );
+            handle_key_release(host, physical, &key);
+        };
+        press(&mut host, NamedKey::Enter, KeyCode::Enter);
+        assert!(host.modals.confirmation.is_none());
+        // Opening another modal invalidates initial lookups, but must not
+        // cancel reconciliation of a dialog that already has focus.
+        host.modals.invalidate_history_lookup();
+        load_history(&mut host);
+        {
+            let state = host.render.input_state.lock();
+            let view = state.history_deletion.as_ref().unwrap();
+            assert!(view.load == super::super::history_deletion::HistoryDeletionLoad::Ready);
+            assert_eq!(view.query, "cargo test");
+            assert_eq!(view.displayed.len(), 1);
+            assert_eq!(view.entries[view.displayed[0]].command, "cargo test");
+        }
+        press(&mut host, NamedKey::Enter, KeyCode::Enter);
+        assert!(host.modals.confirmation.is_some());
+        store("cargo test --workspace");
+        assert!(matches!(
+            events.recv_timeout(timeout).unwrap(),
+            AppEvent::HistoryChanged
+        ));
+        host.invalidate_persistent_history();
+        assert!(host.modals.confirmation.is_none());
+        load_history(&mut host);
+        assert_eq!(
+            host.render
+                .input_state
+                .lock()
+                .history_deletion
+                .as_ref()
+                .unwrap()
+                .displayed
+                .len(),
+            2,
+        );
+        press(&mut host, NamedKey::Escape, KeyCode::Escape);
+        handle_ime_commit(&mut host, "after");
+        assert_eq!(read_pty_until(&mut reader, b"after", timeout), b"after");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unsafe_navigation_hands_the_live_line_and_following_keys_to_the_shell() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;

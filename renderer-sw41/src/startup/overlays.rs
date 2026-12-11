@@ -213,6 +213,7 @@ mod tests {
         let confirmation = paint(&overlays);
         assert!(confirmation.iter().any(|&pixel| pixel != 0));
         overlays.history_deletion = Some(renderer41::HistoryDeletionView {
+            ready: true,
             query: String::new(),
             rows: vec![Some(renderer41::HistoryDeletionRow {
                 command: "echo a command".into(),

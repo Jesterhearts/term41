@@ -36,6 +36,7 @@ pub struct HistoryDeletionRow {
 
 /// History deletion results in display order. Missing rows keep their slots.
 pub struct HistoryDeletionView {
+    pub ready: bool,
     pub query: String,
     pub rows: Vec<Option<HistoryDeletionRow>>,
     pub scroll: usize,

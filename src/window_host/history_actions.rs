@@ -18,6 +18,7 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
+use super::history_deletion::HistoryDeletionLoad;
 use super::history_deletion_view;
 use super::notify_interaction_changed;
 use super::scroll_history_deletion_view;
@@ -260,7 +261,6 @@ pub(crate) fn scroll_host_history_deletion(
             renderer41::layout::tab_bar_height(cell_h) as f32,
             cell_h as f32,
         )
-        .max(1)
     });
     let Some(view) = state.history_deletion.as_mut() else {
         return;
@@ -525,23 +525,52 @@ pub(crate) fn open_clear_directory_history_confirmation(
 
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
     let generation = host.modals.invalidate_history_lookup();
+    if !queue_history_deletion_load(host, generation) {
+        show_toast(host, "Could not schedule persistent history lookup");
+    }
+}
+
+fn queue_history_deletion_load(
+    host: &WindowHost,
+    generation: u64,
+) -> bool {
     let proxy = host.render.event_proxy.clone();
-    let queued = {
-        let mut writer = host.command.history_writer.borrow_mut();
-        history_writer(&mut writer, &proxy).is_some_and(|writer| {
-            writer.submit(move |store| {
-                let entries = store
-                    .map_err(|error| format!("Persistent history is not available: {error}"))
-                    .and_then(|store| {
-                        history41::all_commands(store).map_err(|error| {
-                            debug!("persistent command history query failed: {error}");
-                            "Could not load persistent history".to_owned()
-                        })
-                    });
-                proxy.send_event(WindowMessage::AllHistoryLoaded(generation, entries));
-            })
+    let mut writer = host.command.history_writer.borrow_mut();
+    history_writer(&mut writer, &proxy).is_some_and(|writer| {
+        writer.submit(move |store| {
+            let entries = store
+                .map_err(|error| format!("Persistent history is not available: {error}"))
+                .and_then(|store| {
+                    history41::all_commands(store).map_err(|error| {
+                        debug!("persistent command history query failed: {error}");
+                        "Could not load persistent history".to_owned()
+                    })
+                });
+            proxy.send_event(WindowMessage::AllHistoryLoaded(generation, entries));
         })
+    })
+}
+
+pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
+    let generation = host.modals.invalidate_history_lookup();
+    let mut state = host.render.input_state.lock();
+    let Some(view) = state.history_deletion.as_mut() else {
+        return;
     };
+    let queued = queue_history_deletion_load(host, generation);
+    view.load = if queued {
+        HistoryDeletionLoad::Pending(generation)
+    } else {
+        HistoryDeletionLoad::Stale
+    };
+    drop(state);
+    if matches!(
+        host.modals.confirmation,
+        Some(Confirmation::History(HistoryConfirmation::DeleteEntries(_)))
+    ) {
+        host.modals.confirmation = None;
+        update_history_confirmation_view(host, None);
+    }
     if !queued {
         show_toast(host, "Could not schedule persistent history lookup");
     }
@@ -552,6 +581,33 @@ pub(crate) fn show_history_deletion(
     generation: u64,
     entries: Result<Vec<history41::StoredHistoryEntry>, String>,
 ) {
+    let mut state = host.render.input_state.lock();
+    if let Some(view) = state.history_deletion.as_mut() {
+        if view.load != HistoryDeletionLoad::Pending(generation) {
+            return;
+        }
+        match entries {
+            Ok(entries) => {
+                let mut refreshed = history_deletion_view(entries);
+                set_history_deletion_query(&mut refreshed, std::mem::take(&mut view.query));
+                *view = refreshed;
+                drop(state);
+                notify_interaction_changed(
+                    &host.input,
+                    &mut host.render,
+                    &host.startup,
+                    host.window.as_ref(),
+                );
+            }
+            Err(message) => {
+                view.load = HistoryDeletionLoad::Stale;
+                drop(state);
+                show_toast(host, message);
+            }
+        }
+        return;
+    }
+    drop(state);
     if generation != host.modals.history_lookup_generation {
         return;
     }
@@ -640,8 +696,16 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
     let Some(view) = host.render.input_state.lock().history_deletion.clone() else {
         return;
     };
-    close_history_deletion(host);
+    match view.load {
+        HistoryDeletionLoad::Ready => {}
+        HistoryDeletionLoad::Pending(_) => return,
+        HistoryDeletionLoad::Stale => {
+            refresh_history_deletion(host);
+            return;
+        }
+    }
     if view.query.trim().is_empty() {
+        close_history_deletion(host);
         show_toast(host, "History deletion canceled");
         return;
     }
@@ -652,6 +716,7 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         .map(|entry| entry.key.clone())
         .collect();
     if keys.is_empty() {
+        close_history_deletion(host);
         show_toast(host, "No matching history entries");
         return;
     }
