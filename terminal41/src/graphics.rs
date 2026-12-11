@@ -449,7 +449,9 @@ fn handle_file_request(
 }
 
 fn unsupported_transmission(cmd: &image41::kitty::KittyCommand) -> Option<&'static str> {
-    if matches!(cmd.transmission, b's' | b't') {
+    if cmd.transmission == b's'
+        || cmd.transmission == b't' && !image41::kitty::TEMPORARY_FILE_TRANSMISSION_SUPPORTED
+    {
         Some("ENOTSUP")
     } else {
         None

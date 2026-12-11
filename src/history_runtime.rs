@@ -20,13 +20,30 @@ const HISTORY_OPEN_MAX_WAIT: Duration = Duration::from_secs(4);
 const HISTORY_WRITE_RETRY_WINDOW: Duration = Duration::from_secs(4);
 const HISTORY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(50);
 const HISTORY_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const HISTORY_INTERRUPT_GRACE: Duration = Duration::from_millis(100);
 const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct HistoryWriter {
     tx: Option<mpsc::SyncSender<HistoryJob>>,
-    join_handle: Option<JoinHandle<()>>,
+    worker: Option<HistoryWorker>,
     dropped_writes: u64,
     shutdown_deadline: Arc<OnceLock<Instant>>,
+}
+
+struct HistoryWorker {
+    handle: JoinHandle<()>,
+    finished: mpsc::Receiver<()>,
+}
+
+fn spawn_history_worker(job: impl FnOnce() + Send + 'static) -> std::io::Result<HistoryWorker> {
+    let (done, finished) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("history-writer".into())
+        .spawn(move || {
+            let _done = done;
+            job();
+        })?;
+    Ok(HistoryWorker { handle, finished })
 }
 
 type HistoryOperation = Box<dyn FnOnce(Result<&HistoryStore, &HistoryError>) + Send>;
@@ -133,13 +150,20 @@ fn write_history_with_retry(
 
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
-        self.shutdown_deadline
+        let deadline = *self
+            .shutdown_deadline
             .get_or_init(|| Instant::now() + HISTORY_SHUTDOWN_GRACE);
         self.tx.take();
-        if let Some(handle) = self.join_handle.take()
-            && let Err(error) = handle.join()
-        {
-            debug!("persistent command history writer join failed: {error:?}");
+        if let Some(worker) = self.worker.take() {
+            let wait =
+                (deadline + HISTORY_INTERRUPT_GRACE).saturating_duration_since(Instant::now());
+            if worker.finished.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+                // A filesystem or SQLite call can be stuck below the VM
+                // progress hook. SQLite recovers any uncommitted transaction.
+                warn!("Command history is still busy after the shutdown deadline");
+            } else if let Err(error) = worker.handle.join() {
+                debug!("persistent command history writer join failed: {error:?}");
+            }
         }
     }
 }
@@ -187,6 +211,29 @@ fn shutdown_interrupts_compaction_after_committing_the_history_deletion() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn shutdown_stops_waiting_for_a_history_job_stuck_outside_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = spawn_history_writer(dir.path().join("history.sqlite3"), || {}).unwrap();
+    let (started, running) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let (finished, completed) = mpsc::channel();
+    assert!(writer.submit(move |store| {
+        assert!(store.is_ok());
+        started.send(()).unwrap();
+        resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+        finished.send(()).unwrap();
+    }));
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    writer.shutdown_deadline.set(Instant::now()).unwrap();
+    let dropping = Instant::now();
+    drop(writer);
+    assert!(dropping.elapsed() < HISTORY_SHUTDOWN_GRACE);
+    resume.send(()).unwrap();
+    completed.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
 pub(crate) fn spawn_history_writer(
     path: PathBuf,
     external_change: impl FnMut() + Send + 'static,
@@ -194,26 +241,24 @@ pub(crate) fn spawn_history_writer(
     let (tx, rx) = mpsc::sync_channel::<HistoryJob>(HISTORY_WRITE_QUEUE_SIZE);
     let shutdown_deadline = Arc::new(OnceLock::new());
     let worker_deadline = shutdown_deadline.clone();
-    let join_handle = thread::Builder::new()
-        .name("history-writer".into())
-        .spawn(move || {
-            run_history_jobs(
-                &path,
-                rx,
-                history41::open_recovering,
-                Duration::from_secs(1),
-                &worker_deadline,
-                external_change,
-            )
-        })
-        .map_err(|error| {
-            warn!("persistent command history: failed to spawn writer thread: {error}");
-            error
-        })
-        .ok()?;
+    let worker = spawn_history_worker(move || {
+        run_history_jobs(
+            &path,
+            rx,
+            history41::open_recovering,
+            Duration::from_secs(1),
+            &worker_deadline,
+            external_change,
+        )
+    })
+    .map_err(|error| {
+        warn!("persistent command history: failed to spawn writer thread: {error}");
+        error
+    })
+    .ok()?;
     Some(HistoryWriter {
         tx: Some(tx),
-        join_handle: Some(join_handle),
+        worker: Some(worker),
         dropped_writes: 0,
         shutdown_deadline,
     })
@@ -357,7 +402,7 @@ mod tests {
         let shutdown_deadline = Arc::new(OnceLock::new());
         let worker_deadline = shutdown_deadline.clone();
         let worker_path = path.clone();
-        let join_handle = thread::spawn(move || {
+        let worker = spawn_history_worker(move || {
             let mut first = true;
             run_history_jobs(
                 &worker_path,
@@ -374,10 +419,11 @@ mod tests {
                 &worker_deadline,
                 || {},
             );
-        });
+        })
+        .unwrap();
         let mut writer = HistoryWriter {
             tx: Some(tx),
-            join_handle: Some(join_handle),
+            worker: Some(worker),
             dropped_writes: 0,
             shutdown_deadline: shutdown_deadline.clone(),
         };
@@ -617,7 +663,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let shutdown_deadline = Arc::new(OnceLock::new());
         let worker_deadline = shutdown_deadline.clone();
-        let join_handle = thread::spawn(move || {
+        let worker = spawn_history_worker(move || {
             let mut failures_left = 3;
             let mut lock = Some(lock);
             run_history_jobs(
@@ -643,10 +689,10 @@ mod tests {
                 &worker_deadline,
                 || {},
             );
-        });
+        }).unwrap();
         let mut writer = HistoryWriter {
             tx: Some(tx),
-            join_handle: Some(join_handle),
+            worker: Some(worker),
             dropped_writes: 0,
             shutdown_deadline,
         };

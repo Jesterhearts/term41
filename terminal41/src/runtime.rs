@@ -425,6 +425,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_eof_flushes_a_legacy_byte_without_interrupting_split_utf8() {
+        use std::sync::Arc;
         use std::sync::mpsc;
         use std::time::Duration;
 

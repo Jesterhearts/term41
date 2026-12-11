@@ -97,21 +97,56 @@ fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
     format!("The requested process may have run. Check its effects before retrying: {error}")
 }
 
+#[cfg(any(windows, test))]
+fn windows_forwarding_scope(
+    eligible: impl FnOnce() -> io::Result<bool>,
+    scope: impl FnOnce() -> io::Result<String>,
+) -> Option<String> {
+    match eligible().and_then(|eligible| eligible.then(scope).transpose()) {
+        Ok(scope) => scope,
+        Err(error) => {
+            warn!("Starting without launch forwarding: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_scope_lookup_failures_fall_back_to_independent_launch() {
+    let failed = || Err(io::Error::other("lookup failed"));
+    assert!(
+        windows_forwarding_scope(failed, || panic!("scope lookup after token failure")).is_none()
+    );
+    assert!(
+        windows_forwarding_scope(
+            || Ok(false),
+            || panic!("scope lookup for an ineligible token")
+        )
+        .is_none()
+    );
+    assert!(
+        windows_forwarding_scope(
+            || Ok(true),
+            || Err(io::Error::other("session lookup failed"))
+        )
+        .is_none()
+    );
+    assert_eq!(
+        windows_forwarding_scope(|| Ok(true), || Ok("session".into())).as_deref(),
+        Some("session")
+    );
+}
+
 pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
     #[cfg(unix)]
     let Some(scope) = display_scope(|name| std::env::var_os(name)) else {
         return Ok(Election::Independent);
     };
     #[cfg(windows)]
-    let scope = match windows::can_forward_launch()
-        .and_then(|eligible| eligible.then(windows::launch_scope).transpose())
-    {
-        Ok(Some(scope)) => scope,
-        Ok(None) => return Ok(Election::Independent),
-        Err(error) => {
-            warn!("Starting without launch forwarding: {error}");
-            return Ok(Election::Independent);
-        }
+    let Some(scope) = windows_forwarding_scope(windows::can_forward_launch, windows::launch_scope)
+    else {
+        return Ok(Election::Independent);
     };
     #[cfg(unix)]
     let dir = dirs::runtime_dir().map_or_else(

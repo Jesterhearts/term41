@@ -344,7 +344,7 @@ pub fn decode_file_payload_with_limits(
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Option<DecodedImage> {
-    let path = resolve_file_payload_path(path, delete)?;
+    let path = resolve_file_payload_path(path, delete || cmd.transmission == b't')?;
     let file_limit = if cmd.format == 100 || cmd.compression == b'z' {
         payload_limit
     } else {
@@ -443,6 +443,8 @@ fn read_file_payload(
     }
     read_ranged_file(File::open(path).ok()?, cmd, max_bytes)
 }
+
+pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool = false;
 
 fn decode_data(
     cmd: &KittyCommand,
@@ -1168,6 +1170,7 @@ mod tests {
         ] {
             std::fs::write(&path, [12, 34, 56, 255]).unwrap();
             assert!(decode_file_payload_from_path(&cmd, &path, true, 4).is_none());
+            assert!(decode_file_payload_from_path(&cmd, &path, false, 4).is_none());
             let file_cmd = parse_command(b"t=f,f=32,s=1,v=1");
             let image = decode_file_payload_from_path(&file_cmd, &path, false, 4).unwrap();
             assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);

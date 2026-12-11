@@ -1809,12 +1809,7 @@ __term41_precmd
     #[ignore = "requires pwsh and PSReadLine on PATH"]
     fn powershell_hook_reports_the_effective_psreadline_path() {
         let root = create_temp_dir().unwrap();
-        let (name, encoded) = if cfg!(windows) {
-            ("profile history.txt", "/profile%20history.txt")
-        } else {
-            ("profile\\history.txt", "/profile%5Chistory.txt")
-        };
-        let history = root.join(name);
+        let history = root.join("profile history.txt");
         let script = format!(
             r#"
             $ErrorActionPreference = 'Stop'
@@ -1823,18 +1818,30 @@ __term41_precmd
             Set-PSReadLineOption -HistorySavePath $env:TERM41_TEST_HISTORY
             {POWERSHELL_HOOK}
             [Console]::Write((prompt))
+            [Console]::Write("`n$(__term41PathUri $env:TERM41_TEST_URI_PATH)")
             "#
         );
         let output = std::process::Command::new("pwsh")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .env("TERM41_TEST_HISTORY", &history)
+            .env(
+                "TERM41_TEST_URI_PATH",
+                if cfg!(windows) { r"C:\a\b" } else { r"/a\b" },
+            )
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.split('\x07').any(|marker| {
-            marker.contains("\x1b]133;H;file://localhost/") && marker.ends_with(encoded)
+            marker.contains("\x1b]133;H;file://localhost/")
+                && marker.ends_with("/profile%20history.txt")
         }));
+        let expected = if cfg!(windows) {
+            "file://localhost/C:/a/b"
+        } else {
+            "file://localhost/a%5Cb"
+        };
+        assert!(stdout.ends_with(expected), "{stdout:?}");
         fs::remove_dir_all(root).unwrap();
     }
 
