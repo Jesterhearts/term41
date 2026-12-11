@@ -105,11 +105,12 @@ impl GlyphCache {
         self.bytes = 0;
     }
 
-    fn insert(
+    fn insert_miss(
         &mut self,
         key: StartupGlyphKey,
         glyph: &Arc<RasterizedGlyph>,
     ) {
+        debug_assert!(!self.rasters.contains(&key));
         if glyph.bitmap.capacity() > MAX_CACHED_BITMAP_BYTES {
             return;
         }
@@ -129,7 +130,7 @@ fn glyph_cache_cost(glyph: &RasterizedGlyph) -> usize {
     glyph.bitmap.capacity()
         + size_of::<RasterizedGlyph>()
         + size_of::<StartupGlyphKey>()
-        + 8 * size_of::<usize>()
+        + size_of::<[usize; 8]>()
 }
 
 struct CachedBackground {
@@ -1799,7 +1800,7 @@ fn cached_glyph(
         dilate_alpha(&mut glyph);
     }
     let glyph = Arc::new(glyph);
-    cache.insert(key, &glyph);
+    cache.insert_miss(key, &glyph);
     glyph
 }
 
@@ -2286,10 +2287,10 @@ mod tests {
         let key = |id| (0, id, 1, false, None, None);
         let capacity = (GLYPH_CACHE_BYTES / glyph_cache_cost(&glyph)) as u16;
         for id in 0..capacity {
-            cache.insert(key(id), &glyph);
+            cache.insert_miss(key(id), &glyph);
         }
         assert!(cache.rasters.get(&key(0)).is_some());
-        cache.insert(key(capacity), &glyph);
+        cache.insert_miss(key(capacity), &glyph);
         assert_eq!(cache.rasters.len(), usize::from(capacity));
         assert!(cache.rasters.peek(&key(0)).is_some());
         assert!(cache.rasters.peek(&key(1)).is_none());
