@@ -14,14 +14,35 @@ printf '%s\n' "$0" > "$TERM41_LAUNCH_MARKER"
 EOF
 chmod +x "$executable"
 
-sh "$root/scripts/install_desktop_assets.sh" --data-home "$scratch/data" --exec-path "$executable"
-gio launch "$scratch/data/applications/term41.desktop"
-for _attempt in 1 2 3 4 5; do
-    if [ -s "$TERM41_LAUNCH_MARKER" ]; then
-        test "$(cat "$TERM41_LAUNCH_MARKER")" = "$executable"
-        exit
-    fi
-    sleep 1
+export XDG_DATA_HOME="$scratch/data"
+installer="$root/scripts/install_desktop_assets.sh"
+sh "$installer" --exec-path "$executable"
+for id in com.jesterhearts.term41 term41; do
+    gio launch "$XDG_DATA_HOME/applications/$id.desktop"
+    for _attempt in 1 2 3 4 5; do
+        if [ -s "$TERM41_LAUNCH_MARKER" ]; then
+            break
+        fi
+        sleep 1
+    done
+    test "$(cat "$TERM41_LAUNCH_MARKER")" = "$executable"
+    rm "$TERM41_LAUNCH_MARKER"
 done
-echo "The desktop launcher did not run the installed executable" >&2
-exit 1
+
+svg=icons/hicolor/scalable/apps/term41.svg
+png=icons/hicolor/128x128/apps/term41.png
+printf 'previous SVG\n' > "$XDG_DATA_HOME/$svg"
+printf 'previous PNG\n' > "$XDG_DATA_HOME/$png"
+for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+    cp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
+done
+for data in "$XDG_DATA_HOME" "$scratch/fresh"; do
+    if sh "$installer" --data-home "$data" --exec '/bin/true %Z'; then
+        echo 'The installer accepted an invalid field code' >&2
+        exit 1
+    fi
+done
+for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+    cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
+    test ! -e "$scratch/fresh/$file"
+done

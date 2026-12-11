@@ -2,7 +2,7 @@ default:
   image: rust:bookworm
   before_script:
     - apt-get update
-    - apt-get install -y --no-install-recommends bash fish libglib2.0-bin libxkbcommon-dev zsh
+    - apt-get install -y --no-install-recommends bash desktop-file-utils fish libglib2.0-bin libxkbcommon-dev zsh
 
 stages:
   - test
@@ -14,6 +14,7 @@ workspace:
     - 'cargo test --locked -p term41 --features testonly-perf-ctrl-c --bin term41 perf_ctrl_c::'
     # PowerShell runs separately because it is not in the Debian package repository.
     - cargo test --locked -p hooks41 -- --ignored --skip powershell_hook_
+    - cargo test --locked -p term41 --bin term41 shell_arguments_match_editor_history_or_follow_native_editing -- --ignored
     - cargo test --locked -p term41 --no-default-features
     - cargo test --locked -p image41 --no-default-features
     - sh scripts/test_desktop_launcher.sh

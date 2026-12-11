@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-app_id="term41"
+app_id="com.jesterhearts.term41"
 app_name="term41"
 icon_name="term41"
 
@@ -52,22 +52,22 @@ default_data_home() {
 default_exec_command() {
     root=$1
 
-    if command -v "$app_id" >/dev/null 2>&1; then
-        command -v "$app_id"
+    if command -v "$app_name" >/dev/null 2>&1; then
+        command -v "$app_name"
         return
     fi
 
-    if [ "${HOME:-}" != "" ] && [ -x "$HOME/.cargo/bin/$app_id" ]; then
-        printf '%s\n' "$HOME/.cargo/bin/$app_id"
+    if [ "${HOME:-}" != "" ] && [ -x "$HOME/.cargo/bin/$app_name" ]; then
+        printf '%s\n' "$HOME/.cargo/bin/$app_name"
         return
     fi
 
-    if [ -x "$root/target/release/$app_id" ]; then
-        printf '%s\n' "$root/target/release/$app_id"
+    if [ -x "$root/target/release/$app_name" ]; then
+        printf '%s\n' "$root/target/release/$app_name"
         return
     fi
 
-    printf '%s\n' "$app_id"
+    printf '%s\n' "$app_name"
 }
 
 quote_exec_path() {
@@ -180,20 +180,25 @@ install_desktop_assets() {
     svg_icon_dir="$data_home/icons/hicolor/scalable/apps"
     png_icon_dir="$data_home/icons/hicolor/128x128/apps"
 
-    mkdir -p -- "$desktop_dir" "$svg_icon_dir" "$png_icon_dir"
+    mkdir -p -- "$desktop_dir"
 
-    copy_asset "$icon_svg" "$svg_icon_dir/$icon_name.svg"
-    copy_asset "$icon_png" "$png_icon_dir/$icon_name.png"
     (
-        staged=$(mktemp "$desktop_dir/.$app_id.XXXXXXXX.desktop")
-        trap 'rm -f -- "$staged"' EXIT
+        staging=$(mktemp -d "$desktop_dir/.term41.XXXXXXXX")
+        desktop="$staging/$app_id.desktop"
+        legacy="$staging/$app_name.desktop"
+        trap 'rm -f -- "$desktop" "$legacy"; rmdir -- "$staging"' EXIT
         trap 'exit 1' HUP INT TERM
-        write_desktop_file "$staged" "$exec_command"
+        write_desktop_file "$desktop" "$exec_command"
+        # Keep existing pins launchable without adding a second menu entry.
+        cp -- "$desktop" "$legacy"
+        printf '%s\n' 'NoDisplay=true' >> "$legacy"
         if command -v desktop-file-validate >/dev/null 2>&1; then
-            desktop-file-validate "$staged"
+            desktop-file-validate "$desktop" "$legacy"
         fi
-        chmod 0644 "$staged"
-        mv -f -- "$staged" "$desktop_dir/$app_id.desktop"
+        mkdir -p -- "$svg_icon_dir" "$png_icon_dir"
+        copy_asset "$icon_svg" "$svg_icon_dir/$icon_name.svg"
+        copy_asset "$icon_png" "$png_icon_dir/$icon_name.png"
+        mv -f -- "$desktop" "$legacy" "$desktop_dir"
     )
 
     refresh_caches "$data_home"
@@ -210,7 +215,7 @@ uninstall_desktop_assets() {
     svg_icon="$data_home/icons/hicolor/scalable/apps/$icon_name.svg"
     png_icon="$data_home/icons/hicolor/128x128/apps/$icon_name.png"
 
-    rm -f -- "$desktop_file" "$svg_icon" "$png_icon"
+    rm -f -- "$desktop_file" "$data_home/applications/$app_name.desktop" "$svg_icon" "$png_icon"
     refresh_caches "$data_home"
 
     info "Removed $desktop_file"
