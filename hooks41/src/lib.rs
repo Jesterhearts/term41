@@ -104,7 +104,11 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     elif [[ $__term41_history != /* ]]; then
       __term41_history="$1/$__term41_history"
     fi
-    printf '\033]133;H;bash;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_history")"
+    local __term41_history_format=bash
+    if [[ -z ${HISTTIMEFORMAT+x} ]]; then
+      __term41_history_format=bash-lines
+    fi
+    printf '\033]133;H;%s;file://localhost%s\007' "$__term41_history_format" "$(__term41_percent_encode_path "$__term41_history")"
   }
 
   __term41_prompt_command() {
@@ -1756,9 +1760,20 @@ __term41_precmd
     #[test]
     #[ignore = "requires Bash and Zsh on PATH; run the shell integration tests explicitly"]
     fn bash_and_zsh_hooks_report_history_paths_and_disabled_state() {
-        for (program, hook, enable) in [
-            ("bash", BASH_HOOK, "set -o history"),
-            ("zsh", ZSH_HOOK, "SAVEHIST=10"),
+        for (program, hook, enable, history_format) in [
+            (
+                "bash",
+                BASH_HOOK,
+                "set -o history; unset HISTTIMEFORMAT",
+                "bash-lines",
+            ),
+            (
+                "bash",
+                BASH_HOOK,
+                "set -o history; HISTTIMEFORMAT='%s '",
+                "bash",
+            ),
+            ("zsh", ZSH_HOOK, "SAVEHIST=10", "zsh"),
         ] {
             let script = format!(
                 "{hook}\n{enable}\nHISTFILE='h\u{f6}ry selected'; __term41_emit_history \
@@ -1772,7 +1787,7 @@ __term41_precmd
             assert!(output.status.success(), "{output:?}");
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(stdout.contains(&format!(
-                "\x1b]133;H;{program};file://localhost/work/h%C3%B6ry%20selected\x07"
+                "\x1b]133;H;{history_format};file://localhost/work/h%C3%B6ry%20selected\x07"
             )));
             assert!(stdout.contains("\x1b]133;H;disabled\x07"));
         }

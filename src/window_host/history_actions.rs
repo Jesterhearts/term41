@@ -410,6 +410,7 @@ fn shell_history_entries(
                     cwd: directory.as_deref(),
                 };
                 let options = shellhist41::ShellHistoryOptions {
+                    bash_history_lines: matches!(reported, Some(ShellHistoryFile::BashLines(_))),
                     max_entries: limit,
                     prefer_atuin,
                     ..shellhist41::ShellHistoryOptions::default()
@@ -422,11 +423,13 @@ fn shell_history_entries(
                             Some((path, ShellHistorySource::PowerShell)),
                         )
                     }
-                    Some(ShellHistoryFile::Bash(path)) => shellhist41::load_reported_shell_history(
-                        context,
-                        &options,
-                        Some((path, ShellHistorySource::Bash)),
-                    ),
+                    Some(ShellHistoryFile::Bash(path) | ShellHistoryFile::BashLines(path)) => {
+                        shellhist41::load_reported_shell_history(
+                            context,
+                            &options,
+                            Some((path, ShellHistorySource::Bash)),
+                        )
+                    }
                     Some(ShellHistoryFile::Zsh(path)) => shellhist41::load_reported_shell_history(
                         context,
                         &options,

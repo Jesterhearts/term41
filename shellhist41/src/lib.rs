@@ -80,6 +80,7 @@ pub struct ShellHistoryOptions {
     pub max_entries: usize,
     pub timeout: Duration,
     pub prefer_atuin: bool,
+    pub bash_history_lines: bool,
 }
 
 impl Default for ShellHistoryOptions {
@@ -88,6 +89,7 @@ impl Default for ShellHistoryOptions {
             max_entries: DEFAULT_MAX_ENTRIES,
             timeout: DEFAULT_TIMEOUT,
             prefer_atuin: true,
+            bash_history_lines: false,
         }
     }
 }
@@ -286,7 +288,12 @@ pub fn load_reported_shell_history(
         Some((path, ShellHistorySource::Fish)) => {
             load_reported_fish_history(context, path, options)
         }
-        Some((path, source)) => load_history_file(path, source, options.max_entries),
+        Some((path, source)) => load_history_file(
+            path,
+            source,
+            options.max_entries,
+            options.bash_history_lines,
+        ),
         None => Ok(Vec::new()),
     }
 }
@@ -331,7 +338,12 @@ fn load_file_history(
     let history_file = history_file_path(context, provider)
         .and_then(|path| context.resolve(&path))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    load_history_file(&history_file, provider, options.max_entries)
+    load_history_file(
+        &history_file,
+        provider,
+        options.max_entries,
+        options.bash_history_lines,
+    )
 }
 
 /// Read an effective history path reported by a running shell.
@@ -339,6 +351,7 @@ fn load_history_file(
     path: &Path,
     provider: ShellHistorySource,
     limit: usize,
+    bash_history_lines: bool,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     if !matches!(
         provider,
@@ -346,8 +359,18 @@ fn load_history_file(
     ) {
         return Err(ShellHistoryError::UnsupportedShell(None));
     }
-    let raw = read_history_tail(path, provider)?;
+    let raw = read_history_tail(path, provider, bash_history_lines)?;
     let commands = match provider {
+        ShellHistorySource::Bash if bash_history_lines => {
+            let mut commands = Vec::new();
+            for line in mark_invalid_history_bytes(&raw)
+                .lines()
+                .filter(|line| !is_bash_timestamp(line))
+            {
+                push_history_command(&mut commands, line);
+            }
+            commands
+        }
         ShellHistorySource::Bash => parse_bash_history(&mark_invalid_history_bytes(&raw)),
         ShellHistorySource::Zsh => {
             parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw)))
@@ -380,10 +403,12 @@ fn history_file_path(
 fn read_history_tail(
     path: &Path,
     provider: ShellHistorySource,
+    bash_history_lines: bool,
 ) -> Result<Vec<u8>, ShellHistoryError> {
     fn read(
         path: &Path,
         provider: ShellHistorySource,
+        bash_history_lines: bool,
     ) -> io::Result<Vec<u8>> {
         #[cfg(unix)]
         let mut file = fs::File::from(rustix::fs::open(
@@ -417,7 +442,7 @@ fn read_history_tail(
         if start != 0 {
             let mut first_complete =
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
-            if provider == ShellHistorySource::Bash {
+            if provider == ShellHistorySource::Bash && !bash_history_lines {
                 let tail = &bytes[first_complete..];
                 if let Some(offset) = bash_timestamp_offset(tail) {
                     first_complete += offset;
@@ -434,7 +459,7 @@ fn read_history_tail(
         }
         Ok(bytes)
     }
-    read(path, provider).map_err(|error| ShellHistoryError::HistoryFileRead {
+    read(path, provider, bash_history_lines).map_err(|error| ShellHistoryError::HistoryFileRead {
         path: path.to_owned(),
         error,
     })
@@ -657,7 +682,7 @@ pub fn load_powershell_history_file(
     path: &Path,
     limit: usize,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    load_history_file(path, ShellHistorySource::PowerShell, limit)
+    load_history_file(path, ShellHistorySource::PowerShell, limit, false)
 }
 
 fn load_atuin_history(
@@ -987,6 +1012,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reported_bash_policy_controls_whether_lines_belong_to_one_command() {
+        let path =
+            std::env::temp_dir().join(format!("term41-bash-format-{}.history", std::process::id()));
+        fs::write(&path, "#1710000000\nfirst\nsecond\nthird\n").unwrap();
+        let commands = |bash_history_lines| {
+            load_history_file(&path, ShellHistorySource::Bash, 10, bash_history_lines)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.command)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(commands(true), ["first", "second", "third"]);
+        assert_eq!(commands(false), ["first\nsecond\nthird"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn parses_bash_history_with_optional_timestamps() {
         assert_eq!(
             parse_bash_history("cargo check\n#1710000000\ncargo test\n"),
@@ -1210,7 +1252,7 @@ mod tests {
             raw.push_str(tail);
             fs::write(&path, raw).unwrap();
             assert_eq!(
-                read_history_tail(&path, provider).unwrap(),
+                read_history_tail(&path, provider, false).unwrap(),
                 expected.as_bytes()
             );
         }
@@ -1220,7 +1262,7 @@ mod tests {
         raw.push_str("\nlast line of the same record\n");
         fs::write(&path, raw).unwrap();
         assert!(
-            load_history_file(&path, ShellHistorySource::Bash, 10)
+            load_history_file(&path, ShellHistorySource::Bash, 10, false)
                 .unwrap()
                 .is_empty()
         );

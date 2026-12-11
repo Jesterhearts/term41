@@ -16,6 +16,7 @@ use crate::screen::grid::Viewport;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellHistoryFile {
     Bash(PathBuf),
+    BashLines(PathBuf),
     Zsh(PathBuf),
     Fish(PathBuf),
     Atuin(PathBuf),
@@ -26,9 +27,11 @@ pub enum ShellHistoryFile {
 impl ShellHistoryFile {
     pub fn path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Bash(path) | Self::Zsh(path) | Self::Fish(path) | Self::PowerShell(path) => {
-                Some(path)
-            }
+            Self::Bash(path)
+            | Self::BashLines(path)
+            | Self::Zsh(path)
+            | Self::Fish(path)
+            | Self::PowerShell(path) => Some(path),
             Self::Atuin(_) | Self::Disabled => None,
         }
     }
@@ -203,6 +206,7 @@ fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
     match format {
         b"disabled" if path.is_empty() => Some(ShellHistoryFile::Disabled),
         b"bash" => local_file_path(path).map(ShellHistoryFile::Bash),
+        b"bash-lines" => local_file_path(path).map(ShellHistoryFile::BashLines),
         b"zsh" => local_file_path(path).map(ShellHistoryFile::Zsh),
         b"fish" => local_file_path(path).map(ShellHistoryFile::Fish),
         b"atuin" => local_file_path(path).map(ShellHistoryFile::Atuin),
