@@ -1387,6 +1387,49 @@ mod tests {
         std::fs::remove_file(cwd).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn native_spawn_does_not_fall_back_from_a_removed_working_directory() {
+        let cwd =
+            std::env::temp_dir().join(format!("term41-native-pty-cwd-{}", std::process::id()));
+        std::fs::create_dir(&cwd).unwrap();
+        let pty_system = native_pty_system();
+        let pair = pty_system.openpty(pty_size(80, 24, 8, 16)).unwrap();
+        let mut builder = CommandBuilder::new("/bin/pwd");
+        builder.cwd(&cwd);
+        builder.env("HOME", std::env::temp_dir());
+        assert!(cwd.is_dir());
+        std::fs::remove_dir(&cwd).unwrap();
+        assert!(pair.slave.spawn_command(builder).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_with_separator_uses_launch_directory_and_bare_name_uses_path() {
+        use std::os::unix::fs::symlink;
+
+        let cwd = std::env::temp_dir().join(format!("term41-pty-exe-{}", std::process::id()));
+        std::fs::create_dir_all(cwd.join("tools")).unwrap();
+        std::fs::create_dir_all(cwd.join("lookup/tools")).unwrap();
+        symlink("/bin/true", cwd.join("tools/check")).unwrap();
+        symlink("/bin/false", cwd.join("lookup/tools/check")).unwrap();
+        symlink("/bin/false", cwd.join("lookup/check")).unwrap();
+        let pty_system = native_pty_system();
+        for (command, success) in [
+            ("tools/check", true),
+            ("./tools/check", true),
+            ("check", false),
+        ] {
+            let pair = pty_system.openpty(pty_size(80, 24, 8, 16)).unwrap();
+            let mut builder = CommandBuilder::new(command);
+            builder.cwd(&cwd);
+            builder.env("PATH", "lookup");
+            let mut child = pair.slave.spawn_command(builder).unwrap();
+            assert_eq!(child.wait().unwrap().success(), success);
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
     #[test]
     fn writer_keeps_messages_in_order_across_partial_writes() {
         struct PartialWriter(mpsc::Sender<u8>);

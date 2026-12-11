@@ -6,6 +6,7 @@ rust-version = "1.95.0"
 license      = "Unlicense"
 
 [workspace]
+exclude = ["vendor/portable-pty"]
 members = [
   "clip41",
   "commands41",
