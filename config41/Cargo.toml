@@ -19,5 +19,8 @@ toml                  = "1.2.3"
 utils41.workspace     = true
 winit.workspace       = true
 
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

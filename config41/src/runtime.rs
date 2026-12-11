@@ -70,10 +70,15 @@ fn reload_from_with_catalogs(
     path: &Path,
     catalogs: &mut CompletionCatalogs,
     reload_catalog: impl Fn(&Path) -> bool,
+    preserve_scrollback: bool,
 ) -> Result<(), ConfigLoadError> {
     let mut replacement = load_from(path)?;
     catalogs.refresh(&mut replacement.command_editor, reload_catalog);
-    *current.lock() = Some(replacement);
+    let mut current = current.lock();
+    if preserve_scrollback && let Some(previous) = current.as_ref() {
+        replacement.scrollback_lines = replacement.scrollback_lines.max(previous.scrollback_lines);
+    }
+    *current = Some(replacement);
     Ok(())
 }
 
@@ -82,7 +87,13 @@ fn reload_from(
     current: &Mutex<Option<Config>>,
     path: &Path,
 ) -> Result<(), ConfigLoadError> {
-    reload_from_with_catalogs(current, path, &mut CompletionCatalogs::default(), |_| true)
+    reload_from_with_catalogs(
+        current,
+        path,
+        &mut CompletionCatalogs::default(),
+        |_| true,
+        false,
+    )
 }
 
 pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -253,6 +264,7 @@ fn watch_config_events(
         .expect("configuration file has a parent");
     paths.refresh(&mut watcher, config_path, current.lock().as_ref());
     let mut pending_config = false;
+    let mut pending_rescan = false;
     let mut pending_completion = BTreeSet::new();
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
@@ -272,13 +284,15 @@ fn watch_config_events(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let reload_needed = std::mem::take(&mut pending_config);
+                let from_rescan = std::mem::take(&mut pending_rescan);
                 let completions_changed = std::mem::take(&mut pending_completion);
-                let changed = match reload_needed {
+                let changed = match reload_needed || from_rescan {
                     true => match reload_from_with_catalogs(
                         current,
                         config_path,
                         &mut catalogs,
-                        |path| completions_changed.contains(path),
+                        |path| from_rescan || completions_changed.contains(path),
+                        from_rescan && !reload_needed,
                     ) {
                         Ok(()) => {
                             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
@@ -311,6 +325,26 @@ fn watch_config_events(
                 continue;
             }
         };
+        if event.need_rescan() {
+            for dir in std::mem::take(&mut paths.external_dirs) {
+                let _ = watcher.unwatch(&dir);
+            }
+            let _ = watcher.unwatch(base);
+            if base.is_dir()
+                && let Err(error) = watcher.watch(base, RecursiveMode::Recursive)
+            {
+                warn!(
+                    "failed to restore config directory watch {}: {error}",
+                    base.display()
+                );
+            }
+            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+            pending_completion.extend(paths.completions.keys().cloned());
+            pending_rescan = true;
+            pending_scripts = true;
+            deadline = Some(Instant::now() + DEBOUNCE);
+            continue;
+        }
         let touches_link = event.paths.iter().any(|path| path == config_path);
         let path_tree_changed = matches!(
             event.kind,
@@ -375,6 +409,17 @@ fn watch_config_events(
                 || (path.parent() == paths.script_directory.as_deref()
                     && path.extension().is_some_and(|ext| ext == "lua"))
         });
+        let script_target_parent_changed = path_tree_changed
+            && event.paths.iter().any(|path| {
+                paths
+                    .scripts
+                    .iter()
+                    .any(|file| file != path && file.starts_with(path))
+                    || paths
+                        .script_directory
+                        .as_ref()
+                        .is_some_and(|dir| dir.starts_with(path))
+            });
         let link = event
             .paths
             .iter()
@@ -411,6 +456,7 @@ fn watch_config_events(
             || touches_target_parent
             || completion_tree_changed
             || script_tree_changed
+            || script_target_parent_changed
             || (path_tree_changed && (touches_script || script_target_changed))
         {
             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
@@ -438,6 +484,7 @@ fn watch_config_events(
             }
         }
         if script_tree_changed
+            || script_target_parent_changed
             || ((touches_script || script_target_changed || base_changed)
                 && (write_complete(event.kind, link) || removed))
         {

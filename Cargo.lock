@@ -678,6 +678,7 @@ name = "config41"
 version = "0.2.2"
 dependencies = [
  "dirs 7.0.0",
+ "libc",
  "log",
  "notify",
  "palette",
