@@ -440,8 +440,17 @@ pub fn store_command_in_directory(
     request: StoreCommandRequest,
     key: DirectoryKey,
 ) -> Result<(), HistoryError> {
+    store_command_if_allowed(store, request, key).map(|_| ())
+}
+
+/// Store the command and report whether it was committed.
+pub fn store_command_if_allowed(
+    store: &HistoryStore,
+    request: StoreCommandRequest,
+    key: DirectoryKey,
+) -> Result<bool, HistoryError> {
     if should_skip_command(&request) {
-        return Ok(());
+        return Ok(false);
     }
 
     let cwd = ResolvedCwd {
@@ -455,10 +464,10 @@ pub fn store_command_in_directory(
             Err(error) if error.is_busy() => {
                 std::thread::sleep(delay);
             }
-            result => return result,
+            result => return result.map(|()| true),
         }
     }
-    store_command_once(store, &request, &cwd, submitted_at_sql)
+    store_command_once(store, &request, &cwd, submitted_at_sql).map(|()| true)
 }
 
 fn store_command_once(

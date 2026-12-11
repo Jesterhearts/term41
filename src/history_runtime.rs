@@ -28,6 +28,7 @@ pub(crate) struct HistoryWriter {
     worker: Option<HistoryWorker>,
     dropped_writes: u64,
     shutdown_deadline: Arc<OnceLock<Instant>>,
+    history_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct HistoryWorker {
@@ -78,14 +79,19 @@ impl HistoryWriter {
         failed: impl FnOnce(String) + Send + 'static,
     ) -> bool {
         let shutdown_deadline = self.shutdown_deadline.clone();
+        let history_changed = self.history_changed.clone();
         let queued = self.submit(move |store| {
             let result = match store {
                 Ok(store) => write_history_with_retry(store, request, key, &shutdown_deadline),
                 Err(error) => Err(error.to_string()),
             };
-            if let Err(error) = result {
-                warn!("persistent command history write failed: {error}");
-                failed(error);
+            match result {
+                Ok(true) => history_changed(),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!("persistent command history write failed: {error}");
+                    failed(error);
+                }
             }
         });
         if !queued {
@@ -128,7 +134,7 @@ fn write_history_with_retry(
     request: StoreCommandRequest,
     key: Option<history41::DirectoryKey>,
     shutdown_deadline: &OnceLock<Instant>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let key = key.unwrap_or_else(|| history41::DirectoryKey::resolve(&request.cwd));
     let deadline = Instant::now() + HISTORY_WRITE_RETRY_WINDOW;
     // Keep the head job in place so a later delete cannot run before a retry.
@@ -139,7 +145,7 @@ fn write_history_with_retry(
         {
             return Err("history shutdown deadline elapsed".into());
         }
-        match history41::store_command_in_directory(store, request.clone(), key.clone()) {
+        match history41::store_command_if_allowed(store, request.clone(), key.clone()) {
             Err(error) if error.is_busy() && Instant::now() < deadline => {
                 thread::sleep(HISTORY_WRITE_RETRY_DELAY);
             }
@@ -236,11 +242,13 @@ fn shutdown_stops_waiting_for_a_history_job_stuck_outside_sqlite() {
 
 pub(crate) fn spawn_history_writer(
     path: PathBuf,
-    external_change: impl FnMut() + Send + 'static,
+    history_changed: impl Fn() + Send + Sync + 'static,
 ) -> Option<HistoryWriter> {
     let (tx, rx) = mpsc::sync_channel::<HistoryJob>(HISTORY_WRITE_QUEUE_SIZE);
     let shutdown_deadline = Arc::new(OnceLock::new());
     let worker_deadline = shutdown_deadline.clone();
+    let history_changed = Arc::new(history_changed);
+    let external_change = history_changed.clone();
     let worker = spawn_history_worker(move || {
         run_history_jobs(
             &path,
@@ -248,7 +256,7 @@ pub(crate) fn spawn_history_writer(
             history41::open_recovering,
             Duration::from_secs(1),
             &worker_deadline,
-            external_change,
+            move || external_change(),
         )
     })
     .map_err(|error| {
@@ -261,6 +269,7 @@ pub(crate) fn spawn_history_writer(
         worker: Some(worker),
         dropped_writes: 0,
         shutdown_deadline,
+        history_changed,
     })
 }
 
