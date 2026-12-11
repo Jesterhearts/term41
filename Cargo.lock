@@ -4741,7 +4741,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
- "unicode-width",
  "vtepp",
  "wayland-client",
  "windows-sys 0.101.0",

@@ -34,12 +34,16 @@ pub(super) fn shell_edit_bytes(
         move_cursor(&mut bytes, before_cursor, after_cursor, app_cursor);
         return Ok(bytes);
     }
-    if before_cursor == before.len()
-        && after_cursor == after.len()
-        && let Some(appended) = after.strip_prefix(before)
+    if after_cursor >= before_cursor
+        && after.get(..before_cursor) == Some(&before[..before_cursor])
+        && after[after_cursor..] == before[before_cursor..]
     {
         let mut bytes = Vec::new();
-        insert_text(&mut bytes, appended, bracketed_paste)?;
+        insert_text(
+            &mut bytes,
+            &after[before_cursor..after_cursor],
+            bracketed_paste,
+        )?;
         return Ok(bytes);
     }
     let prefix = before
@@ -145,6 +149,33 @@ mod tests {
             shell_edit_bytes("abc", 1, "ac", 1, true, true).unwrap(),
             b"\x1bOC\x7f"
         );
+    }
+
+    #[test]
+    fn appending_unicode_does_not_replay_the_grapheme_it_joins() {
+        let accent = "\u{301}";
+        for suffix in ["", "Z"] {
+            let before = format!("a{suffix}");
+            let after = format!("a{accent}{suffix}");
+            assert_eq!(
+                shell_edit_bytes(&before, 1, &after, 1 + accent.len(), true, false).unwrap(),
+                format!("\x1b[200~{accent}\x1b[201~").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn shell_dependent_motion_and_deletion_are_not_replayed() {
+        for text in ["a\u{301}", "\u{1f469}\u{200d}\u{1f4bb}", "a\nb"] {
+            assert_eq!(
+                shell_edit_bytes(text, text.len(), text, 0, true, false),
+                Err(ShellEditError::RequiresShell)
+            );
+            assert_eq!(
+                shell_edit_bytes(text, text.len(), "", 0, true, false),
+                Err(ShellEditError::RequiresShell)
+            );
+        }
     }
 
     #[test]

@@ -594,11 +594,11 @@ Notes:
   `vim_mode = true` for term41's Vim bindings rather than enabling the shell's own Vi mode. Custom
   bindings for the generated keys can change how the shell interprets edits. An unhandled key that
   reaches the shell hands editing back to it until the next empty prompt; `Ctrl+L` can redraw
-  without ending term41 editing. Appending Unicode and multiline paste work in the inline editor. If
-  cursor movement or deletion on those lines depends on how the shell counts characters or handles
-  lines, the corresponding navigation or editing key goes directly to the shell. Term41 does not
-  save a local history entry after handing off a line. Running commands and alternate-screen
-  applications receive normal terminal input.
+  without ending term41 editing. The editor can insert Unicode text and use bracketed paste for
+  multiline input. If cursor movement or deletion on those lines depends on how the shell counts
+  characters or handles lines, the corresponding navigation or editing key goes to the shell. Term41
+  does not save a local history entry after handing off a line. Running commands and
+  alternate-screen applications receive normal terminal input.
 
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands
