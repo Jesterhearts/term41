@@ -266,7 +266,6 @@ pub(crate) fn handle_kitty_graphics(
 pub struct KittyFileRequest {
     cmd: image41::kitty::KittyCommand,
     path: std::path::PathBuf,
-    delete: bool,
     action: KittyFileAction,
     c1_mode: C1Mode,
     limits: TerminalLimits,
@@ -326,11 +325,6 @@ impl KittyFileRequest {
     }
 
     pub fn permission_feature(&self) -> String {
-        let action = if self.delete {
-            "Read temporary image file"
-        } else {
-            "Read image file"
-        };
         let mut path = String::new();
         for chunk in self.path.as_os_str().as_encoded_bytes().utf8_chunks() {
             path.extend(chunk.valid().chars().flat_map(char::escape_debug));
@@ -342,7 +336,7 @@ impl KittyFileRequest {
                     .map(char::from),
             );
         }
-        format!("{action}\n{path}")
+        format!("Read image file\n{path}")
     }
 }
 
@@ -410,19 +404,16 @@ fn make_file_request(
     c1_mode: C1Mode,
     limits: TerminalLimits,
 ) -> Result<Option<KittyFileRequest>, &'static str> {
-    let delete = match cmd.transmission {
-        b'f' => false,
-        b't' => true,
-        _ => return Ok(None),
-    };
+    if cmd.transmission != b'f' {
+        return Ok(None);
+    }
     let Some(path) = image41::kitty::file_payload_path(&cmd.payload) else {
         return Err("EINVAL");
     };
-    let path = image41::kitty::resolve_file_payload_path(&path, delete).ok_or("EINVAL")?;
+    let path = image41::kitty::resolve_file_payload_path(&path, false).ok_or("EINVAL")?;
     Ok(Some(KittyFileRequest {
         cmd: cmd.clone(),
         path,
-        delete,
         action,
         c1_mode,
         limits,
@@ -458,9 +449,7 @@ fn handle_file_request(
 }
 
 fn unsupported_transmission(cmd: &image41::kitty::KittyCommand) -> Option<&'static str> {
-    if cmd.transmission == b's'
-        || cmd.transmission == b't' && !image41::kitty::TEMPORARY_FILE_TRANSMISSION_SUPPORTED
-    {
+    if matches!(cmd.transmission, b's' | b't') {
         Some("ENOTSUP")
     } else {
         None
@@ -525,7 +514,7 @@ fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<image41::Deco
     image41::kitty::decode_file_payload_with_limits(
         &request.cmd,
         &request.path,
-        request.delete,
+        false,
         request.limits.kitty_graphics_payload_bytes,
         kitty_decode_limit(&request.cmd, request.limits),
     )
@@ -2501,17 +2490,13 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_cannot_read_or_delete_a_temp_file_after_policy_changes() {
+    fn a_temporary_file_query_is_unsupported_and_never_requests_approval() {
         let path = write_temp_payload("tty-graphics-protocol-denied", &[1, 2, 3, 4]);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
         let mut term = TestTerm::new_80x24();
         term.process(format!("\x1b_Ga=q,t=t,f=32,s=1,v=1,i=7;{encoded}\x1b\\").as_bytes());
-        let request = term.effects.kitty_file_requests.pop().unwrap();
-        let mut permissions = term.inner.protocol.feature_permissions.clone();
-        permissions.kitty_graphics_files = PermissionPolicy::Deny;
-        settings::set_feature_permissions(&mut term.inner.protocol, permissions);
-        let effects = term.inner.apply_kitty_file_request(request);
-        assert_eq!(effects.host_bytes, b"\x1b_Gi=7;EPERM\x1b\\");
+        assert!(term.effects.kitty_file_requests.is_empty());
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;ENOTSUP\x1b\\");
         assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 4]);
         std::fs::remove_file(path).unwrap();
     }

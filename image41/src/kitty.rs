@@ -323,34 +323,9 @@ pub fn resolve_file_payload_path(
     path: &Path,
     delete: bool,
 ) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    if !delete {
-        return Some(path.to_owned());
-    }
-    let name = path.file_name()?;
-    let parent = path.parent()?.canonicalize().ok()?;
-    let roots = [
-        PathBuf::from("/tmp"),
-        PathBuf::from("/dev/shm"),
-        std::env::temp_dir(),
-    ];
-    if !roots
-        .iter()
-        .filter_map(|root| root.canonicalize().ok())
-        .any(|root| root.parent().is_some() && parent.starts_with(root))
-    {
-        return None;
-    }
-
-    let resolved = parent.join(name);
-    resolved
-        .as_os_str()
-        .as_encoded_bytes()
-        .windows(b"tty-graphics-protocol".len())
-        .any(|part| part == b"tty-graphics-protocol")
-        .then_some(resolved)
+    // The temporary-file protocol requires unlinking the opened file. Unix
+    // cannot unlink a name conditionally on it still naming that file.
+    (!delete && path.is_absolute()).then(|| path.to_owned())
 }
 
 pub fn decode_file_payload_from_path(
@@ -375,7 +350,7 @@ pub fn decode_file_payload_with_limits(
     } else {
         payload_limit.min(decoded_limit)
     };
-    let file_data = read_file_payload(&path, delete, cmd, file_limit)?;
+    let file_data = read_file_payload(&path, cmd, file_limit)?;
 
     decode_data(cmd, file_data, payload_limit, decoded_limit)
 }
@@ -383,11 +358,9 @@ pub fn decode_file_payload_with_limits(
 #[cfg(unix)]
 fn read_file_payload(
     path: &Path,
-    delete: bool,
     cmd: &KittyCommand,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    use rustix::fs::Mode;
     use rustix::fs::OFlags;
     use rustix::fs::{
         self,
@@ -397,28 +370,7 @@ fn read_file_payload(
     if !path.metadata().ok()?.is_file() {
         return None;
     }
-    if !delete {
-        let file = open_regular_kitty_file(fs::CWD, path, flags)?;
-        return read_ranged_file(File::from(file), cmd, max_bytes);
-    }
-
-    // Walk the canonical path from a directory descriptor. A concurrent
-    // symlink change must not redirect the read outside that path.
-    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut parent = fs::open("/", directory_flags, Mode::empty()).ok()?;
-    for component in path.parent()?.strip_prefix("/").ok()?.components() {
-        parent = fs::openat(
-            &parent,
-            component.as_os_str(),
-            directory_flags,
-            Mode::empty(),
-        )
-        .ok()?;
-    }
-    let name = path.file_name()?;
-    let file = open_regular_kitty_file(&parent, Path::new(name), flags | OFlags::NOFOLLOW)?;
-    // Unix cannot unlink a name only if it still refers to this open file.
-    // Leave cleanup to the producer rather than risk deleting a replacement.
+    let file = open_regular_kitty_file(fs::CWD, path, flags)?;
     read_ranged_file(File::from(file), cmd, max_bytes)
 }
 
@@ -480,16 +432,13 @@ fn open_regular_kitty_file(
     (before.st_dev == after.st_dev && before.st_ino == after.st_ino).then_some(file)
 }
 
-pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool = cfg!(unix);
-
 #[cfg(not(unix))]
 fn read_file_payload(
     path: &Path,
-    delete: bool,
     cmd: &KittyCommand,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    if delete || !path.metadata().ok()?.is_file() {
+    if !path.metadata().ok()?.is_file() {
         return None;
     }
     read_ranged_file(File::open(path).ok()?, cmd, max_bytes)
@@ -1202,7 +1151,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reads_a_named_temporary_image_without_unlinking_it() {
+    fn refuses_temporary_file_transfers_and_preserves_the_file() {
         let timestamp = std::time::SystemTime::UNIX_EPOCH
             .elapsed()
             .unwrap()
@@ -1218,7 +1167,9 @@ mod tests {
             marked_dir.join("pixel"),
         ] {
             std::fs::write(&path, [12, 34, 56, 255]).unwrap();
-            let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
+            assert!(decode_file_payload_from_path(&cmd, &path, true, 4).is_none());
+            let file_cmd = parse_command(b"t=f,f=32,s=1,v=1");
+            let image = decode_file_payload_from_path(&file_cmd, &path, false, 4).unwrap();
             assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
             assert_eq!(std::fs::read(&path).unwrap(), [12, 34, 56, 255]);
             std::fs::remove_file(path).unwrap();

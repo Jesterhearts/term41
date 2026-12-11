@@ -460,8 +460,7 @@ keybindings = [
 
 [security.kitty_graphics]
 # files accepts "ask", "all", "*", "allow", "deny", "no", or "none".
-# It controls kitty graphics t=f/t=t file payload reads.
-# On Unix, the sender must clean up temporary image files after term41 reads them.
+# It controls Kitty graphics t=f file payload reads. Temporary-file transfers are unsupported.
 # files = "ask"
 
 [security.limits]
@@ -570,9 +569,9 @@ Notes:
 - `security.clipboard.read` and `security.clipboard.write` default to `"ask"`;
   `"allow"`/`"all"`/`"*"` skips the prompt, while `"deny"`/`"no"`/`"none"` blocks OSC 52 access.
 
-- `security.kitty_graphics.files` defaults to `"ask"` for Kitty graphics `t=f`/`t=t` local-file
-  payload reads. Ask mode shows the requested path in the trusted permission modal; deny mode
-  rejects the image request.
+- `security.kitty_graphics.files` defaults to `"ask"` for Kitty graphics `t=f` local-file payload
+  reads. Ask mode shows the requested path in the trusted permission modal; deny mode rejects the
+  image request.
 
 - `[security.limits]` settings live-reload for new protocol actions. They control how much
   macro/UDK/DRCS/kitty graphics state term41 accepts or retains.
