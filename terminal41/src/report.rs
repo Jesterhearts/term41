@@ -92,7 +92,33 @@ pub(crate) fn handle_decrqss(
             let screen = &terminal.active;
             let mut parts: Vec<String> = Vec::new();
             use font41::attrs::CellAttrs;
-            let attrs = screen.attrs;
+            let status = (screen.active_display == crate::screen::ActiveDisplay::Status
+                && screen::status_line_writable(screen))
+            .then_some(screen.status_line.as_ref())
+            .flatten();
+            let (attrs, fg_index, fg, bg_index, bg, underline_index, underline_color) = status
+                .map_or(
+                    (
+                        screen.attrs,
+                        screen.fg_index,
+                        screen.fg,
+                        screen.bg_index,
+                        screen.bg,
+                        screen.underline_index,
+                        screen.underline_color,
+                    ),
+                    |status| {
+                        (
+                            status.attrs,
+                            status.fg_index,
+                            status.fg,
+                            status.bg_index,
+                            status.bg,
+                            status.underline_index,
+                            status.underline_color,
+                        )
+                    },
+                );
             for (attribute, parameter) in [
                 (CellAttrs::SINGLE_UNDERLINE, "4"),
                 (CellAttrs::DOUBLE_UNDERLINE, "4:2"),
@@ -127,10 +153,10 @@ pub(crate) fn handle_decrqss(
             if attrs.contains(font41::attrs::CellAttrs::OVERLINE) {
                 parts.push("53".into());
             }
-            append_sgr_color(&mut parts, 38, screen.fg_index, screen.fg);
-            append_sgr_color(&mut parts, 48, screen.bg_index, screen.bg);
-            if let Some(color) = screen.underline_color {
-                append_sgr_color(&mut parts, 58, screen.underline_index, color);
+            append_sgr_color(&mut parts, 38, fg_index, fg);
+            append_sgr_color(&mut parts, 48, bg_index, bg);
+            if let Some(color) = underline_color {
+                append_sgr_color(&mut parts, 58, underline_index, color);
             }
             if parts.is_empty() {
                 parts.push("0".into());
@@ -331,11 +357,16 @@ fn encode_satt(screen: &Screen) -> String {
 
 fn encode_sflag(
     screen: &Screen,
-    _modes: &TerminalModes,
+    viewport: &Viewport,
 ) -> String {
     let mut bits = 0u8;
     if screen.origin_mode {
         bits |= 1;
+    }
+    if screen.autowrap
+        && screen.cursor.col == crate::parser::write::main_print_cols(screen, viewport)
+    {
+        bits |= 8;
     }
     match screen.charset.single_shift {
         Some(charset::GraphicSetSlot::G2) => bits |= 2,
@@ -396,11 +427,11 @@ pub(crate) fn deccir_report(
     screen: &Screen,
     viewport: &Viewport,
     on_alt_screen: bool,
-    modes: &TerminalModes,
+    _modes: &TerminalModes,
     drcs: &DrcsStore,
 ) -> Option<String> {
     let row = screen::cursor_report_row(screen, viewport, on_alt_screen) + 1;
-    let col = screen.cursor.col.min(viewport.cols.saturating_sub(1)) + 1;
+    let col = crate::parser::visible_cursor_column(screen, viewport) + 1;
     let pgl = screen.charset.gl_slot() as u8;
     let pgr = screen.charset.gr_slot() as u8;
     let sdesig = encode_sdesig(screen, drcs)?;
@@ -409,7 +440,7 @@ pub(crate) fn deccir_report(
         current_page_number(screen),
         encode_srend(screen),
         encode_satt(screen),
-        encode_sflag(screen, modes),
+        encode_sflag(screen, viewport),
         encode_scss(screen),
     ))
 }
@@ -527,6 +558,44 @@ fn dec_restores_leave_live_state_unchanged_until_a_valid_terminator() {
         term.active.tab_stops.iter().filter(|&&stop| stop).count(),
         2
     );
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_report_restores_only_actual_pending_autowrap() {
+    use crate::test_support::TestTerm;
+
+    for positioned in [false, true] {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"abcd");
+        if positioned {
+            term.process(b"\x1b[1;4H");
+        }
+        term.process(b"\x1b[1$w");
+        let report = term.take_pending_output();
+        let payload = report.strip_prefix(b"\x1bP1$u").unwrap();
+        let mut restore = b"\x1bP1$t".to_vec();
+        restore.extend_from_slice(payload);
+        term.process(b"\x1b[H");
+        term.process(&restore);
+        term.process(b"e");
+        assert_eq!(term.row_text(0), if positioned { "abce" } else { "abcd" });
+        if !positioned {
+            assert_eq!(term.row_text(1), "e   ");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sgr_report_uses_the_selected_display() {
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b[3;38;5;10m\x1b[2$~\x1b[1$}\x1b[1;38;5;11m\x1bP$qm\x1b\\");
+    assert_eq!(term.take_pending_output(), b"\x1bP1$r1;38;5;11m\x1b\\");
+    term.process(b"\x1b[0$}\x1bP$qm\x1b\\");
+    assert_eq!(term.take_pending_output(), b"\x1bP1$r3;38;5;10m\x1b\\");
 }
 
 pub(crate) fn restore_deccir(
@@ -661,7 +730,34 @@ pub(crate) fn restore_deccir(
             .min(page_memory.page_count().saturating_sub(1));
     }
     screen.cursor.row = row.saturating_sub(1).min(viewport.rows.saturating_sub(1));
-    screen.cursor.col = col.saturating_sub(1).min(viewport.cols.saturating_sub(1));
+    let cols = crate::parser::current_row_display_cols(screen, viewport);
+    screen.cursor.col = col.saturating_sub(1).min(cols.saturating_sub(1));
+    screen.last_char = None;
+    let print_cols = crate::parser::write::main_print_cols(screen, viewport);
+    if sflag_bits & 8 != 0 && screen.autowrap && col == print_cols {
+        if print_cols < cols {
+            let row = screen::active_row_index(screen, viewport);
+            let last = print_cols as usize - 1;
+            screen.last_char = screen
+                .grid
+                .rows
+                .get(row)
+                .and_then(|row| {
+                    let start = row.grapheme_start(last);
+                    Some(crate::screen::PrintedCell {
+                        text: row.cells.get(start)?.clone(),
+                        width: last - start + 1,
+                    })
+                })
+                .or_else(|| {
+                    Some(crate::screen::PrintedCell {
+                        text: " ".into(),
+                        width: 1,
+                    })
+                });
+        }
+        screen.cursor.col = print_cols;
+    }
     screen.attrs = attrs;
     screen.origin_mode = sflag_bits & 1 != 0;
     screen.charset = charset_state;

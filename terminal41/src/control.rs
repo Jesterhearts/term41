@@ -183,9 +183,10 @@ pub(crate) fn apply_csi(
                     remaining,
                 };
             }
-            let reset_encoding = matches!(action, ParsedCsiAction::SoftReset)
-                && !state.modes.vt52_mode
-                && state.modes.conformance_level.supports_c1_negotiation();
+            let reset_encoding = matches!(action, ParsedCsiAction::SetConformanceLevel { .. })
+                || (matches!(action, ParsedCsiAction::SoftReset)
+                    && !state.modes.vt52_mode
+                    && state.modes.conformance_level.supports_c1_negotiation());
             crate::parser::csi_apply(state, action, effects);
             if reset_encoding {
                 crate::dispatch::PendingApplication::ResetTextEncoding

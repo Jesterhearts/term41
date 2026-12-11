@@ -240,6 +240,14 @@ pub(crate) fn apply(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Csi(action) => {
+            if matches!(
+                action,
+                crate::CsiAction::Parsed(crate::ParsedCsiAction::Main(
+                    crate::parser::MainCsiAction::EraseInDisplay { mode: 2 }
+                ))
+            ) {
+                graphics::erase_visible_kitty_placements(terminal);
+            }
             crate::control::apply_csi(crate::control::ControlState::new(terminal), action, effects)
         }
         dispatch::TerminalAction::Esc(action) => {

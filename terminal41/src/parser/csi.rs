@@ -1679,11 +1679,6 @@ pub(crate) fn csi_apply(
                 page_memory.active_page = page_memory.active_page.saturating_sub(n);
             }
         }
-        ParsedCsiAction::SetConformanceLevel { level, c1_mode } => {
-            modes.conformance_level = level;
-            modes.c1_mode = c1_mode;
-            modes.vt52_mode = false;
-        }
         ParsedCsiAction::SetCharacterProtection { mode } => match mode {
             1 => screen.attrs.insert(CellAttrs::PROTECTED),
             0 | 2 => screen.attrs.remove(CellAttrs::PROTECTED),
@@ -1716,8 +1711,10 @@ pub(crate) fn csi_apply(
                 count.max(1) as u32,
             );
         }
-        ParsedCsiAction::SoftReset => {
-            if modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation() {
+        reset @ (ParsedCsiAction::SoftReset | ParsedCsiAction::SetConformanceLevel { .. }) => {
+            if matches!(reset, ParsedCsiAction::SoftReset)
+                && (modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation())
+            {
                 return;
             }
             screen::deactivate_page_memory(screen, viewport);
@@ -1746,6 +1743,11 @@ pub(crate) fn csi_apply(
             screen.app_keypad = false;
             modes.insert_mode = false;
             *cursor_style = default_cursor_style;
+            if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {
+                modes.conformance_level = level;
+                modes.c1_mode = c1_mode;
+                modes.vt52_mode = false;
+            }
         }
         ParsedCsiAction::ReportUserPreferredSupplementalSet => {
             conformance::write_dcs(

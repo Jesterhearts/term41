@@ -1324,6 +1324,9 @@ fn send_kitty_feature_reply(
     let mut options = format!("Gi={}", cmd.image_id);
     if matches!(action, b'T' | b't' | b'p' | b'd' | b'f' | b'a' | b'c') {
         let _ = write!(options, ",e={}", char::from(action));
+        if action == b'd' && kitty_delete_selector_supported(cmd.delete) && cmd.delete != 0 {
+            let _ = write!(options, ",d={}", char::from(cmd.delete));
+        }
         if matches!(action, b'T' | b't' | b'f') {
             if matches!(cmd.format, 24 | 100) {
                 let _ = write!(options, ",f={}", cmd.format);
@@ -1665,6 +1668,13 @@ fn handle_kitty_place(
     }
 }
 
+fn kitty_delete_selector_supported(selector: u8) -> bool {
+    matches!(
+        selector.to_ascii_lowercase(),
+        0 | b'a' | b'c' | b'f' | b'i' | b'n' | b'p' | b'q' | b'r' | b'x' | b'y' | b'z'
+    )
+}
+
 fn handle_kitty_delete(
     cmd: &image41::kitty::KittyCommand,
     screen: &mut Screen,
@@ -1677,6 +1687,9 @@ fn handle_kitty_delete(
     palette: &ColorPalette,
 ) {
     chunked.clear();
+    if !kitty_delete_selector_supported(cmd.delete) {
+        return;
+    }
     let uppercase = cmd.delete.is_ascii_uppercase();
     let selector = cmd.delete.to_ascii_lowercase();
     let mut affected = HashSet::new();
@@ -1805,7 +1818,7 @@ fn handle_kitty_delete(
         b'z' => {
             crate::screen::retain_images(screen, |img| !img.is_kitty || img.z_index != cmd.z_index);
         }
-        _ => return,
+        _ => unreachable!("validated Kitty delete selector"),
     }
     remove_detached_screen_placements(screen, store);
     remove_detached_screen_placements(stash, store);
@@ -1888,6 +1901,30 @@ fn delete_visible_kitty_placements(
         rendered_base,
         |image, (row, _)| row < bottom && top < row + image.rows_from_anchor(cell_height) as i64,
     );
+}
+
+pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
+    let screen = &mut terminal.active;
+    if !screen.images.values().any(|image| image.is_kitty) {
+        return;
+    }
+    let store = &mut terminal.images.kitty_images;
+    let virtual_anchors = lifecycle_ops::virtual_placement_anchors(
+        screen,
+        terminal.viewport.cols,
+        store,
+        &terminal.palette,
+    );
+    let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
+    delete_visible_kitty_placements(
+        screen,
+        &terminal.viewport,
+        store,
+        terminal.cell_height,
+        &virtual_anchors,
+        rendered_base,
+    );
+    remove_detached_screen_placements(screen, store);
 }
 
 fn placement_intersects_row(
@@ -2869,16 +2906,16 @@ mod tests {
     }
 
     #[test]
-    fn kitty_erase_preserves_placements_and_delete_all_keeps_scrollback() {
+    fn kitty_full_erase_removes_visible_placements_and_keeps_scrollback() {
         let mut term = TestTerm::new(10, 3, 20, 16, 8);
-        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\\x1b[2J");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\\x1b[2K\x1b[0J");
         assert_eq!(visible_images(&term).len(), 1);
 
         term.process(b"\x1b[3;1H\n\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,q=2;/wAA/w==\x1b\\");
-        term.process(b"\x1b_Ga=d,d=A\x1b\\");
+        term.process(b"\x1b[2J");
         assert!(visible_images(&term).is_empty());
         assert!(term.inner.images.kitty_images.get(7).is_some());
-        assert!(term.inner.images.kitty_images.get(8).is_none());
+        assert!(term.inner.images.kitty_images.get(8).is_some());
         assert!(
             term.active
                 .images

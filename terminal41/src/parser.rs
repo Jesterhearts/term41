@@ -1004,10 +1004,11 @@ mod integration_tests {
     #[test]
     fn decscl_level1_changes_da1_prefix_without_resetting_screen() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        term.process(b"hello\x1b[?1004h\x1b[61\"p");
+        term.process(b"hello\x1b[1m\x1b[2;3r\x1b[61\"p");
         assert_eq!(term.modes.conformance_level, ConformanceLevel::Level1);
         assert_eq!(term.modes.c1_mode, crate::C1Mode::SevenBit);
-        assert!(term.modes.focus_reporting);
+        assert!(term.active.attrs.is_empty());
+        assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (0, 2));
         term.process(b"\x1b[c");
         assert_eq!(term.take_pending_output(), b"\x1b[?61;4;7;21;22;28;29c");
         let row_text: String = term
