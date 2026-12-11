@@ -41,15 +41,24 @@ use crate::rasterize::ColorRasterSize;
 
 const MAX_COLR_PIXELS: u32 = 1024 * 1024;
 
+pub(crate) fn has_color_glyph(
+    font: &FontRef<'_>,
+    glyph: GlyphId,
+) -> bool {
+    font.colr().is_ok_and(|colr| {
+        (colr.v1_base_glyph(glyph).is_some() || colr.v0_base_glyph(glyph).is_some())
+            && font.loca(None).is_ok()
+            && font.glyf().is_ok()
+            && palette_records(font).is_some()
+    })
+}
+
 /// Rasterise a glyph via the font's COLR table. Returns `None` if the font
 /// has no COLR table, no base-glyph record for this id, or the outline tables
 /// needed for layer/`PaintGlyph` resolution are missing.
 ///
-/// Scaling and baseline are derived from the **emoji font's own** metrics -
-/// not the primary text font's - so a Noto Color Emoji glyph with its 1024
-/// upem fits the cell regardless of the monospace font we're running. The
-/// bitmap's baseline still lands near the centre of the cell so emoji sit
-/// visually aligned with surrounding text.
+/// Scaling and baseline use the color font's own metrics so glyphs fit
+/// the cell and align with surrounding text regardless of the primary font.
 pub fn rasterize_colr(
     font: &FontRef<'_>,
     glyph_id: u16,
@@ -133,28 +142,7 @@ fn rasterize_colr_v1<'a>(
     layout: &ColrLayout,
 ) -> Option<RasterizedGlyph> {
     let (root_paint, root_id) = colr.v1_base_glyph(GlyphId::new(glyph_id as u32))?;
-    let clip = colr
-        .v1_clip_box(GlyphId::new(glyph_id as u32))
-        .map(|bounds| {
-            let left = bounds.x_min().to_i16() as f32;
-            let right = bounds.x_max().to_i16() as f32;
-            let bottom = bounds.y_min().to_i16() as f32;
-            let top = bounds.y_max().to_i16() as f32;
-            let corners = [(left, bottom), (right, bottom), (right, top), (left, top)];
-            let mut path = PathBuilder::new();
-            for (index, (x, y)) in corners.into_iter().enumerate() {
-                let point = layout
-                    .base_transform
-                    .transform_point(raqote::Point::new(x, y));
-                if index == 0 {
-                    path.move_to(point.x, point.y);
-                } else {
-                    path.line_to(point.x, point.y);
-                }
-            }
-            path.close();
-            path.finish()
-        });
+    let clip = clip_box_path(&colr, GlyphId::new(glyph_id.into()), layout.base_transform);
     let width = layout.size.sample_width;
     let height = layout.size.sample_height;
 
@@ -177,6 +165,27 @@ fn rasterize_colr_v1<'a>(
     painter.paint(&root_paint);
 
     Some(finish_colr(&layout.size, painter.dt.get_data()))
+}
+
+fn clip_box_path(
+    colr: &Colr<'_>,
+    glyph: GlyphId,
+    transform: Transform,
+) -> Option<Path> {
+    let bounds = colr.v1_clip_box(glyph)?;
+    let left = bounds.x_min().to_i16() as f32;
+    let right = bounds.x_max().to_i16() as f32;
+    let bottom = bounds.y_min().to_i16() as f32;
+    let top = bounds.y_max().to_i16() as f32;
+    let points = [(left, bottom), (right, bottom), (right, top), (left, top)]
+        .map(|(x, y)| transform.transform_point(raqote::Point::new(x, y)));
+    let mut path = PathBuilder::new();
+    path.move_to(points[0].x, points[0].y);
+    for point in &points[1..] {
+        path.line_to(point.x, point.y);
+    }
+    path.close();
+    Some(path.finish())
 }
 
 fn rasterize_colr_v0<'a>(
@@ -430,7 +439,11 @@ impl<'a> Painter<'a> {
                 if !self.visited.insert(id) {
                     return;
                 }
-                self.paint(&sub);
+                if let Some(path) = clip_box_path(&self.colr, gid, self.current_transform()) {
+                    self.paint_in_path(path, &sub);
+                } else {
+                    self.paint(&sub);
+                }
                 self.visited.remove(&id);
             }
             Paint::Transform(p) => {
@@ -681,6 +694,14 @@ impl<'a> Painter<'a> {
         let Some(path) = self.extract_outline(glyph_id) else {
             return;
         };
+        self.paint_in_path(path, paint);
+    }
+
+    fn paint_in_path(
+        &mut self,
+        path: Path,
+        paint: &Paint<'_>,
+    ) {
         let nested = self.current_path.is_some();
         if let Some(parent) = self.current_path.replace(path) {
             self.outer_paths.push(parent);
@@ -944,6 +965,15 @@ impl<'a> Painter<'a> {
 }
 
 fn load_palette(font: &FontRef) -> Option<Vec<[u8; 4]>> {
+    Some(
+        palette_records(font)?
+            .iter()
+            .map(|r| [r.red(), r.green(), r.blue(), r.alpha()])
+            .collect(),
+    )
+}
+
+fn palette_records<'a>(font: &FontRef<'a>) -> Option<&'a [ColorRecord]> {
     let cpal = font.cpal().ok()?;
     let records = cpal.color_records_array()?.ok()?;
     // Take the first palette (index 0). CPAL supports multiple palettes for
@@ -956,12 +986,7 @@ fn load_palette(font: &FontRef) -> Option<Vec<[u8; 4]>> {
         .map(|idx| idx.get() as usize)
         .unwrap_or(0);
     let end = (palette_start + num_entries).min(records.len());
-    let entries: Vec<[u8; 4]> = records
-        .get(palette_start..end)?
-        .iter()
-        .map(|r: &ColorRecord| [r.red(), r.green(), r.blue(), r.alpha()])
-        .collect();
-    Some(entries)
+    records.get(palette_start..end)
 }
 
 #[derive(Clone)]

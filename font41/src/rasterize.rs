@@ -169,10 +169,12 @@ pub(crate) fn has_standalone_color_glyph(
     glyph_index: u16,
 ) -> bool {
     let glyph = GlyphId::new(glyph_index.into());
-    font.svg()
-        .ok()
-        .and_then(|svg| svg.glyph_data(glyph))
-        .is_some()
+    colr::has_color_glyph(font, glyph)
+        || font
+            .svg()
+            .ok()
+            .and_then(|svg| svg.glyph_data(glyph))
+            .is_some()
         || bitmap::has_png_bitmap(font, glyph)
 }
 
