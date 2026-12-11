@@ -138,8 +138,12 @@ pub(crate) fn sync_shell_input(
         {
             // Escape can change modes without simulating a Unicode motion.
             // Keep both cursors at the byte boundary the shell already holds.
-            view.cursor = *cursor;
             commands41::set_cursor(&mut target.command_editor, *cursor);
+            view.cursor = *cursor;
+            view.selection = None;
+            view.completion = None;
+            view.candidates.clear();
+            view.candidate_index = 0;
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(true)
         }
