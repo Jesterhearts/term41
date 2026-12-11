@@ -163,6 +163,7 @@ struct TerminalFrameCache {
     terminal_area_suspended: bool,
     rows: Vec<Arc<RowSnapshot>>,
     row_generations: Vec<u64>,
+    applied_reset: Option<(TabId, u64)>,
 }
 
 pub struct StartupPresenter {
@@ -767,14 +768,7 @@ impl StartupPresenter {
         self.terminal.commit_present(terminal_suspended, prepared);
 
         if let Some(cursor) = frame.snap.cursor {
-            let area = renderer41::ime_cursor_rect(
-                &self.font_system,
-                gutter_w as u32,
-                !tabs.is_empty(),
-                height as u32,
-                cursor,
-                &frame.snap,
-            );
+            let area = renderer41::layout::cursor_cell_rect(&frame.snap, cursor, &layout);
             if self.ime_cursor_area != Some(area) {
                 let (x, y, cell_w, cell_h) = area;
                 window.set_ime_cursor_area(
@@ -848,25 +842,22 @@ impl TerminalFrameCache {
             images.clone_from(&previous.images);
             let layout = (previous.frame_time, previous.block_y_offset_rows, None);
             if self.rows.is_empty() {
-                self.apply_rows(&snap);
+                self.apply_rows(tab, &snap, true);
             } else {
                 self.apply_status_row(&snap);
             }
             layout
         } else {
-            if self.terminal_area_suspended
+            let force_reset = self.terminal_area_suspended
                 || self
                     .presented
                     .as_ref()
-                    .is_none_or(|previous| previous.tab != tab)
-            {
-                snap.reset_cached_rows = true;
-            }
+                    .is_none_or(|previous| previous.tab != tab);
             renderer41::frame_state::apply_sticky_prompt(&mut snap, sticky_prompt_row);
             // The row cache pads up to the status line, but only the rows in
             // the snapshot count toward the height of the command blocks.
             let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, &snap);
-            self.apply_rows(&snap);
+            self.apply_rows(tab, &snap, force_reset);
             let prepared = PresentedTerminal {
                 tab,
                 snap: snap.clone(),
@@ -899,14 +890,21 @@ impl TerminalFrameCache {
 
     fn apply_rows(
         &mut self,
+        tab: TabId,
         snap: &TermSnapshot,
+        force_reset: bool,
     ) {
         let total_rows = startup_cached_row_count(snap);
-        if snap.reset_cached_rows || self.rows.len() != total_rows {
+        let reset_key = (tab, snap.generation);
+        if force_reset
+            || (snap.reset_cached_rows && self.applied_reset != Some(reset_key))
+            || self.rows.len() != total_rows
+        {
             self.rows = (0..total_rows)
                 .map(|row| blank_startup_row(row as u32, snap.viewport_cols, &snap.palette).into())
                 .collect();
             self.row_generations = vec![u64::MAX; total_rows];
+            self.applied_reset = Some(reset_key);
         }
 
         for (idx, row) in self.rows.iter_mut().enumerate() {
@@ -1978,12 +1976,9 @@ fn rect_i32(
     w: f32,
     h: f32,
 ) -> PixelRect {
-    PixelRect {
-        x: x.round() as i32,
-        y: y.round() as i32,
-        w: ((x + w).round() - x.round()) as i32,
-        h: ((y + h).round() - y.round()) as i32,
-    }
+    let (x, w) = pixel_span(x, x + w);
+    let (y, h) = pixel_span(y, y + h);
+    PixelRect { x, y, w, h }
 }
 
 fn paint_card_spans(
@@ -2750,7 +2745,7 @@ mod tests {
         let mut pixels = [0; 50];
         let status_border = 0x11_22_33;
         pixels[33] = status_border;
-        let row_height = 50.0 / 3.0;
+        let row_height = 33.5 / 2.0;
         paint_card_spans(
             &mut pixels,
             1,
@@ -2777,6 +2772,22 @@ mod tests {
 
         assert_eq!(frame.snap.rows.len(), 5);
         assert_eq!(frame.block_y_offset_rows, 3);
+    }
+
+    #[test]
+    fn repainting_the_same_resize_snapshot_keeps_cached_blank_rows() {
+        let mut cache = TerminalFrameCache::default();
+        let mut snap = test_snapshot(10, 4, &[0, 4]);
+        snap.total_rows = 5;
+        snap.status_line_row = Some(4);
+        snap.reset_cached_rows = true;
+        let now = Instant::now();
+        let tab = TabId(1);
+        let (first, suspended, prepared) =
+            cache.prepare_frame(tab, snap.clone(), None, Vec::new(), now, now);
+        cache.commit_present(suspended, prepared);
+        let (second, _, _) = cache.prepare_frame(tab, snap, None, Vec::new(), now, now);
+        assert!(Arc::ptr_eq(&first.snap.rows[2], &second.snap.rows[2]));
     }
 
     #[test]

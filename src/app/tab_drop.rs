@@ -10,6 +10,11 @@ use crate::window_host::WindowHost;
 use crate::window_host::tab_drop_before;
 use crate::window_host::tab_drop_in_bar;
 
+#[cfg(target_os = "macos")]
+type ScreenPosition = objc2_foundation::NSPoint;
+#[cfg(not(target_os = "macos"))]
+type ScreenPosition = PhysicalPosition<i32>;
+
 impl AppHost {
     pub(super) fn drop_tab(
         &mut self,
@@ -22,13 +27,18 @@ impl AppHost {
         };
         let screen = screen_position(host, position);
         let target = screen.and_then(|point| self.tab_bar_at(source.id, point));
-        self.complete_tab_drop(source, tab, target, screen);
+        self.complete_tab_drop(
+            source,
+            tab,
+            target,
+            physical_screen_position(host, position),
+        );
     }
 
     pub(super) fn tab_bar_at(
         &self,
         source: WindowId,
-        point: PhysicalPosition<i32>,
+        point: ScreenPosition,
     ) -> Option<DropTarget> {
         let bar_at =
             |id, host: &WindowHost| bar_position(host, point).map(|position| (id, position));
@@ -50,7 +60,8 @@ impl AppHost {
         }
         #[cfg(target_os = "macos")]
         {
-            let top = macos_window_at(&self.windows, source, point)?;
+            let _ = source;
+            let top = macos_window_at(&self.windows, point)?;
             bar_at(top, &self.windows[&top])
         }
 
@@ -145,32 +156,13 @@ fn macos_view(window: &winit::window::Window) -> Option<&objc2_app_kit::NSView> 
 #[cfg(target_os = "macos")]
 fn macos_window_at(
     windows: &std::collections::HashMap<WindowId, WindowHost>,
-    source: WindowId,
-    point: PhysicalPosition<i32>,
+    point: ScreenPosition,
 ) -> Option<WindowId> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSWindow;
-    use objc2_foundation::NSPoint;
     let mtm = MainThreadMarker::new()?;
-    let source = windows.get(&source)?.window.as_ref()?;
-    let view = macos_view(source)?;
-    let ns_window = view.window()?;
-    let origin = source.inner_position().ok()?;
-    let scale = source.scale_factor();
-    let x = (f64::from(point.x) - f64::from(origin.x)) / scale;
-    let y = (f64::from(point.y) - f64::from(origin.y)) / scale;
-    let bounds = view.bounds();
-    let y = if view.isFlipped() {
-        y
-    } else {
-        bounds.size.height - y
-    };
-    let local = NSPoint::new(bounds.origin.x + x, bounds.origin.y + y);
-    // Both conversions use the view and its owning window on the main thread.
     // Zero asks AppKit to include windows from other apps in the hit test.
-    let in_window = view.convertPoint_toView(local, None);
-    let screen = ns_window.convertPointToScreen(in_window);
-    let target = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen, 0, mtm);
+    let target = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
     windows.iter().find_map(|(&id, host)| {
         let ns_window = macos_view(host.window.as_ref()?)?.window()?;
         (ns_window.windowNumber() == target).then_some(id)
@@ -179,17 +171,62 @@ fn macos_window_at(
 
 fn bar_position(
     host: &WindowHost,
-    point: PhysicalPosition<i32>,
+    point: ScreenPosition,
 ) -> Option<(f64, f64)> {
-    let origin = host.window.as_ref()?.inner_position().ok()?;
-    let local = (
-        f64::from(point.x) - f64::from(origin.x),
-        f64::from(point.y) - f64::from(origin.y),
-    );
+    #[cfg(target_os = "macos")]
+    let local = {
+        let window = host.window.as_ref()?;
+        let view = macos_view(window)?;
+        let ns_window = view.window()?;
+        let in_window = ns_window.convertPointFromScreen(point);
+        let local = view.convertPoint_fromView(in_window, None);
+        let bounds = view.bounds();
+        let x = local.x - bounds.origin.x;
+        let y = local.y - bounds.origin.y;
+        let y = if view.isFlipped() {
+            y
+        } else {
+            bounds.size.height - y
+        };
+        let scale = window.scale_factor();
+        (x * scale, y * scale)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let local = {
+        let origin = host.window.as_ref()?.inner_position().ok()?;
+        (
+            f64::from(point.x) - f64::from(origin.x),
+            f64::from(point.y) - f64::from(origin.y),
+        )
+    };
     tab_drop_in_bar(host, local).then_some(local)
 }
 
 pub(super) fn screen_position(
+    host: &WindowHost,
+    position: (f64, f64),
+) -> Option<ScreenPosition> {
+    #[cfg(target_os = "macos")]
+    {
+        let window = host.window.as_ref()?;
+        let view = macos_view(window)?;
+        let ns_window = view.window()?;
+        let bounds = view.bounds();
+        let scale = window.scale_factor();
+        let (x, y) = (position.0 / scale, position.1 / scale);
+        let y = if view.isFlipped() {
+            y
+        } else {
+            bounds.size.height - y
+        };
+        let local = ScreenPosition::new(bounds.origin.x + x, bounds.origin.y + y);
+        Some(ns_window.convertPointToScreen(view.convertPoint_toView(local, None)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    physical_screen_position(host, position)
+}
+
+fn physical_screen_position(
     host: &WindowHost,
     position: (f64, f64),
 ) -> Option<PhysicalPosition<i32>> {

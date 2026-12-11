@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -301,12 +302,19 @@ fn create_pending_window(
     prepared.reconcile_config(config41::config());
     let config = &prepared.config;
     let fonts = &prepared.font_system;
+    let fixed_metrics = config.dpi_scale.map(|scale| {
+        let mut fonts = fonts.fork();
+        fonts.set_scale_factor(scale);
+        (fonts.cell_width, fonts.cell_height)
+    });
+    let (cell_width, cell_height) = fixed_metrics.unwrap_or((fonts.cell_width, fonts.cell_height));
     let window = create_window(
         event_loop,
-        fonts.cell_width,
-        fonts.cell_height,
+        cell_width,
+        cell_height,
         config.opacity,
         config.gutter,
+        fixed_metrics.is_some(),
     )
     .map_err(|error| LaunchReply::Failed(error.to_string()))?;
     let size = window.inner_size();
@@ -429,11 +437,15 @@ fn start_session_worker(
     address: WindowAddress,
     canceled: Arc<AtomicBool>,
     events: WindowEventSender,
+    workers: &Arc<AtomicUsize>,
     spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
 ) -> io::Result<()> {
+    workers.fetch_add(1, Ordering::AcqRel);
+    let lifetime = SessionWorkerLifetime(workers.clone());
     thread::Builder::new()
         .name("window-session".into())
         .spawn(move || {
+            let _lifetime = lifetime;
             if canceled.load(Ordering::Acquire) {
                 return;
             }
@@ -447,6 +459,14 @@ fn start_session_worker(
             }
         })?;
     Ok(())
+}
+
+struct SessionWorkerLifetime(Arc<AtomicUsize>);
+
+impl Drop for SessionWorkerLifetime {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn wait_for_child_cleanup(
@@ -493,6 +513,7 @@ struct AppHost {
     recording_shutdown_deadline: Option<Instant>,
     download_shutdown_deadline: Option<Instant>,
     child_shutdown_deadline: Option<Instant>,
+    session_workers: Arc<AtomicUsize>,
     initial_launch: Option<Launch>,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -561,6 +582,7 @@ impl AppHost {
             recording_shutdown_deadline: None,
             download_shutdown_deadline: None,
             child_shutdown_deadline: None,
+            session_workers: Arc::default(),
             initial_launch,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
@@ -847,11 +869,17 @@ impl AppHost {
         let canceled = Arc::new(AtomicBool::new(false));
         pending.spawning = Some((address, canceled.clone()));
         let proxy = self.proxy.clone();
-        let spawned = start_session_worker(address, canceled, self.proxy.clone(), move || {
-            let session =
-                spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
-            Ok(Box::new(SpawnedSession { prepared, session }))
-        });
+        let spawned = start_session_worker(
+            address,
+            canceled,
+            self.proxy.clone(),
+            &self.session_workers,
+            move || {
+                let session =
+                    spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
+                Ok(Box::new(SpawnedSession { prepared, session }))
+            },
+        );
         if let Err(error) = spawned {
             let pending = self.configuring_windows.remove(&id).unwrap();
             self.finish_window_launch(
@@ -1230,6 +1258,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 };
                 match message {
                     WindowMessage::LaunchPresented => {
+                        host.startup.launch_presented = true;
                         self.window_presented(address);
                     }
                     WindowMessage::OpenWindow(launch) => {
@@ -1372,8 +1401,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 &mut self.download_shutdown_deadline,
                 now,
             );
-        let children_pending =
-            pty_pipe41::child_cleanup_pending() || crate::scripting::script_cleanup_pending();
+        let children_pending = self.session_workers.load(Ordering::Acquire) != 0
+            || pty_pipe41::child_cleanup_pending()
+            || crate::scripting::script_cleanup_pending();
         let child_cleanup_pending = wait_for_child_cleanup(
             &mut self.child_shutdown_deadline,
             finishing_windows,
@@ -1501,6 +1531,7 @@ mod tests {
             address,
             Arc::default(),
             WindowEventSender::Headless(events),
+            &Arc::default(),
             move || {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();

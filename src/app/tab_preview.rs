@@ -39,7 +39,18 @@ impl AppHost {
             .get_or_insert_with(|| FontSystem::new(None, 12.0, 2));
         fonts.sync_loaded_fonts();
         let mut snapshots = endpoint.snapshot_output.lock();
-        Some(drag_preview(fonts, snapshots.read(), include_pointer))
+        let incoming = snapshots.read();
+        if incoming.synchronized_update_active {
+            let presented = endpoint.route.presented.lock();
+            let snapshot = match presented.as_ref() {
+                Some(scene) => {
+                    renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, incoming)
+                }
+                None => renderer41::frame_state::initial_synchronized_snapshot(incoming),
+            };
+            return Some(drag_preview(fonts, &snapshot, include_pointer));
+        }
+        Some(drag_preview(fonts, incoming, include_pointer))
     }
 
     pub(super) fn update_desktop_tab_drag(

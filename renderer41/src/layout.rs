@@ -55,13 +55,13 @@ pub fn image_render_order(
     let (right_x, right_y, _, _) = layout.image_rect(right);
     left.z_index
         .cmp(&right.z_index)
-        .then_with(|| left_y.total_cmp(&right_y))
-        .then_with(|| left_x.total_cmp(&right_x))
         .then_with(|| {
             left.kitty_image_id
                 .unwrap_or(u32::MAX)
                 .cmp(&right.kitty_image_id.unwrap_or(u32::MAX))
         })
+        .then_with(|| left_y.total_cmp(&right_y))
+        .then_with(|| left_x.total_cmp(&right_x))
         .then_with(|| left.placement_order.cmp(&right.placement_order))
         .then_with(|| left.clip_cell.cmp(&right.clip_cell))
 }
@@ -188,7 +188,7 @@ pub fn ime_cursor_rect(
     cursor_cell_rect(snap, cursor, &layout)
 }
 
-pub(crate) fn cursor_cell_rect(
+pub fn cursor_cell_rect(
     snap: &TermSnapshot,
     cursor: (u32, u32),
     layout: &FrameLayout,

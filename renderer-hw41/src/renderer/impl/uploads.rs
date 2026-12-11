@@ -8,7 +8,6 @@ pub(super) struct PageDrawRange {
     pub(super) page_index: usize,
     pub(super) index_start: u32,
     pub(super) index_count: u32,
-    pub(super) vertex_base: i32,
 }
 
 #[derive(Default)]
@@ -138,15 +137,15 @@ impl<V: bytemuck::Pod + Copy> PageGeometryUpload<V> {
             return;
         }
 
-        let vertex_base = self.vertices.len() as i32;
+        let vertex_base = self.vertices.len() as u32;
         let index_start = self.indices.len() as u32;
         self.vertices.extend_from_slice(vertices);
-        self.indices.extend_from_slice(indices);
+        self.indices
+            .extend(indices.iter().map(|index| index + vertex_base));
         self.ranges.push(PageDrawRange {
             page_index,
             index_start,
             index_count: indices.len() as u32,
-            vertex_base,
         });
     }
 

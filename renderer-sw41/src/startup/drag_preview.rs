@@ -107,8 +107,9 @@ fn paint_terminal_thumbnail(
             continue;
         };
         let visible_cols = visible_row_cols(snap, row) as usize;
+        let columns_per_cell = usize::from(row.line_attr.text_layout().0.columns_per_cell());
         for x in 0..COLS {
-            let col = x * source_cols / COLS;
+            let col = x * source_cols / (COLS * columns_per_cell);
             if col >= visible_cols {
                 break;
             }

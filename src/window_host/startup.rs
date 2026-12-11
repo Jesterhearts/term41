@@ -86,7 +86,7 @@ pub(crate) fn present_startup_frame(
     let Some(tab_id) = displayed_tab else {
         return false;
     };
-    if host.startup.present_failures >= MAX_PRESENT_FAILURES {
+    if !host.startup.launch_presented && host.startup.present_failures >= MAX_PRESENT_FAILURES {
         return false;
     }
     if host.startup.present_failures != 0
@@ -237,23 +237,48 @@ pub(crate) fn present_startup_frame(
             deadline
         }
         Err(_) => {
-            host.startup.present_failures += 1;
-            match host.startup.present_failures {
-                1 => Some(Instant::now() + Duration::from_millis(50)),
-                2 => {
-                    if let Err(error) = presenter.recreate_surface(window.clone()) {
-                        tracing::warn!("Could not recreate the software surface: {error}");
-                    }
-                    Some(Instant::now() + Duration::from_millis(150))
-                }
-                _ => {
-                    tracing::warn!("Stopped retrying the software surface after repeated failures");
-                    None
-                }
+            host.startup.present_failures = host.startup.present_failures.saturating_add(1);
+            let failures = host.startup.present_failures;
+            let retry = present_retry_delay(failures, host.startup.launch_presented);
+            if retry.is_none() {
+                tracing::warn!("Stopped retrying the software surface after repeated failures");
+            } else if failures >= 2
+                && let Err(error) = presenter.recreate_surface(window.clone())
+                && failures <= MAX_PRESENT_FAILURES
+            {
+                tracing::warn!("Could not recreate the software surface: {error}");
             }
+            retry.map(|delay| Instant::now() + delay)
         }
     };
     success
+}
+
+fn present_retry_delay(
+    failures: u8,
+    launch_presented: bool,
+) -> Option<Duration> {
+    match failures {
+        1 => Some(Duration::from_millis(50)),
+        2 => Some(Duration::from_millis(150)),
+        _ if launch_presented => Some(Duration::from_secs(1)),
+        _ => None,
+    }
+}
+
+#[test]
+fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
+    assert_eq!(
+        present_retry_delay(1, false),
+        Some(Duration::from_millis(50))
+    );
+    assert_eq!(present_retry_delay(MAX_PRESENT_FAILURES, false), None);
+    for failures in [MAX_PRESENT_FAILURES, u8::MAX] {
+        assert_eq!(
+            present_retry_delay(failures, true),
+            Some(Duration::from_secs(1))
+        );
+    }
 }
 
 pub(crate) fn request_due_startup_redraw(

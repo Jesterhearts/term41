@@ -491,6 +491,7 @@ pub struct PaintedCell {
     pub fg: Srgb<u8>,
     pub base_fg: Srgb<u8>,
     pub fill_bg: Option<Srgb<u8>>,
+    pub fill_is_block_cursor: bool,
 }
 
 pub fn blink_animation_enabled(
@@ -1051,6 +1052,7 @@ pub fn resolve_painted_cell(
         fg,
         base_fg,
         fill_bg,
+        fill_is_block_cursor: block_cursor_here && !active_match && !selected,
     }
 }
 

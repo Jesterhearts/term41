@@ -793,7 +793,12 @@ pub(super) fn append_row_geometry(
         let painted =
             resolve_painted_cell(snap, snap_row, row, col, block_cursor, show_behind_cells);
         if let Some(fill_bg) = painted.fill_bg {
-            let bg_color = pack_color(&fill_bg, renderer.bg_alpha);
+            let alpha = if painted.fill_is_block_cursor {
+                255
+            } else {
+                renderer.bg_alpha
+            };
+            let bg_color = pack_color(&fill_bg, alpha);
             let mut left = x;
             if col == 0
                 && layout.gutter_px > 0.0
@@ -1551,7 +1556,7 @@ pub(super) fn submit_image_pass(
         pass.set_bind_group(1, bind_group, &[]);
         pass.draw_indexed(
             range.index_start..range.index_start + range.index_count,
-            range.vertex_base,
+            0,
             0..1,
         );
     }
@@ -1646,7 +1651,7 @@ fn draw_fg_upload<'pass>(
         pass.set_bind_group(1, bind_group, &[]);
         pass.draw_indexed(
             range.index_start..range.index_start + range.index_count,
-            range.vertex_base,
+            0,
             0..1,
         );
     }

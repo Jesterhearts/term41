@@ -857,17 +857,15 @@ mod geometry_tests {
                     page_index: 2,
                     index_start: 0,
                     index_count: 6,
-                    vertex_base: 0,
                 },
                 PageDrawRange {
                     page_index: 3,
                     index_start: 6,
                     index_count: 6,
-                    vertex_base: 4,
                 },
             ]
         );
-        assert_eq!(upload.indices, vec![0, 1, 2, 2, 1, 3, 0, 1, 2, 2, 1, 3]);
+        assert_eq!(upload.indices, vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
     }
 
     #[test]

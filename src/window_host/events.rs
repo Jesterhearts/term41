@@ -69,6 +69,7 @@ pub(crate) fn create_window(
     cell_height: u32,
     opacity: f32,
     gutter: bool,
+    fixed_pixels: bool,
 ) -> Result<Arc<Window>, OsError> {
     let gutter_width = if gutter {
         compute_gutter_width(cell_width)
@@ -77,12 +78,19 @@ pub(crate) fn create_window(
     };
     let pixel_width = INITIAL_COLS * cell_width + gutter_width;
     let pixel_height = INITIAL_ROWS * cell_height + renderer41::layout::tab_bar_height(cell_height);
-    // Logical size keeps the same visual area on monitors at different scales.
+    let size = if fixed_pixels {
+        winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(pixel_width, pixel_height))
+    } else {
+        winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(
+            pixel_width.into(),
+            pixel_height.into(),
+        ))
+    };
     let attrs = Window::default_attributes()
         .with_decorations(false)
         .with_title("term41")
         .with_transparent(opacity < 1.0)
-        .with_inner_size(winit::dpi::LogicalSize::new(pixel_width, pixel_height));
+        .with_inner_size(size);
     #[cfg(target_os = "linux")]
     let attrs = attrs.with_name("com.jesterhearts.term41", "com.jesterhearts.term41");
 
@@ -257,7 +265,8 @@ impl WindowHost {
             WindowMessage::UseSoftwareRenderer => {
                 self.startup.software_only = true;
                 if self.startup.presenter.is_none()
-                    || self.startup.present_failures >= super::MAX_PRESENT_FAILURES
+                    || (!self.startup.launch_presented
+                        && self.startup.present_failures >= super::MAX_PRESENT_FAILURES)
                 {
                     return Err("software: cannot create a drawing surface");
                 }
