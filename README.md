@@ -369,6 +369,10 @@ in a tooltip. term41 does not use the name as a local path.
 Pasting a wallpaper updates the current window and the saved wallpaper used by new windows. Clearing
 the saved wallpaper restores the configured background in all open windows.
 
+When a wallpaper paste uses native clipboard image conversion, term41 accepts up to 128 MiB of RGBA
+pixels. The clipboard helper also caps its memory use during conversion on Linux and Windows. On
+macOS, the size check applies to the pixels returned by the converter.
+
 term41 shows a notification when output recording starts. Saved recordings use the term41 cache
 directory. A recording stops at 128 MiB or when the storage cannot keep up with terminal output.
 term41 indicates whether the recording finished, reached the limit, or contains only partial output.
