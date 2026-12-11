@@ -41,8 +41,10 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
         let query = b"\x1b[c";
         wait_for_output(&mut reader, query);
         if let Some((index, restore_modes)) = demo {
+            writer.write(b"\x1b[?63;4;7c").unwrap();
+            wait_for_output(&mut reader, b"Feature");
             let mut keys = vec![b'j'; index];
-            keys.extend_from_slice(b"\rq\x1b[?63;4;7c");
+            keys.extend_from_slice(b"\rq");
             writer.write(&keys).unwrap();
             let output = wait_for_output(&mut reader, b"\x1b[6n");
             assert!(

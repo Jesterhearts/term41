@@ -212,6 +212,7 @@ impl TerminalSession {
     }
 
     fn run_paste_focus_demo(&mut self) -> io::Result<()> {
+        self.transfer_demo_typeahead()?;
         self.suspend_tui(false)?;
         let mut restore = RestoreDemoModes {
             reset: None,
@@ -237,6 +238,7 @@ impl TerminalSession {
     }
 
     fn run_mouse_reporting_demo(&mut self) -> io::Result<()> {
+        self.transfer_demo_typeahead()?;
         self.suspend_tui(false)?;
         let mut restore = RestoreDemoModes {
             reset: None,
@@ -261,6 +263,16 @@ impl TerminalSession {
 
         restore.restore()?;
         self.resume_tui(false)
+    }
+
+    fn transfer_demo_typeahead(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        while event::poll(Duration::ZERO)? {
+            // Crossterm can already own events from the same read as Enter.
+            // Pass those events to the demo before it reads stdin directly.
+            self.pending_input.push_back(event::read()?);
+        }
+        Ok(())
     }
 
     fn suspend_tui(
