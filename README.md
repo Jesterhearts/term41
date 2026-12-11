@@ -555,11 +555,11 @@ Notes:
 
 - Drag a tab along its tab bar to reorder it, or drop it on another term41 window's tab bar to move
   it there. The receiving tab bar opens a gap where the tab will land. Elsewhere, a thumbnail
-  follows the pointer to show that dropping the tab will open a new window. Choose
-  `Move Tab to New Window` from the tab context menu or command palette, or choose
-  `Move Tab to Window` from the palette to pick a destination with the arrow keys and Enter, or by
-  clicking a window. Moving a tab keeps its running session and closes the source window if it was
-  the last tab.
+  follows the pointer while you drag the tab out into a new window. On Wayland, the compositor must
+  confirm the drop. You can also choose `Move Tab to New Window` from the tab context menu or
+  command palette, or choose `Move Tab to Window` from the palette to pick a destination with the
+  arrow keys and Enter, or by clicking a window. Moving a tab keeps its running session and closes
+  the source window if it was the last tab.
 
 - `status_line = "indicator"` enables the emulator-owned DEC indicator line by default; when UDKs
   are enabled, it also shows UDK status and programmed key badges such as `[F6]`.

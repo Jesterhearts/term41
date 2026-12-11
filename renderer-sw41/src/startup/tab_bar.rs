@@ -19,14 +19,16 @@ use renderer41::paint::tab_tooltip_y;
 use smol_str::SmolStr;
 use terminal41::TermSnapshot;
 
+use super::GlyphCache;
 use super::blit_glyph_region;
-use super::dilate_alpha;
+use super::cached_glyph;
 use super::fill_rect;
 use super::pack_rgb;
 use super::paint_card_spans;
 
 pub(super) fn paint_tab_bar(
     font_system: &mut FontSystem,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     tabs: &[TabBarEntry<'_>],
@@ -83,6 +85,7 @@ pub(super) fn paint_tab_bar(
         for tab in tabs {
             paint_tab_label(
                 font_system,
+                glyph_cache,
                 buffer,
                 width,
                 height,
@@ -98,6 +101,7 @@ pub(super) fn paint_tab_bar(
 
     paint_tab_label(
         font_system,
+        glyph_cache,
         buffer,
         width,
         height,
@@ -112,6 +116,7 @@ pub(super) fn paint_tab_bar(
     for button in &plan.buttons {
         paint_tab_label(
             font_system,
+            glyph_cache,
             buffer,
             width,
             height,
@@ -129,6 +134,7 @@ pub(super) fn paint_tab_bar(
 
 pub(super) fn paint_tab_label(
     font_system: &mut FontSystem,
+    glyph_cache: &mut GlyphCache,
     buffer: &mut [u32],
     width: usize,
     height: usize,
@@ -148,18 +154,18 @@ pub(super) fn paint_tab_label(
     let mut bottom = f32::NEG_INFINITY;
     let mut glyphs = Vec::with_capacity(shaped.len());
     for glyph in shaped {
-        let mut raster = font_system.rasterize_glyph_with_color(
+        let raster = cached_glyph(
+            glyph_cache,
+            font_system,
             glyph.font_index,
             glyph.glyph_id,
-            u32::from(glyph.cells_wide),
+            glyph.cells_wide,
+            attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(glyph.font_index),
             None,
             [color.red, color.green, color.blue],
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
-        }
-        if attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(glyph.font_index) {
-            dilate_alpha(&mut raster);
         }
         let gx = glyph.col as f32 * cell_w + raster.bearing_x as f32 + glyph.x_offset;
         let gy = baseline - raster.bearing_y as f32 - glyph.y_offset;
@@ -199,6 +205,7 @@ pub(super) fn paint_tab_label(
 
 pub(super) fn paint_tab_tooltip(
     font_system: &mut FontSystem,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -221,6 +228,7 @@ pub(super) fn paint_tab_tooltip(
     for (idx, line) in tooltip.lines.iter().enumerate() {
         paint_tab_label(
             font_system,
+            glyph_cache,
             buffer,
             width,
             height,
@@ -241,6 +249,45 @@ mod tests {
 
     use super::*;
     use crate::startup::tests::test_snapshot;
+
+    #[test]
+    fn identical_tab_labels_reuse_rasters_and_keep_the_same_pixels() {
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut cache = GlyphCache::new();
+        let paint = |fonts: &mut FontSystem, cache: &mut GlyphCache| {
+            let mut pixels = [0; 128 * 48];
+            paint_tab_label(
+                fonts,
+                cache,
+                &mut pixels,
+                128,
+                48,
+                "AAAA",
+                CellAttrs::empty(),
+                0.0,
+                None,
+                0.0,
+                Srgb::new(255, 255, 255),
+            );
+            pixels
+        };
+        let first = paint(&mut fonts, &mut cache);
+        let raster = cache.rasters.peek_lru().unwrap().1.clone();
+        let repeated = paint(&mut fonts, &mut cache);
+        assert!(std::sync::Arc::ptr_eq(
+            &raster,
+            cache.rasters.peek_lru().unwrap().1
+        ));
+        assert_eq!(first, repeated);
+
+        fonts.set_scale_factor(1.5);
+        cache.clear();
+        assert_ne!(first, paint(&mut fonts, &mut cache));
+        assert!(!std::sync::Arc::ptr_eq(
+            &raster,
+            cache.rasters.peek_lru().unwrap().1
+        ));
+    }
 
     #[test]
     fn software_tab_bar_paints_progress_on_the_inactive_tab() {
@@ -272,6 +319,7 @@ mod tests {
             let mut buffer = vec![0; width * bar_h];
             paint_tab_bar(
                 font_system,
+                &mut GlyphCache::new(),
                 &snap,
                 &mut buffer,
                 &tabs,
@@ -357,6 +405,7 @@ mod tests {
             let mut buffer = vec![0x123456; width * height];
             let tooltip = paint_tab_bar(
                 &mut font_system,
+                &mut GlyphCache::new(),
                 &snap,
                 &mut buffer,
                 &tabs,
@@ -403,6 +452,7 @@ mod tests {
         let mut buffer = vec![0x123456; width * height];
         paint_tab_tooltip(
             &mut font_system,
+            &mut GlyphCache::new(),
             &snap,
             &mut buffer,
             width,
@@ -444,6 +494,7 @@ mod tests {
         let mut clipped = vec![0x123456; width * clipped_height];
         paint_tab_tooltip(
             &mut font_system,
+            &mut GlyphCache::new(),
             &snap,
             &mut clipped,
             width,
@@ -464,6 +515,7 @@ mod tests {
         };
         paint_tab_tooltip(
             &mut font_system,
+            &mut GlyphCache::new(),
             &snap,
             &mut bold_buffer,
             width,

@@ -81,6 +81,8 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         window: None,
         window_occluded: false,
         startup: StartupState {
+            launch_presented: false,
+            software_only: true,
             presenter: None,
             present_failures: 0,
             tabs: Vec::new(),
@@ -597,12 +599,15 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
     for mouse_reporting in [false, true] {
         let (mut host, _) = headless_host();
         let id = TabId(1);
-        let mut term = TestTerm::new_80x24();
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
         term.clipboard.set(ClipboardKind::Primary, "primary");
+        for _ in 0..30 {
+            term.process(b"line\r\n");
+        }
         if mouse_reporting {
-            term.process(b"\x1b[?1000h\x1b[?1006h");
+            term.process(b"\x1b[?1003h\x1b[?1006h");
         }
         let (endpoint, _pty, mut reader) =
             test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
@@ -621,6 +626,12 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
             });
         }
         host.mouse.pos = (40.0, 28.0);
+        super::mouse::handle_cursor_moved(&mut host, 41.0, 29.0, false);
+        super::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        assert_eq!(
+            terminal41::view::viewport_offset(host.input.endpoints[&id].terminal.lock().active()),
+            0
+        );
         for button in [MouseButton::Middle, MouseButton::Right, MouseButton::Left] {
             super::mouse::handle_mouse_input(&mut host, true, button, false);
             super::mouse::handle_mouse_input(&mut host, false, button, false);
@@ -668,6 +679,7 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     writer.write(b"marker").unwrap();
     assert_eq!(read_pty_until(&mut reader, b"marker", timeout), b"marker");
 
+    super::update_tab_context_menu(&host.render, None);
     super::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
     host.input
         .endpoints

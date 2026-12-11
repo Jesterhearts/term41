@@ -222,6 +222,12 @@ pub(crate) fn present_startup_frame(
         maximized,
     );
     let success = delay.is_ok();
+    if success && !host.startup.launch_presented {
+        host.startup.launch_presented = true;
+        host.render
+            .event_proxy
+            .send_event(super::WindowMessage::LaunchPresented);
+    }
     if success && let Some(committed) = committed {
         *tab.route.presented.lock() = Some(committed);
     }

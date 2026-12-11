@@ -879,20 +879,7 @@ pub(super) fn append_row_geometry(
 
     append_gutter_marker(snap_row, layout.gutter_px, layout.cell_h, y, geometry);
 
-    if let CursorRenderState::Visible { col, shape, .. } = cursor_state
-        && let Some(([x, y, w, h], color)) =
-            renderer41::paint::bar_cursor_rect(snap, snap_row, col, shape, layout)
-    {
-        push_rect(
-            x,
-            y,
-            w,
-            h,
-            pack_color(&color, 255),
-            &mut geometry.cursor.vertices,
-            &mut geometry.cursor.indices,
-        );
-    }
+    append_bar_cursor(snap, snap_row, cursor_state, layout, &mut geometry.cursor);
 
     append_row_glyphs(
         renderer,
@@ -910,6 +897,29 @@ pub(super) fn append_row_geometry(
         geometry,
     );
     cutouts
+}
+
+pub(super) fn append_bar_cursor(
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+    cursor: CursorRenderState,
+    layout: &FrameLayout,
+    geometry: &mut super::geometry::BgGeometry,
+) {
+    if let CursorRenderState::Visible { col, shape, .. } = cursor
+        && let Some(([x, y, w, h], color)) =
+            renderer41::paint::bar_cursor_rect(snap, row, col, shape, layout)
+    {
+        push_rect(
+            x,
+            y,
+            w,
+            h,
+            pack_color(&color, 255),
+            &mut geometry.vertices,
+            &mut geometry.indices,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

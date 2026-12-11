@@ -10,6 +10,7 @@ use super::WindowAddress;
 use super::WindowStart;
 use crate::session::SessionView;
 use crate::unpark_thread_if_started;
+use crate::window_host::DetachedTab;
 use crate::window_host::Tab;
 use crate::window_host::TabDestination;
 use crate::window_host::TabId;
@@ -98,6 +99,7 @@ impl AppHost {
                 PendingMove {
                     source,
                     destination,
+                    restore: None,
                     attachment: None,
                 },
             );
@@ -109,7 +111,7 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         source: WindowAddress,
         id: TabId,
-        tab: Option<Tab>,
+        tab: Option<DetachedTab>,
     ) {
         self.attach_detached_tab(source, id, tab, |host, position| {
             let window = &host.windows[&source.id];
@@ -147,7 +149,7 @@ impl AppHost {
         &mut self,
         source: WindowAddress,
         id: TabId,
-        tab: Option<Tab>,
+        tab: Option<DetachedTab>,
         open_target: impl FnOnce(&mut Self, Option<winit::dpi::PhysicalPosition<i32>>) -> WindowAddress,
     ) {
         if self
@@ -160,19 +162,25 @@ impl AppHost {
         let Some(mut pending) = self.pending_moves.remove(&id) else {
             return;
         };
-        let Some(tab) = tab else {
+        let Some(DetachedTab { tab, restore }) = tab else {
             return;
         };
+        pending.restore = Some(restore);
         let (target, before) = match pending.destination {
             TabDestination::Existing { window, before } => (window, before),
             TabDestination::NewWindow(position) => (open_target(self, position), None),
         };
         let tab = Arc::new(Mutex::new(Some(tab)));
+        if target == source {
+            self.restore_tab(id, pending, tab);
+            return;
+        }
         if self.send_transfer(
             target,
             TabTransfer::Attach {
                 tab: tab.clone(),
                 before,
+                activate: true,
             },
         ) {
             pending.attachment = Some((target, tab));
@@ -188,11 +196,13 @@ impl AppHost {
         mut pending: PendingMove,
         tab: Arc<Mutex<Option<Tab>>>,
     ) {
+        let restore = pending.restore.expect("detached tab has a source position");
         if self.send_transfer(
             pending.source,
             TabTransfer::Attach {
                 tab: tab.clone(),
-                before: None,
+                before: restore.before,
+                activate: restore.was_active,
             },
         ) {
             pending.attachment = Some((pending.source, tab));
@@ -264,7 +274,9 @@ impl AppHost {
         }
         self.send_transfer(source, TabTransfer::FinishDetach);
         let host = self.windows.get_mut(&target.id).unwrap();
-        if host.input.pending_tab_changes == 0 {
+        if host.input.pending_tab_changes == 0
+            && (source != target || pending.restore.is_some_and(|restore| restore.was_active))
+        {
             activate_input_tab(host, Some(id));
             host.finish_input_transfer(id);
         }
@@ -326,7 +338,8 @@ mod tests {
         let mut app = AppHost::new(WindowEventSender::Headless(tx), None, None, Instant::now());
         for close_target in [false, true] {
             let id = TabId(1);
-            let (mut source, mut source_renderer, source_events) = test_window(1, id);
+            let original_active = if close_target { TabId(2) } else { id };
+            let (mut source, mut source_renderer, source_events) = test_window(1, original_active);
             let (target, mut target_renderer, target_events) = test_window(2, id);
             let origin = source.render.event_proxy.address;
             let destination = target.render.event_proxy.address;
@@ -339,7 +352,7 @@ mod tests {
             assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             let route = endpoint.route.clone();
             route.view.lock().renderer = source.render.thread_handle.clone();
-            source_renderer.accept_startup_tabs(vec![Tab {
+            let moved = Tab {
                 id,
                 terminal: endpoint.terminal.clone(),
                 snapshot_output: endpoint.snapshot_output.clone(),
@@ -347,9 +360,30 @@ mod tests {
                 window_sync_epoch: 0,
                 terminal_thread: Default::default(),
                 route: route.clone(),
-            }]);
+            };
+            let source_tabs = if close_target {
+                let mut neighbor = |id| {
+                    let (endpoint, pty, _reader) =
+                        test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+                    let tab = Tab {
+                        id,
+                        terminal: endpoint.terminal.clone(),
+                        snapshot_output: endpoint.snapshot_output.clone(),
+                        pty,
+                        window_sync_epoch: 0,
+                        terminal_thread: Default::default(),
+                        route: endpoint.route.clone(),
+                    };
+                    source.input.endpoints.insert(id, endpoint);
+                    tab
+                };
+                vec![neighbor(TabId(2)), moved, neighbor(TabId(3))]
+            } else {
+                vec![moved]
+            };
+            source_renderer.accept_startup_tabs(source_tabs);
             source.input.endpoints.insert(id, endpoint);
-            source.input.active_tab = Some(id);
+            source.input.active_tab = Some(original_active);
             app.windows.insert(origin.id, source);
             app.windows.insert(destination.id, target);
 
@@ -402,7 +436,13 @@ mod tests {
                 close_target
             );
             let owner = app.windows.get_mut(&owner.id).unwrap();
-            assert_eq!(owner.input.active_tab, Some(id));
+            assert_eq!(owner.input.active_tab, Some(original_active));
+            if close_target {
+                assert_eq!(
+                    owner.render.input_state.lock().tab_order,
+                    [TabId(2), id, TabId(3)]
+                );
+            }
             assert!(Arc::ptr_eq(
                 &route.view.lock().renderer,
                 &owner.render.thread_handle

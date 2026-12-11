@@ -51,6 +51,7 @@ use crate::session::SessionRoute;
 
 /// Messages addressed to one window on the event loop thread.
 pub(crate) enum WindowMessage {
+    LaunchPresented,
     CancelTabClosures(Vec<TabId>),
     PreparedSoftwareBackground {
         path: PathBuf,
@@ -62,7 +63,7 @@ pub(crate) enum WindowMessage {
     MoveTab(TabId, TabDestination),
     DropTab(TabId, (f64, f64)),
     PickTabDestination(TabId),
-    TabDetached(TabId, Option<Tab>),
+    TabDetached(TabId, Option<DetachedTab>),
     TabAttached(TabId),
     RenderStopped(Result<(), &'static str>),
     SetTitle(String),
@@ -199,9 +200,21 @@ pub(crate) enum TabTransfer {
     Attach {
         tab: Arc<Mutex<Option<Tab>>>,
         before: Option<TabId>,
+        activate: bool,
     },
     FinishDetach,
     Close(TabId),
+}
+
+pub(crate) struct DetachedTab {
+    pub(crate) tab: Tab,
+    pub(crate) restore: TabRestore,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TabRestore {
+    pub(crate) before: Option<TabId>,
+    pub(crate) was_active: bool,
 }
 
 pub(crate) struct Tab {
@@ -464,6 +477,8 @@ pub(crate) struct WindowHost {
 }
 
 pub(crate) struct StartupState {
+    pub(crate) launch_presented: bool,
+    pub(crate) software_only: bool,
     pub(crate) presenter: Option<StartupPresenter>,
     pub(crate) present_failures: u8,
     pub(crate) tabs: Vec<Tab>,
@@ -590,11 +605,11 @@ pub(crate) struct ModifierPress {
     pub(crate) deferred: bool,
 }
 
-#[derive(Clone)]
 pub(crate) struct ForwardedKey {
     pub(crate) tab_id: TabId,
     pub(crate) deferred: bool,
     pub(crate) encoding: ForwardedKeyEncoding,
+    pub(crate) release: Option<pty_pipe41::WriteReservation>,
 }
 
 #[derive(Clone)]
@@ -604,7 +619,6 @@ pub(crate) enum ForwardedKeyEncoding {
         key: Key,
         key_without_modifiers: Key,
         location: KeyLocation,
-        release_reported: bool,
     },
 }
 

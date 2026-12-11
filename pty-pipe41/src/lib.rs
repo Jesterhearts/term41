@@ -77,6 +77,8 @@ pub struct PtyReader {
     pending_read: Arc<AtomicBool>,
     output: Arc<parking_lot::Mutex<PumpOutput>>,
     child_exited_at: Arc<OnceLock<Instant>>,
+    #[cfg(unix)]
+    cancel_poll: Option<std::os::unix::net::UnixStream>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +142,8 @@ impl PtyReader {
             _ => return,
         };
         self.pump_thread.unpark();
+        #[cfg(unix)]
+        cancel_poll(self.cancel_poll.as_ref());
     }
 
     /// Stop accepting new PTY reads and consume the ring and any staged chunk.
@@ -198,6 +202,8 @@ impl Drop for PtyReader {
         // returns when the PTY yields data or closes during child teardown.
         self.stop_pump.store(true, Ordering::Release);
         self.pump_thread.unpark();
+        #[cfg(unix)]
+        cancel_poll(self.cancel_poll.as_ref());
     }
 }
 
@@ -207,6 +213,8 @@ pub struct Pty {
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
     stop_child: Arc<AtomicBool>,
     child_watcher: Thread,
+    #[cfg(target_os = "linux")]
+    cancel_child_poll: Option<std::os::unix::net::UnixStream>,
     _hooks: Option<hooks41::InstalledHooks>,
 }
 
@@ -268,10 +276,23 @@ pub struct PtyWriter {
     deferred: Option<Vec<u8>>,
 }
 
+/// Space owned by a follow-up input message until it is sent or dropped.
+pub struct WriteReservation {
+    queue: Arc<parking_lot::Mutex<WriterQueue>>,
+    bytes: usize,
+}
+
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        self.queue.lock().reserved -= self.bytes;
+    }
+}
+
 #[derive(Default)]
 struct WriterQueue {
     chunks: VecDeque<WriterChunk>,
     bytes: usize,
+    reserved: usize,
     closed: bool,
     failure: Option<String>,
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
@@ -387,7 +408,7 @@ impl Pty {
         }
 
         #[cfg(unix)]
-        let (reader, writer) = unix_master_io(pair.master.as_ref())?;
+        let (reader, writer, cancel_reader_poll) = unix_master_io(pair.master.as_ref())?;
         #[cfg(not(unix))]
         let (reader, writer) = (
             pair.master.try_clone_reader().map_err(io::Error::other)?,
@@ -458,17 +479,29 @@ impl Pty {
             pending_read,
             output,
             child_exited_at,
+            #[cfg(unix)]
+            cancel_poll: Some(cancel_reader_poll),
         };
 
         let stop_child = Arc::new(AtomicBool::new(false));
         let stop = stop_child.clone();
+        #[cfg(target_os = "linux")]
+        let (child_exit_poll, cancel_child_poll) = child_exit_poll(&child)
+            .map_or((None, None), |(exit, read, cancel)| {
+                (Some((exit, read)), Some(cancel))
+            });
         LIVE_CHILD_WATCHERS.fetch_add(1, Ordering::AcqRel);
         let lifetime = ChildWatcherLifetime;
         let child_watcher = thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
                 let _lifetime = lifetime;
-                let status = watch_child(child, &stop);
+                let status = watch_child(
+                    child,
+                    &stop,
+                    #[cfg(target_os = "linux")]
+                    child_exit_poll,
+                );
                 child_exited(tab_id, status);
                 let _ = watcher_exited_at.set(Instant::now());
                 if let Some(consumer) = child_consumer.get() {
@@ -485,6 +518,8 @@ impl Pty {
                 sent_size: Arc::new(parking_lot::Mutex::new(size)),
                 stop_child,
                 child_watcher,
+                #[cfg(target_os = "linux")]
+                cancel_child_poll,
                 _hooks: hooks,
             },
             pty_writer,
@@ -683,6 +718,8 @@ impl Drop for Pty {
     fn drop(&mut self) {
         self.stop_child.store(true, Ordering::Release);
         self.child_watcher.unpark();
+        #[cfg(target_os = "linux")]
+        cancel_poll(self.cancel_child_poll.as_ref());
     }
 }
 
@@ -738,6 +775,10 @@ impl Drop for ChildGuard {
 fn watch_child(
     mut child: ChildGuard,
     stop: &AtomicBool,
+    #[cfg(target_os = "linux")] mut exit_poll: Option<(
+        std::os::fd::OwnedFd,
+        std::os::unix::net::UnixStream,
+    )>,
 ) -> Option<portable_pty::ExitStatus> {
     let poll_interval = Duration::from_millis(50);
     loop {
@@ -772,8 +813,41 @@ fn watch_child(
             }
             return None;
         }
+        #[cfg(target_os = "linux")]
+        if let Some((exit, cancel)) = &exit_poll {
+            match poll_input(exit, cancel) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => exit_poll = None,
+            }
+        }
         thread::park_timeout(poll_interval);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn child_exit_poll(
+    child: &ChildGuard
+) -> Option<(
+    std::os::fd::OwnedFd,
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+)> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let pid = libc::pid_t::try_from(child.child.process_id()?).ok()?;
+    // SAFETY: pidfd_open takes a PID and flags. The unreaped child prevents
+    // PID reuse before the syscall.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    if fd < 0 {
+        // Older kernels and restricted environments use the timed wait.
+        return None;
+    }
+    // SAFETY: A successful pidfd_open returns a new, owned descriptor.
+    let exit = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) };
+    let (read, cancel) = UnixStream::pair().ok()?;
+    Some((exit, read, cancel))
 }
 
 impl PtyWriter {
@@ -849,6 +923,40 @@ impl PtyWriter {
         self.enqueue(data, false, None)
     }
 
+    pub fn reserve_write(
+        &mut self,
+        bytes: usize,
+    ) -> io::Result<WriteReservation> {
+        let mut queue = self.queue.lock();
+        if queue.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let held = self.deferred.as_ref().map_or(0, Vec::len);
+        if bytes > self.capacity - queue.bytes - queue.reserved - held {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        queue.reserved += bytes;
+        Ok(WriteReservation {
+            queue: self.queue.clone(),
+            bytes,
+        })
+    }
+
+    pub fn write_reserved(
+        &mut self,
+        reservation: WriteReservation,
+        data: &[u8],
+        reply: bool,
+    ) -> io::Result<()> {
+        if !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // This writer is the only producer. The pump can only free capacity
+        // between releasing the reservation and enqueuing the message.
+        drop(reservation);
+        self.enqueue(data, reply, None)
+    }
+
     /// Queue a terminal-generated reply without waiting for a pending paste.
     pub fn write_reply(
         &mut self,
@@ -887,7 +995,7 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let held = self.deferred.as_ref().map_or(0, Vec::len);
-        if data.len() > self.capacity - queue.bytes - held {
+        if data.len() > self.capacity - queue.bytes - queue.reserved - held {
             debug!(
                 "Discarding {} bytes of PTY input: queue is full",
                 data.len()
@@ -927,7 +1035,7 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         // Replies also account for the bytes reserved by deferred writes.
-        if data.len() > self.capacity - queue.bytes - deferred.len() {
+        if data.len() > self.capacity - queue.bytes - queue.reserved - deferred.len() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         queue.push(data, None);
@@ -1041,8 +1149,9 @@ fn fail_writer(
 #[cfg(unix)]
 fn unix_master_io(
     master: &dyn MasterPty
-) -> io::Result<(impl Read + Send + 'static, std::fs::File)> {
+) -> io::Result<(PolledReader, std::fs::File, std::os::unix::net::UnixStream)> {
     use std::os::fd::BorrowedFd;
+    use std::os::unix::net::UnixStream;
 
     let fd = master.as_raw_fd().ok_or(io::ErrorKind::Unsupported)?;
     // SAFETY: master owns the descriptor for the duration of this borrow.
@@ -1058,11 +1167,48 @@ fn unix_master_io(
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok((PolledReader(reader), writer))
+    let (wake, cancel) = UnixStream::pair()?;
+    Ok((PolledReader { reader, wake }, writer, cancel))
 }
 
 #[cfg(unix)]
-struct PolledReader(std::fs::File);
+fn cancel_poll(cancel: Option<&std::os::unix::net::UnixStream>) {
+    if let Some(cancel) = cancel {
+        let _ = cancel.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[cfg(unix)]
+fn poll_input(
+    input: &impl std::os::fd::AsRawFd,
+    cancel: &std::os::unix::net::UnixStream,
+) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let mut ready = [
+        libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: cancel.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: Both descriptors stay live for the duration of poll.
+    if unsafe { libc::poll(ready.as_mut_ptr(), ready.len() as _, -1) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ready[1].revents == 0)
+}
+
+#[cfg(unix)]
+struct PolledReader {
+    reader: std::fs::File,
+    wake: std::os::unix::net::UnixStream,
+}
 
 #[cfg(unix)]
 impl Read for PolledReader {
@@ -1070,26 +1216,14 @@ impl Read for PolledReader {
         &mut self,
         buf: &mut [u8],
     ) -> io::Result<usize> {
-        use std::os::fd::AsRawFd;
-
-        let mut ready = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // Bound the wait so dropping the reader stops the worker even when the
-        // peer keeps the slave open.
-        // SAFETY: The poll array contains one entry and its descriptor is live.
-        let result = unsafe { libc::poll(&mut ready, 1, 100) };
-        match result {
-            0 => Err(io::ErrorKind::WouldBlock.into()),
-            -1 => Err(io::Error::last_os_error()),
-            _ => match self.0.read(buf) {
-                // Unix PTY masters can indicate that the last slave closed with
-                // EIO.
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
-                result => result,
-            },
+        if !poll_input(&self.reader, &self.wake)? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match self.reader.read(buf) {
+            // Unix PTY masters can indicate that the last slave closed with
+            // EIO.
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
+            result => result,
         }
     }
 }
@@ -1199,6 +1333,8 @@ mod tests {
             pending_read: Arc::default(),
             output: Arc::default(),
             child_exited_at: Arc::default(),
+            #[cfg(unix)]
+            cancel_poll: None,
         };
         let started = Instant::now();
         assert_eq!(reader.drain_deadline(started), None);
@@ -1487,12 +1623,14 @@ mod tests {
 
         const CAPACITY: usize = 1024 * 1024 * 2;
         let mut writer = PtyWriter::spawn_with_capacity(BackpressuredWriter, CAPACITY).unwrap();
-        writer.write(&vec![0; CAPACITY - 1]).unwrap();
+        let release = writer.reserve_write(1).unwrap();
+        writer.write(&vec![0; CAPACITY - 2]).unwrap();
         assert_eq!(
             writer.write(b"ab").unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         writer.write(b"c").unwrap();
+        writer.write_reserved(release, b"r", true).unwrap();
         writer.begin_deferred_write().unwrap();
         assert_eq!(
             writer.write(b"d").unwrap_err().kind(),
@@ -1623,6 +1761,8 @@ mod tests {
             pump_thread: pump.thread().clone(),
             stop_pump,
             pending_read,
+            #[cfg(unix)]
+            cancel_poll: None,
         };
 
         // The read after the queue fills has one more chunk to write.

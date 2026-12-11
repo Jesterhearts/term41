@@ -734,9 +734,6 @@ fn handle_command_editor_input(
     can_forward_key: bool,
 ) -> Result<bool, &'static str> {
     let config = command_editor_config(&host.render);
-    if !config.enabled {
-        return Ok(false);
-    }
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return Ok(false);
     };
@@ -753,6 +750,9 @@ fn handle_command_editor_input(
             ime,
         });
         return Ok(true);
+    }
+    if !config.enabled {
+        return Ok(false);
     }
     let input = match (ime, key, produced_text) {
         (true, Key::Character(text), _) => Some(EditorInput::Insert(text.to_string())),
@@ -1675,15 +1675,9 @@ fn handle_key_press(
         None
     });
     if repeat {
-        if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical).cloned() {
+        if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical) {
             if owner == Some(super::LocalKeyOwner::Terminal(forwarded.tab_id)) {
-                forward_recorded_repeat(
-                    host,
-                    physical,
-                    &key,
-                    text_with_all_modifiers.as_deref(),
-                    forwarded,
-                );
+                forward_recorded_repeat(host, physical, &key, text_with_all_modifiers.as_deref());
             }
             return;
         }
@@ -1788,6 +1782,7 @@ fn handle_key_press(
                 active_tab_id,
                 deferred,
                 ForwardedKeyEncoding::Sequence(bytes),
+                None,
             );
             notify_interaction_changed(
                 &host.input,
@@ -1835,6 +1830,19 @@ fn handle_key_press(
         kitty_flags,
         c1_mode,
     ) {
+        // Releases never include associated text: CSI, up to three Unicode
+        // key codes, modifiers and the event type fit within this bound.
+        let release = if kitty_flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES) {
+            match target.writer.reserve_write(64) {
+                Ok(reservation) => Some(reservation),
+                Err(error) => {
+                    show_pty_input_error(host, error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = target.writer.write(&bytes) {
             show_pty_input_error(host, error);
             return;
@@ -1850,8 +1858,8 @@ fn handle_key_press(
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
                 location,
-                release_reported: kitty_flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES),
             },
+            release,
         );
         notify_interaction_changed(
             &host.input,
@@ -1920,8 +1928,8 @@ fn handle_key_press(
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
                 location,
-                release_reported: false,
             },
+            None,
         );
         notify_interaction_changed(
             &host.input,
@@ -1957,14 +1965,13 @@ pub(crate) fn handle_key_release(
         key: press_key,
         key_without_modifiers,
         location,
-        release_reported,
     } = forwarded.encoding
     else {
         return;
     };
-    if !release_reported {
+    let Some(reservation) = forwarded.release else {
         return;
-    }
+    };
     let tab_id = forwarded.tab_id;
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
@@ -1995,10 +2002,12 @@ pub(crate) fn handle_key_release(
         return;
     };
     reset_viewport_and_invalidate(&mut target.terminal.lock());
-    if forwarded.deferred {
-        let _ = target.writer.write(&bytes);
-    } else {
-        let _ = target.writer.write_reply(&bytes);
+    if let Err(error) = target
+        .writer
+        .write_reserved(reservation, &bytes, !forwarded.deferred)
+    {
+        show_pty_input_error(host, error);
+        return;
     }
     notify_interaction_changed(
         &host.input,
@@ -2014,6 +2023,7 @@ fn record_forwarded_key(
     tab_id: TabId,
     deferred: bool,
     encoding: ForwardedKeyEncoding,
+    release: Option<pty_pipe41::WriteReservation>,
 ) {
     keyboard.forwarded_keys.insert(
         physical,
@@ -2021,6 +2031,7 @@ fn record_forwarded_key(
             tab_id,
             deferred,
             encoding,
+            release,
         },
     );
 }
@@ -2030,8 +2041,8 @@ fn forward_recorded_repeat(
     physical: PhysicalKey,
     current_key: &Key,
     current_text: Option<&str>,
-    forwarded: ForwardedKey,
 ) {
+    let forwarded = &host.keyboard.forwarded_keys[&physical];
     let Some(target) = host.input.endpoints.get_mut(&forwarded.tab_id) else {
         return;
     };
@@ -2090,14 +2101,7 @@ fn forward_recorded_repeat(
     let Some(bytes) = bytes else {
         return;
     };
-    let written = if !forwarded.deferred
-        && matches!(
-            forwarded.encoding,
-            ForwardedKeyEncoding::Terminal {
-                release_reported: true,
-                ..
-            }
-        ) {
+    let written = if !forwarded.deferred && forwarded.release.is_some() {
         // Repeats of a press already sent to the terminal must use the same
         // queue as its release, including if the pending paste is canceled.
         target.writer.write_reply(&bytes)
@@ -2559,8 +2563,13 @@ pub(crate) fn handle_ime_commit(
     } else {
         text.as_bytes().to_vec()
     };
+    if let Err(error) = target.writer.write(&bytes) {
+        show_pty_input_error(host, error);
+        return;
+    }
     super::handoff_shell_input(target, &bytes);
-    write_host_bytes(target, bytes, true);
+    reset_viewport_and_invalidate(&mut target.terminal.lock());
+    unpark_thread_if_started(&target.terminal_thread);
     notify_interaction_changed(
         &host.input,
         &mut host.render,
@@ -2576,6 +2585,39 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_ime_commit_reports_a_full_queue_without_handing_off_shell_input() {
+        use super::super::tests::headless_host;
+        use super::super::tests::test_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("ime-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
+        let id = TabId(1);
+        let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+        super::super::adopt_shell_input(&mut endpoint);
+        assert!(super::super::shell_editing_active(&endpoint));
+        let reservations = (0..usize::BITS)
+            .rev()
+            .filter_map(|bit| endpoint.writer.reserve_write(1 << bit).ok())
+            .collect::<Vec<_>>();
+        let (mut host, _) = headless_host();
+        host.render.input_state.lock().command_editor_config.enabled = false;
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+
+        handle_ime_commit(&mut host, "\u{754c}");
+        assert!(super::super::shell_editing_active(
+            &host.input.endpoints[&id]
+        ));
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Terminal input was dropped: the queue is full"
+        );
+        drop(reservations);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3856,6 +3898,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editor_paste_reaches_the_pty_before_later_text_and_enter() {
+        check_editor_paste_ordering(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabling_the_editor_cancels_a_pending_paste_and_dependent_enter() {
+        check_editor_paste_ordering(true);
+    }
+
+    #[cfg(unix)]
+    fn check_editor_paste_ordering(disable_editor: bool) {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
         use super::super::tests::test_pty;
@@ -3939,6 +3992,22 @@ mod tests {
                 expected
             );
         };
+        if disable_editor {
+            assert!(request_editor_paste(
+                &mut host,
+                tab_id,
+                ClipboardKind::Clipboard
+            ));
+            super::super::command_runtime::toggle_command_editor(&mut host);
+            type_key(&mut host, Key::Named(NamedKey::Enter));
+            deliver_clipboard_reply(&mut host);
+            expect_toast(
+                &host,
+                "Paste canceled because the command editor closed; queued input canceled",
+            );
+            assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+            return;
+        }
         assert!(request_editor_paste(
             &mut host,
             tab_id,

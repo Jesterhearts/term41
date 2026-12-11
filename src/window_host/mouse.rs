@@ -150,6 +150,17 @@ pub(crate) fn handle_cursor_moved(
         }
     }
 
+    if hovered_menu_item.is_some() {
+        host.mouse.last_motion_position = None;
+        notify_interaction_changed(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            host.window.as_ref(),
+        );
+        return;
+    }
+
     if tab_drag.is_some() {
         let in_bar = !over_another_bar && tab_drop_in_bar(host, (x, y));
         update_tab_drag(host, in_bar);
@@ -1275,6 +1286,13 @@ pub(crate) fn handle_mouse_wheel(
     if owner.is_some()
         || is_in_tab_bar(&host.mouse, &host.render)
         || search_bar_tab_at_pointer(host).is_some()
+        || tab_menu_item_at(
+            &host.render,
+            &host.metrics,
+            host.mouse.pos.0,
+            host.mouse.pos.1,
+        )
+        .is_some()
     {
         return;
     }

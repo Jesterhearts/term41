@@ -58,6 +58,7 @@ pub fn drag_preview(
     let title_y = (TITLE_HEIGHT.saturating_sub(fonts.cell_height as usize) / 2) as f32;
     paint_tab_label(
         fonts,
+        &mut super::GlyphCache::new(),
         &mut pixels,
         WIDTH,
         TITLE_HEIGHT,

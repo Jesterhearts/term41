@@ -76,6 +76,7 @@ pub(crate) enum AppEvent {
         Instant,
         Result<Box<PreparedWindow>, LaunchReply>,
     ),
+    SessionPrepared(WindowAddress, Result<Box<SpawnedSession>, LaunchReply>),
     Window(WindowAddress, WindowMessage),
     Tab(TabId, TabMessage),
     ConfigChanged,
@@ -192,7 +193,8 @@ pub(crate) struct PreparedWindow {
 }
 
 struct PendingWindow {
-    prepared: PreparedWindow,
+    prepared: Option<PreparedWindow>,
+    spawning: Option<(WindowAddress, Arc<AtomicBool>)>,
     window: Arc<Window>,
     presenter: Option<StartupPresenter>,
     requester: Option<WindowRequester>,
@@ -202,6 +204,34 @@ struct PendingWindow {
     input_events: Vec<WindowEvent>,
     deadline: Instant,
     latest: Instant,
+}
+
+pub(crate) struct SpawnedSession {
+    prepared: PreparedWindow,
+    session: Option<session::Session>,
+}
+
+struct PendingPresentation {
+    requester: Option<WindowRequester>,
+    deadline: Instant,
+}
+
+fn presentation_failure(
+    startup: &StartupState,
+    deadline: Instant,
+    now: Instant,
+) -> Option<&'static str> {
+    if startup.launch_presented {
+        None
+    } else if startup.software_only
+        && startup.present_failures >= crate::window_host::MAX_PRESENT_FAILURES
+    {
+        Some("software: could not present the first frame")
+    } else if now >= deadline {
+        Some("Window did not present its first frame in time")
+    } else {
+        None
+    }
 }
 
 impl PreparedWindow {
@@ -319,7 +349,8 @@ fn create_pending_window(
     // Wayland can send the tiled size after the first buffer is mapped.
     // Give that configure a chance to arrive before the child reads its PTY.
     Ok(PendingWindow {
-        prepared,
+        prepared: Some(prepared),
+        spawning: None,
         window,
         presenter,
         requester,
@@ -379,6 +410,26 @@ fn spawn_prepared_session(
         .transpose()
 }
 
+fn settle_window_geometry(
+    pending: &PendingWindow,
+    prepared: &mut PreparedWindow,
+) -> (u32, u32) {
+    prepared.reconcile_config(config41::config());
+    let scale = prepared
+        .config
+        .dpi_scale
+        .map(f64::from)
+        .or(pending.scale_factor)
+        .unwrap_or_else(|| pending.window.scale_factor());
+    prepared.font_system.set_scale_factor(scale as f32);
+    prepared.font_system.sync_loaded_fonts();
+    renderer_sw41::startup_grid_dimensions(
+        &prepared.font_system,
+        prepared.config.gutter,
+        pending.size,
+    )
+}
+
 fn pty_launch_error(error: io::Error) -> LaunchReply {
     if error
         .get_ref()
@@ -388,6 +439,30 @@ fn pty_launch_error(error: io::Error) -> LaunchReply {
     } else {
         LaunchReply::Failed(error.to_string())
     }
+}
+
+fn start_session_worker(
+    address: WindowAddress,
+    canceled: Arc<AtomicBool>,
+    events: WindowEventSender,
+    spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("window-session".into())
+        .spawn(move || {
+            if canceled.load(Ordering::Acquire) {
+                return;
+            }
+            let result = catch_unwind(AssertUnwindSafe(spawn)).unwrap_or_else(|_| {
+                Err(LaunchReply::PossiblyStarted(
+                    "Session setup panicked".into(),
+                ))
+            });
+            if !canceled.load(Ordering::Acquire) {
+                events.send(AppEvent::SessionPrepared(address, result));
+            }
+        })?;
+    Ok(())
 }
 
 fn wait_for_child_cleanup(
@@ -406,6 +481,7 @@ fn wait_for_child_cleanup(
 struct PendingMove {
     source: WindowAddress,
     destination: TabDestination,
+    restore: Option<crate::window_host::TabRestore>,
     // The app can recover an attachment until the destination renderer
     // takes the tab. Its input endpoint stays in the source until then.
     attachment: Option<(WindowAddress, Arc<Mutex<Option<Tab>>>)>,
@@ -414,6 +490,7 @@ struct PendingMove {
 struct AppHost {
     pending_local_windows: usize,
     configuring_windows: HashMap<WindowId, PendingWindow>,
+    pending_presentations: HashMap<WindowAddress, PendingPresentation>,
     server: Option<Server>,
     proxy: WindowEventSender,
     windows: HashMap<WindowId, WindowHost>,
@@ -481,6 +558,7 @@ impl AppHost {
         Self {
             pending_local_windows: 0,
             configuring_windows: HashMap::new(),
+            pending_presentations: HashMap::new(),
             server,
             proxy,
             windows: HashMap::new(),
@@ -526,7 +604,24 @@ impl AppHost {
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
         let prepared = prepare_window(cwd, start, environment);
         create_pending_window(event_loop, prepared, None, start_time, self.start_time)
-            .and_then(|pending| self.open_prepared_window(event_loop, pending))
+            .and_then(|mut pending| {
+                let mut prepared = pending.prepared.take().expect("new window preparation");
+                let _grid = settle_window_geometry(&pending, &mut prepared);
+                debug_assert!(
+                    prepared.command.is_none(),
+                    "tab transfers already have a PTY"
+                );
+                let address = self.allocate_window_address(pending.window.id());
+                self.open_prepared_window(
+                    event_loop,
+                    pending,
+                    address,
+                    SpawnedSession {
+                        prepared,
+                        session: None,
+                    },
+                )
+            })
             .map_err(|reply| match reply {
                 LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) => {
                     io::Error::other(error).into()
@@ -539,34 +634,31 @@ impl AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
         pending: PendingWindow,
+        address: WindowAddress,
+        spawned: SpawnedSession,
     ) -> Result<WindowAddress, LaunchReply> {
         let PendingWindow {
-            mut prepared,
             window,
             mut presenter,
             size,
-            scale_factor,
             input_events,
             start_time,
             ..
         } = pending;
+        let SpawnedSession {
+            mut prepared,
+            session,
+        } = spawned;
+        // Configuration can change while the worker is opening the PTY.
+        // Apply it before the terminal starts interpreting child output.
         prepared.reconcile_config(config41::config());
-        let initial_size = prepared.command.is_some().then(|| size.into());
-        let scale = prepared
-            .config
-            .dpi_scale
-            .map(f64::from)
-            .or(scale_factor)
-            .unwrap_or_else(|| window.scale_factor());
-        prepared.font_system.set_scale_factor(scale as f32);
-        prepared.font_system.sync_loaded_fonts();
-        let grid = renderer_sw41::startup_grid_dimensions(
-            &prepared.font_system,
-            prepared.config.gutter,
-            size,
-        );
-        let session = spawn_prepared_session(&mut prepared, grid, self.proxy.clone())
-            .map_err(pty_launch_error)?;
+        if let Some(session) = &session {
+            crate::renderer::grid::apply_tab_settings(
+                &session.tab,
+                terminal41::settings::RuntimeSettings::from(&prepared.config),
+            );
+        }
+        let initial_size = session.is_some().then(|| size.into());
         let PreparedWindow {
             cwd,
             environment,
@@ -585,11 +677,6 @@ impl AppHost {
             window.set_outer_position(position);
         }
         let id = window.id();
-        let address = WindowAddress {
-            id,
-            generation: self.next_window_generation,
-        };
-        self.next_window_generation += 1;
         let proxy = WindowProxy {
             address,
             proxy: self.proxy.clone(),
@@ -630,6 +717,8 @@ impl AppHost {
             window: Some(window.clone()),
             window_occluded: false,
             startup: StartupState {
+                launch_presented: false,
+                software_only: !cfg!(feature = "hardware-accelerated"),
                 presenter,
                 present_failures: 0,
                 tabs,
@@ -700,13 +789,6 @@ impl AppHost {
         if crate::window_host::present_startup_frame(&mut host, &window) {
             window.request_redraw();
         }
-        check_launch_surface(
-            (host.startup.present_failures == 0)
-                .then_some(())
-                .ok_or_else(|| "software: could not present the first frame".into()),
-            cfg!(feature = "hardware-accelerated"),
-            active_tab.is_some(),
-        )?;
         let focused = window.has_focus();
         let display = event_loop.owned_display_handle();
         let app_started = self.start_time;
@@ -755,6 +837,46 @@ impl AppHost {
         Ok(address)
     }
 
+    fn allocate_window_address(
+        &mut self,
+        id: WindowId,
+    ) -> WindowAddress {
+        let address = WindowAddress {
+            id,
+            generation: self.next_window_generation,
+        };
+        self.next_window_generation += 1;
+        address
+    }
+
+    fn spawn_window_session(
+        &mut self,
+        id: WindowId,
+    ) {
+        let address = self.allocate_window_address(id);
+        let pending = self
+            .configuring_windows
+            .get_mut(&id)
+            .expect("settled window");
+        let mut prepared = pending.prepared.take().expect("settled window preparation");
+        let grid = settle_window_geometry(pending, &mut prepared);
+        let canceled = Arc::new(AtomicBool::new(false));
+        pending.spawning = Some((address, canceled.clone()));
+        let proxy = self.proxy.clone();
+        let spawned = start_session_worker(address, canceled, self.proxy.clone(), move || {
+            let session =
+                spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
+            Ok(Box::new(SpawnedSession { prepared, session }))
+        });
+        if let Err(error) = spawned {
+            let pending = self.configuring_windows.remove(&id).unwrap();
+            self.finish_window_launch(
+                pending.requester.as_ref(),
+                LaunchReply::Failed(error.to_string()),
+            );
+        }
+    }
+
     fn begin_window_launch(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -787,6 +909,15 @@ impl AppHost {
         } else if let LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) = reply {
             error!("failed to open initial window: {error}");
             self.exit_status = ExitCode::FAILURE;
+        }
+    }
+
+    fn window_presented(
+        &mut self,
+        address: WindowAddress,
+    ) {
+        if let Some(pending) = self.pending_presentations.remove(&address) {
+            self.finish_window_launch(pending.requester.as_ref(), LaunchReply::Opened);
         }
     }
 
@@ -851,6 +982,17 @@ impl AppHost {
     ) {
         if let Some(host) = self.windows.remove(&id) {
             let address = host.render.event_proxy.address;
+            if let Some(pending) = self.pending_presentations.remove(&address)
+                && (pending.requester.is_some() || result.is_err())
+            {
+                let message = result
+                    .err()
+                    .unwrap_or("Window closed before its first frame");
+                self.finish_window_launch(
+                    pending.requester.as_ref(),
+                    LaunchReply::PossiblyStarted(message.into()),
+                );
+            }
             #[cfg(target_os = "linux")]
             if let Some(dnd) = &mut self.wayland_tab_drag {
                 dnd.cancel_from(address);
@@ -883,10 +1025,6 @@ impl AppHost {
         if !self.running_renderers.remove(&address) {
             return;
         }
-        if let Err(error) = result {
-            warn!("window renderer stopped: {error}");
-            self.exit_status = ExitCode::FAILURE;
-        }
         // A native ID can be reused while a destroyed window's renderer
         // is still finishing. Only close the host for this address.
         if self
@@ -894,7 +1032,10 @@ impl AppHost {
             .get(&address.id)
             .is_some_and(|host| host.render.event_proxy.address == address)
         {
-            self.close_window(address.id, Ok(()));
+            self.close_window(address.id, result);
+        } else if let Err(error) = result {
+            warn!("window renderer stopped: {error}");
+            self.exit_status = ExitCode::FAILURE;
         }
     }
 }
@@ -952,20 +1093,29 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     pending.scale_factor = Some(scale_factor);
                     pending.deadline = (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
+                    if pending.spawning.is_some() {
+                        pending.input_events.push(event);
+                    }
                 }
                 WindowEvent::Resized(size)
                     if size.width > 0 && size.height > 0 && size != pending.size =>
                 {
                     pending.size = size;
                     pending.deadline = (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
+                    if pending.spawning.is_some() {
+                        pending.input_events.push(event);
+                    }
                 }
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                     let pending = self.configuring_windows.remove(&id).unwrap();
-                    if let Some(requester) = pending.requester {
-                        self.reply_to_window_request(
-                            &requester,
-                            LaunchReply::Failed("Window closed before the command started".into()),
-                        );
+                    let reply = if let Some((_, canceled)) = pending.spawning {
+                        canceled.store(true, Ordering::Release);
+                        LaunchReply::PossiblyStarted("Window closed during session setup".into())
+                    } else {
+                        LaunchReply::Failed("Window closed before the command started".into())
+                    };
+                    if let Some(requester) = pending.requester.as_ref() {
+                        self.finish_window_launch(Some(requester), reply);
                     }
                 }
                 _ => {}
@@ -1059,6 +1209,32 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     Err(reply) => self.reply_to_window_request(&requester, reply),
                 }
             }
+            AppEvent::SessionPrepared(address, spawned) => {
+                let same_window = self
+                    .configuring_windows
+                    .get(&address.id)
+                    .and_then(|pending| pending.spawning.as_ref())
+                    .is_some_and(|(current, _)| *current == address);
+                if !same_window {
+                    return;
+                }
+                let pending = self.configuring_windows.remove(&address.id).unwrap();
+                let requester = pending.requester.clone();
+                match spawned.and_then(|spawned| {
+                    self.open_prepared_window(event_loop, pending, address, *spawned)
+                }) {
+                    Ok(address) => {
+                        self.pending_presentations.insert(
+                            address,
+                            PendingPresentation {
+                                requester,
+                                deadline: Instant::now() + Duration::from_secs(15),
+                            },
+                        );
+                    }
+                    Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
+                }
+            }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
                 self.renderer_stopped(address, result);
             }
@@ -1072,6 +1248,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     return;
                 };
                 match message {
+                    WindowMessage::LaunchPresented => {
+                        self.window_presented(address);
+                    }
                     WindowMessage::OpenWindow(launch) => {
                         let proxy = host.render.event_proxy.clone();
                         self.prepare_window_async(WindowRequester::Local(proxy), move || {
@@ -1168,15 +1347,24 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let ready: Vec<_> = self
             .configuring_windows
             .iter()
-            .filter_map(|(&id, pending)| (pending.deadline <= now).then_some(id))
+            .filter_map(|(&id, pending)| {
+                (pending.spawning.is_none() && pending.deadline <= now).then_some(id)
+            })
             .collect();
         for id in ready {
-            let pending = self.configuring_windows.remove(&id).unwrap();
-            let requester = pending.requester.clone();
-            let reply = self
-                .open_prepared_window(event_loop, pending)
-                .map_or_else(|reply| reply, |_| LaunchReply::Opened);
-            self.finish_window_launch(requester.as_ref(), reply);
+            self.spawn_window_session(id);
+        }
+        let failed: Vec<_> = self
+            .pending_presentations
+            .iter()
+            .filter_map(|(address, pending)| {
+                let startup = &self.windows.get(&address.id)?.startup;
+                presentation_failure(startup, pending.deadline, now)
+                    .map(|error| (address.id, error))
+            })
+            .collect();
+        for (id, error) in failed {
+            self.close_window(id, Err(error));
         }
         let finishing_windows = self.initial_launch.is_none()
             && self.running_renderers.is_empty()
@@ -1236,8 +1424,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
             .into_iter()
             .chain(self.show_pending_toast())
             .chain(
+                self.pending_presentations
+                    .values()
+                    .map(|pending| pending.deadline),
+            )
+            .chain(
                 self.configuring_windows
                     .values()
+                    .filter(|pending| pending.spawning.is_none())
                     .map(|pending| pending.deadline),
             )
             .min();
@@ -1264,6 +1458,113 @@ impl ApplicationHandler<AppEvent> for AppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
+        let (mut window, replies) = crate::window_host::headless_host();
+        let address = window.render.event_proxy.address;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        window.startup.software_only = true;
+        window.startup.present_failures = 1;
+        assert_eq!(presentation_failure(&window.startup, deadline, now), None);
+        window.startup.launch_presented = true;
+        assert_eq!(
+            presentation_failure(&window.startup, deadline, deadline),
+            None
+        );
+
+        window.startup.launch_presented = false;
+        window.startup.software_only = false;
+        assert_eq!(presentation_failure(&window.startup, deadline, now), None);
+        assert!(presentation_failure(&window.startup, deadline, deadline).is_some());
+        assert!(
+            window
+                .handle_message(WindowMessage::UseSoftwareRenderer)
+                .is_err()
+        );
+
+        let proxy = window.render.event_proxy.clone();
+        let mut app = AppHost::new(proxy.event_sender(), None, None, now);
+        app.windows.insert(address.id, window);
+        app.pending_presentations.insert(
+            address,
+            PendingPresentation {
+                requester: Some(WindowRequester::Local(proxy)),
+                deadline,
+            },
+        );
+        app.window_presented(address);
+        app.window_presented(address);
+        app.close_window(address.id, Ok(()));
+        assert!(app.pending_presentations.is_empty());
+        assert!(
+            !replies
+                .try_iter()
+                .any(|event| matches!(event, AppEvent::Window(_, WindowMessage::ShowToast(_))))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_session_worker_does_not_hold_input_in_another_window() {
+        use winit::keyboard::Key;
+        use winit::keyboard::KeyCode;
+        use winit::keyboard::KeyLocation;
+        use winit::keyboard::PhysicalKey;
+
+        use crate::window_host::headless_host;
+        use crate::window_host::read_pty_until;
+        use crate::window_host::test_pty;
+
+        let (mut open_window, _) = headless_host();
+        let id = TabId(1);
+        let (endpoint, _pty, mut reader) = test_pty(
+            id,
+            terminal41::test_support::TestTerm::new_80x24().inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        open_window.input.endpoints.insert(id, endpoint);
+        open_window.input.active_tab = Some(id);
+        let address = WindowAddress {
+            generation: 1,
+            ..open_window.render.event_proxy.address
+        };
+        let (release, blocked) = mpsc::channel();
+        let (started, running) = mpsc::channel();
+        let (events, replies) = mpsc::channel();
+        start_session_worker(
+            address,
+            Arc::default(),
+            WindowEventSender::Headless(events),
+            move || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(timeout).unwrap();
+                Err(LaunchReply::Failed("injected PTY failure".into()))
+            },
+        )
+        .unwrap();
+        running.recv_timeout(timeout).unwrap();
+        let key = Key::Character("x".into());
+        crate::window_host::input::handle_key_press(
+            &mut open_window,
+            key.clone(),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::KeyX),
+            false,
+            key,
+            Some("x".into()),
+        );
+        assert_eq!(read_pty_until(&mut reader, b"x", timeout), b"x");
+        assert!(matches!(replies.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        assert!(matches!(
+            replies.recv_timeout(timeout).unwrap(),
+            AppEvent::SessionPrepared(result_address, Err(LaunchReply::Failed(_))) if result_address == address
+        ));
+    }
 
     #[test]
     fn software_surface_failure_reports_whether_the_child_started() {

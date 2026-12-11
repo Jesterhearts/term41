@@ -106,7 +106,7 @@ pub(super) fn retry_tab_pty_size(tab: &Tab) {
     }
 }
 
-pub(super) fn apply_tab_settings(
+pub(crate) fn apply_tab_settings(
     tab: &Tab,
     settings: terminal41::settings::RuntimeSettings<'_>,
 ) {

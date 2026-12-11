@@ -1141,10 +1141,20 @@ pub fn bar_cursor_rect(
             ]
         }
     };
-    let color = snap
-        .palette
-        .cursor
-        .or_else(|| row.fg.get(column as usize).copied())?;
+    let col = column as usize;
+    let color = if let Some(color) = snap.palette.cursor {
+        color
+    } else {
+        let (fg, _, _) = resolve_dec_color_cell(
+            snap,
+            row.fg.get(col)?,
+            row.bg.get(col)?,
+            *row.fg_source.get(col)?,
+            *row.bg_source.get(col)?,
+            *row.attrs.get(col)? - CellAttrs::HIDDEN,
+        );
+        fg
+    };
     Some((rect, color))
 }
 

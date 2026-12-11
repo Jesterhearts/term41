@@ -217,7 +217,8 @@ impl WindowHost {
             | WindowMessage::PickTabDestination(_)
             | WindowMessage::TabDetached(..)
             | WindowMessage::TabAttached(_)
-            | WindowMessage::RenderStopped(_) => {
+            | WindowMessage::RenderStopped(_)
+            | WindowMessage::LaunchPresented => {
                 debug_assert!(false, "window lifecycle messages belong to the application");
                 warn!("window host received an application lifecycle message");
             }
@@ -254,6 +255,7 @@ impl WindowHost {
                 }
             }
             WindowMessage::UseSoftwareRenderer => {
+                self.startup.software_only = true;
                 if self.startup.presenter.is_none()
                     || self.startup.present_failures >= super::MAX_PRESENT_FAILURES
                 {
@@ -265,6 +267,7 @@ impl WindowHost {
             }
             #[cfg(feature = "hardware-accelerated")]
             WindowMessage::RestoreSoftwareRenderer(fonts) => {
+                self.startup.software_only = true;
                 if let Some(window) = self.window.clone() {
                     self.start_presenting(&window, *fonts, &config41::config());
                 }

@@ -177,6 +177,7 @@ pub struct StartupPresenter {
     bell_started: Option<Instant>,
     first_frame: bool,
     terminal: TerminalFrameCache,
+    ime_cursor_area: Option<(f32, f32, f32, f32)>,
 }
 
 impl StartupPresenter {
@@ -215,6 +216,7 @@ impl StartupPresenter {
             font_system,
             app_started,
             glyph_cache: GlyphCache::new(),
+            ime_cursor_area: None,
             drcs_glyphs: None,
             gutter_enabled,
             background: live_background
@@ -434,6 +436,7 @@ impl StartupPresenter {
         let tab_sampled_at = Instant::now();
         let tab_tooltip = paint_tab_bar(
             &mut self.font_system,
+            &mut self.glyph_cache,
             &frame.snap,
             buffer.as_mut(),
             tabs,
@@ -567,7 +570,7 @@ impl StartupPresenter {
                     glyph.font_index,
                     glyph.glyph_id,
                     glyph.cells_wide,
-                    glyph.synth_bold,
+                    glyph.synth_bold && self.font_system.font_is_color(glyph.font_index),
                     drcs_geometry_class(&frame.snap)
                         .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
                     [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
@@ -687,6 +690,7 @@ impl StartupPresenter {
         {
             paint_tab_tooltip(
                 overlay_painter.font_system,
+                overlay_painter.glyph_cache,
                 &frame.snap,
                 overlay_painter.buffer,
                 width,
@@ -761,6 +765,25 @@ impl StartupPresenter {
             return Err(err);
         }
         self.terminal.commit_present(terminal_suspended, prepared);
+
+        if let Some(cursor) = frame.snap.cursor {
+            let area = renderer41::ime_cursor_rect(
+                &self.font_system,
+                gutter_w as u32,
+                !tabs.is_empty(),
+                height as u32,
+                cursor,
+                &frame.snap,
+            );
+            if self.ime_cursor_area != Some(area) {
+                let (x, y, cell_w, cell_h) = area;
+                window.set_ime_cursor_area(
+                    winit::dpi::PhysicalPosition::new(x as f64, y as f64),
+                    winit::dpi::PhysicalSize::new(cell_w as f64, cell_h as f64),
+                );
+                self.ime_cursor_area = Some(area);
+            }
+        }
 
         if self.first_frame {
             self.first_frame = false;
@@ -1803,7 +1826,6 @@ fn cached_glyph(
     foreground: [u8; 3],
 ) -> Arc<RasterizedGlyph> {
     let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
-    let synthetic_bold = synthetic_bold && font_system.font_is_color(font_index);
     let key = (
         font_index,
         glyph_id,
@@ -2219,6 +2241,32 @@ mod tests {
             &layout,
         );
         assert_eq!(&buffer[15 * 32 + 16..], &[0xff0000; 16]);
+    }
+
+    #[test]
+    fn reverse_video_cursor_bars_change_the_painted_pixels() {
+        let mut snap = test_snapshot(1, 1, &[0]);
+        snap.cursor = Some((0, 0));
+        snap.palette.cursor = None;
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::REVERSE;
+        row.fg[0] = Srgb::new(255, 0, 0);
+        row.bg[0] = Srgb::new(0, 0, 255);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        for shape in [CursorShape::Beam, CursorShape::Underline] {
+            let off = [0xff0000; 8 * 16];
+            let mut on = off;
+            paint_cursor_overlay(&mut on, 8, 16, &snap, true, shape, &layout);
+            assert_ne!(on, off);
+            assert!(on.contains(&0x0000ff));
+        }
     }
 
     #[test]

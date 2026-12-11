@@ -307,6 +307,60 @@ mod geometry_tests {
     }
 
     #[test]
+    fn reverse_video_cursor_bars_emit_contrasting_geometry_only_when_visible() {
+        use config41::CursorShape;
+
+        use super::CursorRenderState;
+        use super::frame::append_bar_cursor;
+        use super::pack_color;
+
+        let mut snap = snapshot(1, 1);
+        snap.palette.cursor = None;
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::REVERSE;
+        row.fg[0] = Srgb::new(255, 0, 0);
+        row.bg[0] = Srgb::new(0, 0, 255);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        let mut geometry = RowGeometry::default().cursor;
+        let row = &snap.rows[0];
+        append_bar_cursor(
+            &snap,
+            row,
+            CursorRenderState::Hidden,
+            &layout,
+            &mut geometry,
+        );
+        assert!(geometry.vertices.is_empty());
+        for shape in [CursorShape::Beam, CursorShape::Underline] {
+            append_bar_cursor(
+                &snap,
+                row,
+                CursorRenderState::Visible {
+                    row: 0,
+                    col: 0,
+                    shape,
+                },
+                &layout,
+                &mut geometry,
+            );
+        }
+        assert_eq!(geometry.vertices.len(), 8);
+        assert!(
+            geometry
+                .vertices
+                .iter()
+                .all(|vertex| vertex.color == pack_color(&row.bg[0], 255))
+        );
+    }
+
+    #[test]
     fn image_batches_coalesce_adjacent_page_runs_only() {
         let mut geometry = ImageGeometry::default();
         image_batch_for_page(&mut geometry, 0);
