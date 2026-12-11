@@ -117,6 +117,8 @@ pub struct Row {
     /// Whether this row may contain wide-cell continuation markers. ASCII-only
     /// rows keep this false so overwrites can skip per-cell grapheme cleanup.
     pub(crate) has_wide_cells: bool,
+    /// The anchor in a one-column row still needs its second cell on growth.
+    pub(crate) clipped_wide: bool,
     /// Conservative hint for locating Kitty placeholders in retained rows.
     /// Partial edits may remove the last placeholder without clearing this.
     pub(crate) may_have_kitty_placeholder: bool,
@@ -262,6 +264,7 @@ impl Row {
             sized_text: Vec::new(),
             wrap_end: None,
             has_wide_cells: false,
+            clipped_wide: false,
             may_have_kitty_placeholder: false,
             kitty_placeholders: parking_lot::Mutex::new(None),
         }
@@ -402,6 +405,9 @@ impl Row {
         bg: Srgb<u8>,
         bg_source: ColorSource,
     ) {
+        if new_len == 1 && self.len() > 1 {
+            self.clipped_wide = self.is_wide_anchor_at(0);
+        }
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.resize(new_len, blank_cell());
@@ -414,12 +420,28 @@ impl Row {
         self.underline_color.resize(new_len, None);
         self.underline_index.resize(new_len, ColorSource::Direct);
         self.links.resize(new_len, None);
+        if new_len > 1 && std::mem::take(&mut self.clipped_wide) {
+            self.copy_within(0..1, 1);
+            self.cells[1] = continuation_cell();
+            self.has_wide_cells = true;
+            if self.wrapped && self.wrap_end.is_none_or(|end| end == 1) {
+                self.wrap_end = Some(2);
+            }
+            for marker in [&mut self.command_start_col, &mut self.output_start_col] {
+                if *marker == Some(1) {
+                    *marker = Some(2);
+                }
+            }
+        }
     }
 
     pub(crate) fn truncate(
         &mut self,
         new_len: u32,
     ) {
+        if new_len == 1 && self.len() > 1 {
+            self.clipped_wide = self.is_wide_anchor_at(0);
+        }
         let new_len = new_len as usize;
         self.invalidate_kitty_placeholders();
         self.cells.truncate(new_len);
@@ -534,6 +556,9 @@ impl Row {
         bg_source: ColorSource,
     ) {
         self.invalidate_kitty_placeholders();
+        if range.contains(&0) {
+            self.clipped_wide = false;
+        }
         self.cells[range.clone()].fill(blank_cell());
         self.printed_spaces[range.clone()].fill(false);
         self.fg[range.clone()].fill(fg);
@@ -560,6 +585,9 @@ impl Row {
         self.invalidate_kitty_placeholders();
         for i in range {
             if !self.attrs[i].contains(CellAttrs::PROTECTED) {
+                if i == 0 {
+                    self.clipped_wide = false;
+                }
                 self.cells[i] = blank_cell();
                 self.printed_spaces[i] = false;
                 self.fg[i] = fg;
@@ -688,6 +716,9 @@ impl Row {
     ) {
         self.invalidate_kitty_placeholders();
         let dest = dest_offset..dest_offset + src.len();
+        if dest.contains(&0) {
+            self.clipped_wide = self.cells.len() == 1 && src.start == 0 && other.clipped_wide;
+        }
         self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
         self.printed_spaces[dest.clone()].copy_from_slice(&other.printed_spaces[src.clone()]);
         self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
@@ -743,6 +774,7 @@ impl Row {
             sized_text: Vec::new(),
             wrap_end: None,
             has_wide_cells: cells_contain_wide(&self.cells[left..right_excl]),
+            clipped_wide: left == 0 && right_excl == 1 && self.clipped_wide,
             may_have_kitty_placeholder: self.may_have_kitty_placeholder,
             kitty_placeholders: parking_lot::Mutex::new(None),
         }
@@ -761,6 +793,9 @@ impl Row {
             return;
         }
         self.invalidate_kitty_placeholders();
+        if dst_start == 0 {
+            self.clipped_wide = self.len() == 1 && snap.clipped_wide;
+        }
         self.cells[dst_start..dst_start + copy_len].clone_from_slice(&snap.cells[..copy_len]);
         self.printed_spaces[dst_start..dst_start + copy_len]
             .copy_from_slice(&snap.printed_spaces[..copy_len]);

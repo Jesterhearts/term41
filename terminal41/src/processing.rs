@@ -493,4 +493,15 @@ impl TerminalProcessor {
     pub(crate) fn has_pending_work(&self) -> bool {
         self.repeat.is_some() || !self.macro_inputs.is_empty()
     }
+
+    pub(crate) fn finish_input(
+        &mut self,
+        access: TerminalAccess<'_, '_>,
+    ) -> TerminalEffects {
+        debug_assert!(!self.has_pending_work());
+        if !self.frames[0].parser.finish_input() {
+            return TerminalEffects::default();
+        }
+        self.process(access, &[], None).1
+    }
 }

@@ -612,9 +612,6 @@ pub(crate) fn apply_hard_reset_state(
         s.grid.default_bg = palette.bg;
         s.grid.default_bg_source = crate::color::ColorSource::Default;
         screen::deactivate_page_memory(s, viewport);
-        s.scrollback_blocks.clear();
-        s.completed_block_rows = 0;
-        *s.archived_kitty_anchors.get_mut() = None;
         s.active_command_block_started = false;
         s.cursor = grid::Cursor::default();
         s.fg = palette.fg;

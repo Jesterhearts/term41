@@ -67,6 +67,16 @@ pub(crate) fn apply_status_line_csi(
         return;
     };
     let cols = status.row.len().max(1);
+    if matches!(
+        action,
+        StatusLineCsiAction::InsertChars { .. }
+            | StatusLineCsiAction::EraseInLine { .. }
+            | StatusLineCsiAction::DeleteChars { .. }
+            | StatusLineCsiAction::EraseChars { .. }
+    ) {
+        status.cursor.col = status.cursor.col.min(cols - 1);
+        status.last_char = None;
+    }
     let cursor = &mut status.cursor;
 
     match action {
@@ -200,6 +210,22 @@ mod tests {
                 assert_eq!(line.row.cells(), main.visible_row(0).cells(), "{data:?}");
             }
         }
+    }
+
+    #[test]
+    fn status_line_erase_from_pending_wrap_matches_the_main_screen() {
+        use crate::test_support::TestTerm;
+
+        let mut main = TestTerm::new(4, 4, 0, 16, 8);
+        let mut status = TestTerm::new(4, 4, 0, 16, 8);
+        status.process(b"\x1b[2$~\x1b[1$}");
+        for term in [&mut main, &mut status] {
+            term.process(b"ABCD\x1b[0K");
+        }
+        assert_eq!(main.row_text(0), "ABC ");
+        let line = status.active.status_line.as_ref().unwrap();
+        assert_eq!(line.row.cells(), main.visible_row(0).cells());
+        assert_eq!(line.cursor.col, main.cursor_col());
     }
 
     #[test]

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use font41::attrs::CellAttrs;
 use palette::Srgb;
-use smol_str::SmolStrBuilder;
 use tracing::debug_span;
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use utils41::blend_colors;
 
 use crate::ColorPalette;
@@ -723,30 +723,30 @@ fn status_line_indicator_row(
     let mut row = blank_status_line_row(cols as usize, palette, screen_row);
     row.generation = generation;
     let right = format_udk_indicator(udks);
-    let left_graphemes: Vec<_> = text.graphemes(true).collect();
-    let right_graphemes: Vec<_> = right.graphemes(true).collect();
-    let left_budget = if right_graphemes.is_empty() {
+    let right_width = status_text_width(&right);
+    let left_budget = if right.is_empty() {
         cols as usize
     } else {
-        (cols as usize).saturating_sub(right_graphemes.len() + 2)
+        (cols as usize).saturating_sub(right_width + 2)
     };
-    let clipped_left = clip_status_line_tail(&left_graphemes, left_budget);
+    let clipped_left = clip_status_line_tail(text, left_budget);
 
-    for (idx, grapheme) in clipped_left.into_iter().enumerate() {
-        set_status_cell(&mut row, idx, grapheme, palette.status_line_fg);
+    let mut col = 0;
+    for grapheme in clipped_left.graphemes(true) {
+        col = set_status_cell(&mut row, col, grapheme, palette.status_line_fg);
     }
 
-    if !right_graphemes.is_empty() {
-        let start = (cols as usize).saturating_sub(right_graphemes.len());
+    if !right.is_empty() {
+        let mut col = (cols as usize).saturating_sub(right_width);
         let warning_fg = Srgb::new(224, 116, 116);
         let dim_fg = blend_colors(palette.status_line_fg, palette.status_line_bg, 0.45);
         let mut in_badge = false;
-        for (offset, grapheme) in right_graphemes.into_iter().enumerate() {
+        for grapheme in right.graphemes(true) {
             if grapheme == "[" {
                 in_badge = true;
             }
             let fg = if in_badge { warning_fg } else { dim_fg };
-            set_status_cell(&mut row, start + offset, grapheme, fg);
+            col = set_status_cell(&mut row, col, grapheme, fg);
             if grapheme == "]" {
                 in_badge = false;
             }
@@ -789,14 +789,16 @@ fn set_status_cell(
     idx: usize,
     grapheme: &str,
     fg: Srgb<u8>,
-) {
-    if idx >= row.cells.len() {
-        return;
+) -> usize {
+    let width = status_grapheme_width(grapheme);
+    let end = idx + width;
+    if end > row.cells.len() {
+        return row.cells.len();
     }
-    let mut builder = SmolStrBuilder::new();
-    builder.push_str(grapheme);
-    row.cells[idx] = builder.finish();
-    row.fg[idx] = fg;
+    row.cells[idx] = grapheme.into();
+    row.cells[idx + 1..end].fill(crate::screen::row::continuation_cell());
+    row.fg[idx..end].fill(fg);
+    end
 }
 
 fn format_udk_indicator(udks: UdkIndicator) -> String {
@@ -820,24 +822,35 @@ fn format_udk_indicator(udks: UdkIndicator) -> String {
     out
 }
 
-fn clip_status_line_tail<'a>(
-    segments: &[&'a str],
+fn status_grapheme_width(grapheme: &str) -> usize {
+    grapheme.width().clamp(1, 2)
+}
+
+fn status_text_width(text: &str) -> usize {
+    text.graphemes(true).map(status_grapheme_width).sum()
+}
+
+fn clip_status_line_tail(
+    text: &str,
     cols: usize,
-) -> Vec<&'a str> {
-    if segments.len() <= cols {
-        return segments.to_vec();
+) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    if status_text_width(text) <= cols {
+        return Cow::Borrowed(text);
     }
-    if cols == 0 {
-        return Vec::new();
+    let marker = &"... "[..cols.min(4)];
+    let mut remaining = cols - marker.len();
+    let mut start = text.len();
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
+        let width = status_grapheme_width(grapheme);
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        start = index;
     }
-    if cols == 1 {
-        return vec!["..."];
-    }
-    let keep = cols - 2;
-    let mut clipped = Vec::with_capacity(cols);
-    clipped.push("... ");
-    clipped.extend_from_slice(&segments[segments.len() - keep..]);
-    clipped
+    Cow::Owned(format!("{marker}{}", &text[start..]))
 }
 
 fn udk_selector_label(selector: u16) -> Option<&'static str> {
@@ -935,10 +948,25 @@ mod tests {
             0,
         );
 
-        assert_eq!(row.cells[0], "... ");
-        assert_eq!(&row.cells[1..4], &["e", "c", "t"]);
-        assert_eq!(&row.cells[4..7], &[" ", " ", " "]);
+        assert_eq!(&row.cells[..7], &[".", ".", ".", " ", "t", " ", " "]);
         assert_eq!(row.cells[7..].concat(), "UDK [F6]");
+    }
+
+    #[test]
+    fn status_line_indicator_reserves_cells_for_wide_graphemes() {
+        let row = status_line_indicator_row(
+            "\u{754c}A",
+            UdkIndicator {
+                enabled: false,
+                locked: false,
+                keys: vec![],
+            },
+            10,
+            &ColorPalette::default(),
+            0,
+            0,
+        );
+        assert_eq!(&row.cells[..3], &["\u{754c}", "", "A"]);
     }
 
     #[test]

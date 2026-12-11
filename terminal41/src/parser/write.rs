@@ -845,12 +845,12 @@ fn put_char_to_target(
     insert_mode: bool,
     width_override: Option<usize>,
 ) {
-    let width = width_override.unwrap_or_else(|| s.width());
-    if width == 0 {
+    let natural_width = width_override.unwrap_or_else(|| s.width());
+    if natural_width == 0 {
         screen.charset.single_shift = None;
         return;
     }
-    let Some(width) = fit_char_to_target(screen, viewport, target, width, None) else {
+    let Some(width) = fit_char_to_target(screen, viewport, target, natural_width, None) else {
         return;
     };
 
@@ -861,14 +861,16 @@ fn put_char_to_target(
 
     let col = target_cursor_col(screen, target).unwrap() as usize;
     target_clear_anchored_cells(screen, viewport, target, col, col + width);
-    write_styled_glyph(
-        target_row_mut(screen, viewport, target).unwrap(),
-        col,
-        width,
-        style,
-        &s,
+    let row = target_row_mut(screen, viewport, target).unwrap();
+    write_styled_glyph(row, col, width, style, &s);
+    let clipped_wide = row.len() == 1 && natural_width == 2;
+    row.clipped_wide |= clipped_wide;
+    set_target_last_char(
+        screen,
+        target,
+        s,
+        if clipped_wide { natural_width } else { width },
     );
-    set_target_last_char(screen, target, s, width);
     advance_target_cursor(screen, target, width as u32);
 }
 
@@ -880,6 +882,9 @@ fn write_ascii_chunk(
     style: CellStyle,
 ) {
     let end = col + chunk.len();
+    if col == 0 {
+        row.clipped_wide = false;
+    }
     if row.wrap_end.is_some_and(|wrap_end| end > wrap_end) {
         row.wrap_end = None;
     }
@@ -981,6 +986,9 @@ fn write_styled_glyph(
     style: CellStyle,
     s: &SmolStr,
 ) {
+    if col == 0 {
+        row.clipped_wide = false;
+    }
     if row.wrap_end.is_some_and(|wrap_end| col + width > wrap_end) {
         row.wrap_end = None;
     }

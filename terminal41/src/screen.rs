@@ -1244,12 +1244,24 @@ pub(super) fn restore_cursor_slot(
 ) {
     match screen.saved_cursor {
         Some(saved) => {
-            screen.cursor.row = saved.cursor.row.min(viewport.rows.saturating_sub(1));
+            screen.cursor.row = if saved.origin_mode {
+                saved
+                    .cursor
+                    .row
+                    .clamp(screen.scroll_top, screen.scroll_bottom)
+            } else {
+                saved.cursor.row.min(viewport.rows.saturating_sub(1))
+            };
             let row = screen.grid.rows.get(active_row_index(screen, viewport));
             let cols = row.map_or(viewport.cols, |row| {
                 row.line_attr.display_cols(viewport.cols)
             });
-            screen.cursor.col = insertion_column(saved.cursor.col, cols, row);
+            screen.cursor.col = if saved.origin_mode {
+                let right = screen.right_margin.min(cols.saturating_sub(1));
+                saved.cursor.col.clamp(screen.left_margin.min(right), right)
+            } else {
+                insertion_column(saved.cursor.col, cols, row)
+            };
             screen.fg = saved.fg;
             screen.fg_index = saved.fg_index;
             screen.bg = saved.bg;
@@ -1963,6 +1975,16 @@ mod integration_tests {
         assert_eq!(term.visible_row(0).cells(), &["a", "b", "c", " "]);
         assert_eq!(term.visible_row(1).cells(), &["界", "", "z", " "]);
         assert_eq!(term.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn widening_restores_a_clipped_wide_cell_and_its_insertion_point() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process("A\u{754c}".as_bytes());
+        term.resize(1, 4);
+        term.resize(4, 4);
+        term.process(b"B");
+        assert_eq!(term.visible_row(0).cells(), &["A", "\u{754c}", "", "B"]);
     }
 
     #[test]
@@ -3204,5 +3226,47 @@ mod integration_tests {
         term.process(b"\x1bc");
 
         assert_eq!(term.active.grid.rows.len(), rows_before);
+    }
+
+    #[test]
+    fn ris_preserves_archived_commands_until_scrollback_is_erased() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        for command in 0..3 {
+            run_command_block(&mut term, &format!("cmd{command}"), 2);
+        }
+        term.process(b"\x1b]133;A\x07$ next\x1b]133;B\x07");
+        term.process(b"\x1bc");
+        crate::view::scroll_viewport_up(&mut term.inner.active, &term.inner.viewport, 100);
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert!(
+            snapshot
+                .rows
+                .iter()
+                .any(|row| row.cells.concat().contains("cmd0-out0"))
+        );
+
+        term.process(b"\x1b[3J");
+        assert!(term.active.scrollback_blocks.is_empty());
+    }
+
+    #[test]
+    fn full_resets_clear_activity_but_soft_reset_does_not() {
+        for reset in [b"\x1bc".as_slice(), b"\x1b[123+p", b"\x1b[4;1y"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b]9;4;1;50\x07");
+            term.process(b"\x1b[!p");
+            assert_eq!(term.activity.for_tab().unwrap().progress, Some(50));
+            term.process(reset);
+            assert!(term.activity.for_tab().is_none());
+        }
+    }
+
+    #[test]
+    fn restore_origin_cursor_clamps_to_current_margins() {
+        let mut term = TestTerm::new(12, 8, 0, 16, 8);
+        term.process(b"\x1b[?69h\x1b[?6h\x1b7\x1b[4;7r\x1b[5;10s\x1b8X\x1b[6n");
+
+        assert_eq!(term.cell_char(3, 4), 'X');
+        assert_eq!(term.take_pending_output(), b"\x1b[1;2R");
     }
 }

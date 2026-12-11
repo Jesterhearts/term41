@@ -138,6 +138,16 @@ fn grow(
     let fg_source = grid.default_fg_source;
     let bg = grid.default_bg;
     let bg_source = grid.default_bg_source;
+    for p in positions.iter_mut() {
+        if p.col == 1 && grid.rows.get(p.row).is_some_and(|row| row.clipped_wide) {
+            p.col = 2;
+        }
+    }
+    for row in &mut grid.rows {
+        if row.clipped_wide {
+            row.resize_styled(2, fg, fg_source, bg, bg_source);
+        }
+    }
     let mut dst = 0;
     let mut dst_col = grid.rows[0].reflow_len();
     let mut src = 1;
@@ -305,6 +315,7 @@ fn shrink(
                     line_attr: LineAttr::Normal,
                     sized_text: line.sized_text.split_off(first_slice),
                     has_wide_cells,
+                    clipped_wide: false,
                     may_have_kitty_placeholder: line.may_have_kitty_placeholder,
                     kitty_placeholders: parking_lot::Mutex::new(None),
                 };

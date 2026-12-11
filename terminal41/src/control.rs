@@ -41,6 +41,7 @@ pub(crate) struct ControlState<'a> {
     pub keyboard: &'a mut crate::KittyKeyboardState,
     pub metadata: &'a mut TerminalMetadata,
     pub protocol: &'a mut TerminalProtocolState,
+    activity: &'a mut crate::activity::TerminalActivity,
     iterm_chunked: &'a mut image41::iterm::ChunkedTransmission,
     kitty_chunked: &'a mut image41::kitty::ChunkedTransmission,
     screen_epoch: &'a mut u64,
@@ -76,6 +77,7 @@ impl<'a> ControlState<'a> {
             keyboard: &mut terminal.kitty_keyboard,
             metadata: &mut terminal.metadata,
             protocol: &mut terminal.protocol,
+            activity: &mut terminal.activity,
             iterm_chunked: &mut terminal.images.iterm_chunked,
             kitty_chunked: &mut terminal.images.kitty_chunked,
             screen_epoch: &mut terminal.images.screen_epoch,
@@ -85,6 +87,7 @@ impl<'a> ControlState<'a> {
     }
 
     pub(crate) fn hard_reset(self) {
+        *self.activity = Default::default();
         self.iterm_chunked.cancel();
         self.kitty_chunked.clear();
         *self.screen_epoch = self.screen_epoch.wrapping_add(1);
@@ -199,7 +202,6 @@ pub(crate) fn apply_esc(
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     if matches!(action, crate::parser::ParsedEscAction::HardReset) {
-        terminal.activity = Default::default();
         terminal.shell_prompt_trust.authenticated = false;
         ControlState::new(terminal).hard_reset();
         return crate::dispatch::PendingApplication::ResetTextEncoding;

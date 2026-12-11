@@ -484,6 +484,17 @@ impl Parser {
         self.text_mode
     }
 
+    /// Make an incomplete UTF-8 sequence available as legacy graphic bytes.
+    /// Drain the resulting actions with `parse(&[])`. Call only at stream EOF.
+    pub fn finish_input(&mut self) -> bool {
+        if self.state != State::Utf8 {
+            return false;
+        }
+        self.state = State::Ground;
+        self.utf8_fallback_next = 1;
+        true
+    }
+
     /// Start a parser with this encoding and no pending escape or text bytes.
     pub fn with_text_mode(text_mode: TextMode) -> Self {
         Self {
@@ -916,13 +927,15 @@ impl Parser {
 
     fn start_utf8_fallback(&mut self) -> RawAction {
         self.state = State::Ground;
-        self.utf8_fallback_next = 1;
+        self.utf8_fallback_next = 2;
         RawAction::Print8Bit(self.utf8_buf[0])
     }
 
     fn next_utf8_fallback_byte(&mut self) -> Option<u8> {
-        if self.utf8_fallback_next != 0 && self.utf8_fallback_next < self.utf8_len {
-            let byte = self.utf8_buf[self.utf8_fallback_next as usize];
+        // Zero is inactive; otherwise the index is stored one-based so EOF
+        // can replay the first byte as well.
+        if self.utf8_fallback_next != 0 && self.utf8_fallback_next <= self.utf8_len {
+            let byte = self.utf8_buf[(self.utf8_fallback_next - 1) as usize];
             self.utf8_fallback_next += 1;
             // Buffered continuation bytes were text, even in C1 mode.
             return Some(byte);

@@ -105,6 +105,12 @@ pub(crate) fn run_terminal_thread(
             break;
         }
 
+        if drained == Some(pty_pipe41::PtyOutputEnd::Eof) {
+            batch_effects.extend(processor.finish_input(TerminalAccess::Shared {
+                guard: &mut terminal.lock(),
+                host_popped_rows: [0; 2],
+            }));
+        }
         if !batch_effects.is_empty() {
             deliver_effects(batch_effects);
         }
@@ -414,5 +420,60 @@ mod tests {
             crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
         );
         assert_eq!(length.load(Ordering::Relaxed), 524288);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_eof_flushes_a_legacy_byte_without_interrupting_split_utf8() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let first_cell = |script: &str| {
+            let worker = crate::TerminalThread::new();
+            let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+                1_u64,
+                10,
+                4,
+                8,
+                16,
+                None,
+                Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
+                None,
+                false,
+                None,
+                worker.thread_handle.clone(),
+                |_, _| {},
+            )
+            .unwrap();
+            let mut terminal = TestTerm::new(10, 4, 10, 16, 8).inner;
+            let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
+            let (done, drained) = mpsc::channel();
+            worker
+                .spawn_with_shutdown(
+                    "pty-encoding-test".into(),
+                    Arc::new(Mutex::new(terminal)),
+                    reader,
+                    publisher,
+                    Box::new(|| {}),
+                    Box::new(|_| {}),
+                    Box::new(|_| {}),
+                    Box::new(move |end| done.send(end).unwrap()),
+                )
+                .unwrap();
+            assert_eq!(
+                drained.recv_timeout(Duration::from_secs(5)).unwrap(),
+                crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
+            );
+            output.update();
+            output.read().rows[0].cells[0].clone()
+        };
+
+        let legacy = first_cell("printf '\\351\\n'");
+        assert_ne!(legacy, " ");
+        assert_eq!(first_cell("printf '\\351'"), legacy);
+        assert_eq!(
+            first_cell("printf '\\347'; sleep .05; printf '\\225\\214'"),
+            "\u{754c}"
+        );
     }
 }
