@@ -727,19 +727,11 @@ fn handle_command_editor_input(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return Ok(false);
     };
-    let input = match (ime, key, produced_text) {
-        (true, Key::Character(text), _) => Some(EditorInput::Insert(text.to_string())),
-        (_, _, Some(text)) if !config.vim_mode => Some(EditorInput::Insert(text.to_string())),
-        (_, _, Some(text)) if target.command_editor.is_vim_insert_mode() => {
-            Some(EditorInput::Vim(commands41::VimKey::Text(text.to_string())))
-        }
-        _ => command_editor_input(key, modifiers, config.vim_mode),
-    };
-    let Some(input) = input else { return Ok(false) };
     let control_c = plain_control_character_key(key, modifiers, "c");
     if control_c && target.terminal.lock().has_selection() {
         return Ok(false);
     }
+    // Even a key the editor does not recognize could submit to the shell.
     if let Some(actions) = pending_editor_actions(target) {
         actions.push(DeferredEditorAction::Key {
             key: key.clone(),
@@ -749,12 +741,21 @@ fn handle_command_editor_input(
         });
         return Ok(true);
     }
+    let input = match (ime, key, produced_text) {
+        (true, Key::Character(text), _) => Some(EditorInput::Insert(text.to_string())),
+        (_, _, Some(text)) if !config.vim_mode => Some(EditorInput::Insert(text.to_string())),
+        (_, _, Some(text)) if target.command_editor.is_vim_insert_mode() => {
+            Some(EditorInput::Vim(commands41::VimKey::Text(text.to_string())))
+        }
+        _ => command_editor_input(key, modifiers, config.vim_mode),
+    };
+    let Some(input) = input else { return Ok(false) };
     super::adopt_shell_input(target);
     if !super::shell_editing_active(target) {
         return Ok(false);
     }
     let command_words = super::editor_command_words(host, tab_id, &config);
-    let (context, history_directory, bracketed_paste) = {
+    let (context, history_directory, bracketed_paste, prompt) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
             return Ok(false);
@@ -767,7 +768,12 @@ fn handle_command_editor_input(
                     history41::DirectoryKey::from_physical_path(physical),
                 )
             });
-        (context, directory, terminal.modes.bracketed_paste)
+        (
+            context,
+            directory,
+            terminal.modes.bracketed_paste,
+            view::shell_prompt_document_row(&terminal),
+        )
     };
     let history_cwd = context.current_dir.clone();
     let history_entries =
@@ -797,7 +803,7 @@ fn handle_command_editor_input(
         match outcome {
             EditOutcome::Submitted(command) => {
                 if write_host_bytes(target, vec![b'\r'], true) {
-                    super::suspend_shell_editing(target);
+                    super::shell_editing::suspend_shell_editing_at(target, prompt);
                     (true, None, Some(command))
                 } else {
                     write_error = Some("Could not submit: terminal input is full or closed");
@@ -815,7 +821,7 @@ fn handle_command_editor_input(
             EditOutcome::Canceled => {
                 if control_c {
                     if write_host_bytes(target, vec![3], true) {
-                        super::suspend_shell_editing(target);
+                        super::shell_editing::suspend_shell_editing_at(target, prompt);
                         (true, None, None)
                     } else {
                         write_error = Some("Could not cancel: terminal input is full or closed");
@@ -1584,7 +1590,7 @@ fn handle_key_press(
     text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
     let modal = super::modal_input_owner(host);
-    if key == Key::Named(NamedKey::Escape) && modal.is_none() {
+    if modal.is_none() {
         let (tab_menu, gutter_menu) = {
             let state = host.render.input_state.lock();
             (
@@ -1593,18 +1599,20 @@ fn handle_key_press(
             )
         };
         if tab_menu || gutter_menu {
-            if tab_menu {
-                super::update_tab_context_menu(&host.render, None);
-            } else {
-                super::close_gutter_popup(&host.render, &mut host.input);
-            }
             host.keyboard.local_keys.remove(&physical);
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            if !repeat && key == Key::Named(NamedKey::Escape) {
+                if tab_menu {
+                    super::update_tab_context_menu(&host.render, None);
+                } else {
+                    super::close_gutter_popup(&host.render, &mut host.input);
+                }
+                notify_interaction_changed(
+                    &host.input,
+                    &mut host.render,
+                    &host.startup,
+                    host.window.as_ref(),
+                );
+            }
             return;
         }
     }
@@ -1669,7 +1677,8 @@ fn handle_key_press(
             || (matches!(
                 owner,
                 Some(super::LocalKeyOwner::Editor(_) | super::LocalKeyOwner::Terminal(_))
-            ) && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape)))
+            ) && (matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))
+                || plain_control_character_key(&key, modifiers, "m")))
             || matches!(
                 modal,
                 Some(
@@ -2383,7 +2392,7 @@ fn route_local_input(
                 }
             }
             ModalInput::HistoryDeletion => {
-                handle_history_deletion_key(host, key, modifiers);
+                handle_history_deletion_key(host, field_key, modifiers);
             }
             ModalInput::Recording if source == InputSource::Keyboard => {
                 handle_recording_popup_key(host, key);
@@ -2391,6 +2400,12 @@ fn route_local_input(
             _ => {}
         }
         return None;
+    }
+    {
+        let state = host.render.input_state.lock();
+        if state.tab_context_menu.is_some() || state.gutter_popup.is_some() {
+            return None;
+        }
     }
     let tab_id = host.input.active_tab?;
 
@@ -3270,6 +3285,81 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn context_menus_swallow_new_keys_but_preserve_owed_releases() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>11u");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let press = |host: &mut WindowHost, key: Key, code| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                false,
+                key,
+                None,
+            );
+        };
+        let held = Key::Character("a".into());
+        for tab_menu in [true, false] {
+            press(&mut host, held.clone(), KeyCode::KeyA);
+            {
+                let mut state = host.render.input_state.lock();
+                if tab_menu {
+                    state.tab_context_menu = Some(renderer41::TabContextMenu {
+                        tab_id: tab,
+                        x: 0.0,
+                        hovered_item: None,
+                    });
+                } else {
+                    state.gutter_popup = Some(crate::renderer::GutterPopup {
+                        tab_id: tab,
+                        prompt: terminal41::prompt::PromptRef {
+                            rendered_row: 0,
+                            active_abs_row: Some(0),
+                        },
+                        anchor_x: 0.0,
+                        anchor_y: 0.0,
+                        duration_text: None,
+                        hovered_item: None,
+                    });
+                }
+            }
+            let enter = Key::Named(NamedKey::Enter);
+            press(&mut host, enter.clone(), KeyCode::Enter);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter), &enter);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA), &held);
+            press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+            let state = host.render.input_state.lock();
+            assert!(state.tab_context_menu.is_none() && state.gutter_popup.is_none());
+            drop(state);
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(
+                read_pty_until(&mut reader, b"|", timeout),
+                b"\x1b[97;1:1u\x1b[97;1:3u|"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_delayed_paste_cannot_put_a_kitty_repeat_after_its_release() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
@@ -3691,6 +3781,25 @@ mod tests {
                 None
             );
         };
+        let ctrl_m = |host: &mut WindowHost| {
+            let key = Key::Character("m".into());
+            host.keyboard.modifiers = ModifiersState::CONTROL;
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyM),
+                false,
+                key,
+                Some("\r".into()),
+            );
+            handle_key_release(
+                host,
+                PhysicalKey::Code(KeyCode::KeyM),
+                &Key::Character("m".into()),
+            );
+            host.keyboard.modifiers = ModifiersState::empty();
+        };
         let deliver_clipboard_reply = |host: &mut WindowHost| loop {
             if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
                 replies.recv_timeout(timeout).unwrap()
@@ -3701,14 +3810,15 @@ mod tests {
         };
 
         type_key(&mut host, Key::Character("echo ".into()));
-        // An empty clipboard must not cause Enter to submit a partial command.
+        // An empty clipboard must not cause Ctrl+M to submit a partial command.
         assert!(request_editor_paste(
             &mut host,
             tab_id,
             ClipboardKind::Clipboard
         ));
-        type_key(&mut host, Key::Named(NamedKey::Enter));
+        ctrl_m(&mut host);
         deliver_clipboard_reply(&mut host);
+        assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
         let endpoint = &host.input.endpoints[&tab_id];
         assert!(super::super::shell_editing_active(endpoint));
         endpoint
@@ -3767,7 +3877,7 @@ mod tests {
 
         // Hold the clipboard reply while the host processes later input.
         type_key(&mut host, Key::Character(" two".into()));
-        type_key(&mut host, Key::Named(NamedKey::Enter));
+        ctrl_m(&mut host);
         type_key(&mut host, Key::Character("after enter".into()));
         assert!(super::super::shell_editing_active(
             &host.input.endpoints[&tab_id]

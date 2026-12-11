@@ -83,9 +83,16 @@ pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
 }
 
 pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {
+    let prompt = terminal41::view::shell_prompt_document_row(&target.terminal.lock());
+    suspend_shell_editing_at(target, prompt);
+}
+
+pub(super) fn suspend_shell_editing_at(
+    target: &mut InputEndpoint,
+    prompt: Option<u64>,
+) {
     target.shell_editing.suspended = true;
-    target.shell_editing.prompt =
-        terminal41::view::shell_prompt_document_row(&target.terminal.lock());
+    target.shell_editing.prompt = prompt;
 }
 
 pub(crate) fn handoff_shell_input(

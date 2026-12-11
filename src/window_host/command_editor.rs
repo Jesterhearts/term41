@@ -122,6 +122,13 @@ pub(crate) fn command_editor_input(
     mods: ModifiersState,
     vim_mode: bool,
 ) -> Option<EditorInput> {
+    if plain_control_character_key(key, mods, "m") {
+        return Some(if vim_mode {
+            EditorInput::Vim(VimKey::Enter)
+        } else {
+            EditorInput::Enter
+        });
+    }
     if vim_mode {
         return vim_command_editor_input(key, mods);
     }
