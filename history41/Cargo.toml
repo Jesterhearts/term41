@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 parking_lot.workspace = true
-rusqlite.workspace    = true
+rusqlite              = { workspace = true, features = ["hooks"] }
 tether-map.workspace  = true
 
 [lints]

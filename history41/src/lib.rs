@@ -568,7 +568,22 @@ pub struct DeletionOutcome {
 }
 
 pub fn clear_all(store: &HistoryStore) -> Result<DeletionOutcome, HistoryError> {
-    delete_with_cleanup(store, delete_all_rows, compact_history)
+    clear_all_with_cleanup_cancel(store, || false)
+}
+
+/// Clear all rows before running compaction. Canceling compaction leaves the
+/// deletion committed and reports the interruption in `cleanup_error`.
+pub fn clear_all_with_cleanup_cancel(
+    store: &HistoryStore,
+    cancel_cleanup: impl FnMut() -> bool + Send + 'static,
+) -> Result<DeletionOutcome, HistoryError> {
+    delete_with_cleanup(store, delete_all_rows, |conn| {
+        conn.progress_handler(32, Some(cancel_cleanup))?;
+        let vacuum = conn.execute_batch("VACUUM");
+        conn.progress_handler(0, None::<fn() -> bool>)?;
+        vacuum?;
+        checkpoint_history(conn)
+    })
 }
 
 fn delete_all_rows(tx: &Transaction<'_>) -> Result<usize, HistoryError> {
@@ -579,7 +594,7 @@ fn delete_all_rows(tx: &Transaction<'_>) -> Result<usize, HistoryError> {
 fn delete_with_cleanup(
     store: &HistoryStore,
     delete_rows: impl FnOnce(&Transaction<'_>) -> Result<usize, HistoryError>,
-    cleanup: impl FnOnce(&Connection) -> Result<(), HistoryError>,
+    cleanup: impl FnOnce(&mut Connection) -> Result<(), HistoryError>,
 ) -> Result<DeletionOutcome, HistoryError> {
     let mut conn = store.writer.lock();
     let tx = conn.transaction()?;
@@ -588,13 +603,8 @@ fn delete_with_cleanup(
     Ok(DeletionOutcome {
         deleted_rows,
         deleted_entries: 0,
-        cleanup_error: cleanup(&conn).err(),
+        cleanup_error: cleanup(&mut conn).err(),
     })
-}
-
-fn compact_history(conn: &Connection) -> Result<(), HistoryError> {
-    conn.execute_batch("VACUUM")?;
-    checkpoint_history(conn)
 }
 
 fn checkpoint_history(conn: &Connection) -> Result<(), HistoryError> {
@@ -653,7 +663,7 @@ pub fn clear_directory(
     delete_with_cleanup(
         store,
         |tx| delete_directory_rows(tx, &key.0),
-        checkpoint_history,
+        |conn| checkpoint_history(conn),
     )
 }
 
@@ -682,7 +692,7 @@ pub fn delete_entries(
             }
             Ok(deleted)
         },
-        checkpoint_history,
+        |conn| checkpoint_history(conn),
     )?;
     outcome.deleted_entries = deleted_entries;
     Ok(outcome)

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use nucleo_matcher::Config as NucleoConfig;
 use nucleo_matcher::Matcher;
 use nucleo_matcher::Utf32Str;
@@ -15,6 +17,7 @@ struct HistoryDeletionMatch {
 pub(crate) struct HistoryDeletionEntry {
     pub(crate) command: String,
     pub(crate) cwd: String,
+    logical_cwd: std::path::PathBuf,
     pub(crate) key: history41::HistoryEntryKey,
 }
 
@@ -24,6 +27,7 @@ pub(crate) struct HistoryDeletionView {
     pub(crate) query: String,
     pub(crate) entries: Vec<HistoryDeletionEntry>,
     pub(crate) displayed: Vec<usize>,
+    render_rows: Arc<[renderer41::HistoryDeletionRow]>,
     pub(crate) scroll: usize,
 }
 
@@ -36,22 +40,10 @@ pub(crate) enum HistoryDeletionLoad {
 
 impl HistoryDeletionView {
     pub(crate) fn render_view(&self) -> renderer41::HistoryDeletionView {
-        let rows = self
-            .displayed
-            .iter()
-            .map(|&idx| {
-                self.entries
-                    .get(idx)
-                    .map(|entry| renderer41::HistoryDeletionRow {
-                        command: entry.command.clone(),
-                        cwd: entry.cwd.clone(),
-                    })
-            })
-            .collect();
         renderer41::HistoryDeletionView {
             ready: self.load == HistoryDeletionLoad::Ready,
             query: self.query.clone(),
-            rows,
+            rows: self.render_rows.clone(),
             scroll: self.scroll,
         }
     }
@@ -67,6 +59,7 @@ pub(crate) fn history_deletion_view(
             HistoryDeletionEntry {
                 command: entry.command,
                 cwd,
+                logical_cwd: entry.cwd,
                 key: entry.key,
             }
         })
@@ -76,6 +69,7 @@ pub(crate) fn history_deletion_view(
         query: String::new(),
         entries,
         displayed: Vec::new(),
+        render_rows: Arc::default(),
         scroll: 0,
     };
     set_history_deletion_query(&mut view, String::new());
@@ -88,6 +82,17 @@ pub(crate) fn set_history_deletion_query(
 ) {
     view.query = query;
     view.displayed = history_deletion_displayed_entries(&view.query, &view.entries);
+    view.render_rows = view
+        .displayed
+        .iter()
+        .map(|&idx| {
+            let entry = &view.entries[idx];
+            renderer41::HistoryDeletionRow {
+                command: entry.command.clone(),
+                cwd: entry.cwd.clone(),
+            }
+        })
+        .collect();
     view.scroll = 0;
 }
 
@@ -134,7 +139,12 @@ fn history_deletion_matcher() -> Matcher {
 }
 
 fn history_deletion_match_text(entry: &HistoryDeletionEntry) -> String {
-    format!("{} {}", entry.command, entry.cwd)
+    format!(
+        "{} {} {}",
+        entry.command,
+        entry.cwd,
+        entry.logical_cwd.display()
+    )
 }
 
 fn history_deletion_match_order(
@@ -203,6 +213,58 @@ mod tests {
         assert_eq!(view.scroll, 1);
         scroll_history_deletion_view(&mut view, -100, 1);
         assert_eq!(view.scroll, 0);
+    }
+
+    #[test]
+    fn scrolling_a_large_match_set_reuses_the_rendered_rows() {
+        let mut view = history_deletion_test_view();
+        view.entries = view.entries.iter().cloned().cycle().take(10_000).collect();
+        set_history_deletion_query(&mut view, "cargo".into());
+
+        let first = view.render_view();
+        scroll_history_deletion_view(&mut view, 10, 4);
+        let scrolled = view.render_view();
+        assert_eq!(scrolled.scroll, 10);
+        assert!(Arc::ptr_eq(&scrolled.rows, &first.rows));
+        assert_eq!(scrolled.rows.len(), 10_000);
+        assert_eq!(view.displayed.len(), 10_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_deletion_matches_the_logical_alias_and_keeps_the_physical_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let physical = dir.path().join("physical");
+        let alias = dir.path().join("submitted-alias");
+        std::fs::create_dir(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let store = history41::open(&dir.path().join("history.sqlite3")).unwrap();
+        history41::store_command(
+            &store,
+            history41::StoreCommandRequest {
+                command: "cargo build".into(),
+                cwd: alias,
+                submitted_at: std::time::SystemTime::now(),
+                retention: history41::HistoryRetention::default(),
+                ignore_leading_space: true,
+            },
+        )
+        .unwrap();
+
+        let mut view = history_deletion_view(history41::all_commands(&store).unwrap());
+        set_history_deletion_query(&mut view, "submitted-alias".into());
+        let [idx] = view.displayed.as_slice() else {
+            panic!("expected one reviewed command")
+        };
+        let entry = &view.entries[*idx];
+        assert!(entry.cwd.ends_with("/physical"));
+        assert_eq!(
+            history41::delete_entries(&store, std::slice::from_ref(&entry.key))
+                .unwrap()
+                .deleted_entries,
+            1
+        );
+        assert!(history41::all_commands(&store).unwrap().is_empty());
     }
 
     fn history_deletion_test_view() -> HistoryDeletionView {

@@ -88,7 +88,7 @@ fn clearing_directory_history_requires_a_verified_local_report() {
     let Some(Confirmation::History(confirmation)) = host.modals.confirmation.take() else {
         panic!("expected a confirmation for the local prompt directory");
     };
-    mutate_history(&store, confirmation).unwrap();
+    mutate_history(&store, confirmation, || false).unwrap();
     let remaining = history41::all_commands(&store).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].command, "other directory");
@@ -761,10 +761,11 @@ pub(crate) fn submit_history_mutation(
     let queued = {
         let mut writer = host.command.history_writer.borrow_mut();
         history_writer(&mut writer, &proxy).is_some_and(|writer| {
+            let cancel_cleanup = writer.cleanup_cancellation();
             writer.submit(move |store| {
                 let result = store
                     .map_err(|error| format!("Persistent history is not available: {error}"))
-                    .and_then(|store| mutate_history(store, confirmation));
+                    .and_then(|store| mutate_history(store, confirmation, cancel_cleanup));
                 if result.is_ok() {
                     proxy.history_changed();
                 }
@@ -780,10 +781,13 @@ pub(crate) fn submit_history_mutation(
 fn mutate_history(
     store: &history41::HistoryStore,
     confirmation: HistoryConfirmation,
+    cancel_cleanup: impl FnMut() -> bool + Send + 'static,
 ) -> Result<String, String> {
     let deleting_entries = matches!(&confirmation, HistoryConfirmation::DeleteEntries(_));
     let result = match confirmation {
-        HistoryConfirmation::ClearAll => history41::clear_all(store),
+        HistoryConfirmation::ClearAll => {
+            history41::clear_all_with_cleanup_cancel(store, cancel_cleanup)
+        }
         HistoryConfirmation::ClearDirectory(key) => history41::clear_directory(store, &key),
         HistoryConfirmation::DeleteEntries(keys) => history41::delete_entries(store, &keys),
     };

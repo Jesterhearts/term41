@@ -127,9 +127,6 @@ pub fn history_deletion(
         .take(visible_rows)
         .enumerate()
     {
-        let Some(entry) = entry else {
-            continue;
-        };
         let row_y = panel_y + (visible_idx + 5) as f32 * layout.cell_h;
         overlay.item(
             (panel_x, row_y, panel_w, layout.cell_h),

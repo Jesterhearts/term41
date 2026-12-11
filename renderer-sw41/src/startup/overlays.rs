@@ -215,10 +215,11 @@ mod tests {
         overlays.history_deletion = Some(renderer41::HistoryDeletionView {
             ready: true,
             query: String::new(),
-            rows: vec![Some(renderer41::HistoryDeletionRow {
+            rows: [renderer41::HistoryDeletionRow {
                 command: "echo a command".into(),
                 cwd: "/tmp".into(),
-            })],
+            }]
+            .into(),
             scroll: 0,
         });
         assert_eq!(paint(&overlays), confirmation);

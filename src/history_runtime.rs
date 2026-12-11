@@ -86,6 +86,15 @@ impl HistoryWriter {
             .is_some_and(|tx| tx.try_send(HistoryJob::new(Box::new(job))).is_ok())
     }
 
+    pub(crate) fn cleanup_cancellation(&self) -> impl FnMut() -> bool + Send + 'static {
+        let shutdown_deadline = self.shutdown_deadline.clone();
+        move || {
+            shutdown_deadline
+                .get()
+                .is_some_and(|deadline| Instant::now() >= *deadline)
+        }
+    }
+
     fn record_drop(&mut self) {
         self.dropped_writes = self.dropped_writes.saturating_add(1);
         if self.dropped_writes == 1 || self.dropped_writes.is_multiple_of(100) {
@@ -133,6 +142,49 @@ impl Drop for HistoryWriter {
             debug!("persistent command history writer join failed: {error:?}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_interrupts_compaction_after_committing_the_history_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite3");
+    let mut writer = spawn_history_writer(path.clone(), || {}).unwrap();
+    writer.enqueue(store_request(
+        "before".into(),
+        dir.path().into(),
+        &CommandEditorConfig::default(),
+    ));
+    let (started, running) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    let mut cancel = writer.cleanup_cancellation();
+    let mut announce = Some(started);
+    assert!(writer.submit(move |store| {
+        let outcome = history41::clear_all_with_cleanup_cancel(store.unwrap(), move || {
+            if let Some(started) = announce.take() {
+                started.send(()).unwrap();
+                resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            cancel()
+        })
+        .unwrap();
+        finished.send(outcome).unwrap();
+    }));
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    writer.shutdown_deadline.set(Instant::now()).unwrap();
+    let dropping = Instant::now();
+    resume.send(()).unwrap();
+    drop(writer);
+    assert!(dropping.elapsed() < HISTORY_SHUTDOWN_GRACE);
+    let outcome = result.try_recv().unwrap();
+    assert_eq!(outcome.deleted_rows, 2);
+    assert!(outcome.cleanup_error.is_some());
+    assert!(
+        history41::all_commands(&history41::open(&path).unwrap())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 pub(crate) fn spawn_history_writer(

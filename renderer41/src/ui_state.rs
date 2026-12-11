@@ -34,11 +34,11 @@ pub struct HistoryDeletionRow {
     pub cwd: String,
 }
 
-/// History deletion results in display order. Missing rows keep their slots.
+/// History deletion results in display order, shared between redraws.
 pub struct HistoryDeletionView {
     pub ready: bool,
     pub query: String,
-    pub rows: Vec<Option<HistoryDeletionRow>>,
+    pub rows: std::sync::Arc<[HistoryDeletionRow]>,
     pub scroll: usize,
 }
 
