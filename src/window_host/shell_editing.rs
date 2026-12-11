@@ -225,6 +225,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn suspending_the_submitted_prompt_does_not_suspend_a_new_prompt() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let tab = crate::window_host::TabId(1);
+        let (mut endpoint, _pty, _reader) =
+            super::super::tests::test_pty(tab, term.inner, "exec cat");
+        adopt_shell_input(&mut endpoint);
+        assert!(shell_editing_active(&endpoint));
+        let submitted = terminal41::view::shell_prompt_document_row(&endpoint.terminal.lock());
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut endpoint.terminal.lock(),
+            b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        assert_ne!(
+            terminal41::view::shell_prompt_document_row(&endpoint.terminal.lock()),
+            submitted
+        );
+        suspend_shell_editing_at(&mut endpoint, submitted);
+        adopt_shell_input(&mut endpoint);
+        assert!(shell_editing_active(&endpoint));
+    }
+
+    #[test]
     fn suspended_prompt_and_alternate_screen_do_not_reacquire_input() {
         let mut term = TestTerm::new_80x24();
         term.inner.set_shell_prompt_token(Some("test-token"));

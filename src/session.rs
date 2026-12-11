@@ -153,6 +153,7 @@ pub(crate) struct SessionRoute {
 pub(crate) struct PresentedTerminalScene {
     pub(crate) snapshot: Arc<terminal41::TermSnapshot>,
     pub(crate) images: Arc<[terminal41::VisibleImage]>,
+    pub(crate) blink_sampled_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -282,6 +283,10 @@ pub(crate) fn spawn_session(
             },
         )
     })?;
+    let write_events = events.clone();
+    writer.notify_write_failure(move |error| {
+        write_events.send(AppEvent::Tab(id, TabMessage::PtyWriteFailed(error)));
+    });
 
     terminal.apply_settings(settings::RuntimeSettings::from(config));
     terminal.set_shell_prompt_token(pty.shell_prompt_token());

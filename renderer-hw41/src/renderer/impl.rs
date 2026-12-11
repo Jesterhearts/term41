@@ -999,6 +999,7 @@ impl Renderer {
         preedit: Option<&PreeditState>,
         command_editor: Option<&commands41::CommandLineView>,
         suspend_terminal_area: bool,
+        blink_sampled_at: Instant,
     ) {
         let mut layout = frame::frame_layout(self, font_system, tabs);
         let command_editor = visible_command_editor(command_editor, snap);
@@ -1073,6 +1074,7 @@ impl Renderer {
             command_editor,
             &layout,
             suspend_terminal_area,
+            blink_sampled_at,
         );
         self.terminal_rows = terminal_rows;
         frame::submit_render_passes(

@@ -875,7 +875,6 @@ mod tests {
         host.modals.recording_popup =
             Some(crate::window_host::RecordingPopupState::FinishingWindow {
                 confirmed: Vec::new(),
-                closing_tab: None,
                 recordings: vec![closing],
                 failed: false,
             });

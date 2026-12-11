@@ -133,13 +133,12 @@ pub(crate) fn handle_recording_popup_key(
             }
             _ => false,
         },
-        RecordingPopupState::FinishingWindow { closing_tab, .. } => match key {
+        RecordingPopupState::FinishingWindow { .. } => match key {
             Key::Named(NamedKey::Enter) => {
                 super::recording::abandon_recordings_and_close(host);
                 true
             }
             Key::Named(NamedKey::Escape) => {
-                let closing_tab = *closing_tab;
                 send(&mut host.render, RenderEvent::CancelWindowClose);
                 dismiss_recording_popup(
                     &mut host.modals,
@@ -148,12 +147,7 @@ pub(crate) fn handle_recording_popup_key(
                     &host.startup,
                     host.window.as_ref(),
                 );
-                if let Some(id) = closing_tab {
-                    host.input.closing_tabs.remove(&id);
-                    if host.input.active_tab.is_none() {
-                        super::events::activate_input_tab(host, Some(id));
-                    }
-                }
+                super::interaction::restore_recording_close_tab(host);
                 super::permissions::show_next_permission(host);
                 true
             }
@@ -198,6 +192,12 @@ fn handle_history_deletion_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
+    if host.modals.history_deletion_opening {
+        if *key == Key::Named(NamedKey::Escape) {
+            close_history_deletion(host);
+        }
+        return true;
+    }
     if !history_deletion_is_open(&host.render) {
         return false;
     }
@@ -582,12 +582,25 @@ fn resolve_clipboard_request(
     }
     let replies = {
         let mut terminal = target.terminal.lock();
+        let proxy = host.render.event_proxy.clone();
         terminal41::io::clipboard::queue_approved_clipboard_request(
             &mut terminal,
             request,
             target.terminal_thread.get().cloned(),
             process_group.map(|group| (target.foreground.clone(), group)),
+            move |outcome| {
+                if outcome == clip41::WriteOutcome::Failed {
+                    proxy.send_tab_event(tab_id, TabMessage::ClipboardWriteFailed);
+                }
+            },
         )
+    };
+    let replies = match replies {
+        Ok(replies) => replies,
+        Err(message) => {
+            show_toast(host, message);
+            return;
+        }
     };
     unpark_thread_if_started(&target.terminal_thread);
     for reply in replies {
@@ -1228,7 +1241,7 @@ pub(crate) fn finish_local_paste(
                 );
             } else {
                 settle_deferred_input((&mut host.keyboard, &mut host.mouse), tab_id, true);
-                super::suspend_shell_editing(endpoint);
+                super::shell_editing::suspend_shell_editing_at(endpoint, target.prompt);
                 reset_viewport_and_invalidate(&mut endpoint.terminal.lock());
                 unpark_thread_if_started(&endpoint.terminal_thread);
             }
@@ -1287,8 +1300,15 @@ fn replay_editor_actions(
         };
         match result {
             Ok(true) if super::shell_editing_active(&host.input.endpoints[&tab_id]) => {}
-            Ok(handled) => {
-                if !handled || actions.len() != 0 {
+            Ok(false) => {
+                show_toast(
+                    host,
+                    "Queued input canceled: a key requires native shell editing",
+                );
+                break;
+            }
+            Ok(true) => {
+                if actions.len() != 0 {
                     show_toast(
                         host,
                         "Queued editor actions canceled after leaving the editor",
@@ -1756,7 +1776,8 @@ fn handle_key_press(
     if let Some(selector) = dec_udk_selector(&key, host.keyboard.modifiers) {
         let bytes = { target.terminal.lock().user_defined_key(selector) };
         if let Some(bytes) = bytes {
-            if target.writer.write(&bytes).is_err() {
+            if let Err(error) = target.writer.write(&bytes) {
+                show_pty_input_error(host, error);
                 return;
             }
             super::handoff_shell_input(target, &bytes);
@@ -1814,7 +1835,8 @@ fn handle_key_press(
         kitty_flags,
         c1_mode,
     ) {
-        if target.writer.write(&bytes).is_err() {
+        if let Err(error) = target.writer.write(&bytes) {
+            show_pty_input_error(host, error);
             return;
         }
         super::handoff_shell_input(target, &bytes);
@@ -1879,11 +1901,12 @@ fn handle_key_press(
     );
 
     if let Some(bytes) = bytes {
-        if crate::perf_ctrl_c::record_ctrl_c_write(active_tab_id, ctrl_c_started, || {
-            target.writer.write(&bytes)
-        })
-        .is_err()
+        if let Err(error) =
+            crate::perf_ctrl_c::record_ctrl_c_write(active_tab_id, ctrl_c_started, || {
+                target.writer.write(&bytes)
+            })
         {
+            show_pty_input_error(host, error);
             return;
         }
         super::handoff_shell_input(target, &bytes);
@@ -1907,6 +1930,18 @@ fn handle_key_press(
             host.window.as_ref(),
         );
     }
+}
+
+fn show_pty_input_error(
+    host: &mut WindowHost,
+    error: std::io::Error,
+) {
+    let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+        "Terminal input was dropped: the queue is full"
+    } else {
+        "Terminal input was dropped: the writer is closed"
+    };
+    show_toast(host, message);
 }
 
 pub(crate) fn handle_key_release(
@@ -2055,23 +2090,26 @@ fn forward_recorded_repeat(
     let Some(bytes) = bytes else {
         return;
     };
-    super::handoff_shell_input(target, &bytes);
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
-    if !forwarded.deferred
+    let written = if !forwarded.deferred
         && matches!(
             forwarded.encoding,
             ForwardedKeyEncoding::Terminal {
                 release_reported: true,
                 ..
             }
-        )
-    {
+        ) {
         // Repeats of a press already sent to the terminal must use the same
         // queue as its release, including if the pending paste is canceled.
-        let _ = target.writer.write_reply(&bytes);
+        target.writer.write_reply(&bytes)
     } else {
-        let _ = target.writer.write(&bytes);
+        target.writer.write(&bytes)
+    };
+    if let Err(error) = written {
+        show_pty_input_error(host, error);
+        return;
     }
+    super::handoff_shell_input(target, &bytes);
+    reset_viewport_and_invalidate(&mut target.terminal.lock());
     notify_interaction_changed(
         &host.input,
         &mut host.render,
@@ -2538,6 +2576,74 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn history_open_survives_refresh_and_uses_composed_keyboard_text() {
+        use super::super::tests::headless_host;
+        use crate::app::AppEvent;
+        use crate::history_runtime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let history = history41::open(&path).unwrap();
+        for command in ["echo cafe", "echo caf\u{e9}"] {
+            history41::store_command(
+                &history,
+                history_runtime::store_request(
+                    command.to_owned(),
+                    dir.path().to_owned(),
+                    &config41::CommandEditorConfig::default(),
+                ),
+            )
+            .unwrap();
+        }
+        let (mut host, events) = headless_host();
+        *host.command.history_writer.borrow_mut() =
+            history_runtime::spawn_history_writer(path, || {});
+        let load = |host: &mut WindowHost| {
+            let AppEvent::Window(_, message @ WindowMessage::AllHistoryLoaded(..)) =
+                events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected a history lookup response");
+            };
+            host.handle_message(message).unwrap();
+        };
+        super::super::history_actions::open_history_deletion(&mut host);
+        super::super::history_actions::refresh_history_deletion(&mut host);
+        load(&mut host);
+        assert!(!history_deletion_is_open(&host.render));
+        load(&mut host);
+        for (key, composed) in [("c", "caf"), ("e", "\u{e9}")] {
+            assert_eq!(
+                route_local_input(
+                    &mut host,
+                    &Key::Character(key.into()),
+                    InputSource::Keyboard,
+                    Some(&composed.into()),
+                ),
+                None
+            );
+        }
+        {
+            let state = host.render.input_state.lock();
+            let view = state.history_deletion.as_ref().unwrap();
+            assert_eq!(view.query, "caf\u{e9}");
+            let [index] = view.displayed.as_slice() else {
+                panic!("expected one accented match")
+            };
+            assert_eq!(view.entries[*index].command, "echo caf\u{e9}");
+        }
+        close_history_deletion(&mut host);
+        super::super::history_actions::open_history_deletion(&mut host);
+        assert!(handle_history_deletion_key(
+            &mut host,
+            &Key::Named(NamedKey::Escape),
+            ModifiersState::empty()
+        ));
+        load(&mut host);
+        assert!(!history_deletion_is_open(&host.render));
+    }
 
     #[cfg(unix)]
     #[test]

@@ -183,6 +183,11 @@ pub(crate) fn finalize_recordings_before_close(
     confirmed: Vec<TabId>,
     tabs: Vec<TabId>,
 ) {
+    if let [id] = tabs.as_slice()
+        && host.input.closing_tabs.contains(id)
+    {
+        host.modals.recording_close_tab = Some(*id);
+    }
     for id in &tabs {
         if let Some(endpoint) = host.input.endpoints.get_mut(id)
             && endpoint.recording_start == RecordingStart::Preparing
@@ -201,9 +206,6 @@ pub(crate) fn finalize_recordings_before_close(
     }
     host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
         confirmed,
-        closing_tab: tabs
-            .into_iter()
-            .find(|id| host.input.closing_tabs.contains(id)),
         recordings,
         failed: false,
     });

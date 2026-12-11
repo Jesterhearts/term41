@@ -411,7 +411,11 @@ fn shell_history_entries(
                 };
                 let entries = match &reported {
                     Some(ShellHistoryFile::PowerShell(path)) => {
-                        shellhist41::load_powershell_history_file(path, limit)
+                        shellhist41::load_reported_shell_history(
+                            context,
+                            &options,
+                            Some((path, ShellHistorySource::PowerShell)),
+                        )
                     }
                     Some(ShellHistoryFile::Bash(path)) => shellhist41::load_reported_shell_history(
                         context,
@@ -621,7 +625,8 @@ pub(crate) fn open_clear_directory_history_confirmation(
 
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
     let generation = host.modals.invalidate_history_lookup();
-    if !queue_history_deletion_load(host, generation) {
+    host.modals.history_deletion_opening = queue_history_deletion_load(host, generation);
+    if !host.modals.history_deletion_opening {
         show_toast(host, "Could not schedule persistent history lookup");
     }
 }
@@ -648,6 +653,10 @@ fn queue_history_deletion_load(
 }
 
 pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
+    if host.modals.history_deletion_opening {
+        open_history_deletion(host);
+        return;
+    }
     let generation = host.modals.invalidate_history_lookup();
     let mut state = host.render.input_state.lock();
     let Some(view) = state.history_deletion.as_mut() else {
@@ -704,7 +713,8 @@ pub(crate) fn show_history_deletion(
         return;
     }
     drop(state);
-    if generation != host.modals.history_lookup_generation {
+    if !host.modals.history_deletion_opening || generation != host.modals.history_lookup_generation
+    {
         return;
     }
     host.modals.invalidate_history_lookup();

@@ -33,9 +33,48 @@ use crate::reset_viewport_and_invalidate;
 use crate::selection_autoscroll_direction;
 use crate::selection_copy_source;
 
+#[test]
+fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
+    use base64::Engine;
+
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(trace.reopen().unwrap()))
+        .finish();
+    let marker = "clipboard trace test";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(marker);
+    let request = format!("\x1b]52;c;{encoded}\x07");
+    tracing::subscriber::with_default(subscriber, || {
+        for (policy, expected) in [
+            (config41::PermissionPolicy::Allow, marker),
+            (config41::PermissionPolicy::Deny, "previous value"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.inner.clipboard = clip41::Clipboard::in_memory();
+            let kind = clip41::ClipboardKind::Clipboard;
+            term.inner.clipboard.set(kind, "previous value");
+            let mut config = config41::Config::default();
+            config.feature_permissions.clipboard.write = policy;
+            term.inner.apply_settings((&config).into());
+            term.process(request.as_bytes());
+            assert_eq!(term.inner.clipboard.get(kind).as_deref(), Some(expected));
+        }
+    });
+
+    let trace = std::fs::read_to_string(trace.path()).unwrap();
+    let action = format!(
+        "Clipboard {{ operation: \"write\", payload_bytes: {} }}",
+        encoded.len()
+    );
+    assert_eq!(trace.matches(&action).count(), 2);
+    assert!(!trace.contains(marker));
+    assert!(!trace.contains(&encoded));
+}
+
 pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::app::AppEvent>) {
     use std::sync::mpsc;
-    use std::time::Instant;
 
     let (app_tx, app_rx) = mpsc::channel();
     let host = WindowHost {
@@ -43,11 +82,15 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         window_occluded: false,
         startup: StartupState {
             presenter: None,
+            present_failures: 0,
             tabs: Vec::new(),
             next_redraw: None,
             release_tx: None,
             script_output: None,
-            start_time: Instant::now(),
+            #[cfg(feature = "hardware-accelerated")]
+            start_time: std::time::Instant::now(),
+            #[cfg(feature = "hardware-accelerated")]
+            app_started: std::time::Instant::now(),
         },
         input: InputRuntime {
             pending_tab_changes: 0,
@@ -86,11 +129,13 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         },
         modals: ModalRuntime {
             history_lookup_generation: 0,
+            history_deletion_opening: false,
             recording_popup: None,
             permission_modal: None,
             pending_download: None,
             confirmation: None,
             pending_close_confirmation: None,
+            recording_close_tab: None,
             queued_permission_requests: Default::default(),
             toast_deadline: None,
         },
@@ -163,6 +208,7 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     let entries = history41::all_commands(&store).unwrap();
     assert_eq!(entries.len(), 1);
     let stale = host.modals.invalidate_history_lookup();
+    host.modals.history_deletion_opening = true;
     open_command_palette(&mut host);
     host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(entries.clone())))
         .unwrap();
@@ -175,6 +221,7 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
 
     close_command_palette(&host.input, &mut host.render, &host.startup, None);
     let current = host.modals.invalidate_history_lookup();
+    host.modals.history_deletion_opening = true;
     host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(entries)))
         .unwrap();
     assert!(
@@ -315,15 +362,43 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
 
 #[cfg(unix)]
 #[test]
+fn canceling_renewed_window_confirmation_restores_the_original_closing_tab() {
+    let (mut host, _) = headless_host();
+    let original = TabId(1);
+    let newly_attached = TabId(2);
+    let term = || TestTerm::new_80x24().inner;
+    let (original_endpoint, _original_pty, _original_reader) =
+        test_pty(original, term(), "exec cat");
+    let (attached_endpoint, _attached_pty, _attached_reader) =
+        test_pty(newly_attached, term(), "exec cat");
+    host.input.endpoints.insert(original, original_endpoint);
+    host.input
+        .endpoints
+        .insert(newly_attached, attached_endpoint);
+    host.input.active_tab = Some(newly_attached);
+    host.input.closing_tabs.insert(original);
+    super::recording::finalize_recordings_before_close(&mut host, vec![original], vec![original]);
+    open_close_window_confirmation(&mut host, vec![original, newly_attached]);
+    cancel_confirmation(&mut host);
+    assert!(!host.input.closing_tabs.contains(&original));
+    super::events::select_input_tab(&mut host, original);
+    assert_eq!(host.input.active_tab, Some(original));
+    super::events::request_close_tab(&mut host, original);
+    assert!(host.input.closing_tabs.contains(&original));
+}
+
+#[cfg(unix)]
+#[test]
 fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     use std::time::Duration;
     use std::time::Instant;
 
-    let (mut host, _) = headless_host();
+    let (mut host, events) = headless_host();
     let tab = TabId(1);
     let mut term = TestTerm::new_80x24();
     term.clipboard = clip41::Clipboard::in_memory();
-    term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    term.clipboard.set(ClipboardKind::Clipboard, "paste");
+    term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
     let (endpoint, _pty, mut reader) =
         test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
     let timeout = Duration::from_secs(5);
@@ -336,7 +411,7 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
         state.cell_height = 16;
         state.tab_count = 1;
     }
-    host.mouse.pos = (12.0, 40.0);
+    host.metrics.window_size = (640, 408);
 
     let start_paste = |host: &mut WindowHost| {
         request_local_paste(
@@ -346,18 +421,31 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
             LocalPasteDestination::Terminal,
         )
     };
-    for press_before_paste in [true, false] {
+    for (step, (press_before_paste, committed)) in
+        [(true, false), (false, false), (true, true), (false, true)]
+            .into_iter()
+            .enumerate()
+    {
+        host.mouse.pos = (12.0, 40.0);
         if !press_before_paste {
             start_paste(&mut host);
         }
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         if press_before_paste {
             start_paste(&mut host);
-            handle_mouse_input(&mut host, false, MouseButton::Left, false);
         }
-        expire_local_pastes(&mut host, Instant::now() + Duration::from_secs(2));
-        if !press_before_paste {
-            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 36.0 + 8.0 * step as f64, 56.0, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        if !committed {
+            expire_local_pastes(&mut host, Instant::now() + Duration::from_secs(2));
+        }
+        loop {
+            if let crate::app::AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                events.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
         }
         host.input
             .endpoints
@@ -367,12 +455,22 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
             .write(b"|")
             .unwrap();
         let bytes = read_pty_until(&mut reader, b"|", timeout);
-        if press_before_paste {
-            assert!(bytes.starts_with(b"\x1b[<0;"));
-            assert!(bytes.ends_with(b"m|"));
-            assert_eq!(bytes.iter().filter(|&&byte| byte == 0x1b).count(), 2);
-        } else {
+        if !press_before_paste && !committed {
             assert_eq!(bytes, b"|");
+            continue;
+        }
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        let press = wire.find("\x1b[<0;").unwrap();
+        let motion = wire.find("\x1b[<32;").unwrap();
+        let release = wire.rfind("\x1b[<0;").unwrap();
+        assert!(press < motion && motion < release, "{wire:?}");
+        if committed {
+            let paste = wire.find("paste").unwrap();
+            assert!(if press_before_paste {
+                release < paste
+            } else {
+                paste < press
+            });
         }
     }
 }
@@ -1128,7 +1226,6 @@ fn canceling_recording_finalization_resumes_pending_permissions() {
     host.input.active_tab = Some(id);
     host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
         confirmed: vec![id],
-        closing_tab: None,
         recordings: Vec::new(),
         failed: false,
     });

@@ -41,7 +41,7 @@ pub(crate) use recording::settle_close_recording;
 use recording::*;
 use selection::*;
 use shell_editing::*;
-use startup::*;
+pub(crate) use startup::*;
 pub(crate) use state::*;
 pub(crate) use tab_preview::*;
 pub(crate) use window_picker::*;

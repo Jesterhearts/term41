@@ -201,7 +201,8 @@ pub fn queue_approved_clipboard_request(
     request: ClipboardRequest,
     terminal_thread: Option<std::thread::Thread>,
     foreground: Option<(pty_pipe41::PtyForeground, u32)>,
-) -> Vec<ClipboardReply> {
+    write_completed: impl FnOnce(clip41::WriteOutcome) + Send + 'static,
+) -> Result<Vec<ClipboardReply>, &'static str> {
     let mut output = crate::TerminalEffects::default();
     let permissions = &terminal.protocol.feature_permissions.clipboard;
     match request {
@@ -211,7 +212,7 @@ pub fn queue_approved_clipboard_request(
             c1_mode,
         } if permissions.read != config41::PermissionPolicy::Deny => {
             let Some((foreground, group)) = foreground else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             begin_clipboard_read(
                 &mut terminal.clipboard,
@@ -226,11 +227,16 @@ pub fn queue_approved_clipboard_request(
         ClipboardRequest::Write { kinds, text }
             if permissions.write != config41::PermissionPolicy::Deny =>
         {
-            terminal.clipboard.begin_write(kinds, text);
+            if !terminal
+                .clipboard
+                .write_text_async(kinds, text, write_completed)
+            {
+                return Err("Could not copy: clipboard worker is busy or unavailable");
+            }
         }
         _ => {}
     }
-    output.clipboard_replies
+    Ok(output.clipboard_replies)
 }
 
 /// Host-driven OSC 52 clipboard operation that needs app-level approval.

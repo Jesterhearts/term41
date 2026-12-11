@@ -346,13 +346,14 @@ pub(super) fn build_render_geometry(
     command_editor: Option<&commands41::CommandLineView>,
     layout: &FrameLayout,
     suspend_terminal_area: bool,
+    blink_sampled_at: Instant,
 ) -> RenderGeometry {
     if !suspend_terminal_area {
         renderer.terminal_layer.surface_clear_color =
             surface_clear_color(snap, renderer.bg_alpha, renderer.background.is_some());
     }
     let mut geometry = RenderGeometry::default();
-    let frame_time = Instant::now();
+    let frame_time = blink_sampled_at;
     let elapsed = frame_time.duration_since(renderer.app_started);
     let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
     renderer.cursor_blink_deadline = cursor_deadline;
@@ -983,7 +984,7 @@ pub(super) fn append_row_glyphs(
 
         let glyph_offset = layout.baseline - slot.bearing_y as f32 - glyph.y_offset;
         let Some((glyph_y, atlas_y)) = terminal_glyph_y(
-            glyph.font_index,
+            glyph.fills_cell,
             y,
             layout.cell_h,
             glyph.layout,

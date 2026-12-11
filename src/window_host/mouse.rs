@@ -201,46 +201,28 @@ pub(crate) fn handle_cursor_moved(
         }
         host.mouse.last_motion_position = Some(motion_position);
         let buttons = &host.mouse.mouse_buttons;
-        let button = [
+        let press = [
             (MouseButton::Left, buttons.left),
             (MouseButton::Middle, buttons.middle),
             (MouseButton::Right, buttons.right),
         ]
         .into_iter()
         .find_map(|(button, held)| {
-            (held
-                && host
-                    .mouse
-                    .reported_presses
-                    .get(&button)
-                    .is_some_and(|press| Some(press.tab) == host.input.active_tab))
-            .then_some(button)
-        })
-        .and_then(terminal_mouse_button)
-        .unwrap_or(TermMouseButton::None);
-        let mods = mouse_modifiers(&host.keyboard);
-        let Some(target) = active_input_target(&mut host.input) else {
+            let press = host.mouse.reported_presses.get(&button)?;
+            (held && Some(press.tab) == host.input.active_tab)
+                .then_some((terminal_mouse_button(button)?, press.deferred))
+        });
+        let (button, bypass_paste) =
+            press.map_or((TermMouseButton::None, false), |(button, deferred)| {
+                // A press delivered before a paste still owns the drag. Send
+                // its motion on the same path as the release, even if the paste
+                // fails.
+                (button, !deferred)
+            });
+        let Some(tab) = host.input.active_tab else {
             return;
         };
-        emit_host_input(
-            target,
-            HostInput::Mouse(HostMouse {
-                kind: MouseEventKind::Motion,
-                button,
-                col: pos.col,
-                row: pos.row,
-                pixel_x: pos.pixel_x,
-                pixel_y: pos.pixel_y,
-                mods,
-            }),
-            true,
-        );
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        send_reported_mouse_button(host, tab, button, MouseEventKind::Motion, pos, bypass_paste);
         return;
     }
 
@@ -963,7 +945,7 @@ fn send_reported_mouse_button(
     button: TermMouseButton,
     kind: MouseEventKind,
     pos: MouseReportPosition,
-    owed_release: bool,
+    bypass_paste: bool,
 ) -> bool {
     let mods = mouse_modifiers(&host.keyboard);
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
@@ -978,7 +960,7 @@ fn send_reported_mouse_button(
         pixel_y: pos.pixel_y,
         mods,
     });
-    let sent = if owed_release {
+    let sent = if bypass_paste {
         let mut terminal = target.terminal.lock();
         let bytes = apply_host_input(&mut terminal, input).host_bytes;
         let sent = target.writer.write_reply(&bytes).is_ok();

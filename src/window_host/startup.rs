@@ -15,6 +15,8 @@ use crate::renderer::TabContextMenu;
 use crate::renderer::grid::fit_startup_tab;
 use crate::unpark_thread_if_started;
 
+pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
+
 fn startup_tab_labels(
     input: &InputRuntime,
     render: &RenderRuntime,
@@ -84,6 +86,17 @@ pub(crate) fn present_startup_frame(
     let Some(tab_id) = displayed_tab else {
         return false;
     };
+    if host.startup.present_failures >= MAX_PRESENT_FAILURES {
+        return false;
+    }
+    if host.startup.present_failures != 0
+        && host
+            .startup
+            .next_redraw
+            .is_some_and(|retry| Instant::now() < retry)
+    {
+        return false;
+    }
     let Some(presenter) = host.startup.presenter.as_mut() else {
         return false;
     };
@@ -136,15 +149,17 @@ pub(crate) fn present_startup_frame(
         return false;
     }
     let image_sampled_at = Instant::now();
-    let (mut snap, visible_images) = if frozen {
+    let (mut snap, visible_images, blink_sampled_at) = if frozen {
         match tab.route.presented.lock().clone() {
             Some(scene) => (
                 renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snapshot),
                 scene.images.to_vec(),
+                scene.blink_sampled_at,
             ),
             None => (
                 renderer41::frame_state::initial_synchronized_snapshot(&snapshot),
                 Vec::new(),
+                image_sampled_at,
             ),
         }
     } else {
@@ -165,7 +180,7 @@ pub(crate) fn present_startup_frame(
         )
         .collect::<Vec<_>>();
         renderer41::frame_state::apply_sticky_prompt(&mut snap, sticky_prompt);
-        (snap, images)
+        (snap, images, image_sampled_at)
     };
     let (hovered_button, tab_context_menu, gutter_popup) =
         startup_interaction_snapshot(&host.render);
@@ -188,6 +203,7 @@ pub(crate) fn present_startup_frame(
     let committed = (!frozen).then(|| crate::session::PresentedTerminalScene {
         snapshot: Arc::new(snap.clone()),
         images: visible_images.clone().into(),
+        blink_sampled_at,
     });
     let delay = presenter.present(
         window,
@@ -195,7 +211,7 @@ pub(crate) fn present_startup_frame(
         snap,
         None,
         visible_images,
-        image_sampled_at,
+        blink_sampled_at,
         &tabs,
         host.metrics.new_tab_text.clone(),
         hovered_button,
@@ -210,8 +226,26 @@ pub(crate) fn present_startup_frame(
         *tab.route.presented.lock() = Some(committed);
     }
     host.startup.next_redraw = match delay {
-        Ok(deadline) => deadline,
-        Err(_) => Some(Instant::now() + Duration::from_millis(16)),
+        Ok(deadline) => {
+            host.startup.present_failures = 0;
+            deadline
+        }
+        Err(_) => {
+            host.startup.present_failures += 1;
+            match host.startup.present_failures {
+                1 => Some(Instant::now() + Duration::from_millis(50)),
+                2 => {
+                    if let Err(error) = presenter.recreate_surface(window.clone()) {
+                        tracing::warn!("Could not recreate the software surface: {error}");
+                    }
+                    Some(Instant::now() + Duration::from_millis(150))
+                }
+                _ => {
+                    tracing::warn!("Stopped retrying the software surface after repeated failures");
+                    None
+                }
+            }
+        }
     };
     success
 }

@@ -130,6 +130,8 @@ pub(crate) enum WindowMessage {
 /// Worker replies addressed to a session follow it across window moves.
 pub(crate) enum TabMessage {
     TerminalEffects(TerminalEffects),
+    PtyWriteFailed(String),
+    ClipboardWriteFailed,
     PermissionRequestsReady,
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
     RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
@@ -324,7 +326,6 @@ pub(crate) enum RecordingPopupState {
     },
     FinishingWindow {
         confirmed: Vec<TabId>,
-        closing_tab: Option<TabId>,
         recordings: Vec<crate::output_recording::ClosingRecording>,
         failed: bool,
     },
@@ -464,11 +465,15 @@ pub(crate) struct WindowHost {
 
 pub(crate) struct StartupState {
     pub(crate) presenter: Option<StartupPresenter>,
+    pub(crate) present_failures: u8,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) next_redraw: Option<Instant>,
     pub(crate) release_tx: Option<mpsc::SyncSender<Vec<Tab>>>,
     pub(crate) script_output: Option<crate::renderer::script_status::SoftwareScriptOutput>,
+    #[cfg(feature = "hardware-accelerated")]
     pub(crate) start_time: Instant,
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) app_started: Instant,
 }
 
 pub(crate) struct InputRuntime {
@@ -660,17 +665,20 @@ pub(crate) struct WindowMetrics {
 
 pub(crate) struct ModalRuntime {
     pub(crate) history_lookup_generation: u64,
+    pub(crate) history_deletion_opening: bool,
     pub(crate) recording_popup: Option<RecordingPopupState>,
     pub(crate) permission_modal: Option<PermissionModalState>,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
+    pub(crate) recording_close_tab: Option<TabId>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) toast_deadline: Option<Instant>,
 }
 
 impl ModalRuntime {
     pub(crate) fn invalidate_history_lookup(&mut self) -> u64 {
+        self.history_deletion_opening = false;
         self.history_lookup_generation = self.history_lookup_generation.wrapping_add(1);
         self.history_lookup_generation
     }
@@ -687,7 +695,10 @@ pub(crate) enum ModalInput {
 }
 
 pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
-    host.render.input_state.lock().active_modal()
+    host.render.input_state.lock().active_modal().or(host
+        .modals
+        .history_deletion_opening
+        .then_some(ModalInput::HistoryDeletion))
 }
 
 pub(crate) fn permission_key_decision(

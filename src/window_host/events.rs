@@ -2,9 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "hardware-accelerated")]
 use config41::Config;
 use config41::keybindings::Action;
+#[cfg(feature = "hardware-accelerated")]
 use font41::FontSystem;
+#[cfg(feature = "hardware-accelerated")]
 use renderer_sw41::StartupPresenter;
 use winit::dpi::PhysicalSize;
 use winit::error::OsError;
@@ -56,6 +59,7 @@ use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::compute_gutter_width;
+#[cfg(feature = "hardware-accelerated")]
 use crate::renderer::effective_bg_path;
 use crate::unpark_thread_if_started;
 
@@ -96,6 +100,16 @@ impl WindowHost {
     ) {
         match message {
             TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
+            TabMessage::PtyWriteFailed(error) => {
+                show_toast(
+                    self,
+                    format!(
+                        "Tab {}: terminal input failed; queued input may have been lost: {error}",
+                        id.0
+                    ),
+                );
+            }
+            TabMessage::ClipboardWriteFailed => show_toast(self, "Could not copy to the clipboard"),
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
             TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
             TabMessage::RecordingReady(result) => super::finish_recording_start(self, id, result),
@@ -240,7 +254,9 @@ impl WindowHost {
                 }
             }
             WindowMessage::UseSoftwareRenderer => {
-                if self.startup.presenter.is_none() {
+                if self.startup.presenter.is_none()
+                    || self.startup.present_failures >= super::MAX_PRESENT_FAILURES
+                {
                     return Err("software: cannot create a drawing surface");
                 }
                 if let Some(tx) = self.startup.release_tx.take() {
@@ -536,6 +552,7 @@ impl WindowHost {
         endpoint
     }
 
+    #[cfg(feature = "hardware-accelerated")]
     pub(crate) fn start_presenting(
         &mut self,
         window: &Arc<Window>,
@@ -552,8 +569,9 @@ impl WindowHost {
             scale_factor,
             config.gutter,
             effective_bg_path(config).map(|path| (path, config.background_opacity)),
-            self.startup.start_time,
+            self.startup.app_started,
         );
+        self.startup.present_failures = 0;
         if present_startup_frame(self, window) {
             window.request_redraw();
         }
@@ -585,6 +603,9 @@ impl WindowHost {
         }
         sync_window_visibility(self);
         update_hovered_tab_bar_button(&self.render, None);
+        if self.metrics.window_size != size.into() {
+            self.startup.present_failures = 0;
+        }
         self.metrics.window_size = size.into();
         refresh_command_editor_view(self);
         send(

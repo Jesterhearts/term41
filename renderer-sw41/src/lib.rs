@@ -11,3 +11,4 @@ pub use startup::DragPreviewImage;
 pub use startup::DragPreviewImages;
 pub use startup::StartupPresenter;
 pub use startup::drag_preview;
+pub use startup::startup_grid_dimensions;

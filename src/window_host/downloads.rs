@@ -53,6 +53,17 @@ pub(crate) enum SaveOutcome {
 }
 
 impl PendingDownload {
+    pub(super) fn blocks_permission(
+        &self,
+        request: &PermissionRequest,
+    ) -> bool {
+        self.approval.is_some()
+            || matches!(
+                request,
+                PermissionRequest::ItermDownload(_) | PermissionRequest::SaveDownloadCopy { .. }
+            )
+    }
+
     pub(crate) fn cancel_for_tab(
         &mut self,
         tab_id: TabId,
@@ -396,6 +407,40 @@ mod tests {
             }
             assert!(!approval.load(Ordering::Acquire));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_canceled_save_does_not_hold_the_next_tabs_permission_prompt() {
+        use std::sync::mpsc;
+
+        let (mut host, events) = super::super::headless_host();
+        let old = TabId(1);
+        let new = TabId(2);
+        let terminal = || terminal41::test_support::TestTerm::new_80x24().inner;
+        let (old_endpoint, _old_pty, _old_reader) =
+            super::super::tests::test_pty(old, terminal(), "exec cat");
+        let (new_endpoint, _new_pty, _new_reader) =
+            super::super::tests::test_pty(new, terminal(), "exec cat");
+        host.input.endpoints.insert(old, old_endpoint);
+        host.input.endpoints.insert(new, new_endpoint);
+        host.input.active_tab = Some(old);
+        let (resume, waiting) = mpsc::channel();
+        run_save_worker(&mut host, old, move |approval| {
+            waiting.recv().unwrap();
+            assert!(!approval.load(Ordering::Acquire));
+            Ok(SaveOutcome::Canceled)
+        });
+        super::super::events::activate_input_tab(&mut host, Some(new));
+        super::super::request_permission(
+            &mut host,
+            new,
+            PermissionRequest::OpenLink("https://example.org".to_owned()),
+        );
+        assert_eq!(host.modals.permission_modal.as_ref().unwrap().tab_id, new);
+        resume.send(()).unwrap();
+        finish_save(&mut host, receive_save_result(&events));
+        assert_eq!(host.modals.permission_modal.as_ref().unwrap().tab_id, new);
     }
 
     #[test]

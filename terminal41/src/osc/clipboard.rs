@@ -109,7 +109,9 @@ pub(super) fn apply(
         },
         ClipboardAction::Write { kinds, text } => match clipboard_permissions.write {
             PermissionPolicy::Allow => {
-                clipboard.begin_write(kinds, text);
+                if !clipboard.begin_write(kinds, text) {
+                    effects.bell = true;
+                }
             }
             PermissionPolicy::Ask => {
                 crate::effects::push_permission(

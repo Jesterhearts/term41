@@ -259,6 +259,7 @@ impl RenderHost {
         display: OwnedDisplayHandle,
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
         start_time: Instant,
+        app_started: Instant,
     ) -> Result<(), &'static str> {
         self.window = Some(window.clone());
         self.sync_input_state();
@@ -282,9 +283,9 @@ impl RenderHost {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "hardware-accelerated")] {
-                self.run_hardware_loop(window, display, startup_release_rx, start_time)
+                self.run_hardware_loop(window, display, startup_release_rx, start_time, app_started)
             } else {
-                let _ = (display, start_time);
+                let _ = (display, start_time, app_started);
                 info!("hardware acceleration disabled; using software rendering");
                 self.run_software_loop(&startup_release_rx);
                 Ok(())
@@ -299,6 +300,7 @@ impl RenderHost {
         display: OwnedDisplayHandle,
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
         start_time: Instant,
+        app_started: Instant,
     ) -> Result<(), &'static str> {
         let mut frames = 0u64;
         let mut first_frame = true;
@@ -359,7 +361,7 @@ impl RenderHost {
                         self.config.opacity,
                         self.config.gutter,
                         self.config.vsync,
-                        start_time,
+                        app_started,
                     )
                 });
                 let Some(renderer) = renderer else {
@@ -1382,6 +1384,9 @@ impl RenderHost {
             );
         }
         self.last_rendered_tab_id = Some(active_tab_id);
+        let blink_sampled_at = frozen_scene
+            .as_ref()
+            .map_or_else(Instant::now, |scene| scene.blink_sampled_at);
         renderer.render(
             acquired,
             &mut self.font_system,
@@ -1401,6 +1406,7 @@ impl RenderHost {
             overlays.preedit.as_ref(),
             command_editor.as_ref(),
             suspend_terminal_area,
+            blink_sampled_at,
         );
         if !frozen {
             let snapshot = match snap {
@@ -1410,6 +1416,7 @@ impl RenderHost {
             *route.presented.lock() = Some(crate::session::PresentedTerminalScene {
                 snapshot,
                 images: self.last_visible_images.clone().into(),
+                blink_sampled_at,
             });
         }
     }

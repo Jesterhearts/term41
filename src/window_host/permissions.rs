@@ -104,7 +104,11 @@ pub(super) fn queue_permission_request(
     }
     let modal = host.modals.permission_modal.as_ref();
     if modal.is_some()
-        || host.modals.pending_download.is_some()
+        || host
+            .modals
+            .pending_download
+            .as_ref()
+            .is_some_and(|download| download.blocks_permission(&request))
         || matches!(
             host.modals.recording_popup,
             Some(super::RecordingPopupState::FinishingWindow { .. })
@@ -205,7 +209,6 @@ pub(crate) fn settle_permission_modal(
 
 pub(crate) fn show_next_permission(host: &mut WindowHost) {
     if host.modals.permission_modal.is_none()
-        && host.modals.pending_download.is_none()
         && !matches!(
             host.modals.recording_popup,
             Some(super::RecordingPopupState::FinishingWindow { .. })
@@ -214,9 +217,17 @@ pub(crate) fn show_next_permission(host: &mut WindowHost) {
             host.modals.confirmation,
             Some(super::Confirmation::CloseWindow(_))
         )
-        && let Some((tab_id, next)) = host.modals.queued_permission_requests.pop_front()
     {
-        show_permission_modal(host, tab_id, next);
+        let queue = &mut host.modals.queued_permission_requests;
+        let index = queue.iter().position(|(_, request)| {
+            host.modals
+                .pending_download
+                .as_ref()
+                .is_none_or(|download| !download.blocks_permission(request))
+        });
+        if let Some((tab_id, next)) = index.and_then(|index| queue.remove(index)) {
+            show_permission_modal(host, tab_id, next);
+        }
     }
 }
 
@@ -244,5 +255,7 @@ pub(crate) fn discard_tab_permissions(
         .is_some_and(|modal| modal.tab_id == tab_id)
     {
         settle_permission_modal(host, PermissionDecision::Deny);
+    } else {
+        show_next_permission(host);
     }
 }

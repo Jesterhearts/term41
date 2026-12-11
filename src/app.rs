@@ -20,17 +20,18 @@ use std::time::Instant;
 
 use font41::FontSystem;
 use parking_lot::Mutex;
+use renderer_sw41::StartupPresenter;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
+use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::ControlFlow;
 use winit::event_loop::EventLoop;
 use winit::event_loop::EventLoopProxy;
+use winit::window::Window;
 use winit::window::WindowId;
 
-use crate::INITIAL_COLS;
-use crate::INITIAL_ROWS;
 use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::HistoryWriter;
 use crate::instance::Launch;
@@ -187,7 +188,19 @@ pub(crate) struct PreparedWindow {
     render_thread_handle: Arc<OnceLock<thread::Thread>>,
     tab_id: TabId,
     position: Option<PhysicalPosition<i32>>,
-    session: Option<session::Session>,
+    command: Option<Option<Vec<OsString>>>,
+}
+
+struct PendingWindow {
+    prepared: PreparedWindow,
+    window: Arc<Window>,
+    presenter: Option<StartupPresenter>,
+    requester: Option<WindowRequester>,
+    start_time: Instant,
+    size: PhysicalSize<u32>,
+    modifiers: Option<winit::event::Modifiers>,
+    deadline: Instant,
+    latest: Instant,
 }
 
 impl PreparedWindow {
@@ -205,11 +218,6 @@ impl PreparedWindow {
                 current.font_supersampling,
             );
         }
-        if let Some(session) = &self.session {
-            let mut terminal = session.tab.terminal.lock();
-            terminal.apply_settings(terminal41::settings::RuntimeSettings::from(&current));
-            terminal.set_grapheme_fonts(&self.font_system);
-        }
         self.config = current;
     }
 }
@@ -218,41 +226,24 @@ fn prepare_window(
     cwd: Option<PathBuf>,
     start: WindowStart,
     environment: Option<LaunchEnvironment>,
-    events: WindowEventSender,
-) -> io::Result<PreparedWindow> {
+) -> PreparedWindow {
     let config = config41::config();
-    let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
+    let mut font_system = tracing::debug_span!("init_font_system").in_scope(|| {
         FontSystem::new(
             config.fonts.clone(),
             config.font_size,
             config.font_supersampling,
         )
     });
+    if matches!(start, WindowStart::Session(_)) {
+        font_system.wait_for_initial_fonts(Duration::from_millis(250));
+    }
     let render_thread_handle = Arc::new(OnceLock::new());
-    let (tab_id, position, session) = match start {
+    let (tab_id, position, command) = match start {
         WindowStart::Transfer { id, position } => (id, position, None),
-        WindowStart::Session(command) => {
-            let id = session::next_tab_id();
-            let session = session::spawn_session(
-                session::SessionRequest {
-                    id,
-                    cols: INITIAL_COLS,
-                    rows: INITIAL_ROWS,
-                    scrollback_lines: config.scrollback_lines,
-                    cwd: cwd.clone(),
-                    command,
-                    environment: environment.clone(),
-                    window_sync_epoch: 0,
-                },
-                &config,
-                &font_system,
-                render_thread_handle.clone(),
-                events,
-            )?;
-            (id, None, Some(session))
-        }
+        WindowStart::Session(command) => (session::next_tab_id(), None, Some(command)),
     };
-    Ok(PreparedWindow {
+    PreparedWindow {
         cwd,
         environment,
         config,
@@ -260,14 +251,11 @@ fn prepare_window(
         render_thread_handle,
         tab_id,
         position,
-        session,
-    })
+        command,
+    }
 }
 
-fn prepare_forwarded_window(
-    launch: Launch,
-    events: WindowEventSender,
-) -> io::Result<Box<PreparedWindow>> {
+fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
     let cwd = launch.cwd.map(PathBuf::from);
     #[cfg(windows)]
     let cwd = cwd.or_else(|| {
@@ -283,22 +271,134 @@ fn prepare_forwarded_window(
         cwd,
         WindowStart::Session(launch.command),
         Some(launch.environment.into()),
-        events,
     )
-    .map(Box::new)
 }
 
-fn prepared_window_reply(
-    prepared: Result<Box<PreparedWindow>, LaunchReply>,
-    open: impl FnOnce(PreparedWindow) -> Result<WindowAddress, Box<dyn std::error::Error>>,
-) -> LaunchReply {
-    match prepared {
-        Ok(prepared) => match open(*prepared) {
-            Ok(_) => LaunchReply::Opened,
-            Err(error) => LaunchReply::PossiblyStarted(error.to_string()),
-        },
-        Err(reply) => reply,
+const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
+
+fn create_pending_window(
+    event_loop: &ActiveEventLoop,
+    mut prepared: PreparedWindow,
+    requester: Option<WindowRequester>,
+    start_time: Instant,
+    app_started: Instant,
+) -> Result<PendingWindow, LaunchReply> {
+    prepared.reconcile_config(config41::config());
+    let config = &prepared.config;
+    let fonts = &prepared.font_system;
+    let window = create_window(
+        event_loop,
+        fonts.cell_width,
+        fonts.cell_height,
+        config.opacity,
+        config.gutter,
+    )
+    .map_err(|error| LaunchReply::Failed(error.to_string()))?;
+    let size = window.inner_size();
+    let scale = config
+        .dpi_scale
+        .map_or_else(|| window.scale_factor(), f64::from);
+    let mut presenter = StartupPresenter::new(
+        window.clone(),
+        fonts.fork(),
+        scale,
+        config.gutter,
+        crate::renderer::effective_bg_path(config).map(|path| (path, config.background_opacity)),
+        app_started,
+    );
+    let ready = match &mut presenter {
+        None => Err("software: cannot create a drawing surface".into()),
+        Some(presenter) if prepared.command.is_some() => presenter
+            .present_initial_surface(&window)
+            .map_err(|error| format!("software: cannot present the initial surface: {error}")),
+        Some(_) => Ok(()),
+    };
+    check_launch_surface(ready, cfg!(feature = "hardware-accelerated"), false)?;
+    let now = Instant::now();
+    // Wayland can send the tiled size after the first buffer is mapped.
+    // Give that configure a chance to arrive before the child reads its PTY.
+    Ok(PendingWindow {
+        prepared,
+        window,
+        presenter,
+        requester,
+        start_time,
+        size,
+        modifiers: None,
+        deadline: now + CONFIGURE_SETTLE_TIME,
+        latest: now + Duration::from_millis(250),
+    })
+}
+
+fn check_launch_surface(
+    software_result: Result<(), String>,
+    hardware_available: bool,
+    child_started: bool,
+) -> Result<(), LaunchReply> {
+    if hardware_available {
+        return Ok(());
     }
+    software_result.map_err(|error| {
+        if child_started {
+            LaunchReply::PossiblyStarted(error)
+        } else {
+            LaunchReply::Failed(error)
+        }
+    })
+}
+
+fn spawn_prepared_session(
+    prepared: &mut PreparedWindow,
+    (cols, rows): (u32, u32),
+    events: WindowEventSender,
+) -> io::Result<Option<session::Session>> {
+    let config = &prepared.config;
+    prepared
+        .command
+        .take()
+        .map(|command| {
+            session::spawn_session(
+                session::SessionRequest {
+                    id: prepared.tab_id,
+                    cols,
+                    rows,
+                    scrollback_lines: config.scrollback_lines,
+                    cwd: prepared.cwd.clone(),
+                    command,
+                    environment: prepared.environment.clone(),
+                    window_sync_epoch: 0,
+                },
+                config,
+                &prepared.font_system,
+                prepared.render_thread_handle.clone(),
+                events,
+            )
+        })
+        .transpose()
+}
+
+fn pty_launch_error(error: io::Error) -> LaunchReply {
+    if error
+        .get_ref()
+        .is_some_and(|error| error.is::<pty_pipe41::ChildStartedError>())
+    {
+        LaunchReply::PossiblyStarted(error.to_string())
+    } else {
+        LaunchReply::Failed(error.to_string())
+    }
+}
+
+fn wait_for_child_cleanup(
+    deadline: &mut Option<Instant>,
+    finishing_windows: bool,
+    children_pending: bool,
+    now: Instant,
+) -> bool {
+    if !finishing_windows || !children_pending {
+        *deadline = None;
+        return false;
+    }
+    now < *deadline.get_or_insert(now + Duration::from_secs(2))
 }
 
 struct PendingMove {
@@ -311,6 +411,7 @@ struct PendingMove {
 
 struct AppHost {
     pending_local_windows: usize,
+    configuring_windows: HashMap<WindowId, PendingWindow>,
     server: Option<Server>,
     proxy: WindowEventSender,
     windows: HashMap<WindowId, WindowHost>,
@@ -328,6 +429,7 @@ struct AppHost {
     recording_warnings: VecDeque<String>,
     recording_shutdown_deadline: Option<Instant>,
     download_shutdown_deadline: Option<Instant>,
+    child_shutdown_deadline: Option<Instant>,
     initial_launch: Option<Launch>,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -344,17 +446,13 @@ pub(crate) fn run(
         .map_err(io::Error::other)?;
     let proxy = event_loop.create_proxy();
     let launch_proxy = proxy.clone();
-    let (_master, server) = master
-        .and_then(|elected| {
-            elected.listen_or_release(move |id, launch| {
-                launch_proxy
-                    .send_event(AppEvent::Launch(id, launch))
-                    .is_ok()
-            })
+    let server = master.and_then(|elected| {
+        elected.listen_or_release(move |id, launch| {
+            launch_proxy
+                .send_event(AppEvent::Launch(id, launch))
+                .is_ok()
         })
-        .map_or((None, None), |(master, server)| {
-            (Some(master), Some(server))
-        });
+    });
     crate::install_log_toast_forwarder(proxy.clone());
     let config_proxy = proxy.clone();
     config41::init_config(move || {
@@ -380,6 +478,7 @@ impl AppHost {
     ) -> Self {
         Self {
             pending_local_windows: 0,
+            configuring_windows: HashMap::new(),
             server,
             proxy,
             windows: HashMap::new(),
@@ -397,6 +496,7 @@ impl AppHost {
             recording_warnings: VecDeque::new(),
             recording_shutdown_deadline: None,
             download_shutdown_deadline: None,
+            child_shutdown_deadline: None,
             initial_launch,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
@@ -422,19 +522,46 @@ impl AppHost {
         environment: Option<LaunchEnvironment>,
         start_time: Instant,
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
-        let prepared = prepare_window(cwd, start, environment, self.proxy.clone())?;
-        self.open_prepared_window(event_loop, prepared, start_time)
+        let prepared = prepare_window(cwd, start, environment);
+        create_pending_window(event_loop, prepared, None, start_time, self.start_time)
+            .and_then(|pending| self.open_prepared_window(event_loop, pending))
+            .map_err(|reply| match reply {
+                LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) => {
+                    io::Error::other(error).into()
+                }
+                _ => unreachable!("opening a window only returns failure replies as errors"),
+            })
     }
 
     fn open_prepared_window(
         &mut self,
         event_loop: &ActiveEventLoop,
-        mut prepared: PreparedWindow,
-        start_time: Instant,
-    ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
-        // Preparation can outlive a reload. Reconcile before releasing any
-        // child output to the parser or starting scripts.
+        pending: PendingWindow,
+    ) -> Result<WindowAddress, LaunchReply> {
+        let PendingWindow {
+            mut prepared,
+            window,
+            mut presenter,
+            size,
+            modifiers,
+            start_time,
+            ..
+        } = pending;
         prepared.reconcile_config(config41::config());
+        let initial_size = prepared.command.is_some().then(|| size.into());
+        let scale = prepared
+            .config
+            .dpi_scale
+            .map_or_else(|| window.scale_factor(), f64::from);
+        prepared.font_system.set_scale_factor(scale as f32);
+        prepared.font_system.sync_loaded_fonts();
+        let grid = renderer_sw41::startup_grid_dimensions(
+            &prepared.font_system,
+            prepared.config.gutter,
+            size,
+        );
+        let session = spawn_prepared_session(&mut prepared, grid, self.proxy.clone())
+            .map_err(pty_launch_error)?;
         let PreparedWindow {
             cwd,
             environment,
@@ -443,18 +570,12 @@ impl AppHost {
             render_thread_handle,
             tab_id,
             position,
-            session,
+            ..
         } = prepared;
-        let cell_width = font_system.cell_width;
-        let cell_height = font_system.cell_height;
-        let window = create_window(
-            event_loop,
-            cell_width,
-            cell_height,
-            config.opacity,
-            config.gutter,
-        )?;
-        let initial_size = session.is_some().then(|| window.inner_size().into());
+        let (cell_width, cell_height) = (font_system.cell_width, font_system.cell_height);
+        if let Some(presenter) = &mut presenter {
+            presenter.set_layout(font_system.fork(), config.gutter);
+        }
         if let Some(position) = position {
             window.set_outer_position(position);
         }
@@ -504,12 +625,16 @@ impl AppHost {
             window: Some(window.clone()),
             window_occluded: false,
             startup: StartupState {
-                presenter: None,
+                presenter,
+                present_failures: 0,
                 tabs,
                 next_redraw: None,
                 release_tx: Some(startup_release_tx),
                 script_output: None,
+                #[cfg(feature = "hardware-accelerated")]
                 start_time,
+                #[cfg(feature = "hardware-accelerated")]
+                app_started: self.start_time,
             },
             input: InputRuntime {
                 pending_tab_changes: 0,
@@ -553,20 +678,39 @@ impl AppHost {
             },
             modals: ModalRuntime {
                 history_lookup_generation: 0,
+                history_deletion_opening: false,
                 recording_popup: None,
                 permission_modal: None,
                 pending_download: None,
                 confirmation: None,
                 pending_close_confirmation: None,
+                recording_close_tab: None,
                 queued_permission_requests: VecDeque::new(),
                 toast_deadline: None,
             },
         };
         if let Some(start_terminal) = start_terminal {
-            start_terminal()?;
+            start_terminal().map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         }
-        host.start_presenting(&window, font_system.fork(), &config);
+        if crate::window_host::present_startup_frame(&mut host, &window) {
+            window.request_redraw();
+        }
+        check_launch_surface(
+            (host.startup.present_failures == 0)
+                .then_some(())
+                .ok_or_else(|| "software: could not present the first frame".into()),
+            cfg!(feature = "hardware-accelerated"),
+            active_tab.is_some(),
+        )?;
+        let focused = window.has_focus();
+        if focused {
+            host.handle_window_event(WindowEvent::Focused(true), false);
+        }
+        if let Some(modifiers) = modifiers {
+            host.handle_window_event(WindowEvent::ModifiersChanged(modifiers), false);
+        }
         let display = event_loop.owned_display_handle();
+        let app_started = self.start_time;
         thread::Builder::new()
             .name("renderer".into())
             .spawn(move || {
@@ -591,20 +735,59 @@ impl AppHost {
                         tab_id,
                         cwd,
                     );
-                    renderer.run(window, display, startup_release_rx, start_time)
+                    renderer.run(window, display, startup_release_rx, start_time, app_started)
                 }))
                 .unwrap_or(Err("render thread panicked"));
                 proxy.send_event(WindowMessage::RenderStopped(result));
-            })?;
+            })
+            .map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
+        if focused {
+            self.last_focused = Some(id);
+        }
         Ok(address)
+    }
+
+    fn begin_window_launch(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        prepared: PreparedWindow,
+        requester: Option<WindowRequester>,
+        start_time: Instant,
+    ) {
+        match create_pending_window(
+            event_loop,
+            prepared,
+            requester.clone(),
+            start_time,
+            self.start_time,
+        ) {
+            Ok(pending) => {
+                self.configuring_windows
+                    .insert(pending.window.id(), pending);
+            }
+            Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
+        }
+    }
+
+    fn finish_window_launch(
+        &mut self,
+        requester: Option<&WindowRequester>,
+        reply: LaunchReply,
+    ) {
+        if let Some(requester) = requester {
+            self.reply_to_window_request(requester, reply);
+        } else if let LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) = reply {
+            error!("failed to open initial window: {error}");
+            self.exit_status = ExitCode::FAILURE;
+        }
     }
 
     fn prepare_window_async(
         &mut self,
         requester: WindowRequester,
-        prepare: impl FnOnce(WindowEventSender) -> io::Result<Box<PreparedWindow>> + Send + 'static,
+        prepare: impl FnOnce() -> io::Result<PreparedWindow> + Send + 'static,
     ) {
         let events = self.proxy.clone();
         let worker_requester = requester.clone();
@@ -612,20 +795,11 @@ impl AppHost {
         let spawned = thread::Builder::new()
             .name("window-prepare".into())
             .spawn(move || {
-                let prepared = match catch_unwind(AssertUnwindSafe(|| prepare(events.clone()))) {
-                    Ok(result) => result.map_err(|error| {
-                        if error
-                            .get_ref()
-                            .is_some_and(|error| error.is::<pty_pipe41::ChildStartedError>())
-                        {
-                            LaunchReply::PossiblyStarted(error.to_string())
-                        } else {
-                            LaunchReply::Failed(error.to_string())
-                        }
-                    }),
-                    Err(_) => Err(LaunchReply::PossiblyStarted(
-                        "window preparation failed".into(),
-                    )),
+                let prepared = match catch_unwind(AssertUnwindSafe(prepare)) {
+                    Ok(result) => result
+                        .map(Box::new)
+                        .map_err(|error| LaunchReply::Failed(error.to_string())),
+                    Err(_) => Err(LaunchReply::Failed("window preparation failed".into())),
                 };
                 events.send(AppEvent::LaunchPrepared(
                     worker_requester,
@@ -747,17 +921,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
             self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
         }
-        if let Some(launch) = self.initial_launch.take()
-            && let Err(error) = self.open_window(
-                event_loop,
+        if let Some(launch) = self.initial_launch.take() {
+            let prepared = prepare_window(
                 launch.cwd.map(PathBuf::from),
                 WindowStart::Session(launch.command),
                 None,
-                self.start_time,
-            )
-        {
-            error!("failed to open initial window: {error}");
-            self.exit_status = ExitCode::FAILURE;
+            );
+            self.begin_window_launch(event_loop, prepared, None, self.start_time);
         }
     }
 
@@ -767,6 +937,26 @@ impl ApplicationHandler<AppEvent> for AppHost {
         id: WindowId,
         event: WindowEvent,
     ) {
+        if let Some(pending) = self.configuring_windows.get_mut(&id) {
+            match event {
+                WindowEvent::ModifiersChanged(modifiers) => pending.modifiers = Some(modifiers),
+                WindowEvent::Resized(size)
+                    if size.width > 0 && size.height > 0 && size != pending.size =>
+                {
+                    pending.size = size;
+                    pending.deadline = (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
+                }
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                    let pending = self.configuring_windows.remove(&id).unwrap();
+                    self.finish_window_launch(
+                        pending.requester.as_ref(),
+                        LaunchReply::Failed("Window closed before the command started".into()),
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
         #[cfg(target_os = "linux")]
         self.dispatch_wayland_tab_drag();
         #[cfg(target_os = "linux")]
@@ -839,18 +1029,20 @@ impl ApplicationHandler<AppEvent> for AppHost {
     ) {
         match event {
             AppEvent::Launch(id, launch) => {
-                self.prepare_window_async(WindowRequester::Broker(id), move |events| {
-                    prepare_forwarded_window(launch, events)
+                self.prepare_window_async(WindowRequester::Broker(id), move || {
+                    Ok(prepare_forwarded_window(launch))
                 });
             }
             AppEvent::LaunchPrepared(requester, start_time, prepared) => {
                 if matches!(requester, WindowRequester::Local(_)) {
                     self.pending_local_windows -= 1;
                 }
-                let reply = prepared_window_reply(prepared, |prepared| {
-                    self.open_prepared_window(event_loop, prepared, start_time)
-                });
-                self.reply_to_window_request(&requester, reply);
+                match prepared {
+                    Ok(prepared) => {
+                        self.begin_window_launch(event_loop, *prepared, Some(requester), start_time)
+                    }
+                    Err(reply) => self.reply_to_window_request(&requester, reply),
+                }
             }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
                 self.renderer_stopped(address, result);
@@ -867,15 +1059,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 match message {
                     WindowMessage::OpenWindow(launch) => {
                         let proxy = host.render.event_proxy.clone();
-                        self.prepare_window_async(WindowRequester::Local(proxy), move |events| {
+                        self.prepare_window_async(WindowRequester::Local(proxy), move || {
                             let launch = launch.prepare()?;
-                            prepare_window(
+                            Ok(prepare_window(
                                 launch.cwd,
                                 WindowStart::Session(None),
                                 launch.environment,
-                                events,
-                            )
-                            .map(Box::new)
+                            ))
                         });
                     }
                     WindowMessage::MoveTab(tab, destination) => {
@@ -959,10 +1149,24 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(keyboard) = &mut self.wayland_lock_keys {
             keyboard.dispatch();
         }
+        let now = Instant::now();
+        let ready: Vec<_> = self
+            .configuring_windows
+            .iter()
+            .filter_map(|(&id, pending)| (pending.deadline <= now).then_some(id))
+            .collect();
+        for id in ready {
+            let pending = self.configuring_windows.remove(&id).unwrap();
+            let requester = pending.requester.clone();
+            let reply = self
+                .open_prepared_window(event_loop, pending)
+                .map_or_else(|reply| reply, |_| LaunchReply::Opened);
+            self.finish_window_launch(requester.as_ref(), reply);
+        }
         let finishing_windows = self.initial_launch.is_none()
             && self.running_renderers.is_empty()
+            && self.configuring_windows.is_empty()
             && self.pending_local_windows == 0;
-        let now = Instant::now();
         let recording_pending = if finishing_windows
             && crate::output_recording::recordings_in_progress()
         {
@@ -985,11 +1189,16 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 &mut self.download_shutdown_deadline,
                 now,
             );
-        let cleanup_pending = pty_pipe41::child_cleanup_pending()
-            || crate::scripting::script_cleanup_pending()
-            || recording_pending
-            || download_pending
-            || clipboard_pending;
+        let children_pending =
+            pty_pipe41::child_cleanup_pending() || crate::scripting::script_cleanup_pending();
+        let child_cleanup_pending = wait_for_child_cleanup(
+            &mut self.child_shutdown_deadline,
+            finishing_windows,
+            children_pending,
+            now,
+        );
+        let cleanup_pending =
+            child_cleanup_pending || recording_pending || download_pending || clipboard_pending;
         if finishing_windows
             && !cleanup_pending
             && self.server.as_ref().is_none_or(Server::close_if_idle)
@@ -1000,12 +1209,23 @@ impl ApplicationHandler<AppEvent> for AppHost {
             if self.download_shutdown_deadline.is_some() {
                 warn!("Closing with an unfinished file save");
             }
+            if children_pending {
+                warn!("Closing before all child processes could be reaped");
+            }
             clip41::shutdown_platform_workers();
             event_loop.exit();
             return;
         }
         let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
-        let deadline = deadline.into_iter().chain(self.show_pending_toast()).min();
+        let deadline = deadline
+            .into_iter()
+            .chain(self.show_pending_toast())
+            .chain(
+                self.configuring_windows
+                    .values()
+                    .map(|pending| pending.deadline),
+            )
+            .min();
         let deadline = deadline
             .into_iter()
             .chain(
@@ -1030,52 +1250,70 @@ impl ApplicationHandler<AppEvent> for AppHost {
 mod tests {
     use super::*;
 
+    #[test]
+    fn software_surface_failure_reports_whether_the_child_started() {
+        let fail = || Err("injected presenter failure".to_owned());
+        assert!(
+            matches!(check_launch_surface(fail(), false, false), Err(LaunchReply::Failed(message)) if message.contains("presenter"))
+        );
+        assert!(
+            matches!(check_launch_surface(fail(), false, true), Err(LaunchReply::PossiblyStarted(message)) if message.contains("presenter"))
+        );
+        assert!(check_launch_surface(fail(), true, false).is_ok());
+    }
+
+    #[test]
+    fn unfinished_child_cleanup_cannot_extend_the_shutdown_deadline() {
+        let mut deadline = None;
+        let now = Instant::now();
+        assert!(wait_for_child_cleanup(&mut deadline, true, true, now));
+        assert!(wait_for_child_cleanup(
+            &mut deadline,
+            true,
+            true,
+            now + Duration::from_secs(1)
+        ));
+        assert!(!wait_for_child_cleanup(
+            &mut deadline,
+            true,
+            true,
+            now + Duration::from_secs(2)
+        ));
+        assert!(!wait_for_child_cleanup(
+            &mut deadline,
+            false,
+            true,
+            now + Duration::from_secs(3)
+        ));
+        assert!(deadline.is_none());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_failed_window_reports_that_its_command_may_have_run() {
+    fn preparing_a_forwarded_window_does_not_start_its_command() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("started");
-        let (send, _received) = mpsc::channel();
-        let prepared = prepare_forwarded_window(
-            Launch {
-                cwd: Some(dir.path().as_os_str().to_owned()),
-                command: Some(vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    "printf started > started".into(),
-                ]),
-                environment: Vec::new(),
-            },
-            WindowEventSender::Headless(send),
-        )
-        .unwrap();
-        let reply = prepared_window_reply(Ok(prepared), |_prepared| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while std::fs::read(&marker).ok().as_deref() != Some(b"started") {
-                assert!(
-                    Instant::now() < deadline,
-                    "command did not write its marker"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(io::Error::other("injected native window failure").into())
+        let prepared = prepare_forwarded_window(Launch {
+            cwd: Some(dir.path().as_os_str().to_owned()),
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf started > started".into(),
+            ]),
+            environment: Vec::new(),
         });
-        assert!(
-            matches!(reply, LaunchReply::PossiblyStarted(error) if error.contains("native window failure"))
-        );
+        assert!(prepared.command.flatten().is_some());
+        assert!(!marker.exists());
     }
 
     #[cfg(unix)]
     #[test]
     fn prepared_sessions_apply_current_permissions_before_processing_output() {
-        let (send, _received) = mpsc::channel();
         let mut prepared = prepare_window(
             None,
             WindowStart::Session(Some(vec!["/bin/cat".into()])),
             None,
-            WindowEventSender::Headless(send),
-        )
-        .unwrap();
+        );
         let mut permitted = config41::Config::default();
         permitted.feature_permissions.macros = config41::ProgramAllowlist::AllowAll;
         permitted.script_permissions.insert(
@@ -1086,11 +1324,22 @@ mod tests {
             },
         );
         prepared.reconcile_config(permitted);
-        let terminal = prepared.session.as_ref().unwrap().tab.terminal.clone();
-        assert!(terminal.lock().macro_feature_enabled());
+        assert_eq!(
+            prepared.config.feature_permissions.macros,
+            config41::ProgramAllowlist::AllowAll
+        );
+        let (send, _events) = mpsc::channel();
+        let session =
+            spawn_prepared_session(&mut prepared, (80, 24), WindowEventSender::Headless(send))
+                .unwrap()
+                .unwrap();
+        assert!(session.tab.terminal.lock().macro_feature_enabled());
 
         prepared.reconcile_config(config41::Config::default());
-        assert!(!terminal.lock().macro_feature_enabled());
+        assert_eq!(
+            prepared.config.feature_permissions.macros,
+            config41::ProgramAllowlist::DenyAll
+        );
         assert!(prepared.config.script_permissions.is_empty());
     }
 

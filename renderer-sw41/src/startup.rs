@@ -237,22 +237,35 @@ impl StartupPresenter {
         &self.font_system
     }
 
+    pub fn recreate_surface(
+        &mut self,
+        window: Arc<Window>,
+    ) -> Result<(), softbuffer::SoftBufferError> {
+        self.surface = Surface::new(&self._context, window)?;
+        Ok(())
+    }
+
+    /// Map the window so the compositor can configure it before a child starts.
+    pub fn present_initial_surface(
+        &mut self,
+        window: &Window,
+    ) -> Result<(), softbuffer::SoftBufferError> {
+        let size = window.inner_size();
+        let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+        let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+        self.surface.resize(width, height)?;
+        let mut buffer = self.surface.buffer_mut()?;
+        buffer.fill(0);
+        window.pre_present_notify();
+        buffer.present()
+    }
+
     /// Grid size after reserving space for the gutter and the tab bar.
     pub fn grid_dimensions(
         &self,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> (u32, u32) {
-        let fonts = &self.font_system;
-        let gutter = if self.gutter_enabled {
-            compute_gutter_width(fonts.cell_width)
-        } else {
-            0
-        };
-        fonts.grid_dimensions(
-            size.width.saturating_sub(gutter),
-            size.height
-                .saturating_sub(renderer41::layout::tab_bar_height(fonts.cell_height)),
-        )
+        startup_grid_dimensions(&self.font_system, self.gutter_enabled, size)
     }
 
     pub fn set_layout(
@@ -311,7 +324,7 @@ impl StartupPresenter {
         snap: TermSnapshot,
         sticky_prompt_row: Option<RowSnapshot>,
         visible_images: Vec<VisibleImage>,
-        image_sampled_at: Instant,
+        sampled_at: Instant,
         tabs: &[TabBarEntry<'_>],
         new_tab_text: SmolStr,
         hovered_button: Option<TabBarHover>,
@@ -350,6 +363,7 @@ impl StartupPresenter {
             sticky_prompt_row,
             visible_images,
             self.app_started,
+            sampled_at,
         );
         let snap = &frame.snap;
         let terminal_deadline = prepared
@@ -360,7 +374,7 @@ impl StartupPresenter {
                     &frame,
                     self.app_started,
                     prepared.frame_time,
-                    image_sampled_at,
+                    sampled_at,
                 )
             });
         if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
@@ -572,7 +586,7 @@ impl StartupPresenter {
                     continue;
                 };
                 let Some(y) = terminal_glyph_y(
-                    glyph.font_index,
+                    glyph.fills_cell,
                     row_top,
                     layout.cell_h,
                     glyph.layout,
@@ -772,6 +786,23 @@ impl StartupPresenter {
     }
 }
 
+pub fn startup_grid_dimensions(
+    fonts: &FontSystem,
+    gutter_enabled: bool,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> (u32, u32) {
+    let gutter = if gutter_enabled {
+        compute_gutter_width(fonts.cell_width)
+    } else {
+        0
+    };
+    fonts.grid_dimensions(
+        size.width.saturating_sub(gutter),
+        size.height
+            .saturating_sub(renderer41::layout::tab_bar_height(fonts.cell_height)),
+    )
+}
+
 impl TerminalFrameCache {
     fn prepare_frame(
         &mut self,
@@ -780,8 +811,8 @@ impl TerminalFrameCache {
         sticky_prompt_row: Option<RowSnapshot>,
         mut images: Vec<VisibleImage>,
         started: Instant,
+        sampled_at: Instant,
     ) -> (StartupFrame, bool, Option<PresentedTerminal>) {
-        let now = Instant::now();
         let suspended = self
             .presented
             .as_ref()
@@ -818,9 +849,9 @@ impl TerminalFrameCache {
                 snap: snap.clone(),
                 images: images.clone(),
                 block_y_offset_rows,
-                frame_time: now,
+                frame_time: sampled_at,
             };
-            (now, block_y_offset_rows, Some(prepared))
+            (sampled_at, block_y_offset_rows, Some(prepared))
         };
         snap.rows.clone_from(&self.rows);
         let frame = build_startup_frame(
@@ -1928,8 +1959,8 @@ fn rect_i32(
     PixelRect {
         x: x.round() as i32,
         y: y.round() as i32,
-        w: w.round() as i32,
-        h: h.round() as i32,
+        w: ((x + w).round() - x.round()) as i32,
+        h: ((y + h).round() - y.round()) as i32,
     }
 }
 
@@ -2667,13 +2698,34 @@ mod tests {
     }
 
     #[test]
+    fn a_fractional_find_bar_does_not_overpaint_the_status_border() {
+        let mut pixels = [0; 50];
+        let status_border = 0x11_22_33;
+        pixels[33] = status_border;
+        let row_height = 50.0 / 3.0;
+        paint_card_spans(
+            &mut pixels,
+            1,
+            50,
+            vec![CardPaint {
+                rect: (0.0, row_height, 1.0, row_height),
+                color: Srgb::new(21, 45, 67),
+                alpha: 255,
+            }],
+        );
+        assert_ne!(pixels[32], 0);
+        assert_eq!(pixels[33], status_border);
+    }
+
+    #[test]
     fn status_line_cache_padding_does_not_move_prompt_to_top() {
         let mut cache = TerminalFrameCache::default();
         let mut snap = test_snapshot(10, 4, &[0, 4]);
         snap.total_rows = 5;
         snap.status_line_row = Some(4);
         snap.cursor = Some((0, 0));
-        let (frame, _, _) = cache.prepare_frame(TabId(1), snap, None, Vec::new(), Instant::now());
+        let now = Instant::now();
+        let (frame, _, _) = cache.prepare_frame(TabId(1), snap, None, Vec::new(), now, now);
 
         assert_eq!(frame.snap.rows.len(), 5);
         assert_eq!(frame.block_y_offset_rows, 3);
@@ -2718,6 +2770,7 @@ mod tests {
             Some(sticky.clone()),
             vec![image],
             started,
+            started,
         );
         assert!(!suspended);
         assert_eq!(first.snap.rows[0].cells[0], "P");
@@ -2736,8 +2789,14 @@ mod tests {
         sticky.cells[0] = SmolStr::new_inline("Q");
         cache.rows.clear();
         cache.row_generations.clear();
-        let (frozen, suspended, prepared) =
-            cache.prepare_frame(tab, snap.clone(), Some(sticky.clone()), Vec::new(), started);
+        let (frozen, suspended, prepared) = cache.prepare_frame(
+            tab,
+            snap.clone(),
+            Some(sticky.clone()),
+            Vec::new(),
+            started,
+            started + TEXT_BLINK_HALF_PERIOD,
+        );
         assert!(suspended);
         assert!(!frozen.snap.screen_reverse);
         assert_eq!(frozen.snap.rows[0].cells[0], "P");
@@ -2745,17 +2804,25 @@ mod tests {
         assert_eq!(frozen.snap.rows[2].cells[0], "S");
         assert_eq!(frozen.snap.cursor, Some((1, 0)));
         assert_eq!(frozen.visible_images[0].id, 7);
+        assert_eq!(frozen.blink_off, first.blink_off);
         cache.commit_present(suspended, prepared);
 
         snap.synchronized_update_active = false;
-        let (resumed, suspended, _) =
-            cache.prepare_frame(tab, snap, Some(sticky), Vec::new(), started);
+        let (resumed, suspended, _) = cache.prepare_frame(
+            tab,
+            snap,
+            Some(sticky),
+            Vec::new(),
+            started,
+            started + TEXT_BLINK_HALF_PERIOD,
+        );
         assert!(!suspended);
         assert!(resumed.snap.screen_reverse);
         assert_eq!(resumed.snap.rows[0].cells[0], "Q");
         assert_eq!(resumed.snap.rows[1].cells[0], "B");
         assert_eq!(resumed.snap.cursor, Some((1, 1)));
         assert!(resumed.visible_images.is_empty());
+        assert_ne!(resumed.blink_off, first.blink_off);
     }
 
     #[test]

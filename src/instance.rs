@@ -273,9 +273,10 @@ impl Master {
     pub(crate) fn listen_or_release(
         self,
         notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
-    ) -> Option<(Self, Server)> {
-        match self.listen(notify) {
-            Ok(server) => Some((self, server)),
+    ) -> Option<Server> {
+        let endpoint_path = self.endpoint_path.clone();
+        match listen_at(&endpoint_path, notify, move || drop(self)) {
+            Ok(server) => Some(server),
             Err(error) => {
                 warn!("Could not publish launch listener; opening locally: {error}");
                 None
@@ -283,53 +284,63 @@ impl Master {
         }
     }
 
-    pub(crate) fn listen(
+    #[cfg(test)]
+    fn listen(
         &self,
         notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
     ) -> io::Result<Server> {
-        let mut listener = mio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-        let poll = mio::Poll::new()?;
-        poll.registry()
-            .register(&mut listener, mio::Token(0), mio::Interest::READABLE)?;
-        let shutdown = mio::Waker::new(poll.registry(), mio::Token(1))?;
-        let addr = listener.local_addr()?;
-        // Each side proves it read the private endpoint file. An old port
-        // can be reused by an unrelated process after a master crashes.
-        let mut endpoint = [0; 2 + 2 * TOKEN_BYTES];
-        endpoint[..2].copy_from_slice(&addr.port().to_be_bytes());
-        getrandom::fill(&mut endpoint[2..]).map_err(|error| io::Error::other(error.to_string()))?;
-        let client_token = endpoint[2..2 + TOKEN_BYTES].try_into().unwrap();
-        let server_token = endpoint[2 + TOKEN_BYTES..].try_into().unwrap();
-        let admission = Arc::new(Mutex::new(Admission::default()));
-        let worker_admission = admission.clone();
-        let worker = thread::Builder::new()
-            .name("instance-listener".into())
-            .spawn(move || {
-                serve(
-                    poll,
-                    listener,
-                    client_token,
-                    server_token,
-                    worker_admission,
-                    notify,
-                )
-            })?;
-        let server = Server {
-            shutdown,
-            admission,
-            worker: Some(worker),
-        };
-        match fs::remove_file(&self.endpoint_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        #[cfg(unix)]
-        File::create_new(&self.endpoint_path)?.write_all(&endpoint)?;
-        #[cfg(windows)]
-        windows::create_endpoint(&self.endpoint_path)?.write_all(&endpoint)?;
-        Ok(server)
+        listen_at(&self.endpoint_path, notify, || {})
     }
+}
+
+fn listen_at(
+    endpoint_path: &Path,
+    notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+    listener_stopped: impl FnOnce() + Send + 'static,
+) -> io::Result<Server> {
+    let mut listener = mio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let mut poll = mio::Poll::new()?;
+    poll.registry()
+        .register(&mut listener, mio::Token(0), mio::Interest::READABLE)?;
+    let shutdown = mio::Waker::new(poll.registry(), mio::Token(1))?;
+    let addr = listener.local_addr()?;
+    // Each side proves it read the private endpoint file. An old port
+    // can be reused by an unrelated process after a master crashes.
+    let mut endpoint = [0; 2 + 2 * TOKEN_BYTES];
+    endpoint[..2].copy_from_slice(&addr.port().to_be_bytes());
+    getrandom::fill(&mut endpoint[2..]).map_err(|error| io::Error::other(error.to_string()))?;
+    let client_token = endpoint[2..2 + TOKEN_BYTES].try_into().unwrap();
+    let server_token = endpoint[2 + TOKEN_BYTES..].try_into().unwrap();
+    match fs::remove_file(endpoint_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    #[cfg(unix)]
+    File::create_new(endpoint_path)?.write_all(&endpoint)?;
+    #[cfg(windows)]
+    windows::create_endpoint(endpoint_path)?.write_all(&endpoint)?;
+    let admission = Arc::new(Mutex::new(Admission::default()));
+    let worker_admission = admission.clone();
+    let worker = thread::Builder::new()
+        .name("instance-listener".into())
+        .spawn(move || {
+            serve(
+                move |ready| poll.poll(ready, Some(Duration::from_secs(1))),
+                listener,
+                client_token,
+                server_token,
+                worker_admission,
+                notify,
+                listener_stopped,
+            )
+        })?;
+    let server = Server {
+        shutdown,
+        admission,
+        worker: Some(worker),
+    };
+    Ok(server)
 }
 
 impl Drop for Master {
@@ -356,12 +367,13 @@ fn connect(path: &Path) -> io::Result<TcpStream> {
 }
 
 fn serve(
-    mut poll: mio::Poll,
+    mut wait_for_connections: impl FnMut(&mut mio::Events) -> io::Result<()>,
     listener: mio::net::TcpListener,
     client_token: [u8; TOKEN_BYTES],
     server_token: [u8; TOKEN_BYTES],
     admission: Arc<Mutex<Admission>>,
     notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
+    listener_stopped: impl FnOnce(),
 ) {
     let notify = Arc::new(notify);
     let mut workers: Vec<ClientWorker> = Vec::new();
@@ -405,7 +417,7 @@ fn serve(
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 // Bound the wait even if the shutdown waker itself fails.
-                if let Err(error) = poll.poll(&mut ready, Some(Duration::from_secs(1)))
+                if let Err(error) = wait_for_connections(&mut ready)
                     && error.kind() != io::ErrorKind::Interrupted
                 {
                     warn!("Could not wait for instance connections: {error}");
@@ -426,6 +438,9 @@ fn serve(
         }
     }
     drop(listener);
+    admission.lock().closed = true;
+    // Keep pending replies alive while letting a later launcher elect a master.
+    listener_stopped();
     for worker in workers {
         let _ = worker.thread.join();
     }
@@ -695,6 +710,42 @@ mod tests {
             elect_in(&dir.0, &launch(1)).unwrap(),
             Election::Master(_)
         ));
+    }
+
+    #[test]
+    fn fatal_listener_failure_allows_another_master_to_receive_a_launch() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+            panic!("expected an initial master");
+        };
+        let listener =
+            mio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        serve(
+            |_| Err(io::Error::other("injected poll failure")),
+            listener,
+            [0; TOKEN_BYTES],
+            [0; TOKEN_BYTES],
+            Arc::new(Mutex::new(Admission::default())),
+            |_, _| panic!("the failed listener accepted a launch"),
+            move || drop(master),
+        );
+        let Election::Master(replacement) = elect_in(&dir.0, &launch(1)).unwrap() else {
+            panic!("the failed listener still owns the election");
+        };
+        let (send, received) = mpsc::channel();
+        let server = replacement
+            .listen_or_release(move |id, launch| send.send((id, launch)).is_ok())
+            .unwrap();
+        thread::scope(|scope| {
+            let forwarded = scope.spawn(|| elect_in(&dir.0, &launch(2)));
+            let (id, _) = received.recv_timeout(ELECTION_TIMEOUT).unwrap();
+            server.complete(id, LaunchReply::Opened);
+            assert!(matches!(
+                forwarded.join().unwrap().unwrap(),
+                Election::Forwarded
+            ));
+        });
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
