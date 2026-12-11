@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! System clipboard access with a graceful in-memory fallback.
 //!
@@ -340,7 +340,8 @@ impl Clipboard {
     /// Read the image, retaining the platform or size error for callers that
     /// need to explain why the operation failed. The 128 MiB limit applies to
     /// returned RGBA pixels. Arboard cannot inspect image dimensions before
-    /// native conversion; the configured Linux helper has its own memory cap.
+    /// native conversion. The configured Linux and Windows helpers limit their
+    /// own memory use during conversion.
     pub fn read_image(&mut self) -> Result<ClipboardImage, String> {
         let Backend::Real(cb) = self.backend.as_ref() else {
             return Err("clipboard does not hold a supported image".to_owned());

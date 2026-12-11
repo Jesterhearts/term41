@@ -26,6 +26,12 @@ use crate::ClipboardKind;
 use crate::get_real;
 use crate::set_real;
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg(any(target_os = "linux", windows))]
+const NATIVE_WORKER_MEMORY_LIMIT: usize = 768 * 1024 * 1024;
+
 const WORKER_ARG: &str = "--internal-clipboard-worker";
 const TEXT_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 const IMAGE_REPLY_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>();
@@ -251,7 +257,24 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
         eprintln!("could not set the clipboard worker memory limit: {error}");
         return Some(ExitCode::FAILURE);
     }
-    Some(run_worker(ArboardClipboard::new, run_request))
+    #[cfg(windows)]
+    {
+        let memory_job = windows::limit_worker_memory(NATIVE_WORKER_MEMORY_LIMIT);
+        Some(run_worker(ArboardClipboard::new, |clipboard, request| {
+            if request == [READ_IMAGE]
+                && let Err(error) = &memory_job
+            {
+                return Err(platform_error(format!(
+                    "Could not limit clipboard image decoding: {error}"
+                )));
+            }
+            run_request(clipboard, request)
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(run_worker(ArboardClipboard::new, run_request))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -263,7 +286,7 @@ fn bound_native_clipboard_memory() -> rustix::io::Result<()> {
     // Native decoding can allocate before arboard hands back an image. Allow
     // room for the conversion, the bounded reply and the process itself.
     let mut limit = getrlimit(Resource::As);
-    let ceiling = 768 * 1024 * 1024;
+    let ceiling = NATIVE_WORKER_MEMORY_LIMIT as u64;
     limit.current = Some(
         limit
             .current
