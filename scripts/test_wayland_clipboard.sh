@@ -68,9 +68,9 @@ sh scripts/install_desktop_assets.sh --exec-path "$(realpath "$term41")"
 # The command running inside each PTY expands its own output directory.
 # shellcheck disable=SC2016
 report_grid='
-    stty size > "$1/initial-size"
+    stty size > "$1/initial-size.tmp" && mv "$1/initial-size.tmp" "$1/initial-size" || exit 1
     sleep 1
-    stty size > "$1/settled-size"
+    stty size > "$1/settled-size.tmp" && mv "$1/settled-size.tmp" "$1/settled-size"
 '
 "$term41" -- /bin/sh -c "$report_grid" sh "$work" > "$work/term41.log" 2>&1 &
 terminal=$!
@@ -87,13 +87,29 @@ done
 test -n "$app_id"
 test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
 
+valid_grid_size() {
+    awk '
+        NR == 1 && NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 {
+            valid = 1
+        }
+        END { exit !(NR == 1 && valid) }
+    ' "$1"
+}
+
 check_grid() {
     attempt=0
-    while [ ! -s "$1/settled-size" ] && [ "$attempt" -lt 50 ]; do
+    while [ ! -f "$1/settled-size" ] && [ "$attempt" -lt 50 ]; do
         attempt=$((attempt + 1))
         sleep 0.1
     done
-    if ! cmp "$1/initial-size" "$1/settled-size"; then
+    if [ ! -f "$1/settled-size" ]; then
+        echo "Timed out waiting for a settled PTY size in $1" >&2
+        cat "$work/term41.log" >&2
+        exit 1
+    fi
+    if ! valid_grid_size "$1/initial-size" || ! valid_grid_size "$1/settled-size" ||
+        ! cmp "$1/initial-size" "$1/settled-size"; then
+        echo "Invalid or inconsistent PTY sizes in $1" >&2
         cat "$1/initial-size" "$1/settled-size" "$work/term41.log" >&2
         exit 1
     fi

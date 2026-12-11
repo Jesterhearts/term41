@@ -296,9 +296,10 @@ impl TerminalSession {
             execute!(out, EnterAlternateScreen)?;
         }
         execute!(out, EnableMouseCapture, cursor::Hide)?;
-        self.terminal.autoresize()?;
-        self.terminal.clear()?;
-        Ok(())
+        // Fullscreen resize also clears the viewport and resets the diff
+        // buffer, without asking the terminal for its cursor position.
+        let size = self.terminal.size()?;
+        self.terminal.resize(size.into())
     }
 }
 

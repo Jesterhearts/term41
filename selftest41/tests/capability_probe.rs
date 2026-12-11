@@ -46,14 +46,13 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
             let mut keys = vec![b'j'; index];
             keys.extend_from_slice(b"\rq");
             writer.write(&keys).unwrap();
-            let output = wait_for_output(&mut reader, b"\x1b[6n");
+            let output = wait_for_output(&mut reader, b"Feature");
             assert!(
                 output
                     .windows(restore_modes.len())
                     .any(|bytes| bytes == restore_modes)
             );
-            writer.write(b"\x1b[1;1R").unwrap();
-            wait_for_output(&mut reader, b"Feature");
+            assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
         }
         if reprobe {
             let keys = if demo.is_some() {
