@@ -18,6 +18,8 @@ use history41::StoreCommandRequest;
 const HISTORY_WRITE_QUEUE_SIZE: usize = 1024;
 const GLOBAL_HISTORY_RETENTION_MULTIPLIER: usize = 20;
 const HISTORY_OPEN_MAX_WAIT: Duration = Duration::from_secs(4);
+const HISTORY_WRITE_RETRY_WINDOW: Duration = Duration::from_secs(4);
+const HISTORY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(50);
 const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct HistoryWriter {
@@ -49,28 +51,29 @@ impl HistoryWriter {
         &mut self,
         request: StoreCommandRequest,
     ) {
-        self.enqueue_for_directory(request, None);
+        assert!(self.enqueue_for_directory(request, None, |error| panic!("{error}")));
     }
 
     pub(crate) fn enqueue_for_directory(
         &mut self,
         request: StoreCommandRequest,
         key: Option<history41::DirectoryKey>,
-    ) {
-        if !self.submit(move |store| match store {
-            Ok(store) => {
-                let result = match key {
-                    Some(key) => history41::store_command_in_directory(store, request, key),
-                    None => history41::store_command(store, request),
-                };
-                if let Err(error) = result {
-                    warn!("persistent command history write failed: {error}");
-                }
+        failed: impl FnOnce(String) + Send + 'static,
+    ) -> bool {
+        let queued = self.submit(move |store| {
+            let result = match store {
+                Ok(store) => write_history_with_retry(store, request, key),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = result {
+                warn!("persistent command history write failed: {error}");
+                failed(error);
             }
-            Err(error) => warn!("persistent command history write failed: {error}"),
-        }) {
+        });
+        if !queued {
             self.record_drop();
         }
+        queued
     }
 
     pub(crate) fn submit(
@@ -89,6 +92,24 @@ impl HistoryWriter {
                 "persistent command history queue rejected {} write request(s)",
                 self.dropped_writes
             );
+        }
+    }
+}
+
+fn write_history_with_retry(
+    store: &HistoryStore,
+    request: StoreCommandRequest,
+    key: Option<history41::DirectoryKey>,
+) -> Result<(), String> {
+    let key = key.unwrap_or_else(|| history41::DirectoryKey::resolve(&request.cwd));
+    let deadline = Instant::now() + HISTORY_WRITE_RETRY_WINDOW;
+    // Keep the head job in place so a later delete cannot run before a retry.
+    loop {
+        match history41::store_command_in_directory(store, request.clone(), key.clone()) {
+            Err(error) if error.is_busy() && Instant::now() < deadline => {
+                thread::sleep(HISTORY_WRITE_RETRY_DELAY);
+            }
+            result => return result.map_err(|error| error.to_string()),
         }
     }
 }
@@ -329,6 +350,50 @@ mod tests {
         assert_eq!(ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
         history41::clear_all(&external_store).unwrap();
         changes.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_busy_write_is_retried_before_the_following_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let mut writer = spawn_history_writer(path.clone(), || {}).unwrap();
+        let (ready, worker_ready) = mpsc::channel();
+        assert!(writer.submit(move |store| ready.send(store.is_ok()).unwrap()));
+        assert!(worker_ready.recv_timeout(Duration::from_secs(5)).unwrap());
+
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let config = CommandEditorConfig::default();
+        writer.enqueue(store_request(
+            "first".into(),
+            dir.path().to_owned(),
+            &config,
+        ));
+        writer.enqueue(store_request(
+            "second".into(),
+            dir.path().to_owned(),
+            &config,
+        ));
+        let (deleted, result) = mpsc::channel();
+        assert!(writer.submit(move |store| {
+            let store = store.unwrap();
+            let rows = history41::all_commands(store).unwrap();
+            let first = rows.iter().find(|row| row.command == "first").unwrap();
+            let outcome =
+                history41::delete_entries(store, std::slice::from_ref(&first.key)).unwrap();
+            deleted.send(outcome.deleted_entries).unwrap();
+        }));
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        lock.execute_batch("COMMIT").unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        drop(writer);
+        let reopened = history41::open(&path).unwrap();
+        let rows = history41::all_commands(&reopened).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command, "second");
     }
 
     #[test]

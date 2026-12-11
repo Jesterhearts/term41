@@ -226,6 +226,13 @@ impl fmt::Display for HistoryError {
 
 impl Error for HistoryError {}
 
+impl HistoryError {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Database(error)
+            if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
+    }
+}
+
 impl From<std::io::Error> for HistoryError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
@@ -445,9 +452,7 @@ pub fn store_command_in_directory(
     let submitted_at_sql = millis_to_sql(submitted_at_millis)?;
     for delay in STORE_RETRY_DELAYS {
         match store_command_once(store, &request, &cwd, submitted_at_sql) {
-            Err(HistoryError::Database(error))
-                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
-            {
+            Err(error) if error.is_busy() => {
                 std::thread::sleep(delay);
             }
             result => return result,

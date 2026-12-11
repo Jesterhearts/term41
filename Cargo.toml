@@ -129,7 +129,8 @@ vtepp.workspace                = true
 winit.workspace                = true
 
 [dev-dependencies]
-criterion = { version = "0.8.2", default-features = false, features = ["html_reports"] }
+criterion          = { version = "0.8.2", default-features = false, features = ["html_reports"] }
+rusqlite.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0.12"

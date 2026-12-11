@@ -526,14 +526,25 @@ pub(crate) fn enqueue_persistent_command_history(
     key: history41::DirectoryKey,
     config: &CommandEditorConfig,
 ) {
-    let mut writer = host.command.history_writer.borrow_mut();
-    let Some(writer) = history_writer(&mut writer, &host.render.event_proxy) else {
-        return;
+    let proxy = host.render.event_proxy.clone();
+    let queued = {
+        let mut writer = host.command.history_writer.borrow_mut();
+        history_writer(&mut writer, &proxy).is_some_and(|writer| {
+            let proxy = proxy.clone();
+            writer.enqueue_for_directory(
+                history_runtime::store_request(command, cwd, config),
+                Some(key),
+                move |error| {
+                    proxy.send_event(WindowMessage::ShowToast(format!(
+                        "Could not save command history: {error}"
+                    )));
+                },
+            )
+        })
     };
-    writer.enqueue_for_directory(
-        history_runtime::store_request(command, cwd, config),
-        Some(key),
-    );
+    if !queued {
+        show_toast(host, "Could not schedule command history write");
+    }
 }
 
 fn history_writer<'a>(
