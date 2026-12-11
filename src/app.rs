@@ -198,7 +198,8 @@ struct PendingWindow {
     requester: Option<WindowRequester>,
     start_time: Instant,
     size: PhysicalSize<u32>,
-    modifiers: Option<winit::event::Modifiers>,
+    scale_factor: Option<f64>,
+    input_events: Vec<WindowEvent>,
     deadline: Instant,
     latest: Instant,
 }
@@ -324,7 +325,8 @@ fn create_pending_window(
         requester,
         start_time,
         size,
-        modifiers: None,
+        scale_factor: None,
+        input_events: Vec::new(),
         deadline: now + CONFIGURE_SETTLE_TIME,
         latest: now + Duration::from_millis(250),
     })
@@ -543,7 +545,8 @@ impl AppHost {
             window,
             mut presenter,
             size,
-            modifiers,
+            scale_factor,
+            input_events,
             start_time,
             ..
         } = pending;
@@ -552,7 +555,9 @@ impl AppHost {
         let scale = prepared
             .config
             .dpi_scale
-            .map_or_else(|| window.scale_factor(), f64::from);
+            .map(f64::from)
+            .or(scale_factor)
+            .unwrap_or_else(|| window.scale_factor());
         prepared.font_system.set_scale_factor(scale as f32);
         prepared.font_system.sync_loaded_fonts();
         let grid = renderer_sw41::startup_grid_dimensions(
@@ -703,12 +708,6 @@ impl AppHost {
             active_tab.is_some(),
         )?;
         let focused = window.has_focus();
-        if focused {
-            host.handle_window_event(WindowEvent::Focused(true), false);
-        }
-        if let Some(modifiers) = modifiers {
-            host.handle_window_event(WindowEvent::ModifiersChanged(modifiers), false);
-        }
         let display = event_loop.owned_display_handle();
         let app_started = self.start_time;
         thread::Builder::new()
@@ -743,8 +742,15 @@ impl AppHost {
             .map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
-        if focused {
-            self.last_focused = Some(id);
+        if focused
+            && !input_events
+                .iter()
+                .any(|event| matches!(event, WindowEvent::Focused(_)))
+        {
+            self.window_event(event_loop, id, WindowEvent::Focused(true));
+        }
+        for event in input_events {
+            self.window_event(event_loop, id, event);
         }
         Ok(address)
     }
@@ -939,7 +945,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
     ) {
         if let Some(pending) = self.configuring_windows.get_mut(&id) {
             match event {
-                WindowEvent::ModifiersChanged(modifiers) => pending.modifiers = Some(modifiers),
+                WindowEvent::Focused(_)
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_) => pending.input_events.push(event),
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    pending.scale_factor = Some(scale_factor);
+                    pending.deadline = (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
+                }
                 WindowEvent::Resized(size)
                     if size.width > 0 && size.height > 0 && size != pending.size =>
                 {
@@ -948,10 +961,12 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                     let pending = self.configuring_windows.remove(&id).unwrap();
-                    self.finish_window_launch(
-                        pending.requester.as_ref(),
-                        LaunchReply::Failed("Window closed before the command started".into()),
-                    );
+                    if let Some(requester) = pending.requester {
+                        self.reply_to_window_request(
+                            &requester,
+                            LaunchReply::Failed("Window closed before the command started".into()),
+                        );
+                    }
                 }
                 _ => {}
             }
