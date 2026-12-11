@@ -540,9 +540,17 @@ fn serve_launch(
             return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
         }
     }
-    let reply = reply_rx
+    let mut reply = reply_rx
         .recv()
         .map_err(|_| io::Error::other("term41 stopped during launch"))?;
+    if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
+        // JSON can use six bytes for a single control byte.
+        let limit = (MAX_REPLY_BYTES - 128) / 6;
+        if message.len() > limit {
+            message.truncate(message.floor_char_boundary(limit));
+            message.push_str(" [diagnostic shortened]");
+        }
+    }
     write_frame(&mut stream, &reply, MAX_REPLY_BYTES)
 }
 

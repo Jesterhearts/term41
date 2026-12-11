@@ -382,7 +382,7 @@ fn main() -> ExitCode {
 
     let result = run_launch(start_time, command);
     result.unwrap_or_else(|error| {
-        error!("failed to launch term41: {error}");
+        eprintln!("Failed to launch term41: {error}");
         ExitCode::FAILURE
     })
 }

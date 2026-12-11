@@ -1081,6 +1081,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
         }
         if let Some(launch) = self.initial_launch.take() {
+            #[cfg(windows)]
+            let prepared = prepare_forwarded_window(launch);
+            #[cfg(not(windows))]
             let prepared = prepare_window(
                 launch.cwd.map(PathBuf::from),
                 WindowStart::Session(launch.command),
