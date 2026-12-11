@@ -955,7 +955,8 @@ fn capture_demo_input<W: Write>(
                         "terminal input closed",
                     ));
                 };
-                if input.has_quit_key(&bytes) {
+                if let Some(consumed) = input.quit_key_end(&bytes) {
+                    retain_probe_keys(&bytes[consumed..], pending);
                     return Ok(());
                 }
                 if bytes.is_empty() {
@@ -1003,33 +1004,32 @@ struct DemoInput {
 
 #[cfg(unix)]
 impl DemoInput {
-    fn has_quit_key(
+    fn quit_key_end(
         &mut self,
         bytes: &[u8],
-    ) -> bool {
-        for action in self.parser.parse(bytes) {
-            match action {
-                vtepp::Action::CsiDispatch {
-                    params,
-                    action: '~',
-                    ..
-                } => match params.iter().next() {
-                    Some([200]) => self.pasting = true,
-                    Some([201]) => self.pasting = false,
+    ) -> Option<usize> {
+        for (index, byte) in bytes.iter().enumerate() {
+            // Stop on the byte that completes the quit key, even when the
+            // terminal packed the next menu event into the same read.
+            for action in self.parser.parse(std::slice::from_ref(byte)) {
+                match action {
+                    vtepp::Action::CsiDispatch {
+                        params,
+                        action: '~',
+                        ..
+                    } => match params.iter().next() {
+                        Some([200]) => self.pasting = true,
+                        Some([201]) => self.pasting = false,
+                        _ => {}
+                    },
+                    vtepp::Action::PrintAscii(b"q" | b"Q") if !self.pasting => {
+                        return Some(index + 1);
+                    }
                     _ => {}
-                },
-                vtepp::Action::PrintAscii(text)
-                    if !self.pasting && text.iter().any(|byte| matches!(byte, b'q' | b'Q')) =>
-                {
-                    return true;
                 }
-                vtepp::Action::PrintText(text) if !self.pasting && text.contains(['q', 'Q']) => {
-                    return true;
-                }
-                _ => {}
             }
         }
-        false
+        None
     }
 }
 
@@ -1037,9 +1037,13 @@ impl DemoInput {
 #[test]
 fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
     let mut input = DemoInput::default();
-    assert!(!input.has_quit_key(b"\x1b[20"));
-    assert!(!input.has_quit_key(b"0~q\x1b[201~"));
-    assert!(input.has_quit_key(b"\x1b[<0;2;3Mq"));
+    assert_eq!(input.quit_key_end(b"\x1b[20"), None);
+    assert_eq!(input.quit_key_end(b"0~q\x1b[201~"), None);
+    let bytes = b"\x1b[<0;2;3Mq\x1b[B";
+    let consumed = input.quit_key_end(bytes).unwrap();
+    let mut pending = VecDeque::new();
+    retain_probe_keys(&bytes[consumed..], &mut pending);
+    assert_eq!(pending, [Event::Key(KeyCode::Down.into())]);
 }
 
 fn render_paste_focus_demo(

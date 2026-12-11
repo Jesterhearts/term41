@@ -359,6 +359,16 @@ fn discover_script_files(scripts_dir: &Path) -> std::io::Result<Vec<ScriptFile>>
     Ok(scripts)
 }
 
+fn worker_executable() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        // Resolving this link would lose access to the unlinked executable
+        // when an upgrade atomically replaces it.
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        std::env::current_exe()
+    }
+}
+
 fn spawn_script(
     script: ScriptFile,
     worker_source: std::io::Result<String>,
@@ -384,7 +394,7 @@ fn spawn_script(
                 thread.unpark();
             }
         };
-        if let Err(error) = std::env::current_exe().and_then(|executable| {
+        if let Err(error) = worker_executable().and_then(|executable| {
             let source = worker_source.map_err(|error| {
                 std::io::Error::other(format!(
                     "could not read script {}: {error}",
@@ -908,6 +918,39 @@ fn publish_script_output_if_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_launch_can_reopen_the_executable_after_atomic_replacement() {
+        const CHILD: &str = "TERM41_TEST_REPLACED_WORKER_EXECUTABLE";
+        const TEST: &str = "scripting::tests::worker_launch_can_reopen_the_executable_after_atomic_replacement";
+        let running = std::env::current_exe().unwrap();
+        if std::env::var_os(CHILD).as_deref() == Some(running.as_os_str())
+            && running.file_name().is_some_and(|name| name == "worker-test")
+        {
+            let replacement = running.with_file_name("replacement");
+            std::fs::File::create_new(&replacement).unwrap();
+            std::fs::rename(replacement, running).unwrap();
+            let child = std::process::Command::new(worker_executable().unwrap())
+                .args(["--exact", TEST, "--list"])
+                .output()
+                .unwrap();
+            assert!(child.status.success());
+            assert!(String::from_utf8(child.stdout).unwrap().contains(TEST));
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let copy = root.path().join("worker-test");
+        if std::fs::hard_link(&running, &copy).is_err() {
+            std::fs::copy(&running, &copy).unwrap();
+        }
+        let child = std::process::Command::new(&copy)
+            .args(["--exact", TEST])
+            .env(CHILD, copy.canonicalize().unwrap())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    }
 
     #[cfg(unix)]
     #[test]
