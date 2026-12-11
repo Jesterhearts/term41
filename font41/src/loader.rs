@@ -19,6 +19,7 @@ pub(crate) type SharedFontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A loaded font with its shaping data and raw bytes.
 pub(crate) struct LoadedFont {
+    pub(crate) has_truetype_outlines: bool,
     pub(crate) data: SharedFontData,
     pub(crate) face_index: u32,
     pub(crate) shaping_font: Font,
@@ -330,14 +331,15 @@ pub(crate) fn load_font(
     let head = rf.head().ok()?;
     let units_per_em = head.units_per_em() as f32;
     let is_color = color_tables(&rf).any();
-    if units_per_em == 0.0 || (!is_color && (rf.glyf().is_err() || rf.loca(None).is_err())) {
+    let has_truetype_outlines = rf.glyf().is_ok() && rf.loca(None).is_ok();
+    if units_per_em == 0.0 || (!is_color && !has_truetype_outlines) {
         return None;
     }
     let metrics = font_em_metrics(&rf, head);
-    let foreground_color =
-        rf.svg().is_ok() || (rf.colr().is_ok() && rf.glyf().is_ok() && rf.loca(None).is_ok());
+    let foreground_color = rf.svg().is_ok() || (rf.colr().is_ok() && has_truetype_outlines);
 
     Some(LoadedFont {
+        has_truetype_outlines,
         data,
         face_index,
         shaping_font,

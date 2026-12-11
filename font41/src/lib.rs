@@ -65,6 +65,7 @@ pub use self::drcs::GeometryClass as DrcsGeometryClass;
 pub use self::drcs::GlyphDef as DrcsGlyphDef;
 pub use self::drcs::GlyphMap as DrcsGlyphMap;
 pub use self::drcs::encode_char as encode_drcs_char;
+pub use self::drcs::fills_cell as drcs_fills_cell;
 
 /// A shaped glyph with its position info, ready for rendering.
 pub struct ShapedGlyph {
@@ -331,6 +332,25 @@ impl FontSystem {
         self.font_generation = self.font_generation.wrapping_add(1);
         self.recompute_metrics();
         true
+    }
+
+    /// Give initial font discovery time to settle before sizing a new PTY.
+    /// The fallback remains available if system font discovery stalls.
+    pub fn wait_for_initial_fonts(
+        &mut self,
+        timeout: std::time::Duration,
+    ) {
+        if self.pending_fonts.is_none() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        self.wake_when_fonts_ready(std::thread::current());
+        while !self.sync_loaded_fonts() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            std::thread::park_timeout(remaining);
+        }
     }
 
     /// Recompute cell_width, cell_height, and ascent from the largest loaded

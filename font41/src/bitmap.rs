@@ -27,6 +27,36 @@ use resvg::tiny_skia::Transform;
 
 use super::RasterizedGlyph;
 
+pub(crate) fn has_png_bitmap(
+    font: &FontRef<'_>,
+    glyph: GlyphId,
+) -> bool {
+    if let Ok(sbix) = font.sbix()
+        && sbix.strikes().iter().filter_map(Result::ok).any(|strike| {
+            strike
+                .glyph_data(glyph)
+                .ok()
+                .flatten()
+                .is_some_and(|data| data.graphic_type() == Tag::new(b"png "))
+        })
+    {
+        return true;
+    }
+    if let (Ok(cblc), Ok(cbdt)) = (font.cblc(), font.cbdt()) {
+        return cblc.bitmap_sizes().iter().any(|size| {
+            size.location(cblc.offset_data(), glyph)
+                .ok()
+                .is_some_and(|location| {
+                    !location.is_empty()
+                        && cbdt.data(&location).is_ok_and(|data| {
+                            matches!(data.content, BitmapContent::Data(BitmapDataFormat::Png, _))
+                        })
+                })
+        });
+    }
+    false
+}
+
 /// Rasterise a glyph via the font's `sbix` table. Returns `None` when the
 /// font lacks `sbix`, the glyph has no entry, or the payload is not in a
 /// format we decode (we accept PNG only - JPEG/TIFF are spec-legal but vanish

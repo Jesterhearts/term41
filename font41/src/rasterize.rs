@@ -164,6 +164,18 @@ fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
     }
 }
 
+pub(crate) fn has_standalone_color_glyph(
+    font: &read_fonts::FontRef<'_>,
+    glyph_index: u16,
+) -> bool {
+    let glyph = GlyphId::new(glyph_index.into());
+    font.svg()
+        .ok()
+        .and_then(|svg| svg.glyph_data(glyph))
+        .is_some()
+        || bitmap::has_png_bitmap(font, glyph)
+}
+
 fn position_color_bitmap(
     mut glyph: RasterizedGlyph,
     ascent: f32,

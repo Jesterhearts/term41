@@ -51,6 +51,13 @@ pub struct Context<'a> {
     pub glyphs: &'a GlyphMap,
 }
 
+pub fn fills_cell(
+    context: Context<'_>,
+    glyph_id: u16,
+) -> bool {
+    resolve_glyph(context.glyphs, context.geometry, glyph_id).is_some_and(|glyph| glyph.full_cell)
+}
+
 /// Encode a DRCS glyph id as a private-use Unicode scalar.
 pub fn encode_char(glyph_id: u16) -> Option<char> {
     char::from_u32(PUA_BASE + glyph_id as u32)

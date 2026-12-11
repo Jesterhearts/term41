@@ -87,8 +87,9 @@ impl TabBarLayout {
         &self,
         x: f32,
     ) -> Option<TabBarHover> {
-        std::iter::once(&self.new_tab_button)
-            .chain(&self.buttons)
+        self.buttons
+            .iter()
+            .chain(std::iter::once(&self.new_tab_button))
             .chain(&self.tabs)
             .find(|region| x >= region.x && x < region.x + region.width)
             .and_then(|region| region.button)
@@ -691,7 +692,7 @@ pub fn build_tab_bar_plan(
         }),
         label: crate::layout::truncate_command_label(
             &new_tab_text,
-            (layout.new_tab_button.width / cell_w).round() as usize,
+            (layout.new_tab_button.width / cell_w).floor() as usize,
         )
         .into(),
     };
@@ -810,11 +811,15 @@ pub fn build_tab_bar_layout(
     surface_w: f32,
     cell_w: f32,
 ) -> TabBarLayout {
-    let buttons_region_w = cell_w * BUTTONS_REGION_CELLS;
-    let new_tab_button_w = cell_w * 4.0;
+    let buttons_region_w = (cell_w * BUTTONS_REGION_CELLS).min(surface_w);
     let min_drag_region_w = cell_w * MIN_TITLEBAR_DRAG_CELLS;
-    let tabs_available_w =
-        (surface_w - buttons_region_w - min_drag_region_w - new_tab_button_w).max(0.0);
+    let tabs_region_w = (surface_w - buttons_region_w - min_drag_region_w).max(0.0);
+    let new_tab_button_w = if tabs_region_w >= 4.0 * cell_w {
+        4.0 * cell_w
+    } else {
+        0.0
+    };
+    let tabs_available_w = tabs_region_w - new_tab_button_w;
     let max_tab_w = (cell_w * MAX_TAB_WIDTH).min(tabs_available_w);
     let tab_w = if tab_count == 0 {
         0.0
@@ -833,7 +838,7 @@ pub fn build_tab_bar_layout(
         width: new_tab_button_w,
         button: Some(TabBarHover::NewTab),
     };
-    let button_w = cell_w * BUTTON_CELLS;
+    let button_w = (cell_w * BUTTON_CELLS).min(surface_w / 3.0);
     let buttons_x = surface_w - buttons_region_w;
     let buttons = core::array::from_fn(|i| TabBarRegion {
         x: buttons_x + i as f32 * button_w,
@@ -1521,6 +1526,25 @@ mod tests {
                 label_glyph_span(left - 2.0, button.width + 4.0, Some((left, right))),
                 Some(left..right)
             );
+        }
+    }
+
+    #[test]
+    fn narrow_title_bars_keep_every_visible_control_clickable() {
+        for cells in [1, 8, 9, 10, 12, 13, 16, 24] {
+            let width = cells as f32 * 10.0;
+            let layout = build_tab_bar_layout(2, width, 10.0);
+            for region in layout
+                .buttons
+                .iter()
+                .chain(std::iter::once(&layout.new_tab_button))
+            {
+                if region.width > 0.0 {
+                    let center = region.x + region.width * 0.5;
+                    assert!((0.0..width).contains(&center));
+                    assert_eq!(layout.hover_at(center), region.button);
+                }
+            }
         }
     }
 

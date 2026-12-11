@@ -576,6 +576,14 @@ fn apply_shaped_output(
                 missing_glyph = true;
                 continue;
             }
+            if !inputs.loaded.has_truetype_outlines
+                && inputs.cells[col as usize].as_str() != " "
+                && !crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id)
+                && u32::from(glyph_id) != crate::charmap::charmap_lookup(inputs.font_ref, ' ')
+            {
+                missing_glyph = true;
+                continue;
+            }
             let y_offset = pos.y_offset as f32 * scale
                 + symbol_cell_y_offset(
                     inputs.wants_nerd_symbol[col as usize],
@@ -743,6 +751,66 @@ mod tests {
         assert!(is_orphaned_emoji_component('\u{1F3FB}'));
         assert!(!is_orphaned_emoji_component('7'));
         assert!(!is_orphaned_emoji_component('A'));
+    }
+
+    #[test]
+    fn mixed_color_font_falls_back_for_unsupported_cff_outlines() {
+        // This face has a CFF outline for A, an SVG record for S, and a blank
+        // space.
+        let mixed = include_bytes!("../resources/fonts/mixed-cff-svg-test.otf");
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        fonts.pending_fonts = None;
+        fonts.fonts = Arc::new(crate::loader::FontSet {
+            faces: vec![Arc::new(LazyFontFace::new(
+                fontdb::Source::Binary(Arc::new(mixed)),
+                0,
+                false,
+                false,
+                false,
+                false,
+            ))],
+            families: vec![FamilyVariants {
+                regular: 0,
+                bold: None,
+                italic: None,
+                bold_italic: None,
+            }],
+        });
+        let cells = ["A", " ", "S"].map(SmolStr::new);
+        let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+        let letter = glyphs.iter().find(|glyph| glyph.col == 0).unwrap();
+        let color = glyphs.iter().find(|glyph| glyph.col == 2).unwrap();
+        assert_eq!(letter.font_index, 1);
+        assert_eq!(color.font_index, 0);
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    letter.font_index,
+                    letter.glyph_id,
+                    u32::from(letter.cells_wide)
+                )
+                .width
+                > 0
+        );
+        assert!(
+            fonts
+                .rasterize_glyph(
+                    color.font_index,
+                    color.glyph_id,
+                    u32::from(color.cells_wide)
+                )
+                .is_color
+        );
+        assert!(glyphs.iter().filter(|glyph| glyph.col == 1).all(|glyph| {
+            fonts
+                .rasterize_glyph(
+                    glyph.font_index,
+                    glyph.glyph_id,
+                    u32::from(glyph.cells_wide),
+                )
+                .width
+                == 0
+        }));
     }
 
     #[test]

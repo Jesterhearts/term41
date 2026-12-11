@@ -124,10 +124,9 @@ impl WaylandTabDrag {
             return Some(next);
         }
         // Keep draining the extra queue after the compositor ends the grab.
-        // Stop periodic wakeups if it never delivers a release, but still
-        // accept a later release when the event loop wakes for input.
+        // Stop waiting for a release if the compositor never delivers one.
         let pending = self.state.pending_release.as_ref()?;
-        (now < pending.poll_until).then(|| next.min(pending.poll_until))
+        Some(next.min(pending.poll_until))
     }
 
     pub(super) fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
@@ -166,6 +165,7 @@ impl WaylandTabDrag {
     }
 
     fn dispatch(&mut self) -> Option<CompletedDrag> {
+        self.state.expire_pending_release(Instant::now());
         if let Err(error) = self.queue.dispatch_pending(&mut self.state) {
             warn!("Wayland tab drag: {error}");
             self.state.cancel();
@@ -340,6 +340,7 @@ impl AppHost {
         let Some(dnd) = &mut self.wayland_tab_drag else {
             return false;
         };
+        dnd.state.expire_pending_release(Instant::now());
         if !dnd.owns_input(id) {
             return false;
         }
@@ -387,6 +388,19 @@ fn surface_key(window: &Window) -> Option<usize> {
 }
 
 impl DragState {
+    fn expire_pending_release(
+        &mut self,
+        now: Instant,
+    ) {
+        if self
+            .pending_release
+            .as_ref()
+            .is_some_and(|pending| now >= pending.poll_until)
+        {
+            self.pending_release = None;
+        }
+    }
+
     fn owner(&self) -> Option<(WindowAddress, u32)> {
         self.active
             .as_ref()
