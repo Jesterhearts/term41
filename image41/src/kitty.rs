@@ -387,7 +387,6 @@ fn read_file_payload(
     cmd: &KittyCommand,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    use rustix::fs::AtFlags;
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
     use rustix::fs::{
@@ -404,7 +403,7 @@ fn read_file_payload(
     }
 
     // Walk the canonical path from a directory descriptor. A concurrent
-    // symlink change must not redirect the read or unlink outside that path.
+    // symlink change must not redirect the read outside that path.
     let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut parent = fs::open("/", directory_flags, Mode::empty()).ok()?;
     for component in path.parent()?.strip_prefix("/").ok()?.components() {
@@ -418,14 +417,9 @@ fn read_file_payload(
     }
     let name = path.file_name()?;
     let file = open_regular_kitty_file(&parent, Path::new(name), flags | OFlags::NOFOLLOW)?;
-    let opened = fs::fstat(&file).ok()?;
-    let bytes = read_ranged_file(File::from(file), cmd, max_bytes)?;
-    let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-    if current.st_dev != opened.st_dev || current.st_ino != opened.st_ino {
-        return None;
-    }
-    fs::unlinkat(&parent, name, AtFlags::empty()).ok()?;
-    Some(bytes)
+    // Unix cannot unlink a name only if it still refers to this open file.
+    // Leave cleanup to the producer rather than risk deleting a replacement.
+    read_ranged_file(File::from(file), cmd, max_bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -507,6 +501,9 @@ fn decode_data(
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Option<DecodedImage> {
+    if !matches!(cmd.compression, 0 | b'z') {
+        return None;
+    }
     let data_limit = if cmd.format == 100 {
         payload_limit
     } else {
@@ -1205,7 +1202,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reads_and_removes_a_named_temporary_image() {
+    fn reads_a_named_temporary_image_without_unlinking_it() {
         let timestamp = std::time::SystemTime::UNIX_EPOCH
             .elapsed()
             .unwrap()
@@ -1223,7 +1220,8 @@ mod tests {
             std::fs::write(&path, [12, 34, 56, 255]).unwrap();
             let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
             assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
-            assert!(!path.exists());
+            assert_eq!(std::fs::read(&path).unwrap(), [12, 34, 56, 255]);
+            std::fs::remove_file(path).unwrap();
         }
         assert!(resolve_file_payload_path(&dir.join("pixel"), true).is_none());
         std::fs::remove_dir(marked_dir).unwrap();

@@ -117,7 +117,7 @@ impl TryFrom<u16> for OscCommand {
 ///
 /// OSC commands have the shape `cmd;args`; when no semicolon is present the
 /// whole payload is the command and `args` is empty.
-fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
+pub(super) fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
     match payload.iter().position(|&b| b == b';') {
         Some(i) => (&payload[..i], &payload[i + 1..]),
         None => (payload, &[]),
@@ -162,16 +162,17 @@ fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
     parse_osc_with_permissions(payload, &config41::ClipboardPermissions::default(), false)
 }
 
+pub(super) fn osc_number(bytes: &[u8]) -> Option<u16> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
 fn parse_osc_with_permissions<'a>(
     payload: &'a [u8],
     clipboard_permissions: &ClipboardPermissions,
     queue_full: bool,
 ) -> ParsedOscAction<'a> {
     let (cmd_bytes, rest) = split_osc(payload);
-    let Some(cmd): Option<u16> = std::str::from_utf8(cmd_bytes)
-        .ok()
-        .and_then(|s| s.parse().ok())
-    else {
+    let Some(cmd) = osc_number(cmd_bytes) else {
         return ParsedOscAction::Unsupported;
     };
 

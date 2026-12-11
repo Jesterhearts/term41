@@ -98,11 +98,41 @@ pub(super) enum EscAction {
     Parsed(ParsedEscAction),
 }
 
-#[derive(Debug)]
 pub(super) enum OscAction {
     Standard(Vec<u8>, vtepp::OscTerminator),
     ItermGraphics(Vec<u8>),
     TextSizing(Vec<u8>),
+}
+
+impl std::fmt::Debug for OscAction {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        match self {
+            Self::Standard(bytes, terminator) => {
+                let (command, rest) = crate::osc::split_osc(bytes);
+                if crate::osc::osc_number(command) == Some(52) {
+                    let (_, payload) = crate::osc::split_osc(rest);
+                    let operation = if payload == b"?" { "read" } else { "write" };
+                    f.debug_struct("Clipboard")
+                        .field("operation", &operation)
+                        .field("payload_bytes", &payload.len())
+                        .finish()
+                } else {
+                    f.debug_tuple("Standard")
+                        .field(bytes)
+                        .field(terminator)
+                        .finish()
+                }
+            }
+            Self::ItermGraphics(bytes) => f
+                .debug_struct("ItermGraphics")
+                .field("payload_bytes", &bytes.len())
+                .finish(),
+            Self::TextSizing(bytes) => f.debug_tuple("TextSizing").field(bytes).finish(),
+        }
+    }
 }
 
 #[derive(Debug)]
