@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -304,7 +306,9 @@ fn load_history_file(
         ShellHistorySource::Zsh => {
             parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw)))
         }
-        ShellHistorySource::PowerShell => parse_powershell_history(&String::from_utf8_lossy(&raw)),
+        ShellHistorySource::PowerShell => {
+            parse_powershell_history(&mark_invalid_history_bytes(&raw))
+        }
         _ => unreachable!("file-backed shell validated above"),
     };
     Ok(entries(provider, commands, limit))
@@ -351,19 +355,6 @@ fn read_history_tail(
             ));
         }
         let start = metadata.len().saturating_sub(MAX_HISTORY_BYTES - 1);
-        let timestamped_bash = if start != 0 && provider == ShellHistorySource::Bash {
-            // An oversized entry can start before the entire tail. Sample
-            // the start for evidence of timestamped history without scanning
-            // the unbounded part of the file.
-            let mut prefix = Vec::new();
-            (&mut file).take(4096).read_to_end(&mut prefix)?;
-            prefix
-                .iter()
-                .rposition(|&byte| byte == b'\n')
-                .is_some_and(|end| bash_timestamp_offset(&prefix[..=end]).is_some())
-        } else {
-            false
-        };
         // Keep enough lookbehind to check for a continuation even when
         // the cutoff lands just after its newline.
         let continuation = match provider {
@@ -374,7 +365,8 @@ fn read_history_tail(
         let read_from = start.saturating_sub(if continuation.is_some() { 3 } else { 1 });
         file.seek(SeekFrom::Start(read_from))?;
         let mut bytes = Vec::new();
-        file.take(MAX_HISTORY_BYTES - 1 + start - read_from)
+        (&mut file)
+            .take(MAX_HISTORY_BYTES - 1 + start - read_from)
             .read_to_end(&mut bytes)?;
         if start != 0 {
             let mut first_complete =
@@ -383,7 +375,7 @@ fn read_history_tail(
                 let tail = &bytes[first_complete..];
                 if let Some(offset) = bash_timestamp_offset(tail) {
                     first_complete += offset;
-                } else if timestamped_bash {
+                } else if bash_prefix_has_timestamp(&mut file, read_from + first_complete as u64)? {
                     first_complete = bytes.len();
                 }
             }
@@ -395,6 +387,36 @@ fn read_history_tail(
         path: path.to_owned(),
         error,
     })
+}
+
+fn bash_prefix_has_timestamp(
+    file: &mut fs::File,
+    end: u64,
+) -> io::Result<bool> {
+    file.rewind()?;
+    let mut prefix = BufReader::new(file.take(end));
+    let mut first = [0];
+    while prefix.read(&mut first)? != 0 {
+        if first[0] == b'#' {
+            let mut saw_digit = false;
+            while prefix.read(&mut first)? != 0 {
+                if !first[0].is_ascii_digit() {
+                    break;
+                }
+                saw_digit = true;
+            }
+            if first[0] == b'\r' {
+                prefix.read(&mut first)?;
+            }
+            if saw_digit && first[0] == b'\n' {
+                return Ok(true);
+            }
+        }
+        if first[0] != b'\n' {
+            prefix.skip_until(b'\n')?;
+        }
+    }
+    Ok(false)
 }
 
 fn complete_history_start(
@@ -1017,6 +1039,15 @@ mod tests {
     }
 
     #[test]
+    fn powershell_skips_a_damaged_record_including_its_continuations() {
+        let raw = b"before\r\nbad \xff`\r\ncontinuation`\r\nlast\r\nafter \xef\xbf\xbd\r\n";
+        assert_eq!(
+            parse_powershell_history(&mark_invalid_history_bytes(raw)),
+            ["before", "after \u{fffd}"]
+        );
+    }
+
+    #[test]
     fn capped_powershell_history_skips_every_partial_record_boundary() {
         for newline in ["\n", "\r\n"] {
             let first = ["Get-Date``", "Get-Location", ""].join(newline);
@@ -1070,6 +1101,16 @@ mod tests {
                 expected.as_bytes()
             );
         }
+        let mut raw = "plain history\n".repeat(400);
+        raw.push_str("#1700000000\nif ");
+        raw.push_str(&"x".repeat(MAX_HISTORY_BYTES as usize));
+        raw.push_str("\nlast line of the same record\n");
+        fs::write(&path, raw).unwrap();
+        assert!(
+            load_history_file(&path, ShellHistorySource::Bash, 10)
+                .unwrap()
+                .is_empty()
+        );
         fs::remove_file(path).unwrap();
     }
 

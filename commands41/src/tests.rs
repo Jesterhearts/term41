@@ -128,12 +128,37 @@ fn metadata_for_a_configured_executable_keeps_the_path_and_subcommands() {
             arguments: vec![],
         }],
     }];
+    for (syntax, path) in [
+        (crate::PathCompletionSyntax::default(), "\\/tools\\/cargo"),
+        (crate::PathCompletionSyntax::Nushell, "^\"/tools/cargo\""),
+    ] {
+        settings.path_completion_syntax = syntax;
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("car".into()), &settings);
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.buffer, path);
+        apply_input(&mut editor, EditorInput::Insert(" bu".into()), &settings);
+        assert_eq!(editor.view(&settings).completion.as_deref(), Some("ild"));
+    }
+}
+
+#[test]
+fn history_completion_filters_unpasteable_entries_before_ranking() {
+    let mut settings = EditorSettings {
+        history_entries: ["echo safe", "echo unsafe\nnext line"]
+            .map(HistoryEntry::external)
+            .into(),
+        allow_multiline_history: false,
+        ..Default::default()
+    };
     let mut editor = CommandEditor::new();
-    apply_input(&mut editor, EditorInput::Insert("car".into()), &settings);
-    apply_input(&mut editor, EditorInput::Complete, &settings);
-    assert_eq!(editor.buffer, "\\/tools\\/cargo");
-    apply_input(&mut editor, EditorInput::Insert(" bu".into()), &settings);
-    assert_eq!(editor.view(&settings).completion.as_deref(), Some("ild"));
+    apply_input(&mut editor, EditorInput::Insert("echo ".into()), &settings);
+    assert_eq!(editor.view(&settings).completion.as_deref(), Some("safe"));
+    settings.allow_multiline_history = true;
+    assert_eq!(
+        editor.view(&settings).completion.as_deref(),
+        Some("unsafe\nnext line")
+    );
 }
 
 #[test]

@@ -440,9 +440,12 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
     }
 
     function global:__term41PathUri([string] $term41File) {
-        $term41Path = $term41File.Replace('\', '/')
-        if ($term41Path -match '^[A-Za-z]:/') {
-            $term41Path = "/$term41Path"
+        $term41Path = $term41File
+        if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+            $term41Path = $term41Path.Replace('\', '/')
+            if ($term41Path -match '^[A-Za-z]:/') {
+                $term41Path = "/$term41Path"
+            }
         }
         "file://localhost$(__term41PercentEncodePath $term41Path)"
     }
@@ -1806,7 +1809,12 @@ __term41_precmd
     #[ignore = "requires pwsh and PSReadLine on PATH"]
     fn powershell_hook_reports_the_effective_psreadline_path() {
         let root = create_temp_dir().unwrap();
-        let history = root.join("profile history.txt");
+        let (name, encoded) = if cfg!(windows) {
+            ("profile history.txt", "/profile%20history.txt")
+        } else {
+            ("profile\\history.txt", "/profile%5Chistory.txt")
+        };
+        let history = root.join(name);
         let script = format!(
             r#"
             $ErrorActionPreference = 'Stop'
@@ -1825,8 +1833,7 @@ __term41_precmd
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.split('\x07').any(|marker| {
-            marker.contains("\x1b]133;H;file://localhost/")
-                && marker.ends_with("/profile%20history.txt")
+            marker.contains("\x1b]133;H;file://localhost/") && marker.ends_with(encoded)
         }));
         fs::remove_dir_all(root).unwrap();
     }

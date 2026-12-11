@@ -302,6 +302,7 @@ fn command_history_completion_candidates(
         query,
         history::command_candidates(&editor.history, &settings.history_entries)
             .into_iter()
+            .filter(|command| settings.allow_multiline_history || !command.contains(['\n', '\t']))
             .map(CommandWord::authored)
             .collect(),
         |_| false,
@@ -577,10 +578,19 @@ fn structured_completion_candidates(
     word_start: usize,
 ) -> Option<Vec<String>> {
     let words = shell_segment_words_before(buffer, word_start, settings.escape_character);
-    let command = words.first()?;
+    let command = words.first()?.as_str();
+    let command = if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell {
+        command.strip_prefix('^').unwrap_or(command)
+    } else {
+        command
+    };
     let completion = settings.command_completions.iter().find(|completion| {
-        completion.command == *command
-            || settings.command_paths.get(&completion.command) == Some(command)
+        completion.command == command
+            || settings
+                .command_paths
+                .get(&completion.command)
+                .map(String::as_str)
+                == Some(command)
     })?;
 
     if words.len() == 1 {

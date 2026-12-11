@@ -141,21 +141,22 @@ impl CompletionCatalogs {
     pub(crate) fn refresh(
         &mut self,
         editor: &mut CommandEditorConfig,
+        reload: impl Fn(&Path) -> bool,
     ) {
         let mut completions = Vec::new();
         let paths = &editor.completion_files;
         self.0.retain(|path, _| paths.contains(path));
         for path in paths {
-            match load_command_completion_file(path) {
-                Ok(loaded) => {
-                    self.0
-                        .insert(path.clone(), loaded.into_command_completions());
-                }
-                Err(error) => {
-                    warn!(
-                        "failed to load command completion file {}: {error}",
-                        path.display()
-                    );
+            if reload(path) || !self.0.contains_key(path) {
+                let previous = self.0.entry(path.clone()).or_default();
+                match load_command_completion_file(path) {
+                    Ok(loaded) => *previous = loaded.into_command_completions(),
+                    Err(error) => {
+                        warn!(
+                            "failed to load command completion file {}: {error}",
+                            path.display()
+                        );
+                    }
                 }
             }
             if let Some(previous) = self.0.get(path) {
@@ -538,7 +539,7 @@ mod tests {
             completion_files: Some(vec![path.clone()]),
             ..CommandEditorSettings::default()
         }));
-        CompletionCatalogs::default().refresh(&mut config);
+        CompletionCatalogs::default().refresh(&mut config, |_| true);
 
         assert_eq!(config.completion_files, [path]);
         assert_eq!(
@@ -586,7 +587,7 @@ mod tests {
             completion_files: Some(vec![path]),
             ..CommandEditorSettings::default()
         }));
-        CompletionCatalogs::default().refresh(&mut config);
+        CompletionCatalogs::default().refresh(&mut config, |_| true);
 
         assert_eq!(
             config.command_completions,

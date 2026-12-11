@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -68,9 +69,10 @@ fn reload_from_with_catalogs(
     current: &Mutex<Option<Config>>,
     path: &Path,
     catalogs: &mut CompletionCatalogs,
+    reload_catalog: impl Fn(&Path) -> bool,
 ) -> Result<(), ConfigLoadError> {
     let mut replacement = load_from(path)?;
-    catalogs.refresh(&mut replacement.command_editor);
+    catalogs.refresh(&mut replacement.command_editor, reload_catalog);
     *current.lock() = Some(replacement);
     Ok(())
 }
@@ -80,7 +82,7 @@ fn reload_from(
     current: &Mutex<Option<Config>>,
     path: &Path,
 ) -> Result<(), ConfigLoadError> {
-    reload_from_with_catalogs(current, path, &mut CompletionCatalogs::default())
+    reload_from_with_catalogs(current, path, &mut CompletionCatalogs::default(), |_| true)
 }
 
 pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -161,7 +163,7 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
         }
     };
     let mut catalogs = CompletionCatalogs::default();
-    catalogs.refresh(&mut config.command_editor);
+    catalogs.refresh(&mut config.command_editor, |_| true);
     *current = Some(config.clone());
     drop(current);
 
@@ -251,7 +253,7 @@ fn watch_config_events(
         .expect("configuration file has a parent");
     paths.refresh(&mut watcher, config_path, current.lock().as_ref());
     let mut pending_config = false;
-    let mut pending_completion = false;
+    let mut pending_completion = BTreeSet::new();
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
     loop {
@@ -270,8 +272,14 @@ fn watch_config_events(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let reload_needed = std::mem::take(&mut pending_config);
+                let completions_changed = std::mem::take(&mut pending_completion);
                 let changed = match reload_needed {
-                    true => match reload_from_with_catalogs(current, config_path, &mut catalogs) {
+                    true => match reload_from_with_catalogs(
+                        current,
+                        config_path,
+                        &mut catalogs,
+                        |path| completions_changed.contains(path),
+                    ) {
                         Ok(()) => {
                             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
                             true
@@ -283,11 +291,12 @@ fn watch_config_events(
                     },
                     false => false,
                 };
-                let completions_changed = std::mem::take(&mut pending_completion);
-                if completions_changed && !changed {
+                if !completions_changed.is_empty() && !changed {
                     let config = current.lock().as_ref().cloned();
                     if let Some(mut config) = config {
-                        catalogs.refresh(&mut config.command_editor);
+                        catalogs.refresh(&mut config.command_editor, |path| {
+                            completions_changed.contains(path)
+                        });
                         *current.lock() = Some(config);
                     }
                 }
@@ -295,7 +304,7 @@ fn watch_config_events(
                 if scripts_changed && !changed {
                     paths.refresh(&mut watcher, config_path, current.lock().as_ref());
                 }
-                if scripts_changed || completions_changed || changed {
+                if scripts_changed || !completions_changed.is_empty() || changed {
                     on_change();
                 }
                 deadline = None;
@@ -336,18 +345,13 @@ fn watch_config_events(
                 .config_target
                 .as_ref()
                 .is_some_and(|path| event.paths.contains(path));
-        let touches_completion = event
-            .paths
-            .iter()
-            .any(|path| paths.completions.contains(path));
-        let completion_parent_changed = path_tree_changed
-            && event.paths.iter().any(|path| {
-                paths.completion_links.contains(path)
-                    || paths
-                        .completions
-                        .iter()
-                        .any(|file| file != path && file.starts_with(path))
-            });
+        let removed = matches!(
+            event.kind,
+            EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(
+                    notify::event::RenameMode::From
+                ))
+        );
         let script_tree_changed = path_tree_changed && event.paths.contains(&scripts_dir);
         let touches_script = event.paths.iter().any(|path| {
             path.parent() == Some(scripts_dir.as_path())
@@ -363,11 +367,37 @@ fn watch_config_events(
             .paths
             .iter()
             .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
+        let mut completion_tree_changed = false;
+        for (catalog, watched) in &paths.completions {
+            let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
+            let touches_parent = path_tree_changed
+                && event.paths.iter().any(|path| {
+                    watched.links.contains(path)
+                        || watched
+                            .files
+                            .iter()
+                            .any(|file| file != path && file.starts_with(path))
+                });
+            completion_tree_changed |= touches_parent || (touches_file && path_tree_changed);
+            if (touches_file && (write_complete(event.kind, link) || removed))
+                || (touches_parent && !touches_file)
+            {
+                pending_completion.insert(catalog.clone());
+                deadline = Some(Instant::now() + DEBOUNCE);
+            } else if touches_file
+                && cfg!(target_os = "linux")
+                && matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Data(_))
+                )
+            {
+                pending_completion.remove(catalog);
+            }
+        }
         if base_changed
             || (touches_link && path_tree_changed)
             || touches_target_parent
-            || completion_parent_changed
-            || (path_tree_changed && touches_completion)
+            || completion_tree_changed
             || script_tree_changed
             || (path_tree_changed && (touches_script || script_target_changed))
         {
@@ -394,19 +424,6 @@ fn watch_config_events(
                 // Another in-place save began before the debounce expired.
                 pending_config = false;
             }
-        }
-        let removed = matches!(
-            event.kind,
-            EventKind::Remove(_)
-                | EventKind::Modify(notify::event::ModifyKind::Name(
-                    notify::event::RenameMode::From
-                ))
-        );
-        if completion_parent_changed
-            || (touches_completion && (write_complete(event.kind, link) || removed))
-        {
-            pending_completion = true;
-            deadline = Some(Instant::now() + DEBOUNCE);
         }
         if script_tree_changed
             || ((touches_script || script_target_changed || base_changed)
@@ -440,12 +457,16 @@ fn write_complete(
 struct WatchPaths {
     config_target: Option<PathBuf>,
     config_links: BTreeSet<PathBuf>,
-    completions: BTreeSet<PathBuf>,
-    completion_links: BTreeSet<PathBuf>,
+    completions: BTreeMap<PathBuf, CompletionWatchPaths>,
     scripts: BTreeSet<PathBuf>,
     script_links: BTreeSet<PathBuf>,
     script_directory: Option<PathBuf>,
     external_dirs: BTreeSet<PathBuf>,
+}
+
+struct CompletionWatchPaths {
+    files: BTreeSet<PathBuf>,
+    links: BTreeSet<PathBuf>,
 }
 
 fn collect_link_paths(
@@ -502,21 +523,21 @@ impl WatchPaths {
         let files = current.map_or(&[][..], |config| {
             config.command_editor.completion_files.as_slice()
         });
-        self.completion_links.clear();
-        for path in files {
-            collect_link_paths(path, &mut self.completion_links);
-        }
         self.completions = files
             .iter()
-            .flat_map(|path| {
+            .map(|path| {
+                let mut links = BTreeSet::new();
+                collect_link_paths(path, &mut links);
                 let normalized = path.parent().and_then(|parent| {
                     let ancestor = parent.ancestors().find(|dir| dir.is_dir())?;
                     let suffix = path.strip_prefix(ancestor).ok()?;
                     Some(ancestor.canonicalize().ok()?.join(suffix))
                 });
-                [Some(path.clone()), normalized, watched_file_target(path)]
+                let files = [Some(path.clone()), normalized, watched_file_target(path)]
                     .into_iter()
                     .flatten()
+                    .collect();
+                (path.clone(), CompletionWatchPaths { files, links })
             })
             .collect();
         self.scripts.clear();
@@ -540,8 +561,8 @@ impl WatchPaths {
         let base = config_path.parent().and_then(|dir| dir.canonicalize().ok());
         let dirs: BTreeSet<_> = self
             .completions
-            .iter()
-            .chain(&self.completion_links)
+            .values()
+            .flat_map(|watched| watched.files.iter().chain(&watched.links))
             .chain(self.config_target.iter())
             .chain(&self.config_links)
             .chain(&self.scripts)
@@ -713,10 +734,10 @@ mod tests {
                 ..Default::default()
             };
             let mut catalogs = CompletionCatalogs::default();
-            catalogs.refresh(&mut editor);
+            catalogs.refresh(&mut editor, |_| true);
             std::fs::write(&first, "{").unwrap();
             std::fs::write(&second, r#"{"command":"updated"}"#).unwrap();
-            catalogs.refresh(&mut editor);
+            catalogs.refresh(&mut editor, |_| true);
             let commands = |editor: &crate::CommandEditorConfig| {
                 editor
                     .command_completions
@@ -726,8 +747,54 @@ mod tests {
             };
             assert_eq!(commands(&editor), ["first", "updated"]);
             editor.completion_files.remove(0);
-            catalogs.refresh(&mut editor);
+            catalogs.refresh(&mut editor, |_| true);
             assert_eq!(commands(&editor), ["updated"]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saving_one_catalog_does_not_reload_another_still_open_for_writing() {
+        use std::io::Write;
+
+        with_watched_config("independent-catalog-saves", |path, current, changes| {
+            let first = path.with_file_name("first.json");
+            let second = path.with_file_name("second.json");
+            std::fs::write(&first, r#"{"command":"old-a"}"#).unwrap();
+            std::fs::write(&second, r#"{"command":"old-b"}"#).unwrap();
+            std::fs::write(
+                path,
+                format!(
+                    "[command_editor]\ncompletion_files = ['{}', '{}']",
+                    first.display(),
+                    second.display(),
+                ),
+            )
+            .unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            let commands = || {
+                current
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .command_editor
+                    .command_completions
+                    .iter()
+                    .map(|entry| entry.command.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(commands(), ["old-a", "old-b"]);
+
+            let mut draft = std::fs::File::create(&first).unwrap();
+            draft.write_all(b"[]").unwrap();
+            std::fs::write(&second, r#"{"command":"new-b"}"#).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(commands(), ["old-a", "new-b"]);
+
+            draft.write_all(b"{").unwrap();
+            drop(draft);
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(commands(), ["old-a", "new-b"]);
         });
     }
 
