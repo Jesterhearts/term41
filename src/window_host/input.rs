@@ -713,6 +713,7 @@ fn handle_command_editor_input(
     modifiers: ModifiersState,
     ime: bool,
     produced_text: Option<&smol_str::SmolStr>,
+    can_forward_key: bool,
 ) -> Result<bool, &'static str> {
     let config = command_editor_config(&host.render);
     if !config.enabled {
@@ -849,7 +850,23 @@ fn handle_command_editor_input(
         }
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
-        set_command_editor_view(host, tab_id, view)?;
+        let allow_handoff = can_forward_key
+            && matches!(
+                key,
+                Key::Named(
+                    NamedKey::Backspace
+                        | NamedKey::Delete
+                        | NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight
+                        | NamedKey::Home
+                        | NamedKey::End
+                )
+            );
+        let has_edit = view.is_some();
+        if !set_command_editor_view(host, tab_id, view, allow_handoff)? && has_edit && allow_handoff
+        {
+            return Ok(false);
+        }
     }
     write_error.map_or(Ok(handled), Err)
 }
@@ -1225,6 +1242,7 @@ fn replay_editor_actions(
                 modifiers,
                 ime,
                 produced_text.as_ref(),
+                false,
             ),
             DeferredEditorAction::Paste(text) => {
                 super::insert_command_editor_text(host, tab_id, text).map(|_| true)
@@ -2367,6 +2385,7 @@ fn route_local_input(
         modifiers,
         source == InputSource::Ime,
         produced_text,
+        source == InputSource::Keyboard,
     ) {
         Ok(handled) => (!handled).then_some(tab_id),
         Err(error) => {
@@ -2457,6 +2476,125 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires interactive Zsh with a UTF-8 locale"]
+    fn shell_arguments_match_editor_history_or_follow_native_editing() {
+        use super::super::tests::headless_host;
+        use super::super::tests::test_pty;
+
+        let root = tempfile::tempdir().unwrap();
+        let history_path = root.path().join("history.sqlite3");
+        let (mut host, _) = headless_host();
+        *host.command.history_writer.borrow_mut() = Some(
+            crate::history_runtime::spawn_history_writer(history_path.clone(), || {}).unwrap(),
+        );
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        let id = TabId(1);
+        host.input.active_tab = Some(id);
+        let press = |host: &mut WindowHost, key: Key, code, text| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                false,
+                key,
+                text,
+            );
+        };
+        let read_argument = |reader: &mut pty_pipe41::PtyReader| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let mut output = Vec::new();
+            let mut chunk = [0; 512];
+            loop {
+                reader.clear_pending();
+                let len = reader.read(&mut chunk);
+                output.extend_from_slice(&chunk[..len]);
+                if let Some(start) = output.iter().position(|byte| *byte == b'\x1e')
+                    && let Some(len) = output[start + 1..].iter().position(|byte| *byte == b'\x1f')
+                {
+                    return output[start + 1..][..len].to_vec();
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero() && !reader.output_ended(),
+                    "Zsh did not report an argument: {:?}",
+                    String::from_utf8_lossy(&output)
+                );
+                if len == 0 {
+                    std::thread::park_timeout(remaining);
+                }
+            }
+        };
+        for (sample, handoff) in [
+            ("a", false),
+            ("a\u{301}", true),
+            ("\u{1f469}\u{200d}\u{1f4bb}", true),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(
+                format!(
+                    "\x1b[?2004h\x1b]133;A\x07$ \
+                     \x1b]133;P;term41=keyboard-test;file://{}\x07\
+                     \x1b]133;B;term41=keyboard-test\x07",
+                    root.path().display()
+                )
+                .as_bytes(),
+            );
+            assert!(term.shell_prompt_directory().is_some());
+            let (mut endpoint, _pty, mut reader) = test_pty(
+                id,
+                term.inner,
+                "stty -echo; export TERM=xterm-256color LC_ALL=C.UTF-8; exec zsh -f -i",
+            );
+            endpoint.writer.write(
+                b"bindkey -e; auditarg() { printf '\\036%s\\037' \"$1\"; }; printf '\\036READY\\037'\r",
+            ).unwrap();
+            assert_eq!(read_argument(&mut reader), b"READY");
+
+            let line = format!("auditarg {sample}Z");
+            let expected = if handoff {
+                // Use the same ZLE keymap to establish what native editing
+                // does.
+                let mut bytes = line.as_bytes().to_vec();
+                bytes.extend_from_slice(b"\x1b[D\x7f\r");
+                endpoint.writer.write(&bytes).unwrap();
+                read_argument(&mut reader)
+            } else {
+                b"Z".to_vec()
+            };
+            host.input.endpoints.insert(id, endpoint);
+            press(
+                &mut host,
+                Key::Character(line.clone().into()),
+                KeyCode::KeyA,
+                Some(line.into()),
+            );
+            for (named, code) in [
+                (NamedKey::ArrowLeft, KeyCode::ArrowLeft),
+                (NamedKey::Backspace, KeyCode::Backspace),
+            ] {
+                press(&mut host, Key::Named(named), code, None);
+            }
+            assert_eq!(
+                super::super::shell_editing_active(&host.input.endpoints[&id]),
+                !handoff
+            );
+            press(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, None);
+            assert_eq!(read_argument(&mut reader), expected, "input: {sample:?}");
+            host.input.endpoints.remove(&id);
+        }
+        drop(host); // The writer drains queued history before the store is read.
+        let store = history41::open(&history_path).unwrap();
+        let entries =
+            history41::recent_commands(&store, history41::HistoryQuery::cwd(root.path(), 10))
+                .unwrap();
+        let commands: Vec<_> = entries.iter().map(|entry| entry.command.as_str()).collect();
+        assert_eq!(commands, ["auditarg Z"]);
+    }
 
     #[test]
     fn legacy_input_preserves_both_characters_of_uncombined_key_text() {

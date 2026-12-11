@@ -3,6 +3,7 @@ use terminal41::ShellIntegrationPhase;
 
 use super::InputEndpoint;
 use super::command_editor_input_context;
+use super::shell_edit::ShellEditError;
 use super::write_host_bytes;
 
 #[derive(Default)]
@@ -95,6 +96,7 @@ pub(crate) fn handoff_shell_input(
 pub(crate) fn sync_shell_input(
     target: &mut InputEndpoint,
     view: &CommandLineView,
+    allow_handoff: bool,
 ) -> Result<bool, &'static str> {
     if !shell_editing_active(target) {
         return Ok(false);
@@ -125,7 +127,16 @@ pub(crate) fn sync_shell_input(
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(true)
         }
-        Err(error) => {
+        Err(ShellEditError::RequiresShell) if allow_handoff => {
+            restore_shell_editor(target);
+            suspend_shell_editing(target);
+            Ok(false)
+        }
+        Err(ShellEditError::RequiresShell) => {
+            restore_shell_editor(target);
+            Err("This edit requires the shell's own editing keys")
+        }
+        Err(ShellEditError::Invalid(error)) => {
             restore_shell_editor(target);
             Err(error)
         }

@@ -1,5 +1,11 @@
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShellEditError {
+    RequiresShell,
+    Invalid(&'static str),
+}
+
 /// Translate a buffer transform into the shell's ordinary editing keys.
 pub(super) fn shell_edit_bytes(
     before: &str,
@@ -8,19 +14,32 @@ pub(super) fn shell_edit_bytes(
     after_cursor: usize,
     bracketed_paste: bool,
     app_cursor: bool,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, ShellEditError> {
     if !before.is_char_boundary(before_cursor) || !after.is_char_boundary(after_cursor) {
-        return Err("invalid cursor boundary");
+        return Err(ShellEditError::Invalid("invalid cursor boundary"));
     }
     if after
         .chars()
         .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
     {
-        return Err("control characters cannot be inserted into shell input");
+        return Err(ShellEditError::Invalid(
+            "control characters cannot be inserted into shell input",
+        ));
     }
     if before == after {
+        if before_cursor != after_cursor && !has_portable_editing_units(before) {
+            return Err(ShellEditError::RequiresShell);
+        }
         let mut bytes = Vec::new();
-        move_cursor(&mut bytes, before, before_cursor, after_cursor, app_cursor);
+        move_cursor(&mut bytes, before_cursor, after_cursor, app_cursor);
+        return Ok(bytes);
+    }
+    if before_cursor == before.len()
+        && after_cursor == after.len()
+        && let Some(appended) = after.strip_prefix(before)
+    {
+        let mut bytes = Vec::new();
+        insert_text(&mut bytes, appended, bracketed_paste)?;
         return Ok(bytes);
     }
     let prefix = before
@@ -38,38 +57,56 @@ pub(super) fn shell_edit_bytes(
         .sum::<usize>();
     let removed = &before[prefix..before.len() - suffix];
     let inserted = &after[prefix..after.len() - suffix];
-    // Without bracketed paste, the shell can treat a newline as Enter
-    // and a tab as completion rather than inserting them into the buffer.
-    if !bracketed_paste && inserted.contains(['\n', '\t']) {
-        return Err("Multiline input and literal tabs require shell bracketed paste");
+    let removed_end = before.len() - suffix;
+    let inserted_end = after.len() - suffix;
+    // Different shells move and delete by different units for Unicode, and
+    // movement across lines depends on the shell's redraw and prompt.
+    if ((before_cursor != removed_end || !removed.is_empty())
+        && !has_portable_editing_units(before))
+        || (inserted_end != after_cursor && !has_portable_editing_units(after))
+    {
+        return Err(ShellEditError::RequiresShell);
     }
     let mut bytes = Vec::new();
-    move_cursor(&mut bytes, before, before_cursor, prefix, app_cursor);
-    for _ in 0..shell_character_count(removed) {
-        bytes.extend_from_slice(b"\x1b[3~");
-    }
-    if !inserted.is_empty() {
-        if bracketed_paste {
-            bytes.extend_from_slice(b"\x1b[200~");
-        }
-        bytes.extend_from_slice(inserted.as_bytes());
-        if bracketed_paste {
-            bytes.extend_from_slice(b"\x1b[201~");
-        }
-    }
-    move_cursor(
-        &mut bytes,
-        after,
-        after.len() - suffix,
-        after_cursor,
-        app_cursor,
-    );
+    move_cursor(&mut bytes, before_cursor, removed_end, app_cursor);
+    // Backspace is available in standard Emacs keymaps, including Zsh
+    // installations that do not bind the terminal's forward Delete key.
+    bytes.resize(bytes.len() + removed.len(), b'\x7f');
+    insert_text(&mut bytes, inserted, bracketed_paste)?;
+    move_cursor(&mut bytes, inserted_end, after_cursor, app_cursor);
     Ok(bytes)
+}
+
+fn insert_text(
+    bytes: &mut Vec<u8>,
+    text: &str,
+    bracketed_paste: bool,
+) -> Result<(), ShellEditError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    // Without bracketed paste, newline and tab can submit or complete input.
+    if !bracketed_paste && text.contains(['\n', '\t']) {
+        return Err(ShellEditError::Invalid(
+            "Multiline input and literal tabs require shell bracketed paste",
+        ));
+    }
+    if bracketed_paste {
+        bytes.extend_from_slice(b"\x1b[200~");
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    if bracketed_paste {
+        bytes.extend_from_slice(b"\x1b[201~");
+    }
+    Ok(())
+}
+
+fn has_portable_editing_units(text: &str) -> bool {
+    text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
 }
 
 fn move_cursor(
     bytes: &mut Vec<u8>,
-    text: &str,
     from: usize,
     to: usize,
     app_cursor: bool,
@@ -80,18 +117,9 @@ fn move_cursor(
         (false, false) => b"\x1b[C",
         (false, true) => b"\x1bOC",
     };
-    for _ in 0..shell_character_count(&text[from.min(to)..from.max(to)]) {
+    for _ in 0..from.abs_diff(to) {
         bytes.extend_from_slice(key);
     }
-}
-
-fn shell_character_count(text: &str) -> usize {
-    // Readline moves over base characters with their zero-width marks. A
-    // terminal grapheme such as a ZWJ emoji can contain several such units.
-    text.chars()
-        .enumerate()
-        .filter(|(index, ch)| *index == 0 || unicode_width::UnicodeWidthChar::width(*ch) != Some(0))
-        .count()
 }
 
 #[cfg(test)]
@@ -111,11 +139,11 @@ mod tests {
         );
         assert_eq!(
             shell_edit_bytes("echo old", 8, "echo new", 8, true, false).unwrap(),
-            b"\x1b[D\x1b[D\x1b[D\x1b[3~\x1b[3~\x1b[3~\x1b[200~new\x1b[201~"
+            b"\x7f\x7f\x7f\x1b[200~new\x1b[201~"
         );
         assert_eq!(
             shell_edit_bytes("abc", 1, "ac", 1, true, true).unwrap(),
-            b"\x1b[3~"
+            b"\x1bOC\x7f"
         );
     }
 

@@ -340,7 +340,7 @@ pub(crate) fn insert_command_editor_text(
         reset_viewport_and_invalidate(&mut terminal);
         terminal.clear_selection();
     }
-    set_command_editor_view(host, tab_id, view)
+    set_command_editor_view(host, tab_id, view, false)
 }
 
 pub(crate) fn permission_choice_at(

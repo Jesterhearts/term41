@@ -153,16 +153,19 @@ pub(crate) fn set_command_editor_view(
     host: &mut WindowHost,
     tab_id: TabId,
     mut view: Option<CommandLineView>,
+    allow_handoff: bool,
 ) -> Result<bool, &'static str> {
     let sync_result = if let Some(view) = &view
         && let Some(target) = host.input.endpoints.get_mut(&tab_id)
     {
-        super::sync_shell_input(target, view)
+        super::sync_shell_input(target, view, allow_handoff)
     } else {
         Ok(false)
     };
-    if sync_result.is_err() {
-        view = command_editor_view_for_tab(host, tab_id);
+    match sync_result {
+        Ok(false) => view = None,
+        Err(_) => view = command_editor_view_for_tab(host, tab_id),
+        Ok(true) => {}
     }
     if host.input.active_tab == Some(tab_id) {
         let request = view
@@ -224,7 +227,7 @@ pub(crate) fn refresh_command_editor_view_for_tab(
     tab_id: TabId,
 ) {
     let view = command_editor_view_for_tab(host, tab_id);
-    if let Err(error) = set_command_editor_view(host, tab_id, view) {
+    if let Err(error) = set_command_editor_view(host, tab_id, view, false) {
         show_toast(host, error);
     }
 }

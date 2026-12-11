@@ -579,10 +579,10 @@ Notes:
   fi
   ```
 
-- `[command_editor]` enables inline shell editing. Each edit is translated into ordinary Left/Right
-  and Delete keys, text input, and bracketed paste. The shell holds and draws the live command line.
-  There is no editor box or reserved editor area. `Ctrl+Shift+D` toggles term41's editing for the
-  runtime session without rewriting the config file.
+- `[command_editor]` enables inline shell editing. It uses ordinary Left/Right and Backspace keys,
+  text input, and bracketed paste. The shell holds and draws the live command line. There is no
+  editor box or reserved editor area. `Ctrl+Shift+D` toggles term41's editing for the runtime
+  session without rewriting the config file.
 
   Editing starts at an empty prompt identified by OSC 133 / OSC 633 markers. Enabling
   `command_editor` in the config also enables the existing basic lifecycle hooks for newly spawned
@@ -590,12 +590,15 @@ Notes:
   already contains input when you enable editing, term41 waits for the next empty prompt. Disabling
   it leaves the current command in the shell.
 
-  Use the shell's normal insertion/Emacs keymap with standard arrows and Delete. Set
+  Use the shell's normal insertion/Emacs keymap with standard arrows and Backspace. Set
   `vim_mode = true` for term41's Vim bindings rather than enabling the shell's own Vi mode. Custom
   bindings for the generated keys can change how the shell interprets edits. An unhandled key that
   reaches the shell hands editing back to it until the next empty prompt; `Ctrl+L` can redraw
-  without ending term41 editing. Running commands and alternate-screen applications receive normal
-  terminal input.
+  without ending term41 editing. Appending Unicode and multiline paste work in the inline editor. If
+  cursor movement or deletion on those lines depends on how the shell counts characters or handles
+  lines, the corresponding navigation or editing key goes directly to the shell. Term41 does not
+  save a local history entry after handing off a line. Running commands and alternate-screen
+  applications receive normal terminal input.
 
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands
