@@ -164,13 +164,19 @@ pub(crate) fn scene_for_synchronized_update(
     let Some(committed) = &incoming.synchronized_scene else {
         return (presented, false);
     };
-    if presented
-        .as_ref()
-        .is_some_and(|scene| scene.snapshot.generation == committed.snapshot.generation)
-    {
+    if presented.as_ref().is_some_and(|scene| {
+        scene
+            .snapshot
+            .synchronized_scene
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, committed))
+    }) {
         return (presented, false);
     }
     let mut snapshot = committed.snapshot.as_ref().clone();
+    // Image-only changes do not have to advance a row generation. Track
+    // the scene that was presented so a new capture still gets painted.
+    snapshot.synchronized_scene = Some(committed.clone());
     renderer41::frame_state::apply_sticky_prompt(&mut snapshot, committed.sticky_prompt.clone());
     (
         Some(PresentedTerminalScene {
@@ -180,6 +186,22 @@ pub(crate) fn scene_for_synchronized_update(
         }),
         true,
     )
+}
+
+#[test]
+fn a_different_synchronized_capture_is_presented_even_if_rows_are_unchanged() {
+    let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+    terminal.process(b"\x1b[?2026h");
+    let (_, first) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+    let (presented, changed) = scene_for_synchronized_update(first.output_buffer(), None);
+    assert!(changed);
+    let (presented, changed) = scene_for_synchronized_update(first.output_buffer(), presented);
+    assert!(!changed);
+
+    terminal.process(b"\x1b[?2026l\x1b[?2026h");
+    let (_, next) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+    let (_, changed) = scene_for_synchronized_update(next.output_buffer(), presented);
+    assert!(changed);
 }
 
 #[derive(Default)]
