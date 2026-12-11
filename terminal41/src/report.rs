@@ -426,11 +426,10 @@ fn encode_sdesig(
 pub(crate) fn deccir_report(
     screen: &Screen,
     viewport: &Viewport,
-    on_alt_screen: bool,
     _modes: &TerminalModes,
     drcs: &DrcsStore,
 ) -> Option<String> {
-    let row = screen::cursor_report_row(screen, viewport, on_alt_screen) + 1;
+    let row = screen::cursor_report_row(screen, viewport) + 1;
     let col = crate::parser::visible_cursor_column(screen, viewport) + 1;
     let pgl = screen.charset.gl_slot() as u8;
     let pgr = screen.charset.gr_slot() as u8;

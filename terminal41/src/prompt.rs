@@ -1054,7 +1054,7 @@ pub fn select_command_at(
     *selection = Some(Selection {
         anchor,
         head,
-        mode: SelectionMode::Char,
+        mode: SelectionMode::Exact,
         rendered: false,
         origin: anchor,
     });
@@ -1097,7 +1097,7 @@ fn select_rendered_command_for_prompt(
     *selection = Some(Selection {
         anchor,
         head,
-        mode: SelectionMode::Char,
+        mode: SelectionMode::Exact,
         rendered: true,
         origin: anchor,
     });

@@ -401,14 +401,20 @@ mod command_block_tests {
     }
 
     #[test]
-    fn cpr_reports_bottom_aligned_active_block_cursor_row() {
+    fn cpr_can_restore_the_cursor_in_a_bottom_aligned_active_block() {
         let mut term = TestTerm::new(10, 5, 100, 16, 8);
 
         term.process(b"old");
         term.process(b"\x1b]133;A\x07$ ");
         term.process(b"\x1b[6n");
 
-        assert_eq!(term.take_pending_output(), b"\x1b[5;3R");
+        let mut reported = term.take_pending_output();
+        assert_eq!(reported, b"\x1b[1;3R");
+        *reported.last_mut().unwrap() = b'H';
+        term.process(b"\x1b[4;1H");
+        term.process(&reported);
+        term.process(b"X");
+        assert!(row_text(&term.active.grid.rows[0]).starts_with("$ X"));
     }
 
     #[test]
@@ -422,14 +428,14 @@ mod command_block_tests {
     }
 
     #[test]
-    fn private_cpr_reports_bottom_aligned_active_block_cursor_row() {
+    fn private_cpr_reports_active_block_grid_coordinates() {
         let mut term = TestTerm::new(10, 5, 100, 16, 8);
 
         term.process(b"old");
         term.process(b"\x1b]133;A\x07$ ");
         term.process(b"\x1b[?6n");
 
-        assert_eq!(term.take_pending_output(), b"\x1b[?5;3;1R");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1;3;1R");
     }
 
     #[test]

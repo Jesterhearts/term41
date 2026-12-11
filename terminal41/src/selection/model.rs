@@ -55,6 +55,17 @@ impl Selection {
         }
     }
 
+    pub fn restart_at_ordered_start(&self) -> Self {
+        let (start, _) = self.ordered();
+        Self {
+            anchor: start,
+            head: start,
+            mode: SelectionMode::Char,
+            rendered: self.rendered,
+            origin: start,
+        }
+    }
+
     /// A Char-mode selection that hasn't been dragged off the anchor is
     /// considered empty - right-click paste treats it that way so a click
     /// followed by a right-click yields a paste rather than a zero-width copy.

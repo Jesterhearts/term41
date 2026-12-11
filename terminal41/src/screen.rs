@@ -704,18 +704,12 @@ pub(super) fn cursor_viewport_row(
             .min(visible_rows - 1)
 }
 
-/// Host reports use physical rows only after command-block rendering has
-/// started. Before that boundary, DEC/app cursor reports stay unshifted even
-/// if UI code bottom-aligns sparse primary-screen content.
+/// Cursor reports use the same grid coordinates as cursor addressing.
 pub(super) fn cursor_report_row(
     screen: &Screen,
     viewport: &Viewport,
-    on_alt_screen: bool,
 ) -> u32 {
-    if on_alt_screen || page_memory_active(screen) || !command_block_rendering_active(screen) {
-        return screen.cursor.row.min(viewport.rows.saturating_sub(1));
-    }
-    cursor_viewport_row(screen, viewport, on_alt_screen)
+    screen.cursor.row.min(viewport.rows.saturating_sub(1))
 }
 
 pub(super) fn cursor_within_horizontal_margins(screen: &Screen) -> bool {
@@ -739,10 +733,6 @@ pub(super) fn scroll_up_in_margin_rectangle(
         screen.right_margin,
         1,
     );
-}
-
-fn command_block_rendering_active(screen: &Screen) -> bool {
-    screen.active_command_block_started || !screen.scrollback_blocks.is_empty()
 }
 
 fn rendered_active_block_top(screen: &Screen) -> u32 {

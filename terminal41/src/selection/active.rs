@@ -67,17 +67,13 @@ pub fn extend_selection_from_start(
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
-    let (start, _) = selection.ordered();
-    absolute_row_to_local(screen, start.row)?;
-    let (head, _) = selection_hit(screen, viewport, screen_row, col)?;
-
-    Some(Selection {
-        anchor: start,
-        head,
-        mode: SelectionMode::Char,
-        rendered: selection.rendered,
-        origin: start,
-    })
+    extend_selection(
+        &selection.restart_at_ordered_start(),
+        screen,
+        viewport,
+        col,
+        screen_row,
+    )
 }
 
 /// Whether a viewport cell is covered by the current selection.

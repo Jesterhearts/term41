@@ -47,7 +47,6 @@ use private_modes::query_private_mode_by_id;
 fn cursor_report_position(
     screen: &Screen,
     viewport: &Viewport,
-    on_alt_screen: bool,
 ) -> (u32, u32) {
     let col = super::visible_cursor_column(screen, viewport);
     if screen.origin_mode {
@@ -58,7 +57,7 @@ fn cursor_report_position(
                 + 1,
         );
     }
-    let row = screen::cursor_report_row(screen, viewport, on_alt_screen);
+    let row = screen::cursor_report_row(screen, viewport);
     (row + 1, col + 1)
 }
 
@@ -507,7 +506,7 @@ fn apply_main_csi(
             conformance::write_csi(
                 pending_output,
                 modes.c1_mode,
-                format_args!("?{level};4;7{udk_feature};21;22;28;29{macro_feature}c"),
+                format_args!("?{level};4;7{udk_feature};21;22;28{macro_feature}c"),
             );
         }
         MainCsiAction::DeviceStatusReport { selector } => {
@@ -520,7 +519,7 @@ fn apply_main_csi(
                     conformance::write_csi(pending_output, modes.c1_mode, format_args!("0n"));
                 }
                 DsrParameters::Cpr => {
-                    let (row, col) = cursor_report_position(screen, &viewport, *on_alt_screen);
+                    let (row, col) = cursor_report_position(screen, &viewport);
                     conformance::write_csi(
                         pending_output,
                         modes.c1_mode,
@@ -1263,7 +1262,7 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::PrivateDeviceStatusReport { selector } => {
             if selector == DsrParameters::Cpr as u16 {
-                let (row, col) = cursor_report_position(screen, viewport, *on_alt_screen);
+                let (row, col) = cursor_report_position(screen, viewport);
                 let page = screen
                     .page_memory
                     .as_ref()
@@ -1317,9 +1316,7 @@ pub(crate) fn csi_apply(
         }
         ParsedCsiAction::ReportStatus { selector } => match selector {
             1 => {
-                if let Some(report) =
-                    crate::deccir_report(screen, viewport, *on_alt_screen, modes, drcs)
-                {
+                if let Some(report) = crate::deccir_report(screen, viewport, modes, drcs) {
                     conformance::write_dcs(
                         pending_output,
                         modes.c1_mode,
