@@ -498,6 +498,7 @@ impl WindowHost {
                     }
                 }
                 NewTabEvent::Open(launch) => queue_input_tab(self, launch),
+                NewTabEvent::OpenFromActiveTab => open_input_tab(self),
             }
         }
         self.keyboard.modifiers = modifiers;
@@ -671,9 +672,9 @@ impl WindowHost {
                 if !f {
                     if let Some(input) = &mut self.input.new_tab_input {
                         let before = input.events.len();
-                        input
-                            .events
-                            .retain(|event| matches!(event, NewTabEvent::Open(_)));
+                        input.events.retain(|event| {
+                            matches!(event, NewTabEvent::Open(_) | NewTabEvent::OpenFromActiveTab)
+                        });
                         if input.events.len() < before {
                             show_toast(self, "Queued input canceled when the window lost focus");
                         }
@@ -1023,6 +1024,12 @@ fn show_tab_open_error(
 }
 
 pub(crate) fn open_input_tab(host: &mut WindowHost) {
+    if let Some(input) = &mut host.input.new_tab_input
+        && input.transferring_tab.is_some()
+    {
+        input.push(NewTabEvent::OpenFromActiveTab);
+        return;
+    }
     let launch = host
         .input
         .active_tab

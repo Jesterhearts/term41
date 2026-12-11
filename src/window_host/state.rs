@@ -218,6 +218,14 @@ impl Drop for Tab {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RecordingStart {
+    #[default]
+    Idle,
+    Preparing,
+    Canceled,
+}
+
 pub(crate) struct InputEndpoint {
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
@@ -225,7 +233,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) writer: PtyWriter,
     pub(crate) foreground: pty_pipe41::PtyForeground,
     pub(crate) recorder: RecorderControl,
-    pub(crate) recording_start_pending: bool,
+    pub(crate) recording_start: RecordingStart,
     pub(crate) command_editor: CommandEditor,
     pub(crate) hooked_shell: Option<hooks41::Shell>,
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
@@ -490,6 +498,7 @@ pub(crate) enum NewTabEvent {
     ),
     ImeCommit(String),
     Open(crate::session::SessionLaunch),
+    OpenFromActiveTab,
 }
 
 impl NewTabInput {

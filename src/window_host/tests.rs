@@ -726,7 +726,7 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
     ));
     for id in [original, replacement] {
         let endpoint = &host.input.endpoints[&id];
-        assert!(!endpoint.recording_start_pending);
+        assert!(endpoint.recording_start == super::state::RecordingStart::Idle);
         assert!(!endpoint.recorder.is_busy());
     }
     assert!(host.modals.recording_popup.is_none());
@@ -901,7 +901,7 @@ pub(crate) fn test_pty_with_wakeup(
         writer,
         foreground: pty.foreground(),
         recorder: crate::output_recording::RecorderControl::new(),
-        recording_start_pending: false,
+        recording_start: Default::default(),
         command_editor: CommandEditor::new(),
         hooked_shell: None,
         shell_editing: Default::default(),
@@ -1153,6 +1153,8 @@ fn canceling_recording_finalization_resumes_pending_permissions() {
 #[test]
 fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     let (mut host, _) = headless_host();
+    let (events, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = events;
     let id = TabId(4);
     host.input.new_tab_input = Some(NewTabInput {
         transferring_tab: Some(id),
@@ -1162,6 +1164,12 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
         winit::event::WindowEvent::Ime(winit::event::Ime::Commit("first".into())),
         false,
     );
+    super::events::open_input_tab(&mut host);
+    assert!(
+        actions
+            .try_iter()
+            .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab(_)))
+    );
     host.finish_input_transfer(TabId(2));
     assert!(
         host.input
@@ -1170,16 +1178,29 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
             .unwrap()
             .has_queued_events()
     );
-    let (endpoint, _pty, mut reader) = test_pty(
+    let (mut endpoint, _pty, mut reader) = test_pty(
         id,
         TestTerm::new_80x24().inner,
         "stty raw -echo; printf ready; exec cat",
     );
     let timeout = std::time::Duration::from_secs(5);
     assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    let environment = vec![(
+        "TERM41_TRANSFER_TEST".into(),
+        "from the attached tab".into(),
+    )];
+    endpoint.shell_history.environment = Some(environment.clone().into());
     host.input.endpoints.insert(id, endpoint);
     host.finish_input_transfer(id);
     host.finish_input_transfer(id);
+    let launch = actions
+        .try_iter()
+        .find_map(|action| match action {
+            crate::renderer::RenderEvent::SpawnNewTab(launch) => Some(launch),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(launch.environment.as_deref(), Some(environment.as_slice()));
     host.input
         .endpoints
         .get_mut(&id)

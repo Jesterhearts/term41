@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use terminal41::ItermDownload;
 
@@ -18,8 +20,17 @@ use super::show_toast;
 
 static FILE_WRITES: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn download_cleanup_pending() -> bool {
-    FILE_WRITES.load(Ordering::Acquire) != 0
+const DOWNLOAD_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) fn download_cleanup_pending(
+    deadline: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if FILE_WRITES.load(Ordering::Acquire) == 0 {
+        *deadline = None;
+        return false;
+    }
+    now < *deadline.get_or_insert(now + DOWNLOAD_SHUTDOWN_GRACE)
 }
 
 struct FileWrite;
@@ -189,6 +200,19 @@ fn save_download(
     save_copy: bool,
     approval: &AtomicBool,
 ) -> io::Result<SaveOutcome> {
+    save_staged_download(path, bytes, save_copy, approval, |staged, bytes| {
+        staged.write_all(bytes)?;
+        staged.as_file().sync_all()
+    })
+}
+
+fn save_staged_download(
+    path: PathBuf,
+    bytes: Vec<u8>,
+    save_copy: bool,
+    approval: &AtomicBool,
+    stage: impl FnOnce(&mut tempfile::NamedTempFile, &[u8]) -> io::Result<()>,
+) -> io::Result<SaveOutcome> {
     FILE_WRITES.fetch_add(1, Ordering::AcqRel);
     let _file_write = FileWrite;
     if !approval.load(Ordering::Acquire) {
@@ -199,8 +223,7 @@ fn save_download(
         .filter(|_| path.is_absolute())
         .ok_or_else(|| io::Error::other("The save location is not an absolute path"))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
+    stage(&mut staged, &bytes)?;
     // Cancellation and the commit compete for the same one-use approval.
     if !approval.swap(false, Ordering::AcqRel) {
         return Ok(SaveOutcome::Canceled);
@@ -371,6 +394,47 @@ mod tests {
             }
             assert!(!approval.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn a_closed_window_can_abandon_a_blocked_save_without_committing() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download");
+        let (mut host, events) = super::super::headless_host();
+        let (blocked, writer_blocked) = mpsc::channel();
+        let (resume, writer_resume) = mpsc::channel();
+        let destination = path.clone();
+        run_save_worker(&mut host, TabId(1), move |approval| {
+            save_staged_download(
+                destination,
+                b"incoming".to_vec(),
+                false,
+                approval,
+                |staged, bytes| {
+                    blocked.send(()).unwrap();
+                    writer_resume.recv().unwrap();
+                    staged.write_all(bytes)
+                },
+            )
+        });
+        writer_blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(host);
+        let now = Instant::now();
+        let mut deadline = None;
+        assert!(download_cleanup_pending(&mut deadline, now));
+        assert!(!download_cleanup_pending(
+            &mut deadline,
+            now + DOWNLOAD_SHUTDOWN_GRACE
+        ));
+        resume.send(()).unwrap();
+        assert!(matches!(
+            receive_save_result(&events).unwrap(),
+            SaveOutcome::Canceled
+        ));
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

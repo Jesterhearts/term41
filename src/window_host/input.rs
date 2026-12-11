@@ -1452,7 +1452,7 @@ pub(crate) fn run_local_action(
             true
         }
         Action::ToggleOutputRecording => {
-            if target.recording_start_pending {
+            if target.recording_start != super::state::RecordingStart::Idle {
                 show_toast(host, "Preparing output recording");
             } else if target.recorder.is_busy() {
                 target.recorder.stop();
@@ -2040,7 +2040,21 @@ fn forward_recorded_repeat(
     };
     super::handoff_shell_input(target, &bytes);
     reset_viewport_and_invalidate(&mut target.terminal.lock());
-    let _ = target.writer.write(&bytes);
+    if !forwarded.deferred
+        && matches!(
+            forwarded.encoding,
+            ForwardedKeyEncoding::Terminal {
+                release_reported: true,
+                ..
+            }
+        )
+    {
+        // Repeats of a press already sent to the terminal must use the same
+        // queue as its release, including if the pending paste is canceled.
+        let _ = target.writer.write_reply(&bytes);
+    } else {
+        let _ = target.writer.write(&bytes);
+    }
     notify_interaction_changed(
         &host.input,
         &mut host.render,
@@ -3108,6 +3122,63 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_delayed_paste_cannot_put_a_kitty_repeat_after_its_release() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        for committed in [false, true] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b[>11u");
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let key = Key::Character("a".into());
+            let physical = PhysicalKey::Code(KeyCode::KeyA);
+            let press = |host: &mut WindowHost, repeat| {
+                handle_key_press(
+                    host,
+                    key.clone(),
+                    KeyLocation::Standard,
+                    physical,
+                    repeat,
+                    key.clone(),
+                    None,
+                );
+            };
+            press(&mut host, false);
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .begin_deferred_write()
+                .unwrap();
+            press(&mut host, true);
+            handle_key_release(&mut host, physical, &key);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            if committed {
+                writer.finish_deferred_write(b"paste").unwrap();
+            } else {
+                assert!(!writer.cancel_deferred_write());
+            }
+            writer.write(b"|").unwrap();
+            let expected = if committed {
+                b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3upaste|".as_slice()
+            } else {
+                b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|".as_slice()
+            };
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn relative_window_and_tab_launches_use_the_same_local_base() {
@@ -3973,11 +4044,16 @@ mod tests {
         });
         press(&mut host, true);
         assert!(host.modals.recording_popup.is_some());
-        assert!(!host.input.endpoints[&tab].recording_start_pending);
+        assert!(
+            host.input.endpoints[&tab].recording_start == super::super::state::RecordingStart::Idle
+        );
         handle_key_release(&mut host, physical, &key);
         press(&mut host, false);
         assert!(host.modals.recording_popup.is_none());
-        assert!(host.input.endpoints[&tab].recording_start_pending);
+        assert!(
+            host.input.endpoints[&tab].recording_start
+                == super::super::state::RecordingStart::Preparing
+        );
         press(&mut host, true);
         host.input
             .endpoints

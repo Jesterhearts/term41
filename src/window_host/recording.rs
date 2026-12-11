@@ -14,6 +14,7 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::notify_interaction_changed;
+use super::state::RecordingStart;
 use crate::output_recording::PreparedRecording;
 use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
@@ -82,10 +83,10 @@ pub(crate) fn prepare_recording_start(
         super::show_toast(host, "Terminal output has closed");
         return;
     }
-    if target.recording_start_pending {
+    if target.recording_start != RecordingStart::Idle {
         return;
     }
-    target.recording_start_pending = true;
+    target.recording_start = RecordingStart::Preparing;
     let preparation = crate::output_recording::RecordingActivity::new();
     let proxy = host.render.event_proxy.clone();
     let spawn = thread::Builder::new()
@@ -108,7 +109,9 @@ pub(crate) fn finish_recording_start(
     let Some(target) = host.input.endpoints.get_mut(&id) else {
         return;
     };
-    target.recording_start_pending = false;
+    if std::mem::take(&mut target.recording_start) != RecordingStart::Preparing {
+        return;
+    }
     if target
         .route
         .exited
@@ -180,6 +183,13 @@ pub(crate) fn finalize_recordings_before_close(
     confirmed: Vec<TabId>,
     tabs: Vec<TabId>,
 ) {
+    for id in &tabs {
+        if let Some(endpoint) = host.input.endpoints.get_mut(id)
+            && endpoint.recording_start == RecordingStart::Preparing
+        {
+            endpoint.recording_start = RecordingStart::Canceled;
+        }
+    }
     let recordings: Vec<_> = tabs
         .iter()
         .filter_map(|id| host.input.endpoints.get(id))
@@ -266,6 +276,49 @@ pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
         RecordingEnd::Io(error) => {
             format!("Recording I/O failed: {error}. Partial recording: {path}.")
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    for ready_first in [false, true] {
+        let (mut host, events) = super::tests::headless_host();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.rec");
+        let id = TabId(1);
+        let (mut endpoint, _pty, _reader) =
+            super::tests::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        endpoint.recording_start = RecordingStart::Preparing;
+        host.input.endpoints.insert(id, endpoint);
+        let prepared = PreparedRecording::with_test_writer(path, Vec::new());
+        if ready_first {
+            finish_recording_start(&mut host, id, prepared);
+            assert!(host.input.endpoints[&id].recorder.is_busy());
+            finalize_recordings_before_close(&mut host, vec![id], vec![id]);
+            assert!(matches!(
+                host.modals.recording_popup,
+                Some(RecordingPopupState::FinishingWindow { .. })
+            ));
+            let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) = events
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected the active recording to finish");
+            };
+            assert!(matches!(result.end, RecordingEnd::Complete));
+            settle_close_recording(&mut host, &result);
+        } else {
+            finalize_recordings_before_close(&mut host, vec![id], vec![id]);
+            assert!(host.input.endpoints[&id].recording_start == RecordingStart::Canceled);
+            finish_recording_start(&mut host, id, prepared);
+            assert!(!host.input.endpoints[&id].recorder.is_busy());
+        }
+        assert!(host.modals.recording_popup.is_none());
     }
 }
 

@@ -322,6 +322,7 @@ struct AppHost {
     last_focused: Option<WindowId>,
     recording_warnings: VecDeque<String>,
     recording_shutdown_deadline: Option<Instant>,
+    download_shutdown_deadline: Option<Instant>,
     initial_launch: Option<Launch>,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -390,6 +391,7 @@ impl AppHost {
             last_focused: None,
             recording_warnings: VecDeque::new(),
             recording_shutdown_deadline: None,
+            download_shutdown_deadline: None,
             initial_launch,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
@@ -970,10 +972,18 @@ impl ApplicationHandler<AppEvent> for AppHost {
         };
         let clipboard_pending =
             clip41::pending_write_deadline().is_some_and(|at| Instant::now() < at);
+        if !finishing_windows {
+            self.download_shutdown_deadline = None;
+        }
+        let download_pending = finishing_windows
+            && crate::window_host::download_cleanup_pending(
+                &mut self.download_shutdown_deadline,
+                now,
+            );
         let cleanup_pending = pty_pipe41::child_cleanup_pending()
             || crate::scripting::script_cleanup_pending()
             || recording_pending
-            || crate::window_host::download_cleanup_pending()
+            || download_pending
             || clipboard_pending;
         if finishing_windows
             && !cleanup_pending
@@ -981,6 +991,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
         {
             if self.recording_shutdown_deadline.is_some() {
                 warn!("Closing with unfinished recordings; their files may be partial");
+            }
+            if self.download_shutdown_deadline.is_some() {
+                warn!("Closing with an unfinished file save");
             }
             clip41::shutdown_platform_workers();
             event_loop.exit();

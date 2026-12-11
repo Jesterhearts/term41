@@ -399,7 +399,7 @@ pub(crate) fn spawn_session(
             writer,
             foreground,
             recorder,
-            recording_start_pending: false,
+            recording_start: Default::default(),
             command_editor: CommandEditor::new(),
             hooked_shell: pty.hooked_shell(),
             shell_editing: Default::default(),
