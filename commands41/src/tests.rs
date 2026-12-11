@@ -779,14 +779,14 @@ fn vim_u_undoes_and_redo_restores_normal_mode_edits() {
     set_cursor(&mut editor, "one ".len());
 
     assert_eq!(vim_text(&mut editor, "D"), EditOutcome::Updated);
-    assert_eq!(editor.view(&settings).text, "");
+    assert_eq!(editor.view(&settings).text, "one ");
     assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).text, "one two");
     assert_eq!(
         apply_input(&mut editor, EditorInput::Redo, &settings),
         EditOutcome::Updated
     );
-    assert_eq!(editor.view(&settings).text, "");
+    assert_eq!(editor.view(&settings).text, "one ");
 }
 
 #[test]
@@ -834,7 +834,7 @@ fn vim_arrow_motion_cancels_a_pending_delete() {
 }
 
 #[test]
-fn vim_d_deletes_current_line() {
+fn vim_d_d_and_capital_d_use_different_ranges() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();
     apply_input(
@@ -845,7 +845,14 @@ fn vim_d_deletes_current_line() {
     set_cursor(&mut editor, "one ".len());
 
     assert_eq!(vim_text(&mut editor, "D"), EditOutcome::Updated);
+    assert_eq!(editor.view(&settings).text, "one \nthree");
+    assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+    assert_eq!(editor.view(&settings).text, "one two\nthree");
+    assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+    assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).text, "three");
+    assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+    assert_eq!(editor.view(&settings).text, "one two\nthree");
 }
 
 #[test]

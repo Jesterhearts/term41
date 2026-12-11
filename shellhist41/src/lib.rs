@@ -1130,6 +1130,17 @@ mod tests {
         let newest = entries.last().unwrap();
         assert_eq!(newest.source, ShellHistorySource::Atuin);
         assert_eq!(newest.command, "entry 100");
+        let ps_readline = root.join("psreadline.txt");
+        std::fs::write(&ps_readline, "Get-Location\n").unwrap();
+        let reported = Some((ps_readline.as_path(), ShellHistorySource::PowerShell));
+        let entries = load_reported_shell_history(context, &options, reported).unwrap();
+        assert_eq!(entries.last().unwrap().command, "entry 100");
+        let options = ShellHistoryOptions {
+            prefer_atuin: false,
+            ..options
+        };
+        let entries = load_reported_shell_history(context, &options, reported).unwrap();
+        assert_eq!(entries.last().unwrap().command, "Get-Location");
         std::fs::remove_dir_all(root).unwrap();
     }
 

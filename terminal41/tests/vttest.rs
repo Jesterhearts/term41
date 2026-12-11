@@ -113,21 +113,31 @@ fn lf_scrolls_within_region() {
 fn ind_at_scroll_bottom_scrolls_region() {
     let mut t = VtTerm::new_80x24();
     t.process(b"\x1b[10;15r"); // region rows 10-15
-    t.process(b"\x1b[15;1H"); // bottom of region
-    t.process(b"bottom");
+    t.process(b"\x1b[9;1Hheader\x1b[10;1Htop\x1b[15;1Hbottom\x1b[16;1Hfooter");
     t.process(b"\x1b[15;1H"); // back to bottom
     t.process(b"\x1bD"); // IND scrolls the region up.
     // cursor stays at row 14 (0-based), region scrolled
     assert_eq!(t.cursor_row(), 14);
+    assert_eq!(t.row_text(8).trim_end(), "header");
+    assert_eq!(t.row_text(9).trim_end(), "");
+    assert_eq!(t.row_text(13).trim_end(), "bottom");
+    assert_eq!(t.row_text(14).trim_end(), "");
+    assert_eq!(t.row_text(15).trim_end(), "footer");
 }
 
 #[test]
 fn ri_at_scroll_top_scrolls_region_down() {
     let mut t = VtTerm::new_80x24();
     t.process(b"\x1b[10;15r"); // region rows 10-15
+    t.process(b"\x1b[9;1Hheader\x1b[10;1Htop\x1b[15;1Hbottom\x1b[16;1Hfooter");
     t.process(b"\x1b[10;1H"); // top of region
     t.process(b"\x1bM"); // RI scrolls the region down.
     assert_eq!(t.cursor_row(), 9);
+    assert_eq!(t.row_text(8).trim_end(), "header");
+    assert_eq!(t.row_text(9).trim_end(), "");
+    assert_eq!(t.row_text(10).trim_end(), "top");
+    assert_eq!(t.row_text(14).trim_end(), "");
+    assert_eq!(t.row_text(15).trim_end(), "footer");
 }
 
 // ---------------------------------------------------------------------------

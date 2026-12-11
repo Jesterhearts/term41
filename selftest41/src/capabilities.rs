@@ -89,46 +89,28 @@ pub fn format_status(
         return truncate("DA1: no reply", width);
     }
 
-    let mut labels = Vec::new();
-    if let Some(level) = report.level
-        && let Some(label) = level_label(level)
-    {
-        labels.push(label);
-    }
-
-    let mut feature_labels: Vec<_> = report
-        .features
-        .iter()
-        .filter_map(|code| feature_label(*code))
-        .collect();
-    feature_labels.sort_by_key(|label| label.sort_key);
-
-    let mut out = String::from("DA1 ");
-    for label in &labels {
-        if push_segment(&mut out, label.short, width) {
-            return truncate(out.trim_end(), width);
+    let mut out = match report.level {
+        Some(level) => format!(
+            "DA1 {}",
+            level_label(level).map_or_else(|| level.to_string(), |label| label.short.to_owned())
+        ),
+        None => "DA1".to_owned(),
+    };
+    let mut codes = report.features.clone();
+    codes.sort_unstable();
+    for code in codes {
+        let label = match (report.level, code) {
+            (Some(1), 2) => "AVO (2)".to_owned(),
+            (Some(1), _) => code.to_string(),
+            _ => {
+                feature_label(code).map_or_else(|| code.to_string(), |label| label.short.to_owned())
+            }
+        };
+        if push_segment(&mut out, &label, width) {
+            break;
         }
     }
-
-    for label in &feature_labels {
-        if push_segment(&mut out, label.short, width) {
-            return out;
-        }
-    }
-
-    if out.len() <= width {
-        return out;
-    }
-
-    let mut partial = String::from("DA1 ");
-    let mut reversed = feature_labels;
-    reversed.sort_by_key(|label| std::cmp::Reverse(label.sort_key));
-    for label in reversed {
-        if push_segment(&mut partial, label.short, width) {
-            return partial;
-        }
-    }
-    truncate(&partial, width)
+    truncate(&out, width)
 }
 
 pub fn describe(report: &CapabilityReport) -> Vec<String> {
@@ -157,9 +139,13 @@ pub fn describe(report: &CapabilityReport) -> Vec<String> {
     } else {
         let mut feature_text = String::from("Feature bits:");
         for code in &report.features {
-            let label = feature_label(*code)
-                .map(|label| label.long.to_string())
-                .unwrap_or_else(|| unknown_feature_label(*code));
+            let label = match (report.level, *code) {
+                (Some(1), 2) => "Advanced Video Option (2)".to_owned(),
+                (Some(1), _) => format!("option-{code}"),
+                _ => feature_label(*code)
+                    .map(|label| label.long.to_string())
+                    .unwrap_or_else(|| unknown_feature_label(*code)),
+            };
             let _ = write!(feature_text, " {}", label);
         }
         lines.push(feature_text);
@@ -172,7 +158,6 @@ pub fn describe(report: &CapabilityReport) -> Vec<String> {
 struct FeatureLabel {
     short: &'static str,
     long: &'static str,
-    sort_key: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +168,10 @@ struct LevelLabel {
 
 fn level_label(level: u16) -> Option<LevelLabel> {
     match level {
+        1 => Some(LevelLabel {
+            short: "VT100",
+            long: "VT100 family (legacy identity)",
+        }),
         61 => Some(LevelLabel {
             short: "VT100-L1",
             long: "VT100 family / level 1",
@@ -208,42 +197,34 @@ fn feature_label(code: u16) -> Option<FeatureLabel> {
         4 => Some(FeatureLabel {
             short: "Sixel",
             long: "Sixel graphics (4)",
-            sort_key: code,
         }),
         7 => Some(FeatureLabel {
             short: "DRCS",
             long: "DRCS / soft chars (7)",
-            sort_key: code,
         }),
         8 => Some(FeatureLabel {
             short: "UDK",
             long: "User-defined keys (8)",
-            sort_key: code,
         }),
         21 => Some(FeatureLabel {
             short: "HScroll",
             long: "Horizontal scrolling (21)",
-            sort_key: code,
         }),
         22 => Some(FeatureLabel {
             short: "Color",
             long: "ANSI color (22)",
-            sort_key: code,
         }),
         28 => Some(FeatureLabel {
             short: "Rect",
             long: "Rectangular ops (28)",
-            sort_key: code,
         }),
         29 => Some(FeatureLabel {
             short: "Locator",
             long: "ANSI text locator (29)",
-            sort_key: code,
         }),
         32 => Some(FeatureLabel {
             short: "Macros",
             long: "Macros (32)",
-            sort_key: code,
         }),
         _ => None,
     }
@@ -286,6 +267,14 @@ fn truncate(
 #[cfg(test)]
 mod tests {
     use super::parse_da1_reply;
+
+    #[test]
+    fn summarizes_legacy_and_unknown_parameters() {
+        let legacy = parse_da1_reply(b"\x1b[?1;2c").unwrap();
+        assert_eq!(super::format_status(&legacy, 80), "DA1 VT100 | AVO (2)");
+        let unknown = parse_da1_reply(b"\x9b?82;93c").unwrap();
+        assert_eq!(super::format_status(&unknown, 80), "DA1 82 | 93");
+    }
 
     #[test]
     fn parses_seven_bit_da1_reply() {

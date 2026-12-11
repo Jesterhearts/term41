@@ -169,6 +169,15 @@ fn lua_worker_rejects_a_broken_input_frame() {
     let mut input = worker.stdin.take().unwrap();
     input.write_all(&0_u32.to_le_bytes()).unwrap();
     input.write_all(b"{broken}\n").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while worker.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("Lua worker did not exit after receiving a malformed frame");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let output = worker.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());

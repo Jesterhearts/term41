@@ -1097,9 +1097,9 @@ fn install_powershell_hooks(
             OsString::from("-NoLogo"),
             OsString::from("-NoExit"),
             OsString::from("-Command"),
-            OsString::from(format!(". {}", powershell_quote(&hook_path))),
+            OsString::from(". $env:TERM41_POWERSHELL_HOOK; Remove-Item Env:TERM41_POWERSHELL_HOOK"),
         ],
-        env: Vec::new(),
+        env: vec![(OsString::from("TERM41_POWERSHELL_HOOK"), hook_path.into())],
     })
 }
 
@@ -1132,10 +1132,6 @@ fn fish_quote(path: &Path) -> String {
             .replace('\\', "\\\\")
             .replace('\'', "\\'")
     )
-}
-
-fn powershell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
 #[cfg(test)]
@@ -1737,6 +1733,24 @@ __term41_precmd
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    #[ignore = "requires pwsh on PATH"]
+    fn powershell_hook_loads_from_a_path_with_a_typographic_apostrophe() {
+        let root = create_temp_dir().unwrap();
+        let parent = root.join("O\u{2019}Neil");
+        fs::create_dir(&parent).unwrap();
+        let hook = install_powershell_hooks(&parent, OsString::from("pwsh"), "test").unwrap();
+        let output = std::process::Command::new(hook.program)
+            .args(["-NoProfile", "-NonInteractive"])
+            .args(hook.args.iter().filter(|arg| *arg != "-NoExit"))
+            .envs(hook.env)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub fn catalog() -> Vec<Demo> {
         },
         Demo {
             title: "Reset & State Restore",
-            summary: "DECSC/DECRC, DECRSPS, DECRSTS, DECTST, and DECSR/DECSRC.",
+            summary: "DECSC/DECRC, DECTST, and DECSR/DECSRC.",
             detail: "Exercises save/restore and reset families, including the secure-reset \
                      confirmation reply.",
             id: DemoId::ResetReports,
@@ -427,12 +427,11 @@ fn run_reset_reports_demo(
     present_step(out)?;
     blank(out)?;
     line(out, "Now issuing DECSR with confirmation parameter 41.")?;
-    out.write_all(b"\x1b[41+p")?;
     present_step(out)?;
     let reply = read_reply(b"\x1b[41+p", Duration::from_millis(200))?;
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;
-    line(out, "DECSR reset the terminal state and returned:")?;
+    line(out, "DECSR reply (reset state was not verified):")?;
     line(out, &format!("  {}", format_reply(&reply)))?;
     present_step(out)?;
     blank(out)?;
@@ -441,10 +440,7 @@ fn run_reset_reports_demo(
     present_step(out)?;
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;
-    line(
-        out,
-        "DECTST 4;1y completed. The screen should now be in default reset state.",
-    )?;
+    line(out, "Sent DECTST 4;1y. Completion was not verified.")?;
     Ok(())
 }
 

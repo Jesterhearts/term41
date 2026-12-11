@@ -366,24 +366,27 @@ in a tooltip. term41 does not use the name as a local path.
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
 
+Pasting a wallpaper updates the current window and the saved wallpaper used by new windows. Clearing
+the saved wallpaper restores the configured background in all open windows.
+
 term41 shows a notification when output recording starts. Saved recordings use the term41 cache
 directory. A recording stops at 128 MiB or when the storage cannot keep up with terminal output.
 term41 indicates whether the recording finished, reached the limit, or contains only partial output.
-Starting a recording removes the oldest completed recordings as needed to stay within 1 GiB and 64
-files. Active recordings reserve up to 128 MiB each and are never removed by this cleanup.
+Starting a recording removes the oldest completed recordings as needed to keep retained recordings
+within 1 GiB and 64 files. Active recordings reserve up to 128 MiB each and are never removed by
+this cleanup. If a retired file cannot be deleted, it can temporarily use disk space beyond the
+retention budget. The next recording start retries the deletion.
 
 </details>
 
 <details>
 <summary><strong>Configuration</strong></summary>
 
-Configuration is loaded from:
-
-```text
-$XDG_CONFIG_HOME/term41/config.toml
-```
-
-On Linux this is usually `~/.config/term41/config.toml`.
+| Platform | Configuration file                                                                                       |
+| -------- | -------------------------------------------------------------------------------------------------------- |
+| Linux    | `$XDG_CONFIG_HOME/term41/config.toml`, or `~/.config/term41/config.toml` if `XDG_CONFIG_HOME` is not set |
+| macOS    | `~/Library/Application Support/term41/config.toml`                                                       |
+| Windows  | `%APPDATA%\term41\config.toml`                                                                           |
 
 Everything is optional. At startup, a missing or unparseable file uses built-in defaults. Most
 settings live-reload on save. If a reload cannot read or parse the file, term41 logs the error and
@@ -391,6 +394,10 @@ keeps the last valid configuration until a later save succeeds.
 
 On macOS and Windows, reducing `scrollback_lines` applies to new tabs. Existing tabs keep their
 limit because the configuration watcher cannot always tell when an in-place save has finished.
+
+Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
+launcher's working directory. Use absolute or home-relative paths to make them work from desktop
+shortcuts as well.
 
 Some individual settings accept invalid values by using their field defaults. Run with `warning`
 level logging to see parsing issues.
@@ -563,9 +570,10 @@ Notes:
 - `[security.limits]` settings live-reload for new protocol actions. They control how much
   macro/UDK/DRCS/kitty graphics state term41 accepts or retains.
 
-- Lua scripts are discovered from `$XDG_CONFIG_HOME/term41/scripts/*.lua`. Each script runs in a
+- Lua scripts are discovered from `scripts/*.lua` next to `config.toml`. Each script runs in a
   separate process and can `require("terminal")` to read the active tab title/cwd and set the
-  current tab title or indicator status text.
+  current tab title or indicator status text. Limits apply per script. Each window starts its own
+  workers for the installed scripts.
 
 - `[security.scripts.<script_name>]` controls which optional libraries a script receives. The
   default sandbox has only basic string/table/math/utf8 support plus `require("terminal")`. The Lua

@@ -166,7 +166,7 @@ fn apply_vim_normal_text(
         '$' => apply_vim_motion(editor, VimMotion::LineEnd),
         'u' => undo_text_edit(editor),
         'x' => vim_delete_under_cursor(editor),
-        'D' => vim_delete_current_line(editor),
+        'D' => apply_vim_operator_motion(editor, VimOperator::Delete, VimMotion::LineEnd),
         'd' => {
             editor.vim_pending = Some(VimPending::Operator(VimOperator::Delete));
             EditOutcome::Updated
