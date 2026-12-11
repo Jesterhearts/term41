@@ -595,10 +595,12 @@ Notes:
   bindings for the generated keys can change how the shell interprets edits. An unhandled key that
   reaches the shell hands editing back to it until the next empty prompt; `Ctrl+L` can redraw
   without ending term41 editing. The editor can insert Unicode text and use bracketed paste for
-  multiline input. If cursor movement or deletion on those lines depends on how the shell counts
-  characters or handles lines, the corresponding navigation or editing key goes to the shell. Term41
-  does not save a local history entry after handing off a line. Running commands and
-  alternate-screen applications receive normal terminal input.
+  multiline input. When term41 cannot safely replay an edit, it passes standard navigation and
+  editing keys, such as arrows, Backspace, and Tab, to the shell. It rejects local-only edits, such
+  as term41 Vim commands, if it cannot replay them. If an edit queued during a clipboard read needs
+  a handoff, term41 cancels that edit and the remaining queued edits. Term41 does not save a local
+  history entry after handing off a line. Running commands and alternate-screen applications receive
+  normal terminal input.
 
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands

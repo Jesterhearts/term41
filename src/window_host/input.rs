@@ -855,18 +855,7 @@ fn handle_command_editor_input(
         }
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
-        let allow_handoff = can_forward_key
-            && matches!(
-                key,
-                Key::Named(
-                    NamedKey::Backspace
-                        | NamedKey::Delete
-                        | NamedKey::ArrowLeft
-                        | NamedKey::ArrowRight
-                        | NamedKey::Home
-                        | NamedKey::End
-                )
-            );
+        let allow_handoff = can_forward_key && shell_handoff_key(key, modifiers);
         let has_edit = view.is_some();
         if !set_command_editor_view(host, tab_id, view, allow_handoff)? && has_edit && allow_handoff
         {
@@ -874,6 +863,37 @@ fn handle_command_editor_input(
         }
     }
     write_error.map_or(Ok(handled), Err)
+}
+
+fn shell_handoff_key(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> bool {
+    // Recognize keys a shell can interpret in its own insertion keymap.
+    // In particular, a term41 Vim command like `x` must not become shell text.
+    matches!(
+        command_editor_input(key, modifiers, false),
+        Some(
+            EditorInput::Backspace
+                | EditorInput::Delete
+                | EditorInput::MoveLeft
+                | EditorInput::MoveRight
+                | EditorInput::MoveHome
+                | EditorInput::MoveEnd
+                | EditorInput::MoveLineStart
+                | EditorInput::MoveLineEnd
+                | EditorInput::MoveWordLeft
+                | EditorInput::MoveWordRight
+                | EditorInput::DeleteWordLeft
+                | EditorInput::DeleteWordRight
+                | EditorInput::KillToStart
+                | EditorInput::KillToEnd
+                | EditorInput::Yank
+                | EditorInput::HistoryPrevious
+                | EditorInput::HistoryNext
+                | EditorInput::Complete
+        )
+    )
 }
 
 pub(crate) fn pending_editor_actions(
@@ -2481,6 +2501,93 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_navigation_hands_the_live_line_and_following_keys_to_the_shell() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let timeout = std::time::Duration::from_secs(5);
+        for (key, code, modifiers, native_bytes) in [
+            (
+                Key::Named(NamedKey::ArrowLeft),
+                KeyCode::ArrowLeft,
+                ModifiersState::empty(),
+                b"\x1b[D".as_slice(),
+            ),
+            (
+                Key::Character("b".into()),
+                KeyCode::KeyB,
+                ModifiersState::ALT,
+                b"\x1bb".as_slice(),
+            ),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            let (mut host, _) = headless_host();
+            let id = TabId(1);
+            let (endpoint, _pty, mut reader) =
+                test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(id, endpoint);
+            host.input.active_tab = Some(id);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+
+            let press = |host: &mut WindowHost, key: Key, code, text| {
+                handle_key_press(
+                    host,
+                    key.clone(),
+                    KeyLocation::Standard,
+                    PhysicalKey::Code(code),
+                    false,
+                    key,
+                    text,
+                );
+            };
+            let line = "a\u{301}Z";
+            press(
+                &mut host,
+                Key::Character(line.into()),
+                KeyCode::KeyA,
+                Some(line.into()),
+            );
+            assert!(
+                host.render
+                    .input_state
+                    .lock()
+                    .command_editor_views
+                    .contains_key(&id)
+            );
+
+            host.keyboard.modifiers = modifiers;
+            press(&mut host, key, code, None);
+            assert!(!super::super::shell_editing_active(
+                &host.input.endpoints[&id]
+            ));
+            assert!(
+                !host
+                    .render
+                    .input_state
+                    .lock()
+                    .command_editor_views
+                    .contains_key(&id)
+            );
+
+            host.keyboard.modifiers = ModifiersState::empty();
+            press(
+                &mut host,
+                Key::Named(NamedKey::Backspace),
+                KeyCode::Backspace,
+                None,
+            );
+            let inserted = format!("\x1b[200~{line}\x1b[201~");
+            let expected = [inserted.as_bytes(), native_bytes, b"\x7f"].concat();
+            assert_eq!(read_pty_until(&mut reader, b"\x7f", timeout), expected);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
