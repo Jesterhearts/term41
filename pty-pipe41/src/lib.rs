@@ -28,6 +28,8 @@ use portable_pty::CommandBuilder;
 use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
+#[cfg(windows)]
+use portable_pty::win::conpty::ConPtyMasterPty;
 
 #[macro_use]
 extern crate log;
@@ -60,6 +62,7 @@ impl Drop for ChildWatcherLifetime {
 }
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(30);
+const LEGACY_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 
 /// Read half of a PTY connection. Shares a bounded output ring and the
@@ -67,6 +70,8 @@ const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 /// PTY data can be drained and parsed without touching the render thread.
 pub struct PtyReader {
     pump_thread: Thread,
+    #[cfg(all(test, windows))]
+    pump: Option<(thread::JoinHandle<()>, bool)>,
     stop_pump: Arc<AtomicBool>,
     /// Coalesce flag shared with the pty-reader thread. The reader
     /// only unparks the consumer thread on the false->true transition, so
@@ -75,8 +80,26 @@ pub struct PtyReader {
     pending_read: Arc<AtomicBool>,
     output: Arc<parking_lot::Mutex<OutputBuffer>>,
     child_exited_at: Arc<OnceLock<Instant>>,
+    exit_drain: ExitDrain,
+    close_legacy_console: Option<ReaderSignal>,
+    cancel_native_read: Option<ReaderSignal>,
     #[cfg(unix)]
     cancel_poll: Option<std::os::unix::net::UnixStream>,
+}
+
+type ReaderSignal = Box<dyn FnOnce() + Send + Sync>;
+
+#[derive(Default)]
+enum ExitDrain {
+    #[default]
+    Reading,
+    Closing(Instant),
+    Cutoff,
+}
+
+enum ExitDrainAction {
+    CloseLegacyConsole { hard_limit: Instant },
+    Cutoff,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,39 +146,101 @@ impl PtyReader {
         }
     }
 
-    /// Bound the idle drain if a descendant still holds the slave PTY open.
-    pub fn drain_deadline(
-        &self,
-        last_output_or_start: Instant,
-    ) -> Option<Instant> {
-        // Startup can hold the terminal worker while the child has already
-        // exited and the pump is waiting for space in the ring.
-        self.child_exited_at
-            .get()
-            .map(|exited| (*exited).max(last_output_or_start) + EXIT_DRAIN_TIMEOUT)
-    }
-
-    /// Stop accepting new reads even if inherited PTY handles keep producing
-    /// output after the child has exited.
-    pub fn drain_limit(
+    /// Deadline for the next drain action if the consumer is waiting for
+    /// output.
+    pub fn next_exit_drain_deadline(
         &self,
         consumer_started: Instant,
+        last_output_or_start: Instant,
     ) -> Option<Instant> {
-        self.child_exited_at
-            .get()
-            .map(|exited| (*exited).max(consumer_started) + EXIT_DRAIN_LIMIT)
+        self.exit_drain_step(consumer_started, last_output_or_start, true)
+            .map(|(deadline, _)| deadline)
     }
 
-    pub fn stop_reading(&self) {
+    fn exit_drain_step(
+        &self,
+        consumer_started: Instant,
+        last_output_or_start: Instant,
+        idle: bool,
+    ) -> Option<(Instant, ExitDrainAction)> {
+        match self.exit_drain {
+            ExitDrain::Reading => {
+                let exited = *self.child_exited_at.get()?;
+                // Startup may have filled the output ring before the consumer
+                // started. Allow it a full window to read that output.
+                let hard_limit = exited.max(consumer_started) + EXIT_DRAIN_LIMIT;
+                let idle_limit = exited.max(last_output_or_start) + EXIT_DRAIN_TIMEOUT;
+                if idle && idle_limit < hard_limit {
+                    let action = if self.close_legacy_console.is_some() {
+                        ExitDrainAction::CloseLegacyConsole { hard_limit }
+                    } else {
+                        ExitDrainAction::Cutoff
+                    };
+                    Some((idle_limit, action))
+                } else {
+                    Some((hard_limit, ExitDrainAction::Cutoff))
+                }
+            }
+            ExitDrain::Closing(deadline) => Some((deadline, ExitDrainAction::Cutoff)),
+            ExitDrain::Cutoff => None,
+        }
+    }
+
+    /// Advance the exit drain. Returns true when new reads were cut off.
+    /// A legacy console is asked to close at idle while reads remain active
+    /// so the pump can capture output written by `ClosePseudoConsole`.
+    pub fn advance_exit_drain(
+        &mut self,
+        consumer_started: Instant,
+        last_output_or_start: Instant,
+        idle: bool,
+        now: Instant,
+    ) -> bool {
+        let Some((deadline, action)) =
+            self.exit_drain_step(consumer_started, last_output_or_start, idle)
+        else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        if let ExitDrainAction::CloseLegacyConsole { hard_limit } = action
+            && now < hard_limit
+        {
+            self.request_legacy_close();
+            self.exit_drain = ExitDrain::Closing((now + LEGACY_CLOSE_GRACE).min(hard_limit));
+            return false;
+        }
+        self.exit_drain = ExitDrain::Cutoff;
+        self.stop_reading();
+        true
+    }
+
+    fn request_legacy_close(&mut self) {
+        if let Some(close) = self.close_legacy_console.take() {
+            close();
+        }
+    }
+
+    fn stop_reading(&mut self) {
         let mut output = self.output.lock();
         output.state = match output.state {
             PumpOutput::Reading => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
             PumpOutput::Staged(remaining) => PumpOutput::DrainingStaged(remaining),
             _ => return,
         };
+        drop(output);
         self.pump_thread.unpark();
+        self.interrupt_native_read();
+    }
+
+    fn interrupt_native_read(&mut self) {
         #[cfg(unix)]
         cancel_poll(self.cancel_poll.as_ref());
+        if let Some(cancel) = self.cancel_native_read.take() {
+            cancel();
+        }
+        self.request_legacy_close();
     }
 
     /// Number of bytes already accepted from the PTY, including a staged read.
@@ -224,12 +309,11 @@ impl PtyReader {
 
 impl Drop for PtyReader {
     fn drop(&mut self) {
-        // This wakes a full-buffer wait. A native read already in progress
-        // returns when the PTY yields data or closes during child teardown.
+        // This wakes a full-buffer wait. Also release any blocked native
+        // read, even if other session handles still own the PTY.
         self.stop_pump.store(true, Ordering::Release);
         self.pump_thread.unpark();
-        #[cfg(unix)]
-        cancel_poll(self.cancel_poll.as_ref());
+        self.interrupt_native_read();
     }
 }
 
@@ -476,11 +560,12 @@ impl Pty {
 
         #[cfg(unix)]
         let (reader, writer, cancel_reader_poll) = unix_master_io(pair.master.as_ref())?;
-        #[cfg(not(unix))]
-        let (reader, writer) = (
-            pair.master.try_clone_reader().map_err(io::Error::other)?,
-            pair.master.take_writer().map_err(io::Error::other)?,
-        );
+        #[cfg(windows)]
+        let console = (pair.master.as_ref() as &dyn MasterPty)
+            .downcast_ref::<ConPtyMasterPty>()
+            .ok_or_else(|| io::Error::other("native Windows PTY is not ConPTY"))?;
+        #[cfg(windows)]
+        let writer = console.take_writer().map_err(io::Error::other)?;
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         let pty_writer = PtyWriter::spawn(writer)?;
 
@@ -494,6 +579,16 @@ impl Pty {
             })?,
             reaped: false,
         };
+        #[cfg(windows)]
+        let (reader, cancel_output) = console
+            .take_reader()
+            .map_err(|error| child_started_error(io::Error::other(error)))?;
+        #[cfg(windows)]
+        let (close_console, console_released) = console.close_handle();
+        #[cfg(windows)]
+        let legacy_console = (!console_released).then_some(close_console);
+        #[cfg(windows)]
+        let legacy_pump_console = legacy_console.clone();
         // Drop our handle on the slave so the child is the only side keeping
         // it open; that way closing the master at shutdown delivers SIGHUP
         // (or the ConPTY equivalent) cleanly.
@@ -532,6 +627,10 @@ impl Pty {
                     &pump_output,
                     disable_input,
                 );
+                #[cfg(windows)]
+                if let Some(console) = legacy_pump_console {
+                    console.close();
+                }
                 if let Some(consumer) = data_thread.get() {
                     consumer.unpark();
                 }
@@ -539,10 +638,22 @@ impl Pty {
             .map_err(child_started_error)?;
         let pty_reader = PtyReader {
             pump_thread: pump.thread().clone(),
+            #[cfg(all(test, windows))]
+            pump: Some((pump, console_released)),
             stop_pump,
             pending_read,
             output,
             child_exited_at,
+            exit_drain: ExitDrain::default(),
+            #[cfg(windows)]
+            close_legacy_console: legacy_console
+                .map(|console| Box::new(move || console.close()) as ReaderSignal),
+            #[cfg(windows)]
+            cancel_native_read: Some(Box::new(move || cancel_output.cancel())),
+            #[cfg(unix)]
+            close_legacy_console: None,
+            #[cfg(unix)]
+            cancel_native_read: None,
             #[cfg(unix)]
             cancel_poll: Some(cancel_reader_poll),
         };
@@ -1394,23 +1505,163 @@ mod tests {
     fn child_that_exits_during_startup_gets_a_full_drain_window() {
         let reader = PtyReader {
             pump_thread: thread::current(),
+            #[cfg(windows)]
+            pump: None,
             stop_pump: Arc::default(),
             pending_read: Arc::default(),
             output: Arc::default(),
             child_exited_at: Arc::default(),
+            exit_drain: ExitDrain::default(),
+            close_legacy_console: None,
+            cancel_native_read: None,
             #[cfg(unix)]
             cancel_poll: None,
         };
         let started = Instant::now();
-        assert_eq!(reader.drain_deadline(started), None);
+        assert_eq!(reader.next_exit_drain_deadline(started, started), None);
         reader
             .child_exited_at
             .set(started - Duration::from_secs(3))
             .unwrap();
         assert_eq!(
-            reader.drain_deadline(started),
+            reader.next_exit_drain_deadline(started, started),
             Some(started + EXIT_DRAIN_TIMEOUT)
         );
+    }
+
+    fn console_drain_test_reader(
+        close: impl FnOnce() + Send + Sync + 'static,
+        legacy: bool,
+        started: Instant,
+    ) -> (PtyReader, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        struct DelayedRead {
+            started: Option<mpsc::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Read for DelayedRead {
+            fn read(
+                &mut self,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
+                let Some(started) = self.started.take() else {
+                    return Ok(0);
+                };
+                started.send(()).unwrap();
+                self.release.recv_timeout(TEST_TIMEOUT).unwrap();
+                buf[..4].copy_from_slice(b"tail");
+                Ok(4)
+            }
+        }
+
+        let (entered_read, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let input = DelayedRead {
+            started: Some(entered_read),
+            release: release_rx,
+        };
+        let stop_pump = Arc::new(AtomicBool::new(false));
+        let pending_read = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
+        let pump = {
+            let stop_pump = stop_pump.clone();
+            let pending_read = pending_read.clone();
+            let output = output.clone();
+            thread::spawn(move || {
+                pump_reader(
+                    started,
+                    input,
+                    Arc::default(),
+                    pending_read,
+                    stop_pump,
+                    &output,
+                    || {},
+                );
+            })
+        };
+        entered_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        let signal: ReaderSignal = Box::new(close);
+        let (close_legacy_console, cancel_native_read) = if legacy {
+            (Some(signal), None)
+        } else {
+            (None, Some(signal))
+        };
+        let reader = PtyReader {
+            pump_thread: pump.thread().clone(),
+            #[cfg(windows)]
+            pump: None,
+            stop_pump,
+            pending_read,
+            output,
+            child_exited_at: Arc::new(OnceLock::from(started)),
+            exit_drain: ExitDrain::default(),
+            close_legacy_console,
+            cancel_native_read,
+            #[cfg(unix)]
+            cancel_poll: None,
+        };
+        (reader, release, pump)
+    }
+
+    #[test]
+    fn legacy_exit_can_drain_an_in_flight_read_and_reach_eof() {
+        let (close, close_rx) = mpsc::channel();
+        let started = Instant::now();
+        let (mut reader, release, pump) =
+            console_drain_test_reader(move || close.send(()).unwrap(), true, started);
+        let idle = started + EXIT_DRAIN_TIMEOUT;
+        assert!(!reader.advance_exit_drain(started, started, true, idle));
+        close_rx.try_recv().unwrap();
+        assert_eq!(reader.output_end(), None);
+        assert_eq!(
+            reader.next_exit_drain_deadline(started, started),
+            Some(idle + LEGACY_CLOSE_GRACE)
+        );
+        release.send(()).unwrap();
+        pump.join().unwrap();
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+        let mut buf = [0; 8];
+        assert_eq!(reader.read(&mut buf), 4);
+        assert_eq!(&buf[..4], b"tail");
+    }
+
+    #[test]
+    fn legacy_close_grace_cannot_extend_the_hard_drain_limit() {
+        let (close, close_rx) = mpsc::channel();
+        let started = Instant::now();
+        let (mut reader, release, pump) =
+            console_drain_test_reader(move || close.send(()).unwrap(), true, started);
+        let hard_limit = started + EXIT_DRAIN_LIMIT;
+        let idle = hard_limit - Duration::from_millis(20);
+        let last_output = idle - EXIT_DRAIN_TIMEOUT;
+        assert!(!reader.advance_exit_drain(started, last_output, true, idle));
+        close_rx.try_recv().unwrap();
+        assert_eq!(
+            reader.next_exit_drain_deadline(started, last_output),
+            Some(hard_limit)
+        );
+        assert!(reader.advance_exit_drain(started, idle, false, hard_limit));
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+        assert_eq!(reader.next_exit_drain_deadline(started, idle), None);
+        release.send(()).unwrap();
+        pump.join().unwrap();
+        assert_eq!(reader.read(&mut [0; 8]), 0);
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+    }
+
+    #[test]
+    fn forced_cutoff_cancels_reads_for_a_released_console() {
+        let (cancel, cancel_rx) = mpsc::channel();
+        let started = Instant::now();
+        let (mut reader, release, pump) =
+            console_drain_test_reader(move || cancel.send(()).unwrap(), false, started);
+        let idle = started + EXIT_DRAIN_TIMEOUT;
+        assert!(reader.advance_exit_drain(started, started, true, idle));
+        cancel_rx.try_recv().unwrap();
+        release.send(()).unwrap();
+        pump.join().unwrap();
+        assert_eq!(reader.read(&mut [0; 8]), 0);
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
     }
 
     #[cfg(unix)]
@@ -1464,6 +1715,27 @@ mod tests {
         assert!(cwd.is_dir());
         std::fs::remove_dir(&cwd).unwrap();
         assert!(pair.slave.spawn_command(builder).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_native_spawns_can_resolve_missing_shell_and_home() {
+        let barrier = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let system = native_pty_system();
+                    let pair = system.openpty(PtySize::default()).unwrap();
+                    let mut builder = CommandBuilder::new("/bin/sh");
+                    builder.args(["-c", "test -n \"$SHELL\" && test -d ."]);
+                    builder.env_remove("SHELL");
+                    builder.env_remove("HOME");
+                    let mut child = pair.slave.spawn_command(builder).unwrap();
+                    assert!(child.wait().unwrap().success());
+                });
+            }
+        });
     }
 
     #[cfg(unix)]
@@ -1910,14 +2182,292 @@ mod tests {
         writer.write(input).unwrap();
         read_until(&mut reader, b"term41-reply");
         assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), Some(status));
-        let deadline = Instant::now() + EXIT_DRAIN_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + TEST_TIMEOUT + LEGACY_CLOSE_GRACE;
+        let mut last_output = started;
         while reader.output_end().is_none() {
             reader.clear_pending();
-            reader.read(&mut [0; 4096]);
-            assert!(Instant::now() < deadline, "PTY output did not reach EOF");
-            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            let idle = reader.read(&mut [0; 4096]) == 0;
+            let now = Instant::now();
+            if !idle {
+                last_output = now;
+            }
+            reader.advance_exit_drain(started, last_output, idle, now);
+            assert!(now < deadline, "PTY output did not reach EOF");
+            if idle && !reader.output_ended() {
+                let wake = reader
+                    .next_exit_drain_deadline(started, last_output)
+                    .map_or(deadline, |wake| wake.min(deadline));
+                thread::park_timeout(wake.saturating_duration_since(Instant::now()));
+            }
         }
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_shell_accepts_missing_and_relative_comspec() {
+        let mut builder = CommandBuilder::new_default_prog();
+        builder.env_remove("ComSpec");
+        builder.env_remove("PATH");
+        let shell = builder.get_shell();
+        let shell = std::path::Path::new(&shell);
+        assert!(shell.is_absolute() && shell.is_file());
+        let cwd =
+            std::env::temp_dir().join(format!("term41-unrelated-cmd-cwd-{}", std::process::id()));
+        let relative = cwd.join("relative");
+        std::fs::create_dir_all(&relative).unwrap();
+        let relative_shell = relative.join("cmd.exe");
+        std::fs::copy(shell, &relative_shell).unwrap();
+        let system = native_pty_system();
+        for (comspec, directory, expected_shell) in [
+            (None, cwd.as_path(), shell),
+            (Some("cmd.exe"), cwd.as_path(), shell),
+            (
+                Some(r".\cmd.exe"),
+                relative.as_path(),
+                relative_shell.as_path(),
+            ),
+        ] {
+            let mut builder = builder.clone();
+            builder.cwd(directory);
+            if let Some(comspec) = comspec {
+                builder.env("ComSpec", comspec);
+            }
+            assert_eq!(std::path::Path::new(&builder.get_shell()), expected_shell);
+            let pair = system.openpty(PtySize::default()).unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            let mut child = pair.slave.spawn_command(builder).unwrap();
+            writer.write_all(b"exit /B 23\r").unwrap();
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "default shell did not exit");
+                thread::park_timeout(IO_RETRY_INTERVAL);
+            };
+            assert_eq!(status.exit_code(), 23);
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[cfg(windows)]
+    const DESCENDANT_FIXTURE: [&str; 3] =
+        ["--exact", "tests::conpty_descendant_fixture", "--nocapture"];
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the console must outlive its first process"
+    )]
+    fn conpty_descendant_fixture() {
+        if std::env::var_os("TERM41_CONPTY_TEST_PARENT").is_some() {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(DESCENDANT_FIXTURE)
+                .env_remove("TERM41_CONPTY_TEST_PARENT")
+                .spawn()
+                .unwrap();
+        } else if let Some(ready) = std::env::var_os("TERM41_CONPTY_TEST_READY") {
+            if std::env::var_os("TERM41_CONPTY_TEST_QUIET").is_some() {
+                let ready = std::path::PathBuf::from(ready);
+                std::fs::File::create_new(&ready).unwrap();
+                let probe = ready.with_extension("probe");
+                let deadline = Instant::now() + TEST_TIMEOUT * 3;
+                while Instant::now() < deadline {
+                    if probe.is_file() {
+                        println!("descendant-still-attached-after-cutoff");
+                        std::io::stdout().flush().unwrap();
+                        std::fs::File::create_new(ready.with_extension("ack")).unwrap();
+                        break;
+                    }
+                    thread::park_timeout(IO_RETRY_INTERVAL);
+                }
+                return;
+            }
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while !std::path::Path::new(&ready).is_file() {
+                assert!(Instant::now() < deadline);
+                thread::park_timeout(IO_RETRY_INTERVAL);
+            }
+            println!("descendant-output-after-parent-exit");
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_conpty_descendant(
+        ready: &std::path::Path,
+        quiet: bool,
+    ) -> (Pty, PtyWriter, PtyReader) {
+        let command = std::iter::once(std::env::current_exe().unwrap().into_os_string())
+            .chain(DESCENDANT_FIXTURE.map(OsString::from))
+            .collect();
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        environment.extend([
+            ("TERM41_CONPTY_TEST_PARENT".into(), "1".into()),
+            (
+                "TERM41_CONPTY_TEST_READY".into(),
+                ready.as_os_str().to_owned(),
+            ),
+        ]);
+        if quiet {
+            environment.push(("TERM41_CONPTY_TEST_QUIET".into(), "1".into()));
+        }
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let session = Pty::spawn(
+            42u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(command),
+            Some(&environment),
+            false,
+            None,
+            Arc::new(OnceLock::from(thread::current())),
+            move |_, status| exit_tx.send(status).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            exit_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        session
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_drains_descendant_output_after_the_child_exits() {
+        let ready =
+            std::env::temp_dir().join(format!("term41-conpty-ready-{}", std::process::id()));
+        let (_pty, _writer, mut reader) = spawn_conpty_descendant(&ready, false);
+        std::fs::File::create_new(&ready).unwrap();
+        let deadline = Instant::now() + EXIT_DRAIN_TIMEOUT;
+        let mut output = Vec::new();
+        let mut buf = [0; 4096];
+        let marker = b"descendant-output-after-parent-exit";
+        while Instant::now() < deadline {
+            reader.clear_pending();
+            let read = reader.read(&mut buf);
+            output.extend_from_slice(&buf[..read]);
+            if output.windows(marker.len()).any(|bytes| bytes == marker)
+                || (read == 0 && reader.output_ended())
+            {
+                break;
+            }
+            if read == 0 {
+                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        std::fs::remove_file(ready).unwrap();
+        assert!(output.windows(marker.len()).any(|bytes| bytes == marker));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_forced_cutoff_stops_the_native_pump_with_tab_retained() {
+        check_conpty_cutoff(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn released_conpty_cutoff_keeps_the_descendant_alive() {
+        check_conpty_cutoff(true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_cancellation_signaled_before_read_still_wakes_it() {
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let console = (pair.master.as_ref() as &dyn MasterPty)
+            .downcast_ref::<ConPtyMasterPty>()
+            .unwrap();
+        let (mut reader, cancel) = console.take_reader().unwrap();
+        cancel.cancel();
+        let (done, result) = mpsc::channel();
+        let pump = thread::spawn(move || {
+            let mut data = [0; MAX_READ_CHUNK];
+            loop {
+                match reader.read(&mut data) {
+                    Ok(read) if read != 0 => {}
+                    outcome => {
+                        done.send(outcome).unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            result.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted
+        ));
+        pump.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    fn check_conpty_cutoff(require_release: bool) {
+        let ready = std::env::temp_dir().join(format!(
+            "term41-conpty-quiet-{}-{require_release}",
+            std::process::id()
+        ));
+        let (pty, writer, mut reader) = spawn_conpty_descendant(&ready, true);
+        let (pump, released) = reader.pump.take().unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        let started = loop {
+            reader.clear_pending();
+            reader.read(&mut [0; MAX_READ_CHUNK]);
+            if ready.is_file()
+                && let Some(&exited) = reader.child_exited_at.get()
+            {
+                break exited;
+            }
+            assert!(Instant::now() < deadline, "quiet descendant did not start");
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        };
+        std::fs::remove_file(&ready).unwrap();
+        if require_release && !released {
+            eprintln!("skipping descendant survival check: ReleasePseudoConsole did not succeed");
+            return;
+        }
+        // Let the pump consume the test harness's setup output and enter its
+        // next native read while the descendant stays quiet.
+        thread::sleep(Duration::from_millis(100));
+        assert!(!pump.is_finished());
+        assert!(reader.advance_exit_drain(started, started, false, started + EXIT_DRAIN_LIMIT));
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !pump.is_finished() {
+            reader.read(&mut [0; MAX_READ_CHUNK]);
+            assert!(
+                Instant::now() < deadline,
+                "native PTY read stayed blocked after cutoff"
+            );
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        }
+        pump.join().unwrap();
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+        if require_release {
+            pty.resize(81, 24, 8, 16).unwrap();
+            let probe = ready.with_extension("probe");
+            let ack = ready.with_extension("ack");
+            std::fs::File::create_new(&probe).unwrap();
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while !ack.is_file() {
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant exited at the read cutoff"
+                );
+                thread::park_timeout(IO_RETRY_INTERVAL);
+            }
+            std::fs::remove_file(probe).unwrap();
+            std::fs::remove_file(ack).unwrap();
+        }
+        drop((pty, writer));
     }
 
     #[test]
@@ -2009,8 +2559,13 @@ mod tests {
             output,
             child_exited_at: Arc::default(),
             pump_thread: pump.thread().clone(),
+            #[cfg(windows)]
+            pump: None,
             stop_pump,
             pending_read,
+            exit_drain: ExitDrain::default(),
+            close_legacy_console: None,
+            cancel_native_read: None,
             #[cfg(unix)]
             cancel_poll: None,
         };

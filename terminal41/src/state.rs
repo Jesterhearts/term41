@@ -464,9 +464,8 @@ impl Terminal {
         &mut self,
         image: image41::DecodedImage,
     ) {
-        let popped_before = self.active.grid.total_popped;
         crate::apply::place_sixel_image(self, image, false);
-        self.track_scroll(popped_before);
+        self.settle_scrollback();
     }
 
     /// Apply one approved kitty graphics file request.
@@ -583,31 +582,14 @@ impl Terminal {
             && self.on_alt_screen == snapshot.on_alt_screen
     }
 
-    /// Update scrollback before checking whether the search selection survived
-    /// output.
-    pub(crate) fn track_scroll(
-        &mut self,
-        popped_before: usize,
-    ) {
-        let mut baselines = [self.stash.grid.total_popped, self.active.grid.total_popped];
-        baselines[1] = popped_before;
-        if !self.on_alt_screen {
-            baselines.swap(0, 1);
-        }
-        self.track_buffer_scroll(baselines);
-    }
-
-    pub(crate) fn track_buffer_scroll(
-        &mut self,
-        popped_before: [usize; 2],
-    ) {
+    /// Enforce scrollback limits and retire metadata and selections that are no
+    /// longer retained.
+    pub(crate) fn settle_scrollback(&mut self) {
         let (primary, alternate) = if self.on_alt_screen {
             (&mut self.stash, &mut self.active)
         } else {
             (&mut self.active, &mut self.stash)
         };
-        lifecycle_ops::rebase_scrolled_images(alternate, popped_before[1]);
-        lifecycle_ops::rebase_scrolled_images(primary, popped_before[0]);
         let min_abs = primary.grid.total_popped as u64;
         self.metadata.command_metas.retain(|&abs, _| abs >= min_abs);
         let total_rows = self.viewport.rows

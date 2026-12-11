@@ -5,6 +5,10 @@ extern crate log;
 extern crate palette as palette_crate;
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::io::Read;
+use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -48,6 +52,44 @@ pub const MAX_UDK_BYTES: usize = 256;
 pub const MAX_DECUDK_PAYLOAD_BYTES: usize = 2048;
 pub const MAX_DRCS_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DRCS_TOTAL_STORAGE_BYTES: usize = 256 * 1024;
+
+fn read_regular_text(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<String> {
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds the {max_bytes}-byte limit"),
+        )
+    };
+    if !fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The path can be replaced by a FIFO between metadata and open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    if metadata.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut contents = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut contents)?;
+    if contents.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(contents)
+}
 
 #[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]

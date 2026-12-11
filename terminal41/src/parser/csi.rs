@@ -1499,6 +1499,7 @@ pub(crate) fn csi_apply(
                         grid::fill_rect(
                             &mut screen.grid,
                             &view,
+                            &mut screen.images,
                             rect_top,
                             rect_left,
                             rect_bottom,
@@ -1524,6 +1525,7 @@ pub(crate) fn csi_apply(
                     grid::copy_rect(
                         &mut screen.grid,
                         &view,
+                        &mut screen.images,
                         rect_top,
                         rect_left,
                         rect_bottom,

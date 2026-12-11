@@ -6,6 +6,8 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 use std::ptr;
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use anyhow::bail;
@@ -79,18 +81,19 @@ lazy_static! {
 }
 
 pub struct PsuedoCon {
-    con: HPCON,
-    legacy_close: Option<std::sync::mpsc::Sender<()>>,
+    con: Arc<Mutex<Option<ConsoleHandle>>>,
+    close: mpsc::Sender<()>,
 }
 
-unsafe impl Send for PsuedoCon {}
-unsafe impl Sync for PsuedoCon {}
+struct ConsoleHandle(HPCON);
+
+// SAFETY: ConPTY APIs can be called from any thread. The mutex prevents
+// callers from using the handle after the close worker takes it.
+unsafe impl Send for ConsoleHandle {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
-        if self.legacy_close.take().is_none() {
-            unsafe { (CONPTY.0.ClosePseudoConsole)(self.con) };
-        }
+        let _ = self.close.send(());
     }
 }
 
@@ -115,40 +118,40 @@ impl PsuedoCon {
             "failed to create psuedo console: HRESULT {}",
             result
         );
-        let legacy_close = if CONPTY.1.is_none() {
-            struct CloseHandleOnWorker(HPCON);
-            // SAFETY: ClosePseudoConsole is callable from any thread. The
-            // sender is dropped only when the console is no longer in use.
-            unsafe impl Send for CloseHandleOnWorker {}
-            impl CloseHandleOnWorker {
-                fn close(self) {
-                    unsafe { (CONPTY.0.ClosePseudoConsole)(self.0) };
+        let shared = Arc::new(Mutex::new(Some(ConsoleHandle(con))));
+        let worker_handle = shared.clone();
+        let (close, receiver) = mpsc::channel::<()>();
+        // Legacy ClosePseudoConsole can write output before returning. Keep
+        // the caller free to drain or drop the read pipe during shutdown.
+        if let Err(error) = std::thread::Builder::new()
+            .name("conpty-close".into())
+            .spawn(move || {
+                let _ = receiver.recv();
+                let handle = worker_handle.lock().unwrap().take();
+                if let Some(handle) = handle {
+                    unsafe { (CONPTY.0.ClosePseudoConsole)(handle.0) };
                 }
-            }
-            let (close, receiver) = std::sync::mpsc::channel::<()>();
-            let handle = CloseHandleOnWorker(con);
-            if let Err(error) = std::thread::Builder::new()
-                .name("conpty-close".into())
-                .spawn(move || {
-                    let _ = receiver.recv();
-                    handle.close();
-                })
-            {
-                unsafe { (CONPTY.0.ClosePseudoConsole)(con) };
-                return Err(error.into());
-            }
-            Some(close)
-        } else {
-            None
-        };
-        Ok(Self { con, legacy_close })
+            })
+        {
+            unsafe { (CONPTY.0.ClosePseudoConsole)(con) };
+            return Err(error.into());
+        }
+        Ok(Self { con: shared, close })
+    }
+
+    pub(super) fn close_sender(&self) -> mpsc::Sender<()> {
+        self.close.clone()
     }
 
     pub fn resize(
         &self,
         size: COORD,
     ) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.0.ResizePseudoConsole)(self.con, size) };
+        let con = self.con.lock().unwrap();
+        let con = con
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("console has closed"))?;
+        let result = unsafe { (CONPTY.0.ResizePseudoConsole)(con.0, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -176,8 +179,12 @@ impl PsuedoCon {
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
 
+        let con = self.con.lock().unwrap();
+        let con = con
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("console has closed"))?;
         let mut attrs = ProcThreadAttributeList::with_capacity(1)?;
-        attrs.set_pty(self.con)?;
+        attrs.set_pty(con.0)?;
         si.lpAttributeList = attrs.as_mut_ptr();
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
@@ -222,13 +229,14 @@ impl PsuedoCon {
 
         Ok(WinChild {
             proc: Mutex::new(proc),
-            legacy_console: None,
         })
     }
 
     pub(super) fn release_owner(&self) -> bool {
+        let con = self.con.lock().unwrap();
         CONPTY
             .1
-            .is_some_and(|release| unsafe { release(self.con) } == S_OK)
+            .zip(con.as_ref())
+            .is_some_and(|(release, con)| (unsafe { release(con.0) }) == S_OK)
     }
 }

@@ -477,6 +477,9 @@ impl WindowHost {
             WindowMessage::FinalizeRecordingsBeforeClose { confirmed, tabs } => {
                 super::recording::finalize_recordings_before_close(self, confirmed, tabs);
             }
+            WindowMessage::FinalizeTabRecordings(close) => {
+                super::recording::finalize_tab_recordings(self, close);
+            }
         }
         Ok(())
     }
@@ -1104,6 +1107,7 @@ pub(crate) fn open_input_tab(host: &mut WindowHost) {
         })
         .unwrap_or_else(|| crate::session::SessionLaunch {
             environment: host.input.launch_environment.clone(),
+            umask: host.input.launch_umask,
             ..Default::default()
         });
     queue_input_tab(host, launch);

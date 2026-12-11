@@ -79,11 +79,14 @@ version = "0.1"
 [target."cfg(windows)".dependencies.winapi]
 version  = "0.3"
 features = [
+  "bcrypt",
   "consoleapi",
   "fileapi",
   "handleapi",
+  "ioapiset",
   "namedpipeapi",
   "synchapi",
+  "sysinfoapi",
   "winuser",
 ]
 

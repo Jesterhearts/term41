@@ -59,6 +59,11 @@ windows:
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id
     - cargo test --locked -p pty-pipe41 native_shell_writes_reads_and_exits
     - cargo test --locked -p pty-pipe41 closing_native_shell_during_output_reaps_the_child
+    - cargo test --locked -p pty-pipe41 default_shell_accepts_missing_and_relative_comspec
+    - cargo test --locked -p pty-pipe41 conpty_drains_descendant_output_after_the_child_exits
+    - cargo test --locked -p pty-pipe41 conpty_forced_cutoff_stops_the_native_pump_with_tab_retained
+    - cargo test --locked -p pty-pipe41 released_conpty_cutoff_keeps_the_descendant_alive -- --nocapture
+    - cargo test --locked -p pty-pipe41 conpty_cancellation_signaled_before_read_still_wakes_it
     - cargo test --locked -p term41 --no-default-features --bin term41 window_host::downloads::tests
     - cargo test --locked -p term41 --no-default-features --bin term41 output_recording::tests
     - cargo test --locked -p term41 --no-default-features --test worker_processes

@@ -18,13 +18,13 @@ use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::next_text_blink_deadline;
+use renderer41::paint::cell_background_spans;
 use renderer41::text::terminal_glyph_y;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 
-use super::BgVertex;
 use super::CachedRowKey;
 use super::ClipRect;
 use super::CursorRenderState;
@@ -37,6 +37,7 @@ use super::ImageVertex;
 use super::PageGeometryUpload;
 use super::RenderGeometry;
 use super::Renderer;
+use super::RendererUploads;
 use super::RowGeometry;
 use super::RowGutterMarkerKey;
 use super::RowLayoutKey;
@@ -68,6 +69,7 @@ use super::image_render_order;
 use super::image_vertex_z;
 use super::invalidate_row_cache_with_neighbors;
 use super::pack_color;
+use super::pipelines::BgPipeline;
 use super::push_fg_quad;
 use super::push_rect;
 use super::push_terminal_dirty_rect;
@@ -82,8 +84,10 @@ use super::snapshot_row_y;
 use super::upload_fg_geometry;
 use super::upload_image_geometry;
 use super::visible_row_cols;
+use crate::renderer::background::Background;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
+use crate::renderer::image_atlas::ImageAtlas;
 
 pub(super) fn apply_terminal_snapshot_rows(
     renderer: &mut Renderer,
@@ -198,7 +202,9 @@ pub(super) fn frame_layout(
 }
 
 pub(super) fn build_image_geometry(
-    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image_atlas: &mut ImageAtlas,
     tab_id: TabId,
     visible_images: &[VisibleImage],
     layout: &FrameLayout,
@@ -227,9 +233,9 @@ pub(super) fn build_image_geometry(
         {
             continue;
         }
-        let entry = match renderer.image_atlas.ensure_cached(
-            &renderer.device,
-            &renderer.queue,
+        let entry = match image_atlas.ensure_cached(
+            device,
+            queue,
             tab_id,
             vis.into(),
             vis.frame_index,
@@ -292,11 +298,7 @@ pub(super) fn build_image_geometry(
 pub(super) fn surface_clear_color(
     snap: &TermSnapshot,
     bg_alpha: u8,
-    has_background_image: bool,
 ) -> wgpu::Color {
-    if has_background_image && bg_alpha != u8::MAX {
-        return wgpu::Color::TRANSPARENT;
-    }
     let background = renderer41::paint::terminal_base_background(snap);
     let alpha = f64::from(bg_alpha) / 255.0;
     wgpu::Color {
@@ -308,14 +310,12 @@ pub(super) fn surface_clear_color(
 }
 
 pub(super) fn cell_background_cutout(
-    has_background_image: bool,
-    bg_alpha: u8,
     left: f32,
     right: f32,
     y: f32,
     height: f32,
 ) -> Option<LayerRect> {
-    if has_background_image || !(1..255).contains(&bg_alpha) || left >= right {
+    if left >= right {
         return None;
     }
     Some(LayerRect {
@@ -349,8 +349,7 @@ pub(super) fn build_render_geometry(
     blink_sampled_at: Instant,
 ) -> RenderGeometry {
     if !suspend_terminal_area {
-        renderer.terminal_layer.surface_clear_color =
-            surface_clear_color(snap, renderer.bg_alpha, renderer.background.is_some());
+        renderer.terminal_layer.surface_clear_color = surface_clear_color(snap, renderer.bg_alpha);
     }
     let mut geometry = RenderGeometry::default();
     let frame_time = blink_sampled_at;
@@ -787,74 +786,56 @@ pub(super) fn append_row_geometry(
         let block_cursor = cursor_state.block_cursor();
         let painted =
             resolve_painted_cell(snap, snap_row, row, col, block_cursor, show_behind_cells);
-        if let Some(fill_bg) = painted.fill_bg {
-            let alpha = if painted.fill_is_block_cursor {
-                255
-            } else {
-                renderer.bg_alpha
-            };
-            let bg_color = pack_color(&fill_bg, alpha);
-            let mut left = x;
-            if col == 0
-                && layout.gutter_px > 0.0
-                && let Some(gutter_bg) =
-                    gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
-            {
-                left = 0.0;
-                push_rect(
-                    0.0,
-                    y,
-                    layout.gutter_px,
-                    layout.cell_h,
-                    pack_color(&gutter_bg, renderer.bg_alpha),
-                    &mut geometry.bg.vertices,
-                    &mut geometry.bg.indices,
-                );
-            }
-            let right = x + renderer41::paint::cell_background_width(
-                x,
-                effective_cell_w,
-                renderer.surface_config.width as f32,
-            );
-            if let Some(cutout) = cell_background_cutout(
-                renderer.background.is_some(),
-                renderer.bg_alpha,
-                left,
-                right,
+        let mut left = x;
+        if col == 0
+            && layout.gutter_px > 0.0
+            && let Some(gutter_bg) =
+                gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
+        {
+            left = 0.0;
+            push_rect(
+                0.0,
                 y,
+                layout.gutter_px,
                 layout.cell_h,
-            ) {
+                pack_color(&gutter_bg, renderer.bg_alpha),
+                &mut geometry.bg.vertices,
+                &mut geometry.bg.indices,
+            );
+        }
+        for span in cell_background_spans(
+            snap,
+            snap_row,
+            row,
+            col,
+            &painted,
+            show_behind_cells,
+            (x, effective_cell_w, renderer.surface_config.width as f32),
+        ) {
+            if let Some(cutout) = cell_background_cutout(left, span.right, y, layout.cell_h) {
                 if let Some(previous) = cutouts.last_mut()
                     && previous.x + previous.w >= left
                 {
-                    previous.w = right - previous.x;
+                    previous.w = span.right - previous.x;
                 } else {
                     cutouts.push(cutout);
                 }
             }
-            let bi = geometry.bg.vertices.len() as u32;
-            geometry.bg.vertices.extend_from_slice(&[
-                BgVertex {
-                    pos: [x, y],
-                    color: bg_color,
-                },
-                BgVertex {
-                    pos: [right, y],
-                    color: bg_color,
-                },
-                BgVertex {
-                    pos: [x, y + layout.cell_h],
-                    color: bg_color,
-                },
-                BgVertex {
-                    pos: [right, y + layout.cell_h],
-                    color: bg_color,
-                },
-            ]);
-            geometry
-                .bg
-                .indices
-                .extend_from_slice(&[bi, bi + 1, bi + 2, bi + 2, bi + 1, bi + 3]);
+            left = span.right;
+            let alpha = if span.is_block_cursor {
+                255
+            } else {
+                renderer.bg_alpha
+            };
+            push_rect(
+                span.left,
+                y,
+                span.right - span.left,
+                layout.cell_h,
+                pack_color(&span.color, alpha),
+                &mut geometry.bg.vertices,
+                &mut geometry.bg.indices,
+            );
         }
 
         renderer41::decorations::cell_decoration_spans(
@@ -964,7 +945,7 @@ pub(super) fn append_row_glyphs(
             glyph.font_index,
             glyph.glyph_id,
             glyph.cells_wide,
-            glyph.synth_bold && font_system.font_is_color(glyph.font_index),
+            glyph.synth_bold,
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
             [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
         ) {
@@ -1049,6 +1030,33 @@ pub(super) fn append_visual_bell_overlay(
     }
 }
 
+pub(super) fn upload_surface_cutouts(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    upload: &mut GeometryUpload,
+    layer: &TerminalLayer,
+    bg_alpha: u8,
+    has_deep_images: bool,
+) {
+    // At partial opacity, the base and cell would otherwise both add alpha.
+    let cutouts_needed = (1..255).contains(&bg_alpha) || has_deep_images;
+    let (vertices, indices) = dirty_rect_clear_geometry(
+        layer
+            .cell_background_rects
+            .iter()
+            .flatten()
+            .filter(|_| cutouts_needed),
+    );
+    upload.upload(
+        device,
+        queue,
+        "surface_clear_verts",
+        "surface_clear_idx",
+        &vertices,
+        &indices,
+    );
+}
+
 pub(super) fn upload_render_geometry(
     renderer: &mut Renderer,
     geometry: &RenderGeometry,
@@ -1069,19 +1077,13 @@ pub(super) fn upload_render_geometry(
         &terminal_clear_vertices,
         &terminal_clear_indices,
     );
-    let cutouts = renderer
-        .terminal_layer
-        .cell_background_rects
-        .iter()
-        .flatten();
-    let (surface_clear_vertices, surface_clear_indices) = dirty_rect_clear_geometry(cutouts);
-    renderer.uploads.surface_clear.upload(
+    upload_surface_cutouts(
         device,
         queue,
-        "surface_clear_verts",
-        "surface_clear_idx",
-        &surface_clear_vertices,
-        &surface_clear_indices,
+        &mut renderer.uploads.surface_clear,
+        &renderer.terminal_layer,
+        renderer.bg_alpha,
+        !under_text_image_geometry.batches.is_empty(),
     );
     renderer.uploads.terminal_bg.upload(
         device,
@@ -1234,99 +1236,26 @@ pub(super) fn submit_render_passes(
 
     update_terminal_layer(renderer, &mut encoder);
 
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("bg_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(renderer.terminal_layer.surface_clear_color),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
-
-        if let Some(background) = &renderer.background {
-            pass.set_pipeline(&renderer.bg_image_pipeline);
-            pass.set_bind_group(0, &renderer.screen_size_bind_group, &[]);
-            pass.set_bind_group(1, background.bind_group(), &[]);
-            pass.set_vertex_buffer(0, background.vbuf().slice(..));
-            pass.set_index_buffer(background.ibuf().slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..6, 0, 0..1);
-        } else {
-            // Cached cell backgrounds already carry the window opacity. Remove
-            // the base beneath them before drawing inline images behind the
-            // cells.
-            draw_bg_upload(
-                &mut pass,
-                &renderer.bg_pipeline.replace,
-                &renderer.screen_size_bind_group,
-                &renderer.uploads.surface_clear,
-            );
-        }
-    }
-
-    submit_image_pass(renderer, &mut encoder, &view, &renderer.uploads.under_image);
-
-    let draw_middle_image =
-        renderer.terminal_layer.ink.is_some() && renderer.uploads.middle_image.is_drawable();
-    if draw_middle_image {
-        let mut pass = surface_content_pass(&mut encoder, &view);
-        draw_terminal_layer_quad(
-            &mut pass,
-            &renderer.layer_pipeline,
-            &renderer.screen_size_bind_group,
-            &renderer.terminal_layer,
-            &renderer.terminal_layer.background.bind_group,
-        );
-        drop(pass);
-        submit_image_pass(
-            renderer,
-            &mut encoder,
-            &view,
-            &renderer.uploads.middle_image,
-        );
-    }
-
-    {
-        let mut pass = surface_content_pass(&mut encoder, &view);
-        if !draw_middle_image {
-            draw_terminal_layer_quad(
-                &mut pass,
-                &renderer.layer_pipeline,
-                &renderer.screen_size_bind_group,
-                &renderer.terminal_layer,
-                &renderer.terminal_layer.background.bind_group,
-            );
-        }
-        if let Some(ink) = &renderer.terminal_layer.ink {
-            draw_terminal_layer_quad(
-                &mut pass,
-                &renderer.layer_pipeline,
-                &renderer.screen_size_bind_group,
-                &renderer.terminal_layer,
-                &ink.bind_group,
-            );
-        }
-        draw_bg_upload(
-            &mut pass,
-            &renderer.bg_pipeline.replace,
-            &renderer.screen_size_bind_group,
-            &renderer.uploads.bg,
-        );
-        draw_fg_upload(
-            &mut pass,
-            &renderer.fg_pipeline,
-            &renderer.screen_size_bind_group,
-            &renderer.glyph_atlas,
-            &renderer.uploads.fg,
-        );
-    }
-
-    submit_image_pass(renderer, &mut encoder, &view, &renderer.uploads.over_image);
+    encode_terminal_scene(
+        &mut encoder,
+        &view,
+        &TerminalScene {
+            screen: &renderer.screen_size_bind_group,
+            background_pipeline: &renderer.bg_pipeline,
+            layer_pipeline: &renderer.layer_pipeline,
+            glyph_pipeline: &renderer.fg_pipeline,
+            image_pipeline: &renderer.image_pipeline,
+            image_depth: &renderer.image_depth.view,
+            glyph_atlas: &renderer.glyph_atlas,
+            image_atlas: &renderer.image_atlas,
+            layer: &renderer.terminal_layer,
+            uploads: &renderer.uploads,
+            wallpaper: renderer
+                .background
+                .as_ref()
+                .map(|background| (&renderer.bg_image_pipeline, background, renderer.bg_alpha)),
+        },
+    );
 
     // Finish drawing each layer's text before the next layer's backgrounds
     // so an opaque popup can cover a terminal overlay completely.
@@ -1347,20 +1276,7 @@ pub(super) fn submit_render_passes(
         .iter()
         .any(|(bg, fg)| bg.has_indices || fg.is_drawable())
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("overlay_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
-
+        let mut pass = color_pass(&mut encoder, &view, "overlay_pass", wgpu::LoadOp::Load);
         for (bg, fg) in overlay_layers {
             draw_bg_upload(
                 &mut pass,
@@ -1380,6 +1296,122 @@ pub(super) fn submit_render_passes(
 
     renderer.queue.submit(Some(encoder.finish()));
     renderer.queue.present(frame);
+}
+
+pub(super) struct TerminalScene<'a> {
+    pub(super) screen: &'a wgpu::BindGroup,
+    pub(super) background_pipeline: &'a BgPipeline,
+    pub(super) layer_pipeline: &'a wgpu::RenderPipeline,
+    pub(super) glyph_pipeline: &'a wgpu::RenderPipeline,
+    pub(super) image_pipeline: &'a wgpu::RenderPipeline,
+    pub(super) image_depth: &'a wgpu::TextureView,
+    pub(super) glyph_atlas: &'a GlyphAtlas,
+    pub(super) image_atlas: &'a ImageAtlas,
+    pub(super) layer: &'a TerminalLayer,
+    pub(super) uploads: &'a RendererUploads,
+    pub(super) wallpaper: Option<(&'a wgpu::RenderPipeline, &'a Background, u8)>,
+}
+
+pub(super) fn encode_terminal_scene(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    scene: &TerminalScene<'_>,
+) {
+    {
+        let mut pass = color_pass(
+            encoder,
+            view,
+            "bg_pass",
+            wgpu::LoadOp::Clear(scene.layer.surface_clear_color),
+        );
+        if let Some((pipeline, background, opacity)) = scene.wallpaper {
+            draw_wallpaper(&mut pass, pipeline, scene.screen, background, opacity);
+        }
+    }
+
+    submit_image_pass(scene, encoder, view, &scene.uploads.under_image);
+
+    let draw_middle_image = scene.layer.ink.is_some() && scene.uploads.middle_image.is_drawable();
+    if draw_middle_image {
+        let mut pass = surface_content_pass(encoder, view);
+        draw_cell_backgrounds(&mut pass, scene);
+        drop(pass);
+        submit_image_pass(scene, encoder, view, &scene.uploads.middle_image);
+    }
+
+    {
+        let mut pass = surface_content_pass(encoder, view);
+        if !draw_middle_image {
+            draw_cell_backgrounds(&mut pass, scene);
+        }
+        if let Some(ink) = &scene.layer.ink {
+            draw_terminal_layer_quad(
+                &mut pass,
+                scene.layer_pipeline,
+                scene.screen,
+                scene.layer,
+                &ink.bind_group,
+            );
+        }
+        draw_bg_upload(
+            &mut pass,
+            &scene.background_pipeline.replace,
+            scene.screen,
+            &scene.uploads.bg,
+        );
+        draw_fg_upload(
+            &mut pass,
+            scene.glyph_pipeline,
+            scene.screen,
+            scene.glyph_atlas,
+            &scene.uploads.fg,
+        );
+    }
+
+    submit_image_pass(scene, encoder, view, &scene.uploads.over_image);
+}
+
+fn draw_cell_backgrounds<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    scene: &TerminalScene<'pass>,
+) {
+    // A cell background replaces everything behind it, even when its own
+    // alpha is zero. Middle-layer images draw later and are not masked.
+    draw_bg_upload(
+        pass,
+        &scene.background_pipeline.replace,
+        scene.screen,
+        &scene.uploads.surface_clear,
+    );
+    draw_terminal_layer_quad(
+        pass,
+        scene.layer_pipeline,
+        scene.screen,
+        scene.layer,
+        &scene.layer.background.bind_group,
+    );
+}
+
+pub(super) fn draw_wallpaper(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    screen: &wgpu::BindGroup,
+    background: &Background,
+    bg_alpha: u8,
+) {
+    let opacity = f64::from(bg_alpha) / 255.0;
+    pass.set_pipeline(pipeline);
+    pass.set_blend_constant(wgpu::Color {
+        r: opacity,
+        g: opacity,
+        b: opacity,
+        a: opacity,
+    });
+    pass.set_bind_group(0, screen, &[]);
+    pass.set_bind_group(1, background.bind_group(), &[]);
+    pass.set_vertex_buffer(0, background.vbuf().slice(..));
+    pass.set_index_buffer(background.ibuf().slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..6, 0, 0..1);
 }
 
 pub(super) fn update_terminal_layer(
@@ -1503,8 +1535,8 @@ fn color_pass<'a>(
     })
 }
 
-pub(super) fn submit_image_pass(
-    renderer: &Renderer,
+fn submit_image_pass(
+    scene: &TerminalScene<'_>,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     image_upload: &PageGeometryUpload<ImageVertex>,
@@ -1531,7 +1563,7 @@ pub(super) fn submit_image_pass(
             depth_slice: None,
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: &renderer.image_depth.view,
+            view: scene.image_depth,
             depth_ops: Some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(0.0),
                 store: wgpu::StoreOp::Discard,
@@ -1540,12 +1572,12 @@ pub(super) fn submit_image_pass(
         }),
         ..Default::default()
     });
-    pass.set_pipeline(&renderer.image_pipeline);
-    pass.set_bind_group(0, &renderer.screen_size_bind_group, &[]);
+    pass.set_pipeline(scene.image_pipeline);
+    pass.set_bind_group(0, scene.screen, &[]);
     pass.set_vertex_buffer(0, vertex_buffer.slice(..));
     pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     for range in &image_upload.ranges {
-        let Some(bind_group) = renderer.image_atlas.bind_group(range.page_index) else {
+        let Some(bind_group) = scene.image_atlas.bind_group(range.page_index) else {
             continue;
         };
         pass.set_bind_group(1, bind_group, &[]);
@@ -1595,7 +1627,7 @@ fn draw_terminal_layer_quad<'pass>(
     pass.draw_indexed(0..6, 0, 0..1);
 }
 
-fn draw_bg_upload<'pass>(
+pub(super) fn draw_bg_upload<'pass>(
     pass: &mut wgpu::RenderPass<'pass>,
     bg_pipeline: &'pass wgpu::RenderPipeline,
     screen_size_bind_group: &'pass wgpu::BindGroup,

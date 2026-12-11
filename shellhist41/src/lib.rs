@@ -442,18 +442,21 @@ fn read_history_tail(
         if start != 0 {
             let mut first_complete =
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
-            if provider == ShellHistorySource::Bash && !bash_history_lines {
-                let tail = &bytes[first_complete..];
-                if let Some(offset) = bash_timestamp_offset(tail) {
-                    first_complete += offset;
-                } else if cached_bash_prefix(
+            // Complete lines before the first timestamp in the file are
+            // plain entries. Once a timestamp has appeared, lines belong to
+            // its record until another timestamp starts the next one.
+            if provider == ShellHistorySource::Bash
+                && !bash_history_lines
+                && first_complete < bytes.len()
+                && cached_bash_prefix(
                     path,
                     &metadata,
                     &mut file,
                     read_from + first_complete as u64,
-                )? {
-                    first_complete = bytes.len();
-                }
+                )?
+            {
+                first_complete += bash_timestamp_offset(&bytes[first_complete..])
+                    .unwrap_or(bytes.len() - first_complete);
             }
             bytes.drain(..first_complete);
         }
@@ -1234,6 +1237,12 @@ mod tests {
                 "#1700000001\nnext\n",
             ),
             (ShellHistorySource::Bash, "echo ", "\nnext\n", "next\n"),
+            (
+                ShellHistorySource::Bash,
+                "echo ",
+                "\nplain one\nplain two\n#1700000001\nnext\n",
+                "plain one\nplain two\n#1700000001\nnext\n",
+            ),
             (
                 ShellHistorySource::Bash,
                 "plain prefix\n#1700000000\nif ",

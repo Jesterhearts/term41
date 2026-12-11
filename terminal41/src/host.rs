@@ -266,4 +266,15 @@ mod tests {
         ));
         assert!(!synchronized_update_active_at(start, deadline));
     }
+
+    #[test]
+    fn expired_synchronized_update_reports_and_saves_as_reset() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2026h\x1b[?2026$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2026;1$y");
+
+        term.modes.synchronized_update_since = Some(Instant::now() - SYNCHRONIZED_UPDATE_TIMEOUT);
+        term.process(b"\x1b[?2026$p\x1b[?2026s\x1b[?2026l\x1b[?2026r\x1b[?2026$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?2026;2$y\x1b[?2026;2$y");
+    }
 }

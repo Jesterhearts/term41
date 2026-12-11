@@ -150,16 +150,7 @@ pub(crate) fn handle_recording_popup_key(
                 true
             }
             Key::Named(NamedKey::Escape) => {
-                send(&mut host.render, RenderEvent::CancelWindowClose);
-                dismiss_recording_popup(
-                    &mut host.modals,
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
-                super::interaction::restore_recording_close_tab(host);
-                super::permissions::show_next_permission(host);
+                super::recording::cancel_recording_close(host);
                 true
             }
             _ => false,
@@ -1566,6 +1557,7 @@ pub(crate) fn launch_from_endpoint(
 ) -> crate::session::SessionLaunch {
     crate::session::SessionLaunch {
         environment: target.shell_history.environment.clone(),
+        umask: target.launch_umask,
         directory_source: Some(crate::session::LaunchDirectorySource {
             foreground: target.foreground.clone(),
             reported: target
@@ -3674,6 +3666,7 @@ mod tests {
             "cd / && printf ready && exec cat",
         );
         endpoint.shell_history.directory = Some(PathBuf::from("/var"));
+        endpoint.launch_umask = Some(0o077);
         let timeout = Duration::from_secs(5);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
@@ -3700,6 +3693,8 @@ mod tests {
         let tab_launch = tab_launch.prepare().unwrap();
         assert_eq!(window_dir.cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(window_dir.cwd, tab_launch.cwd);
+        assert_eq!(window_dir.umask, Some(0o077));
+        assert_eq!(tab_launch.umask, window_dir.umask);
 
         let home = std::env::temp_dir().join(format!("term41-palette-home-{}", std::process::id()));
         let work = home.join("work");
@@ -3827,6 +3822,131 @@ mod tests {
             None,
         );
         assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canceling_close_other_tabs_waits_for_the_renderer_before_routing_input() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+        use crate::output_recording::PreparedRecording;
+        use crate::renderer::RenderHost;
+
+        let original = TabId(2);
+        let keeper = TabId(3);
+        let timeout = Duration::from_secs(5);
+        let press = |host: &mut WindowHost, key: Key, code| {
+            let text = match &key {
+                Key::Character(text) => Some(text.as_str().into()),
+                _ => None,
+            };
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                false,
+                key,
+                text,
+            );
+        };
+
+        for with_confirmation in [false, true] {
+            let (mut host, events) = headless_host();
+            let (render_tx, actions) = mpsc::channel();
+            host.render.event_tx = render_tx;
+            let (_transfer, transfers) = mpsc::channel();
+            let mut renderer = RenderHost::new(
+                actions,
+                transfers,
+                Default::default(),
+                host.render.event_proxy.clone(),
+                font41::FontSystem::new(None, 16.0, 1),
+                Default::default(),
+                host.render.input_state.clone(),
+                Default::default(),
+                original,
+                None,
+            );
+            let mut readers = Vec::new();
+            let mut tabs = Vec::new();
+            for id in [TabId(1), original, keeper] {
+                let (mut endpoint, pty, mut reader) = test_pty(
+                    id,
+                    TestTerm::new_80x24().inner,
+                    "stty raw -echo; printf ready; exec cat",
+                );
+                assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+                let terminal_thread = Arc::new(terminal41::TerminalThread::new());
+                endpoint.terminal_worker = Arc::downgrade(&terminal_thread);
+                tabs.push(super::super::Tab {
+                    id,
+                    terminal: endpoint.terminal.clone(),
+                    #[cfg(feature = "hardware-accelerated")]
+                    snapshot_output: endpoint.snapshot_output.clone(),
+                    pty,
+                    window_sync_epoch: 0,
+                    terminal_thread,
+                    route: endpoint.route.clone(),
+                });
+                host.input.endpoints.insert(id, endpoint);
+                readers.push((id, reader));
+            }
+            let recorder = host.input.endpoints[&TabId(1)].recorder.clone();
+            let prepared =
+                PreparedRecording::with_test_writer("close-other-tabs.rec".into(), Vec::new())
+                    .unwrap();
+            // Leave the recording terminal worker unstarted so its drain is
+            // pending.
+            recorder.start(prepared, |_| {}).unwrap();
+            renderer.accept_startup_tabs(tabs);
+            host.input.active_tab = Some(original);
+
+            if with_confirmation {
+                send(&mut host.render, RenderEvent::Action(Action::CloseWindow));
+            }
+            super::super::events::request_close_other_tabs(&mut host, keeper);
+            renderer.drain_render_events();
+            for event in events.try_iter() {
+                if let AppEvent::Window(_, message) = event {
+                    host.handle_message(message).unwrap();
+                }
+            }
+            assert!(host.modals.recording_popup.is_some());
+            assert_eq!(host.modals.confirmation.is_some(), with_confirmation);
+            if with_confirmation {
+                press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+                assert!(host.modals.confirmation.is_none());
+                assert!(host.modals.recording_popup.is_some());
+                assert!(host.input.closing_tabs.contains(&original));
+            }
+
+            press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+            assert!(host.modals.recording_popup.is_none());
+            press(&mut host, Key::Character("x".into()), KeyCode::KeyX);
+            renderer.drain_render_events();
+            for event in events.try_iter() {
+                if let AppEvent::Window(_, message) = event {
+                    host.handle_message(message).unwrap();
+                }
+            }
+            assert_eq!(host.input.active_tab, Some(original));
+            press(&mut host, Key::Character("y".into()), KeyCode::KeyY);
+            for (id, mut reader) in readers {
+                host.input
+                    .endpoints
+                    .get_mut(&id)
+                    .unwrap()
+                    .writer
+                    .write(b"|")
+                    .unwrap();
+                let expected: &[u8] = if id == original { b"y|" } else { b"|" };
+                assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            }
+            recorder.stop();
+        }
     }
 
     #[cfg(unix)]

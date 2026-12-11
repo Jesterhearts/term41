@@ -32,6 +32,7 @@ pub(crate) fn rasterize_glyph(
     cells_wide: u32,
     drcs: Option<drcs::Context<'_>>,
     foreground: [u8; 3],
+    synthetic_bold: bool,
 ) -> RasterizedGlyph {
     if font_index == MISSING_FONT_INDEX {
         return missing_glyph(font_system);
@@ -134,7 +135,7 @@ pub(crate) fn rasterize_glyph(
     else {
         return empty_glyph();
     };
-    rasterize_outline(&outline, scale, font_system.supersample, STEM_DARKEN_SS_PX)
+    rasterize_outline(&outline, scale, font_system.supersample, synthetic_bold)
 }
 
 fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
@@ -299,17 +300,24 @@ fn rasterize_outline(
     outline: &Outline,
     scale: f32,
     supersample: u32,
-    darkening: f32,
+    synthetic_bold: bool,
 ) -> RasterizedGlyph {
     // 1x bounds -- these define the output size and bearing so the glyph
     // lands at the same position it would without supersampling.
     let Some([left, bottom, right, top]) = outline.bounds(scale) else {
         return empty_glyph();
     };
-    let x_min = left.floor();
-    let y_max = top.ceil();
-    let width = ((right.ceil() - x_min) as i32).saturating_add(2);
-    let height = ((y_max - bottom.floor()) as i32).saturating_add(2);
+    // Extra padding keeps expanded contours away from the bitmap edges.
+    // Shift the bearings with the padding so the glyph stays on its baseline.
+    let (padding, extra_darkening) = if synthetic_bold {
+        (1.0, SYNTHETIC_BOLD_PX)
+    } else {
+        (0.0, 0.0)
+    };
+    let x_min = left.floor() - padding;
+    let y_max = top.ceil() + padding;
+    let width = ((right.ceil() + padding - x_min) as i32).saturating_add(2);
+    let height = ((y_max - bottom.floor() + padding) as i32).saturating_add(2);
 
     let Some((ss_w, ss_h, ss)) =
         supersampled_dimensions(width, height, supersample, MAX_GLYPH_PIXELS)
@@ -319,6 +327,7 @@ fn rasterize_outline(
 
     // Rasterize at supersampled resolution then downsample.
     let ss_scale = scale * ss as f32;
+    let darkening = STEM_DARKEN_SS_PX + extra_darkening * ss as f32;
     let mut builder = PathBuilder::new();
     for contour in outline.contours() {
         let points = contour.iter().map(|point| {
@@ -418,6 +427,27 @@ pub(crate) fn downsample_alpha_u8(
 /// stems. 0.4 supersample px = 0.2 display pixels at SUPERSAMPLE=2.
 const STEM_DARKEN_SS_PX: f32 = 0.4;
 const OUTLINE_INSET_SS_PX: f32 = 1.0;
+const SYNTHETIC_BOLD_PX: f32 = 0.45;
+
+/// Keep the existing one-pixel horizontal dilation for color glyphs.
+pub(crate) fn embolden_color_bitmap(glyph: &mut RasterizedGlyph) {
+    let stride = glyph.width as usize * 4;
+    if stride == 0 {
+        return;
+    }
+    let original = glyph.bitmap.clone();
+    for (row, src) in glyph
+        .bitmap
+        .chunks_exact_mut(stride)
+        .zip(original.chunks_exact(stride))
+    {
+        for (i, channel) in row.iter_mut().enumerate() {
+            let left = i.checked_sub(4).map_or(0, |left| src[left]);
+            let right = src.get(i + 4).copied().unwrap_or(0);
+            *channel = src[i].max(left).max(right);
+        }
+    }
+}
 
 /// Move each point in a closed contour outward along its vertex normal by
 /// `amount` pixels. Outer contours expand; inner contours (holes) shrink --
@@ -496,7 +526,7 @@ fn emboldening_grows_outer_outline_and_shrinks_hole() {
 
 #[cfg(test)]
 #[test]
-fn truetype_rasterization_darkens_a_glyph_with_a_hole() {
+fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
     let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
     let loca = font.loca(None).unwrap();
     let glyf = font.glyf().unwrap();
@@ -504,14 +534,14 @@ fn truetype_rasterization_darkens_a_glyph_with_a_hole() {
     let outline =
         collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
     let scale = 19.0 / f32::from(font.head().unwrap().units_per_em());
-    let ink = |amount| {
-        rasterize_outline(&outline, scale, 4, amount)
+    let ink = |bold| {
+        rasterize_outline(&outline, scale, 4, bold)
             .bitmap
             .into_iter()
             .map(u64::from)
             .sum::<u64>()
     };
-    assert!(ink(STEM_DARKEN_SS_PX) > ink(0.0));
+    assert!(ink(true) > ink(false));
 }
 
 pub(crate) fn append_contour(

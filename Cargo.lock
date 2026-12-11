@@ -1637,6 +1637,7 @@ version = "0.2.2"
 dependencies = [
  "parking_lot 0.13.0",
  "rusqlite",
+ "rustix 1.1.6",
  "tether-map",
 ]
 
@@ -4204,6 +4205,9 @@ dependencies = [
  "pty-pipe41",
  "ratatui",
  "rustix 1.1.6",
+ "signal-hook",
+ "terminput",
+ "terminput-crossterm",
  "unicode-width",
  "vtepp",
 ]
@@ -4792,6 +4796,25 @@ dependencies = [
  "nom 7.1.3",
  "phf 0.11.3",
  "phf_codegen",
+]
+
+[[package]]
+name = "terminput"
+version = "0.5.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9ad7c04223a82546b9da235674218677e22712bd75e9592a3257db592ab4e2e"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "terminput-crossterm"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa8c57c6a9ef37785e06e36280df727d1b8556f6100a87a1f472527bd9f129da"
+dependencies = [
+ "crossterm",
+ "terminput",
 ]
 
 [[package]]

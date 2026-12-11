@@ -443,10 +443,11 @@ pub(crate) struct PathCompletions {
     loading: bool,
     result: Option<Arc<PathCompletionResult>>,
     retries: u8,
-    retry_at: Option<Instant>,
+    scan_at: Option<Instant>,
 }
 
 const MAX_PATH_SCAN_FAILURES: u8 = 6;
+const PATH_COMPLETION_REFRESH: Duration = Duration::from_secs(1);
 
 impl PathCompletions {
     fn update(
@@ -466,17 +467,20 @@ impl PathCompletions {
         self.desired = None;
         self.result = None;
         self.retries = 0;
-        self.retry_at = None;
+        self.scan_at = None;
     }
 
     pub(crate) fn source(
         &self,
         id: TabId,
     ) -> PathCompletionSource {
+        // A stalled refresh must not keep offering expired paths. The editor
+        // owns any cycle the user already started.
         PathCompletionSource::Background(
             self.desired
                 .as_ref()
                 .filter(|(tab, _)| *tab == id)
+                .filter(|_| self.scan_at.is_some_and(|at| at > Instant::now()))
                 .and(self.result.clone()),
         )
     }
@@ -491,6 +495,7 @@ impl PathCompletions {
             }
             if self.result.as_ref().is_some_and(|result| result.is_empty()) {
                 self.result = None;
+                self.scan_at = None;
             }
         }
     }
@@ -504,9 +509,8 @@ impl PathCompletions {
             return Ok(());
         };
         if self.loading
-            || self.result.is_some()
             || self.retries == MAX_PATH_SCAN_FAILURES
-            || self.retry_at.is_some_and(|at| at > Instant::now())
+            || self.scan_at.is_some_and(|at| at > Instant::now())
         {
             return Ok(());
         }
@@ -514,7 +518,8 @@ impl PathCompletions {
         thread::Builder::new()
             .name("path-completion".into())
             .spawn(move || deliver(id, generation, scan(request)))?;
-        self.retry_at = None;
+        self.result = None;
+        self.scan_at = None;
         self.loading = true;
         Ok(())
     }
@@ -532,14 +537,17 @@ impl PathCompletions {
                 self.defer_retry();
             } else {
                 self.result = Some(Arc::new(result));
+                self.retries = 0;
+                self.scan_at = Some(Instant::now() + PATH_COMPLETION_REFRESH);
             }
         }
     }
 
     fn defer_retry(&mut self) {
+        self.result = None;
         let delay = Duration::from_millis(100 << self.retries);
         self.retries += 1;
-        self.retry_at = (self.retries < MAX_PATH_SCAN_FAILURES).then(|| Instant::now() + delay);
+        self.scan_at = (self.retries < MAX_PATH_SCAN_FAILURES).then(|| Instant::now() + delay);
     }
 }
 
@@ -572,7 +580,7 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         assert!(result.scan_failed());
         paths.finish(id, generation, result);
     }
-    assert!(paths.retry_at.is_none());
+    assert!(paths.scan_at.is_none());
     paths
         .start(|_| panic!("automatic retries are exhausted"), |_, _, _| {})
         .unwrap();
@@ -599,6 +607,70 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     ));
 }
 
+#[cfg(test)]
+#[test]
+fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
+    use commands41::CommandEditor;
+    use commands41::EditorInput;
+    use commands41::apply_input;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = EditorSettings {
+        current_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    for name in ["food", "foot"] {
+        std::fs::write(dir.path().join(name), []).unwrap();
+    }
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat ./foo".into()),
+        &settings,
+    );
+    let mut paths = PathCompletions::default();
+    let id = TabId(1);
+    let request = editor.path_completion_request(&settings).unwrap();
+    paths.update(id, Some(request.clone()));
+    paths.finish(id, paths.generation, request.clone().scan());
+    assert!(paths.scan_at.is_some_and(|at| at > Instant::now()));
+    settings.path_completion = paths.source(id);
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("d")
+    );
+    apply_input(&mut editor, EditorInput::Complete, &settings);
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("t")
+    );
+
+    std::fs::rename(dir.path().join("foot"), dir.path().join("foo-new")).unwrap();
+    paths.update(id, Some(request));
+    paths.scan_at = Some(Instant::now());
+    let (send, receive) = std::sync::mpsc::channel();
+    paths
+        .start(
+            PathCompletionRequest::scan,
+            move |id, generation, result| {
+                send.send((id, generation, result)).unwrap();
+            },
+        )
+        .unwrap();
+    let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    paths.finish(id, generation, result);
+    settings.path_completion = paths.source(id);
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("t")
+    );
+    editor.invalidate_completions();
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("-new")
+    );
+}
+
 fn start_path_completion(host: &mut WindowHost) {
     let proxy = host.render.event_proxy.clone();
     if let Err(error) = host.command.path_completions.start(
@@ -620,12 +692,16 @@ pub(crate) fn tick_path_completion(host: &mut WindowHost) -> Option<Instant> {
     if host
         .command
         .path_completions
-        .retry_at
+        .scan_at
         .is_some_and(|at| at <= Instant::now())
     {
+        let result_expired = host.command.path_completions.result.is_some();
         start_path_completion(host);
+        if result_expired {
+            refresh_command_editor_view(host);
+        }
     }
-    host.command.path_completions.retry_at
+    host.command.path_completions.scan_at
 }
 
 pub(crate) fn finish_path_completion(

@@ -20,6 +20,7 @@ use crate::command_editor::read_catalog;
 use crate::schema::parse_config;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 enum ConfigLoadError {
@@ -57,14 +58,51 @@ impl std::error::Error for ConfigLoadError {
 }
 
 fn load_from(path: &Path) -> Result<Config, ConfigLoadError> {
-    let contents = std::fs::read_to_string(path).map_err(|source| ConfigLoadError::Read {
-        path: path.to_owned(),
-        source,
+    let contents = crate::read_regular_text(path, MAX_CONFIG_BYTES).map_err(|source| {
+        ConfigLoadError::Read {
+            path: path.to_owned(),
+            source,
+        }
     })?;
     parse_config(&contents, &path.display()).map_err(|source| ConfigLoadError::Parse {
         path: path.to_owned(),
         source,
     })
+}
+
+enum ConfigReload {
+    Confirmed,
+    Unconfirmed,
+}
+
+fn install_config(
+    current: &Mutex<Option<Config>>,
+    mut replacement: Config,
+    reload: ConfigReload,
+) {
+    let mut current = current.lock();
+    if let ConfigReload::Unconfirmed = reload
+        && let Some(previous) = current.as_ref()
+    {
+        replacement.scrollback_lines = replacement.scrollback_lines.max(previous.scrollback_lines);
+        replacement.command_editor.max_history = replacement
+            .command_editor
+            .max_history
+            .max(previous.command_editor.max_history);
+        replacement.command_editor.max_persistent_history_per_dir = replacement
+            .command_editor
+            .max_persistent_history_per_dir
+            .max(previous.command_editor.max_persistent_history_per_dir);
+
+        // Resizing or reflowing the live grid can discard rows even when the
+        // scrollback limit stays the same.
+        replacement.fonts.clone_from(&previous.fonts);
+        replacement.font_size = previous.font_size;
+        replacement.font_supersampling = previous.font_supersampling;
+        replacement.gutter = previous.gutter;
+        replacement.status_line = previous.status_line;
+    }
+    *current = Some(replacement);
 }
 
 #[cfg(test)]
@@ -73,15 +111,11 @@ fn reload_from_with_catalogs(
     path: &Path,
     catalogs: &mut CompletionCatalogs,
     reload_catalog: impl Fn(&Path) -> bool,
-    preserve_scrollback: bool,
+    reload: ConfigReload,
 ) -> Result<(), ConfigLoadError> {
     let mut replacement = load_from(path)?;
     catalogs.refresh(&mut replacement.command_editor, reload_catalog);
-    let mut current = current.lock();
-    if preserve_scrollback && let Some(previous) = current.as_ref() {
-        replacement.scrollback_lines = replacement.scrollback_lines.max(previous.scrollback_lines);
-    }
-    *current = Some(replacement);
+    install_config(current, replacement, reload);
     Ok(())
 }
 
@@ -95,7 +129,7 @@ fn reload_from(
         path,
         &mut CompletionCatalogs::default(),
         |_| true,
-        false,
+        ConfigReload::Confirmed,
     )
 }
 
@@ -224,7 +258,13 @@ fn watch_config_dir(
         return None;
     }
 
-    let mut watcher = match notify::recommended_watcher(handler) {
+    let options = notify::Config::default();
+    #[cfg(target_os = "linux")]
+    let options = {
+        let events = options.event_kinds() | notify::EventKindMask::ACCESS_CLOSE_NOWRITE;
+        options.with_event_kinds(events)
+    };
+    let mut watcher = match RecommendedWatcher::new(handler, options) {
         Ok(watcher) => watcher,
         Err(e) => {
             warn!("failed to create config watcher: {e}");
@@ -418,6 +458,36 @@ fn refresh_watches(
     paths.refresh(watcher, config_path, config.as_ref());
 }
 
+#[derive(Default)]
+struct PendingCreate {
+    opens: usize,
+}
+
+impl PendingCreate {
+    fn ready(&self) -> bool {
+        self.opens == 0
+    }
+
+    fn opened(
+        &mut self,
+        empty: bool,
+    ) {
+        if !self.ready() || empty {
+            self.opens = self.opens.saturating_add(1);
+        }
+    }
+
+    /// A read-only close can make a tentative create eligible for reload.
+    /// Inotify can coalesce opens, so this is never proof of a completed save.
+    fn closed_read(&mut self) -> bool {
+        if self.ready() {
+            return false;
+        }
+        self.opens -= 1;
+        self.ready()
+    }
+}
+
 fn watch_config_events(
     mut watcher: RecommendedWatcher,
     events: mpsc::Receiver<notify::Result<Event>>,
@@ -441,9 +511,11 @@ fn watch_config_events(
         );
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
-    let mut pending_config = false;
+    let mut pending_config: Option<ConfigReload> = None;
+    let mut pending_config_create: Option<PendingCreate> = None;
     let mut pending_rescan = false;
     let mut pending_completion = BTreeSet::new();
+    let mut pending_completion_create: BTreeMap<PathBuf, PendingCreate> = BTreeMap::new();
     let mut pending_completion_link = BTreeSet::new();
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
@@ -482,25 +554,31 @@ fn watch_config_events(
                 if deadline.is_none_or(|at| at > Instant::now()) {
                     continue;
                 }
-                let reload_needed = std::mem::take(&mut pending_config);
+                let created_config = pending_config_create
+                    .as_ref()
+                    .is_some_and(PendingCreate::ready);
+                if created_config {
+                    pending_config_create = None;
+                }
                 let from_rescan = std::mem::take(&mut pending_rescan);
-                let completions_changed = std::mem::take(&mut pending_completion);
+                let reload = pending_config
+                    .take()
+                    .or((created_config || from_rescan).then_some(ConfigReload::Unconfirmed));
+                let mut completions_changed = std::mem::take(&mut pending_completion);
+                pending_completion_create.retain(|path, create| {
+                    if create.ready() {
+                        completions_changed.insert(path.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let completion_links = std::mem::take(&mut pending_completion_link);
-                let changed = match reload_needed || from_rescan {
-                    true => match load_from(config_path) {
+                let changed = match reload {
+                    Some(reload) => match load_from(config_path) {
                         Ok(mut replacement) => {
                             catalogs.update_editor(&mut replacement.command_editor);
-                            {
-                                let mut current = current.lock();
-                                if from_rescan
-                                    && !reload_needed
-                                    && let Some(previous) = current.as_ref()
-                                {
-                                    replacement.scrollback_lines =
-                                        replacement.scrollback_lines.max(previous.scrollback_lines);
-                                }
-                                *current = Some(replacement);
-                            }
+                            install_config(current, replacement, reload);
                             refresh_watches(&mut paths, &mut watcher, config_path, current);
                             true
                         }
@@ -509,9 +587,11 @@ fn watch_config_events(
                             false
                         }
                     },
-                    false => false,
+                    None => false,
                 };
                 if let Some(config) = current.lock().as_ref() {
+                    pending_completion_create
+                        .retain(|path, _| config.command_editor.completion_files.contains(path));
                     loads.request(
                         &config.command_editor.completion_files,
                         |path| from_rescan || completions_changed.contains(path),
@@ -530,6 +610,13 @@ fn watch_config_events(
             }
         };
         if event.need_rescan() {
+            // Missed events may include a new write. Earlier events can no
+            // longer confirm the contents we will read after the rescan.
+            pending_config = None;
+            pending_config_create = None;
+            pending_completion.clear();
+            pending_completion_create.clear();
+            pending_completion_link.clear();
             for dir in std::mem::take(&mut paths.external_dirs) {
                 let _ = watcher.unwatch(&dir);
             }
@@ -543,7 +630,6 @@ fn watch_config_events(
                 );
             }
             refresh_watches(&mut paths, &mut watcher, config_path, current);
-            pending_completion.extend(paths.completions.keys().cloned());
             pending_rescan = true;
             pending_scripts = true;
             deadline = Some(Instant::now() + DEBOUNCE);
@@ -629,6 +715,32 @@ fn watch_config_events(
                 .paths
                 .iter()
                 .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
+        // Linux reports a hard-link publication as Create, with no open
+        // or close-write under the new name. An ordinary create may still
+        // have an open writer, even if no bytes have been written yet.
+        let linux_create = cfg!(target_os = "linux") && matches!(event.kind, EventKind::Create(_));
+        let linux_open = cfg!(target_os = "linux")
+            && matches!(
+                event.kind,
+                EventKind::Access(notify::event::AccessKind::Open(_))
+            );
+        let linux_modify = cfg!(target_os = "linux")
+            && matches!(
+                event.kind,
+                EventKind::Modify(notify::event::ModifyKind::Data(_))
+            );
+        let linux_close_read = cfg!(target_os = "linux")
+            && matches!(
+                event.kind,
+                EventKind::Access(notify::event::AccessKind::Close(
+                    notify::event::AccessMode::Read
+                ))
+            );
+        // IN_OPEN has no access-mode information. An empty new file might
+        // still be waiting for its first write. A nonempty split save will
+        // have a Modify event, so opening a populated published file for
+        // reading does not have to cancel its reload.
+        let is_empty = |path: &Path| !path.metadata().is_ok_and(|metadata| metadata.len() != 0);
         let mut completion_tree_changed = false;
         for (catalog, watched) in &paths.completions {
             let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
@@ -641,23 +753,37 @@ fn watch_config_events(
                             .any(|file| file != path && file.starts_with(path))
                 });
             completion_tree_changed |= touches_parent || (touches_file && path_tree_changed);
-            let catalog_link = event.paths.iter().any(|path| watched.links.contains(path));
-            if (touches_file && (write_complete(event.kind, catalog_link) || removed))
+            let catalog_linked = matches!(event.kind, EventKind::Create(_))
+                && event.paths.iter().any(|path| {
+                    watched.links.contains(path)
+                        && path.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
+                });
+            if (touches_file && (write_complete(event.kind, catalog_linked) || removed))
                 || (touches_parent && !touches_file)
             {
+                pending_completion_create.remove(catalog);
                 pending_completion.insert(catalog.clone());
                 deadline = Some(Instant::now() + DEBOUNCE);
-            } else if touches_file
-                && cfg!(target_os = "linux")
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Data(_))
-                )
-            {
-                pending_completion.remove(catalog);
-                if matches!(event.kind, EventKind::Create(_)) {
+            } else if touches_file {
+                if linux_create {
+                    pending_completion.remove(catalog);
+                    pending_completion_create.insert(catalog.clone(), PendingCreate::default());
                     pending_completion_link.insert(catalog.clone());
                     deadline = Some(Instant::now() + DEBOUNCE);
+                } else if linux_modify {
+                    pending_completion_create.remove(catalog);
+                    pending_completion.remove(catalog);
+                } else if let Some(create) = pending_completion_create.get_mut(catalog) {
+                    if linux_open {
+                        create.opened(
+                            event
+                                .paths
+                                .iter()
+                                .any(|path| watched.files.contains(path) && is_empty(path)),
+                        );
+                    } else if linux_close_read && create.closed_read() {
+                        deadline = Some(Instant::now() + DEBOUNCE);
+                    }
                 }
             }
         }
@@ -681,16 +807,34 @@ fn watch_config_events(
                     EventKind::Create(notify::event::CreateKind::Folder)
                 );
             if write_complete(event.kind, link) || appeared_in_directory {
-                pending_config = true;
+                pending_config = Some(
+                    if !cfg!(target_os = "linux") || confirmed_save(event.kind) {
+                        ConfigReload::Confirmed
+                    } else {
+                        ConfigReload::Unconfirmed
+                    },
+                );
+                pending_config_create = None;
                 deadline = Some(Instant::now() + DEBOUNCE);
-            } else if cfg!(target_os = "linux")
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Data(_))
-                )
-            {
-                // Another in-place save began before the debounce expired.
-                pending_config = false;
+            } else if linux_create {
+                pending_config = None;
+                pending_config_create = Some(PendingCreate::default());
+                deadline = Some(Instant::now() + DEBOUNCE);
+            } else if linux_modify || removed {
+                pending_config_create = None;
+                if linux_modify {
+                    // Another in-place save began before the debounce expired.
+                    pending_config = None;
+                }
+            } else if let Some(create) = &mut pending_config_create {
+                if linux_open {
+                    create.opened(event.paths.iter().any(|path| {
+                        (path == config_path || paths.config_target.as_ref() == Some(path))
+                            && is_empty(path)
+                    }));
+                } else if linux_close_read && create.closed_read() {
+                    deadline = Some(Instant::now() + DEBOUNCE);
+                }
             }
         }
         if script_tree_changed
@@ -706,20 +850,27 @@ fn watch_config_events(
 
 fn write_complete(
     kind: EventKind,
-    symlink: bool,
+    linked_file: bool,
 ) -> bool {
+    confirmed_save(kind)
+        || match kind {
+            EventKind::Create(_) if linked_file => true,
+            EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
+            _ => false,
+        }
+}
+
+fn confirmed_save(kind: EventKind) -> bool {
     use notify::event::AccessKind;
     use notify::event::AccessMode;
     use notify::event::ModifyKind;
     use notify::event::RenameMode;
 
-    match kind {
+    matches!(
+        kind,
         EventKind::Access(AccessKind::Close(AccessMode::Write))
-        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both)) => true,
-        EventKind::Create(_) if symlink => true,
-        EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
-        _ => false,
-    }
+            | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+    )
 }
 
 #[derive(Default)]
@@ -989,11 +1140,291 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn native_watcher_reads_config_and_catalog_installed_by_hard_link() {
+        with_watched_config_events("hard-linked-files", |path, current, changes, delivery| {
+            let staged = path.parent().unwrap().with_file_name("staged");
+            std::fs::create_dir(&staged).unwrap();
+            let catalog = path.with_file_name("commands.json");
+            let staged_config = staged.join("config.toml");
+            std::fs::write(
+                &staged_config,
+                format!(
+                    "opacity = 0.7\n[command_editor]\ncompletion_files = ['{}']",
+                    catalog.display()
+                ),
+            )
+            .unwrap();
+            {
+                // The watcher must see the new name after it is the only link.
+                let _delivery = delivery.lock();
+                std::fs::hard_link(&staged_config, path).unwrap();
+                std::fs::remove_file(staged_config).unwrap();
+                std::fs::read(path).unwrap();
+            }
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+
+            let staged_catalog = staged.join("commands.json");
+            std::fs::write(&staged_catalog, r#"{"command":"hardlinked"}"#).unwrap();
+            {
+                let _delivery = delivery.lock();
+                std::fs::hard_link(&staged_catalog, &catalog).unwrap();
+                std::fs::remove_file(staged_catalog).unwrap();
+                std::fs::read(catalog).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let config = current.lock();
+                if config
+                    .as_ref()
+                    .unwrap()
+                    .command_editor
+                    .command_completions
+                    .iter()
+                    .any(|entry| entry.command == "hardlinked")
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_reads_empty_hard_link_after_read_only_close() {
+        with_watched_config_events("empty-hard-link", |path, current, changes, delivery| {
+            std::fs::write(path, "opacity = 0.7").unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+
+            let staged = path.parent().unwrap().with_file_name("empty-config");
+            std::fs::File::create_new(&staged).unwrap();
+            let probe = {
+                let _delivery = delivery.lock();
+                std::fs::remove_file(path).unwrap();
+                std::fs::hard_link(&staged, path).unwrap();
+                std::fs::remove_file(staged).unwrap();
+                std::fs::File::open(path).unwrap()
+            };
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(probe);
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                current.lock().as_ref().unwrap().opacity,
+                Config::default().opacity
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn coalesced_opens_cannot_reduce_retention_before_a_confirmed_save() {
+        use std::io::Write;
+
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        use notify::event::CreateKind;
+        use notify::event::ModifyKind;
+        use notify::event::RenameMode;
+
+        use crate::CommandEditorConfig;
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "term41-config-coalesced-opens-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = base.join("config.toml");
+        let current = Mutex::new(Some(Config {
+            opacity: 0.7,
+            font_size: 31.0,
+            scrollback_lines: 50_000,
+            command_editor: CommandEditorConfig {
+                max_history: 1_000,
+                max_persistent_history_per_dir: 2_000,
+                ..Default::default()
+            },
+            ..Config::default()
+        }));
+        std::thread::scope(|scope| {
+            // Feed the events Linux can deliver when two opens collapse into
+            // one. A real writer remains open until the confirmed-save step.
+            let watcher = watch_config_dir(&base, |_| {}).unwrap();
+            let (send, events) = mpsc::channel();
+            let (changed, changes) = mpsc::channel();
+            let watched = &path;
+            let shared = &current;
+            scope.spawn(move || {
+                watch_config_events(
+                    watcher,
+                    events,
+                    watched,
+                    shared,
+                    WatchPaths::default(),
+                    CompletionCatalogs::default(),
+                    || changed.send(()).unwrap(),
+                );
+            });
+            let report = |kind| {
+                send.send(Ok(Event::new(kind).add_path(path.clone())))
+                    .unwrap()
+            };
+            let mut draft = std::fs::File::create_new(&path).unwrap();
+            std::fs::File::open(&path).unwrap();
+            report(EventKind::Create(CreateKind::File));
+            report(EventKind::Access(AccessKind::Open(AccessMode::Any)));
+            report(EventKind::Access(AccessKind::Close(AccessMode::Read)));
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            {
+                let config = current.lock();
+                let config = config.as_ref().unwrap();
+                assert_eq!(config.opacity, Config::default().opacity);
+                assert_eq!(config.scrollback_lines, 50_000);
+                assert_eq!(config.font_size, 31.0);
+                assert_eq!(config.command_editor.max_history, 1_000);
+                assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
+            }
+
+            write!(
+                draft,
+                "scrollback_lines = 15000\nfont_size = 26\n[command_editor]\nmax_history = \
+                 80\nmax_persistent_history_per_dir = 90\n"
+            )
+            .unwrap();
+            drop(draft);
+            report(EventKind::Access(AccessKind::Close(AccessMode::Write)));
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            {
+                let config = current.lock();
+                let config = config.as_ref().unwrap();
+                assert_eq!(config.scrollback_lines, 15_000);
+                assert_eq!(config.font_size, 26.0);
+                assert_eq!(config.command_editor.max_history, 80);
+                assert_eq!(config.command_editor.max_persistent_history_per_dir, 90);
+            }
+
+            let staged = base.join("staged.toml");
+            std::fs::write(&staged, "scrollback_lines = 12000").unwrap();
+            std::fs::rename(staged, &path).unwrap();
+            report(EventKind::Modify(ModifyKind::Name(RenameMode::To)));
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 12_000);
+        });
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rescan_invalidates_queued_save_confirmation() {
+        use std::io::Write;
+
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        use notify::event::Flag;
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "term41-config-rescan-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = base.join("config.toml");
+        let current = Mutex::new(Some(Config {
+            scrollback_lines: 50_000,
+            ..Config::default()
+        }));
+        let watcher = watch_config_dir(&base, |_| {}).unwrap();
+        std::thread::scope(|scope| {
+            let (send, events) = mpsc::channel();
+            let (changed, changes) = mpsc::channel();
+            let save = || {
+                Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
+                    .add_path(path.clone())
+            };
+
+            // Queue events before starting the consumer. The write that
+            // truncated the saved file is among the events lost before rescan.
+            std::fs::write(&path, "scrollback_lines = 50000").unwrap();
+            send.send(Ok(save())).unwrap();
+            let mut draft = std::fs::File::create(&path).unwrap();
+            writeln!(draft, "scrollback_lines = 1000\nbackground_opacity = 0.7").unwrap();
+            send.send(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
+                .unwrap();
+
+            let watched = &path;
+            let shared = &current;
+            scope.spawn(move || {
+                watch_config_events(
+                    watcher,
+                    events,
+                    watched,
+                    shared,
+                    WatchPaths::default(),
+                    CompletionCatalogs::default(),
+                    || changed.send(()).unwrap(),
+                );
+            });
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            {
+                let config = current.lock();
+                let config = config.as_ref().unwrap();
+                assert_eq!(config.background_opacity, 0.7);
+                assert_eq!(config.scrollback_lines, 50_000);
+            }
+
+            drop(draft);
+            send.send(Ok(save())).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1_000);
+        });
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_recovers_after_config_is_replaced_with_a_fifo() {
+        with_watched_config("fifo-replacement", |path, current, changes| {
+            std::fs::write(path, "font_size = 31").unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            let fifo = path.with_file_name("staged-fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::rename(fifo, path).unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+
+            let replacement = path.with_file_name("staged-config");
+            std::fs::write(&replacement, "font_size = 32").unwrap();
+            std::fs::rename(replacement, path).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 32.0);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn config_uses_complete_writes_and_recovers_its_directory_watch() {
         use std::io::Write;
 
         with_watched_config("replace-directory", |path, current, changes| {
             let mut draft = std::fs::File::create(path).unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
             writeln!(draft, "font_size = 23").unwrap();
             assert_eq!(
                 changes.recv_timeout(Duration::from_millis(350)),
@@ -1190,8 +1621,17 @@ mod tests {
             let mut draft = std::fs::File::create(&first).unwrap();
             draft.write_all(b"[]").unwrap();
             std::fs::write(&second, r#"{"command":"new-b"}"#).unwrap();
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(commands(), ["old-a", "new-b"]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let loaded = commands();
+                assert_eq!(loaded.first().map(String::as_str), Some("old-a"));
+                if loaded == ["old-a", "new-b"] {
+                    break;
+                }
+            }
 
             draft.write_all(b"{").unwrap();
             drop(draft);
@@ -1226,17 +1666,29 @@ mod tests {
         name: &str,
         exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>),
     ) {
+        with_watched_config_events(name, |path, current, changes, _| {
+            exercise(path, current, changes);
+        });
+    }
+
+    fn with_watched_config_events(
+        name: &str,
+        exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>, &Mutex<()>),
+    ) {
         let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let root =
             std::env::temp_dir().join(format!("term41-{name}-{}-{stamp}", std::process::id()));
         let base = root.join("config");
         let path = base.join("config.toml");
         let current = Mutex::new(Some(Config::default()));
+        let delivery = std::sync::Arc::new(Mutex::new(()));
         std::thread::scope(|scope| {
             let (sender, events) = mpsc::channel();
             let sender = std::sync::Arc::new(sender);
             let weak = std::sync::Arc::downgrade(&sender);
+            let event_delivery = delivery.clone();
             let watcher = watch_config_dir(&base, move |event| {
+                let _delivery = event_delivery.lock();
                 if let Some(sender) = weak.upgrade() {
                     let _ = sender.send(event);
                 }
@@ -1258,7 +1710,7 @@ mod tests {
                     },
                 );
             });
-            exercise(&path, &current, &changes);
+            exercise(&path, &current, &changes, &delivery);
         });
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1427,9 +1879,19 @@ mod tests {
                 assert_eq!(current.lock().as_ref().unwrap().font_size, 19.0);
             }
             std::fs::create_dir(target.parent().unwrap()).unwrap();
-            std::fs::write(target, "font_size = 33").unwrap();
+            std::fs::write(&target, "background_opacity = 0.7").unwrap();
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 33.0);
+            assert_eq!(current.lock().as_ref().unwrap().background_opacity, 0.7);
+
+            // The initial load may only have seen the directory appear.
+            // Once watched, a complete save can also change the live grid.
+            std::fs::write(&target, "font_size = 33").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while current.lock().as_ref().unwrap().font_size != 33.0 {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
         });
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1718,10 +2180,44 @@ mod tests {
         ));
         assert_eq!(current.lock().as_ref().unwrap().font_size, 37.0);
 
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .set_len(MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            reload_from(&current, &path),
+            Err(ConfigLoadError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(current.lock().as_ref().unwrap().font_size, 37.0);
+
         std::fs::write(&path, "font_size = 19\ngutter = true").unwrap();
         reload_from(&current, &path).unwrap();
         assert_eq!(current.lock().as_ref().unwrap().font_size, 19.0);
         assert!(current.lock().as_ref().unwrap().gutter);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_fifo_is_rejected_without_a_writer() {
+        let path = std::env::temp_dir().join(format!("term41-config-fifo-{}", std::process::id()));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, receive) = mpsc::channel();
+        let fifo = path.clone();
+        std::thread::spawn(move || send.send(load_from(&fifo)).unwrap());
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(
+            result.unwrap(),
+            Err(ConfigLoadError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 }

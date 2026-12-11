@@ -333,7 +333,7 @@ pub fn collect_row_glyphs(
 
             let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_enabled;
             let wants_italic = cell_attrs.contains(CellAttrs::ITALIC);
-            let synth_bold = wants_bold && !font_system.font_is_bold(sg.font_index);
+            let synth_bold = wants_bold && font_system.needs_synthetic_bold(sg.font_index);
             let synth_italic = wants_italic && !font_system.font_is_italic(sg.font_index);
 
             let painted =
@@ -441,6 +441,48 @@ pub(crate) fn chrome_grapheme_width(grapheme: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_without_a_bold_face_thickens_outline_ink() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"H\x1b[1mH");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        // Before installing system fonts both glyphs use the embedded fallback.
+        for supersample in [1, 4] {
+            let mut fonts = FontSystem::new(None, 16.0, supersample);
+            let glyphs =
+                collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 2, None, false, false);
+            let [regular, bold] = glyphs.as_slice() else {
+                panic!("expected two glyphs");
+            };
+            assert_eq!(
+                (regular.font_index, regular.glyph_id),
+                (bold.font_index, bold.glyph_id)
+            );
+            assert!(!regular.synth_bold);
+            assert!(bold.synth_bold);
+            let coverage = |glyph: &CollectedGlyph| {
+                let raster = fonts.rasterize_styled_glyph(
+                    glyph.font_index,
+                    glyph.glyph_id,
+                    glyph.cells_wide.into(),
+                    None,
+                    [0; 3],
+                    glyph.synth_bold,
+                );
+                assert!(!raster.is_color);
+                raster
+                    .bitmap
+                    .iter()
+                    .skip(3)
+                    .step_by(4)
+                    .map(|&alpha| u32::from(alpha))
+                    .sum::<u32>()
+            };
+            assert!(coverage(bold) > coverage(regular));
+        }
+    }
 
     #[test]
     fn a_cell_graphic_covers_the_fitted_row_band() {

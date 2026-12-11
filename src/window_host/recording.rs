@@ -15,10 +15,12 @@ use super::TabMessage;
 use super::WindowHost;
 use super::notify_interaction_changed;
 use super::state::RecordingStart;
+use super::state::TabRecordingClose;
 use crate::output_recording::PreparedRecording;
 use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
 use crate::output_recording::RecordingResult;
+use crate::renderer::RenderEvent;
 
 pub(crate) fn update_recording_popup_view(
     host: &mut WindowHost,
@@ -166,7 +168,7 @@ pub(crate) fn settle_close_recording(
                 Some(RecordingPopupView::new(vec![
                     "Output recording did not finish".into(),
                     recording_result_message(result),
-                    "Press Enter to close or Escape to keep the window open.".into(),
+                    "Press Enter to close or Escape to cancel closing.".into(),
                 ])),
             );
         } else if recordings.is_empty() && !*failed {
@@ -184,9 +186,27 @@ pub(crate) fn finalize_recordings_before_close(
     if let [id] = tabs.as_slice()
         && host.input.closing_tabs.contains(id)
     {
-        host.modals.recording_close_tab = Some(*id);
+        finalize_tab_recordings(host, TabRecordingClose::Tab(*id));
+    } else {
+        finalize_recordings(host, confirmed, &tabs);
     }
-    for id in &tabs {
+}
+
+pub(crate) fn finalize_tab_recordings(
+    host: &mut WindowHost,
+    close: TabRecordingClose,
+) {
+    let tabs = close.tabs().to_vec();
+    host.modals.recording_close_tabs = Some(close);
+    finalize_recordings(host, Vec::new(), &tabs);
+}
+
+fn finalize_recordings(
+    host: &mut WindowHost,
+    confirmed: Vec<TabId>,
+    tabs: &[TabId],
+) {
+    for id in tabs {
         if let Some(endpoint) = host.input.endpoints.get_mut(id)
             && endpoint.recording_start == RecordingStart::Preparing
         {
@@ -206,6 +226,11 @@ pub(crate) fn finalize_recordings_before_close(
         close_after_recordings(host, confirmed);
         return;
     }
+    let close_message = if host.modals.recording_close_tabs.is_some() {
+        "The selected tabs will close when the files are ready."
+    } else {
+        "The window will close when the files are ready."
+    };
     host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
         confirmed,
         recordings,
@@ -215,9 +240,9 @@ pub(crate) fn finalize_recordings_before_close(
         host,
         Some(RecordingPopupView::new(vec![
             "Finishing output recordings".into(),
-            "The window will close when the files are ready.".into(),
+            close_message.into(),
             "Press Enter to leave partial files and close.".into(),
-            "Press Escape to keep the window open.".into(),
+            "Press Escape to cancel closing.".into(),
         ])),
     );
 }
@@ -236,13 +261,37 @@ pub(crate) fn abandon_recordings_and_close(host: &mut WindowHost) {
     }
 }
 
+pub(crate) fn cancel_recording_close(host: &mut WindowHost) {
+    if let Some(close) = host.modals.recording_close_tabs.take() {
+        for tab in close.tabs() {
+            host.input.closing_tabs.remove(tab);
+        }
+    }
+    // The renderer reaffirms the active tab when it cancels the close.
+    super::send(&mut host.render, RenderEvent::CancelWindowClose);
+    dismiss_recording_popup(
+        &mut host.modals,
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+    super::permissions::show_next_permission(host);
+}
+
 fn close_after_recordings(
     host: &mut WindowHost,
     confirmed: Vec<TabId>,
 ) {
-    let close = match host.modals.recording_close_tab.take() {
-        Some(tab) => crate::renderer::RenderEvent::CloseTabAfterRecordings(tab),
-        None => crate::renderer::RenderEvent::CloseWindowAfterRecordings(confirmed),
+    let close = match host.modals.recording_close_tabs.take() {
+        Some(TabRecordingClose::Tab(tab)) => RenderEvent::CloseTabAfterRecordings(tab),
+        Some(TabRecordingClose::OtherTabs { keep, tabs }) => {
+            RenderEvent::CloseOtherTabsAfterRecordings {
+                keep,
+                closing: tabs,
+            }
+        }
+        None => RenderEvent::CloseWindowAfterRecordings(confirmed),
     };
     dismiss_recording_popup(
         &mut host.modals,

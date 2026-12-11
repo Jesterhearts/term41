@@ -103,6 +103,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             window_hidden: false,
             window_focused: false,
             launch_environment: None,
+            launch_umask: None,
         },
         command: CommandRuntime {
             path_completions: Default::default(),
@@ -140,7 +141,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             pending_download: None,
             confirmation: None,
             pending_close_confirmation: None,
-            recording_close_tab: None,
+            recording_close_tabs: None,
             queued_permission_requests: Default::default(),
             toast_deadline: None,
         },
@@ -395,6 +396,259 @@ fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
     ));
     assert_eq!(host.input.active_tab, Some(newly_attached));
     assert!(host.modals.confirmation.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crate::app::AppEvent;
+    use crate::output_recording::PreparedRecording;
+    use crate::output_recording::RecorderControl;
+    use crate::output_recording::RecordingEnd;
+    use crate::renderer::RenderHost;
+
+    let timeout = Duration::from_secs(5);
+    for (close_others, keeper_exits, late_arrives) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let (mut host, events) = headless_host();
+        let (send, actions) = mpsc::channel();
+        host.render.event_tx = send;
+        let (send, transfers) = mpsc::channel();
+        host.render.transfer_tx = send;
+        let closing = TabId(1);
+        let keep = TabId(2);
+        let late = TabId(3);
+        let mut renderer = RenderHost::new(
+            actions,
+            transfers,
+            Default::default(),
+            host.render.event_proxy.clone(),
+            font41::FontSystem::new(None, 16.0, 1),
+            Default::default(),
+            host.render.input_state.clone(),
+            Default::default(),
+            keep,
+            None,
+        );
+        let worker = Arc::new(terminal41::TerminalThread::new());
+        let (mut endpoint, pty, mut output) = test_pty_with_wakeup(
+            closing,
+            TestTerm::new_80x24().inner,
+            "stty -echo; printf tail; read line",
+            worker.thread_handle.clone(),
+        );
+        endpoint.terminal_worker = Arc::downgrade(&worker);
+        let terminal = endpoint.terminal.clone();
+        let (publisher, snapshots) = terminal41::terminal_snapshot_buffer(&mut terminal.lock());
+        endpoint.snapshot_output = Arc::new(snapshots.into());
+        let recorder = endpoint.recorder.clone();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recordings/closing.rec");
+        let prepared = RecorderControl::prepare(path.clone()).unwrap();
+        let proxy = host.render.event_proxy.clone();
+        recorder
+            .start(prepared, move |result| {
+                proxy.send_tab_event(closing, TabMessage::RecordingFinished(result));
+            })
+            .unwrap();
+
+        let tab = |id, endpoint: &InputEndpoint, pty, terminal_thread| Tab {
+            id,
+            terminal: endpoint.terminal.clone(),
+            #[cfg(feature = "hardware-accelerated")]
+            snapshot_output: endpoint.snapshot_output.clone(),
+            terminal_thread,
+            pty,
+            window_sync_epoch: 0,
+            route: endpoint.route.clone(),
+        };
+        let (keeper, keep_pty, mut keep_output) = test_pty(
+            keep,
+            TestTerm::new_80x24().inner,
+            if keeper_exits {
+                "stty -echo; printf ready; read -r line"
+            } else {
+                "stty raw -echo; printf ready; exec cat"
+            },
+        );
+        let keeper_recorder = keeper.recorder.clone();
+        keeper
+            .recorder
+            .start(
+                PreparedRecording::with_test_writer(directory.path().join("kept.rec"), Vec::new())
+                    .unwrap(),
+                |_| {},
+            )
+            .unwrap();
+        renderer.accept_startup_tabs(vec![
+            tab(closing, &endpoint, pty, worker.clone()),
+            tab(keep, &keeper, keep_pty, Default::default()),
+        ]);
+        host.input.endpoints.insert(closing, endpoint);
+        host.input.endpoints.insert(keep, keeper);
+        host.input.active_tab = Some(keep);
+
+        // Leave the terminal worker stopped so the close request must drain the
+        // buffered tail.
+        let deadline = Instant::now() + timeout;
+        while output.buffered_output_len() < b"tail".len() {
+            assert!(
+                Instant::now() < deadline,
+                "PTY did not buffer the recording tail"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if close_others {
+            super::events::request_close_other_tabs(&mut host, keep);
+        } else {
+            super::events::request_close_tab(&mut host, closing);
+        }
+        renderer.drain_render_events();
+        for event in events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                host.handle_message(message).unwrap();
+            }
+        }
+        assert!(matches!(
+            host.modals.recording_popup,
+            Some(RecordingPopupState::FinishingWindow { .. })
+        ));
+        assert!(host.input.endpoints.contains_key(&closing));
+
+        assert_eq!(
+            read_pty_until(&mut keep_output, b"ready", timeout),
+            b"ready"
+        );
+        if keeper_exits {
+            let keeper = host.input.endpoints.get_mut(&keep).unwrap();
+            keeper.writer.write(b"\n").unwrap();
+            read_pty_until(&mut keep_output, b"", timeout);
+            assert!(keep_output.output_ended());
+            // The headless PTY fixture does not report lifecycle events to the
+            // renderer.
+            keeper.route.exited.store(true, Ordering::Release);
+            keeper.route.output_drained.store(true, Ordering::Release);
+            renderer.drain_child_exit_notifications();
+            for event in events.try_iter() {
+                if let AppEvent::Window(_, message) = event {
+                    host.handle_message(message).unwrap();
+                }
+            }
+            assert!(!host.input.endpoints.contains_key(&keep));
+        }
+
+        let late_output = if late_arrives {
+            let (attached, late_pty, late_output) = test_pty(
+                late,
+                TestTerm::new_80x24().inner,
+                "stty raw -echo; printf ready; exec cat",
+            );
+            host.render
+                .transfer_tx
+                .send(TabTransfer::Attach {
+                    tab: Arc::new(parking_lot::Mutex::new(Some(tab(
+                        late,
+                        &attached,
+                        late_pty,
+                        Default::default(),
+                    )))),
+                    before: None,
+                    activate: false,
+                    recover_on_stop: false,
+                })
+                .unwrap();
+            renderer.drain_transfers();
+            host.input.endpoints.insert(late, attached);
+            Some(late_output)
+        } else {
+            None
+        };
+        let output_recorder = recorder.clone();
+        worker
+            .spawn_with_shutdown(
+                "test-recording-close".into(),
+                terminal,
+                output,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |bytes| output_recorder.write_chunk(bytes)),
+                Box::new(|_| {}),
+                Box::new(move |end| recorder.finish_session(end.into())),
+            )
+            .unwrap();
+        let result = loop {
+            if let AppEvent::Tab(id, TabMessage::RecordingFinished(result)) =
+                events.recv_timeout(timeout).unwrap()
+            {
+                assert_eq!(id, closing);
+                break result;
+            }
+        };
+        assert!(matches!(result.end, RecordingEnd::Complete));
+        assert_eq!(std::fs::read(path).unwrap(), b"tail");
+        super::recording::settle_close_recording(&mut host, &result);
+        renderer.drain_render_events();
+        for event in events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                host.handle_message(message).unwrap();
+            }
+        }
+        assert!(!host.input.endpoints.contains_key(&closing));
+        assert_eq!(
+            host.render.input_state.lock().tab_order,
+            [
+                (!keeper_exits).then_some(keep),
+                late_arrives.then_some(late)
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            renderer.is_stopping_for_test(),
+            keeper_exits && !late_arrives
+        );
+        assert_eq!(
+            host.input.active_tab,
+            if keeper_exits {
+                late_arrives.then_some(late)
+            } else {
+                Some(keep)
+            }
+        );
+        if !keeper_exits {
+            assert!(keeper_recorder.is_busy());
+            let keeper = host.input.endpoints.get_mut(&keep).unwrap();
+            keeper.writer.write(b"survived").unwrap();
+            assert_eq!(
+                read_pty_until(&mut keep_output, b"survived", timeout),
+                b"survived"
+            );
+        }
+        if let Some(mut late_output) = late_output {
+            assert_eq!(
+                read_pty_until(&mut late_output, b"ready", timeout),
+                b"ready"
+            );
+            let attached = host.input.endpoints.get_mut(&late).unwrap();
+            attached.writer.write(b"survived").unwrap();
+            assert_eq!(
+                read_pty_until(&mut late_output, b"survived", timeout),
+                b"survived"
+            );
+        }
+        keeper_recorder.stop();
+    }
 }
 
 #[cfg(unix)]
@@ -1081,6 +1335,7 @@ pub(crate) fn test_pty_with_wakeup(
         shell_editing: Default::default(),
         pending_local_paste: None,
         shell_history: Default::default(),
+        launch_umask: None,
         route: Arc::new(crate::session::SessionRoute {
             presented: Default::default(),
             view: crate::session::SessionView {

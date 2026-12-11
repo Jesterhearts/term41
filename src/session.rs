@@ -44,12 +44,14 @@ pub(crate) type LaunchEnvironment = Arc<[(OsString, OsString)]>;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionLaunch {
     pub(crate) environment: Option<LaunchEnvironment>,
+    pub(crate) umask: Option<u16>,
     pub(crate) directory_source: Option<LaunchDirectorySource>,
 }
 
 pub(crate) struct PreparedSessionLaunch {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) environment: Option<LaunchEnvironment>,
+    pub(crate) umask: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +109,7 @@ impl SessionLaunch {
                 .transpose()?
                 .flatten(),
             environment: self.environment,
+            umask: self.umask,
         })
     }
 }
@@ -476,6 +479,7 @@ pub(crate) fn spawn_session(
                 directory: history_directory,
                 ..SessionShellHistory::default()
             },
+            launch_umask: umask,
             route: route.clone(),
         },
         tab: Tab {

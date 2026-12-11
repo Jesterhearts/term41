@@ -124,6 +124,7 @@ pub(crate) enum WindowMessage {
         confirmed: Vec<TabId>,
         tabs: Vec<TabId>,
     },
+    FinalizeTabRecordings(TabRecordingClose),
     ShowToast(String),
     DownloadFinished(
         Arc<AtomicBool>,
@@ -204,6 +205,7 @@ pub(crate) enum TabTransfer {
         tab: Arc<Mutex<Option<Tab>>>,
         before: Option<TabId>,
         activate: bool,
+        recover_on_stop: bool,
     },
     FinishDetach,
     Close(TabId),
@@ -260,6 +262,8 @@ pub(crate) struct InputEndpoint {
     pub(crate) shell_editing: super::shell_editing::ShellEditing,
     pub(crate) pending_local_paste: Option<PendingLocalPaste>,
     pub(crate) shell_history: SessionShellHistory,
+    /// The original launcher's mask for follow-up tabs and windows.
+    pub(crate) launch_umask: Option<u16>,
     pub(crate) route: Arc<SessionRoute>,
 }
 
@@ -339,6 +343,20 @@ pub(crate) enum RecordingPopupState {
         recordings: Vec<crate::output_recording::ClosingRecording>,
         failed: bool,
     },
+}
+
+pub(crate) enum TabRecordingClose {
+    Tab(TabId),
+    OtherTabs { keep: TabId, tabs: Vec<TabId> },
+}
+
+impl TabRecordingClose {
+    pub(crate) fn tabs(&self) -> &[TabId] {
+        match self {
+            Self::Tab(tab) => std::slice::from_ref(tab),
+            Self::OtherTabs { tabs, .. } => tabs,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -492,6 +510,7 @@ pub(crate) struct InputRuntime {
     pub(crate) window_hidden: bool,
     pub(crate) window_focused: bool,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
+    pub(crate) launch_umask: Option<u16>,
 }
 
 #[derive(Default)]
@@ -679,7 +698,7 @@ pub(crate) struct ModalRuntime {
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
-    pub(crate) recording_close_tab: Option<TabId>,
+    pub(crate) recording_close_tabs: Option<TabRecordingClose>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) toast_deadline: Option<Instant>,
 }

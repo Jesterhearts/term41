@@ -1189,9 +1189,14 @@ pub(super) fn scroll_full_viewport_up(
             lines,
         );
     } else {
+        let popped_before = screen.grid.total_popped;
         for _ in 0..lines {
             screen.grid.push_visible_row(viewport);
         }
+        crate::image::rebase_images_after_front_trim(
+            &mut screen.images,
+            screen.grid.total_popped - popped_before,
+        );
     }
 }
 

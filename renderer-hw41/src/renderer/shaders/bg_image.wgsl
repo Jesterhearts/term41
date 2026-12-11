@@ -31,6 +31,7 @@ fn vs_main(in: VsInput) -> VsOutput {
 @fragment
 fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
     let color = textureSample(bg_tex, bg_sampler, in.uv);
-    // The texture was premultiplied before filtering.
+    // The texture was premultiplied before filtering. Blending applies
+    // window opacity separately from this RGB dimming.
     return vec4<f32>(color.rgb * in.dim, color.a);
 }

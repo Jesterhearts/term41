@@ -33,6 +33,152 @@ fn device_loss_wakes_every_registered_render_host() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU; set TERM41_TEST_WAYLAND_RENDERER=1"]
+fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes() {
+    use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
+    use terminal41::ColorSource;
+    use terminal41::test_support::TestTerm;
+    use winit::event_loop::EventLoop;
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+    if std::env::var_os("TERM41_TEST_WAYLAND_RENDERER").is_none() {
+        eprintln!("Set TERM41_TEST_WAYLAND_RENDERER=1 to run the Wayland renderer test");
+        return;
+    }
+    let event_loop = EventLoop::builder()
+        .with_any_thread(true)
+        .with_wayland()
+        .build()
+        .unwrap();
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let window_attributes = Window::default_attributes()
+        .with_title("term41 row mask regression")
+        .with_transparent(true)
+        .with_inner_size(PhysicalSize::new(4 * fonts.cell_width, fonts.cell_height));
+    // Wayland obtains the first configure when creating the window.
+    #[allow(deprecated)]
+    let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
+    let prepared = Renderer::prepare(
+        event_loop.owned_display_handle(),
+        PowerPreference::default(),
+        None,
+        1.0,
+    )
+    .expect("prepare Wayland renderer");
+    eprintln!(
+        "Graphics test adapter backend: {:?}",
+        prepared.adapter.get_info().backend
+    );
+    let start = Instant::now();
+    let mut renderer = Renderer::from_prepared(prepared, window, 0.5, false, VSync::Off, start)
+        .expect("create Wayland renderer");
+    let cell_w = frame::frame_layout(&renderer, &fonts, &[]).cell_w;
+    let deep_image = VisibleImage {
+        name: None,
+        source_rect: None,
+        image: image41::DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]),
+        id: 1,
+        placement_order: 1,
+        kitty_image_id: Some(1),
+        kitty_pixel_revision: Some(1),
+        screen_row: 0,
+        screen_col: 0,
+        clip_cell: None,
+        cell_fit: None,
+        cell_x_offset: 0,
+        cell_y_offset: 0,
+        clipped_top_px: 0,
+        display_width: renderer.surface_config.width,
+        display_height: fonts.cell_height,
+        frame_index: 0,
+        next_frame_in: None,
+        z_index: IMAGE_CELL_BACKGROUND_Z - 1,
+    };
+    let controls = WindowControls {
+        image_hover_pointer: None,
+        hovered: None,
+        maximized: false,
+        tab_menu: None,
+    };
+    let mut term = TestTerm::new(4, 1, 0, fonts.cell_height, fonts.cell_width);
+    let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let default_bg = output.read().palette.bg;
+    term.process(
+        format!(
+            "\x1b[?25l\x1b[1 q\x1b[48;2;{};{};{}m ",
+            default_bg.red, default_bg.green, default_bg.blue
+        )
+        .as_bytes(),
+    );
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    let mut check_frame = |snap: &TermSnapshot, elapsed_ms, col: Option<u32>, repaint| {
+        let frame = renderer.acquire_frame().expect("acquire Wayland frame");
+        renderer.render(
+            frame,
+            &mut fonts,
+            TabId(1),
+            std::slice::from_ref(&deep_image),
+            snap,
+            &[],
+            SmolStr::default(),
+            &controls,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            start + Duration::from_millis(elapsed_ms),
+        );
+        let expected = col.map(|col| (col as f32 * cell_w, cell_w));
+        let masks = &renderer.terminal_layer.cell_background_rects[0];
+        assert_eq!(
+            masks.len(),
+            usize::from(expected.is_some()),
+            "at {elapsed_ms} ms"
+        );
+        if let Some((left, width)) = expected {
+            assert!((masks[0].x - left).abs() < 1e-5);
+            assert!((masks[0].w - width).abs() < 1e-5);
+        }
+        assert!(renderer.uploads.under_image.is_drawable());
+        assert_eq!(renderer.uploads.surface_clear.has_indices, col.is_some());
+        assert_eq!(renderer.uploads.terminal_clear.has_indices, repaint);
+    };
+
+    let snap = output.read();
+    assert_eq!(snap.rows[0].bg[0], default_bg);
+    assert_eq!(snap.rows[0].bg_source[0], ColorSource::Direct);
+    check_frame(snap, 0, Some(0), true);
+    check_frame(snap, 1, Some(0), false);
+
+    term.process(b"\x1b[1;1H\x1b[49m ");
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    let snap = output.read();
+    assert_eq!(snap.rows[0].bg[0], default_bg);
+    assert_eq!(snap.rows[0].bg_source[0], ColorSource::Default);
+    check_frame(snap, 2, None, true);
+    check_frame(snap, 3, None, false);
+
+    term.process(b"\x1b[?25h");
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    check_frame(output.read(), 4, Some(1), true);
+    term.process(b"\x1b[1;3H");
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    let snap = output.read();
+    check_frame(snap, 5, Some(2), true);
+    check_frame(snap, 6, Some(2), false);
+    check_frame(snap, 500, None, true);
+    check_frame(snap, 501, None, false);
+    check_frame(snap, 1000, Some(2), true);
+}
+
 mod geometry_tests {
     use std::sync::Arc;
 
@@ -153,16 +299,12 @@ mod geometry_tests {
 
         for (reverse, expected) in [(false, [10, 20, 30, 85]), (true, [30, 20, 10, 85])] {
             snap.screen_reverse = reverse;
-            let clear = surface_clear_color(&snap, 85, false);
+            let clear = surface_clear_color(&snap, 85);
             assert_eq!(
                 [clear.r, clear.g, clear.b, clear.a].map(|channel| (channel * 255.0).round() as u8),
                 expected
             );
-            assert_eq!(
-                surface_clear_color(&snap, 85, true),
-                wgpu::Color::TRANSPARENT
-            );
-            assert_eq!(surface_clear_color(&snap, 255, true).a, 1.0);
+            assert_eq!(surface_clear_color(&snap, 255).a, 1.0);
         }
     }
 
@@ -182,19 +324,16 @@ mod geometry_tests {
     }
 
     #[test]
-    fn surface_cutout_clears_only_translucent_cell_backgrounds() {
-        let cutout = cell_background_cutout(false, 128, 0.0, 48.0, 20.0, 16.0)
-            .expect("translucent cell background");
+    fn surface_cutout_clears_the_cell_background_bounds() {
+        let cutout =
+            cell_background_cutout(0.0, 48.0, 20.0, 16.0).expect("painted cell background");
         let (vertices, indices) = dirty_rect_clear_geometry(std::iter::once(&cutout));
         assert_eq!(vertices[0].pos, [0.0, 20.0]);
         assert_eq!(vertices[3].pos, [48.0, 36.0]);
         assert!(vertices.iter().all(|vertex| vertex.color == 0));
         assert_eq!(indices.len(), 6);
 
-        assert!(cell_background_cutout(false, 128, 48.0, 48.0, 20.0, 16.0).is_none());
-        assert!(cell_background_cutout(true, 128, 0.0, 48.0, 20.0, 16.0).is_none());
-        assert!(cell_background_cutout(false, 255, 0.0, 48.0, 20.0, 16.0).is_none());
-        assert!(cell_background_cutout(false, 0, 0.0, 48.0, 20.0, 16.0).is_none());
+        assert!(cell_background_cutout(48.0, 48.0, 20.0, 16.0).is_none());
     }
 
     #[test]

@@ -41,23 +41,55 @@ impl EnvEntry {
 }
 
 #[cfg(unix)]
-fn get_shell() -> String {
+fn passwd_paths() -> Option<(OsString, OsString)> {
     use std::ffi::CStr;
-    use std::str;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
 
+    const MAX_PASSWD_BYTES: usize = 1024 * 1024;
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let mut entry = MaybeUninit::<libc::passwd>::uninit();
+        let mut result = ptr::null_mut();
+        // The entry's strings borrow this buffer. Copy them before returning.
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        match status {
+            0 if !result.is_null() => {
+                let entry = unsafe { entry.assume_init() };
+                let copy_path = |path: *const libc::c_char| {
+                    if path.is_null() {
+                        OsString::new()
+                    } else {
+                        OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()).to_owned()
+                    }
+                };
+                return Some((copy_path(entry.pw_shell), copy_path(entry.pw_dir)));
+            }
+            libc::ERANGE if buffer.len() < MAX_PASSWD_BYTES => buffer.resize(buffer.len() * 2, 0),
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn get_shell() -> String {
     use nix::unistd::access;
     use nix::unistd::AccessFlags;
 
-    let ent = unsafe { libc::getpwuid(libc::getuid()) };
-    if !ent.is_null() {
-        let shell = unsafe { CStr::from_ptr((*ent).pw_shell) };
-        match shell.to_str().map(str::to_owned) {
-            Err(err) => {
-                log::warn!(
-                    "passwd database shell could not be represented as utf-8: {err:#}, falling \
-                     back to /bin/sh"
-                );
-            }
+    if let Some((shell, _)) = passwd_paths() {
+        match shell.into_string() {
+            Err(_) => log::warn!(
+                "passwd database shell could not be represented as utf-8, falling back to /bin/sh"
+            ),
             Ok(shell) => {
                 if let Err(err) = access(Path::new(&shell), AccessFlags::X_OK) {
                     log::warn!(
@@ -592,17 +624,35 @@ impl CommandBuilder {
             return Ok(home_dir.into());
         }
 
-        let ent = unsafe { libc::getpwuid(libc::getuid()) };
-        if ent.is_null() {
-            Ok("/".into())
-        } else {
-            use std::ffi::CStr;
-            use std::str;
-            let home = unsafe { CStr::from_ptr((*ent).pw_dir) };
-            home.to_str()
-                .map(str::to_owned)
-                .context("failed to resolve home dir")
+        match passwd_paths() {
+            Some((_, home)) => home
+                .into_string()
+                .ok()
+                .context("failed to resolve home dir: passwd entry is not UTF-8"),
+            None => Ok("/".into()),
         }
+    }
+}
+
+#[cfg(windows)]
+fn system_command_prompt() -> anyhow::Result<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+
+    use winapi::um::sysinfoapi::GetSystemDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // On success the length excludes the NUL; when space is
+        // insufficient it is the required capacity including the NUL.
+        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if len < buffer.len() {
+            let directory = OsString::from_wide(&buffer[..len]);
+            return Ok(Path::new(&directory).join("cmd.exe").into_os_string());
+        }
+        buffer.resize(len, 0);
     }
 }
 
@@ -717,21 +767,32 @@ impl CommandBuilder {
     }
 
     pub fn get_shell(&self) -> String {
-        let exe: OsString = self
-            .get_env("ComSpec")
-            .unwrap_or(OsStr::new("cmd.exe"))
-            .into();
-        exe.into_string()
-            .unwrap_or_else(|_| "%CompSpec%".to_string())
+        self.default_shell_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "%ComSpec%".to_owned())
+    }
+
+    fn default_shell_path(&self) -> anyhow::Result<OsString> {
+        if let Some(shell) = self.get_env("ComSpec").filter(|shell| !shell.is_empty()) {
+            if Path::new(shell).is_absolute() {
+                return Ok(shell.to_owned());
+            }
+            match self.search_path(shell) {
+                Ok(executable) => return Ok(executable),
+                Err(_)
+                    if shell.eq_ignore_ascii_case("cmd.exe")
+                        || shell.eq_ignore_ascii_case("cmd") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        system_command_prompt()
     }
 
     pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
         let mut cmdline = Vec::<u16>::new();
 
         let exe: OsString = if self.is_default_prog() {
-            self.get_env("ComSpec")
-                .unwrap_or(OsStr::new("cmd.exe"))
-                .into()
+            self.default_shell_path()?
         } else {
             self.search_path(&self.args[0])?
         };

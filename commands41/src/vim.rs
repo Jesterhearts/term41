@@ -293,14 +293,19 @@ fn apply_vim_operator_motion(
     operator: VimOperator,
     motion: VimMotion,
 ) -> EditOutcome {
-    let mut target = vim_motion_target(editor, motion);
-    if matches!(
-        motion,
-        VimMotion::WordStart | VimMotion::WhitespaceWordStart
-    ) {
-        let (_, line_end) = current_line_range(&editor.buffer, editor.cursor);
-        target = Some(target.map_or(line_end, |next| next.min(line_end)));
-    }
+    let target = vim_motion_target(editor, motion);
+    let target = match motion {
+        VimMotion::WordEnd | VimMotion::WhitespaceWordEnd => {
+            // The destination is inclusive, except at an empty final line
+            // where the cursor already sits at the end of the buffer.
+            target.map(|end| next_grapheme_boundary(&editor.buffer, end).unwrap_or(end))
+        }
+        VimMotion::WordStart | VimMotion::WhitespaceWordStart => {
+            let (_, line_end) = current_line_range(&editor.buffer, editor.cursor);
+            Some(target.map_or(line_end, |next| next.min(line_end)))
+        }
+        _ => target,
+    };
     let Some(target) = target else {
         return EditOutcome::Ignored;
     };
@@ -366,12 +371,12 @@ fn vim_motion_target(
         VimMotion::ParagraphNext => next_paragraph_start(&editor.buffer, editor.cursor),
         VimMotion::WordStart => next_vim_word_start(&editor.buffer, editor.cursor, false),
         VimMotion::WordBack => previous_vim_word_start(&editor.buffer, editor.cursor, false),
-        VimMotion::WordEnd => next_vim_word_end(&editor.buffer, editor.cursor, false),
+        VimMotion::WordEnd => vim_word_end_position(&editor.buffer, editor.cursor, false),
         VimMotion::WhitespaceWordStart => next_vim_word_start(&editor.buffer, editor.cursor, true),
         VimMotion::WhitespaceWordBack => {
             previous_vim_word_start(&editor.buffer, editor.cursor, true)
         }
-        VimMotion::WhitespaceWordEnd => next_vim_word_end(&editor.buffer, editor.cursor, true),
+        VimMotion::WhitespaceWordEnd => vim_word_end_position(&editor.buffer, editor.cursor, true),
         VimMotion::LineStart => Some(current_line_range(&editor.buffer, editor.cursor).0),
         VimMotion::LineFirstNonBlank => {
             Some(current_line_first_nonblank(&editor.buffer, editor.cursor))
@@ -580,6 +585,20 @@ fn next_vim_word_end(
         .into_iter()
         .map(|(_, end)| end)
         .find(|end| *end > cursor)
+}
+
+fn vim_word_end_position(
+    text: &str,
+    cursor: usize,
+    whitespace_delimited: bool,
+) -> Option<usize> {
+    // If the cursor is already on a word's final grapheme, skip that word.
+    let after_cursor = next_grapheme_boundary(text, cursor)?;
+    if let Some(end) = next_vim_word_end(text, after_cursor, whitespace_delimited) {
+        previous_grapheme_boundary(text, end)
+    } else {
+        Some(normal_line_position(text, text.len()))
+    }
 }
 
 fn previous_vim_word_start(

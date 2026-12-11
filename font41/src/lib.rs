@@ -405,8 +405,6 @@ impl FontSystem {
     }
 
     /// Whether `font_index` is a colour-glyph font (COLR/CBDT/sbix/SVG).
-    /// Synthetic bold is only safe to apply here; outline fonts would smear
-    /// stems unpleasantly under a blind bitmap dilation.
     pub fn font_is_color(
         &self,
         font_index: usize,
@@ -422,6 +420,17 @@ impl FontSystem {
             .get(font_index)
             .map(|font| font.is_color())
             .unwrap_or(self.final_font.is_color)
+    }
+
+    /// Whether bold text shaped with this face needs synthetic weight.
+    pub fn needs_synthetic_bold(
+        &self,
+        font_index: usize,
+    ) -> bool {
+        !matches!(
+            font_index,
+            legacy::FONT_INDEX | drcs::FONT_INDEX | rasterize::MISSING_FONT_INDEX
+        ) && !self.font_is_bold(font_index)
     }
 
     /// Foreground to include in raster cache keys for COLR and SVG color
@@ -535,7 +544,33 @@ impl FontSystem {
         drcs: Option<DrcsContext<'_>>,
         foreground: [u8; 3],
     ) -> RasterizedGlyph {
-        rasterize::rasterize_glyph(self, font_index, glyph_index, cells_wide, drcs, foreground)
+        self.rasterize_styled_glyph(font_index, glyph_index, cells_wide, drcs, foreground, false)
+    }
+
+    /// Rasterize a glyph with synthetic bold when shaping could not select a
+    /// bold face.
+    pub fn rasterize_styled_glyph(
+        &self,
+        font_index: usize,
+        glyph_index: u16,
+        cells_wide: u32,
+        drcs: Option<DrcsContext<'_>>,
+        foreground: [u8; 3],
+        synthetic_bold: bool,
+    ) -> RasterizedGlyph {
+        let mut glyph = rasterize::rasterize_glyph(
+            self,
+            font_index,
+            glyph_index,
+            cells_wide,
+            drcs,
+            foreground,
+            synthetic_bold,
+        );
+        if synthetic_bold && glyph.is_color {
+            rasterize::embolden_color_bitmap(&mut glyph);
+        }
+        glyph
     }
 }
 

@@ -212,17 +212,14 @@ pub(crate) struct BatchBudget {
 
 pub(crate) enum TerminalAccess<'a, 'lock> {
     Exclusive(&'a mut Terminal),
-    Shared {
-        guard: &'a mut MutexGuard<'lock, Terminal>,
-        host_popped_rows: [usize; 2],
-    },
+    Shared(&'a mut MutexGuard<'lock, Terminal>),
 }
 
 impl TerminalAccess<'_, '_> {
     pub(crate) fn terminal(&mut self) -> &mut Terminal {
         match self {
             Self::Exclusive(terminal) => terminal,
-            Self::Shared { guard, .. } => guard,
+            Self::Shared(guard) => guard,
         }
     }
 
@@ -232,54 +229,15 @@ impl TerminalAccess<'_, '_> {
     ) -> T {
         match self {
             Self::Exclusive(_) => work(),
-            Self::Shared {
-                guard,
-                host_popped_rows,
-            } => {
+            Self::Shared(guard) => {
                 flush_deferred_palette_rows(guard);
-                let before = popped_rows(guard);
                 let result = MutexGuard::unlocked(guard, work);
-                for ((host, before), after) in host_popped_rows
-                    .iter_mut()
-                    .zip(before)
-                    .zip(popped_rows(guard))
-                {
-                    *host += after.saturating_sub(before);
-                }
                 guard.active.defer_palette_rows = true;
                 guard.stash.defer_palette_rows = true;
                 result
             }
         }
     }
-
-    pub(crate) fn finish_scroll(
-        &mut self,
-        mut before: [usize; 2],
-    ) -> [usize; 2] {
-        if let Self::Shared {
-            host_popped_rows, ..
-        } = self
-        {
-            for (before, host) in before.iter_mut().zip(std::mem::take(host_popped_rows)) {
-                *before = before.saturating_add(host);
-            }
-        }
-        let terminal = self.terminal();
-        terminal.track_buffer_scroll(before);
-        popped_rows(terminal)
-    }
-}
-
-pub(crate) fn popped_rows(terminal: &Terminal) -> [usize; 2] {
-    let mut rows = [
-        terminal.active.grid.total_popped,
-        terminal.stash.grid.total_popped,
-    ];
-    if terminal.on_alt_screen {
-        rows.swap(0, 1);
-    }
-    rows
 }
 
 fn flush_deferred_palette_rows(terminal: &mut Terminal) {
@@ -327,7 +285,6 @@ impl TerminalProcessor {
         mut budget: Option<&mut BatchBudget>,
     ) -> (usize, TerminalEffects) {
         let terminal = access.terminal();
-        let mut popped_before = popped_rows(terminal);
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let mut effects = TerminalEffects::default();
         // Committed host changes precede the commands in this PTY batch,
@@ -395,9 +352,7 @@ impl TerminalProcessor {
                 match frame.dcs.consume(action) {
                     dcs::HookAccumulation::Pending => {}
                     dcs::HookAccumulation::Complete(hook) => {
-                        // New image anchors are relative to the
-                        // already-scrolled grid.
-                        popped_before = access.finish_scroll(popped_before);
+                        access.terminal().settle_scrollback();
                         dcs::dispatch_hook(hook, &mut access, &mut effects);
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
@@ -412,8 +367,8 @@ impl TerminalProcessor {
                         {
                             // A completed frame can be followed by another
                             // synchronized update in the same PTY read.
-                            popped_before = access.finish_scroll(popped_before);
                             let terminal = access.terminal();
+                            terminal.settle_scrollback();
                             flush_deferred_palette_rows(terminal);
                             crate::snapshot::capture_synchronized_scene(terminal);
                             terminal.active.defer_palette_rows = true;
@@ -424,10 +379,9 @@ impl TerminalProcessor {
                                 .strip_prefix(b"1337;")
                                 .is_some_and(crate::graphics::is_iterm_image_cmd))
                         {
-                            popped_before = access.finish_scroll(popped_before);
+                            access.terminal().settle_scrollback();
                         }
-                        pending =
-                            apply::apply(&mut access, action, &mut effects, &mut popped_before);
+                        pending = apply::apply(&mut access, action, &mut effects);
                         match pending {
                             dispatch::PendingApplication::ResetTextEncoding => {
                                 parser.reset_text_encoding();
@@ -490,8 +444,8 @@ impl TerminalProcessor {
             }
         }
         flush_deferred_palette_rows(access.terminal());
-        access.finish_scroll(popped_before);
         let terminal = access.terminal();
+        terminal.settle_scrollback();
         // A VT command can change the text area even if the host cannot
         // honor the accompanying window-size request.
         if viewport_before != (terminal.viewport.cols, terminal.viewport.rows) {
@@ -508,7 +462,9 @@ impl TerminalProcessor {
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.repeat.is_some() || !self.macro_inputs.is_empty()
+        self.repeat.is_some()
+            || !self.macro_inputs.is_empty()
+            || self.frames[0].parser.has_buffered_work()
     }
 
     pub(crate) fn finish_input(
@@ -520,5 +476,36 @@ impl TerminalProcessor {
             return TerminalEffects::default();
         }
         self.process(access, &[], None).1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn a_batch_with_no_unread_bytes_can_still_have_parser_work() {
+        let mut processor = TerminalProcessor::new();
+        let mut term = TestTerm::new_80x24();
+        let data = b"\xe1X";
+
+        // Model a batch that yielded after consuming the last byte.
+        let mut parser = processor.frames[0].parser.parse(data);
+        assert!(matches!(
+            parser.next(),
+            Some(vtepp::Action::Print8Bit(0xe1))
+        ));
+        assert_eq!(parser.tell(), data.len());
+
+        assert!(processor.has_pending_work());
+        processor.process_bytes(&mut term.inner, &[]);
+        assert_eq!(term.cell_char(0, 0), 'X');
+        assert!(!processor.has_pending_work());
+
+        // A partial UTF-8 sequence needs another read or EOF, not another
+        // batch.
+        processor.process_bytes(&mut term.inner, b"\xe1");
+        assert!(!processor.has_pending_work());
     }
 }

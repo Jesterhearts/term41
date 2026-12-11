@@ -675,12 +675,12 @@ fn vim_word_motions_distinguish_punctuation_and_whitespace_words() {
     assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, "foo".len());
     assert_eq!(vim_text(&mut editor, "e"), EditOutcome::Updated);
-    assert_eq!(editor.view(&settings).cursor, "foo.".len());
+    assert_eq!(editor.view(&settings).cursor, "foo.ba".len());
     assert_eq!(vim_text(&mut editor, "W"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, "foo.bar ".len());
     set_cursor(&mut editor, 0);
     assert_eq!(vim_text(&mut editor, "E"), EditOutcome::Updated);
-    assert_eq!(editor.view(&settings).cursor, "foo.bar".len());
+    assert_eq!(editor.view(&settings).cursor, "foo.ba".len());
 
     set_cursor(&mut editor, "foo.bar baz".len());
     assert_eq!(vim_text(&mut editor, "b"), EditOutcome::Updated);
@@ -695,6 +695,77 @@ fn vim_word_motions_distinguish_punctuation_and_whitespace_words() {
     assert_eq!(editor.view(&settings).cursor, "foo.bar ".len());
     assert_eq!(vim_text(&mut editor, "B"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, 0);
+}
+
+#[test]
+fn vim_word_ends_land_on_and_operate_through_the_final_grapheme() {
+    let settings = EditorSettings::default();
+    let word = "ae\u{301}";
+    let text = format!("{word} ok");
+    for motion in ["e", "E"] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(text.clone()), &settings);
+        set_cursor(&mut editor, 0);
+
+        assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, 1);
+        assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, text.len() - 1);
+
+        set_cursor(&mut editor, 0);
+        assert_eq!(vim_text(&mut editor, "y"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+        assert_eq!(editor.kill_buffer, word);
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, " ok");
+    }
+}
+
+#[test]
+fn vim_word_end_operators_advance_when_already_at_the_end() {
+    let settings = EditorSettings::default();
+    let suffix = "e\u{301} ne\u{301}";
+    let text = format!("a{suffix}");
+    for (motion, start, selected) in [
+        ("e", 1, suffix),
+        ("E", 1, suffix),
+        ("e", text.len() - "e\u{301}".len(), "e\u{301}"),
+        ("E", text.len() - "e\u{301}".len(), "e\u{301}"),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(text.clone()), &settings);
+        set_cursor(&mut editor, start);
+
+        vim_text(&mut editor, "y");
+        assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+        assert_eq!(editor.kill_buffer, selected);
+        vim_text(&mut editor, "d");
+        assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, text[..start]);
+    }
+}
+
+#[test]
+fn vim_word_ends_reach_trailing_blanks_after_the_last_word() {
+    let settings = EditorSettings::default();
+    for (text, last) in [("one   ", 5), ("one\n  ", 5), ("one   \n", 7)] {
+        for motion in ["e", "E"] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(text.to_owned()), &settings);
+            set_cursor(&mut editor, 2);
+
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).cursor, last);
+            set_cursor(&mut editor, 2);
+            vim_text(&mut editor, "y");
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.kill_buffer, text[2..]);
+            vim_text(&mut editor, "d");
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, "on");
+        }
+    }
 }
 
 #[test]

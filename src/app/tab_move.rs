@@ -5,7 +5,6 @@ use parking_lot::Mutex;
 use winit::event_loop::ActiveEventLoop;
 
 use super::AppHost;
-use super::MovePresentation;
 use super::PendingMove;
 use super::WindowAddress;
 use super::WindowStart;
@@ -102,7 +101,7 @@ impl AppHost {
                     destination,
                     restore: None,
                     attachment: None,
-                    presentation: None,
+                    waiting_for_presentation: false,
                 },
             );
         }
@@ -113,11 +112,8 @@ impl AppHost {
         event_loop: &ActiveEventLoop,
         source: WindowAddress,
         id: TabId,
-        mut tab: Option<DetachedTab>,
+        tab: Option<DetachedTab>,
     ) {
-        if self.finish_failed_move_detach(source, id, &mut tab) {
-            return;
-        }
         self.attach_detached_tab(source, id, tab, |host, position| {
             let window = &host.windows[&source.id];
             let launch = window
@@ -139,6 +135,7 @@ impl AppHost {
                 cwd,
                 WindowStart::Transfer { id, position },
                 launch.environment,
+                launch.umask,
                 Instant::now(),
             ) {
                 Ok(window) => window,
@@ -186,6 +183,7 @@ impl AppHost {
                 tab: tab.clone(),
                 before,
                 activate: true,
+                recover_on_stop: true,
             },
         ) {
             pending.attachment = Some((target, tab));
@@ -208,6 +206,7 @@ impl AppHost {
                 tab: tab.clone(),
                 before: restore.before,
                 activate: restore.was_active,
+                recover_on_stop: false,
             },
         ) {
             pending.attachment = Some((pending.source, tab));
@@ -229,15 +228,50 @@ impl AppHost {
             .collect();
         for id in ids {
             let mut pending = self.pending_moves.remove(&id).unwrap();
-            let (_, slot) = pending.attachment.take().unwrap();
+            let (_, slot) = pending.attachment.as_ref().unwrap();
             // Taking from the slot also prevents a closing renderer from
             // picking the tab up after we have decided to restore it.
             let tab = slot.lock().take();
             if let Some(tab) = tab {
+                pending.waiting_for_presentation = false;
                 self.restore_tab(id, pending, Arc::new(Mutex::new(Some(tab))));
+            } else if closed != pending.source && self.running_renderers.contains(&closed) {
+                // The renderer has the tab and will return it before
+                // RenderStopped.
+                self.pending_moves.insert(id, pending);
             } else {
                 self.remove_moved_endpoint(pending.source, id);
                 self.send_transfer(pending.source, TabTransfer::FinishDetach);
+            }
+        }
+    }
+
+    pub(super) fn recover_transfer_endpoints(
+        &mut self,
+        target: WindowAddress,
+        closing: &mut WindowHost,
+    ) {
+        for (&id, pending) in &self.pending_moves {
+            if !pending.waiting_for_presentation
+                || pending
+                    .attachment
+                    .as_ref()
+                    .is_none_or(|(address, _)| *address != target)
+            {
+                continue;
+            }
+            if let Some(source) = self.windows.get_mut(&pending.source.id)
+                && source.render.event_proxy.address == pending.source
+                && let Some(endpoint) = closing.take_input_endpoint(id)
+            {
+                *endpoint.route.view.lock() = SessionView {
+                    renderer: source.render.thread_handle.clone(),
+                    startup_redraw: None,
+                };
+                source.input.endpoints.insert(id, endpoint);
+                let _ = source.handle_message(WindowMessage::ShowToast(
+                    "The new window closed before displaying the tab. The tab was restored.".into(),
+                ));
             }
         }
     }
@@ -259,6 +293,14 @@ impl AppHost {
         target: WindowAddress,
         id: TabId,
     ) {
+        if self.pending_moves.get(&id).is_none_or(|pending| {
+            pending
+                .attachment
+                .as_ref()
+                .is_none_or(|(address, _)| *address != target)
+        }) {
+            return;
+        }
         let Some(mut pending) = self.pending_moves.remove(&id) else {
             return;
         };
@@ -307,13 +349,12 @@ impl AppHost {
                 }
             }
         }
-        if source != target
-            && matches!(pending.destination, TabDestination::NewWindow(_))
-            && !host.startup.launch_presented
-        {
-            pending.presentation = Some(MovePresentation::Waiting);
+        if source != target && !host.startup.launch_presented {
+            pending.waiting_for_presentation = true;
             self.pending_moves.insert(id, pending);
         } else {
+            drop(pending);
+            unpark_thread_if_started(&host.render.thread_handle);
             self.send_transfer(source, TabTransfer::FinishDetach);
         }
         #[cfg(target_os = "linux")]
@@ -336,96 +377,34 @@ impl AppHost {
             .iter()
             .filter_map(|(&id, pending)| {
                 let (address, _) = pending.attachment.as_ref()?;
-                (*address == target && pending.presentation == Some(MovePresentation::Waiting))
-                    .then_some(id)
+                (*address == target && pending.waiting_for_presentation).then_some(id)
             })
             .collect();
         for id in ready {
             let pending = self.pending_moves.remove(&id).unwrap();
-            self.send_transfer(pending.source, TabTransfer::FinishDetach);
+            let source = pending.source;
+            drop(pending);
+            self.send_transfer(source, TabTransfer::FinishDetach);
+        }
+        if let Some(host) = self.live_window(target) {
+            unpark_thread_if_started(&host.render.thread_handle);
         }
     }
 
     pub(super) fn recover_unpresented_moves(&mut self) {
-        let failed: Vec<_> = self
+        let failed: std::collections::HashMap<_, _> = self
             .pending_moves
             .values()
             .filter_map(|pending| {
                 let (target, _) = pending.attachment.as_ref()?;
                 let startup = &self.live_window(*target)?.startup;
-                (pending.presentation == Some(MovePresentation::Waiting)
-                    && super::presentation_failure(startup).is_some())
-                .then_some(*target)
+                pending.waiting_for_presentation.then_some(())?;
+                super::presentation_failure(startup).map(|error| (target.id, error))
             })
             .collect();
-        for target in failed {
-            self.rollback_unpresented_move(target);
+        for (id, error) in failed {
+            self.close_window(id, Err(error));
         }
-    }
-
-    pub(super) fn rollback_unpresented_move(
-        &mut self,
-        target: WindowAddress,
-    ) -> bool {
-        let Some((&id, pending)) = self.pending_moves.iter().find(|(_, pending)| {
-            pending.presentation.is_some()
-                && pending
-                    .attachment
-                    .as_ref()
-                    .is_some_and(|(address, _)| *address == target)
-        }) else {
-            return false;
-        };
-        if pending.presentation == Some(MovePresentation::RollingBack) {
-            return true;
-        }
-        if !self.send_transfer(target, TabTransfer::Detach(id)) {
-            return false;
-        }
-        self.pending_moves.get_mut(&id).unwrap().presentation = Some(MovePresentation::RollingBack);
-        true
-    }
-
-    fn finish_failed_move_detach(
-        &mut self,
-        target: WindowAddress,
-        id: TabId,
-        tab: &mut Option<DetachedTab>,
-    ) -> bool {
-        if self.pending_moves.get(&id).is_none_or(|pending| {
-            pending.presentation != Some(MovePresentation::RollingBack)
-                || pending
-                    .attachment
-                    .as_ref()
-                    .is_none_or(|(address, _)| *address != target)
-        }) {
-            return false;
-        }
-        let mut pending = self.pending_moves.remove(&id).unwrap();
-        pending.presentation = None;
-        if let Some(DetachedTab { tab, .. }) = tab.take() {
-            let endpoint = self.remove_moved_endpoint(target, id);
-            if let Some(endpoint) = endpoint
-                && let Some(source) = self.windows.get_mut(&pending.source.id)
-                && source.render.event_proxy.address == pending.source
-            {
-                *endpoint.route.view.lock() = SessionView {
-                    renderer: source.render.thread_handle.clone(),
-                    startup_redraw: None,
-                };
-                source.input.endpoints.insert(id, endpoint);
-                let _ = source.handle_message(WindowMessage::ShowToast(
-                    "Could not display the new window; the tab was restored".into(),
-                ));
-                self.restore_tab(id, pending, Arc::new(Mutex::new(Some(tab))));
-            } else {
-                self.send_transfer(pending.source, TabTransfer::FinishDetach);
-            }
-            self.send_transfer(target, TabTransfer::FinishDetach);
-        } else {
-            self.send_transfer(pending.source, TabTransfer::FinishDetach);
-        }
-        true
     }
 }
 
@@ -434,6 +413,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use config41::keybindings::Action;
     use terminal41::test_support::TestTerm;
     use winit::window::WindowId;
 
@@ -442,8 +422,11 @@ mod tests {
     use crate::app::FontSystem;
     use crate::app::WindowEventSender;
     use crate::renderer::RenderHost;
+    use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
+    use crate::window_host::input::run_local_action;
     use crate::window_host::read_pty_until;
+    use crate::window_host::request_close_other_tabs;
     use crate::window_host::test_pty;
 
     fn test_window(
@@ -473,26 +456,42 @@ mod tests {
 
     #[test]
     fn cross_window_transfer_moves_the_endpoint_or_recovers_it_if_the_target_closes() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Startup {
+            Presents,
+            FrameFailures,
+            SurfaceLost,
+            WorkerStops,
+            WorkerStopsBeforeAcknowledgment,
+        }
+        use Startup::*;
+
         let (tx, _) = mpsc::channel();
         let mut app = AppHost::new(WindowEventSender::Headless(tx), None, None, Instant::now());
-        for (close_target, close_neighbor, presentation_failed, surface_lost) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, true, false, false),
-            (false, false, true, false),
-            (false, false, true, true),
+        for (close_target, close_neighbor, new_window, startup) in [
+            (false, false, false, None),
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, Some(Presents)),
+            (false, false, true, Some(FrameFailures)),
+            (false, false, true, Some(SurfaceLost)),
+            (false, false, true, Some(WorkerStops)),
+            (false, false, true, Some(WorkerStopsBeforeAcknowledgment)),
+            (false, false, false, Some(WorkerStops)),
         ] {
             let id = TabId(1);
             let original_active = if close_target { TabId(2) } else { id };
             let (mut source, mut source_renderer, source_events) = test_window(1, original_active);
-            let (target, mut target_renderer, target_events) = test_window(2, id);
+            let (mut target, mut target_renderer, target_events) = test_window(2, id);
+            target.startup.launch_presented = startup.is_none();
             let origin = source.render.event_proxy.address;
             let destination = target.render.event_proxy.address;
-            let (endpoint, pty, mut reader) = test_pty(
+            let (mut endpoint, pty, mut reader) = test_pty(
                 id,
                 TestTerm::new_80x24().inner,
                 "stty raw -echo; printf ready; exec cat",
             );
+            endpoint.launch_umask = Some(0o077);
             let timeout = Duration::from_secs(5);
             assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             let route = endpoint.route.clone();
@@ -537,11 +536,12 @@ mod tests {
             source.input.active_tab = Some(original_active);
             app.windows.insert(origin.id, source);
             app.windows.insert(destination.id, target);
+            app.running_renderers.insert(destination);
 
             app.begin_tab_move(
                 origin,
                 id,
-                if presentation_failed {
+                if new_window {
                     TabDestination::NewWindow(None)
                 } else {
                     TabDestination::Existing {
@@ -550,6 +550,15 @@ mod tests {
                     }
                 },
             );
+            if close_target {
+                // The window thread still sees the moving tab in its order
+                // snapshot, but the renderer will detach it before accepting
+                // these close requests.
+                let source = app.windows.get_mut(&origin.id).unwrap();
+                assert!(run_local_action(source, Action::CloseActiveTab, TabId(3)));
+                request_close_other_tabs(source, original_active);
+                assert!(source.input.closing_tabs.contains(&id));
+            }
             source_renderer.drain_transfers();
             let detached = source_events
                 .try_iter()
@@ -565,9 +574,34 @@ mod tests {
             assert_eq!(source_renderer.pending_departures_for_test(), 1);
             assert!(app.windows[&origin.id].input.endpoints.contains_key(&id));
             app.attach_detached_tab(origin, id, Some(detached), |_, _| {
-                assert!(presentation_failed, "unexpected new window");
+                assert!(new_window, "unexpected new window");
                 destination
             });
+
+            let mut pending_close = None;
+            if close_target {
+                let source = app.windows.get_mut(&origin.id).unwrap();
+                source_renderer.drain_render_events();
+                for event in source_events.try_iter() {
+                    if let AppEvent::Window(_, message) = event {
+                        match message {
+                            WindowMessage::FinalizeTabRecordings(TabRecordingClose::Tab(tab)) => {
+                                assert_eq!(tab, TabId(3));
+                                assert!(pending_close.replace(message).is_none());
+                            }
+                            WindowMessage::FinalizeTabRecordings(_) => {
+                                panic!("the rejected target must not start recording finalization");
+                            }
+                            WindowMessage::CancelTabClosures(ref rejected) => {
+                                assert_eq!(rejected, &[id]);
+                                source.handle_message(message).unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert!(pending_close.is_some());
+            }
 
             if close_neighbor {
                 let neighbor = TabId(2);
@@ -582,15 +616,11 @@ mod tests {
                 for event in source_events.try_iter() {
                     if let AppEvent::Window(
                         _,
-                        WindowMessage::FinalizeRecordingsBeforeClose { confirmed, tabs },
+                        message @ (WindowMessage::FinalizeTabRecordings(_)
+                        | WindowMessage::FinalizeRecordingsBeforeClose { .. }),
                     ) = event
                     {
-                        source
-                            .handle_message(WindowMessage::FinalizeRecordingsBeforeClose {
-                                confirmed,
-                                tabs,
-                            })
-                            .unwrap();
+                        source.handle_message(message).unwrap();
                     }
                 }
                 source_renderer.drain_render_events();
@@ -606,6 +636,7 @@ mod tests {
             let (mut owner, events) = if close_target {
                 app.windows.remove(&destination.id).unwrap();
                 app.recover_transfers_to(destination);
+                app.running_renderers.remove(&destination);
                 target_renderer.drain_transfers();
                 assert!(target_events.try_recv().is_err());
                 source_renderer.drain_transfers();
@@ -616,30 +647,37 @@ mod tests {
             };
             assert!(events.try_iter().any(|event| matches!(event,
                 AppEvent::Window(_, WindowMessage::TabAttached(tab_id)) if tab_id == id)));
-            app.finish_tab_attach(owner, id);
-            if presentation_failed {
+            if startup != Some(WorkerStopsBeforeAcknowledgment) {
+                app.finish_tab_attach(owner, id);
+            }
+            let startup_failed = startup.is_some_and(|startup| startup != Presents);
+            if startup == Some(Presents) {
+                assert_eq!(source_renderer.pending_departures_for_test(), 1);
+                app.windows
+                    .get_mut(&destination.id)
+                    .unwrap()
+                    .startup
+                    .launch_presented = true;
+                app.window_presented(destination);
+            } else if let Some(startup) = startup {
                 assert_eq!(source_renderer.pending_departures_for_test(), 1);
                 let target = app.windows.get_mut(&destination.id).unwrap();
-                if surface_lost {
-                    assert!(
-                        target
-                            .handle_message(WindowMessage::UseSoftwareRenderer)
-                            .is_err()
-                    );
-                    assert!(app.rollback_unpresented_move(destination));
-                } else {
-                    target.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
-                    app.recover_unpresented_moves();
-                }
-                target_renderer.drain_transfers();
-                let mut tab = target_events.try_iter().find_map(|event| match event {
-                    AppEvent::Window(_, WindowMessage::TabDetached(tab, detached)) if tab == id => {
-                        detached
+                match startup {
+                    SurfaceLost => {
+                        let result = target.handle_message(WindowMessage::UseSoftwareRenderer);
+                        assert!(result.is_err());
+                        app.close_window(destination.id, result);
                     }
-                    _ => None,
-                });
-                assert!(tab.is_some());
-                assert!(app.finish_failed_move_detach(destination, id, &mut tab));
+                    FrameFailures => {
+                        target.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
+                        app.recover_unpresented_moves();
+                    }
+                    WorkerStops | WorkerStopsBeforeAcknowledgment => {}
+                    Presents => unreachable!(),
+                }
+                drop(target_renderer);
+                app.renderer_stopped(destination, Err("test renderer stopped"));
+                assert!(!app.windows.contains_key(&destination.id));
                 source_renderer.drain_transfers();
                 assert!(source_events.try_iter().any(|event| matches!(event,
                     AppEvent::Window(_, WindowMessage::TabAttached(tab_id)) if tab_id == id)));
@@ -652,10 +690,13 @@ mod tests {
             assert_eq!(source_renderer.pending_departures_for_test(), 0);
             assert_eq!(
                 app.windows[&origin.id].input.endpoints.contains_key(&id),
-                close_target || presentation_failed
+                close_target || startup_failed
             );
             let owner = app.windows.get_mut(&owner.id).unwrap();
             assert_eq!(owner.input.active_tab, Some(original_active));
+            let launch =
+                crate::window_host::input::launch_from_endpoint(&owner.input.endpoints[&id], None);
+            assert_eq!(launch.prepare().unwrap().umask, Some(0o077));
             if close_target {
                 assert_eq!(
                     owner.render.input_state.lock().tab_order,
@@ -678,7 +719,25 @@ mod tests {
                 read_pty_until(&mut reader, b"retained", timeout),
                 b"retained"
             );
+            if let Some(close) = pending_close {
+                assert!(owner.input.closing_tabs.contains(&TabId(3)));
+                assert!(run_local_action(owner, Action::NextTab, original_active));
+                assert_eq!(owner.input.active_tab, Some(id));
+                owner.handle_message(close).unwrap();
+                source_renderer.drain_render_events();
+                for event in source_events.try_iter() {
+                    if let AppEvent::Window(_, message) = event {
+                        owner.handle_message(message).unwrap();
+                    }
+                }
+                assert!(!owner.input.endpoints.contains_key(&TabId(3)));
+                assert_eq!(
+                    owner.render.input_state.lock().tab_order,
+                    [original_active, id]
+                );
+            }
             app.windows.clear();
+            app.running_renderers.clear();
         }
     }
 }

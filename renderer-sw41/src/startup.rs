@@ -53,7 +53,7 @@ use renderer41::layout::visible_command_editor;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
 use renderer41::paint::blink_animation_enabled;
-use renderer41::paint::cell_background_width;
+use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::resolve_painted_cell;
@@ -576,7 +576,7 @@ impl StartupPresenter {
                     glyph.font_index,
                     glyph.glyph_id,
                     glyph.cells_wide,
-                    glyph.synth_bold && self.font_system.font_is_color(glyph.font_index),
+                    glyph.synth_bold,
                     drcs_geometry_class(&frame.snap)
                         .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
                     [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
@@ -1373,27 +1373,34 @@ fn paint_row_backgrounds(
     let (y, row_height) = pixel_span(row_top, row_top + cell_h);
     for col in 0..visible_row_cols(snap, row) {
         let cell_x = gutter_w as f32 + col as f32 * cell_w;
-        let bg_width = cell_background_width(cell_x, cell_w, width as f32);
-        let (x, width_px) = pixel_span(cell_x, cell_x + bg_width);
         let painted =
             resolve_painted_cell(snap, row, row_idx, col, block_cursor, has_background_image);
-        if let Some(bg) = painted.fill_bg {
-            if col == 0
-                && gutter_w > 0
-                && let Some(gutter_bg) =
-                    gutter_fill_bg_for_col0(snap, row, row_idx, block_cursor, has_background_image)
-            {
-                fill_rect(
-                    buffer,
-                    width,
-                    height,
-                    0,
-                    y,
-                    gutter_w,
-                    row_height,
-                    pack_rgb(gutter_bg),
-                );
-            }
+        if col == 0
+            && gutter_w > 0
+            && let Some(gutter_bg) =
+                gutter_fill_bg_for_col0(snap, row, row_idx, block_cursor, has_background_image)
+        {
+            fill_rect(
+                buffer,
+                width,
+                height,
+                0,
+                y,
+                gutter_w,
+                row_height,
+                pack_rgb(gutter_bg),
+            );
+        }
+        for span in cell_background_spans(
+            snap,
+            row,
+            row_idx,
+            col,
+            &painted,
+            has_background_image,
+            (cell_x, cell_w, width as f32),
+        ) {
+            let (x, width_px) = pixel_span(span.left, span.right);
             fill_rect(
                 buffer,
                 width,
@@ -1402,7 +1409,7 @@ fn paint_row_backgrounds(
                 y,
                 width_px,
                 row_height,
-                pack_rgb(bg),
+                pack_rgb(span.color),
             );
         }
     }
@@ -1543,18 +1550,18 @@ fn paint_cached_background(
     frame: &BackgroundFrame,
     dim: f32,
 ) {
-    let scale = (width as f32 / frame.width as f32).max(height as f32 / frame.height as f32);
-    let dst_w = (scale * frame.width as f32).round() as i32;
-    let dst_h = (scale * frame.height as f32).round() as i32;
+    let window = [width as f32, height as f32];
+    let [dst_x, dst_y, dst_w, dst_h] =
+        renderer41::layout::wallpaper_cover_rect(window, [frame.width as f32, frame.height as f32]);
     blit_scaled_rgba(
         buffer,
         width,
         height,
-        [0.0, 0.0, width as f32, height as f32],
-        ((width as i32 - dst_w) / 2) as f32,
-        ((height as i32 - dst_h) / 2) as f32,
-        dst_w as f32,
-        dst_h as f32,
+        [0.0, 0.0, window[0], window[1]],
+        dst_x,
+        dst_y,
+        dst_w,
+        dst_h,
         frame.width as usize,
         frame.height as usize,
         [0, 0, frame.width as usize, frame.height as usize],
@@ -1841,39 +1848,16 @@ fn cached_glyph(
         geometry: *geometry,
         glyphs,
     });
-    let mut glyph = font_system.rasterize_glyph_with_color(
+    let glyph = Arc::new(font_system.rasterize_styled_glyph(
         font_index,
         glyph_id,
         cells_wide as u32,
         context,
         foreground,
-    );
-    if synthetic_bold {
-        dilate_alpha(&mut glyph);
-    }
-    let glyph = Arc::new(glyph);
+        synthetic_bold,
+    ));
     cache.insert_miss(key, &glyph);
     glyph
-}
-
-fn dilate_alpha(glyph: &mut RasterizedGlyph) {
-    let w = glyph.width as usize;
-    let h = glyph.height as usize;
-    if w == 0 || h == 0 {
-        return;
-    }
-    let src = glyph.bitmap.clone();
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            for c in 0..4 {
-                let here = src[i + c];
-                let left = if x > 0 { src[i - 4 + c] } else { 0 };
-                let right = if x + 1 < w { src[i + 4 + c] } else { 0 };
-                glyph.bitmap[i + c] = here.max(left).max(right);
-            }
-        }
-    }
 }
 
 fn blit_glyph(
@@ -2067,6 +2051,95 @@ fn pack_rgb(color: Srgb<u8>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_cover_keeps_fractional_crops_centered() {
+        for (window_w, window_h, image_w, image_h) in [(2, 3, 3, 2), (3, 2, 2, 3)] {
+            let pixels = (0..image_h)
+                .flat_map(|y| {
+                    (0..image_w).flat_map(move |x| {
+                        let center = (image_w == 3 && x == 1) || (image_h == 3 && y == 1);
+                        [if center { 240 } else { 0 }, 0, 0, 255]
+                    })
+                })
+                .collect();
+            let frame = BackgroundFrame {
+                width: image_w,
+                height: image_h,
+                pixels,
+                delay: None,
+            };
+            let mut buffer = [0; 6];
+            paint_cached_background(&mut buffer, window_w, window_h, &frame, 1.0);
+            assert_eq!(buffer, [0xa00000; 6]);
+        }
+    }
+
+    #[test]
+    fn last_column_block_cursor_leaves_the_margins_background_visible() {
+        let mut snap = test_snapshot(2, 1, &[0]);
+        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        for (has_wallpaper, explicit, right_color) in [
+            (false, false, pack_rgb(snap.palette.bg)),
+            (true, false, 0x00ff00),
+            (true, true, 0x0000ff),
+        ] {
+            let row = Arc::make_mut(&mut snap.rows[0]);
+            row.bg[1] = if explicit {
+                Srgb::new(0, 0, 255)
+            } else {
+                snap.palette.bg
+            };
+            row.bg_source[1] = if explicit {
+                terminal41::ColorSource::Direct
+            } else {
+                terminal41::ColorSource::Default
+            };
+            let mut buffer = [0x00ff00; 10];
+            paint_row_backgrounds(
+                &mut buffer,
+                10,
+                1,
+                &snap,
+                &snap.rows[0],
+                0,
+                0.0,
+                4.0,
+                1.0,
+                0,
+                Some((0, 1)),
+                has_wallpaper,
+            );
+            assert_eq!(&buffer[4..8], &[0xff0000; 4]);
+            assert_eq!(&buffer[8..10], &[right_color; 2]);
+        }
+    }
+
+    #[test]
+    fn synthetic_bold_has_a_distinct_software_cache_entry() {
+        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let glyph = fonts
+            .shape_row(&["H".into()], &[CellAttrs::empty()])
+            .remove(0);
+        let mut cache = GlyphCache::new();
+        let mut lookup = |bold| {
+            cached_glyph(
+                &mut cache,
+                &fonts,
+                glyph.font_index,
+                glyph.glyph_id,
+                1,
+                bold,
+                None,
+                [0; 3],
+            )
+        };
+        let regular = lookup(false);
+        let bold = lookup(true);
+        assert_ne!(regular.bitmap, bold.bitmap);
+        assert!(Arc::ptr_eq(&regular, &lookup(false)));
+        assert!(Arc::ptr_eq(&bold, &lookup(true)));
+    }
 
     #[test]
     fn tab_menu_uses_the_same_label_colors_in_reverse_video() {

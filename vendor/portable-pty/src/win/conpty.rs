@@ -1,6 +1,7 @@
+use std::os::windows::io::OwnedHandle;
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::Weak;
 
 use anyhow::Error;
 use filedescriptor::FileDescriptor;
@@ -8,6 +9,9 @@ use filedescriptor::Pipe;
 use winapi::um::wincon::COORD;
 
 use crate::cmdbuilder::CommandBuilder;
+use crate::win::output_pipe::output_pipe;
+pub use crate::win::output_pipe::CancelOutputRead;
+use crate::win::output_pipe::OutputReader;
 use crate::win::psuedocon::PsuedoCon;
 use crate::Child;
 use crate::MasterPty;
@@ -25,7 +29,7 @@ impl PtySystem for ConPtySystem {
         size: PtySize,
     ) -> anyhow::Result<PtyPair> {
         let stdin = Pipe::new()?;
-        let stdout = Pipe::new()?;
+        let (reader, output) = output_pipe()?;
 
         let con = PsuedoCon::new(
             COORD {
@@ -33,15 +37,17 @@ impl PtySystem for ConPtySystem {
                 Y: size.rows as i16,
             },
             stdin.read,
-            stdout.write,
+            output,
         )?;
 
         let master = ConPtyMasterPty {
             inner: Arc::new(Mutex::new(Inner {
-                con: Some(con),
-                readable: Some(stdout.read),
+                con,
+                readable: Some(reader),
+                retained_output: None,
                 writable: Some(stdin.write),
                 size,
+                released: false,
             })),
         };
 
@@ -57,10 +63,12 @@ impl PtySystem for ConPtySystem {
 }
 
 pub(super) struct Inner {
-    readable: Option<FileDescriptor>,
-    con: Option<PsuedoCon>,
+    readable: Option<OutputReader>,
+    retained_output: Option<Arc<OwnedHandle>>,
+    con: PsuedoCon,
     writable: Option<FileDescriptor>,
     size: PtySize,
+    released: bool,
 }
 
 impl Inner {
@@ -71,11 +79,7 @@ impl Inner {
         pixel_width: u16,
         pixel_height: u16,
     ) -> Result<(), Error> {
-        let con = self
-            .con
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("console has closed"))?;
-        con.resize(COORD {
+        self.con.resize(COORD {
             X: num_cols as i16,
             Y: num_rows as i16,
         })?;
@@ -98,6 +102,42 @@ pub struct ConPtySlavePty {
     inner: Arc<Mutex<Inner>>,
 }
 
+#[derive(Clone)]
+pub struct ConsoleClose(Sender<()>);
+
+impl ConsoleClose {
+    /// Request shutdown on the close worker without waiting for a native read
+    /// or resize to finish.
+    pub fn close(&self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl ConPtyMasterPty {
+    /// Take the cancellable reader after spawning the console process.
+    pub fn take_reader(&self) -> anyhow::Result<(Box<dyn std::io::Read + Send>, CancelOutputRead)> {
+        let mut inner = self.inner.lock().unwrap();
+        let reader = inner
+            .readable
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("reader already taken"))?;
+        if inner.released {
+            // The pump may stop while a retained tab still has descendants.
+            // Keep the output pipe connected until the console is dropped.
+            inner.retained_output = Some(reader.pipe());
+        }
+        let cancel = reader.cancel_handle();
+        Ok((Box::new(reader), cancel))
+    }
+
+    /// After spawning, get a close signal and whether ConPTY released its
+    /// owner.
+    pub fn close_handle(&self) -> (ConsoleClose, bool) {
+        let inner = self.inner.lock().unwrap();
+        (ConsoleClose(inner.con.close_sender()), inner.released)
+    }
+}
+
 impl MasterPty for ConPtyMasterPty {
     fn resize(
         &self,
@@ -118,7 +158,7 @@ impl MasterPty for ConPtyMasterPty {
             .readable
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("console has closed"))?;
-        Ok(Box::new(reader.try_clone()?))
+        Ok(Box::new(OutputReader::new(reader.pipe())?))
     }
 
     fn take_writer(&self) -> anyhow::Result<Box<dyn std::io::Write + Send>> {
@@ -138,25 +178,11 @@ impl SlavePty for ConPtySlavePty {
         &self,
         cmd: CommandBuilder,
     ) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
-        let inner = self.inner.lock().unwrap();
-        let con = inner
-            .con
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("console has closed"))?;
-        let mut child = con.spawn_command(cmd)?;
-        if !con.release_owner() {
-            child.legacy_console = Some(Arc::downgrade(&self.inner));
+        let mut inner = self.inner.lock().unwrap();
+        let child = inner.con.spawn_command(cmd)?;
+        if !inner.released {
+            inner.released = inner.con.release_owner();
         }
         Ok(Box::new(child))
-    }
-}
-
-pub(super) fn close_after_child_exits(console: Weak<Mutex<Inner>>) {
-    if let Some(console) = console.upgrade() {
-        let mut inner = console.lock().unwrap();
-        // The PTY pump owns the remaining read handle. It can keep draining
-        // while the legacy close worker waits for the pseudoconsole.
-        inner.readable.take();
-        inner.con.take();
     }
 }

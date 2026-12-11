@@ -6,6 +6,7 @@ use super::sized;
 use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
+use crate::image::rebase_images_after_front_trim;
 use crate::image::shift_anchored_cells_down;
 use crate::image::shift_anchored_cells_left;
 use crate::image::shift_anchored_cells_right;
@@ -105,7 +106,9 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
         );
     }
     shift_images_after_insert(images, insert_at, n);
+    let popped_before = grid.total_popped;
     trim_scrollback_to_limit(grid, viewport);
+    rebase_images_after_front_trim(images, grid.total_popped - popped_before);
 }
 
 pub(crate) fn scroll_down_in_region(

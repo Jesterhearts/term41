@@ -360,18 +360,15 @@ pub(super) fn move_relative_descendants(
     }
 }
 
+/// Pair a trim of the backing grid with the same trim of its image anchors.
 pub(crate) fn rebase_images_after_front_trim(
     images: &mut BTreeMap<u64, PlacedImage>,
     popped: usize,
 ) {
-    retain_image_roots(images, |image| {
-        if let Some(row) = image.row.checked_sub(popped) {
-            image.row = row;
-            true
-        } else {
-            image.trim_top(popped - image.row, 0)
-        }
-    });
+    if popped == 0 {
+        return;
+    }
+    retain_image_roots(images, |image| image.rebase_after_front_trim(popped));
 }
 
 /// Grid edits act on absolute anchors. A relative placement survives whenever
@@ -407,6 +404,18 @@ pub(crate) fn positioned_anchor(
 }
 
 impl PlacedImage {
+    fn rebase_after_front_trim(
+        &mut self,
+        popped: usize,
+    ) -> bool {
+        if let Some(row) = self.row.checked_sub(popped) {
+            self.row = row;
+            true
+        } else {
+            self.trim_top(popped - self.row, 0)
+        }
+    }
+
     fn trim_top(
         &mut self,
         rows: usize,
@@ -847,13 +856,31 @@ pub(super) fn clear_anchored_cells(
         return;
     }
 
-    images.retain(|_, img| {
-        img.is_kitty
-            || img.row < top_row
-            || img.row >= bottom_row
-            || img.col < left_col as u32
-            || img.col >= right_col as u32
+    clear_anchors_where(images, |row, col| {
+        (top_row..bottom_row).contains(&row) && (left_col..right_col).contains(&col)
     });
+}
+
+/// Remove anchors from consecutive destination rows whose written widths can
+/// differ.
+pub(super) fn clear_anchored_row_spans(
+    images: &mut BTreeMap<u64, PlacedImage>,
+    top_row: usize,
+    left_col: usize,
+    widths: &[usize],
+) {
+    clear_anchors_where(images, |row, col| {
+        row.checked_sub(top_row)
+            .and_then(|row| widths.get(row))
+            .is_some_and(|&width| (left_col..left_col + width).contains(&col))
+    });
+}
+
+fn clear_anchors_where(
+    images: &mut BTreeMap<u64, PlacedImage>,
+    mut contains: impl FnMut(usize, usize) -> bool,
+) {
+    images.retain(|_, image| image.is_kitty || !contains(image.row, image.col as usize));
 }
 
 /// Move image anchors left inside a rectangular cell range, matching a cell
@@ -1010,13 +1037,16 @@ pub(super) fn restore_image_positions(
     images: &mut BTreeMap<u64, PlacedImage>,
 ) {
     for (id, position) in ids.into_iter().zip(positions) {
-        if let Some(row) = position.row.checked_sub(popped)
-            && let Some(line) = grid.rows.get(row)
-        {
+        let row = position.row.saturating_sub(popped);
+        let retained = if let Some(line) = grid.rows.get(row) {
             let image = images.get_mut(&id).expect("tracked image");
-            image.row = row;
+            image.row = position.row;
             image.col = (position.col as u32).min(line.len().saturating_sub(1));
+            image.rebase_after_front_trim(popped)
         } else {
+            false
+        };
+        if !retained {
             images.remove(&id);
         }
     }

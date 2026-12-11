@@ -401,14 +401,23 @@ fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
 
 #[cfg(unix)]
 fn create_private_database(path: &Path) -> Result<(), HistoryError> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use rustix::fs::Mode;
+    use rustix::fs::OFlags;
 
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(std::io::Error::from)?;
+    let file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "history database is not a regular file",
+        )
+        .into());
+    }
     restrict_permissions(&file, 0o600)
 }
 
@@ -1183,6 +1192,41 @@ mod tests {
             .find(|path| path.is_dir())
             .unwrap();
         assert_eq!(fs::read(backup.join("history.sqlite3")).unwrap(), contents);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovering_open_rejects_a_fifo_without_a_reader() {
+        let root = temp_root("recovering_open_rejects_fifo");
+        let path = root.join("history.sqlite3");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        let fifo = path.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(open_recovering(&fifo));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(result.unwrap(), Err(HistoryError::Io(_))));
+        let fifo_reader = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_recovering(&path),
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        drop(fifo_reader);
+        fs::remove_file(&path).unwrap();
+        drop(open_recovering(&path).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

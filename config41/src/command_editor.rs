@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -196,41 +197,9 @@ pub(crate) fn read_catalog(path: &Path) -> Option<Vec<CommandCompletionConfig>> 
 fn load_command_completion_file(
     path: &Path
 ) -> Result<CommandCompletionFile, CommandCompletionLoadError> {
-    use std::io::Read as _;
-
     const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
-    let read = || -> std::io::Result<String> {
-        let invalid = || {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "completion catalog must be a regular file up to 8 MiB",
-            )
-        };
-        if !fs::metadata(path)?.is_file() {
-            return Err(invalid());
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            // A symlink can be replaced by a FIFO between metadata and open.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_CATALOG_BYTES {
-            return Err(invalid());
-        }
-        let mut contents = String::new();
-        file.take(MAX_CATALOG_BYTES + 1)
-            .read_to_string(&mut contents)?;
-        if contents.len() as u64 > MAX_CATALOG_BYTES {
-            return Err(invalid());
-        }
-        Ok(contents)
-    };
-    let contents = read().map_err(CommandCompletionLoadError::Io)?;
+    let contents = crate::read_regular_text(path, MAX_CATALOG_BYTES)
+        .map_err(CommandCompletionLoadError::Io)?;
     serde_json::from_str(&contents).map_err(CommandCompletionLoadError::Json)
 }
 

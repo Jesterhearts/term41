@@ -11,6 +11,7 @@ use crate::Viewport;
 use crate::color::ColorSource;
 use crate::image::PlacedImage;
 use crate::image::clear_anchored_cells;
+use crate::image::clear_anchored_row_spans;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Grid;
 use crate::screen::row::CellSpace;
@@ -19,6 +20,7 @@ use crate::screen::row::CellSpace;
 pub(crate) fn fill_rect(
     grid: &mut Grid,
     viewport: &Viewport,
+    images: &mut BTreeMap<u64, PlacedImage>,
     top: u32,
     left: u32,
     bottom: u32,
@@ -56,6 +58,13 @@ pub(crate) fn fill_rect(
             row.links[c] = None;
         }
     }
+    clear_anchored_cells(
+        images,
+        first_visible + top as usize,
+        first_visible + bottom as usize + 1,
+        left,
+        right_excl,
+    );
 }
 
 pub(crate) fn erase_rect(
@@ -125,6 +134,7 @@ pub(crate) fn erase_rect_selective(
 pub(crate) fn copy_rect(
     grid: &mut Grid,
     src_viewport: &Viewport,
+    images: &mut BTreeMap<u64, PlacedImage>,
     src_top: u32,
     src_left: u32,
     src_bottom: u32,
@@ -193,6 +203,7 @@ pub(crate) fn copy_rect(
         })
         .collect();
 
+    let mut copied_widths = Vec::with_capacity(snaps.len());
     for (i, snap) in snaps.iter().enumerate() {
         let dst_r = dst_top as usize + i;
         if dst_r >= dst_rows || dst_left >= dst_cols {
@@ -205,6 +216,7 @@ pub(crate) fn copy_rect(
             .min(dst_cols)
             .saturating_sub(dst_left);
         let count = snap.cells.len().min(available);
+        copied_widths.push(count);
         if count == 0 {
             continue;
         }
@@ -237,6 +249,12 @@ pub(crate) fn copy_rect(
             }
         }
     }
+    clear_anchored_row_spans(
+        images,
+        dst_first_visible + dst_top as usize,
+        dst_left,
+        &copied_widths,
+    );
 }
 
 pub(super) fn erase_wide_at_rect_edges(

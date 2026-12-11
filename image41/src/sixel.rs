@@ -36,6 +36,20 @@ struct RasterExtent {
     pixel_aspect: Option<(usize, usize)>,
 }
 
+impl RasterExtent {
+    fn height(
+        &self,
+        opaque: bool,
+        written_bands: usize,
+    ) -> usize {
+        if opaque && self.declared_height == 0 {
+            written_bands * 6
+        } else {
+            self.painted_height.max(self.declared_height)
+        }
+    }
+}
+
 impl SixelRow {
     fn new(color: Srgba<u8>) -> Self {
         Self {
@@ -108,17 +122,7 @@ pub fn parse_sixel_with_background(
     }
 
     let width = extent.width;
-    let bands = if extent.band == 0 {
-        rows.len()
-    } else {
-        extent.band + 1
-    };
-    let raster_height = if !transparent && extent.declared_height == 0 {
-        bands * 6
-    } else {
-        extent.painted_height
-    };
-    let height = raster_height.max(extent.declared_height);
+    let height = extent.height(!transparent, rows.len());
     if width == 0 || height == 0 {
         return None;
     }
@@ -208,13 +212,6 @@ fn process_data(
     paint_remaining: &mut usize,
 ) -> Option<usize> {
     let opaque = background.alpha != 0;
-    let min_height = extent.declared_height.max(extent.painted_height);
-    let band_padded = opaque && extent.declared_height == 0;
-    let height = if band_padded {
-        min_height.max((extent.band + 1) * 6)
-    } else {
-        min_height
-    };
     match string[0] {
         0x3F..=0x7E | b'!' => {
             let (byte, count, consumed) = if string[0] == b'!' {
@@ -226,14 +223,15 @@ fn process_data(
             } else {
                 (string[0], 1, 1)
             };
-            if rows.len() == extent.band {
-                rows.push(SixelRow::new(background));
+            if count == 0 {
+                return Some(consumed);
             }
-            let row = &mut rows[extent.band];
-            let end = row.cursor.checked_add(count)?;
-            if end > MAX_AXIS {
+            let start = rows.get(extent.band).map_or(0, |row| row.cursor);
+            let end = start.checked_add(count)?;
+            if end > MAX_AXIS || extent.band > (MAX_AXIS - 1) / 6 {
                 return None;
             }
+            let written_bands = rows.len().max(extent.band + 1);
             let mask = byte - 0x3F;
             if mask != 0 {
                 let last_pixel = extent.band * 6 + (u8::BITS - mask.leading_zeros()) as usize;
@@ -241,9 +239,12 @@ fn process_data(
             }
             if mask != 0 || opaque {
                 let width = extent.width.max(end);
-                checked_size(width, height.max(extent.painted_height), max_bytes)?;
+                checked_size(width, extent.height(opaque, written_bands), max_bytes)?;
                 extent.width = width;
             }
+            // Materialize skipped bands only when data reaches a later band.
+            rows.resize_with(written_bands, || SixelRow::new(background));
+            let row = &mut rows[extent.band];
             if mask != 0 {
                 *paint_remaining =
                     paint_remaining.checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
@@ -252,19 +253,7 @@ fn process_data(
             row.cursor = end;
             Some(consumed)
         }
-        b'"' => {
-            let allocated_bands = if extent.band == 0 {
-                rows.len()
-            } else {
-                extent.band + 1
-            };
-            let height = if band_padded {
-                allocated_bands * 6
-            } else {
-                extent.painted_height
-            };
-            Some(1 + process_raster(extent, height, &string[1..], max_bytes)?)
-        }
+        b'"' => Some(1 + process_raster(extent, opaque, rows.len(), &string[1..], max_bytes)?),
         b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
         b'$' => {
             if let Some(row) = rows.get_mut(extent.band) {
@@ -273,20 +262,6 @@ fn process_data(
             Some(1)
         }
         b'-' => {
-            let next_band_row = (extent.band + 1) * 6;
-            if next_band_row >= MAX_AXIS {
-                return None;
-            }
-            if band_padded {
-                checked_size(
-                    extent.width.max(1),
-                    height.max(next_band_row + 6),
-                    max_bytes,
-                )?;
-            }
-            if rows.len() == extent.band {
-                rows.push(SixelRow::new(background));
-            }
             extent.band += 1;
             Some(1)
         }
@@ -314,7 +289,8 @@ fn write_sixel(
 
 fn process_raster(
     extent: &mut RasterExtent,
-    height: usize,
+    opaque: bool,
+    written_bands: usize,
     string: &[u8],
     max_bytes: usize,
 ) -> Option<usize> {
@@ -336,7 +312,11 @@ fn process_raster(
         .map(|(pan, pad)| (pan.max(1), pad.max(1)));
     extent.width = extent.width.max(next(0)?);
     extent.declared_height = extent.declared_height.max(next(0)?);
-    checked_size(extent.width, height.max(extent.declared_height), max_bytes)?;
+    checked_size(
+        extent.width,
+        extent.height(opaque, written_bands),
+        max_bytes,
+    )?;
     // An unrepresentable aspect ratio does not invalidate the raster size.
     extent.pixel_aspect = aspect;
     Some(processed)
@@ -490,6 +470,35 @@ mod tests {
         let pixels = &image.frames[0].pixels;
         assert_ne!(&pixels[..4], &[255, 0, 0, 255]);
         assert_eq!(&pixels[6 * 4..7 * 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn trailing_newlines_do_not_add_opaque_bands_or_consume_pixel_budget() {
+        let background = Srgb::new(0, 0, 255);
+        let decode = |raster, budget| {
+            parse_sixel_with_background(default_sixel_params(), raster, budget, background).unwrap()
+        };
+        let single = decode(b"~", 24);
+        for data in [b"~-".as_slice(), b"~---#3$\"1;1", b"~-!0~"] {
+            let image = decode(data, 24);
+            assert_eq!((image.width, image.height), (1, 6));
+            assert_eq!(image.frames[0].pixels, single.frames[0].pixels);
+        }
+
+        let sparse = decode(b"~--~---", 72);
+        assert_eq!(sparse.height, 18);
+        assert_eq!(
+            &sparse.frames[0].pixels[24..48],
+            &[0, 0, 255, 255].repeat(6)
+        );
+        let declared = decode(b"\"1;1;1;12~---", 48);
+        assert_eq!(declared.height, 12);
+
+        let mut beyond_canvas = b"~".to_vec();
+        beyond_canvas.extend(std::iter::repeat_n(b'-', MAX_AXIS.div_ceil(6)));
+        assert_eq!(decode(&beyond_canvas, 24).height, 6);
+        beyond_canvas.push(b'~');
+        assert!(parse_sixel(default_sixel_params(), &beyond_canvas, 24).is_none());
     }
 
     fn default_sixel_params() -> Params {

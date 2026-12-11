@@ -9,35 +9,31 @@ use std::time::Instant;
 
 use pty_pipe41::Pty;
 use pty_pipe41::PtyReader;
+use pty_pipe41::PtyWriter;
 
 #[test]
 fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
-    for (demo, reprobe, resize) in [
-        (None, false, false),
-        (None, true, false),
-        (None, true, true),
-        (Some((12, b"\x1b[?1004;2004r".as_slice())), true, false),
-        (Some((9, b"\x1b[?1003;1006;2004r".as_slice())), true, false),
-    ] {
-        let (completed, status) = mpsc::channel();
-        let environment = [("TERM".into(), "xterm-256color".into())];
-        let (pty, mut writer, mut reader) = Pty::spawn(
-            1u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(vec![env!("CARGO_BIN_EXE_selftest41").into()]),
-            Some(&environment),
+    for (demo, reprobe, resize, split_tail) in [
+        (None, false, false, None),
+        (None, true, false, None),
+        (None, true, true, None),
+        (
+            Some((12, b"\x1b[?1004;2004r".as_slice())),
+            true,
             false,
             None,
-            Arc::new(OnceLock::from(thread::current())),
-            move |_, exit| {
-                let _ = completed.send(exit);
-            },
-        )
-        .unwrap();
+        ),
+        (
+            Some((9, b"\x1b[?1003;1006;2004r".as_slice())),
+            true,
+            false,
+            None,
+        ),
+        (None, true, false, Some(b"F\x1b[?63;4;7cxjjj\r".as_slice())),
+        (None, true, false, Some(b"\x1b[?63;4;7cFxjjj\r".as_slice())),
+    ] {
+        let ordered_probe = reprobe && demo.is_none() && !resize;
+        let (pty, mut writer, mut reader, status) = spawn_selftest(&[]);
         let query = b"\x1b[c";
         wait_for_output(&mut reader, query);
         if let Some((index, restore_modes)) = demo {
@@ -50,8 +46,12 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
             assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
         }
         if reprobe {
-            let keys = if demo.is_some() {
-                b"r".as_slice()
+            let keys: &[u8] = if demo.is_some() {
+                b"r"
+            } else if split_tail.is_some() {
+                b"\x1b[?63;4;7cr\x1b["
+            } else if ordered_probe {
+                b"\x1b[?63;4;7cr\x1b[F"
             } else {
                 b"\x1b[?63;4;7cr"
             };
@@ -62,10 +62,25 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
             pty.resize(100, 30, 8, 16).unwrap();
             writer.write(b"\x1b[?63;4;7c").unwrap();
             wait_for_output(&mut reader, b"Reprobed terminal capabilities.");
+        } else if ordered_probe {
+            // With a split End, x has no binding and the first j wraps.
+            // With a whole End, Home must follow it even though Home
+            // arrives during the reply read.
+            writer
+                .write(split_tail.unwrap_or(b"\x1b[H\x1b[?63;4;7cjj\r"))
+                .unwrap();
+            wait_for_output_after(
+                &mut reader,
+                b"\x1b[1mDEC Line Attributes\x1b[0m",
+                b"Press any key to return to selftest41.",
+            );
+            writer.write(b"q").unwrap();
+            wait_for_output(&mut reader, b"Feature");
+            writer.write(b"q").unwrap();
         } else {
             writer.write(b"\x1b[?63;4;7cq").unwrap();
         }
-        let exit = if resize {
+        if resize {
             // The pending resize event can share a wakeup with the first
             // key. Check that the menu accepts input after servicing it.
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -89,8 +104,212 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
                 })
         }
         .unwrap();
-        assert!(exit.success(), "{exit}");
     }
+}
+
+#[test]
+fn a_late_private_mode_reply_does_not_block_later_keys() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7cjjjjjjjj\r").unwrap();
+    // Let the first query time out, then answer it during the second query.
+    wait_for_output(&mut reader, b"\x1b[?3$p");
+    writer.write(b"\x1b[?1;2$y\x1b[?3;2$y").unwrap();
+    for mode in [6, 7, 25, 42, 66, 69, 1004, 1049, 2004, 2026] {
+        wait_for_output(&mut reader, format!("\x1b[?{mode}$p").as_bytes());
+        writer
+            .write(format!("\x1b[?{mode};2$y").as_bytes())
+            .unwrap();
+    }
+    wait_for_output(&mut reader, b"Press any key to return to selftest41.");
+    writer.write(b"x").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+    writer.write(b"q").unwrap();
+    status
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn clipboard_cancellation_discards_the_late_reply_before_accepting_keys() {
+    for (before_cancel, first_chunk, late_reply) in [
+        (b"".as_slice(), b"".as_slice(), b"\x1b]52;c;qqqq".as_slice()),
+        (b"", b"\x1b", b"]52;c;qqqq"),
+        (b"", b"\x1b]", b"52;c;qqqq"),
+        (b"", b"\x1b]52", b";c;qqqq"),
+        (b"\x1b]52", b"", b";c;qqqq"),
+        (b"\x1b]52;c;dGVz", b"", b"qqqq"),
+    ] {
+        let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+        cancel_clipboard_query(&mut writer, &mut reader, before_cancel);
+
+        if !first_chunk.is_empty() {
+            writer.write(first_chunk).unwrap();
+            // Exceed the normal Escape and Alt timeouts.
+            thread::sleep(Duration::from_millis(150));
+        }
+        // The reply's ST arrives after cancellation and is split across
+        // writes. Only the real x may dismiss the demo.
+        writer.write(late_reply).unwrap();
+        writer.write(b"\x1b").unwrap();
+        writer.write(b"\\x").unwrap();
+        wait_for_output(&mut reader, b"Feature");
+        writer.write(b"r").unwrap();
+        wait_for_output(&mut reader, b"\x1b[c");
+        writer.write(b"\x1b[?63;4;7cq").unwrap();
+        status
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn an_unterminated_cancelled_clipboard_reply_exits_and_restores_the_terminal() {
+    for (before_cancel, late_reply) in [
+        (b"\x1b]52;c;dGVz".as_slice(), b"qqqq".as_slice()),
+        (b"".as_slice(), b"\x1b]52;c;qqqq".as_slice()),
+        (b"".as_slice(), b"\x1b]".as_slice()),
+        (b"".as_slice(), b"\x1b".as_slice()),
+    ] {
+        let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+        cancel_clipboard_query(&mut writer, &mut reader, before_cancel);
+        writer.write(late_reply).unwrap();
+
+        let output = wait_for_output_after(
+            &mut reader,
+            b"\x1b[?1049l",
+            b"restart selftest41 after the terminal finishes sending it",
+        );
+        assert!(!output.windows(2).any(|bytes| bytes == b"\x1bc"));
+        assert!(
+            status
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn unicode_input_during_a_reprobe_is_not_taken_for_c1_replies() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+    // The menu can read the UTF-8 lead byte in the same batch as r.
+    writer.write(b"r\xc3").unwrap();
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer
+        .write(b"\x9d52;\xc3\x901$s\xc3\x9b?63;4;7c\x9b?65;4;7cjj\r")
+        .unwrap();
+    wait_for_output_after(
+        &mut reader,
+        b"\x1b[1mDEC Line Attributes\x1b[0m",
+        b"Press any key to return to selftest41.",
+    );
+    writer.write(b"q").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+    writer.write(b"q").unwrap();
+    status
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn an_unterminated_dcs_reply_exits_and_restores_the_terminal() {
+    for late in [false, true] {
+        let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+        wait_for_output(&mut reader, b"\x1b[c");
+        writer.write(b"\x1b[?63;4;7cjjjjjj\r").unwrap();
+        for (query, reply) in [
+            (b"\x1b[c".as_slice(), b"\x1b[?63;4;7c".as_slice()),
+            (b"\x1b[5n", b"\x1b[0n"),
+            (b"\x1b[6n", b"\x1b[6;11R"),
+            (b"\x1b[?6$p", b"\x1b[?6;2$y"),
+        ] {
+            wait_for_output(&mut reader, query);
+            writer.write(reply).unwrap();
+        }
+        wait_for_output(&mut reader, b"\x1bP$q\"p\x1b\\");
+        if !late {
+            writer.write(b"\x1bP1$r63;1\"p").unwrap();
+        }
+        wait_for_output(&mut reader, b"Press any key to return to selftest41.");
+        if late {
+            writer.write(b"\x1bP1$r63;1\"p").unwrap();
+        }
+        writer.write(b"qqqq").unwrap();
+        wait_for_output_after(
+            &mut reader,
+            b"\x1b[?1049l",
+            b"DCS reply did not terminate; restart selftest41",
+        );
+        assert!(
+            status
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+fn cancel_clipboard_query(
+    writer: &mut PtyWriter,
+    reader: &mut PtyReader,
+    before_cancel: &[u8],
+) {
+    wait_for_output(reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7cjjjjjjjjjj\r").unwrap();
+    wait_for_output(reader, b"\x1b]52;c;?\x07");
+    writer.write(before_cancel).unwrap();
+    writer.write(b"\x03").unwrap();
+    wait_for_output_after(
+        reader,
+        b"OSC 52 ?: <no reply>",
+        b"Press any key to return to selftest41.",
+    );
+}
+
+fn spawn_selftest(
+    args: &[&str]
+) -> (
+    Pty,
+    PtyWriter,
+    PtyReader,
+    mpsc::Receiver<Result<(), String>>,
+) {
+    let (completed, status) = mpsc::channel();
+    let environment = [("TERM".into(), "xterm-256color".into())];
+    let command = std::iter::once(env!("CARGO_BIN_EXE_selftest41"))
+        .chain(args.iter().copied())
+        .map(Into::into)
+        .collect();
+    let (pty, writer, reader) = Pty::spawn(
+        1u64,
+        80,
+        24,
+        8,
+        16,
+        None,
+        Some(command),
+        Some(&environment),
+        false,
+        None,
+        Arc::new(OnceLock::from(thread::current())),
+        move |_, exit| {
+            let result = match exit {
+                Some(exit) if exit.success() => Ok(()),
+                Some(exit) => Err(exit.to_string()),
+                None => Err(String::from("selftest41 exit status was unavailable")),
+            };
+            let _ = completed.send(result);
+        },
+    )
+    .unwrap();
+    (pty, writer, reader, status)
 }
 
 fn wait_for_output(
@@ -107,8 +326,9 @@ fn wait_for_output_after(
 ) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
-    while !reader.output_ended() && Instant::now() < deadline {
+    while Instant::now() < deadline {
         reader.clear_pending();
+        let ended = reader.output_ended();
         let mut bytes = [0; 1024];
         let read = reader.read(&mut bytes);
         output.extend_from_slice(&bytes[..read]);
@@ -128,6 +348,9 @@ fn wait_for_output_after(
             return output;
         }
         if read == 0 {
+            if ended {
+                break;
+            }
             thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
         }
     }

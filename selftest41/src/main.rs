@@ -3,6 +3,7 @@
 mod app;
 mod capabilities;
 mod demo;
+mod reply_bytes;
 mod terminal_io;
 mod ui;
 

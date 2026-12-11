@@ -67,7 +67,6 @@ pub(crate) fn run_terminal_thread(
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = 0;
     let mut offset = 0;
-    let mut drain_requested = false;
     let mut prefix = None;
 
     while !stop.load(Ordering::Acquire) {
@@ -103,22 +102,17 @@ pub(crate) fn run_terminal_thread(
                     .map_or(buf.len(), |prefix| prefix.remaining.min(buf.len()));
                 read = pty_reader.read(&mut buf[..read_limit]);
                 offset = 0;
-                if output_drained.is_some() && !drain_requested && end.is_none() {
-                    let idle_deadline = (read == 0)
-                        .then(|| pty_reader.drain_deadline(last_output))
-                        .flatten();
-                    if pty_reader
-                        .drain_limit(consumer_started)
-                        .into_iter()
-                        .chain(idle_deadline)
-                        .any(|deadline| std::time::Instant::now() >= deadline)
-                    {
-                        pty_reader.stop_reading();
-                        drain_requested = true;
-                        if read == 0 {
-                            continue;
-                        }
-                    }
+                if output_drained.is_some()
+                    && end.is_none()
+                    && pty_reader.advance_exit_drain(
+                        consumer_started,
+                        last_output,
+                        read == 0,
+                        std::time::Instant::now(),
+                    )
+                    && read == 0
+                {
+                    continue;
                 }
                 if read == 0 {
                     finish_output_prefix(&mut prefix, end);
@@ -140,10 +134,7 @@ pub(crate) fn run_terminal_thread(
             let (consumed, effects) = {
                 let mut terminal = terminal.lock();
                 processor.process(
-                    TerminalAccess::Shared {
-                        guard: &mut terminal,
-                        host_popped_rows: [0; 2],
-                    },
+                    TerminalAccess::Shared(&mut terminal),
                     &buf[offset..read],
                     Some(&mut budget),
                 )
@@ -161,10 +152,8 @@ pub(crate) fn run_terminal_thread(
         }
 
         if drained == Some(pty_pipe41::PtyOutputEnd::Eof) {
-            batch_effects.extend(processor.finish_input(TerminalAccess::Shared {
-                guard: &mut terminal.lock(),
-                host_popped_rows: [0; 2],
-            }));
+            batch_effects
+                .extend(processor.finish_input(TerminalAccess::Shared(&mut terminal.lock())));
         }
         if !batch_effects.is_empty() {
             deliver_effects(batch_effects);
@@ -207,21 +196,13 @@ pub(crate) fn run_terminal_thread(
             continue;
         }
 
-        let drain_deadlines = output_drained
+        let drain_deadline = output_drained
             .as_ref()
-            .filter(|_| !drain_requested)
-            .into_iter()
-            .flat_map(|_| {
-                [
-                    pty_reader.drain_deadline(last_output),
-                    pty_reader.drain_limit(consumer_started),
-                ]
-            })
-            .flatten();
+            .and_then(|_| pty_reader.next_exit_drain_deadline(consumer_started, last_output));
         let prefix_deadline = prefix.as_ref().map(|prefix| prefix.request.deadline);
         if let Some(deadline) = wake_deadline
             .into_iter()
-            .chain(drain_deadlines)
+            .chain(drain_deadline)
             .chain(prefix_deadline)
             .min()
         {
@@ -271,10 +252,7 @@ mod tests {
                 remaining_repeats: 1024,
             };
             let (consumed, _) = processor.process(
-                TerminalAccess::Shared {
-                    guard: &mut terminal.lock(),
-                    host_popped_rows: [0; 2],
-                },
+                TerminalAccess::Shared(&mut terminal.lock()),
                 &data[offset..],
                 Some(&mut budget),
             );

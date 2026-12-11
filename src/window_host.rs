@@ -48,6 +48,8 @@ pub(crate) use window_picker::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use events::request_close_other_tabs;
 #[cfg(test)]
 pub(crate) use tests::headless_host;
 #[cfg(all(test, unix))]

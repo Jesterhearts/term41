@@ -387,18 +387,10 @@ fn fill_vertices(
     dim: f32,
 ) -> [BgImageVertex; 4] {
     let (ww, wh) = (window.0.max(1) as f32, window.1.max(1) as f32);
-    let (iw, ih) = (img_w.max(1) as f32, img_h.max(1) as f32);
-    // For "fill", crop the dimension whose ratio is *smaller* - the image
-    // overshoots that axis when scaled to match the larger one. e.g. a
-    // 16:9 image in a 4:3 window has window.w/img.w smaller, so width
-    // wraps inside and height needs cropping.
-    let scale = (ww / iw).max(wh / ih);
-    let crop_w = (iw * scale - ww).max(0.0);
-    let crop_h = (ih * scale - wh).max(0.0);
-    // Crop is in screen pixels; convert to UV by dividing back through
-    // scale*image-dim.
-    let u_inset = (crop_w * 0.5) / (iw * scale);
-    let v_inset = (crop_h * 0.5) / (ih * scale);
+    let [x, y, width, height] =
+        renderer41::layout::wallpaper_cover_rect([ww, wh], [img_w as f32, img_h as f32]);
+    let u_inset = -x / width;
+    let v_inset = -y / height;
     let u0 = u_inset;
     let u1 = 1.0 - u_inset;
     let v0 = v_inset;
@@ -465,5 +457,16 @@ mod tests {
         assert!((br[1] - 1.0).abs() < 1e-6);
         assert!((tl[0] - 0.375).abs() < 1e-6);
         assert!((br[0] - 0.625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fractional_cover_is_centered_in_both_axes() {
+        for (axis, window, image) in [(0, (2, 3), (3, 2)), (1, (3, 2), (2, 3))] {
+            let (tl, br) = uvs(window, image);
+            assert!((tl[axis] - 5.0 / 18.0).abs() < 1e-6);
+            assert!((br[axis] - 13.0 / 18.0).abs() < 1e-6);
+            assert_eq!(tl[1 - axis], 0.0);
+            assert_eq!(br[1 - axis], 1.0);
+        }
     }
 }

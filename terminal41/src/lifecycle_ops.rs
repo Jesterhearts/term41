@@ -1530,16 +1530,6 @@ pub(crate) fn resize(
     );
 }
 
-pub(crate) fn rebase_scrolled_images(
-    screen: &mut Screen,
-    popped_before: usize,
-) {
-    let newly_popped = screen.grid.total_popped.saturating_sub(popped_before);
-    if newly_popped > 0 {
-        crate::image::rebase_images_after_front_trim(&mut screen.images, newly_popped);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -217,7 +217,9 @@ pub(super) fn query_private_mode(
         mode::PrivateMode::SgrPixelsMouse => modes.mouse_encoding == MouseEncoding::SgrPixels,
         mode::PrivateMode::SaveCursor => screen.saved_cursor.is_some(),
         mode::PrivateMode::BracketedPaste => modes.bracketed_paste,
-        mode::PrivateMode::SynchronizedUpdate => modes.synchronized_update_since.is_some(),
+        mode::PrivateMode::SynchronizedUpdate => {
+            crate::host::synchronized_update_active(modes.synchronized_update_since)
+        }
         mode::PrivateMode::Grapheme => modes.grapheme_mode,
         mode::PrivateMode::ColorSchemeReporting => modes.color_scheme_reporting,
         mode::PrivateMode::VisibilityReporting => modes.visibility_reporting,

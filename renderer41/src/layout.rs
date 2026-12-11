@@ -26,6 +26,24 @@ pub fn tab_bar_height(cell_height: u32) -> u32 {
     cell_height.saturating_add(cell_height.div_ceil(2))
 }
 
+/// Center a scaled wallpaper over the window, keeping fractional crop edges.
+pub fn wallpaper_cover_rect(
+    [window_w, window_h]: [f32; 2],
+    [image_w, image_h]: [f32; 2],
+) -> [f32; 4] {
+    let image_w = image_w.max(1.0);
+    let image_h = image_h.max(1.0);
+    let scale = (window_w / image_w).max(window_h / image_h);
+    let width = (scale * image_w).max(window_w);
+    let height = (scale * image_h).max(window_h);
+    [
+        (window_w - width) * 0.5,
+        (window_h - height) * 0.5,
+        width,
+        height,
+    ]
+}
+
 pub struct FrameLayout {
     pub cell_w: f32,
     pub cell_h: f32,

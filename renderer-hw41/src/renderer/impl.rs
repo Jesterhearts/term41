@@ -1020,7 +1020,9 @@ impl Renderer {
         );
         let background_boundary = renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
         let under_text_image_geometry = frame::build_image_geometry(
-            self,
+            &self.device,
+            &self.queue,
+            &mut self.image_atlas,
             tab_id,
             visible_images,
             &layout,
@@ -1028,7 +1030,9 @@ impl Renderer {
             i32::MIN..=background_boundary - 1,
         );
         let middle_image_geometry = frame::build_image_geometry(
-            self,
+            &self.device,
+            &self.queue,
+            &mut self.image_atlas,
             tab_id,
             visible_images,
             &layout,
@@ -1046,7 +1050,9 @@ impl Renderer {
                 .for_each(|row| *row = None);
         }
         let over_text_image_geometry = frame::build_image_geometry(
-            self,
+            &self.device,
+            &self.queue,
+            &mut self.image_atlas,
             tab_id,
             visible_images,
             &layout,

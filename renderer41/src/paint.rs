@@ -966,6 +966,48 @@ pub fn cell_background_width(
     }
 }
 
+pub struct CellBackgroundSpan {
+    pub left: f32,
+    pub right: f32,
+    pub color: Srgb<u8>,
+    pub is_block_cursor: bool,
+}
+
+/// The right margin inherits the cell background but lies outside the cursor.
+pub fn cell_background_spans(
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    row: u32,
+    col: u32,
+    painted: &PaintedCell,
+    has_background_image: bool,
+    (left, cell_width, surface_width): (f32, f32, f32),
+) -> impl Iterator<Item = CellBackgroundSpan> + use<> {
+    let right = left + cell_background_width(left, cell_width, surface_width);
+    let cursor_right = right.min(left + cell_width);
+    let (cell_right, margin) = if painted.fill_is_block_cursor && cursor_right < right {
+        let underlying = resolve_painted_cell(snap, snap_row, row, col, None, has_background_image);
+        (
+            cursor_right,
+            underlying.fill_bg.map(|color| CellBackgroundSpan {
+                left: cursor_right,
+                right,
+                color,
+                is_block_cursor: false,
+            }),
+        )
+    } else {
+        (right, None)
+    };
+    let cell = painted.fill_bg.map(|color| CellBackgroundSpan {
+        left,
+        right: cell_right,
+        color,
+        is_block_cursor: painted.fill_is_block_cursor,
+    });
+    [cell, margin].into_iter().flatten()
+}
+
 pub fn terminal_base_background(snap: &TermSnapshot) -> Srgb<u8> {
     if snap.screen_reverse {
         snap.palette.fg

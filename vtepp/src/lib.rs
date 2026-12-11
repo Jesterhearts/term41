@@ -484,6 +484,13 @@ impl Parser {
         self.text_mode
     }
 
+    /// Whether the parser has buffered work it can process without more input.
+    pub fn has_buffered_work(&self) -> bool {
+        self.pending_execute.is_some()
+            || self.pending_byte.is_some()
+            || self.utf8_fallback_next != 0
+    }
+
     /// Make an incomplete UTF-8 sequence available as legacy graphic bytes.
     /// Drain the resulting actions with `parse(&[])`. Call only at stream EOF.
     pub fn finish_input(&mut self) -> bool {

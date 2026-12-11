@@ -120,9 +120,6 @@ pub(super) fn consent_geometry(
 }
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
-    if matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_))) {
-        restore_recording_close_tab(host);
-    }
     if matches!(
         host.modals.confirmation,
         Some(Confirmation::History(
@@ -135,15 +132,6 @@ pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
     update_history_confirmation_view(host, None);
     show_pending_close_confirmation(host);
     super::show_next_permission(host);
-}
-
-pub(super) fn restore_recording_close_tab(host: &mut WindowHost) {
-    if let Some(tab) = host.modals.recording_close_tab.take() {
-        host.input.closing_tabs.remove(&tab);
-        if host.input.active_tab.is_none() && host.input.endpoints.contains_key(&tab) {
-            super::events::activate_input_tab(host, Some(tab));
-        }
-    }
 }
 
 pub(crate) fn show_pending_close_confirmation(host: &mut WindowHost) {

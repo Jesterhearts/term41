@@ -2912,6 +2912,119 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_writes_remove_inline_images_only_at_the_destination_anchor() {
+        let operations = [
+            (
+                b"\x1b[88;2;1;2;1$x".as_slice(),
+                b"\x1b[88;1;1;1;1$x".as_slice(),
+            ),
+            (
+                b"\x1b[5;1;5;1;1;2;1;1$v".as_slice(),
+                b"\x1b[5;1;5;1;1;1;1;1$v".as_slice(),
+            ),
+        ];
+        for (write_below_anchor, write_over_anchor) in operations {
+            let mut term = TestTerm::new(10, 8, 10, 16, 8);
+            term.process(b"\x1b[5;1HX\x1b[1;1H\x1bPq\"1;1;4;48~\x1b\\");
+            term.process(b"\x1b[1;1H\x1b_Ga=T,f=32,s=1,v=1,i=42,C=1,q=2;/wAA/w==\x1b\\");
+            assert_eq!(visible_images(&term).len(), 2);
+
+            term.process(write_below_anchor);
+            assert_eq!(term.cell_char(1, 0), 'X');
+            assert_eq!(visible_images(&term).len(), 2);
+
+            term.process(write_over_anchor);
+            assert_eq!(term.cell_char(0, 0), 'X');
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].image.width, 1);
+        }
+    }
+
+    #[test]
+    fn writes_use_recycled_image_anchors_in_the_same_input_chunk() {
+        let scroll = b"\x1b[4;1H\n";
+        for write in [
+            b"\x1b[88;1;1;1;1$x".as_slice(),
+            b"\x1b[4;1;4;1;1;1;1;1$v",
+            b"\x1b[1;1HX",
+            b"\x1b[1;1;1;1$z",
+        ] {
+            let surviving_images = |split| {
+                let mut term = TestTerm::new(10, 4, 0, 16, 8);
+                term.process(b"\x1b[2;1H\x1bPq~\x1b\\\x1b[3;1H\x1bPq~~\x1b\\");
+                assert_eq!(visible_images(&term).len(), 2);
+
+                if split {
+                    term.process(scroll);
+                    term.process(write);
+                } else {
+                    term.process(&[scroll.as_slice(), write].concat());
+                }
+                visible_images(&term)
+                    .iter()
+                    .map(|image| (image.screen_row, image.image.width))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(surviving_images(true), [(1, 2)], "{write:?}");
+            assert_eq!(surviving_images(false), [(1, 2)], "{write:?}");
+        }
+    }
+
+    #[test]
+    fn printing_across_a_wrap_keeps_the_image_scrolled_above_the_new_row() {
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        term.process(
+            concat!(
+                "\x1b[4;1H\x1b]1337;File=inline=1;doNotMoveCursor=1:",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+                "iZk9HQAAAABJRU5ErkJggg==\x07",
+            )
+            .as_bytes(),
+        );
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].screen_row, 3);
+        term.process(b"\x1b[4;2H123456789Z");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].screen_row, 2);
+        assert_eq!(term.cell_char(3, 0), 'Z');
+    }
+
+    #[test]
+    fn clearing_scrollback_updates_image_anchors_before_the_next_write() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[4;1H\n\x1b[2;1H\x1bPq~\x1b\\\x1b[3;1H\x1bPq~~\x1b\\");
+        assert_eq!(visible_images(&term).len(), 2);
+
+        term.process(b"\x1b[3J\x1b[2;1HX");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].screen_row, images[0].image.width), (2, 2));
+    }
+
+    #[test]
+    fn width_reflow_preserves_the_visible_part_of_a_sixel_after_top_trim() {
+        for columns in [10, 9] {
+            let mut term = TestTerm::new(10, 4, 0, 16, 8);
+            term.process(b"\x1bPq\"1;1;4;48~\x1b\\");
+            let original = visible_images(&term).pop().unwrap();
+            assert_eq!(original.display_height, 48);
+
+            term.resize(columns, 3);
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1, "resized to {columns} columns");
+            assert_eq!(images[0].screen_row, 0);
+            assert_eq!(images[0].display_height, 32);
+            assert_eq!(
+                &images[0].image.frames[0].pixels[..],
+                &original.image.frames[0].pixels[16 * 4 * 4..],
+            );
+        }
+    }
+
+    #[test]
     fn sixel_keeps_its_visible_rows_after_the_anchor_is_recycled() {
         for history in [0, 1] {
             let mut term = TestTerm::new(10, 3, history, 16, 8);

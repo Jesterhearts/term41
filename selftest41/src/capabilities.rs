@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use crate::reply_bytes::Utf8Boundary;
+
 #[derive(Clone, Debug, Default)]
 pub struct CapabilityReport {
     pub raw_reply: Option<Vec<u8>>,
@@ -9,7 +11,7 @@ pub struct CapabilityReport {
 }
 
 pub fn parse_da1_reply(bytes: &[u8]) -> Option<CapabilityReport> {
-    let reply = &bytes[da1_reply_range(bytes)?];
+    let reply = &bytes[da1_reply_range(bytes, Utf8Boundary::default())?];
     let prefix = if reply[0] == 0x9b { 2 } else { 3 };
     let payload = &reply[prefix..reply.len() - 1];
     let payload = std::str::from_utf8(payload).ok()?;
@@ -29,27 +31,22 @@ pub fn parse_da1_reply(bytes: &[u8]) -> Option<CapabilityReport> {
     })
 }
 
-pub(crate) fn da1_reply_range(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = if bytes[i] == 0x9b {
-            i + 1
-        } else if bytes[i..].starts_with(b"\x1b[") {
-            i + 2
-        } else {
-            i += 1;
-            continue;
-        };
-        let rest = bytes.get(start..)?;
-        if !rest.starts_with(b"?") {
-            i += 1;
+pub(crate) fn da1_reply_range(
+    bytes: &[u8],
+    utf8: Utf8Boundary,
+) -> Option<std::ops::Range<usize>> {
+    for (start, body) in utf8.control_starts(bytes, *b"\x1b[", 0x9b) {
+        if bytes.get(body) != Some(&b'?') {
             continue;
         }
-        let payload_start = start + 1;
-        let payload = bytes.get(payload_start..)?;
-        let payload_end = payload
+        let payload_start = body + 1;
+        let payload = &bytes[payload_start..];
+        let Some(payload_end) = payload
             .iter()
-            .position(|b| !b.is_ascii_digit() && *b != b';')?;
+            .position(|b| !b.is_ascii_digit() && *b != b';')
+        else {
+            continue;
+        };
         if payload[payload_end] == b'c'
             && payload[..payload_end]
                 .split(|&b| b == b';')
@@ -61,9 +58,8 @@ pub(crate) fn da1_reply_range(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
                         .is_some()
                 })
         {
-            return Some(i..payload_start + payload_end + 1);
+            return Some(start..payload_start + payload_end + 1);
         }
-        i = payload_start + payload_end;
     }
     None
 }

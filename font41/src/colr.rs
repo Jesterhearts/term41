@@ -848,6 +848,15 @@ impl<'a> Painter<'a> {
         if stops.is_empty() {
             return;
         }
+        let start = (start_angle + 1.0) * std::f32::consts::PI;
+        let end = (end_angle + 1.0) * std::f32::consts::PI;
+        let span = end - start;
+        if matches!(extend, Extend::Repeat | Extend::Reflect) {
+            let (first, last) = gradient_domain(&stops, extend);
+            if span == 0.0 || first == last {
+                return;
+            }
+        }
         let Some(to_paint) = self.current_transform().inverse() else {
             return;
         };
@@ -864,9 +873,6 @@ impl<'a> Painter<'a> {
             },
         );
 
-        let start = (start_angle + 1.0) * std::f32::consts::PI;
-        let end = (end_angle + 1.0) * std::f32::consts::PI;
-        let span = end - start;
         let mask_pixels = mask.get_data();
         let dst = self.dt.get_data_mut();
         for y in 0..self.height {
@@ -1359,6 +1365,50 @@ fn rotation(radians: f32) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_repeating_sweeps_leave_the_paint_layer_transparent() {
+        let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
+        let mut path = PathBuilder::new();
+        path.rect(0.0, 0.0, 2.0, 2.0);
+        let path = path.finish();
+        for extend in [Extend::Pad, Extend::Repeat, Extend::Reflect] {
+            for (end_angle, end_stop) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+                let mut painter = Painter {
+                    colr: font.colr().unwrap(),
+                    palette: ColrPalette {
+                        entries: Vec::new(),
+                        foreground: [0; 4],
+                    },
+                    loca: font.loca(None).unwrap(),
+                    glyf: font.glyf().unwrap(),
+                    dt: DrawTarget::new(2, 2),
+                    width: 2,
+                    height: 2,
+                    transforms: vec![Transform::identity()],
+                    current_path: None,
+                    outer_paths: Vec::new(),
+                    visited: HashSet::new(),
+                    paint_depth: 0,
+                    paints_left: 1024,
+                };
+                let stops = vec![
+                    ColrStop {
+                        position: 0.0,
+                        rgba: [255, 0, 0, 255],
+                    },
+                    ColrStop {
+                        position: end_stop,
+                        rgba: [0, 0, 255, 255],
+                    },
+                ];
+                painter.fill_sweep_gradient(&path, stops, extend, 1.0, 1.0, 0.0, end_angle);
+                let transparent = painter.dt.get_data().iter().all(|&pixel| pixel == 0);
+                let degenerate = end_angle == 0.0 || end_stop == 0.0;
+                assert_eq!(transparent, extend != Extend::Pad && degenerate);
+            }
+        }
+    }
 
     #[test]
     fn clip_box_alone_bounds_a_colr_solid_fill() {

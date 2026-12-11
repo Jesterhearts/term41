@@ -102,7 +102,6 @@ pub(crate) fn apply(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     mut action: Action<'_>,
     effects: &mut TerminalEffects,
-    popped_before: &mut [usize; 2],
 ) -> dispatch::PendingApplication {
     let terminal = access.terminal();
     if matches!(action, Action::CancelOsc) {
@@ -166,8 +165,7 @@ pub(crate) fn apply(
             if bytes.starts_with(b"133;A") || bytes.starts_with(b"633;A")
     );
     if may_resize || may_archive {
-        // Resize and prompt archival interpret anchors in the current grid.
-        *popped_before = access.finish_scroll(*popped_before);
+        access.terminal().settle_scrollback();
     }
     let terminal = access.terminal();
     if !private_prompt_marker
@@ -284,10 +282,6 @@ pub(crate) fn apply(
         )
     {
         terminal.snapshot.mark_all();
-    }
-    if may_resize || may_archive {
-        // Resize rebases its own row removals; archival starts a new grid.
-        *popped_before = crate::processing::popped_rows(terminal);
     }
     if terminal.viewport.cols != old_cols {
         terminal.clear_selection();
@@ -452,7 +446,6 @@ pub fn apply_prepared_kitty_file(
         return deny_kitty_file_request(file.request);
     }
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let popped_before = terminal.active.grid.total_popped;
     let mut effects = TerminalEffects::default();
     graphics::apply_decoded_kitty_file_request(
         terminal,
@@ -460,7 +453,7 @@ pub fn apply_prepared_kitty_file(
         file.image,
         &mut effects.host_bytes,
     );
-    terminal.track_scroll(popped_before);
+    terminal.settle_scrollback();
     snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, SnapshotDirtyScope::All);
     effects
 }

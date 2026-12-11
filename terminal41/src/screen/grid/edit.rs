@@ -123,6 +123,7 @@ pub(crate) fn erase_in_display(
             sized::erase_split_at(grid, first_visible);
             grid.total_popped += first_visible;
             grid.rows.drain(0..first_visible);
+            crate::image::rebase_images_after_front_trim(images, first_visible);
         }
         _ => {}
     }

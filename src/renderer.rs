@@ -6,10 +6,12 @@ pub(crate) mod script_status;
 pub(crate) mod sticky_prompt;
 mod tab_ui;
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -75,6 +77,7 @@ use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
+use crate::window_host::TabRecordingClose;
 use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
 use crate::window_host::action_owner;
@@ -122,6 +125,10 @@ pub(crate) enum RenderEvent {
     CloseWindowConfirmed(Vec<TabId>),
     CloseWindowAfterRecordings(Vec<TabId>),
     CloseTabAfterRecordings(TabId),
+    CloseOtherTabsAfterRecordings {
+        keep: TabId,
+        closing: Vec<TabId>,
+    },
     CancelWindowClose,
     RestoreConfiguredBackground,
     /// The window's DPI scale factor changed (e.g. moved to a different
@@ -148,6 +155,7 @@ pub struct RenderHost {
     proxy: WindowProxy,
 
     tabs: Vec<Tab>,
+    uncommitted_attachments: HashMap<TabId, Weak<Mutex<Option<Tab>>>>,
     pending_departures: usize,
     startup_complete: bool,
     active_tab_id: TabId,
@@ -254,6 +262,7 @@ impl RenderHost {
             config_reload,
             proxy,
             tabs: Vec::new(),
+            uncommitted_attachments: HashMap::new(),
             pending_departures: 0,
             startup_complete: false,
             active_tab_id: initial_tab_id,
@@ -559,9 +568,11 @@ impl RenderHost {
         self.sync_active_input_tab();
     }
 
-    fn drain_child_exit_notifications(&mut self) {
+    pub(crate) fn drain_child_exit_notifications(&mut self) {
         while let Some(tab) = self.tabs.iter().find(|tab| {
-            (self.tabs.len() != 1 || (!self.waiting_for_recordings && self.pending_departures == 0))
+            !self.has_uncommitted_attachment(tab.id)
+                && (self.tabs.len() != 1
+                    || (!self.waiting_for_recordings && self.pending_departures == 0))
                 && tab.route.exited.load(Ordering::Acquire)
                 && (tab.route.output_drained.load(Ordering::Acquire)
                     || tab.terminal_thread.has_failed())
@@ -588,7 +599,7 @@ impl RenderHost {
                             was_active: self.active_tab_id == id,
                         };
                         let tab = self.take_tab(idx, false);
-                        self.sync_after_tab_removed(id, idx);
+                        self.sync_after_tabs_removed(idx);
                         crate::window_host::DetachedTab { tab, restore }
                     });
                     self.proxy.send_event(WindowMessage::TabDetached(id, tab));
@@ -597,22 +608,30 @@ impl RenderHost {
                     tab,
                     before,
                     activate,
+                    recover_on_stop,
                 } => {
-                    let Some(tab) = tab.lock().take() else {
+                    let Some(attached) = tab.lock().take() else {
                         continue;
                     };
-                    let id = tab.id;
+                    let id = attached.id;
+                    if recover_on_stop {
+                        self.uncommitted_attachments
+                            .retain(|_, slot| slot.strong_count() != 0);
+                        self.uncommitted_attachments
+                            .insert(id, Arc::downgrade(&tab));
+                    }
                     let idx = before
                         .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                         .unwrap_or(self.tabs.len());
+                    self.tabs.insert(idx, attached);
+                    let attached = &self.tabs[idx];
                     // The source can already have adopted a higher scrollback
                     // limit before this renderer receives its reload event.
                     let latest = config();
-                    grid::apply_tab_settings(&tab, settings::RuntimeSettings::from(&latest));
+                    grid::apply_tab_settings(attached, settings::RuntimeSettings::from(&latest));
                     if self.current_window_grid_size().is_none() {
-                        update_terminal_cell_dimensions(&tab, &self.font_system);
+                        update_terminal_cell_dimensions(attached, &self.font_system);
                     }
-                    self.tabs.insert(idx, tab);
                     if activate || self.tabs.len() == 1 {
                         self.active_tab_id = id;
                     }
@@ -635,6 +654,11 @@ impl RenderHost {
     #[cfg(all(test, unix))]
     pub(crate) fn pending_departures_for_test(&self) -> usize {
         self.pending_departures
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn is_stopping_for_test(&self) -> bool {
+        self.should_exit
     }
 
     fn reload_config_if_requested(&mut self) {
@@ -757,7 +781,30 @@ impl RenderHost {
                     self.sync_input_state();
                 }
             }
-            RenderEvent::CloseOtherTabs { keep, closing } => self.close_other_tabs(*keep, closing),
+            RenderEvent::CloseOtherTabs { keep, closing } => {
+                let Some(other_ids) = other_tab_ids(self.tabs.iter().map(|tab| tab.id), *keep)
+                else {
+                    self.cancel_tab_closures(closing.to_vec());
+                    return;
+                };
+                let (accepted, rejected): (Vec<_>, Vec<_>) = closing
+                    .iter()
+                    .copied()
+                    .partition(|id| other_ids.contains(id));
+                if !rejected.is_empty() {
+                    self.cancel_tab_closures(rejected);
+                }
+                if !accepted.is_empty() {
+                    self.request_tab_recording_close(TabRecordingClose::OtherTabs {
+                        keep: *keep,
+                        tabs: accepted,
+                    });
+                }
+            }
+            RenderEvent::CloseOtherTabsAfterRecordings { keep, closing } => {
+                self.waiting_for_recordings = false;
+                self.close_selected_tabs(*keep, closing);
+            }
             RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs), false),
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
                 self.waiting_for_recordings = false;
@@ -769,19 +816,20 @@ impl RenderHost {
                     self.close_tab(idx);
                 }
             }
-            RenderEvent::CancelWindowClose => self.waiting_for_recordings = false,
+            RenderEvent::CancelWindowClose => {
+                self.waiting_for_recordings = false;
+                self.sync_active_input_tab();
+            }
             RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
             RenderEvent::CloseTab(tab_id) => {
-                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
-                    if self.tabs.len() == 1 {
+                if self.tabs.iter().any(|tab| tab.id == *tab_id) {
+                    if self.tabs.len() == 1 && !self.waiting_for_recordings {
                         self.request_close_window(None, false);
                     } else {
-                        self.close_tab(idx);
+                        self.request_tab_recording_close(TabRecordingClose::Tab(*tab_id));
                     }
                 } else {
-                    self.proxy
-                        .send_event(WindowMessage::CancelTabClosures(vec![*tab_id]));
-                    self.sync_active_input_tab();
+                    self.cancel_tab_closures(vec![*tab_id]);
                 }
             }
             RenderEvent::ScaleFactorChanged { scale_factor } => {
@@ -1169,7 +1217,7 @@ impl RenderHost {
                             cwd: launch.cwd.or(launch_directory),
                             command: None,
                             environment: launch.environment,
-                            umask: None,
+                            umask: launch.umask,
                             window_sync_epoch: resize_epoch,
                         },
                         &session_config,
@@ -1230,14 +1278,13 @@ impl RenderHost {
                 return;
             }
             self.take_tab(idx, true);
-            self.sync_after_tab_removed(tab_id, idx);
+            self.sync_after_tabs_removed(idx);
         }
     }
 
-    fn sync_after_tab_removed(
+    fn sync_after_tabs_removed(
         &mut self,
-        tab_id: TabId,
-        idx: usize,
+        fallback_idx: usize,
     ) {
         if self.tabs.is_empty() {
             self.sync_input_state();
@@ -1245,8 +1292,8 @@ impl RenderHost {
             self.should_exit = self.pending_departures == 0;
             return;
         }
-        if self.active_tab_id == tab_id {
-            let new_idx = idx.min(self.tabs.len() - 1);
+        if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
+            let new_idx = fallback_idx.min(self.tabs.len() - 1);
             self.active_tab_id = self.tabs[new_idx].id;
         }
         self.recalculate_grid_size();
@@ -1795,28 +1842,48 @@ impl RenderHost {
         self.sync_input_state();
     }
 
-    fn close_other_tabs(
+    fn close_selected_tabs(
         &mut self,
-        keep: TabId,
+        preferred: TabId,
         closing: &[TabId],
     ) {
-        let Some(other_ids) = other_tab_ids(self.tabs.iter().map(|tab| tab.id), keep) else {
-            self.proxy
-                .send_event(WindowMessage::CancelTabClosures(closing.to_vec()));
-            self.sync_active_input_tab();
-            return;
-        };
-        for id in other_ids.into_iter().filter(|id| closing.contains(id)) {
-            self.proxy
-                .send_event(WindowMessage::RemoveInputEndpoint(id));
+        // The targets were fixed before draining. The preferred tab can exit
+        // while we wait, and newly attached tabs are outside those targets.
+        self.tabs.retain(|tab| {
+            if closing.contains(&tab.id) {
+                self.proxy
+                    .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
+                false
+            } else {
+                true
+            }
+        });
+        if self.tabs.iter().any(|tab| tab.id == preferred) {
+            self.active_tab_id = preferred;
         }
+        self.sync_after_tabs_removed(0);
+    }
 
-        self.tabs
-            .retain(|t| t.id == keep || !closing.contains(&t.id));
-        self.active_tab_id = keep;
-        self.recalculate_grid_size();
-        self.sync_input_state();
+    fn cancel_tab_closures(
+        &self,
+        tabs: Vec<TabId>,
+    ) {
+        self.proxy
+            .send_event(WindowMessage::CancelTabClosures(tabs));
         self.sync_active_input_tab();
+    }
+
+    fn request_tab_recording_close(
+        &mut self,
+        close: TabRecordingClose,
+    ) {
+        if self.waiting_for_recordings {
+            self.cancel_tab_closures(close.tabs().to_vec());
+            return;
+        }
+        self.waiting_for_recordings = true;
+        self.proxy
+            .send_event(WindowMessage::FinalizeTabRecordings(close));
     }
 
     fn request_close_window(
@@ -1824,6 +1891,9 @@ impl RenderHost {
         confirmed: Option<&[TabId]>,
         recordings_finished: bool,
     ) {
+        if self.waiting_for_recordings {
+            return;
+        }
         let live_tabs: Vec<_> = self
             .tabs
             .iter()
@@ -1836,9 +1906,6 @@ impl RenderHost {
             return;
         }
         if !recordings_finished {
-            if self.waiting_for_recordings {
-                return;
-            }
             self.waiting_for_recordings = true;
             self.proxy
                 .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
@@ -1848,9 +1915,20 @@ impl RenderHost {
             return;
         }
         for idx in (0..self.tabs.len()).rev() {
-            self.take_tab(idx, true);
+            if !self.has_uncommitted_attachment(self.tabs[idx].id) {
+                self.take_tab(idx, true);
+            }
         }
         self.should_exit = true;
+    }
+
+    fn has_uncommitted_attachment(
+        &self,
+        id: TabId,
+    ) -> bool {
+        self.uncommitted_attachments
+            .get(&id)
+            .is_some_and(|slot| slot.strong_count() != 0)
     }
 
     fn close_tab(
@@ -1860,8 +1938,8 @@ impl RenderHost {
         if tab_idx >= self.tabs.len() {
             return;
         }
-        let removed = self.take_tab(tab_idx, true);
-        self.sync_after_tab_removed(removed.id, tab_idx);
+        self.take_tab(tab_idx, true);
+        self.sync_after_tabs_removed(tab_idx);
     }
 
     fn take_tab(
@@ -1875,6 +1953,19 @@ impl RenderHost {
                 .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
         }
         tab
+    }
+}
+
+impl Drop for RenderHost {
+    fn drop(&mut self) {
+        // The app owns each slot until it commits the transfer.
+        for (id, slot) in self.uncommitted_attachments.drain() {
+            if let Some(slot) = slot.upgrade()
+                && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+            {
+                *slot.lock() = Some(self.tabs.remove(index));
+            }
+        }
     }
 }
 
@@ -2063,6 +2154,7 @@ fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
                 ]
                 .into(),
             ),
+            umask: Some(0o077),
             ..Default::default()
         })
         .unwrap();
@@ -2082,6 +2174,7 @@ fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
         })
         .expect("new tab input endpoint");
     assert_eq!(endpoint.hooked_shell, Some(hooks41::Shell::Bash));
+    assert_eq!(endpoint.launch_umask, Some(0o077));
 }
 
 #[cfg(all(test, unix))]

@@ -298,16 +298,14 @@ impl GlyphAtlas {
             geometry: *geometry,
             glyphs,
         });
-        let mut glyph = font_system.rasterize_glyph_with_color(
+        let glyph = font_system.rasterize_styled_glyph(
             font_index,
             glyph_id,
             cells_wide as u32,
             context,
             foreground,
+            synthetic_bold,
         );
-        if synthetic_bold {
-            dilate_alpha(&mut glyph);
-        }
 
         let too_large = glyph.width + PADDING > ATLAS_SIZE || glyph.height + PADDING > ATLAS_SIZE;
         if too_large {
@@ -497,32 +495,6 @@ fn free_slot(
     }
 }
 
-/// Horizontally dilate an RGBA glyph's coverage by one pixel to fake bold
-/// weight. Colour rasters that look like `[r,g,b,a]` per pixel get each
-/// channel's value max'd with its left/right neighbour, which thickens
-/// strokes without changing the glyph's bounds. Prefer a real bold face
-/// when one is available.
-fn dilate_alpha(glyph: &mut RasterizedGlyph) {
-    let w = glyph.width as usize;
-    let h = glyph.height as usize;
-    if w == 0 || h == 0 {
-        return;
-    }
-    let src = glyph.bitmap.clone();
-    let dst = &mut glyph.bitmap;
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            for c in 0..4 {
-                let here = src[i + c];
-                let left = if x > 0 { src[i - 4 + c] } else { 0 };
-                let right = if x + 1 < w { src[i + 4 + c] } else { 0 };
-                dst[i + c] = here.max(left).max(right);
-            }
-        }
-    }
-}
-
 fn upload_glyph(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
@@ -608,6 +580,39 @@ mod tests {
             Some((geometry, glyphs.clone())),
             [0; 3],
         )
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn synthetic_bold_has_a_distinct_gpu_atlas_entry() {
+        let (device, queue) = graphics_device();
+        let mut atlas = GlyphAtlas::new(&device);
+        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let glyph = fonts
+            .shape_row(&["H".into()], &[font41::attrs::CellAttrs::empty()])
+            .remove(0);
+        let mut lookup = |bold| {
+            atlas
+                .ensure_cached(
+                    &device,
+                    &queue,
+                    &fonts,
+                    glyph.font_index,
+                    glyph.glyph_id,
+                    1,
+                    bold,
+                    None,
+                    [0; 3],
+                )
+                .unwrap()
+        };
+        let location = |glyph: GlyphSlot| (glyph.page_index, glyph.x(), glyph.y());
+        let regular = lookup(false);
+        let bold = lookup(true);
+        assert_ne!(location(regular), location(bold));
+        assert!(bold.width() > regular.width());
+        assert_eq!(location(regular), location(lookup(false)));
+        assert_eq!(location(bold), location(lookup(true)));
     }
 
     #[test]

@@ -203,6 +203,14 @@ pub(super) fn build_pipeline_for_format(
         bind_group_layouts: &[Some(screen_size_layout), Some(bg_image_layout)],
         immediate_size: 0,
     });
+    // Both the clear color and the wallpaper contribution carry window
+    // opacity. Use the original texture alpha to mask the clear color so
+    // opacity is applied once to their composition.
+    let wallpaper_blend = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Constant,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
     let bg_image_pipeline = create_pipeline(
         device,
         format,
@@ -220,9 +228,10 @@ pub(super) fn build_pipeline_for_format(
                     2 => Float32,
                 ],
             },
-            // Transparent surfaces clear to zero; opaque surfaces keep
-            // their terminal base color under transparent image pixels.
-            blend: premultiplied,
+            blend: Some(wgpu::BlendState {
+                color: wallpaper_blend,
+                alpha: wallpaper_blend,
+            }),
             depth_stencil: None,
         },
     );
@@ -313,16 +322,19 @@ fn create_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use wgpu::util::DeviceExt;
 
+    use super::super::frame::draw_wallpaper;
     use super::super::push_rect;
     use super::*;
     use crate::renderer::background;
 
-    #[test]
-    #[ignore = "requires a graphics adapter"]
-    fn floating_card_shadow_blends_over_the_scene() {
-        let (device, queue) = crate::graphics_device();
+    fn test_screen(
+        device: &wgpu::Device,
+        width: u32,
+    ) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
         let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -338,7 +350,7 @@ mod tests {
         });
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::bytes_of(&[1.0_f32, 1.0, 0.0, 0.0]),
+            contents: bytemuck::bytes_of(&[width as f32, 1.0, 0.0, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let screen = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -349,9 +361,67 @@ mod tests {
                 resource: uniform.as_entire_binding(),
             }],
         });
-        let format = TextureFormat::Rgba8Unorm;
+        (screen_layout, screen)
+    }
+
+    fn test_target(
+        device: &wgpu::Device,
+        width: u32,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn read_target(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) -> Vec<u8> {
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(texture.width()) * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output,
+                layout: wgpu::TexelCopyBufferLayout::default(),
+            },
+            texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+        output
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.expect("map pixel"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("read rendered pixels");
+        output.slice(..).get_mapped_range().unwrap().to_vec()
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn floating_card_shadow_blends_over_the_scene() {
+        let (device, queue) = crate::graphics_device();
+        let (screen_layout, screen) = test_screen(&device, 1);
         let (_, bg, ..) = build_pipeline_for_format(
-            format,
+            TextureFormat::Rgba8Unorm,
             &device,
             None,
             &screen_layout,
@@ -359,22 +429,7 @@ mod tests {
             &GlyphAtlas::new(&device),
             &ImageAtlas::new(&device),
         );
-        let size = wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let texture = test_target(&device, 1);
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         push_rect(0.0, 0.0, 1.0, 1.0, 0x00000040, &mut vertices, &mut indices);
@@ -409,30 +464,417 @@ mod tests {
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..6, 0, 0..1);
         }
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &output,
-                layout: wgpu::TexelCopyBufferLayout::default(),
-            },
-            size,
-        );
-        queue.submit([encoder.finish()]);
-        output
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |result| result.expect("map pixel"));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("render shadow");
         assert_eq!(
-            &*output.slice(..).get_mapped_range().expect("rendered pixel"),
-            &[191, 191, 191, 255]
+            read_target(&device, &queue, encoder, &texture),
+            [191, 191, 191, 255]
         );
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn wallpaper_composes_at_window_opacity_without_dimming_opaque_chrome() {
+        use image41::background::BackgroundFrame;
+        use image41::background::BackgroundPlayback;
+
+        let (device, queue) = crate::graphics_device();
+        let (screen_layout, screen) = test_screen(&device, 4);
+        let wallpaper_layout = background::bind_group_layout(&device);
+        let (_, bg, _, BgImagePipeline(pipeline), _) = build_pipeline_for_format(
+            TextureFormat::Rgba8Unorm,
+            &device,
+            None,
+            &screen_layout,
+            &wallpaper_layout,
+            &GlyphAtlas::new(&device),
+            &ImageAtlas::new(&device),
+        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
+        let playback = BackgroundPlayback::open(&path).unwrap();
+        let frame = BackgroundFrame {
+            width: 4,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 255, 0, 0, 128, 255, 0, 0, 0, 255, 0, 0, 255],
+            delay: None,
+        };
+        let mut wallpaper = background::Background::from_loaded(
+            &device,
+            &queue,
+            &wallpaper_layout,
+            path,
+            0.5,
+            (4, 1),
+            playback,
+            &frame,
+        )
+        .unwrap();
+
+        let mut chrome = Vec::new();
+        let mut indices = Vec::new();
+        push_rect(3.0, 0.0, 1.0, 1.0, 0x00ff00ff, &mut chrome, &mut indices);
+        let chrome = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&chrome),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let target = test_target(&device, 4);
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        for (opacity, dim, expected) in [
+            (
+                128,
+                0.5,
+                [[64, 0, 0, 128], [32, 0, 64, 128], [0, 0, 128, 128]],
+            ),
+            (
+                128,
+                0.0,
+                [[0, 0, 0, 128], [0, 0, 64, 128], [0, 0, 128, 128]],
+            ),
+            (0, 1.0, [[0; 4]; 3]),
+            (
+                255,
+                1.0,
+                [[255, 0, 0, 255], [128, 0, 127, 255], [0, 0, 255, 255]],
+            ),
+        ] {
+            wallpaper.set_dim(&queue, dim);
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let opacity_fraction = f64::from(opacity) / 255.0;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.0,
+                                g: 0.0,
+                                b: opacity_fraction,
+                                a: opacity_fraction,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    ..Default::default()
+                });
+                draw_wallpaper(&mut pass, &pipeline, &screen, &wallpaper, opacity);
+                pass.set_pipeline(&bg.replace);
+                pass.set_vertex_buffer(0, chrome.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..6, 0, 0..1);
+            }
+            let pixels = read_target(&device, &queue, encoder, &target);
+            assert_eq!(
+                &pixels[..12],
+                expected.as_flattened(),
+                "opacity {opacity}, dim {dim}"
+            );
+            assert_eq!(&pixels[12..], &[0, 255, 0, 255]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn explicit_sgr_backgrounds_mask_deep_kitty_images_at_every_opacity() {
+        use image41::background::BackgroundFrame;
+        use image41::background::BackgroundPlayback;
+        use renderer41::layout::FrameLayout;
+        use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
+        use renderer41::paint::cell_background_spans;
+        use renderer41::paint::resolve_painted_cell;
+        use terminal41::VisibleImage;
+        use terminal41::test_support::TestTerm;
+
+        use super::super::frame::*;
+        use super::super::geometry::BgGeometry;
+        use super::super::layers::ImageDepthLayer;
+        use super::super::layers::TerminalLayer;
+        use super::super::uploads::GeometryUpload;
+        use super::super::uploads::RendererUploads;
+        use super::super::uploads::upload_image_geometry;
+
+        let (device, queue) = crate::graphics_device();
+        let (screen_layout, screen) = test_screen(&device, 7);
+        let wallpaper_layout = background::bind_group_layout(&device);
+        let glyph_atlas = GlyphAtlas::new(&device);
+        let mut image_atlas = ImageAtlas::new(&device);
+        let (
+            FgPipeline(glyph),
+            bg,
+            ImagePipeline(image),
+            BgImagePipeline(wall),
+            LayerPipeline(layer_pipeline),
+        ) = build_pipeline_for_format(
+            TextureFormat::Rgba8Unorm,
+            &device,
+            None,
+            &screen_layout,
+            &wallpaper_layout,
+            &glyph_atlas,
+            &image_atlas,
+        );
+        let depth = ImageDepthLayer::new(&device, 7, 1);
+        let mut layer = TerminalLayer::new(
+            &device,
+            image_atlas.bind_group_layout(),
+            TextureFormat::Rgba8Unorm,
+            7,
+            1,
+        );
+        let target = test_target(&device, 7);
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
+        let playback = BackgroundPlayback::open(&path).unwrap();
+        let wallpaper = background::Background::from_loaded(
+            &device,
+            &queue,
+            &wallpaper_layout,
+            path,
+            1.0,
+            (7, 1),
+            playback,
+            &BackgroundFrame {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 255, 0, 255],
+                delay: None,
+            },
+        )
+        .unwrap();
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b" \x1b[48;2;0;0;255m  ");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let row = &snap.rows[0];
+        let layout = FrameLayout {
+            cell_w: 2.0,
+            cell_h: 1.0,
+            baseline: 1.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        let mut clip = layout.terminal_image_clip(snap, 7.0, 1.0);
+        clip.right = 6.0;
+        let solid_image = |id, x, width, z_index, color: [u8; 4]| VisibleImage {
+            name: None,
+            source_rect: None,
+            id: u64::from(id),
+            image: image41::DecodedImage::single_frame(1, 1, color.to_vec()),
+            placement_order: u64::from(id),
+            kitty_image_id: Some(id),
+            kitty_pixel_revision: Some(1),
+            screen_row: 0,
+            screen_col: 0,
+            clip_cell: None,
+            cell_fit: None,
+            cell_x_offset: x,
+            cell_y_offset: 0,
+            clipped_top_px: 0,
+            display_width: width,
+            display_height: 1,
+            frame_index: 0,
+            next_frame_in: None,
+            z_index,
+        };
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let purple = [255, 0, 255, 255];
+        let images = [
+            solid_image(1, 1, 5, IMAGE_CELL_BACKGROUND_Z - 1, red),
+            solid_image(2, 3, 2, IMAGE_CELL_BACKGROUND_Z, green),
+            solid_image(3, 1, 1, 0, purple),
+        ];
+        let mut image_geometry = |range| {
+            build_image_geometry(
+                &device,
+                &queue,
+                &mut image_atlas,
+                renderer41::TabId(1),
+                &images,
+                &layout,
+                clip,
+                range,
+            )
+        };
+        let deep = image_geometry(i32::MIN..=IMAGE_CELL_BACKGROUND_Z - 1);
+        let middle = image_geometry(IMAGE_CELL_BACKGROUND_Z..=-1);
+        let over = image_geometry(0..=i32::MAX);
+        let mut uploads = RendererUploads::default();
+        upload_image_geometry(&device, &queue, &mut uploads.under_image, &deep);
+
+        let upload_bg = |upload: &mut GeometryUpload, geometry: &BgGeometry| {
+            upload.upload(
+                &device,
+                &queue,
+                "test vertices",
+                "test indices",
+                &geometry.vertices,
+                &geometry.indices,
+            );
+        };
+        for split_ink in [false, true] {
+            if split_ink {
+                layer.separate_ink(&device, image_atlas.bind_group_layout());
+                upload_image_geometry(&device, &queue, &mut uploads.middle_image, &middle);
+                upload_image_geometry(&device, &queue, &mut uploads.over_image, &over);
+                let mut chrome = BgGeometry::default();
+                push_rect(
+                    5.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0xffff00ff,
+                    &mut chrome.vertices,
+                    &mut chrome.indices,
+                );
+                upload_bg(&mut uploads.bg, &chrome);
+            }
+            for opacity in [0, 128, 255] {
+                let mut bg_geometry = BgGeometry::default();
+                let mut cutouts = Vec::new();
+                for col in 0..3 {
+                    let painted = resolve_painted_cell(snap, row, 0, col, None, true);
+                    for span in cell_background_spans(
+                        snap,
+                        row,
+                        0,
+                        col,
+                        &painted,
+                        true,
+                        (col as f32 * 2.0, 2.0, 7.0),
+                    ) {
+                        let [r, g, b] = [span.color.red, span.color.green, span.color.blue];
+                        push_rect(
+                            span.left,
+                            0.0,
+                            span.right - span.left,
+                            1.0,
+                            u32::from_be_bytes([r, g, b, opacity]),
+                            &mut bg_geometry.vertices,
+                            &mut bg_geometry.indices,
+                        );
+                        cutouts
+                            .push(cell_background_cutout(span.left, span.right, 0.0, 1.0).unwrap());
+                    }
+                }
+                layer.cell_background_rects = vec![cutouts];
+                layer.surface_clear_color = surface_clear_color(snap, opacity);
+                upload_surface_cutouts(
+                    &device,
+                    &queue,
+                    &mut uploads.surface_clear,
+                    &layer,
+                    opacity,
+                    !deep.batches.is_empty(),
+                );
+                upload_bg(&mut uploads.terminal_bg, &bg_geometry);
+
+                for has_wallpaper in [false, true] {
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                    paint_test_layer(
+                        &mut encoder,
+                        &layer.background.view,
+                        &bg.replace,
+                        &screen,
+                        &uploads.terminal_bg,
+                    );
+                    if let Some(ink) = &layer.ink {
+                        let mut white = BgGeometry::default();
+                        push_rect(
+                            4.0,
+                            0.0,
+                            1.0,
+                            1.0,
+                            0xffffffff,
+                            &mut white.vertices,
+                            &mut white.indices,
+                        );
+                        upload_bg(&mut uploads.terminal_decorations, &white);
+                        paint_test_layer(
+                            &mut encoder,
+                            &ink.view,
+                            &bg.replace,
+                            &screen,
+                            &uploads.terminal_decorations,
+                        );
+                    }
+                    encode_terminal_scene(
+                        &mut encoder,
+                        &view,
+                        &TerminalScene {
+                            screen: &screen,
+                            background_pipeline: &bg,
+                            layer_pipeline: &layer_pipeline,
+                            glyph_pipeline: &glyph,
+                            image_pipeline: &image,
+                            image_depth: &depth.view,
+                            glyph_atlas: &glyph_atlas,
+                            image_atlas: &image_atlas,
+                            layer: &layer,
+                            uploads: &uploads,
+                            wallpaper: has_wallpaper.then_some((&wall, &wallpaper, opacity)),
+                        },
+                    );
+                    let base = layer.surface_clear_color;
+                    let base_pixel = if has_wallpaper {
+                        [0, opacity, 0, opacity]
+                    } else {
+                        [base.r, base.g, base.b, base.a]
+                            .map(|channel| (channel * 255.0).round() as u8)
+                    };
+                    let blue = [0, 0, opacity, opacity];
+                    let expected = if split_ink {
+                        [
+                            base_pixel,
+                            purple,
+                            blue,
+                            green,
+                            [255; 4],
+                            [255, 255, 0, 255],
+                            blue,
+                        ]
+                    } else {
+                        [base_pixel, red, blue, blue, blue, blue, blue]
+                    };
+                    assert_eq!(
+                        read_target(&device, &queue, encoder, &target),
+                        expected.as_flattened(),
+                        "opacity {opacity}, wallpaper {has_wallpaper}, split ink {split_ink}",
+                    );
+                }
+            }
+        }
+    }
+
+    fn paint_test_layer(
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
+        screen: &wgpu::BindGroup,
+        upload: &super::super::uploads::GeometryUpload,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            ..Default::default()
+        });
+        super::super::frame::draw_bg_upload(&mut pass, pipeline, screen, upload);
     }
 }
