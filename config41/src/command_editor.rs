@@ -138,27 +138,38 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
 pub(crate) struct CompletionCatalogs(BTreeMap<PathBuf, Vec<CommandCompletionConfig>>);
 
 impl CompletionCatalogs {
+    #[cfg(test)]
     pub(crate) fn refresh(
         &mut self,
         editor: &mut CommandEditorConfig,
         reload: impl Fn(&Path) -> bool,
     ) {
+        for path in &editor.completion_files {
+            if reload(path) || !self.0.contains_key(path) {
+                self.apply(path.clone(), read_catalog(path));
+            }
+        }
+        self.update_editor(editor);
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        path: PathBuf,
+        result: Option<Vec<CommandCompletionConfig>>,
+    ) {
+        if let Some(entries) = result {
+            self.0.insert(path, entries);
+        }
+    }
+
+    pub(crate) fn update_editor(
+        &mut self,
+        editor: &mut CommandEditorConfig,
+    ) {
         let mut completions = Vec::new();
         let paths = &editor.completion_files;
         self.0.retain(|path, _| paths.contains(path));
         for path in paths {
-            if reload(path) || !self.0.contains_key(path) {
-                let previous = self.0.entry(path.clone()).or_default();
-                match load_command_completion_file(path) {
-                    Ok(loaded) => *previous = loaded.into_command_completions(),
-                    Err(error) => {
-                        warn!(
-                            "failed to load command completion file {}: {error}",
-                            path.display()
-                        );
-                    }
-                }
-            }
             if let Some(previous) = self.0.get(path) {
                 for completion in previous {
                     push_command_completion(&mut completions, completion.clone());
@@ -166,6 +177,19 @@ impl CompletionCatalogs {
             }
         }
         editor.command_completions = completions;
+    }
+}
+
+pub(crate) fn read_catalog(path: &Path) -> Option<Vec<CommandCompletionConfig>> {
+    match load_command_completion_file(path) {
+        Ok(loaded) => Some(loaded.into_command_completions()),
+        Err(error) => {
+            warn!(
+                "failed to load command completion file {}: {error}",
+                path.display()
+            );
+            None
+        }
     }
 }
 

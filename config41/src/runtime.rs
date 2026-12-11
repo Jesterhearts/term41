@@ -14,7 +14,9 @@ use notify::Watcher;
 use parking_lot::Mutex;
 
 use crate::Config;
+use crate::command_editor::CommandCompletionConfig;
 use crate::command_editor::CompletionCatalogs;
+use crate::command_editor::read_catalog;
 use crate::schema::parse_config;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -65,6 +67,7 @@ fn load_from(path: &Path) -> Result<Config, ConfigLoadError> {
     })
 }
 
+#[cfg(test)]
 fn reload_from_with_catalogs(
     current: &Mutex<Option<Config>>,
     path: &Path,
@@ -159,9 +162,9 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
         .and_then(|dir| watch_config_dir(dir, sender));
     let mut paths = WatchPaths::default();
     if let Some(watcher) = &mut watcher {
-        paths.refresh(watcher, &config_path, current.as_ref());
+        paths.refresh(watcher, &config_path, None);
     }
-    let mut config = match load_from(&config_path) {
+    let config = match load_from(&config_path) {
         Ok(config) => config,
         Err(ConfigLoadError::Read { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
@@ -173,14 +176,33 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
             Config::default()
         }
     };
-    let mut catalogs = CompletionCatalogs::default();
-    catalogs.refresh(&mut config.command_editor, |_| true);
     *current = Some(config.clone());
     drop(current);
 
-    if let Some(mut watcher) = watcher {
-        paths.refresh(&mut watcher, &config_path, Some(&config));
-        spawn_config_watcher(watcher, events, config_path, paths, catalogs, on_change);
+    if let Some(watcher) = watcher {
+        spawn_config_watcher(
+            watcher,
+            events,
+            config_path,
+            paths,
+            CompletionCatalogs::default(),
+            on_change,
+        );
+    } else if !config.command_editor.completion_files.is_empty() {
+        let mut editor = config.command_editor.clone();
+        let _ = std::thread::Builder::new()
+            .name("completion-catalogs".into())
+            .spawn(move || {
+                let mut catalogs = CompletionCatalogs::default();
+                for path in &editor.completion_files {
+                    catalogs.apply(path.clone(), read_catalog(path));
+                }
+                catalogs.update_editor(&mut editor);
+                if let Some(config) = CONFIG.lock().as_mut() {
+                    config.command_editor = editor;
+                }
+                on_change();
+            });
     }
     config
 }
@@ -248,6 +270,154 @@ fn spawn_config_watcher(
         .expect("spawn config watcher");
 }
 
+type CatalogResult = (PathBuf, u64, CatalogLoad);
+
+enum CatalogLoad {
+    Resolved(CompletionWatchPaths),
+    Loaded(Option<Vec<CommandCompletionConfig>>),
+    NotSymlink,
+}
+
+enum CatalogWork {
+    Resolve,
+    ResolveSymlink,
+    Read,
+}
+
+struct CatalogLoads {
+    pending: BTreeMap<PathBuf, (u64, CatalogWork)>,
+    configured: BTreeMap<PathBuf, u64>,
+    next_revision: u64,
+    running: usize,
+    sender: mpsc::Sender<CatalogResult>,
+    results: mpsc::Receiver<CatalogResult>,
+}
+
+impl CatalogLoads {
+    fn new() -> Self {
+        let (sender, results) = mpsc::channel();
+        Self {
+            pending: BTreeMap::new(),
+            configured: BTreeMap::new(),
+            next_revision: 0,
+            running: 0,
+            sender,
+            results,
+        }
+    }
+
+    fn request(
+        &mut self,
+        paths: &[PathBuf],
+        reload: impl Fn(&Path) -> bool,
+        created: impl Fn(&Path) -> bool,
+    ) {
+        self.configured.retain(|path, _| paths.contains(path));
+        self.pending.retain(|path, _| paths.contains(path));
+        for path in paths {
+            let work = if reload(path) || !self.configured.contains_key(path) {
+                Some(CatalogWork::Resolve)
+            } else if created(path) {
+                Some(CatalogWork::ResolveSymlink)
+            } else {
+                None
+            };
+            if let Some(work) = work {
+                self.next_revision += 1;
+                self.configured.insert(path.clone(), self.next_revision);
+                self.pending
+                    .insert(path.clone(), (self.next_revision, work));
+            }
+        }
+    }
+
+    fn start_pending(
+        &mut self,
+        read: impl Fn(&Path) -> Option<Vec<CommandCompletionConfig>> + Clone + Send + 'static,
+    ) {
+        // Separate reads so one blocked path does not hold other catalogs
+        // or the watcher. Bound the number of threads if storage never
+        // responds.
+        while self.running < 8 {
+            let Some((path, (revision, work))) = self.pending.pop_first() else {
+                break;
+            };
+            let sender = self.sender.clone();
+            let read = read.clone();
+            match std::thread::Builder::new()
+                .name("completion-catalog".into())
+                .spawn(move || {
+                    let result = match work {
+                        CatalogWork::Resolve => {
+                            CatalogLoad::Resolved(completion_watch_paths(&path))
+                        }
+                        CatalogWork::ResolveSymlink => {
+                            if path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+                                CatalogLoad::Resolved(completion_watch_paths(&path))
+                            } else {
+                                CatalogLoad::NotSymlink
+                            }
+                        }
+                        CatalogWork::Read => CatalogLoad::Loaded(read(&path)),
+                    };
+                    let _ = sender.send((path, revision, result));
+                }) {
+                Ok(_) => self.running += 1,
+                Err(error) => warn!("failed to start completion catalog reader: {error}"),
+            }
+        }
+    }
+
+    fn collect(
+        &mut self,
+        catalogs: &mut CompletionCatalogs,
+        paths: &mut WatchPaths,
+    ) -> (bool, bool) {
+        let mut watches_updated = false;
+        let mut entries_updated = false;
+        while let Ok(result) = self.results.try_recv() {
+            let (watch, entries) = self.apply_result(result, catalogs, paths);
+            watches_updated |= watch;
+            entries_updated |= entries;
+        }
+        (watches_updated, entries_updated)
+    }
+
+    fn apply_result(
+        &mut self,
+        (path, revision, result): CatalogResult,
+        catalogs: &mut CompletionCatalogs,
+        paths: &mut WatchPaths,
+    ) -> (bool, bool) {
+        self.running -= 1;
+        if self.configured.get(&path) != Some(&revision) {
+            return (false, false);
+        }
+        match result {
+            CatalogLoad::Resolved(watched) => {
+                paths.completions.insert(path.clone(), watched);
+                self.pending.insert(path, (revision, CatalogWork::Read));
+                (true, false)
+            }
+            CatalogLoad::Loaded(entries) => {
+                catalogs.apply(path, entries);
+                (false, true)
+            }
+            CatalogLoad::NotSymlink => (false, false),
+        }
+    }
+}
+
+fn refresh_watches(
+    paths: &mut WatchPaths,
+    watcher: &mut RecommendedWatcher,
+    config_path: &Path,
+    current: &Mutex<Option<Config>>,
+) {
+    let config = current.lock().clone();
+    paths.refresh(watcher, config_path, config.as_ref());
+}
+
 fn watch_config_events(
     mut watcher: RecommendedWatcher,
     events: mpsc::Receiver<notify::Result<Event>>,
@@ -262,14 +432,40 @@ fn watch_config_events(
     let base = config_path
         .parent()
         .expect("configuration file has a parent");
-    paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+    let mut loads = CatalogLoads::new();
+    if let Some(config) = current.lock().as_ref() {
+        loads.request(
+            &config.command_editor.completion_files,
+            |_| false,
+            |_| false,
+        );
+    }
+    refresh_watches(&mut paths, &mut watcher, config_path, current);
     let mut pending_config = false;
     let mut pending_rescan = false;
     let mut pending_completion = BTreeSet::new();
+    let mut pending_completion_link = BTreeSet::new();
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
     loop {
-        let result = match deadline {
+        let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
+        if watches_updated {
+            refresh_watches(&mut paths, &mut watcher, config_path, current);
+        }
+        if entries_updated {
+            if let Some(config) = current.lock().as_mut() {
+                catalogs.update_editor(&mut config.command_editor);
+            }
+            on_change();
+        }
+        loads.start_pending(read_catalog);
+        let wait_until = if loads.running != 0 {
+            let check_results = Instant::now() + Duration::from_millis(25);
+            Some(deadline.map_or(check_results, |at| at.min(check_results)))
+        } else {
+            deadline
+        };
+        let result = match wait_until {
             Some(at) => events.recv_timeout(at.saturating_duration_since(Instant::now())),
             None => events
                 .recv()
@@ -283,19 +479,29 @@ fn watch_config_events(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if deadline.is_none_or(|at| at > Instant::now()) {
+                    continue;
+                }
                 let reload_needed = std::mem::take(&mut pending_config);
                 let from_rescan = std::mem::take(&mut pending_rescan);
                 let completions_changed = std::mem::take(&mut pending_completion);
+                let completion_links = std::mem::take(&mut pending_completion_link);
                 let changed = match reload_needed || from_rescan {
-                    true => match reload_from_with_catalogs(
-                        current,
-                        config_path,
-                        &mut catalogs,
-                        |path| from_rescan || completions_changed.contains(path),
-                        from_rescan && !reload_needed,
-                    ) {
-                        Ok(()) => {
-                            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+                    true => match load_from(config_path) {
+                        Ok(mut replacement) => {
+                            catalogs.update_editor(&mut replacement.command_editor);
+                            {
+                                let mut current = current.lock();
+                                if from_rescan
+                                    && !reload_needed
+                                    && let Some(previous) = current.as_ref()
+                                {
+                                    replacement.scrollback_lines =
+                                        replacement.scrollback_lines.max(previous.scrollback_lines);
+                                }
+                                *current = Some(replacement);
+                            }
+                            refresh_watches(&mut paths, &mut watcher, config_path, current);
                             true
                         }
                         Err(error) => {
@@ -305,20 +511,18 @@ fn watch_config_events(
                     },
                     false => false,
                 };
-                if !completions_changed.is_empty() && !changed {
-                    let config = current.lock().as_ref().cloned();
-                    if let Some(mut config) = config {
-                        catalogs.refresh(&mut config.command_editor, |path| {
-                            completions_changed.contains(path)
-                        });
-                        *current.lock() = Some(config);
-                    }
+                if let Some(config) = current.lock().as_ref() {
+                    loads.request(
+                        &config.command_editor.completion_files,
+                        |path| from_rescan || completions_changed.contains(path),
+                        |path| completion_links.contains(path),
+                    );
                 }
                 let scripts_changed = std::mem::take(&mut pending_scripts);
                 if scripts_changed && !changed {
-                    paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+                    refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
-                if scripts_changed || !completions_changed.is_empty() || changed {
+                if scripts_changed || changed {
                     on_change();
                 }
                 deadline = None;
@@ -338,7 +542,7 @@ fn watch_config_events(
                     base.display()
                 );
             }
-            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+            refresh_watches(&mut paths, &mut watcher, config_path, current);
             pending_completion.extend(paths.completions.keys().cloned());
             pending_rescan = true;
             pending_scripts = true;
@@ -420,10 +624,11 @@ fn watch_config_events(
                         .as_ref()
                         .is_some_and(|dir| dir.starts_with(path))
             });
-        let link = event
-            .paths
-            .iter()
-            .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
+        let link = (touches_config || touches_script || script_target_changed)
+            && event
+                .paths
+                .iter()
+                .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
         let mut completion_tree_changed = false;
         for (catalog, watched) in &paths.completions {
             let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
@@ -436,7 +641,8 @@ fn watch_config_events(
                             .any(|file| file != path && file.starts_with(path))
                 });
             completion_tree_changed |= touches_parent || (touches_file && path_tree_changed);
-            if (touches_file && (write_complete(event.kind, link) || removed))
+            let catalog_link = event.paths.iter().any(|path| watched.links.contains(path));
+            if (touches_file && (write_complete(event.kind, catalog_link) || removed))
                 || (touches_parent && !touches_file)
             {
                 pending_completion.insert(catalog.clone());
@@ -449,6 +655,10 @@ fn watch_config_events(
                 )
             {
                 pending_completion.remove(catalog);
+                if matches!(event.kind, EventKind::Create(_)) {
+                    pending_completion_link.insert(catalog.clone());
+                    deadline = Some(Instant::now() + DEBOUNCE);
+                }
             }
         }
         if base_changed
@@ -459,7 +669,7 @@ fn watch_config_events(
             || script_target_parent_changed
             || (path_tree_changed && (touches_script || script_target_changed))
         {
-            paths.refresh(&mut watcher, config_path, current.lock().as_ref());
+            refresh_watches(&mut paths, &mut watcher, config_path, current);
         }
         if touches_config || base_changed {
             // A newly visible directory can contain an already saved file
@@ -523,9 +733,11 @@ struct WatchPaths {
     external_dirs: BTreeSet<PathBuf>,
 }
 
+#[derive(Default)]
 struct CompletionWatchPaths {
     files: BTreeSet<PathBuf>,
     links: BTreeSet<PathBuf>,
+    directories: BTreeSet<PathBuf>,
 }
 
 fn collect_link_paths(
@@ -569,6 +781,37 @@ fn watched_file_target(path: &Path) -> Option<PathBuf> {
     })
 }
 
+fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
+    let mut links = BTreeSet::new();
+    collect_link_paths(path, &mut links);
+    let normalized = path.parent().and_then(|parent| {
+        let ancestor = parent.ancestors().find(|dir| dir.is_dir())?;
+        let suffix = path.strip_prefix(ancestor).ok()?;
+        Some(ancestor.canonicalize().ok()?.join(suffix))
+    });
+    let files: BTreeSet<_> = [Some(path.to_owned()), normalized, watched_file_target(path)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let directories =
+        watch_directories(files.iter().chain(&links).filter_map(|path| path.parent())).collect();
+    CompletionWatchPaths {
+        files,
+        links,
+        directories,
+    }
+}
+
+fn watch_directories<'a>(parents: impl Iterator<Item = &'a Path>) -> impl Iterator<Item = PathBuf> {
+    parents
+        .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
+        .filter_map(|dir| dir.canonicalize().ok())
+        .flat_map(|dir| {
+            let parent = dir.parent().map(Path::to_path_buf);
+            std::iter::once(dir).chain(parent)
+        })
+}
+
 impl WatchPaths {
     fn refresh(
         &mut self,
@@ -582,23 +825,15 @@ impl WatchPaths {
         let files = current.map_or(&[][..], |config| {
             config.command_editor.completion_files.as_slice()
         });
-        self.completions = files
-            .iter()
-            .map(|path| {
-                let mut links = BTreeSet::new();
-                collect_link_paths(path, &mut links);
-                let normalized = path.parent().and_then(|parent| {
-                    let ancestor = parent.ancestors().find(|dir| dir.is_dir())?;
-                    let suffix = path.strip_prefix(ancestor).ok()?;
-                    Some(ancestor.canonicalize().ok()?.join(suffix))
+        self.completions.retain(|path, _| files.contains(path));
+        for path in files {
+            self.completions
+                .entry(path.clone())
+                .or_insert_with(|| CompletionWatchPaths {
+                    files: BTreeSet::from([path.clone()]),
+                    ..Default::default()
                 });
-                let files = [Some(path.clone()), normalized, watched_file_target(path)]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                (path.clone(), CompletionWatchPaths { files, links })
-            })
-            .collect();
+        }
         self.scripts.clear();
         self.script_links.clear();
         let scripts_dir = config_path.with_file_name("scripts");
@@ -618,30 +853,28 @@ impl WatchPaths {
         // the original inode is gone. The config directory is already watched
         // recursively.
         let base = config_path.parent().and_then(|dir| dir.canonicalize().ok());
-        let dirs: BTreeSet<_> = self
-            .completions
-            .values()
-            .flat_map(|watched| watched.files.iter().chain(&watched.links))
-            .chain(self.config_target.iter())
-            .chain(&self.config_links)
-            .chain(&self.scripts)
-            .chain(&self.script_links)
-            .filter_map(|path| path.parent())
-            .chain(self.script_directory.as_deref())
-            .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
-            .filter_map(|dir| dir.canonicalize().ok())
-            .flat_map(|dir| {
-                let parent = dir.parent().map(Path::to_path_buf);
-                std::iter::once(dir).chain(parent)
-            })
-            .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
-            .filter(|dir| {
-                config_path
-                    .parent()
-                    .and_then(Path::parent)
-                    .is_none_or(|parent| parent != dir)
-            })
-            .collect();
+        let dirs: BTreeSet<_> = watch_directories(
+            self.config_target
+                .iter()
+                .chain(&self.config_links)
+                .chain(&self.scripts)
+                .chain(&self.script_links)
+                .filter_map(|path| path.parent())
+                .chain(self.script_directory.as_deref()),
+        )
+        .chain(
+            self.completions
+                .values()
+                .flat_map(|watched| watched.directories.iter().cloned()),
+        )
+        .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
+        .filter(|dir| {
+            config_path
+                .parent()
+                .and_then(Path::parent)
+                .is_none_or(|parent| parent != dir)
+        })
+        .collect();
         for dir in self.external_dirs.difference(&dirs) {
             let _ = watcher.unwatch(dir);
         }
@@ -666,6 +899,60 @@ impl WatchPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_catalog_read_does_not_hold_or_replace_its_successor() {
+        let path = PathBuf::from("catalog.json");
+        let mut loads = CatalogLoads::new();
+        let mut catalogs = CompletionCatalogs::default();
+        let mut watches = WatchPaths::default();
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Arc::new(Mutex::new(wait));
+        let config = |command: &str| CommandCompletionConfig {
+            command: command.into(),
+            subcommands: Vec::new(),
+        };
+        let next =
+            |loads: &CatalogLoads| loads.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        loads.request(std::slice::from_ref(&path), |_| true, |_| false);
+        loads.start_pending(|_| panic!("must register watches before reading"));
+        let resolved = next(&loads);
+        assert_eq!(
+            loads.apply_result(resolved, &mut catalogs, &mut watches),
+            (true, false)
+        );
+        loads.start_pending(move |_| {
+            wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+            Some(vec![config("old")])
+        });
+        loads.request(std::slice::from_ref(&path), |_| true, |_| false);
+        loads.start_pending(|_| panic!("must register watches before reading"));
+        let resolved = next(&loads);
+        assert_eq!(
+            loads.apply_result(resolved, &mut catalogs, &mut watches),
+            (true, false)
+        );
+        loads.start_pending(move |_| Some(vec![config("new")]));
+
+        let newer = next(&loads);
+        assert_eq!(
+            loads.apply_result(newer, &mut catalogs, &mut watches),
+            (false, true)
+        );
+        release.send(()).unwrap();
+        let older = next(&loads);
+        assert_eq!(
+            loads.apply_result(older, &mut catalogs, &mut watches),
+            (false, false)
+        );
+
+        let mut editor = crate::CommandEditorConfig {
+            completion_files: vec![path],
+            ..Default::default()
+        };
+        catalogs.update_editor(&mut editor);
+        assert_eq!(editor.command_completions[0].command, "new");
+    }
 
     #[test]
     fn native_watcher_reads_the_completed_split_save() {
@@ -772,9 +1059,8 @@ mod tests {
                 }
             };
             wait_for("initial");
-            let replacement = path.with_file_name("replacement");
-            std::os::unix::fs::symlink(&target, &replacement).unwrap();
-            std::fs::rename(&replacement, &entry).unwrap();
+            std::fs::remove_file(&entry).unwrap();
+            std::os::unix::fs::symlink(&target, &entry).unwrap();
             wait_for("linked");
             for command in ["first-save", "second-save"] {
                 let replacement = target.with_file_name("replacement");
@@ -883,7 +1169,6 @@ mod tests {
                 ),
             )
             .unwrap();
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
             let commands = || {
                 current
                     .lock()
@@ -895,7 +1180,12 @@ mod tests {
                     .map(|entry| entry.command.clone())
                     .collect::<Vec<_>>()
             };
-            assert_eq!(commands(), ["old-a", "old-b"]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while commands() != ["old-a", "old-b"] {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
 
             let mut draft = std::fs::File::create(&first).unwrap();
             draft.write_all(b"[]").unwrap();
@@ -1351,6 +1641,10 @@ mod tests {
                     .is_empty()
             );
             let mut paths = WatchPaths::default();
+            paths.completions.insert(
+                configured_path.clone(),
+                completion_watch_paths(&configured_path),
+            );
             paths.refresh(&mut watcher, &path, current.lock().as_ref());
             assert!(
                 paths
