@@ -1427,6 +1427,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_executable_script_with_a_missing_interpreter_fails_during_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("term41-pty-interpreter-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("script");
+        std::fs::write(&script, b"#!/term41-test-nonexistent-interpreter\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(vec![script.into_os_string()]),
+            None,
+            false,
+            Some(dir.clone()),
+            Arc::default(),
+            |_, _| {},
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        let Err(error) = result else {
+            panic!("spawn succeeded despite a missing interpreter");
+        };
+        assert!(error.downcast::<ChildStartedError>().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn executable_with_separator_uses_launch_directory_and_bare_name_uses_path() {
         use std::os::unix::fs::symlink;
 

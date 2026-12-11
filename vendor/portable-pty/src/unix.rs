@@ -154,48 +154,47 @@ fn tty_name(fd: RawFd) -> Option<PathBuf> {
     }
 }
 
-/// On Big Sur, Cocoa leaks various file descriptors to child processes,
-/// so we need to make a pass through the open descriptors beyond just the
-/// stdio descriptors and close them all out.
-/// This is approximately equivalent to the darwin `posix_spawnattr_setflags`
-/// option POSIX_SPAWN_CLOEXEC_DEFAULT which is used as a bit of a cheat
-/// on macOS.
-/// On Linux, gnome/mutter leak shell extension fds to wezterm too, so we
-/// also need to make an effort to clean up the mess.
-///
-/// This function enumerates the open filedescriptors in the current process
-/// and then will forcibly call close(2) on each open fd that is numbered
-/// 3 or higher, effectively closing all descriptors except for the stdio
-/// streams.
-///
-/// The implementation of this function relies on `/dev/fd` being available
-/// to provide the list of open fds.  Any errors in enumerating or closing
-/// the fds are silently ignored.
-pub fn close_random_fds() {
-    // FreeBSD, macOS and presumably other BSDish systems have /dev/fd as
-    // a directory listing the current fd numbers for the process.
-    //
-    // On Linux, /dev/fd is a symlink to /proc/self/fd
-    if let Ok(dir) = std::fs::read_dir("/dev/fd") {
-        let mut fds = vec![];
-        for entry in dir {
-            if let Some(num) = entry
-                .ok()
-                .map(|e| e.file_name())
-                .and_then(|s| s.into_string().ok())
-                .and_then(|n| n.parse::<libc::c_int>().ok())
-            {
-                if num > 2 {
-                    fds.push(num);
-                }
+fn inherited_fd_limit() -> RawFd {
+    // Include descriptors that were opened before the soft limit was lowered.
+    let highest_open = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+        .max()
+        .unwrap_or(2);
+    unsafe { libc::getdtablesize() }.max(highest_open.saturating_add(1))
+}
+
+fn mark_inherited_fds_close_on_exec(limit: RawFd) -> io::Result<()> {
+    // Rust's spawn error pipe must stay open until exec succeeds or reports
+    // an error. Mark leaked host descriptors instead of closing them here.
+    #[cfg(target_os = "linux")]
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+
+    for fd in 3..limit {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
             }
-        }
-        for fd in fds {
-            unsafe {
-                libc::close(fd);
-            }
+        } else if flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
+        {
+            return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
 }
 
 impl PtyFd {
@@ -258,6 +257,7 @@ impl PtyFd {
 
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
+        let fd_limit = inherited_fd_limit();
 
         unsafe {
             cmd.stdin(self.as_stdio()?)
@@ -278,7 +278,8 @@ impl PtyFd {
                         libc::signal(*signo, libc::SIG_DFL);
                     }
 
-                    let empty_set: libc::sigset_t = std::mem::zeroed();
+                    let mut empty_set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut empty_set);
                     libc::sigprocmask(libc::SIG_SETMASK, &empty_set, std::ptr::null_mut());
 
                     // Establish ourselves as a session leader.
@@ -301,7 +302,7 @@ impl PtyFd {
                         }
                     }
 
-                    close_random_fds();
+                    mark_inherited_fds_close_on_exec(fd_limit)?;
 
                     if let Some(mask) = configured_umask {
                         libc::umask(mask);
