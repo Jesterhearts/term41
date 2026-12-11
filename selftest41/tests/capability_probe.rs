@@ -12,7 +12,12 @@ use pty_pipe41::PtyReader;
 
 #[test]
 fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
-    for reprobe in [false, true] {
+    for (demo, reprobe) in [
+        (None, false),
+        (None, true),
+        (Some((12, b"\x1b[?1004;2004r".as_slice())), true),
+        (Some((9, b"\x1b[?1003;1006;2004r".as_slice())), true),
+    ] {
         let (completed, status) = mpsc::channel();
         let environment = [("TERM".into(), "xterm-256color".into())];
         let (_pty, mut writer, mut reader) = Pty::spawn(
@@ -32,10 +37,29 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
             },
         )
         .unwrap();
-        wait_for_probe(&mut reader);
+        let query = b"\x1b[c";
+        wait_for_output(&mut reader, query);
+        if let Some((index, restore_modes)) = demo {
+            let mut keys = vec![b'j'; index];
+            keys.extend_from_slice(b"\rq\x1b[?63;4;7c");
+            writer.write(&keys).unwrap();
+            let output = wait_for_output(&mut reader, b"\x1b[6n");
+            assert!(
+                output
+                    .windows(restore_modes.len())
+                    .any(|bytes| bytes == restore_modes)
+            );
+            writer.write(b"\x1b[1;1R").unwrap();
+            wait_for_output(&mut reader, b"Feature");
+        }
         if reprobe {
-            writer.write(b"\x1b[?63;4;7cr").unwrap();
-            wait_for_probe(&mut reader);
+            let keys = if demo.is_some() {
+                b"r".as_slice()
+            } else {
+                b"\x1b[?63;4;7cr"
+            };
+            writer.write(keys).unwrap();
+            wait_for_output(&mut reader, query);
         }
         writer.write(b"\x1b[?63;4;7cq").unwrap();
         let exit = status
@@ -46,8 +70,10 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
     }
 }
 
-fn wait_for_probe(reader: &mut PtyReader) {
-    let query = b"\x1b[c";
+fn wait_for_output(
+    reader: &mut PtyReader,
+    expected: &[u8],
+) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
     while !reader.output_ended() && Instant::now() < deadline {
@@ -55,15 +81,19 @@ fn wait_for_probe(reader: &mut PtyReader) {
         let mut bytes = [0; 1024];
         let read = reader.read(&mut bytes);
         output.extend_from_slice(&bytes[..read]);
-        if output.windows(query.len()).any(|bytes| bytes == query) {
-            return;
+        if output
+            .windows(expected.len())
+            .any(|bytes| bytes == expected)
+        {
+            return output;
         }
         if read == 0 {
             thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
         }
     }
     panic!(
-        "capability probe did not send DA1: {:?}",
-        String::from_utf8_lossy(&output)
+        "expected {:?} in PTY output: {:?}",
+        String::from_utf8_lossy(expected),
+        String::from_utf8_lossy(&output[output.len().saturating_sub(1024)..])
     );
 }

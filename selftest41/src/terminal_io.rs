@@ -226,7 +226,11 @@ impl TerminalSession {
             out.flush()?;
         }
 
-        capture_demo_input(self.terminal.backend_mut(), render_paste_focus_demo)?;
+        capture_demo_input(
+            self.terminal.backend_mut(),
+            &mut self.pending_input,
+            render_paste_focus_demo,
+        )?;
 
         restore.restore()?;
         self.resume_tui(false)
@@ -249,7 +253,11 @@ impl TerminalSession {
             out.flush()?;
         }
 
-        capture_demo_input(self.terminal.backend_mut(), render_mouse_reporting_demo)?;
+        capture_demo_input(
+            self.terminal.backend_mut(),
+            &mut self.pending_input,
+            render_mouse_reporting_demo,
+        )?;
 
         restore.restore()?;
         self.resume_tui(false)
@@ -924,34 +932,43 @@ fn reply_bytes_ignore_key_releases() {
 
 fn capture_demo_input<W: Write>(
     out: &mut W,
+    pending: &mut VecDeque<Event>,
     render: fn(&mut W, &[String]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut chunks = Vec::new();
     #[cfg(unix)]
     let mut input = DemoInput::default();
     loop {
-        #[cfg(unix)]
-        let chunk = {
-            let Some(bytes) = capture_input_bytes(Instant::now() + Duration::from_millis(250))?
-            else {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "terminal input closed",
-                ));
-            };
-            if input.has_quit_key(&bytes) {
-                return Ok(());
+        let chunk = if let Some(event) = pending.pop_front() {
+            match demo_event(event) {
+                DemoEvent::Quit => return Ok(()),
+                DemoEvent::Ignore => continue,
+                DemoEvent::Display(chunk) => chunk,
             }
-            if bytes.is_empty() {
-                continue;
+        } else {
+            #[cfg(unix)]
+            {
+                let Some(bytes) = capture_input_bytes(Instant::now() + Duration::from_millis(250))?
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "terminal input closed",
+                    ));
+                };
+                if input.has_quit_key(&bytes) {
+                    return Ok(());
+                }
+                if bytes.is_empty() {
+                    continue;
+                }
+                demo::format_bytes(&bytes)
             }
-            demo::format_bytes(&bytes)
-        };
-        #[cfg(not(unix))]
-        let chunk = match event::read()? {
-            Event::Key(key) if matches!(key.code, KeyCode::Char('q' | 'Q')) => return Ok(()),
-            Event::Resize(..) => continue,
-            event => format!("{event:?}"),
+            #[cfg(not(unix))]
+            match demo_event(event::read()?) {
+                DemoEvent::Quit => return Ok(()),
+                DemoEvent::Ignore => continue,
+                DemoEvent::Display(chunk) => chunk,
+            }
         };
         if chunks.len() == 12 {
             chunks.remove(0);
@@ -959,6 +976,21 @@ fn capture_demo_input<W: Write>(
         chunks.push(chunk);
         render(out, &chunks)?;
         out.flush()?;
+    }
+}
+
+enum DemoEvent {
+    Quit,
+    Ignore,
+    Display(String),
+}
+
+fn demo_event(event: Event) -> DemoEvent {
+    match event {
+        Event::Key(key) if key.kind == event::KeyEventKind::Release => DemoEvent::Ignore,
+        Event::Key(key) if matches!(key.code, KeyCode::Char('q' | 'Q')) => DemoEvent::Quit,
+        Event::Resize(..) => DemoEvent::Ignore,
+        event => DemoEvent::Display(format!("{event:?}")),
     }
 }
 
