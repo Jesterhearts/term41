@@ -768,7 +768,7 @@ fn handle_command_editor_input(
         return Ok(false);
     }
     let command_words = super::editor_command_words(host, tab_id, &config);
-    let (context, history_directory, bracketed_paste, prompt) = {
+    let (context, history_directory, prompt) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
             return Ok(false);
@@ -781,12 +781,7 @@ fn handle_command_editor_input(
                     history41::DirectoryKey::from_physical_path(physical),
                 )
             });
-        (
-            context,
-            directory,
-            terminal.modes.bracketed_paste,
-            view::shell_prompt_document_row(&terminal),
-        )
+        (context, directory, terminal.shell_prompt_id())
     };
     let history_cwd = context.current_dir.clone();
     let history_entries =
@@ -801,16 +796,15 @@ fn handle_command_editor_input(
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return Ok(false);
         };
-        let mut settings = command_editor_settings(
+        let settings = command_editor_settings(
             &config,
             target.hooked_shell,
-            context.filesystem_dir,
+            context,
             super::session_completion_home(target),
             command_words,
             history_entries,
             host.command.path_completions.source(tab_id),
         );
-        settings.allow_multiline_history = bracketed_paste;
         let editor_was_empty = target.command_editor.is_empty();
         let outcome = apply_input(&mut target.command_editor, input.clone(), &settings);
         match outcome {
@@ -1104,7 +1098,7 @@ fn local_paste_target(
         alternate: terminal.on_alt_screen(),
         bracketed: terminal.modes.bracketed_paste,
         phase: terminal.metadata.shell_integration_phase,
-        prompt: view::shell_prompt_document_row(terminal),
+        prompt: terminal.shell_prompt_id(),
     }
 }
 
@@ -1663,6 +1657,7 @@ fn handle_key_press(
             Some(super::LocalKeyOwner::Terminal(tab))
         });
     let modifiers = host.keyboard.modifiers;
+    let text_modifiers = native_text_modifiers(&key, &key_without_modifiers, modifiers);
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
     let bindings = keybindings(&host.render);
@@ -1727,7 +1722,11 @@ fn handle_key_press(
         route_local_input(
             host,
             local_key,
-            InputSource::Keyboard,
+            if text_modifiers == modifiers {
+                InputSource::Keyboard
+            } else {
+                InputSource::NativeOption
+            },
             text_with_all_modifiers.as_ref(),
         )
     };
@@ -1898,7 +1897,7 @@ fn handle_key_press(
         text_with_all_modifiers.as_deref(),
         location,
         physical,
-        host.keyboard.modifiers,
+        text_modifiers,
         app_cursor_keys,
         app_keypad,
         host.keyboard
@@ -2046,6 +2045,9 @@ fn forward_recorded_repeat(
     let Some(target) = host.input.endpoints.get_mut(&forwarded.tab_id) else {
         return;
     };
+    if !target.terminal.lock().modes.decarm {
+        return;
+    }
     let bytes = match &forwarded.encoding {
         ForwardedKeyEncoding::Sequence(bytes) => Some(bytes.clone()),
         ForwardedKeyEncoding::Terminal {
@@ -2086,7 +2088,7 @@ fn forward_recorded_repeat(
                     current_text,
                     *location,
                     physical,
-                    modifiers,
+                    native_text_modifiers(key, key_without_modifiers, modifiers),
                     app_cursor_keys,
                     app_keypad,
                     host.keyboard
@@ -2372,6 +2374,7 @@ pub(crate) fn sync_modifier_key_from_keyboard_event(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputSource {
     Keyboard,
+    NativeOption,
     Ime,
 }
 
@@ -2382,9 +2385,28 @@ impl InputSource {
     ) -> ModifiersState {
         match self {
             Self::Keyboard => keyboard.modifiers,
+            Self::NativeOption => keyboard.modifiers - ModifiersState::ALT,
             Self::Ime => ModifiersState::empty(),
         }
     }
+}
+
+fn native_text_modifiers(
+    key: &Key,
+    key_without_modifiers: &Key,
+    modifiers: ModifiersState,
+) -> ModifiersState {
+    if cfg!(target_os = "macos")
+        && modifiers.alt_key()
+        && !modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+        && let (Key::Character(text), Key::Character(base)) = (key, key_without_modifiers)
+        && !text.is_empty()
+        && !text.chars().any(char::is_control)
+        && text.to_lowercase() != base.to_lowercase()
+    {
+        return modifiers - ModifiersState::ALT;
+    }
+    modifiers
 }
 
 /// Returns the terminal target only when no local owner consumed the input.
@@ -2397,7 +2419,7 @@ fn route_local_input(
     use super::ModalInput;
     let modifiers = source.modifiers(&host.keyboard);
     let owner = super::modal_input_owner(host);
-    if source == InputSource::Keyboard
+    if source != InputSource::Ime
         && host.keyboard.ime_preedit_active
         && host.keyboard.ime_owner == Some(active_ime_owner(host))
         && matches!(key, Key::Character(_))
@@ -2419,10 +2441,10 @@ fn route_local_input(
     let field_key = produced_key.as_ref().unwrap_or(key);
     if let Some(owner) = owner {
         match owner {
-            ModalInput::Permission if source == InputSource::Keyboard => {
+            ModalInput::Permission if source != InputSource::Ime => {
                 handle_permission_modal_key(host, key);
             }
-            ModalInput::Confirmation if source == InputSource::Keyboard => {
+            ModalInput::Confirmation if source != InputSource::Ime => {
                 handle_history_confirmation_key(host, key);
             }
             ModalInput::WindowPicker => {
@@ -2436,7 +2458,7 @@ fn route_local_input(
             ModalInput::HistoryDeletion => {
                 handle_history_deletion_key(host, field_key, modifiers);
             }
-            ModalInput::Recording if source == InputSource::Keyboard => {
+            ModalInput::Recording if source != InputSource::Ime => {
                 handle_recording_popup_key(host, key);
             }
             _ => {}
@@ -2489,7 +2511,7 @@ fn route_local_input(
         modifiers,
         source == InputSource::Ime,
         produced_text,
-        source == InputSource::Keyboard,
+        source != InputSource::Ime,
     ) {
         Ok(handled) => (!handled).then_some(tab_id),
         Err(error) => {

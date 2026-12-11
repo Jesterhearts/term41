@@ -899,6 +899,12 @@ pub(crate) fn legacy_encode_numpad_character(
             KeyCode::Numpad7 => b"7".to_vec(),
             KeyCode::Numpad8 => b"8".to_vec(),
             KeyCode::Numpad9 => b"9".to_vec(),
+            KeyCode::NumpadDecimal | KeyCode::NumpadComma
+                if text.chars().count() == 1
+                    && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
+            {
+                text.as_bytes().to_vec()
+            }
             KeyCode::NumpadDecimal => b".".to_vec(),
             KeyCode::NumpadComma => b",".to_vec(),
             KeyCode::NumpadDivide => b"/".to_vec(),

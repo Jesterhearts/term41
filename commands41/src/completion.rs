@@ -44,6 +44,7 @@ pub(crate) struct DisplayedCompletion {
     pub(crate) buffer: String,
     pub(crate) cursor: usize,
     pub(crate) current_dir: Option<std::path::PathBuf>,
+    pub(crate) allow_multiline_history: bool,
     pub(crate) offer: Option<CompletionOffer>,
 }
 
@@ -197,10 +198,12 @@ pub(crate) fn completion_offer(
     {
         return history.map(CompletionOffer::Ranked);
     }
-    if let Some(path) = path::path_completion_offer(editor, settings) {
+    let (words, structured) = word_matches(editor, settings);
+    if let Some(path) = path::path_completion_offer(editor, settings)
+        && (words.is_none() || !structured || path.is_explicit())
+    {
         return Some(CompletionOffer::Path(path));
     }
-    let words = word_matches(editor, settings);
     if words
         .as_ref()
         .is_some_and(|matches| !matches.candidates[0].is_fuzzy())
@@ -217,6 +220,7 @@ fn take_completion_offer(
     if let Some(displayed) = editor.displayed_completion.take()
         && displayed.cursor == editor.cursor
         && displayed.buffer == editor.buffer
+        && displayed.allow_multiline_history == settings.allow_multiline_history
         && (!matches!(displayed.offer, Some(CompletionOffer::Path(_)))
             || displayed.current_dir == settings.current_dir)
     {
@@ -270,27 +274,39 @@ fn history_matches(
 fn word_matches(
     editor: &CommandEditor,
     settings: &EditorSettings,
-) -> Option<CompletionMatches> {
+) -> (Option<CompletionMatches>, bool) {
     let buffer = &editor.buffer;
     let cursor = editor.cursor;
-    let (word_start, prefix) = current_completion_word(buffer, cursor, settings.escape_character)?;
+    let Some((word_start, prefix)) =
+        current_completion_word(buffer, cursor, settings.escape_character)
+    else {
+        return (None, false);
+    };
     if prefix.is_empty() {
-        return None;
+        return (None, false);
     }
-    let candidates = if is_command_completion_word(buffer, word_start, settings.escape_character) {
+    let mut structured = false;
+    let candidates = if is_command_completion_word(
+        buffer,
+        word_start,
+        settings.escape_character,
+        settings.path_completion_syntax,
+    ) {
         command_word_completion_matches(editor, settings, prefix)
     } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
     {
+        structured = true;
         prefix_completion_candidates(prefix, &candidates)
     } else {
         prefix_completion_candidates(prefix, &settings.completion_words)
     };
-    (!candidates.is_empty()).then_some(CompletionMatches {
+    let matches = (!candidates.is_empty()).then_some(CompletionMatches {
         history: false,
         replacement_start: word_start,
         query: prefix.to_owned(),
         candidates,
-    })
+    });
+    (matches, structured)
 }
 
 fn command_history_completion_candidates(
@@ -577,7 +593,12 @@ fn structured_completion_candidates(
     buffer: &str,
     word_start: usize,
 ) -> Option<Vec<String>> {
-    let words = shell_segment_words_before(buffer, word_start, settings.escape_character);
+    let words = shell_segment_words_before(
+        buffer,
+        word_start,
+        settings.escape_character,
+        settings.path_completion_syntax,
+    );
     let command = words.first()?.as_str();
     let command = if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell {
         command.strip_prefix('^').unwrap_or(command)

@@ -17,6 +17,8 @@ use crate::screen::grid::Viewport;
 pub enum ShellHistoryFile {
     Bash(PathBuf),
     Zsh(PathBuf),
+    Fish(PathBuf),
+    Atuin(PathBuf),
     PowerShell(PathBuf),
     Disabled,
 }
@@ -24,8 +26,10 @@ pub enum ShellHistoryFile {
 impl ShellHistoryFile {
     pub fn path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Bash(path) | Self::Zsh(path) | Self::PowerShell(path) => Some(path),
-            Self::Disabled => None,
+            Self::Bash(path) | Self::Zsh(path) | Self::Fish(path) | Self::PowerShell(path) => {
+                Some(path)
+            }
+            Self::Atuin(_) | Self::Disabled => None,
         }
     }
 }
@@ -34,6 +38,7 @@ impl ShellHistoryFile {
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
+    pub(crate) prompt_id: u64,
     pending_directory: Option<(PathBuf, PathBuf)>,
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
     pending_history: Option<ShellHistoryFile>,
@@ -57,6 +62,7 @@ impl ShellPromptTrust {
     pub(crate) fn reset_prompt(&mut self) {
         *self = Self {
             token: self.token.take(),
+            prompt_id: self.prompt_id,
             ..Self::default()
         };
     }
@@ -101,6 +107,9 @@ impl ShellPromptTrust {
                         || phase == ShellIntegrationPhase::Command && self.authenticated)
                     && self.matches_token(args);
                 if self.authenticated {
+                    if phase == ShellIntegrationPhase::Prompt {
+                        self.prompt_id = self.prompt_id.wrapping_add(1);
+                    }
                     if let Some(directory) = self.pending_directory.take() {
                         self.directory = Some(directory);
                     }
@@ -180,6 +189,8 @@ fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
         b"disabled" if path.is_empty() => Some(ShellHistoryFile::Disabled),
         b"bash" => local_file_path(path).map(ShellHistoryFile::Bash),
         b"zsh" => local_file_path(path).map(ShellHistoryFile::Zsh),
+        b"fish" => local_file_path(path).map(ShellHistoryFile::Fish),
+        b"atuin" => local_file_path(path).map(ShellHistoryFile::Atuin),
         // Older PowerShell hooks report the URI without a format field.
         _ => local_file_path(value).map(ShellHistoryFile::PowerShell),
     }

@@ -41,6 +41,7 @@ pub(crate) struct InputContextState {
     on_alt_screen: bool,
     app_cursor_keys: bool,
     app_keypad: bool,
+    bracketed_paste: bool,
     mouse_tracking: MouseTracking,
     shell_integration_phase: ShellIntegrationPhase,
 }
@@ -125,6 +126,7 @@ pub(crate) fn input_context_state(terminal: &Terminal) -> InputContextState {
         on_alt_screen: terminal.on_alt_screen,
         app_cursor_keys: terminal.active.app_cursor_keys,
         app_keypad: terminal.active.app_keypad,
+        bracketed_paste: terminal.modes.bracketed_paste,
         mouse_tracking: terminal.modes.mouse_tracking,
         shell_integration_phase: terminal.metadata.shell_integration_phase,
     }

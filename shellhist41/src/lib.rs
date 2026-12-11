@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::env;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -17,6 +18,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -25,6 +27,38 @@ const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
+static BASH_HISTORY_PREFIXES: Mutex<VecDeque<(PathBuf, HistoryFileStamp, bool)>> =
+    Mutex::new(VecDeque::new());
+
+#[derive(PartialEq, Eq)]
+struct HistoryFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+
+impl HistoryFileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(not(unix))]
+            created: metadata.created().ok()?,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellHistorySource {
@@ -236,10 +270,22 @@ pub fn load_reported_shell_history(
     options: &ShellHistoryOptions,
     file: Option<(&Path, ShellHistorySource)>,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    if let Some((program, ShellHistorySource::Atuin)) = file {
+        if !options.prefer_atuin {
+            return Ok(Vec::new());
+        }
+        if !program.is_absolute() || program.file_stem() != Some(OsStr::new("atuin")) {
+            return Err(ShellHistoryError::UnsupportedShell(None));
+        }
+        return load_atuin_history(context, program, options);
+    }
     if let Some(Ok(entries)) = active_atuin_history(context, options) {
         return Ok(entries);
     }
     match file {
+        Some((path, ShellHistorySource::Fish)) => {
+            load_reported_fish_history(context, path, options)
+        }
         Some((path, source)) => load_history_file(path, source, options.max_entries),
         None => Ok(Vec::new()),
     }
@@ -375,7 +421,12 @@ fn read_history_tail(
                 let tail = &bytes[first_complete..];
                 if let Some(offset) = bash_timestamp_offset(tail) {
                     first_complete += offset;
-                } else if bash_prefix_has_timestamp(&mut file, read_from + first_complete as u64)? {
+                } else if cached_bash_prefix(
+                    path,
+                    &metadata,
+                    &mut file,
+                    read_from + first_complete as u64,
+                )? {
                     first_complete = bytes.len();
                 }
             }
@@ -387,6 +438,31 @@ fn read_history_tail(
         path: path.to_owned(),
         error,
     })
+}
+
+fn cached_bash_prefix(
+    path: &Path,
+    metadata: &fs::Metadata,
+    file: &mut fs::File,
+    end: u64,
+) -> io::Result<bool> {
+    let Some(stamp) = HistoryFileStamp::from_metadata(metadata) else {
+        return bash_prefix_has_timestamp(file, end);
+    };
+    if let Some((_, _, has_timestamp)) = BASH_HISTORY_PREFIXES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(seen_path, seen_stamp, _)| seen_path == path && *seen_stamp == stamp)
+    {
+        return Ok(*has_timestamp);
+    }
+    let has_timestamp = bash_prefix_has_timestamp(file, end)?;
+    let mut cache = BASH_HISTORY_PREFIXES.lock().unwrap();
+    cache.retain(|(seen_path, _, _)| seen_path != path);
+    cache.push_front((path.to_owned(), stamp, has_timestamp));
+    cache.truncate(16);
+    Ok(has_timestamp)
 }
 
 fn bash_prefix_has_timestamp(
@@ -510,6 +586,43 @@ fn load_fish_history(
         parse_null_or_line_separated_history(&output.stdout),
         options.max_entries,
     ))
+}
+
+fn load_reported_fish_history(
+    context: ShellHistoryContext<'_>,
+    history: &Path,
+    options: &ShellHistoryOptions,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    let session = history
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_suffix("_history"))
+        .filter(|name| !name.is_empty())
+        .ok_or(ShellHistoryError::HistoryFileMissing)?;
+    let data_home = history
+        .parent()
+        .filter(|dir| dir.file_name() == Some(OsStr::new("fish")))
+        .and_then(Path::parent)
+        .ok_or(ShellHistoryError::HistoryFileMissing)?;
+    let shell = context
+        .shell()
+        .filter(|shell| detect_shell_provider(Some(shell)) == Some(ShellHistorySource::Fish))
+        .or_else(|| context.find_on_path("fish").map(PathBuf::into_os_string))
+        .ok_or(ShellHistoryError::UnsupportedShell(None))?;
+    let mut environment = context
+        .environment
+        .map_or_else(|| env::vars_os().collect(), <[_]>::to_vec);
+    environment.retain(|(key, _)| key != "XDG_DATA_HOME" && key != "fish_history");
+    environment.push(("XDG_DATA_HOME".into(), data_home.as_os_str().to_owned()));
+    environment.push(("fish_history".into(), session.into()));
+    load_fish_history(
+        ShellHistoryContext {
+            environment: Some(&environment),
+            ..context
+        },
+        shell,
+        options,
+    )
 }
 
 fn load_powershell_history(

@@ -272,7 +272,7 @@ pub(crate) fn command_editor_settings_for_mouse(
         command_editor_settings(
             &config,
             shell,
-            context.filesystem_dir,
+            context,
             home,
             command_words,
             history_entries,

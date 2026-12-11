@@ -80,6 +80,16 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_emit_history() {
+    if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
+      local __term41_atuin
+      if __term41_atuin=$(type -P atuin); then
+        if [[ $__term41_atuin != /* ]]; then
+          __term41_atuin="$1/$__term41_atuin"
+        fi
+        printf '\033]133;H;atuin;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_atuin")"
+        return
+      fi
+    fi
     local __term41_history=${HISTFILE:-}
     if [[ ! -o history || -z $__term41_history || ${HISTSIZE:-} == 0 || ${HISTFILESIZE:-} == 0 ]]; then
       printf '\033]133;H;disabled\007'
@@ -255,6 +265,16 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   }
 
   __term41_emit_history() {
+    if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
+      local __term41_atuin
+      if __term41_atuin=$(whence -p atuin); then
+        if [[ $__term41_atuin != /* ]]; then
+          __term41_atuin="$1/$__term41_atuin"
+        fi
+        printf '\e]133;H;atuin;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_atuin")"
+        return
+      fi
+    fi
     local __term41_history=${HISTFILE:-}
     if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ]]; then
       printf '\e]133;H;disabled\a'
@@ -326,11 +346,6 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         end
 
         set -l __term41_encoded
-        if string match -q '/*' -- "$__term41_path"
-            set __term41_encoded /
-            set __term41_path (string sub -s 2 -- "$__term41_path")
-        end
-
         set -l __term41_parts (string split / -- "$__term41_path")
         for __term41_i in (seq (count $__term41_parts))
             if test $__term41_i -gt 1
@@ -350,9 +365,34 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         if test -x /bin/pwd
             set __term41_pwd /bin/pwd
         end
-        set -l __term41_physical (command $__term41_pwd -P | string collect)
+        set -l __term41_physical (command $__term41_pwd -P | string collect -N)
+        set __term41_physical (string split -r -m 1 -f 1 \n -- "$__term41_physical")
         if test -n "$__term41_physical"
             printf '\e]133;P;file://localhost%s\a' (__term41_percent_encode_path "$__term41_physical")
+            __term41_emit_history "$__term41_physical"
+        end
+    end
+
+    function __term41_emit_history
+        if test -n "$ATUIN_SESSION$ATUIN_HISTORY_ID"
+            set -l __term41_atuin (command -s atuin)
+            if test -n "$__term41_atuin"
+                if not string match -q '/*' -- "$__term41_atuin"
+                    set __term41_atuin "$argv[1]/$__term41_atuin"
+                end
+                printf '\e]133;H;atuin;file://localhost%s\a' (__term41_percent_encode_path "$__term41_atuin")
+                return
+            end
+        end
+        set -l __term41_history fish
+        if set -q fish_history
+            set __term41_history "$fish_history"
+        end
+        if test -z "$__term41_history"
+            printf '\e]133;H;disabled\a'
+        else if test -n "$__fish_user_data_dir"
+            set -l __term41_path "$__fish_user_data_dir/"$__term41_history"_history"
+            printf '\e]133;H;fish;file://localhost%s\a' (__term41_percent_encode_path "$__term41_path")
         end
     end
 

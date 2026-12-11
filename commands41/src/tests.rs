@@ -159,6 +159,10 @@ fn history_completion_filters_unpasteable_entries_before_ranking() {
         editor.view(&settings).completion.as_deref(),
         Some("unsafe\nnext line")
     );
+    let _ = editor.displayed_view(&settings);
+    settings.allow_multiline_history = false;
+    apply_input(&mut editor, EditorInput::MoveRight, &settings);
+    assert_eq!(editor.view(&settings).text, "echo safe");
 }
 
 #[test]
@@ -695,7 +699,9 @@ fn vim_line_start_and_end_motions_target_current_line_edges() {
     assert_eq!(vim_text(&mut editor, "^"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, "one\n  ".len());
     assert_eq!(vim_text(&mut editor, "$"), EditOutcome::Updated);
-    assert_eq!(editor.view(&settings).cursor, "one\n  two three".len());
+    assert_eq!(editor.view(&settings).cursor, "one\n  two thre".len());
+    assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+    assert_eq!(editor.view(&settings).text, "one\n  two thre");
 }
 
 #[test]
@@ -712,7 +718,7 @@ fn vim_paragraph_and_document_motions_move_by_blank_lines_and_edges() {
     assert_eq!(vim_text(&mut editor, "}"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, "one\n\n".len());
     assert_eq!(vim_text(&mut editor, "G"), EditOutcome::Updated);
-    assert_eq!(editor.view(&settings).cursor, "one\n\nthree\nfour".len());
+    assert_eq!(editor.view(&settings).cursor, "one\n\nthree\nfou".len());
     assert_eq!(vim_text(&mut editor, "{"), EditOutcome::Updated);
     assert_eq!(editor.view(&settings).cursor, "one\n\n".len());
     assert_eq!(vim_text(&mut editor, "g"), EditOutcome::Updated);
@@ -1865,6 +1871,65 @@ fn structured_command_completion_completes_subcommand() {
 
     assert_eq!(editor.view(&settings).completion.as_deref(), Some("uild"));
     assert_eq!(editor.view(&settings).candidates, ["build", "bench"]);
+}
+
+#[test]
+fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
+    let mut settings = command_settings(&["cargo"]);
+    settings.command_completions = vec![CommandCompletion {
+        command: "cargo".into(),
+        subcommands: vec![SubcommandCompletion {
+            name: "build".into(),
+            arguments: Vec::new(),
+        }],
+    }];
+    for (text, expected) in [
+        ("RUST_LOG=info car", Some("go")),
+        ("RUST_LOG='debug and info' cargo bu", Some("ild")),
+        ("'RUST_LOG=info' cargo bu", None),
+        ("cargo 'RUST_LOG=info' bu", None),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
+        assert_eq!(
+            editor.view(&settings).completion.as_deref(),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn completed_path_scan_keeps_subcommands_and_explicit_paths_available() {
+    let root = unique_test_dir("structured-path-scan");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("build.rs"), "").unwrap();
+    let mut settings = path_settings(root.clone());
+    settings.command_completions = vec![CommandCompletion {
+        command: "cargo".into(),
+        subcommands: vec![SubcommandCompletion {
+            name: "build".into(),
+            arguments: Vec::new(),
+        }],
+    }];
+    for (input, expected) in [
+        ("cargo bu", "cargo build"),
+        ("cargo ./bu", "cargo ./build.rs"),
+    ] {
+        let mut editor = CommandEditor::new();
+        settings.path_completion = PathCompletionSource::Background(None);
+        apply_input(&mut editor, EditorInput::Insert(input.into()), &settings);
+        let request = editor.path_completion_request(&settings).unwrap();
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            (input == "cargo bu").then_some("ild")
+        );
+        settings.path_completion = PathCompletionSource::Background(Some(request.scan().into()));
+        let _ = editor.displayed_view(&settings);
+        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+        assert_eq!(editor.view(&settings).text, expected);
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

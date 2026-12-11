@@ -258,7 +258,7 @@ pub(crate) fn command_editor_view_for_tab(
     let settings = command_editor_settings(
         &config,
         target.hooked_shell,
-        context.filesystem_dir,
+        context,
         session_completion_home(target),
         command_words,
         history_entries,
@@ -309,7 +309,7 @@ pub(crate) fn editor_command_words(
 pub(crate) fn command_editor_settings(
     config: &CommandEditorConfig,
     shell: Option<hooks41::Shell>,
-    current_dir: Option<PathBuf>,
+    context: super::CommandEditorContext,
     home_dir: Option<PathBuf>,
     catalog: crate::command_catalog::CommandCatalog,
     history_entries: Vec<HistoryEntry>,
@@ -321,10 +321,10 @@ pub(crate) fn command_editor_settings(
         command_paths: catalog.paths(),
         command_completions: command_completion_settings(config),
         history_entries,
-        current_dir,
+        current_dir: context.filesystem_dir,
         home_dir,
         max_history: config.max_history,
-        allow_multiline_history: true,
+        allow_multiline_history: context.bracketed_paste,
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: path_completion_syntax(shell),
         path_completion,
@@ -716,7 +716,10 @@ mod tests {
             command_editor_settings(
                 &config,
                 None,
-                Some(cwd),
+                super::super::CommandEditorContext {
+                    filesystem_dir: Some(cwd),
+                    ..Default::default()
+                },
                 None,
                 Default::default(),
                 Vec::new(),

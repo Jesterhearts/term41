@@ -98,8 +98,8 @@ pub struct TerminalModes {
     /// LNM (ANSI mode 20) - Line Feed/New Line mode. When `true`, LF, VT,
     /// and FF perform an implicit CR before the line feed. Default is off.
     pub newline_mode: bool,
-    /// DECARM (`?8`) - auto-repeat. Always on at the OS level; tracked
-    /// here only so DECRQM can report it. Default is `true`.
+    /// DECARM (`?8`) - whether to forward repeated key presses. Default is
+    /// `true`.
     pub decarm: bool,
     /// DECLRMM (`?69`) - when `true`, left/right margins (set by DECSLRM)
     /// are active and constrain cursor movement, scrolling, and

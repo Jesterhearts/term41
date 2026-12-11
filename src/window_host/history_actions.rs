@@ -427,6 +427,18 @@ fn shell_history_entries(
                         &options,
                         Some((path, ShellHistorySource::Zsh)),
                     ),
+                    Some(ShellHistoryFile::Fish(path)) => shellhist41::load_reported_shell_history(
+                        context,
+                        &options,
+                        Some((path, ShellHistorySource::Fish)),
+                    ),
+                    Some(ShellHistoryFile::Atuin(path)) => {
+                        shellhist41::load_reported_shell_history(
+                            context,
+                            &options,
+                            Some((path, ShellHistorySource::Atuin)),
+                        )
+                    }
                     Some(ShellHistoryFile::Disabled) => {
                         shellhist41::load_reported_shell_history(context, &options, None)
                     }

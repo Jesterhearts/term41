@@ -103,11 +103,16 @@ pub(crate) struct PathCompletionCycle {
     pub(crate) cursor: usize,
     pub(crate) current_dir: PathBuf,
     word: String,
+    explicit: bool,
     pub(crate) candidates: Vec<PathCompletionCandidate>,
     pub(crate) index: usize,
 }
 
 impl PathCompletionCycle {
+    pub(super) fn is_explicit(&self) -> bool {
+        self.explicit
+    }
+
     pub(super) fn current_suffix(&self) -> Option<&str> {
         let candidate = self.candidates.get(self.index)?;
         Some(&candidate.completed_word[self.word.len()..])
@@ -155,6 +160,7 @@ pub(super) fn path_completion_offer(
         base: editor.buffer.clone(),
         cursor: editor.cursor,
         current_dir: request.current_dir,
+        explicit: request.quote.is_some() || is_explicit_path(&word),
         word,
         candidates,
         index: 0,
@@ -175,6 +181,7 @@ pub(crate) fn editor_path_completion_request(
             &word.decoded,
             word.quote,
             word.escape_character,
+            word.syntax,
         )
     {
         return None;
@@ -303,10 +310,11 @@ fn path_completion_allowed(
     word: &str,
     quote: Option<char>,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> bool {
     quote.is_some()
         || is_explicit_path(word)
-        || !is_command_completion_word(buffer, word_start, escape_character)
+        || !is_command_completion_word(buffer, word_start, escape_character, syntax)
 }
 
 fn is_explicit_path(word: &str) -> bool {

@@ -339,7 +339,9 @@ fn move_vim_cursor(
     let Some(mut target) = target else {
         return EditOutcome::Ignored;
     };
-    if editor.vim_mode == VimMode::Normal && editor.buffer.as_bytes().get(target) == Some(&b'\n') {
+    if editor.vim_mode == VimMode::Normal
+        && (target == editor.buffer.len() || editor.buffer.as_bytes().get(target) == Some(&b'\n'))
+    {
         target = normal_line_position(&editor.buffer, target);
     }
     if target == editor.cursor {

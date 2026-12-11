@@ -326,6 +326,12 @@ impl Terminal {
             && self.metadata.shell_integration_phase == crate::ShellIntegrationPhase::Command
     }
 
+    /// Identify the current authenticated prompt independently of its grid row.
+    pub fn shell_prompt_id(&self) -> Option<u64> {
+        self.trusted_shell_prompt()
+            .then_some(self.shell_prompt_trust.prompt_id)
+    }
+
     /// The local file URI reported at an authenticated shell prompt.
     pub fn local_reported_directory(&self) -> Option<&std::path::Path> {
         (self.trusted_shell_prompt() && self.metadata.current_directory_is_local_uri)

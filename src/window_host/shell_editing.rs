@@ -44,7 +44,7 @@ fn prepare_shell_input(
     editor: &mut commands41::CommandEditor,
     editing: &mut ShellEditing,
 ) {
-    let prompt = terminal41::view::shell_prompt_document_row(terminal);
+    let prompt = terminal.shell_prompt_id();
     if terminal.on_alt_screen()
         || matches!(
             terminal.metadata.shell_integration_phase,
@@ -83,7 +83,7 @@ pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
 }
 
 pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {
-    let prompt = terminal41::view::shell_prompt_document_row(&target.terminal.lock());
+    let prompt = target.terminal.lock().shell_prompt_id();
     suspend_shell_editing_at(target, prompt);
 }
 
@@ -225,6 +225,26 @@ mod tests {
     }
 
     #[test]
+    fn fresh_authenticated_prompt_reacquires_editing_on_the_same_row() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let old_row = terminal41::view::shell_prompt_document_row(&term);
+        let mut editor = CommandEditor::new();
+        let mut editing = ShellEditing::default();
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        assert!(!editing.suspended);
+        editing.suspended = true;
+        term.process(b"\x1b]133;B;term41=test-token\x07");
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        assert!(editing.suspended);
+        term.process(b"\r\x1b[2K\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        assert_eq!(terminal41::view::shell_prompt_document_row(&term), old_row);
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        assert!(!editing.suspended);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn suspending_the_submitted_prompt_does_not_suspend_a_new_prompt() {
         let mut term = TestTerm::new_80x24();
@@ -235,15 +255,12 @@ mod tests {
             super::super::tests::test_pty(tab, term.inner, "exec cat");
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));
-        let submitted = terminal41::view::shell_prompt_document_row(&endpoint.terminal.lock());
+        let submitted = endpoint.terminal.lock().shell_prompt_id();
         terminal41::TerminalProcessor::new().process_bytes(
             &mut endpoint.terminal.lock(),
             b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07",
         );
-        assert_ne!(
-            terminal41::view::shell_prompt_document_row(&endpoint.terminal.lock()),
-            submitted
-        );
+        assert_ne!(endpoint.terminal.lock().shell_prompt_id(), submitted);
         suspend_shell_editing_at(&mut endpoint, submitted);
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));

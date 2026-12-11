@@ -271,6 +271,7 @@ impl CommandEditor {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
             current_dir: settings.current_dir.clone(),
+            allow_multiline_history: settings.allow_multiline_history,
             offer,
         });
         view

@@ -102,6 +102,7 @@ pub(crate) fn shell_segment_words_before(
     buffer: &str,
     word_start: usize,
     escape_character: char,
+    syntax: crate::PathCompletionSyntax,
 ) -> Vec<String> {
     let Some(prefix) = buffer.get(..word_start) else {
         return Vec::new();
@@ -111,8 +112,11 @@ pub(crate) fn shell_segment_words_before(
     let mut quote = None;
     let mut escaped = false;
 
-    let mut chars = prefix.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let skip_assignments =
+        escape_character == '\\' && syntax == crate::PathCompletionSyntax::ShellEscapes;
+    let mut raw_start = 0;
+    let mut chars = prefix.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
         if escaped {
             if ch != '\n' {
                 word.push(ch);
@@ -127,7 +131,7 @@ pub(crate) fn shell_segment_words_before(
                     && powershell_single_quote(ch)
                     && chars
                         .peek()
-                        .is_some_and(|&next| powershell_single_quote(next))
+                        .is_some_and(|&(_, next)| powershell_single_quote(next))
                 {
                     chars.next();
                     word.push(ch);
@@ -153,30 +157,63 @@ pub(crate) fn shell_segment_words_before(
                 } else if ch == '\'' || ch == '"' {
                     quote = Some(ch);
                 } else if ch == '\n' || is_command_separator_char(ch) {
-                    push_shell_word(&mut words, &mut word);
+                    word.clear();
                     words.clear();
+                    raw_start = offset + ch.len_utf8();
                 } else if shell_whitespace(ch, escape_character) {
-                    push_shell_word(&mut words, &mut word);
+                    push_shell_word(
+                        &mut words,
+                        &mut word,
+                        &prefix[raw_start..offset],
+                        skip_assignments,
+                    );
+                    raw_start = offset + ch.len_utf8();
                 } else if is_operator_char(ch) {
-                    push_shell_word(&mut words, &mut word);
+                    push_shell_word(
+                        &mut words,
+                        &mut word,
+                        &prefix[raw_start..offset],
+                        skip_assignments,
+                    );
                     words.push(ch.to_string());
+                    raw_start = offset + ch.len_utf8();
                 } else {
                     word.push(ch);
                 }
             }
         }
     }
-    push_shell_word(&mut words, &mut word);
+    push_shell_word(
+        &mut words,
+        &mut word,
+        &prefix[raw_start..],
+        skip_assignments,
+    );
     words
 }
 
 fn push_shell_word(
     words: &mut Vec<String>,
     word: &mut String,
+    raw_word: &str,
+    skip_assignments: bool,
 ) {
-    if !word.is_empty() {
+    if skip_assignments && words.is_empty() && is_shell_assignment(raw_word) {
+        word.clear();
+    } else if !word.is_empty() || raw_word.starts_with(['\'', '"']) {
         words.push(std::mem::take(word));
     }
+}
+
+fn is_shell_assignment(raw_word: &str) -> bool {
+    let Some((name, _)) = raw_word.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn shell_whitespace(
@@ -198,9 +235,10 @@ pub(crate) fn is_command_completion_word(
     buffer: &str,
     word_start: usize,
     escape_character: char,
+    syntax: crate::PathCompletionSyntax,
 ) -> bool {
     buffer.is_char_boundary(word_start)
-        && shell_segment_words_before(buffer, word_start, escape_character).is_empty()
+        && shell_segment_words_before(buffer, word_start, escape_character, syntax).is_empty()
 }
 
 #[cfg(test)]
@@ -215,7 +253,12 @@ mod tests {
             ("echo first \\\n", false),
         ] {
             assert_eq!(
-                is_command_completion_word(prefix, prefix.len(), '\\'),
+                is_command_completion_word(
+                    prefix,
+                    prefix.len(),
+                    '\\',
+                    crate::PathCompletionSyntax::ShellEscapes
+                ),
                 expected
             );
         }
