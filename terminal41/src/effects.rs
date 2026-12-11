@@ -80,13 +80,17 @@ impl TerminalEffects {
             push_permission(&mut self.clipboard_requests, request);
         }
         for request in other.kitty_file_requests {
-            if self.kitty_file_requests.len() < MAX_PERMISSION_REQUESTS
-                && !self
-                    .kitty_file_requests
-                    .iter()
-                    .any(|pending| pending.coalesces_with(&request))
+            if self
+                .kitty_file_requests
+                .iter()
+                .any(|pending| pending.coalesces_with(&request))
             {
+                continue;
+            }
+            if self.kitty_file_requests.len() < MAX_PERMISSION_REQUESTS {
                 self.kitty_file_requests.push(request);
+            } else {
+                crate::graphics::deny_kitty_file_request(request, &mut self.host_bytes);
             }
         }
         let available = MAX_PERMISSION_REQUESTS.saturating_sub(self.iterm_downloads.len());

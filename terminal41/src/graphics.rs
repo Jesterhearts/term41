@@ -77,7 +77,9 @@ pub(crate) fn handle_kitty_graphics(
         }
     };
 
-    if command_has_conflicting_ids(&cmd) {
+    if command_has_conflicting_ids(&cmd)
+        || (matches!(cmd.action, b'q' | b't' | b'T' | b'f') && !matches!(cmd.compression, 0 | b'z'))
+    {
         send_kitty_response(
             &cmd,
             response_image_id(&cmd),
@@ -325,7 +327,7 @@ impl KittyFileRequest {
 
     pub fn permission_feature(&self) -> String {
         let action = if self.delete {
-            "Read then delete image file"
+            "Read temporary image file"
         } else {
             "Read image file"
         };
@@ -2456,6 +2458,45 @@ mod tests {
                 [0, 0, 0, 255]
             );
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn kitty_rejects_unknown_compression_for_queries_roots_and_frames() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=47;AAAA/w==\x1b\\");
+        term.take_pending_output();
+        for action in ['q', 't', 'f'] {
+            term.process(
+                format!("\x1b_Ga={action},f=32,s=1,v=1,i=47,o=x;/wAA/w==\x1b\\").as_bytes(),
+            );
+            assert!(term.take_pending_output().ends_with(b";EINVAL\x1b\\"));
+            let image = term.kitty_images().get(47).unwrap();
+            assert_eq!(image.frames.len(), 1);
+            assert_eq!(image.frames[0].pixels, [0, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn merging_kitty_file_requests_replies_to_distinct_overflow() {
+        let path = write_temp_payload("merge-approvals", &[1, 2, 3, 4]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        let mut combined = crate::TerminalEffects::default();
+        for ids in [1..=3, 4..=6] {
+            for id in ids {
+                term.process(
+                    format!("\x1b_Ga=q,t=f,f=32,s=1,v=1,i={id};{encoded}\x1b\\").as_bytes(),
+                );
+            }
+            assert_eq!(term.effects.kitty_file_requests.len(), 3);
+            combined.extend(std::mem::take(&mut term.effects));
+        }
+        assert_eq!(combined.kitty_file_requests.len(), 4);
+        assert_eq!(
+            combined.host_bytes,
+            b"\x1b_Gi=5;EPERM\x1b\\\x1b_Gi=6;EPERM\x1b\\"
+        );
         std::fs::remove_file(path).unwrap();
     }
 

@@ -353,6 +353,7 @@ pub(crate) fn spawn_session(
                         .then(|| worker_foreground.process_group())
                         .flatten();
                     pending.extend(requests, process_group);
+                    effects.host_bytes.append(&mut pending.files.host_bytes);
                     drop(pending);
                     if notify {
                         events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
