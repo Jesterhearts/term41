@@ -1008,6 +1008,7 @@ pub(crate) fn test_pty_with_wakeup(
         snapshot_output: Arc::new(snapshot_output.into()),
         terminal: Arc::new(terminal.into()),
         terminal_thread: thread,
+        terminal_worker: Default::default(),
         writer,
         foreground: pty.foreground(),
         recorder: crate::output_recording::RecorderControl::new(),

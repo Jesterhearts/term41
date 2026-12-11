@@ -3,9 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use pty_pipe41::MAX_READ_CHUNK;
+use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
 
 use crate::SYNCHRONIZED_UPDATE_TIMEOUT;
@@ -18,6 +20,32 @@ use crate::processing::BatchBudget;
 use crate::processing::TerminalAccess;
 use crate::processing::drain_host_reports;
 use crate::publish_terminal_snapshot;
+use crate::thread::OutputPrefixRequest;
+
+struct OutputPrefix {
+    request: OutputPrefixRequest,
+    remaining: usize,
+}
+
+fn finish_output_prefix(
+    prefix: &mut Option<OutputPrefix>,
+    end: Option<PtyOutputEnd>,
+) {
+    let Some(active) = prefix.as_ref() else {
+        return;
+    };
+    let result = match (active.remaining, end) {
+        (_, Some(PtyOutputEnd::ReadFailed)) => Err(PtyOutputEnd::ReadFailed),
+        (_, Some(PtyOutputEnd::DrainTimeout)) => Err(PtyOutputEnd::DrainTimeout),
+        (0, _) => Ok(()),
+        (_, Some(PtyOutputEnd::Eof)) => Err(PtyOutputEnd::DrainTimeout),
+        _ if Instant::now() >= active.request.deadline => Err(PtyOutputEnd::DrainTimeout),
+        _ => return,
+    };
+    if let Some(active) = prefix.take() {
+        (active.request.finish)(result);
+    }
+}
 
 pub(crate) const TERMINAL_BATCH_TIME_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(4);
@@ -30,6 +58,7 @@ pub(crate) fn run_terminal_thread(
     snapshot_ready: &(dyn Fn() + Send + Sync),
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
+    output_prefix: &Mutex<Option<OutputPrefixRequest>>,
     output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
 ) {
     let consumer_started = std::time::Instant::now();
@@ -39,9 +68,23 @@ pub(crate) fn run_terminal_thread(
     let mut read = 0;
     let mut offset = 0;
     let mut drain_requested = false;
+    let mut prefix = None;
 
     while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
+        if prefix.is_none()
+            && let Some(request) = output_prefix.lock().take()
+        {
+            prefix = Some(OutputPrefix {
+                request,
+                remaining: pty_reader.buffered_output_len(),
+            });
+        }
+        let end = prefix
+            .as_ref()
+            .filter(|prefix| prefix.remaining == 0)
+            .and_then(|_| pty_reader.output_end());
+        finish_output_prefix(&mut prefix, end);
         let mut hit_budget = false;
         let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
@@ -55,7 +98,10 @@ pub(crate) fn run_terminal_thread(
                     last_output = std::time::Instant::now();
                 }
                 let end = pty_reader.output_end();
-                read = pty_reader.read(&mut buf);
+                let read_limit = prefix
+                    .as_ref()
+                    .map_or(buf.len(), |prefix| prefix.remaining.min(buf.len()));
+                read = pty_reader.read(&mut buf[..read_limit]);
                 offset = 0;
                 if output_drained.is_some() && !drain_requested && end.is_none() {
                     let idle_deadline = (read == 0)
@@ -75,11 +121,20 @@ pub(crate) fn run_terminal_thread(
                     }
                 }
                 if read == 0 {
+                    finish_output_prefix(&mut prefix, end);
                     drained = end;
                     break;
                 }
                 trace!("Read {read} bytes from PTY");
                 tee_read(&buf[..read]);
+                if let Some(prefix) = &mut prefix {
+                    prefix.remaining -= read;
+                }
+                let end = prefix
+                    .as_ref()
+                    .filter(|prefix| prefix.remaining == 0)
+                    .and(end);
+                finish_output_prefix(&mut prefix, end);
             }
 
             let (consumed, effects) = {
@@ -163,7 +218,13 @@ pub(crate) fn run_terminal_thread(
                 ]
             })
             .flatten();
-        if let Some(deadline) = wake_deadline.into_iter().chain(drain_deadlines).min() {
+        let prefix_deadline = prefix.as_ref().map(|prefix| prefix.request.deadline);
+        if let Some(deadline) = wake_deadline
+            .into_iter()
+            .chain(drain_deadlines)
+            .chain(prefix_deadline)
+            .min()
+        {
             std::thread::park_timeout(
                 deadline.saturating_duration_since(std::time::Instant::now()),
             );

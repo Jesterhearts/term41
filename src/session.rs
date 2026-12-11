@@ -402,6 +402,7 @@ pub(crate) fn spawn_session(
             snapshot_output: snapshot_output.clone(),
             terminal: terminal.clone(),
             terminal_thread: terminal_thread_handle,
+            terminal_worker: Arc::downgrade(&terminal_thread),
             writer,
             foreground,
             recorder,

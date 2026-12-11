@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::Thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use pty_pipe41::PtyOutputEnd;
@@ -23,8 +25,14 @@ pub struct TerminalThread {
     starting: AtomicBool,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    output_prefix: Arc<Mutex<Option<OutputPrefixRequest>>>,
     /// Thread handle populated by the terminal thread after it starts.
     pub thread_handle: Arc<OnceLock<Thread>>,
+}
+
+pub(crate) struct OutputPrefixRequest {
+    pub(crate) deadline: Instant,
+    pub(crate) finish: Box<dyn FnOnce(Result<(), PtyOutputEnd>) + Send>,
 }
 
 /// How the terminal worker stopped delivering PTY output.
@@ -53,12 +61,29 @@ impl TerminalThread {
             starting: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
+            output_prefix: Arc::default(),
             thread_handle: Arc::new(OnceLock::new()),
         }
     }
 
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    /// Deliver the PTY prefix buffered when the worker handles this request,
+    /// then invoke the callback before delivering any later bytes.
+    pub fn drain_output_prefix(
+        &self,
+        timeout: Duration,
+        finish: impl FnOnce(Result<(), PtyOutputEnd>) + Send + 'static,
+    ) {
+        self.output_prefix.lock().replace(OutputPrefixRequest {
+            deadline: Instant::now() + timeout,
+            finish: Box::new(finish),
+        });
+        if let Some(thread) = self.thread_handle.get() {
+            thread.unpark();
+        }
     }
 
     /// Spawn the terminal thread. `thread_handle` must be the same `OnceLock`
@@ -163,6 +188,7 @@ impl TerminalThread {
         let stop = self.stop.clone();
         let failed = self.failed.clone();
         let handle_ = self.thread_handle.clone();
+        let output_prefix = self.output_prefix.clone();
 
         let result = thread::Builder::new()
             .name(name.clone())
@@ -180,6 +206,7 @@ impl TerminalThread {
                         &*snapshot_ready,
                         tee_read,
                         deliver_effects,
+                        &output_prefix,
                         &mut output_drained,
                     );
                 }));

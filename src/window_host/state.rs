@@ -247,6 +247,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) terminal_thread: Arc<OnceLock<Thread>>,
+    pub(crate) terminal_worker: std::sync::Weak<terminal41::TerminalThread>,
     pub(crate) writer: PtyWriter,
     pub(crate) foreground: pty_pipe41::PtyForeground,
     pub(crate) recorder: RecorderControl,

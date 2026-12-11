@@ -29,6 +29,7 @@ static NEXT_RECORDING: AtomicU64 = AtomicU64::new(0);
 static PENDING_RECORDINGS: AtomicUsize = AtomicUsize::new(0);
 const RECORDING_QUEUE_CHUNKS: usize = 16;
 const QUOTA_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
@@ -42,6 +43,34 @@ pub(crate) struct ClosingRecording {
 }
 
 impl ClosingRecording {
+    pub(crate) fn drain(
+        &self,
+        worker: Option<&terminal41::TerminalThread>,
+    ) {
+        if let Some(worker) = worker {
+            let closing = self.clone();
+            worker.drain_output_prefix(CLOSE_DRAIN_TIMEOUT, move |result| {
+                closing.finish(match result {
+                    Ok(()) => RecordingEnd::Complete,
+                    Err(end) => RecordingEnd::from(terminal41::TerminalOutputEnd::Pty(end)),
+                });
+            });
+        } else {
+            self.finish(RecordingEnd::TerminalClosed);
+        }
+    }
+
+    fn finish(
+        &self,
+        end: RecordingEnd,
+    ) {
+        if let Some(active) = self.recorder.state.lock().active.as_mut()
+            && Arc::ptr_eq(&active.activity.0, &self.activity.0)
+        {
+            close_queue(active, end);
+        }
+    }
+
     pub(crate) fn owns_result(
         &self,
         result: &RecordingResult,
@@ -354,10 +383,9 @@ impl RecorderControl {
         }
     }
 
-    pub(crate) fn stop_for_window_close(&self) -> Option<ClosingRecording> {
-        let mut state = self.state.lock();
-        let active = state.active.as_mut()?;
-        close_queue(active, RecordingEnd::Complete);
+    pub(crate) fn begin_window_close(&self) -> Option<ClosingRecording> {
+        let state = self.state.lock();
+        let active = state.active.as_ref()?;
         Some(ClosingRecording {
             recorder: self.clone(),
             activity: active.activity.clone(),
@@ -790,6 +818,63 @@ mod tests {
         (recorder, completed)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn manual_close_records_the_tail_already_buffered_in_the_pty() {
+        let terminal_worker = terminal41::TerminalThread::new();
+        let (_pty, _input, mut output) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf tail; read line".into(),
+            ]),
+            None,
+            false,
+            None,
+            terminal_worker.thread_handle.clone(),
+            |_, _| {},
+        )
+        .unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while output.buffered_output_len() < 4 {
+            assert!(Instant::now() < deadline, "PTY did not buffer the tail");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let path =
+            std::env::temp_dir().join(format!("term41-recording-tail-{}", std::process::id()));
+        let (recorder, completed) = recording_with_writer(File::create_new(&path).unwrap());
+        let closing = recorder.begin_window_close().unwrap();
+        closing.drain(Some(&terminal_worker));
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24().inner;
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let record_output = recorder.clone();
+        terminal_worker
+            .spawn_with_shutdown(
+                "recording-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                output,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |bytes| record_output.write_chunk(bytes)),
+                Box::new(|_| {}),
+                Box::new(move |end| recorder.finish_session(end.into())),
+            )
+            .unwrap();
+        assert!(matches!(
+            completed.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
+        ));
+        let recorded = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(recorded, b"tail");
+    }
+
     struct BlockedWriter {
         started: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
@@ -868,7 +953,8 @@ mod tests {
         }
         let (recorder, completed) = recording_with_writer(FailingFlush);
         recorder.write_chunk(b"recorded");
-        let closing = recorder.stop_for_window_close().unwrap();
+        let closing = recorder.begin_window_close().unwrap();
+        closing.finish(RecordingEnd::Complete);
         let (mut host, _) = crate::window_host::headless_host();
         let (send, render_events) = mpsc::channel();
         host.render.event_tx = send;
@@ -918,7 +1004,8 @@ mod tests {
         let (recorder, completed) = recording_with_writer(GatedFlush(flushing, blocked));
         let (newcomer, newcomer_completed) = recording_with_writer(Vec::<u8>::new());
         recorder.write_chunk(b"prefix");
-        let closing = recorder.stop_for_window_close().unwrap();
+        let closing = recorder.begin_window_close().unwrap();
+        closing.finish(RecordingEnd::Complete);
         started.recv_timeout(TIMEOUT).unwrap();
         assert!(closing.is_busy());
         closing.abandon();

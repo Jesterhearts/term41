@@ -198,7 +198,11 @@ pub(crate) fn finalize_recordings_before_close(
     let recordings: Vec<_> = tabs
         .iter()
         .filter_map(|id| host.input.endpoints.get(id))
-        .filter_map(|endpoint| endpoint.recorder.stop_for_window_close())
+        .filter_map(|endpoint| {
+            let recording = endpoint.recorder.begin_window_close()?;
+            recording.drain(endpoint.terminal_worker.upgrade().as_deref());
+            Some(recording)
+        })
         .collect();
     if recordings.is_empty() {
         close_after_recordings(host, confirmed);

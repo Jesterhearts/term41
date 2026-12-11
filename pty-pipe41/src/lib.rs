@@ -92,8 +92,8 @@ pub enum PtyOutputEnd {
 enum PumpOutput {
     #[default]
     Reading,
-    Staged,
-    DrainingStaged,
+    Staged(usize),
+    DrainingStaged(usize),
     Ended(PtyOutputEnd),
 }
 
@@ -138,12 +138,24 @@ impl PtyReader {
         let mut output = self.output.lock();
         *output = match *output {
             PumpOutput::Reading => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
-            PumpOutput::Staged => PumpOutput::DrainingStaged,
+            PumpOutput::Staged(remaining) => PumpOutput::DrainingStaged(remaining),
             _ => return,
         };
         self.pump_thread.unpark();
         #[cfg(unix)]
         cancel_poll(self.cancel_poll.as_ref());
+    }
+
+    /// Number of bytes already accepted from the PTY, including a staged read.
+    /// Only this consumer removes bytes; subsequent reads return this prefix
+    /// first.
+    pub fn buffered_output_len(&mut self) -> usize {
+        let output = self.output.lock();
+        let staged = match *output {
+            PumpOutput::Staged(remaining) | PumpOutput::DrainingStaged(remaining) => remaining,
+            _ => 0,
+        };
+        self.rx.read_chunk().len() + staged
     }
 
     /// Stop accepting new PTY reads and consume the ring and any staged chunk.
@@ -1277,7 +1289,7 @@ fn pump_reader(
             if !matches!(*output, PumpOutput::Reading) {
                 break;
             }
-            *output = PumpOutput::Staged;
+            *output = PumpOutput::Staged(n);
         }
         let mut remaining = &buf[..n];
         while !remaining.is_empty() {
@@ -1294,8 +1306,19 @@ fn pump_reader(
                 continue;
             }
             chunk[..written].copy_from_slice(&remaining[..written]);
-            tx.commit(written);
             remaining = &remaining[written..];
+            {
+                let mut output = output.lock();
+                tx.commit(written);
+                *output = match (remaining.len(), &*output) {
+                    (0, PumpOutput::DrainingStaged(_)) => {
+                        PumpOutput::Ended(PtyOutputEnd::DrainTimeout)
+                    }
+                    (0, _) => PumpOutput::Reading,
+                    (len, PumpOutput::DrainingStaged(_)) => PumpOutput::DrainingStaged(len),
+                    (len, _) => PumpOutput::Staged(len),
+                };
+            }
 
             if !pending_read.swap(true, Ordering::AcqRel)
                 && let Some(t) = consumer_thread.get()
@@ -1307,11 +1330,6 @@ fn pump_reader(
                 t.unpark();
             }
         }
-        let mut output = output.lock();
-        *output = match *output {
-            PumpOutput::DrainingStaged => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
-            _ => PumpOutput::Reading,
-        };
     }
 }
 
@@ -1815,7 +1833,7 @@ mod tests {
             started_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         }
         let deadline = Instant::now() + TEST_TIMEOUT;
-        while !matches!(*reader.output.lock(), PumpOutput::Staged) {
+        while !matches!(*reader.output.lock(), PumpOutput::Staged(_)) {
             assert!(Instant::now() < deadline, "pump did not stage its read");
             thread::yield_now();
         }
