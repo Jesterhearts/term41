@@ -387,6 +387,43 @@ impl Pty {
     where
         TabId: Send + 'static + Into<u64>,
     {
+        Self::spawn_with_umask(
+            tab_id,
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            term_features,
+            command,
+            environment,
+            shell_hooks,
+            cwd,
+            None,
+            data_thread,
+            child_exited,
+        )
+    }
+
+    /// Like [`Self::spawn`], with an optional Unix file creation mask for
+    /// the child. The parent keeps its own mask.
+    pub fn spawn_with_umask<TabId>(
+        tab_id: TabId,
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
+        term_features: Option<String>,
+        command: Option<Vec<OsString>>,
+        environment: Option<&[(OsString, OsString)]>,
+        shell_hooks: bool,
+        cwd: Option<std::path::PathBuf>,
+        umask: Option<u16>,
+        data_thread: Arc<OnceLock<Thread>>,
+        child_exited: impl FnOnce(TabId, Option<portable_pty::ExitStatus>) + Send + 'static,
+    ) -> io::Result<(Self, PtyWriter, PtyReader)>
+    where
+        TabId: Send + 'static + Into<u64>,
+    {
         let start_time = std::time::Instant::now();
 
         if let Some(dir) = &cwd {
@@ -412,6 +449,10 @@ impl Pty {
         let pair = pty_system.openpty(size).map_err(io::Error::other)?;
 
         let (mut cmd, hooks) = shell_command(command, shell_hooks, environment)?;
+        #[cfg(unix)]
+        cmd.umask(umask.map(|mask| libc::mode_t::from(mask & 0o777)));
+        #[cfg(not(unix))]
+        let _ = umask;
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         // Advertise iTerm2 in TERM_PROGRAM so clients that gate inline-image
@@ -1869,6 +1910,62 @@ mod tests {
         writer.write(input).unwrap();
         read_until(&mut reader, b"term41-reply");
         assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), Some(status));
+        let deadline = Instant::now() + EXIT_DRAIN_TIMEOUT;
+        while reader.output_end().is_none() {
+            reader.clear_pending();
+            reader.read(&mut [0; 4096]);
+            assert!(Instant::now() < deadline, "PTY output did not reach EOF");
+            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn closing_native_shell_during_output_reaps_the_child() {
+        let (closed, finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let command = [
+                "cmd.exe",
+                "/D",
+                "/Q",
+                "/C",
+                "for /L %i in (1,1,10000000) do @echo term41-output",
+            ];
+            let (exit_tx, exit_rx) = mpsc::channel();
+            let (pty, writer, mut reader) = Pty::spawn(
+                42u64,
+                80,
+                24,
+                8,
+                16,
+                None,
+                Some(command.map(OsString::from).into()),
+                None,
+                false,
+                None,
+                Arc::new(OnceLock::from(thread::current())),
+                move |_, status| {
+                    let _ = exit_tx.send(status);
+                },
+            )
+            .unwrap();
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while reader.buffered_output_len() < MAX_BUFFER {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected backpressure from continuous output"
+                );
+                thread::park_timeout(Duration::from_millis(20));
+            }
+            drop((reader, writer, pty));
+            assert!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap().is_some());
+            closed.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(TEST_TIMEOUT * 3)
+            .expect("closing a busy ConPTY must complete");
+        worker.join().unwrap();
     }
 
     #[test]

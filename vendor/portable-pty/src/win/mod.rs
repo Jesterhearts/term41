@@ -27,13 +27,19 @@ use filedescriptor::OwnedHandle;
 #[derive(Debug)]
 pub struct WinChild {
     proc: Mutex<OwnedHandle>,
+    legacy_console: Option<std::sync::Weak<Mutex<conpty::Inner>>>,
 }
 
 impl WinChild {
     fn is_complete(&mut self) -> IoResult<Option<ExitStatus>> {
         let proc = self.proc.lock().unwrap();
         match unsafe { WaitForSingleObject(proc.as_raw_handle() as _, 0) } {
-            WAIT_OBJECT_0 => exit_status(&proc).map(Some),
+            WAIT_OBJECT_0 => {
+                if let Some(console) = self.legacy_console.take() {
+                    conpty::close_after_child_exits(console);
+                }
+                exit_status(&proc).map(Some)
+            }
             WAIT_TIMEOUT => Ok(None),
             _ => Err(IoError::last_os_error()),
         }
@@ -97,6 +103,9 @@ impl Child for WinChild {
             .try_clone()
             .map_err(IoError::other)?;
         if unsafe { WaitForSingleObject(proc.as_raw_handle() as _, INFINITE) } == WAIT_OBJECT_0 {
+            if let Some(console) = self.legacy_console.take() {
+                conpty::close_after_child_exits(console);
+            }
             exit_status(&proc)
         } else {
             Err(IoError::last_os_error())

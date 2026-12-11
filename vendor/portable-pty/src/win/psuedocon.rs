@@ -33,7 +33,6 @@ use crate::win::procthreadattr::ProcThreadAttributeList;
 
 pub type HPCON = HANDLE;
 
-pub const PSUEDOCONSOLE_INHERIT_CURSOR: DWORD = 0x1;
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
 #[allow(dead_code)]
@@ -51,7 +50,9 @@ shared_library!(ConPtyFuncs,
     pub fn ClosePseudoConsole(hpc: HPCON),
 );
 
-fn load_conpty() -> ConPtyFuncs {
+type ReleasePseudoConsole = unsafe extern "system" fn(HPCON) -> HRESULT;
+
+fn load_conpty() -> (ConPtyFuncs, Option<ReleasePseudoConsole>) {
     // If the kernel doesn't export these functions then their system is
     // too old and we cannot run.
     let kernel = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
@@ -61,19 +62,25 @@ fn load_conpty() -> ConPtyFuncs {
     // We prefer to use a sideloaded conpty.dll and openconsole.exe host
     // deployed alongside the application.  We check for this after checking for
     // kernel support so that we don't try to proceed and do something crazy.
-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
-        sideloaded
-    } else {
-        kernel
-    }
+    let api = ConPtyFuncs::open(Path::new("conpty.dll")).unwrap_or(kernel);
+    // SAFETY: The symbol has this ABI and signature. The same library owns
+    // creation and release, and the loader guard lives for the process.
+    let release = unsafe {
+        api._library_guard
+            .symbol::<()>("ReleasePseudoConsole")
+            .ok()
+            .map(|symbol| mem::transmute::<*mut (), ReleasePseudoConsole>(symbol))
+    };
+    (api, release)
 }
 
 lazy_static! {
-    static ref CONPTY: ConPtyFuncs = load_conpty();
+    static ref CONPTY: (ConPtyFuncs, Option<ReleasePseudoConsole>) = load_conpty();
 }
 
 pub struct PsuedoCon {
     con: HPCON,
+    legacy_close: Option<std::sync::mpsc::Sender<()>>,
 }
 
 unsafe impl Send for PsuedoCon {}
@@ -81,7 +88,9 @@ unsafe impl Sync for PsuedoCon {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
-        unsafe { (CONPTY.ClosePseudoConsole)(self.con) };
+        if self.legacy_close.take().is_none() {
+            unsafe { (CONPTY.0.ClosePseudoConsole)(self.con) };
+        }
     }
 }
 
@@ -93,13 +102,11 @@ impl PsuedoCon {
     ) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
         let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+            (CONPTY.0.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
-                PSUEDOCONSOLE_INHERIT_CURSOR
-                    | PSEUDOCONSOLE_RESIZE_QUIRK
-                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
+                PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE,
                 &mut con,
             )
         };
@@ -108,14 +115,40 @@ impl PsuedoCon {
             "failed to create psuedo console: HRESULT {}",
             result
         );
-        Ok(Self { con })
+        let legacy_close = if CONPTY.1.is_none() {
+            struct CloseHandleOnWorker(HPCON);
+            // SAFETY: ClosePseudoConsole is callable from any thread. The
+            // sender is dropped only when the console is no longer in use.
+            unsafe impl Send for CloseHandleOnWorker {}
+            impl CloseHandleOnWorker {
+                fn close(self) {
+                    unsafe { (CONPTY.0.ClosePseudoConsole)(self.0) };
+                }
+            }
+            let (close, receiver) = std::sync::mpsc::channel::<()>();
+            let handle = CloseHandleOnWorker(con);
+            if let Err(error) = std::thread::Builder::new()
+                .name("conpty-close".into())
+                .spawn(move || {
+                    let _ = receiver.recv();
+                    handle.close();
+                })
+            {
+                unsafe { (CONPTY.0.ClosePseudoConsole)(con) };
+                return Err(error.into());
+            }
+            Some(close)
+        } else {
+            None
+        };
+        Ok(Self { con, legacy_close })
     }
 
     pub fn resize(
         &self,
         size: COORD,
     ) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.ResizePseudoConsole)(self.con, size) };
+        let result = unsafe { (CONPTY.0.ResizePseudoConsole)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -189,6 +222,13 @@ impl PsuedoCon {
 
         Ok(WinChild {
             proc: Mutex::new(proc),
+            legacy_console: None,
         })
+    }
+
+    pub(super) fn release_owner(&self) -> bool {
+        CONPTY
+            .1
+            .is_some_and(|release| unsafe { release(self.con) } == S_OK)
     }
 }
