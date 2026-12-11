@@ -27,8 +27,13 @@ type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
 pub(super) type WriteCallback = Box<dyn FnOnce(super::WriteOutcome) + Send>;
 
 enum Request {
-    GetText(ClipboardKind, Reply<String>, Option<thread::Thread>),
-    ReadText(ClipboardKind, TextCallback),
+    GetText(
+        ClipboardKind,
+        Reply<String>,
+        Option<thread::Thread>,
+        Instant,
+    ),
+    ReadText(ClipboardKind, TextCallback, Instant),
     SetText(ClipboardKind, String, Reply<()>),
     SetSelections(Vec<ClipboardKind>, String, WriteCallback, Instant),
     SetPrimarySelection(String, Instant),
@@ -133,24 +138,37 @@ impl WorkerBackend {
         }
     }
 
+    #[cfg(test)]
     fn get(
         &mut self,
         kind: ClipboardKind,
         ordered_after_copy: bool,
     ) -> Result<String, arboard::Error> {
+        self.get_before(kind, ordered_after_copy, Instant::now() + REQUEST_TIMEOUT)
+    }
+
+    fn get_before(
+        &mut self,
+        kind: ClipboardKind,
+        ordered_after_copy: bool,
+        deadline: Instant,
+    ) -> Result<String, arboard::Error> {
+        check_read_deadline(deadline)?;
         if ordered_after_copy && self.write_failed[usize::from(kind == ClipboardKind::Primary)] {
             return Err(arboard::Error::ContentNotAvailable);
         }
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
             return Ok(self.fallback.slot(kind).clone());
         }
-        self.reconnect(Instant::now() + REQUEST_TIMEOUT);
+        self.reconnect(deadline);
+        check_read_deadline(deadline)?;
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
-            Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind),
+            Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind, deadline),
             None => Ok(self.fallback.slot(kind).clone()),
         };
         self.release_failed_worker();
+        check_read_deadline(deadline)?;
         result
     }
 
@@ -257,16 +275,16 @@ fn run(
             }
         };
         match request {
-            Request::GetText(kind, reply, wake) => {
-                let result = backend.get(kind, ordered_after_copy);
+            Request::GetText(kind, reply, wake, deadline) => {
+                let result = backend.get_before(kind, ordered_after_copy, deadline);
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
                 if let Some(thread) = wake {
                     thread.unpark();
                 }
             }
-            Request::ReadText(kind, callback) => {
-                let text = backend.get(kind, ordered_after_copy).ok();
+            Request::ReadText(kind, callback, deadline) => {
+                let text = backend.get_before(kind, ordered_after_copy, deadline).ok();
                 next = finish_request(&idle, after_write);
                 callback(text);
             }
@@ -335,8 +353,15 @@ fn finish_request(
         let _ = idle.send(());
     }
     drop(state);
-    if let Some((Request::ReadText(_, callback), _)) = expired {
-        callback(None);
+    match expired {
+        Some((Request::ReadText(_, callback, _), _)) => callback(None),
+        Some((Request::GetText(_, reply, wake, _), _)) => {
+            let _ = reply.send(Err(read_timeout()));
+            if let Some(thread) = wake {
+                thread.unpark();
+            }
+        }
+        _ => {}
     }
     next
 }
@@ -394,9 +419,11 @@ fn admit(
         && read_after_write
         && state.read.is_none()
         && state.write_deadline.is_some_and(|deadline| now < deadline)
+        && let Request::GetText(_, _, _, deadline) | Request::ReadText(_, _, deadline) = &request
     {
+        let deadline = *deadline;
         state.selection_before_read = state.primary_selection.take();
-        state.read = Some((request, now + REQUEST_TIMEOUT));
+        state.read = Some((request, deadline));
         return Ok(());
     }
     idle.map_err(|error| match error {
@@ -450,7 +477,7 @@ pub(super) fn begin_get_text(
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     admit(
         worker,
-        Request::GetText(kind, reply_tx, wake),
+        Request::GetText(kind, reply_tx, wake, Instant::now() + REQUEST_TIMEOUT),
         read_after_write,
     )?;
     Ok(reply_rx)
@@ -461,7 +488,25 @@ pub(super) fn read_text_async(
     kind: ClipboardKind,
     callback: TextCallback,
 ) -> bool {
-    admit(worker, Request::ReadText(kind, callback), true).is_ok()
+    admit(
+        worker,
+        Request::ReadText(kind, callback, Instant::now() + REQUEST_TIMEOUT),
+        true,
+    )
+    .is_ok()
+}
+
+fn check_read_deadline(deadline: Instant) -> Result<(), arboard::Error> {
+    if Instant::now() >= deadline {
+        return Err(read_timeout());
+    }
+    Ok(())
+}
+
+fn read_timeout() -> arboard::Error {
+    arboard::Error::Unknown {
+        description: "Clipboard request timed out".into(),
+    }
 }
 
 pub(super) fn set_text(
@@ -577,7 +622,7 @@ mod tests {
         backend
             .set(kind, &second, Instant::now() + REQUEST_TIMEOUT)
             .unwrap();
-        let Some(Request::GetText(kind, reply, _)) = finish_request(&idle, &worker.after_write)
+        let Some(Request::GetText(kind, reply, _, _)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("read")
         };
@@ -618,7 +663,7 @@ mod tests {
                 Instant::now() + REQUEST_TIMEOUT,
             )
             .unwrap();
-        let Some(Request::ReadText(kind, callback)) = finish_request(&idle, &worker.after_write)
+        let Some(Request::ReadText(kind, callback, _)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("paste must run after the copy");
         };
@@ -724,10 +769,15 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         send(
             &worker,
-            Request::GetText(ClipboardKind::Clipboard, reply_tx, None),
+            Request::GetText(
+                ClipboardKind::Clipboard,
+                reply_tx,
+                None,
+                Instant::now() + REQUEST_TIMEOUT,
+            ),
         )
         .unwrap();
-        let Request::GetText(_, stalled_reply, _) = requests.recv().unwrap() else {
+        let Request::GetText(_, stalled_reply, _, _) = requests.recv().unwrap() else {
             panic!("expected text request");
         };
 
@@ -751,7 +801,7 @@ mod tests {
         // A late reply must neither block the worker nor become the next paste.
         complete(&idle, stalled_reply, Ok("stale text".into()));
         let server = thread::spawn(move || {
-            let Request::GetText(kind, reply, _) = requests.recv().unwrap() else {
+            let Request::GetText(kind, reply, _, _) = requests.recv().unwrap() else {
                 panic!("expected text request");
             };
             assert_eq!(kind, ClipboardKind::Primary);
@@ -775,7 +825,7 @@ mod tests {
             assert_eq!(kind, ClipboardKind::Clipboard);
             assert_eq!(text, "copied text");
             complete(&idle, reply, Ok(()));
-            let Request::GetText(kind, reply, _) = requests.recv().unwrap() else {
+            let Request::GetText(kind, reply, _, _) = requests.recv().unwrap() else {
                 panic!("expected text request");
             };
             assert_eq!(kind, ClipboardKind::Clipboard);
@@ -805,7 +855,7 @@ mod tests {
         let Request::SetSelections(_, written, _, _) = requests.recv().unwrap() else {
             panic!("expected write request");
         };
-        let Some(Request::GetText(kind, reply, _)) = finish_request(&idle, &worker.after_write)
+        let Some(Request::GetText(kind, reply, _, _)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("expected the deferred read");
         };
@@ -841,7 +891,7 @@ mod tests {
             panic!("expected the copy first");
         };
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let Some(Request::ReadText(selected, callback)) =
+        let Some(Request::ReadText(selected, callback, _)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("expected a pending paste");
@@ -864,7 +914,7 @@ mod tests {
                 panic!("expected image request");
             };
             complete(&idle, reply, Err(arboard::Error::ContentNotAvailable));
-            let Request::GetText(_, reply, _) = requests.recv().unwrap() else {
+            let Request::GetText(_, reply, _, _) = requests.recv().unwrap() else {
                 panic!("expected text request");
             };
             complete(&idle, reply, Ok("text only".into()));

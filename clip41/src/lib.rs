@@ -21,10 +21,15 @@ mod worker;
 mod worker_process;
 
 pub use worker_process::configure_platform_worker;
-pub use worker_process::shutdown_platform_workers;
 
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 pub use worker_process::run_platform_worker;
+
+pub fn shutdown_platform_workers() {
+    #[cfg(target_os = "linux")]
+    raw_children::shutdown();
+    worker_process::shutdown_platform_workers();
+}
 
 #[macro_use]
 extern crate log;
@@ -405,7 +410,6 @@ fn raw_clipboard_bytes(mime: &str) -> Option<Vec<u8>> {
 fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u8>> {
     use std::io::ErrorKind;
     use std::io::Read;
-    use std::process::Stdio;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -419,14 +423,8 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u
 
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     let deadline = Instant::now() + Duration::from_secs(1);
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let (child, mut stdout) = raw_children::spawn(command)?;
     let result = (|| {
-        let mut stdout = child.stdout.take()?;
         fcntl_setfl(&stdout, fcntl_getfl(&stdout).ok()? | OFlags::NONBLOCK).ok()?;
         let mut bytes = Vec::new();
         let mut buf = [0; 16 * 1024];
@@ -452,18 +450,64 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u
             }
         }
         while Instant::now() < deadline {
-            if let Some(status) = child.try_wait().ok()? {
+            if let Some(status) = child.lock().unwrap().try_wait().ok()? {
                 return (status.success() && !bytes.is_empty()).then_some(bytes);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         None
     })();
-    if result.is_none() && matches!(child.try_wait(), Ok(None)) {
-        let _ = child.kill();
-        let _ = child.wait();
+    if result.is_none() {
+        raw_children::reap(&child);
     }
     result
+}
+
+#[cfg(target_os = "linux")]
+mod raw_children {
+    use std::process::Child;
+    use std::process::ChildStdout;
+    use std::process::Command;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::Weak;
+
+    type RawChild = Arc<Mutex<Child>>;
+    // None means shutdown has begun. Spawn and registration share the lock
+    // so shutdown cannot miss a child that has just been created.
+    static CHILDREN: Mutex<Option<Vec<Weak<Mutex<Child>>>>> = Mutex::new(Some(Vec::new()));
+
+    pub(super) fn spawn(command: &mut Command) -> Option<(RawChild, ChildStdout)> {
+        let mut registry = CHILDREN.lock().unwrap();
+        let children = registry.as_mut()?;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take().expect("piped clipboard stdout");
+        let child = Arc::new(Mutex::new(child));
+        children.retain(|child| child.strong_count() != 0);
+        children.push(Arc::downgrade(&child));
+        Some((child, stdout))
+    }
+
+    pub(super) fn reap(child: &RawChild) {
+        let mut child = child.lock().unwrap();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub(super) fn shutdown() {
+        let children = CHILDREN.lock().unwrap().take().unwrap_or_default();
+        for child in children.iter().filter_map(Weak::upgrade) {
+            reap(&child);
+        }
+    }
 }
 
 /// Owned RGBA pixel data from the system clipboard. `width * height * 4`

@@ -175,8 +175,9 @@ impl ProcessClipboard {
     pub(crate) fn get(
         &mut self,
         kind: ClipboardKind,
+        deadline: Instant,
     ) -> Result<String, Error> {
-        let bytes = self.exchange(vec![READ_TEXT, encode_selection(kind)])?;
+        let bytes = self.exchange_before(vec![READ_TEXT, encode_selection(kind)], deadline)?;
         String::from_utf8(bytes).map_err(platform_error)
     }
 
@@ -666,7 +667,15 @@ printf '\003\000\000\000\000ok'
             Error::Unknown { description } if description == "Clipboard image exceeds the 128 MiB limit"
         ));
         assert!(!worker.failed());
-        assert_eq!(worker.get(ClipboardKind::Clipboard).unwrap(), "ok");
+        assert_eq!(
+            worker
+                .get(
+                    ClipboardKind::Clipboard,
+                    Instant::now() + crate::worker::REQUEST_TIMEOUT
+                )
+                .unwrap(),
+            "ok"
+        );
     }
 
     #[test]
@@ -679,7 +688,12 @@ dd bs=1 count=6 of=/dev/null
 printf '\005\000\000\000\002lost'
 ",
         );
-        let error = worker.get(ClipboardKind::Clipboard).unwrap_err();
+        let error = worker
+            .get(
+                ClipboardKind::Clipboard,
+                Instant::now() + crate::worker::REQUEST_TIMEOUT,
+            )
+            .unwrap_err();
         assert!(
             matches!(&error, Error::Unknown { description } if description == "lost"),
             "{error:?}"
@@ -693,7 +707,12 @@ printf '\005\000\000\000\002lost'
             open_test_worker("printf '\\001\\000\\000\\000\\000'\nIFS= read -r unused");
         let child = worker.child.clone();
         let pid = child.child.lock().unwrap().as_ref().unwrap().id();
-        let read = std::thread::spawn(move || worker.get(ClipboardKind::Clipboard));
+        let read = std::thread::spawn(move || {
+            worker.get(
+                ClipboardKind::Clipboard,
+                Instant::now() + crate::worker::REQUEST_TIMEOUT,
+            )
+        });
         stop_child(&child);
         assert!(child.child.lock().unwrap().is_none());
         assert!(read.join().unwrap().is_err());
@@ -706,7 +725,14 @@ printf '\005\000\000\000\002lost'
         // newline. Clipboard frames contain no newline in these requests.
         let mut worker =
             open_test_worker("printf '\\001\\000\\000\\000\\000'\nIFS= read -r unused");
-        assert!(worker.get(ClipboardKind::Clipboard).is_err());
+        assert!(
+            worker
+                .get(
+                    ClipboardKind::Clipboard,
+                    Instant::now() + crate::worker::REQUEST_TIMEOUT
+                )
+                .is_err()
+        );
         assert!(worker.failed());
 
         let pid = {
