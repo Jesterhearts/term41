@@ -35,8 +35,6 @@ use crate::selection_copy_source;
 
 #[test]
 fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
-    use base64::Engine;
-
     let trace = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
@@ -44,7 +42,7 @@ fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
         .with_writer(std::sync::Mutex::new(trace.reopen().unwrap()))
         .finish();
     let marker = "clipboard trace test";
-    let encoded = base64::engine::general_purpose::STANDARD.encode(marker);
+    let encoded = "Y2xpcGJvYXJkIHRyYWNlIHRlc3Q=";
     let request = format!("\x1b]52;c;{encoded}\x07");
     tracing::subscriber::with_default(subscriber, || {
         for (policy, expected) in [
@@ -70,7 +68,7 @@ fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
     );
     assert_eq!(trace.matches(&action).count(), 2);
     assert!(!trace.contains(marker));
-    assert!(!trace.contains(&encoded));
+    assert!(!trace.contains(encoded));
 }
 
 pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::app::AppEvent>) {
