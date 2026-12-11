@@ -789,6 +789,19 @@ mod tests {
     }
 
     #[test]
+    fn classified_clipboard_writes_format_only_the_operation_and_size() {
+        for prefix in [b"52;".as_slice(), b"052;", b"+52;"] {
+            let mut bytes = prefix.to_vec();
+            bytes.extend_from_slice(b"c;cHJpdmF0ZQ==");
+            let action = classify_osc_action(bytes, vtepp::OscTerminator::Bell);
+            assert_eq!(
+                format!("{action:?}"),
+                "Clipboard { operation: \"write\", payload_bytes: 12 }"
+            );
+        }
+    }
+
+    #[test]
     fn classify_iterm_osc_as_iterm_graphics() {
         let mut parser = vtepp::Parser::new();
         let mut action = parser

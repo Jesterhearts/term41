@@ -161,6 +161,28 @@ mod tests {
     use crate::screen::ActiveDisplay;
 
     #[test]
+    fn status_line_edits_keep_the_same_wide_cell_boundaries_as_main_rows() {
+        use crate::test_support::TestTerm;
+
+        for operation in ['@', 'P'] {
+            for (line, col) in [("A\u{754c}BC", 2), ("A\u{754c}BC", 3), ("ABC\u{754c}", 2)] {
+                let mut main = TestTerm::new(5, 4, 0, 16, 8);
+                let mut status = TestTerm::new(5, 4, 0, 16, 8);
+                status.process(b"\x1b[2$~\x1b[1$}");
+                let bytes = format!("{line}\x1b[{col}G\x1b[{operation}");
+                main.process(bytes.as_bytes());
+                status.process(bytes.as_bytes());
+                assert_eq!(
+                    crate::view::status_line_row(status.active())
+                        .unwrap()
+                        .cells(),
+                    main.visible_row(0).cells(),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn status_line_counts_match_the_main_screen() {
         use crate::test_support::TestTerm;
 

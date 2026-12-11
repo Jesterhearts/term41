@@ -492,7 +492,7 @@ mod integration_tests {
     #[test]
     fn line_selection_covers_full_row_through_test_term() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
-        write_row(&mut term, 0, "hello world");
+        term.process(b"hello world  ");
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
@@ -502,7 +502,7 @@ mod integration_tests {
         );
         assert_eq!(
             selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
-            Some("hello world")
+            Some("hello world  ")
         );
     }
 

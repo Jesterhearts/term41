@@ -427,12 +427,12 @@ fn run_reset_reports_demo(
     present_step(out)?;
     blank(out)?;
     line(out, "Now issuing DECSR with confirmation parameter 41.")?;
+    out.write_all(b"\x1b[41+p")?;
     present_step(out)?;
-    let reply = read_reply(b"\x1b[41+p", Duration::from_millis(200))?;
+    let reply = read_reply(b"\x1b[41+p", Duration::from_millis(200));
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;
-    line(out, "DECSR reply (reset state was not verified):")?;
-    line(out, &format!("  {}", format_reply(&reply)))?;
+    print_query_reply(out, "DECSR reply (reset state was not verified)", reply)?;
     present_step(out)?;
     blank(out)?;
     line(out, "Issuing DECTST power-up self-test form next.")?;
@@ -442,6 +442,23 @@ fn run_reset_reports_demo(
     heading(out, "Reset & State Restore")?;
     line(out, "Sent DECTST 4;1y. Completion was not verified.")?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn missing_reset_reply_does_not_report_success() {
+    let mut output = Vec::new();
+    print_query_reply(
+        &mut output,
+        "DECSR reply (reset state was not verified)",
+        Ok(Vec::new()),
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("reset state was not verified): <no reply>")
+    );
 }
 
 fn run_sgr_demo(out: &mut impl Write) -> io::Result<()> {

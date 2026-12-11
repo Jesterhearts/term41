@@ -583,6 +583,39 @@ impl WatchPaths {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_watcher_reads_the_completed_split_save() {
+        use std::io::Write;
+
+        with_watched_config("split-save", |path, current, changes| {
+            std::fs::write(path, "scrollback_lines = 50000\n").unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 50_000);
+            let mut draft = std::fs::File::create(path).unwrap();
+            writeln!(draft, "font_size = 23").unwrap();
+            draft.flush().unwrap();
+            let interim = changes.recv_timeout(Duration::from_millis(350));
+            if cfg!(target_os = "linux") {
+                assert_eq!(interim, Err(mpsc::RecvTimeoutError::Timeout));
+            }
+            writeln!(draft, "scrollback_lines = 50000").unwrap();
+            writeln!(draft, "opacity = 0.7").unwrap();
+            drop(draft);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                changes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let current = current.lock();
+                let config = current.as_ref().unwrap();
+                if config.opacity == 0.7 {
+                    assert_eq!(config.scrollback_lines, 50_000);
+                    break;
+                }
+            }
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn config_uses_complete_writes_and_recovers_its_directory_watch() {
