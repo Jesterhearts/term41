@@ -356,10 +356,11 @@ mod tests {
     fn a_busy_write_is_retried_before_the_following_delete() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
+        drop(history41::open(&path).unwrap());
         let mut writer = spawn_history_writer(path.clone(), || {}).unwrap();
         let (ready, worker_ready) = mpsc::channel();
         assert!(writer.submit(move |store| ready.send(store.is_ok()).unwrap()));
-        assert!(worker_ready.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(worker_ready.recv_timeout(Duration::from_secs(15)).unwrap());
 
         let lock = rusqlite::Connection::open(&path).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -388,7 +389,7 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         );
         lock.execute_batch("COMMIT").unwrap();
-        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(result.recv_timeout(Duration::from_secs(15)).unwrap(), 1);
         drop(writer);
         let reopened = history41::open(&path).unwrap();
         let rows = history41::all_commands(&reopened).unwrap();

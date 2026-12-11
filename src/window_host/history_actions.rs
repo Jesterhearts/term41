@@ -244,6 +244,7 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
         deep_history_integration: true,
         ..Default::default()
     };
+    host.render.input_state.lock().command_editor_config = config.clone();
     for (id, format, contents, expected) in [
         (TabId(1), "bash", "#1700000000\necho bash\n", "echo bash"),
         (TabId(2), "zsh", ": 1700000000:0;echo zsh\n", "echo zsh"),

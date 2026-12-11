@@ -221,6 +221,9 @@ fn invalid_animation_selectors_are_silent_and_valid_controls_still_apply() {
         [0, 0, 255, 255].repeat(2)
     );
     assert!(stopped[0].next_frame_in.is_none());
+    // Give the root a duration so the running animation has a visible
+    // transition after the blue frame and can report its updated timing.
+    term.process(b"\x1b_Ga=a,i=7,r=1,z=40\x1b\\");
     term.process(b"\x1b_Ga=a,i=7,c=99,r=2,z=150,s=3,v=2\x1b\\");
     let after_start = Instant::now();
     let running = visible(&term, before_start);

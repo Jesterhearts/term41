@@ -140,17 +140,17 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    commands_in_dirs(
-        dirs,
-        &CommandDiscovery {
-            #[cfg(windows)]
-            extensions: _extensions.map(OsStr::to_owned),
-            ..Default::default()
-        },
-    )
-    .into_values()
-    .map(|(name, _)| name)
-    .collect()
+    #[cfg(windows)]
+    let discovery = CommandDiscovery {
+        extensions: _extensions.map(OsStr::to_owned),
+        extensionless: false,
+    };
+    #[cfg(not(windows))]
+    let discovery = CommandDiscovery::default();
+    commands_in_dirs(dirs, &discovery)
+        .into_values()
+        .map(|(name, _)| name)
+        .collect()
 }
 
 #[derive(Default)]
