@@ -794,20 +794,22 @@ fn mutate_history(
 }
 
 pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
-    let Some(view) = host.render.input_state.lock().history_deletion.clone() else {
+    let state = host.render.input_state.lock();
+    let Some(view) = state.history_deletion.as_ref() else {
         return;
     };
     match view.load {
         HistoryDeletionLoad::Ready => {}
         HistoryDeletionLoad::Pending(_) => return,
         HistoryDeletionLoad::Stale => {
+            drop(state);
             refresh_history_deletion(host);
             return;
         }
     }
     if view.query.trim().is_empty() {
-        close_history_deletion(host);
-        show_toast(host, "History deletion canceled");
+        drop(state);
+        show_toast(host, "Type a filter before reviewing history deletion");
         return;
     }
     let keys: Vec<_> = view
@@ -816,8 +818,8 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         .filter_map(|idx| view.entries.get(*idx))
         .map(|entry| entry.key.clone())
         .collect();
+    drop(state);
     if keys.is_empty() {
-        close_history_deletion(host);
         show_toast(host, "No matching history entries");
         return;
     }

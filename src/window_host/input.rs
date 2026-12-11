@@ -2635,6 +2635,10 @@ mod tests {
                 .len(),
             2,
         );
+        handle_ime_commit(&mut host, " something that matches nothing");
+        press(&mut host, NamedKey::Enter, KeyCode::Enter);
+        assert!(host.modals.confirmation.is_none());
+        assert!(history_deletion_is_open(&host.render));
         press(&mut host, NamedKey::Escape, KeyCode::Escape);
         assert!(matches!(
             host.modals.confirmation,
