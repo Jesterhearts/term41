@@ -405,8 +405,8 @@ fn bash_prefix_has_timestamp(
                 }
                 saw_digit = true;
             }
-            if first[0] == b'\r' {
-                prefix.read(&mut first)?;
+            if first[0] == b'\r' && prefix.read(&mut first)? == 0 {
+                return Ok(false);
             }
             if saw_digit && first[0] == b'\n' {
                 return Ok(true);

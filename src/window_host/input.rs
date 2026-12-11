@@ -2587,6 +2587,16 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn exhaust_write_capacity(
+        writer: &mut pty_pipe41::PtyWriter
+    ) -> Vec<pty_pipe41::WriteReservation> {
+        (0..usize::BITS)
+            .rev()
+            .filter_map(|bit| writer.reserve_write(1 << bit).ok())
+            .collect()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn rejected_ime_commit_reports_a_full_queue_without_handing_off_shell_input() {
         use super::super::tests::headless_host;
@@ -2599,10 +2609,7 @@ mod tests {
         let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
         super::super::adopt_shell_input(&mut endpoint);
         assert!(super::super::shell_editing_active(&endpoint));
-        let reservations = (0..usize::BITS)
-            .rev()
-            .filter_map(|bit| endpoint.writer.reserve_write(1 << bit).ok())
-            .collect::<Vec<_>>();
+        let reservations = exhaust_write_capacity(&mut endpoint.writer);
         let (mut host, _) = headless_host();
         host.render.input_state.lock().command_editor_config.enabled = false;
         host.input.endpoints.insert(id, endpoint);
@@ -3546,7 +3553,23 @@ mod tests {
                 .begin_deferred_write()
                 .unwrap();
             press(&mut host, true);
+            let press_and_repeat = b"\x1b[97;1:1u\x1b[97;1:2u";
+            assert_eq!(
+                read_pty_until(&mut reader, press_and_repeat, timeout),
+                press_and_repeat,
+            );
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            let reservations = exhaust_write_capacity(writer);
+            assert_eq!(
+                writer.write(b"x").unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
             handle_key_release(&mut host, physical, &key);
+            assert_eq!(
+                read_pty_until(&mut reader, b"\x1b[97;1:3u", timeout),
+                b"\x1b[97;1:3u",
+            );
+            drop(reservations);
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             if committed {
                 writer.finish_deferred_write(b"paste").unwrap();
@@ -3555,9 +3578,9 @@ mod tests {
             }
             writer.write(b"|").unwrap();
             let expected = if committed {
-                b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3upaste|".as_slice()
+                b"paste|".as_slice()
             } else {
-                b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|".as_slice()
+                b"|".as_slice()
             };
             assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
         }

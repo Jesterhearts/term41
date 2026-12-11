@@ -1089,21 +1089,24 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 WindowEvent::Focused(_)
                 | WindowEvent::ModifiersChanged(_)
                 | WindowEvent::KeyboardInput { .. }
-                | WindowEvent::Ime(_) => pending.input_events.push(event),
+                | WindowEvent::Ime(_)
+                | WindowEvent::Occluded(_) => pending.input_events.push(event),
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                    pending.scale_factor = Some(scale_factor);
-                    pending.deadline = (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
                     if pending.spawning.is_some() {
                         pending.input_events.push(event);
+                    } else {
+                        pending.scale_factor = Some(scale_factor);
+                        pending.deadline =
+                            (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
                     }
                 }
-                WindowEvent::Resized(size)
-                    if size.width > 0 && size.height > 0 && size != pending.size =>
-                {
-                    pending.size = size;
-                    pending.deadline = (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
+                WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                     if pending.spawning.is_some() {
                         pending.input_events.push(event);
+                    } else if size != pending.size {
+                        pending.size = size;
+                        pending.deadline =
+                            (Instant::now() + CONFIGURE_SETTLE_TIME).min(pending.latest);
                     }
                 }
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => {
@@ -1508,11 +1511,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_blocked_session_worker_does_not_hold_input_in_another_window() {
-        use winit::keyboard::Key;
-        use winit::keyboard::KeyCode;
-        use winit::keyboard::KeyLocation;
-        use winit::keyboard::PhysicalKey;
-
         use crate::window_host::headless_host;
         use crate::window_host::read_pty_until;
         use crate::window_host::test_pty;
@@ -1547,16 +1545,7 @@ mod tests {
         )
         .unwrap();
         running.recv_timeout(timeout).unwrap();
-        let key = Key::Character("x".into());
-        crate::window_host::input::handle_key_press(
-            &mut open_window,
-            key.clone(),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::KeyX),
-            false,
-            key,
-            Some("x".into()),
-        );
+        crate::window_host::input::handle_ime_commit(&mut open_window, "x");
         assert_eq!(read_pty_until(&mut reader, b"x", timeout), b"x");
         assert!(matches!(replies.try_recv(), Err(mpsc::TryRecvError::Empty)));
         release.send(()).unwrap();

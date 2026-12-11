@@ -647,3 +647,101 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DragState {
 }
 
 wayland_client::delegate_noop!(DragState: ignore wl_data_device_manager::WlDataDeviceManager);
+
+#[cfg(test)]
+#[test]
+fn a_pointer_release_cannot_confirm_a_wayland_drop() {
+    use std::os::unix::net::UnixStream;
+
+    let (client, _server) = UnixStream::pair().unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let queue = connection.new_event_queue::<DragState>();
+    let qh = queue.handle();
+    let backend = connection.backend().downgrade();
+    let data = wl_data_source::WlDataSource::inert(backend.clone());
+    let pointer = wl_pointer::WlPointer::inert(backend.clone());
+    let seat_name = 1;
+    let source = WindowAddress {
+        id: WindowId::dummy(),
+        generation: 0,
+    };
+
+    let release = |state: &mut DragState| {
+        <DragState as Dispatch<wl_pointer::WlPointer, u32>>::event(
+            state,
+            &pointer,
+            wl_pointer::Event::Button {
+                serial: 1,
+                time: 0,
+                button: BTN_LEFT,
+                state: WEnum::Value(wl_pointer::ButtonState::Released),
+            },
+            &seat_name,
+            &connection,
+            &qh,
+        );
+    };
+    let data_event = |state: &mut DragState, event| {
+        <DragState as Dispatch<wl_data_source::WlDataSource, ()>>::event(
+            state,
+            &data,
+            event,
+            &(),
+            &connection,
+            &qh,
+        );
+    };
+    let mut state = DragState {
+        manager: wl_data_device_manager::WlDataDeviceManager::inert(backend.clone()),
+        seats: HashMap::from([(
+            seat_name,
+            Seat {
+                seat: wl_seat::WlSeat::inert(backend.clone()),
+                device: wl_data_device::WlDataDevice::inert(backend),
+                pointer: None,
+                surface: None,
+                press_serial: Some(1),
+                offer: None,
+            },
+        )]),
+        active: None,
+        completed: None,
+    };
+
+    for order in [false, true] {
+        state.active = Some(ActiveDrag {
+            source,
+            tab: TabId(1),
+            seat: seat_name,
+            data: data.clone(),
+            icon: None,
+            drop_performed: false,
+        });
+        if order {
+            release(&mut state);
+        }
+        data_event(&mut state, wl_data_source::Event::Cancelled);
+        if !order {
+            release(&mut state);
+        }
+        assert!(state.active.is_none());
+        assert!(state.completed.is_none());
+    }
+
+    state.active = Some(ActiveDrag {
+        source,
+        tab: TabId(1),
+        seat: seat_name,
+        data: data.clone(),
+        icon: None,
+        drop_performed: false,
+    });
+    data_event(&mut state, wl_data_source::Event::DndDropPerformed);
+    data_event(&mut state, wl_data_source::Event::Cancelled);
+    assert!(
+        state
+            .completed
+            .take()
+            .is_some_and(|drop| drop.tab == TabId(1) && drop.target.is_none())
+    );
+}
