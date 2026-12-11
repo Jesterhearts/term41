@@ -1536,8 +1536,6 @@ fn soft_wrap(
     if screen.cursor.row == screen.scroll_bottom {
         if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
             screen::scroll_full_viewport_up(screen, viewport, 1);
-        } else if screen::page_can_scroll_down(screen, viewport) {
-            screen::scroll_page_down(screen, viewport, 1);
         } else {
             let preserve_top_origin_scrollback =
                 preserve_top_origin_scrollback && !screen::page_memory_active(screen);

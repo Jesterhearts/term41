@@ -1160,16 +1160,6 @@ pub(super) fn page_viewport(
     })
 }
 
-pub(super) fn page_can_scroll_down(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> bool {
-    screen
-        .page_memory
-        .as_ref()
-        .is_some_and(|page| page.display_top + viewport.rows < page.lines_per_page)
-}
-
 pub(super) fn scroll_page_down(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1778,6 +1768,18 @@ mod integration_tests {
             for (row, expected) in ['H', 'C', ' ', ' ', 'F'].into_iter().enumerate() {
                 assert_eq!(term.cell_char(row as u32, 0), expected);
             }
+        }
+    }
+
+    #[test]
+    fn soft_wrap_scrolls_only_the_partial_region_in_a_tall_page() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[1 P\x1b[25tH\r\nA\r\nB\r\nC\r\nF\x1b[2;4r\x1b[4;1H");
+        term.process(&[b'C'; 80]);
+        term.process(b"X");
+        for (row, expected) in ['H', 'B', 'C', 'X', 'F'].into_iter().enumerate() {
+            assert_eq!(term.cell_char(row as u32, 0), expected);
         }
     }
 
