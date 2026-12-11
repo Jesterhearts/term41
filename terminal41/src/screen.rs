@@ -1479,18 +1479,41 @@ pub(super) fn resize_screen(
     }
     *screen.archived_kitty_anchors.get_mut() = None;
 
+    let old_viewport = Viewport {
+        rows: old_rows,
+        cols: old_cols,
+        top: 0,
+    };
+    let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
+    let mut active_top = top.and_then(|row| row.checked_sub(screen.completed_block_rows));
+    let mut archived_top = top.filter(|&row| row < screen.completed_block_rows);
     if new_cols != old_cols {
-        reflow_command_blocks(&mut screen.scrollback_blocks, new_cols);
-        screen.completed_block_rows = screen
-            .scrollback_blocks
-            .iter()
-            .map(|block| command_block_rendered_rows_len(block) + 1)
-            .sum();
+        (screen.completed_block_rows, archived_top) =
+            reflow_command_blocks(&mut screen.scrollback_blocks, new_cols, archived_top);
     }
     if page_memory_active(screen) {
         resize_page_grid(screen, old_cols, new_cols, new_rows);
     } else {
-        resize_scrolling_grid(screen, old_cols, old_rows, new_cols, new_rows, metadata);
+        resize_scrolling_grid(
+            screen,
+            old_cols,
+            old_rows,
+            new_cols,
+            new_rows,
+            metadata,
+            &mut active_top,
+        );
+    }
+    if top.is_some() {
+        let viewport = Viewport {
+            rows: new_rows,
+            cols: new_cols,
+            top: 0,
+        };
+        let mapped_top =
+            archived_top.unwrap_or(screen.completed_block_rows + active_top.unwrap_or(0));
+        screen.offset =
+            rendered_scrollback_len(screen, &viewport).saturating_sub(mapped_top as u32);
     }
 
     screen.scroll_top = 0;
@@ -1541,6 +1564,7 @@ fn resize_scrolling_grid(
     new_cols: u32,
     new_rows: u32,
     metadata: Option<&mut TerminalMetadata>,
+    reading_row: &mut Option<usize>,
 ) {
     let grid = &mut screen.grid;
     let cursor = &mut screen.cursor;
@@ -1576,6 +1600,11 @@ fn resize_scrolling_grid(
             col: saved.col as usize,
         });
     }
+    let reading_index = reading_row.map(|row| {
+        let index = positions.len();
+        positions.push(grid::ReflowPosition { row, col: 0 });
+        index
+    });
     let popped_before = grid.total_popped;
     let tracked = if new_cols != old_cols {
         metadata
@@ -1631,6 +1660,7 @@ fn resize_scrolling_grid(
     }
 
     let popped = grid.total_popped - popped_before;
+    *reading_row = reading_index.map(|index| positions[index].row.saturating_sub(popped));
     let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
     for (cursor, position) in std::iter::once(cursor).chain(saved).zip(positions) {
         cursor.row = position
@@ -1642,17 +1672,6 @@ fn resize_scrolling_grid(
             let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
             cursor.col = insertion_column(position.col as u32, cols, row);
         }
-    }
-
-    if screen.offset != 0 {
-        let viewport = Viewport {
-            rows: new_rows,
-            cols: new_cols,
-            top: 0,
-        };
-        screen.offset = screen
-            .offset
-            .min(rendered_scrollback_len(screen, &viewport));
     }
 }
 
@@ -1672,14 +1691,40 @@ fn insertion_column(
 fn reflow_command_blocks(
     blocks: &mut [CommandBlock],
     new_cols: u32,
-) {
+    mut old_top: Option<usize>,
+) -> (usize, Option<usize>) {
+    let mut completed_rows = 0;
+    let mut new_top = None;
     for block in blocks {
-        let mut positions = Vec::new();
+        let old_rows = command_block_rendered_rows_len(block);
+        let row_here = old_top.filter(|&row| row <= old_rows);
+        let mut positions: Vec<_> = row_here
+            .filter(|&row| row < old_rows)
+            .map(|row| grid::ReflowPosition { row, col: 0 })
+            .into_iter()
+            .collect();
+        let image_start = positions.len();
         let ids = track_image_positions(&block.images, &mut positions);
         grid::reflow_rows(&mut block.grid, new_cols, &mut positions, usize::MAX);
         block.prompt_markers = command_block_prompt_markers(&block.grid);
-        restore_image_positions(&block.grid, ids, &positions, 0, &mut block.images);
+        restore_image_positions(
+            &block.grid,
+            ids,
+            &positions[image_start..],
+            0,
+            &mut block.images,
+        );
+        let new_rows = command_block_rendered_rows_len(block);
+        if row_here.is_some() {
+            let row = positions[..image_start]
+                .first()
+                .map_or(new_rows, |position| position.row);
+            new_top = Some(completed_rows + row);
+        }
+        old_top = old_top.and_then(|row| row.checked_sub(old_rows + 1));
+        completed_rows += new_rows + 1;
     }
+    (completed_rows, new_top)
 }
 
 fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
@@ -2628,6 +2673,31 @@ mod integration_tests {
             assert_eq!(visible_row_text(&term, 0), first, "{command:?}");
             assert_eq!(visible_row_text(&term, 4), last, "{command:?}");
             assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        }
+    }
+
+    #[test]
+    fn rectangle_edits_in_wide_wrap_gap_survive_copy_search_and_reflow() {
+        let fill = b"\x1b[88;1;6;1;6$x".as_slice();
+        let copy = b"\x1b[3;1;3;1;1;1;6;1$v".as_slice();
+        for edit in [fill, copy] {
+            let mut term = TestTerm::new(6, 4, 100, 16, 8);
+            term.process("abcde\u{754c}\r\nX".as_bytes());
+            term.process(edit);
+
+            let start =
+                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 1);
+            assert_eq!(
+                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+                Some("abcdeX\u{754c}"),
+            );
+            term.inner.update_search(crate::view::SearchAction::Open);
+            term.inner
+                .update_search(crate::view::SearchAction::Append("abcdeX"));
+            assert_eq!(term.search.matches.len(), 1);
+            term.resize(10, 4);
+            assert!(visible_row_text(&term, 0).starts_with("abcdeX\u{754c}"));
         }
     }
 

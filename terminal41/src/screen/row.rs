@@ -309,6 +309,15 @@ impl Row {
         self.unwrapped_reflow_len(content)
     }
 
+    pub(super) fn extend_wrap_end(
+        &mut self,
+        end: usize,
+    ) {
+        if let Some(wrap_end) = &mut self.wrap_end {
+            *wrap_end = (*wrap_end).max(end);
+        }
+    }
+
     pub(crate) fn unwrapped_reflow_len(
         &self,
         content: usize,

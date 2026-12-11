@@ -245,7 +245,7 @@ impl SizedWriter<'_> {
                 write_styled_glyph(row, col, width, style, &text);
             } else {
                 if row.has_wide_cells {
-                    clear_overlapping_cells(row, columns.start, columns.end);
+                    clear_overlapping_cells(row, columns.start, columns.end, style);
                 }
                 row.cells[columns.clone()].fill_with(blank_cell);
                 row.printed_spaces[columns.clone()].fill(false);

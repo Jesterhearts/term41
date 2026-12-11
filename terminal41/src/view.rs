@@ -180,13 +180,17 @@ impl crate::Terminal {
 
     pub(crate) fn validate_retained_selection(&mut self) {
         if self.selection.as_ref().is_some_and(|selection| {
-            selection.rendered
-                && [selection.anchor, selection.head, selection.origin]
-                    .iter()
-                    .any(|point| {
+            [selection.anchor, selection.head, selection.origin]
+                .iter()
+                .any(|point| {
+                    if selection.rendered {
                         screen::local_row_for_document_row(&self.active, &self.viewport, point.row)
                             .is_none()
-                    })
+                    } else {
+                        self.on_alt_screen
+                            && selection::absolute_row_to_local(&self.active, point.row).is_none()
+                    }
+                })
         }) {
             self.clear_selection();
         }

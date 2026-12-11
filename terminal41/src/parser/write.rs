@@ -890,7 +890,7 @@ fn write_ascii_chunk(
     }
 
     if row.has_wide_cells {
-        clear_overlapping_cells(row, col, end);
+        clear_overlapping_cells(row, col, end, style);
     }
 
     for (cell, &b) in row.cells[col..col + chunk.len()].iter_mut().zip(chunk) {
@@ -927,16 +927,18 @@ fn clear_overlapping_cells(
     row: &mut Row,
     start: usize,
     end: usize,
+    style: CellStyle,
 ) {
     // The renderer uses the stored continuation cells. Text width can differ
     // from that span, for example after a change to mode 2027.
     let first = cell_anchor(&row.cells, start);
     let last = cell_anchor(&row.cells, end - 1);
     let last_end = last + cell_width_at(&row.cells, last);
-    row.cells[first..start].fill_with(blank_cell);
-    row.cells[end..last_end].fill_with(blank_cell);
-    row.printed_spaces[first..start].fill(false);
-    row.printed_spaces[end..last_end].fill(false);
+    for range in [first..start, end..last_end] {
+        if !range.is_empty() {
+            row.clear_expanded_range(range, style.fg, style.fg_index, style.bg, style.bg_index);
+        }
+    }
 }
 
 #[inline(always)]
@@ -993,7 +995,7 @@ fn write_styled_glyph(
         row.wrap_end = None;
     }
     if row.has_wide_cells {
-        clear_overlapping_cells(row, col, col + width);
+        clear_overlapping_cells(row, col, col + width, style);
     }
     row.cells[col] = s.clone();
     row.printed_spaces[col..col + width].fill(false);

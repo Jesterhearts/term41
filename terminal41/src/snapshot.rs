@@ -219,7 +219,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let status_line_row = view::status_line_row(&terminal.active).map(|_| vp_rows);
     let page_view = crate::screen::page_memory_active(&terminal.active)
         .then(|| crate::screen::screen_viewport(&terminal.active, &terminal.viewport));
-    let rendered_len = if terminal.on_alt_screen {
+    let rendered_len = if terminal.on_alt_screen || page_view.is_some() {
         vp_rows
     } else {
         (crate::screen::rendered_rows_len_for_viewport(&terminal.active, &terminal.viewport) as u32)
@@ -450,9 +450,9 @@ fn snapshot_grid_row(
     let cols = grid_row.line_attr.display_cols(terminal.viewport.cols);
 
     let text_hit = |c| {
-        let slice = grid_row.sized_text_at(c as usize);
-        let offset = u64::from(slice.map_or(0, |slice| slice.row_offset));
-        (offset, slice.map_or(c, |slice| slice.col as u32))
+        let columns_per_cell = u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
+        let (offset, col) = grid_row.text_hit(c * columns_per_cell);
+        (u64::from(offset), col)
     };
     let mut snapshot = RowSnapshot {
         screen_row: row,

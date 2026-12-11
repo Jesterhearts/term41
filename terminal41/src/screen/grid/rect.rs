@@ -39,6 +39,7 @@ pub(crate) fn fill_rect(
         sized::erase_intersecting(grid, abs, left..right_excl, false);
         erase_wide_at_rect_edges(grid, abs, left, right_excl);
         let row = &mut grid.rows[abs];
+        row.extend_wrap_end(right_excl);
         row.invalidate_kitty_placeholders();
         row.may_have_kitty_placeholder |= ch.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);
         for c in left..right_excl {
@@ -204,6 +205,7 @@ pub(crate) fn copy_rect(
         sized::erase_intersecting(grid, abs, dst_left..dst_left + count, false);
         erase_wide_at_rect_edges(grid, abs, dst_left, dst_left + count);
         grid.rows[abs].paste_range(snap, dst_left, count);
+        grid.rows[abs].extend_wrap_end(dst_left + count);
         if let Some(span) = snap.grapheme_span_at(count)
             && span.start < count
         {
