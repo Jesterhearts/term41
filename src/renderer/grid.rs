@@ -171,9 +171,12 @@ mod tests {
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, snapshot_output) = terminal_snapshot_buffer(&mut terminal);
+        #[cfg(not(feature = "hardware-accelerated"))]
+        drop(snapshot_output);
         let tab = Tab {
             id,
             terminal: Arc::new(Mutex::new(terminal)),
+            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: Arc::new(Mutex::new(snapshot_output)),
             pty,
             window_sync_epoch: 0,

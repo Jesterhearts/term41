@@ -2871,6 +2871,30 @@ mod tests {
         assert_eq!(resumed.snap.cursor, Some((1, 1)));
         assert!(resumed.visible_images.is_empty());
         assert_ne!(resumed.blink_off, first.blink_off);
+
+        let fonts = FontSystem::new(None, 16.0, 1);
+        let height = fonts.cell_height * 3;
+        let layout = FrameLayout::new(&fonts, 0, false, height);
+        let positions = [&first, &frozen, &resumed].map(|frame| {
+            let snap = &frame.snap;
+            let anchor =
+                renderer41::ime_cursor_rect(&fonts, 0, false, height, snap.cursor.unwrap(), snap);
+            let preedit = renderer41::overlay::preedit(
+                snap,
+                &renderer41::PreeditState {
+                    text: "abc".into(),
+                    cursor: None,
+                },
+                &layout,
+            );
+            assert_eq!(
+                (preedit.labels[0].x, preedit.labels[0].y),
+                (anchor.0, anchor.1)
+            );
+            (anchor.0, anchor.1)
+        });
+        assert_eq!(positions[0], positions[1]);
+        assert_eq!(positions[2].0, positions[0].0 + fonts.cell_width as f32);
     }
 
     #[test]

@@ -3564,6 +3564,28 @@ mod tests {
                 writer.write(b"x").unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock
             );
+            let rejected_key = Key::Character("b".into());
+            let rejected_physical = PhysicalKey::Code(KeyCode::KeyB);
+            handle_key_press(
+                &mut host,
+                rejected_key.clone(),
+                KeyLocation::Standard,
+                rejected_physical,
+                false,
+                rejected_key.clone(),
+                None,
+            );
+            assert!(
+                !host
+                    .keyboard
+                    .forwarded_keys
+                    .contains_key(&rejected_physical)
+            );
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                "Terminal input was dropped: the queue is full"
+            );
+            handle_key_release(&mut host, rejected_physical, &rejected_key);
             handle_key_release(&mut host, physical, &key);
             assert_eq!(
                 read_pty_until(&mut reader, b"\x1b[97;1:3u", timeout),

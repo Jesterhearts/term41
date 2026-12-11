@@ -1849,6 +1849,7 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
         renderer.tabs.push(Tab {
             id,
             terminal: endpoint.terminal.clone(),
+            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
@@ -2008,6 +2009,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         renderer.tabs.push(Tab {
             id,
             terminal: endpoint.terminal.clone(),
+            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
@@ -2129,6 +2131,7 @@ fn check_last_tab_recording_close(child_exited: bool) {
         let tab = Tab {
             id,
             terminal: endpoint.terminal.clone(),
+            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,

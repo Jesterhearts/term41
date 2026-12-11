@@ -211,27 +211,11 @@ pub(crate) struct SpawnedSession {
     session: Option<session::Session>,
 }
 
-struct PendingPresentation {
-    requester: Option<WindowRequester>,
-    deadline: Instant,
-}
-
-fn presentation_failure(
-    startup: &StartupState,
-    deadline: Instant,
-    now: Instant,
-) -> Option<&'static str> {
-    if startup.launch_presented {
-        None
-    } else if startup.software_only
-        && startup.present_failures >= crate::window_host::MAX_PRESENT_FAILURES
-    {
-        Some("software: could not present the first frame")
-    } else if now >= deadline {
-        Some("Window did not present its first frame in time")
-    } else {
-        None
-    }
+fn presentation_failure(startup: &StartupState) -> Option<&'static str> {
+    (!startup.launch_presented
+        && startup.software_only
+        && startup.present_failures >= crate::window_host::MAX_PRESENT_FAILURES)
+        .then_some("software: could not present the first frame")
 }
 
 impl PreparedWindow {
@@ -490,7 +474,7 @@ struct PendingMove {
 struct AppHost {
     pending_local_windows: usize,
     configuring_windows: HashMap<WindowId, PendingWindow>,
-    pending_presentations: HashMap<WindowAddress, PendingPresentation>,
+    pending_presentations: HashMap<WindowAddress, Option<WindowRequester>>,
     server: Option<Server>,
     proxy: WindowEventSender,
     windows: HashMap<WindowId, WindowHost>,
@@ -916,8 +900,8 @@ impl AppHost {
         &mut self,
         address: WindowAddress,
     ) {
-        if let Some(pending) = self.pending_presentations.remove(&address) {
-            self.finish_window_launch(pending.requester.as_ref(), LaunchReply::Opened);
+        if let Some(requester) = self.pending_presentations.remove(&address) {
+            self.finish_window_launch(requester.as_ref(), LaunchReply::Opened);
         }
     }
 
@@ -982,14 +966,14 @@ impl AppHost {
     ) {
         if let Some(host) = self.windows.remove(&id) {
             let address = host.render.event_proxy.address;
-            if let Some(pending) = self.pending_presentations.remove(&address)
-                && (pending.requester.is_some() || result.is_err())
+            if let Some(requester) = self.pending_presentations.remove(&address)
+                && (requester.is_some() || result.is_err())
             {
                 let message = result
                     .err()
                     .unwrap_or("Window closed before its first frame");
                 self.finish_window_launch(
-                    pending.requester.as_ref(),
+                    requester.as_ref(),
                     LaunchReply::PossiblyStarted(message.into()),
                 );
             }
@@ -1227,13 +1211,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     self.open_prepared_window(event_loop, pending, address, *spawned)
                 }) {
                     Ok(address) => {
-                        self.pending_presentations.insert(
-                            address,
-                            PendingPresentation {
-                                requester,
-                                deadline: Instant::now() + Duration::from_secs(15),
-                            },
-                        );
+                        self.pending_presentations.insert(address, requester);
                     }
                     Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
                 }
@@ -1359,11 +1337,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
         }
         let failed: Vec<_> = self
             .pending_presentations
-            .iter()
-            .filter_map(|(address, pending)| {
+            .keys()
+            .filter_map(|address| {
                 let startup = &self.windows.get(&address.id)?.startup;
-                presentation_failure(startup, pending.deadline, now)
-                    .map(|error| (address.id, error))
+                presentation_failure(startup).map(|error| (address.id, error))
             })
             .collect();
         for (id, error) in failed {
@@ -1427,11 +1404,6 @@ impl ApplicationHandler<AppEvent> for AppHost {
             .into_iter()
             .chain(self.show_pending_toast())
             .chain(
-                self.pending_presentations
-                    .values()
-                    .map(|pending| pending.deadline),
-            )
-            .chain(
                 self.configuring_windows
                     .values()
                     .filter(|pending| pending.spawning.is_none())
@@ -1467,20 +1439,17 @@ mod tests {
         let (mut window, replies) = crate::window_host::headless_host();
         let address = window.render.event_proxy.address;
         let now = Instant::now();
-        let deadline = now + Duration::from_secs(5);
         window.startup.software_only = true;
         window.startup.present_failures = 1;
-        assert_eq!(presentation_failure(&window.startup, deadline, now), None);
+        assert_eq!(presentation_failure(&window.startup), None);
+        window.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
+        assert!(presentation_failure(&window.startup).is_some());
         window.startup.launch_presented = true;
-        assert_eq!(
-            presentation_failure(&window.startup, deadline, deadline),
-            None
-        );
+        assert_eq!(presentation_failure(&window.startup), None);
 
         window.startup.launch_presented = false;
         window.startup.software_only = false;
-        assert_eq!(presentation_failure(&window.startup, deadline, now), None);
-        assert!(presentation_failure(&window.startup, deadline, deadline).is_some());
+        assert_eq!(presentation_failure(&window.startup), None);
         assert!(
             window
                 .handle_message(WindowMessage::UseSoftwareRenderer)
@@ -1490,13 +1459,8 @@ mod tests {
         let proxy = window.render.event_proxy.clone();
         let mut app = AppHost::new(proxy.event_sender(), None, None, now);
         app.windows.insert(address.id, window);
-        app.pending_presentations.insert(
-            address,
-            PendingPresentation {
-                requester: Some(WindowRequester::Local(proxy)),
-                deadline,
-            },
-        );
+        app.pending_presentations
+            .insert(address, Some(WindowRequester::Local(proxy)));
         app.window_presented(address);
         app.window_presented(address);
         app.close_window(address.id, Ok(()));

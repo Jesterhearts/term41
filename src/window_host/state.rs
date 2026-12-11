@@ -220,6 +220,7 @@ pub(crate) struct TabRestore {
 pub(crate) struct Tab {
     pub(crate) id: TabId,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
+    #[cfg(feature = "hardware-accelerated")]
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     /// Signal the terminal thread to stop before dropping the PTY.
     pub(crate) terminal_thread: Arc<TerminalThread>,
