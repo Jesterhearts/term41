@@ -1,8 +1,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
@@ -20,13 +19,14 @@ const GLOBAL_HISTORY_RETENTION_MULTIPLIER: usize = 20;
 const HISTORY_OPEN_MAX_WAIT: Duration = Duration::from_secs(4);
 const HISTORY_WRITE_RETRY_WINDOW: Duration = Duration::from_secs(4);
 const HISTORY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(50);
+const HISTORY_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct HistoryWriter {
     tx: Option<mpsc::SyncSender<HistoryJob>>,
     join_handle: Option<JoinHandle<()>>,
     dropped_writes: u64,
-    closing: Arc<AtomicBool>,
+    shutdown_deadline: Arc<OnceLock<Instant>>,
 }
 
 type HistoryOperation = Box<dyn FnOnce(Result<&HistoryStore, &HistoryError>) + Send>;
@@ -51,7 +51,7 @@ impl HistoryWriter {
         &mut self,
         request: StoreCommandRequest,
     ) {
-        assert!(self.enqueue_for_directory(request, None, |error| panic!("{error}")));
+        assert!(self.enqueue_for_directory(request, None, |_| {}));
     }
 
     pub(crate) fn enqueue_for_directory(
@@ -60,9 +60,10 @@ impl HistoryWriter {
         key: Option<history41::DirectoryKey>,
         failed: impl FnOnce(String) + Send + 'static,
     ) -> bool {
+        let shutdown_deadline = self.shutdown_deadline.clone();
         let queued = self.submit(move |store| {
             let result = match store {
-                Ok(store) => write_history_with_retry(store, request, key),
+                Ok(store) => write_history_with_retry(store, request, key, &shutdown_deadline),
                 Err(error) => Err(error.to_string()),
             };
             if let Err(error) = result {
@@ -100,11 +101,18 @@ fn write_history_with_retry(
     store: &HistoryStore,
     request: StoreCommandRequest,
     key: Option<history41::DirectoryKey>,
+    shutdown_deadline: &OnceLock<Instant>,
 ) -> Result<(), String> {
     let key = key.unwrap_or_else(|| history41::DirectoryKey::resolve(&request.cwd));
     let deadline = Instant::now() + HISTORY_WRITE_RETRY_WINDOW;
     // Keep the head job in place so a later delete cannot run before a retry.
     loop {
+        if shutdown_deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() >= *deadline)
+        {
+            return Err("history shutdown deadline elapsed".into());
+        }
         match history41::store_command_in_directory(store, request.clone(), key.clone()) {
             Err(error) if error.is_busy() && Instant::now() < deadline => {
                 thread::sleep(HISTORY_WRITE_RETRY_DELAY);
@@ -116,7 +124,8 @@ fn write_history_with_retry(
 
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
-        self.closing.store(true, Ordering::Release);
+        self.shutdown_deadline
+            .get_or_init(|| Instant::now() + HISTORY_SHUTDOWN_GRACE);
         self.tx.take();
         if let Some(handle) = self.join_handle.take()
             && let Err(error) = handle.join()
@@ -131,8 +140,8 @@ pub(crate) fn spawn_history_writer(
     external_change: impl FnMut() + Send + 'static,
 ) -> Option<HistoryWriter> {
     let (tx, rx) = mpsc::sync_channel::<HistoryJob>(HISTORY_WRITE_QUEUE_SIZE);
-    let closing = Arc::new(AtomicBool::new(false));
-    let worker_closing = closing.clone();
+    let shutdown_deadline = Arc::new(OnceLock::new());
+    let worker_deadline = shutdown_deadline.clone();
     let join_handle = thread::Builder::new()
         .name("history-writer".into())
         .spawn(move || {
@@ -141,7 +150,7 @@ pub(crate) fn spawn_history_writer(
                 rx,
                 history41::open_recovering,
                 Duration::from_secs(1),
-                &worker_closing,
+                &worker_deadline,
                 external_change,
             )
         })
@@ -154,7 +163,7 @@ pub(crate) fn spawn_history_writer(
         tx: Some(tx),
         join_handle: Some(join_handle),
         dropped_writes: 0,
-        closing,
+        shutdown_deadline,
     })
 }
 
@@ -163,7 +172,7 @@ fn run_history_jobs(
     rx: mpsc::Receiver<HistoryJob>,
     mut open: impl FnMut(&Path) -> Result<HistoryStore, history41::HistoryError>,
     retry_delay: Duration,
-    closing: &AtomicBool,
+    shutdown_deadline: &OnceLock<Instant>,
     mut external_change: impl FnMut(),
 ) {
     let mut store: Option<HistoryStore> = None;
@@ -172,6 +181,15 @@ fn run_history_jobs(
     let mut attempted_final_open = false;
     let mut external_version = None;
     let mut refresh_at = Instant::now();
+    let timed_out = || {
+        shutdown_deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() >= *deadline)
+    };
+    let shutdown_error = HistoryError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "history shutdown deadline elapsed",
+    ));
     loop {
         let job = if let Some(store) = &store {
             let now = Instant::now();
@@ -195,7 +213,10 @@ fn run_history_jobs(
             job
         };
         while store.is_none() {
-            let shutting_down = closing.load(Ordering::Acquire);
+            if timed_out() {
+                break;
+            }
+            let shutting_down = shutdown_deadline.get().is_some();
             if let Some(error) = &failure {
                 let now = Instant::now();
                 if matches!(error, HistoryError::UnsupportedSchema(_))
@@ -227,9 +248,13 @@ fn run_history_jobs(
                 }
             }
         }
-        let result = store
-            .as_ref()
-            .ok_or_else(|| failure.as_ref().expect("opening history returned an error"));
+        let result = if timed_out() {
+            Err(&shutdown_error)
+        } else {
+            store
+                .as_ref()
+                .ok_or_else(|| failure.as_ref().expect("opening history returned an error"))
+        };
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.operation)(result)))
             .is_err()
         {
@@ -277,8 +302,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(2);
         let (failed, failure) = mpsc::channel();
         let (resume, resumed) = mpsc::channel();
-        let closing = Arc::new(AtomicBool::new(false));
-        let worker_closing = closing.clone();
+        let shutdown_deadline = Arc::new(OnceLock::new());
+        let worker_deadline = shutdown_deadline.clone();
         let worker_path = path.clone();
         let join_handle = thread::spawn(move || {
             let mut first = true;
@@ -294,7 +319,7 @@ mod tests {
                     history41::open_recovering(path)
                 },
                 Duration::ZERO,
-                &worker_closing,
+                &worker_deadline,
                 || {},
             );
         });
@@ -302,7 +327,7 @@ mod tests {
             tx: Some(tx),
             join_handle: Some(join_handle),
             dropped_writes: 0,
-            closing: closing.clone(),
+            shutdown_deadline: shutdown_deadline.clone(),
         };
         for command in ["first", "second"] {
             writer.enqueue(store_request(
@@ -312,7 +337,9 @@ mod tests {
             ));
         }
         failure.recv_timeout(Duration::from_secs(5)).unwrap();
-        closing.store(true, Ordering::Release);
+        shutdown_deadline
+            .set(Instant::now() + HISTORY_SHUTDOWN_GRACE)
+            .unwrap();
         resume.send(()).unwrap();
         drop(writer);
         let history = history41::open_recovering(&path).unwrap();
@@ -398,6 +425,40 @@ mod tests {
     }
 
     #[test]
+    fn contended_history_jobs_share_one_shutdown_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        drop(history41::open(&path).unwrap());
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut writer = spawn_history_writer(path, || {}).unwrap();
+        let (failed, failures) = mpsc::channel();
+        for index in 0..8 {
+            let failed = failed.clone();
+            assert!(writer.enqueue_for_directory(
+                store_request(
+                    format!("write {index}"),
+                    dir.path().into(),
+                    &CommandEditorConfig::default()
+                ),
+                None,
+                move |error| failed.send(error).unwrap(),
+            ));
+        }
+        drop(failed);
+        let (done, stopped) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            drop(writer);
+            let _ = done.send(());
+        });
+        let shutdown = stopped.recv_timeout(Duration::from_secs(8));
+        lock.execute_batch("ROLLBACK").unwrap();
+        owner.join().unwrap();
+        shutdown.unwrap();
+        assert_eq!(failures.try_iter().count(), 8);
+    }
+
+    #[test]
     fn queued_history_keeps_the_directory_selected_at_submission() {
         let root = tempfile::tempdir().unwrap();
         let before = root.path().join("before");
@@ -477,7 +538,7 @@ mod tests {
                 Err(HistoryError::UnsupportedSchema(42))
             },
             Duration::ZERO,
-            &AtomicBool::new(false),
+            &OnceLock::new(),
             || {},
         );
         assert_eq!(opens, 1);
@@ -499,8 +560,8 @@ mod tests {
         let lock = std::fs::File::create(dir.join("history.sqlite3.open.lock")).unwrap();
         lock.lock().unwrap();
         let (tx, rx) = mpsc::sync_channel(4);
-        let closing = Arc::new(AtomicBool::new(false));
-        let worker_closing = closing.clone();
+        let shutdown_deadline = Arc::new(OnceLock::new());
+        let worker_deadline = shutdown_deadline.clone();
         let join_handle = thread::spawn(move || {
             let mut failures_left = 3;
             let mut lock = Some(lock);
@@ -524,7 +585,7 @@ mod tests {
                     result
                 },
                 Duration::from_millis(20),
-                &worker_closing,
+                &worker_deadline,
                 || {},
             );
         });
@@ -532,7 +593,7 @@ mod tests {
             tx: Some(tx),
             join_handle: Some(join_handle),
             dropped_writes: 0,
-            closing,
+            shutdown_deadline,
         };
         let config = CommandEditorConfig::default();
         let discarded = dir.join("discarded");
