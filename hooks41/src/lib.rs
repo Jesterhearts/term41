@@ -86,6 +86,9 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
         if [[ $__term41_atuin != /* ]]; then
           __term41_atuin="$1/$__term41_atuin"
         fi
+        if [[ $OSTYPE == msys* ]]; then
+          __term41_atuin="/$(/usr/bin/cygpath -am -- "$__term41_atuin")" || return
+        fi
         printf '\033]133;H;atuin;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_atuin")"
         return
       fi
@@ -121,9 +124,16 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_wrap_prompt() {
+    local __term41_old_prefix=${__term41_ps1_prefix-}
+    __term41_prompt_serial=$(( ${__term41_prompt_serial:-0} + 1 ))
+    __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial"'\007\]'
+    if [[ -n $__term41_old_prefix && $PS1 == "$__term41_old_prefix"* ]]; then
+      PS1="$__term41_ps1_prefix${PS1#"$__term41_old_prefix"}"
+      return
+    fi
     case "$PS1" in
       *"]133;B"*) ;;
-      *) PS1='\[\033]133;A\007\]'"${PS1}"'\[\033]133;B\007\]' ;;
+      *) PS1="$__term41_ps1_prefix${PS1}"'\[\033]133;B\007\]' ;;
     esac
   }
 
@@ -1159,6 +1169,7 @@ fn write_hook(
         .replace("133;R;end", &format!("133;R;end;term41={prompt_token}"))
         .replace("133;P;", &format!("133;P;term41={prompt_token};"))
         .replace("133;H;", &format!("133;H;term41={prompt_token};"))
+        .replace("133;A;bash=", &format!("133;A;term41={prompt_token};bash="))
         .replace("133;B", &format!("133;B;term41={prompt_token}"));
     fs::write(&path, contents)?;
     Ok(path)
@@ -1586,7 +1597,7 @@ __term41_precmd
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0"]);
+        assert_eq!(osc133_markers(&stdout), ["A;bash=1", "B", "C", "D;0"]);
         assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
     }
 

@@ -39,6 +39,8 @@ pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
+    bash_prompt_serial: Option<u64>,
+    redrawing_bash_prompt: bool,
     pending_directory: Option<(PathBuf, PathBuf)>,
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
     pending_history: Option<ShellHistoryFile>,
@@ -107,9 +109,10 @@ impl ShellPromptTrust {
                         || phase == ShellIntegrationPhase::Command && self.authenticated)
                     && self.matches_token(args);
                 if self.authenticated {
-                    if phase == ShellIntegrationPhase::Prompt {
+                    if phase == ShellIntegrationPhase::Prompt && !self.redrawing_bash_prompt {
                         self.prompt_id = self.prompt_id.wrapping_add(1);
                     }
+                    self.redrawing_bash_prompt = false;
                     if let Some(directory) = self.pending_directory.take() {
                         self.directory = Some(directory);
                     }
@@ -121,9 +124,21 @@ impl ShellPromptTrust {
                 }
             }
             Some(ShellIntegrationAction::PromptStart) => {
+                let (token, serial) = split_osc(args);
+                let serial = (protocol == b"133" && self.matches_token(token))
+                    .then(|| serial.strip_prefix(b"bash="))
+                    .flatten()
+                    .and_then(|value| std::str::from_utf8(value).ok()?.parse::<u64>().ok());
+                self.redrawing_bash_prompt = self.authenticated
+                    && phase == ShellIntegrationPhase::Command
+                    && serial.is_some()
+                    && serial == self.bash_prompt_serial;
+                self.bash_prompt_serial = serial;
                 self.authenticated = false;
-                self.directory = None;
-                self.history = None;
+                if !self.redrawing_bash_prompt {
+                    self.directory = None;
+                    self.history = None;
+                }
             }
             Some(_) => self.reset_prompt(),
             None => {}
