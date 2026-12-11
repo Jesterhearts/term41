@@ -69,7 +69,8 @@ pub fn shutdown_platform_workers() {
 }
 
 fn stop_child(child: &WorkerChild) {
-    if let Some(mut child) = child.lock().unwrap().take() {
+    let child = child.lock().unwrap().take();
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }

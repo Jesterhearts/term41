@@ -399,6 +399,9 @@ Relative `background_image` and `command_editor.completion_files` paths are reso
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop
 shortcuts as well.
 
+A completion catalog keeps its last valid entries if it cannot be read or parsed. To remove those
+entries, remove the file from `completion_files` or replace its contents with `[]`.
+
 Some individual settings accept invalid values by using their field defaults. Run with `warning`
 level logging to see parsing issues.
 

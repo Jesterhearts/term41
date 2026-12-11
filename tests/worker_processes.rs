@@ -454,15 +454,30 @@ fn clipboard_worker_answers_ping_and_exits_on_input_close() {
     let mut input = worker.stdin.take().unwrap();
     let mut output = worker.stdout.take().unwrap();
     let (send, response) = mpsc::channel();
+    let (release, keep_open) = mpsc::channel::<()>();
     let transport = std::thread::spawn(move || {
         let mut reply = [0; 5];
         let result = input
             .write_all(&[1, 0, 0, 0, 0])
             .and_then(|()| output.read_exact(&mut reply));
-        drop(input);
         let _ = send.send(result.map(|()| reply));
+        let _ = keep_open.recv();
+        drop(input);
     });
     let response = response.recv_timeout(Duration::from_secs(5));
+    #[cfg(target_os = "linux")]
+    let address_space_limit = fs::read_to_string(format!("/proc/{}/limits", worker.id()))
+        .ok()
+        .and_then(|limits| {
+            limits.lines().find_map(|line| {
+                line.strip_prefix("Max address space")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        });
+    drop(release);
     if !matches!(&response, Ok(Ok(_))) {
         let _ = worker.kill();
     }
@@ -481,6 +496,8 @@ fn clipboard_worker_answers_ping_and_exits_on_input_close() {
     transport.join().unwrap();
     assert_eq!(response.unwrap().unwrap(), [1, 0, 0, 0, 0]);
     assert!(status.success());
+    #[cfg(target_os = "linux")]
+    assert!(address_space_limit.is_some_and(|limit| limit <= 768 * 1024 * 1024));
 }
 
 #[cfg(target_os = "linux")]
