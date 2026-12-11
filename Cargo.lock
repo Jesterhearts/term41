@@ -905,15 +905,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cueue"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15e3966aa4f9aa60fd145e3590621b395ed4d89ebae801aa8dc4777fc1eddbf0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3626,7 +3617,6 @@ dependencies = [
 name = "pty-pipe41"
 version = "0.2.2"
 dependencies = [
- "cueue",
  "hooks41",
  "libc",
  "log",
@@ -4701,7 +4691,6 @@ dependencies = [
  "commands41",
  "config41",
  "criterion",
- "cueue",
  "dirs 7.0.0",
  "embed-resource",
  "flate2",

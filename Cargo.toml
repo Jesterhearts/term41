@@ -33,7 +33,6 @@ bitflags             = "2.13.2"
 clip41               = { path = "clip41" }
 commands41           = { path = "commands41" }
 config41             = { path = "config41" }
-cueue                = "0.6.0"
 dirs                 = "7.0.0"
 flate2               = "1.1.11"
 font41               = { path = "font41" }
@@ -93,7 +92,6 @@ cfg-if                         = "1.0.5"
 clip41.workspace               = true
 commands41.workspace           = true
 config41.workspace             = true
-cueue.workspace                = true
 dirs.workspace                 = true
 flate2.workspace               = true
 font41.workspace               = true

@@ -4,7 +4,6 @@ version = "0.2.2"
 edition = "2024"
 
 [dependencies]
-cueue.workspace       = true
 hooks41.workspace     = true
 libc                  = "0.2.191"
 log.workspace         = true
