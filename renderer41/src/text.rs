@@ -71,6 +71,7 @@ pub struct CollectedGlyph {
     pub synth_bold: bool,
     pub synth_italic: bool,
     pub layout: GlyphLayout,
+    pub fills_cell: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -152,14 +153,14 @@ pub fn glyph_y(
 }
 
 pub fn terminal_glyph_y(
-    font_index: usize,
+    fills_cell: bool,
     row_top: f32,
     cell_h: f32,
     layout: GlyphLayout,
     offset: f32,
     texture: Range<f32>,
 ) -> Option<(Range<f32>, Range<f32>)> {
-    if font41::is_cell_graphic(font_index)
+    if fills_cell
         && layout.columns.is_none()
         && layout.size.vertical_layout(layout.row_offset) == (0.0, 1.0)
     {
@@ -317,6 +318,10 @@ pub fn collect_row_glyphs(
                 resolve_painted_cell(snap, snap_row, row, u32::from(col), block_cursor, false);
 
             collected.push(CollectedGlyph {
+                fills_cell: font41::is_cell_graphic(sg.font_index)
+                    || sg.font_index == font41::DRCS_FONT_INDEX
+                        && drcs
+                            .is_some_and(|context| font41::drcs_fills_cell(context, sg.glyph_id)),
                 font_index: sg.font_index,
                 glyph_id: sg.glyph_id,
                 cells_wide: sg.cells_wide,
@@ -426,9 +431,74 @@ mod tests {
         let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
         for top in [0.0, 17.0] {
             assert_eq!(
-                terminal_glyph_y(glyph.font_index, top, 17.0, layout, 0.0, texture.clone()),
+                terminal_glyph_y(
+                    font41::is_cell_graphic(glyph.font_index),
+                    top,
+                    17.0,
+                    layout,
+                    0.0,
+                    texture.clone()
+                ),
                 Some((top..top + 17.0, texture.clone()))
             );
+        }
+    }
+
+    #[test]
+    fn downloaded_full_cell_glyphs_fill_fractional_rows_but_partial_glyphs_do_not() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"xx");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.read().as_ref().clone();
+        let row = std::sync::Arc::make_mut(&mut snap.rows[0]);
+        let geometry = font41::DrcsGeometryClass::Col80Line24;
+        let mut definitions = std::collections::HashMap::new();
+        for (slot, full_cell) in [true, false].into_iter().enumerate() {
+            let glyph_id = slot as u16;
+            row.cells[slot] = SmolStr::new(font41::encode_drcs_char(glyph_id).unwrap().to_string());
+            definitions.insert(
+                (geometry, glyph_id),
+                font41::DrcsGlyphDef {
+                    glyph_id,
+                    width: 3,
+                    height: 4,
+                    full_cell,
+                    pixels: vec![1; 12],
+                },
+            );
+        }
+        snap.drcs_glyphs = definitions.into();
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 0, 2, None, false, false);
+        assert_eq!(glyphs.len(), 2);
+        let fitted = fonts.cell_height as f32 + 0.5;
+        for (glyph, full_cell) in glyphs.iter().zip([true, false]) {
+            assert_eq!(glyph.fills_cell, full_cell);
+            let raster = fonts.rasterize_glyph_with_drcs(
+                glyph.font_index,
+                glyph.glyph_id,
+                1,
+                Some(font41::DrcsContext {
+                    geometry,
+                    glyphs: &snap.drcs_glyphs,
+                }),
+            );
+            for top in [0.0, fitted] {
+                let (y, _) = terminal_glyph_y(
+                    glyph.fills_cell,
+                    top,
+                    fitted,
+                    glyph.layout,
+                    if full_cell { 0.0 } else { 2.0 },
+                    0.0..raster.height as f32,
+                )
+                .unwrap();
+                if full_cell {
+                    assert_eq!(y, top..top + fitted);
+                } else {
+                    assert_eq!(y.end - y.start, 4.0);
+                }
+            }
         }
     }
 
