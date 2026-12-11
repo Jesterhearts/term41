@@ -47,6 +47,7 @@ pub(super) struct ClipboardWorker {
 #[derive(Default)]
 struct AfterWrite {
     write_deadline: Option<Instant>,
+    queued_write: Option<(Request, Instant)>,
     selection_before_read: Option<String>,
     read: Option<(Request, Instant)>,
     primary_selection: Option<String>,
@@ -124,8 +125,9 @@ impl WorkerBackend {
     fn get(
         &mut self,
         kind: ClipboardKind,
+        ordered_after_copy: bool,
     ) -> Result<String, arboard::Error> {
-        if kind == ClipboardKind::Primary && self.primary_write_failed {
+        if ordered_after_copy && kind == ClipboardKind::Primary && self.primary_write_failed {
             return Err(arboard::Error::ContentNotAvailable);
         }
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
@@ -210,10 +212,20 @@ fn run(
 ) {
     let mut backend = WorkerBackend::default();
     let mut next = None;
-    while let Some(request) = next.take().or_else(|| requests.recv().ok()) {
+    loop {
+        let (request, ordered_after_copy) = match next.take() {
+            Some(request) => (request, true),
+            None => {
+                // An independent read can see a fresh selection set by another
+                // app.
+                backend.primary_write_failed = false;
+                let Ok(request) = requests.recv() else { break };
+                (request, false)
+            }
+        };
         match request {
             Request::GetText(kind, reply, wake) => {
-                let result = backend.get(kind);
+                let result = backend.get(kind, ordered_after_copy);
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
                 if let Some(thread) = wake {
@@ -221,7 +233,7 @@ fn run(
                 }
             }
             Request::ReadText(kind, callback) => {
-                let text = backend.get(kind).ok();
+                let text = backend.get(kind, ordered_after_copy).ok();
                 next = finish_request(&idle, after_write);
                 callback(text);
             }
@@ -265,6 +277,16 @@ fn finish_request(
     after_write: &Mutex<AfterWrite>,
 ) -> Option<Request> {
     let mut state = after_write.lock().unwrap();
+    while let Some((write, deadline)) = state.queued_write.take() {
+        if Instant::now() < deadline {
+            return Some(write);
+        }
+        drop(state);
+        if let Request::SetSelections(_, _, callback) = write {
+            callback(super::WriteOutcome::Failed);
+        }
+        state = after_write.lock().unwrap();
+    }
     if let Some(text) = state.selection_before_read.take() {
         return Some(Request::SetPrimarySelection(text));
     }
@@ -321,6 +343,19 @@ fn admit(
     let mut state = worker.after_write.lock().unwrap();
     let idle = worker.idle.lock().unwrap().try_recv();
     let now = Instant::now();
+    if matches!(idle, Err(mpsc::TryRecvError::Empty))
+        && matches!(request, Request::SetSelections(..))
+        && state.write_deadline.is_some_and(|deadline| now < deadline)
+        && state.queued_write.is_none()
+        && state.read.is_none()
+        && state.primary_selection.is_none()
+        && state.selection_before_read.is_none()
+    {
+        let deadline = now + REQUEST_TIMEOUT;
+        state.queued_write = Some((request, deadline));
+        state.write_deadline = Some(deadline);
+        return Ok(());
+    }
     if matches!(idle, Err(mpsc::TryRecvError::Empty))
         && let Request::SetPrimarySelection(text) = request
     {
@@ -479,6 +514,39 @@ mod tests {
     }
 
     #[test]
+    fn a_second_ordered_write_is_queued_ahead_of_a_later_read() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        let mut backend = WorkerBackend {
+            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
+            ..Default::default()
+        };
+        begin_set_selections(&worker, vec![kind], "first".into(), Box::new(|_| {})).unwrap();
+        let Request::SetSelections(_, first, _) = requests.recv().unwrap() else {
+            panic!("first write")
+        };
+        begin_set_selections(&worker, vec![kind], "second".into(), Box::new(|_| {})).unwrap();
+        assert!(
+            begin_set_selections(&worker, vec![kind], "overflow".into(), Box::new(|_| {})).is_err()
+        );
+        let read = begin_get_text(&worker, kind, None, true).unwrap();
+
+        backend.set(kind, &first).unwrap();
+        let Some(Request::SetSelections(_, second, _)) = finish_request(&idle, &worker.after_write)
+        else {
+            panic!("second write")
+        };
+        backend.set(kind, &second).unwrap();
+        let Some(Request::GetText(kind, reply, _)) = finish_request(&idle, &worker.after_write)
+        else {
+            panic!("read")
+        };
+        reply.send(backend.get(kind, true)).unwrap();
+        assert_eq!(read.recv().unwrap().unwrap(), "second");
+    }
+
+    #[test]
     fn a_paste_waits_for_the_newest_automatic_primary_copy() {
         let (worker, requests, idle) = worker_channels();
         idle.send(()).unwrap();
@@ -508,14 +576,27 @@ mod tests {
         else {
             panic!("paste must run after the copy");
         };
-        callback(backend.get(kind).ok());
+        callback(backend.get(kind, true).ok());
         assert_eq!(receive.recv().unwrap().as_deref(), Some("newest"));
         let Some(Request::SetPrimarySelection(text)) = finish_request(&idle, &worker.after_write)
         else {
             panic!("the later copy must run after the paste");
         };
         backend.set(ClipboardKind::Primary, &text).unwrap();
-        assert_eq!(backend.get(ClipboardKind::Primary).unwrap(), "later");
+        assert_eq!(backend.get(ClipboardKind::Primary, false).unwrap(), "later");
+    }
+
+    #[test]
+    fn a_failed_primary_copy_only_invalidates_the_paste_ordered_behind_it() {
+        let mut backend = WorkerBackend {
+            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
+            primary_write_failed: true,
+            ..Default::default()
+        };
+        // The backend can see new data even though the prior copy failed.
+        backend.fallback.set(ClipboardKind::Primary, "fresh");
+        assert!(backend.get(ClipboardKind::Primary, true).is_err());
+        assert_eq!(backend.get(ClipboardKind::Primary, false).unwrap(), "fresh");
     }
 
     #[test]
@@ -528,7 +609,10 @@ mod tests {
             backend.set(ClipboardKind::Clipboard, "draft").unwrap(),
             super::super::WriteOutcome::LocalOnly
         );
-        assert_eq!(backend.get(ClipboardKind::Clipboard).unwrap(), "draft");
+        assert_eq!(
+            backend.get(ClipboardKind::Clipboard, false).unwrap(),
+            "draft"
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -539,7 +623,10 @@ mod tests {
             backend.set(ClipboardKind::Primary, "primary").unwrap(),
             super::super::WriteOutcome::LocalOnly
         );
-        assert_eq!(backend.get(ClipboardKind::Primary).unwrap(), "primary");
+        assert_eq!(
+            backend.get(ClipboardKind::Primary, false).unwrap(),
+            "primary"
+        );
         assert!(backend.clipboard.is_none());
         assert!(backend.retry_at.is_none());
     }

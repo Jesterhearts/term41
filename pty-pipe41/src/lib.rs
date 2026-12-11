@@ -273,6 +273,8 @@ struct WriterQueue {
     chunks: VecDeque<WriterChunk>,
     bytes: usize,
     closed: bool,
+    failure: Option<String>,
+    on_failure: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 impl WriterQueue {
@@ -775,6 +777,21 @@ fn watch_child(
 }
 
 impl PtyWriter {
+    /// Report permanent native write failures, including one before
+    /// registration.
+    pub fn notify_write_failure(
+        &self,
+        notify: impl FnOnce(String) + Send + 'static,
+    ) {
+        let mut queue = self.queue.lock();
+        if let Some(failure) = queue.failure.take() {
+            drop(queue);
+            notify(failure);
+        } else {
+            queue.on_failure = Some(Box::new(notify));
+        }
+    }
+
     /// Returns a callback that rejects new input and stops the writer pump.
     pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + use<> {
         let queue = self.queue.clone();
@@ -974,7 +991,10 @@ fn pump_writer(
         }
         let end = (offset + MAX_READ_CHUNK).min(chunk.bytes.len());
         match writer.write(&chunk.bytes[offset..end]) {
-            Ok(0) => break,
+            Ok(0) => {
+                fail_writer(&reader, io::ErrorKind::WriteZero.into());
+                break;
+            }
             Ok(written) => {
                 offset += written;
                 // A partially written chunk still owns its entire allocation.
@@ -990,10 +1010,31 @@ fn pump_writer(
                 thread::park_timeout(IO_RETRY_INTERVAL);
             }
             Err(error) => {
-                debug!("PTY write failed: {error}");
+                fail_writer(&reader, error);
                 break;
             }
         }
+    }
+}
+
+fn fail_writer(
+    reader: &WriterQueueReader,
+    error: io::Error,
+) {
+    let message = error.to_string();
+    let mut queue = reader.0.lock();
+    if queue.closed {
+        return;
+    }
+    queue.closed = true;
+    queue.chunks.clear();
+    queue.bytes = 0;
+    if let Some(notify) = queue.on_failure.take() {
+        drop(queue);
+        notify(message);
+    } else {
+        debug!("PTY write failed: {message}");
+        queue.failure = Some(message);
     }
 }
 
@@ -1390,6 +1431,42 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_permanent_write_failure_discards_the_remainder_and_closes_input() {
+        struct FailingWriter(mpsc::Sender<Vec<u8>>, bool);
+        impl Write for FailingWriter {
+            fn write(
+                &mut self,
+                data: &[u8],
+            ) -> io::Result<usize> {
+                if std::mem::replace(&mut self.1, true) {
+                    return Err(io::Error::other("injected write failure"));
+                }
+                self.0.send(data[..2].to_vec()).unwrap();
+                Ok(2)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sent, bytes) = mpsc::channel();
+        let (notify, failed) = mpsc::channel();
+        let mut writer = PtyWriter::spawn(FailingWriter(sent, false)).unwrap();
+        writer.notify_write_failure(move |error| notify.send(error).unwrap());
+        writer.write(b"prefix").unwrap();
+        assert_eq!(
+            failed.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "injected write failure"
+        );
+        assert_eq!(bytes.recv_timeout(Duration::from_secs(5)).unwrap(), b"pr");
+        assert_eq!(
+            writer.write(b"later").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(bytes.try_recv().is_err());
     }
 
     #[test]

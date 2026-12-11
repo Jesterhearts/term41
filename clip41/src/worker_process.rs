@@ -245,7 +245,35 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
     if !matches!(args, [arg] if arg == WORKER_ARG) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = bound_native_clipboard_memory() {
+        eprintln!("could not set the clipboard worker memory limit: {error}");
+        return Some(ExitCode::FAILURE);
+    }
     Some(run_worker(ArboardClipboard::new, run_request))
+}
+
+#[cfg(target_os = "linux")]
+fn bound_native_clipboard_memory() -> rustix::io::Result<()> {
+    use rustix::process::Resource;
+    use rustix::process::getrlimit;
+    use rustix::process::setrlimit;
+
+    // Native decoding can allocate before arboard hands back an image. Allow
+    // room for the conversion, the bounded reply and the process itself.
+    let mut limit = getrlimit(Resource::As);
+    let ceiling = 768 * 1024 * 1024;
+    limit.current = Some(
+        limit
+            .current
+            .map_or(ceiling, |existing| existing.min(ceiling)),
+    );
+    limit.maximum = Some(
+        limit
+            .maximum
+            .map_or(ceiling, |existing| existing.min(ceiling)),
+    );
+    setrlimit(Resource::As, limit)
 }
 
 fn run_worker<Backend>(
