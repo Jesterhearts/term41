@@ -153,12 +153,12 @@ pub(crate) fn set_command_editor_view(
     host: &mut WindowHost,
     tab_id: TabId,
     mut view: Option<CommandLineView>,
-    allow_handoff: bool,
+    policy: super::shell_editing::ShellEditPolicy,
 ) -> Result<bool, &'static str> {
-    let sync_result = if let Some(view) = &view
+    let sync_result = if let Some(view) = &mut view
         && let Some(target) = host.input.endpoints.get_mut(&tab_id)
     {
-        super::sync_shell_input(target, view, allow_handoff)
+        super::sync_shell_input(target, view, policy)
     } else {
         Ok(false)
     };
@@ -223,7 +223,12 @@ pub(crate) fn refresh_command_editor_view_for_tab(
     tab_id: TabId,
 ) {
     let view = command_editor_view_for_tab(host, tab_id);
-    if let Err(error) = set_command_editor_view(host, tab_id, view, false) {
+    if let Err(error) = set_command_editor_view(
+        host,
+        tab_id,
+        view,
+        super::shell_editing::ShellEditPolicy::Local,
+    ) {
         show_toast(host, error);
     }
 }
@@ -253,7 +258,7 @@ pub(crate) fn command_editor_view_for_tab(
     let settings = command_editor_settings(
         &config,
         target.hooked_shell,
-        context.current_dir,
+        context.filesystem_dir,
         session_completion_home(target),
         command_words,
         history_entries,
@@ -274,16 +279,15 @@ pub(crate) fn editor_command_words(
         .command
         .catalog_updated
         .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(5));
-    let current_dir = endpoint
-        .terminal
-        .lock()
-        .local_reported_directory()
-        .map(std::path::Path::to_owned);
+    let terminal = endpoint.terminal.lock();
+    let current_dir = super::command_editor::completion_directory(&terminal);
     let key = CatalogKey::new(
         config,
         endpoint.shell_history.environment.as_deref(),
-        current_dir.as_deref(),
+        current_dir,
+        endpoint.hooked_shell,
     );
+    drop(terminal);
     let matches = host.command.catalog.matches(&key);
     if !host.command.catalog_loading && (stale || !matches) {
         let proxy = host.render.event_proxy.clone();
@@ -349,7 +353,7 @@ fn path_completion_request(
     let target = host.input.endpoints.get(&id)?;
     let context = command_editor_view_context(&target.terminal.lock())?;
     let settings = EditorSettings {
-        current_dir: context.current_dir,
+        current_dir: context.filesystem_dir,
         home_dir: session_completion_home(target),
         escape_character: target
             .hooked_shell
@@ -358,6 +362,76 @@ fn path_completion_request(
         ..EditorSettings::default()
     };
     target.command_editor.path_completion_request(&settings)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    use terminal41::test_support::TestTerm;
+
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    for (dir, name) in [(&first, "one"), (&second, "two")] {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join(format!("file-{name}")), b"").unwrap();
+        let tool = dir.join("bin").join(format!("tool-{name}"));
+        std::fs::write(&tool, b"").unwrap();
+        std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let logical = root.path().join("current");
+    symlink(&first, &logical).unwrap();
+    let mut term = TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("path-test"));
+    term.process(
+        format!(
+            "\x1b]7;file://localhost{}\x07\x1b]133;P;term41=path-test;file://localhost{}\x07\
+             \x1b]133;A\x07\x1b]133;B;term41=path-test\x07",
+            logical.display(),
+            first.display(),
+        )
+        .as_bytes(),
+    );
+    std::fs::remove_file(&logical).unwrap();
+    symlink(&second, &logical).unwrap();
+
+    let (mut host, events) = super::tests::headless_host();
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+    endpoint.shell_history.environment = Some(vec![("PATH".into(), "bin".into())].into());
+    commands41::apply_input(
+        &mut endpoint.command_editor,
+        commands41::EditorInput::Insert("cat ./file-".into()),
+        &EditorSettings::default(),
+    );
+    host.input.endpoints.insert(id, endpoint);
+    let request = path_completion_request(&host, id).unwrap();
+    let completions = request.scan();
+    let settings = EditorSettings {
+        current_dir: Some(first),
+        path_completion: PathCompletionSource::Background(Some(Arc::new(completions))),
+        ..EditorSettings::default()
+    };
+    assert_eq!(
+        host.input.endpoints[&id]
+            .command_editor
+            .view(&settings)
+            .completion
+            .as_deref(),
+        Some("one"),
+    );
+
+    editor_command_words(&mut host, id, &CommandEditorConfig::default());
+    let crate::app::AppEvent::Window(_, WindowMessage::CommandCatalogLoaded(catalog)) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the executable catalog");
+    };
+    assert!(catalog.names().iter().any(|name| name == "tool-one"));
+    assert!(!catalog.names().iter().any(|name| name == "tool-two"));
 }
 
 #[derive(Default)]

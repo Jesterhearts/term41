@@ -391,6 +391,12 @@ impl WindowHost {
                 self.command.catalog_loading = false;
                 refresh_command_editor_view(self);
             }
+            WindowMessage::CommandEditorConfigChanged => {
+                for endpoint in self.input.endpoints.values_mut() {
+                    endpoint.command_editor.invalidate_completions();
+                }
+                refresh_command_editor_view(self);
+            }
             WindowMessage::PathCompletionLoaded {
                 tab_id,
                 generation,

@@ -88,7 +88,7 @@ fn apply_editor_input(
     input: EditorInput,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    completion::discard_paths_for_other_directory(editor, settings);
+    completion::sync_completion_sources(editor, settings);
     if !matches!(&input, EditorInput::Insert(text) if undo::can_group_insert(text))
         && !matches!(&input, EditorInput::Vim(crate::VimKey::Text(_)))
     {

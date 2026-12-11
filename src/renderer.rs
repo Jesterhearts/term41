@@ -1135,8 +1135,13 @@ impl RenderHost {
         } else {
             CommandEditorConfigSync::PreserveRuntimeEnabled
         };
+        let editor_changed = self.config.command_editor != cfg.command_editor;
         self.config.command_editor = cfg.command_editor.clone();
         self.sync_input_state_from_config(editor_sync);
+        if editor_changed {
+            self.proxy
+                .send_event(WindowMessage::CommandEditorConfigChanged);
+        }
 
         if cfg.gutter != self.config.gutter {
             self.config.gutter = cfg.gutter;
@@ -1516,14 +1521,21 @@ impl RenderHost {
     fn sync_input_state(&mut self) {
         let mut input_state = self.input_state.lock();
         input_state.keybindings = self.config.keybindings.clone();
-        input_state.command_editor_config = synced_command_editor_config(
+        let new_config = synced_command_editor_config(
             &self.config.command_editor,
             &input_state.command_editor_config,
             CommandEditorConfigSync::PreserveRuntimeEnabled,
         );
-        if !input_state.command_editor_config.enabled {
+        if !new_config.enabled {
             input_state.command_editor_views.clear();
+        } else if input_state.command_editor_config != new_config {
+            for view in input_state.command_editor_views.values_mut() {
+                view.completion = None;
+                view.candidates.clear();
+                view.candidate_index = 0;
+            }
         }
+        input_state.command_editor_config = new_config;
         if !input_state
             .tab_order
             .iter()

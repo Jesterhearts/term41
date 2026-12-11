@@ -84,6 +84,7 @@ pub(crate) enum WindowMessage {
     AllHistoryLoaded(u64, Result<Vec<history41::StoredHistoryEntry>, String>),
     HistoryMutationFinished(Result<String, String>),
     CommandCatalogLoaded(CommandCatalog),
+    CommandEditorConfigChanged,
     PathCompletionLoaded {
         tab_id: TabId,
         generation: u64,

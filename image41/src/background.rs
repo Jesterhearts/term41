@@ -440,11 +440,14 @@ mod tests {
             std::fs::remove_file(path).unwrap();
             if animated {
                 let shared = &playback.source.0;
-                let (state, _) = shared.changed.wait_timeout_while(
-                    shared.state.lock().unwrap(),
-                    Duration::from_secs(5),
-                    |state| state.sequence == playback.seen && !state.finished,
-                ).unwrap();
+                let (state, _) = shared
+                    .changed
+                    .wait_timeout_while(
+                        shared.state.lock().unwrap(),
+                        Duration::from_secs(5),
+                        |state| state.sequence == playback.seen && !state.finished,
+                    )
+                    .unwrap();
                 assert!(state.sequence > playback.seen);
                 drop(state);
                 assert!(playback.advance().is_some());

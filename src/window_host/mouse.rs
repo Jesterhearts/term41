@@ -279,7 +279,7 @@ pub(crate) fn command_editor_settings_for_mouse(
         command_editor_settings(
             &config,
             shell,
-            context.current_dir,
+            context.filesystem_dir,
             home,
             command_words,
             history_entries,
@@ -340,7 +340,12 @@ pub(crate) fn insert_command_editor_text(
         reset_viewport_and_invalidate(&mut terminal);
         terminal.clear_selection();
     }
-    set_command_editor_view(host, tab_id, view, false)
+    set_command_editor_view(
+        host,
+        tab_id,
+        view,
+        super::shell_editing::ShellEditPolicy::Local,
+    )
 }
 
 pub(crate) fn permission_choice_at(

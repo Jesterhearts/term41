@@ -197,6 +197,7 @@ pub struct CommandEditor {
     completion_selection: Option<completion::CompletionSelection>,
     displayed_completion: Option<completion::DisplayedCompletion>,
     completion_catalog: std::cell::RefCell<completion::CommandCatalog>,
+    completion_sources: completion::CompletionSources,
 }
 
 impl Default for CommandEditor {
@@ -215,6 +216,7 @@ impl Default for CommandEditor {
             completion_selection: None,
             displayed_completion: None,
             completion_catalog: Default::default(),
+            completion_sources: Default::default(),
         }
     }
 }
@@ -262,7 +264,7 @@ impl CommandEditor {
         &mut self,
         settings: &EditorSettings,
     ) -> CommandLineView {
-        completion::discard_paths_for_other_directory(self, settings);
+        completion::sync_completion_sources(self, settings);
         let offer = completion::completion_offer(self, settings);
         let view = self.view_with_offer(offer.as_ref());
         self.displayed_completion = Some(completion::DisplayedCompletion {

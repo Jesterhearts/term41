@@ -506,6 +506,29 @@ pub(crate) struct CommandCatalog {
     sorted: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompletionSources {
+    words: Vec<String>,
+    commands: Vec<crate::CommandCompletion>,
+}
+
+pub(crate) fn sync_completion_sources(
+    editor: &mut CommandEditor,
+    settings: &EditorSettings,
+) {
+    let previous = &editor.completion_sources;
+    if previous.words != settings.completion_words
+        || previous.commands != settings.command_completions
+    {
+        clear_completion_state(editor);
+        editor.completion_sources = CompletionSources {
+            words: settings.completion_words.clone(),
+            commands: settings.command_completions.clone(),
+        };
+    }
+    discard_paths_for_other_directory(editor, settings);
+}
+
 fn command_completion_candidates(
     editor: &CommandEditor,
     settings: &EditorSettings,

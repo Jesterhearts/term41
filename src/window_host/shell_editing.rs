@@ -14,6 +14,12 @@ pub(crate) struct ShellEditing {
     confirmed: Option<commands41::CommandEditor>,
 }
 
+pub(crate) enum ShellEditPolicy {
+    Local,
+    Handoff,
+    KeepVimMode,
+}
+
 pub(crate) fn terminal_paste_pending(target: &InputEndpoint) -> bool {
     target
         .pending_local_paste
@@ -95,8 +101,8 @@ pub(crate) fn handoff_shell_input(
 
 pub(crate) fn sync_shell_input(
     target: &mut InputEndpoint,
-    view: &CommandLineView,
-    allow_handoff: bool,
+    view: &mut CommandLineView,
+    policy: ShellEditPolicy,
 ) -> Result<bool, &'static str> {
     if !shell_editing_active(target) {
         return Ok(false);
@@ -127,7 +133,17 @@ pub(crate) fn sync_shell_input(
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(true)
         }
-        Err(ShellEditError::RequiresShell) if allow_handoff => {
+        Err(ShellEditError::RequiresShell)
+            if matches!(policy, ShellEditPolicy::KeepVimMode) && *text == view.text =>
+        {
+            // Escape can change modes without simulating a Unicode motion.
+            // Keep both cursors at the byte boundary the shell already holds.
+            view.cursor = *cursor;
+            commands41::set_cursor(&mut target.command_editor, *cursor);
+            target.shell_editing.confirmed = Some(target.command_editor.clone());
+            Ok(true)
+        }
+        Err(ShellEditError::RequiresShell) if matches!(policy, ShellEditPolicy::Handoff) => {
             restore_shell_editor(target);
             suspend_shell_editing(target);
             Ok(false)

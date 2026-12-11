@@ -923,10 +923,13 @@ mod tests {
     #[test]
     fn worker_launch_can_reopen_the_executable_after_atomic_replacement() {
         const CHILD: &str = "TERM41_TEST_REPLACED_WORKER_EXECUTABLE";
-        const TEST: &str = "scripting::tests::worker_launch_can_reopen_the_executable_after_atomic_replacement";
+        const TEST: &str =
+            "scripting::tests::worker_launch_can_reopen_the_executable_after_atomic_replacement";
         let running = std::env::current_exe().unwrap();
         if std::env::var_os(CHILD).as_deref() == Some(running.as_os_str())
-            && running.file_name().is_some_and(|name| name == "worker-test")
+            && running
+                .file_name()
+                .is_some_and(|name| name == "worker-test")
         {
             let replacement = running.with_file_name("replacement");
             std::fs::File::create_new(&replacement).unwrap();
@@ -949,7 +952,11 @@ mod tests {
             .env(CHILD, copy.canonicalize().unwrap())
             .output()
             .unwrap();
-        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
     }
 
     #[cfg(unix)]

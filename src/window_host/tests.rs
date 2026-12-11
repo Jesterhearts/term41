@@ -1781,7 +1781,7 @@ mod command_editor_context_tests {
 
         assert_eq!(
             command_editor_view_context(&term),
-            Some(CommandEditorContext { current_dir: None })
+            Some(CommandEditorContext::default())
         );
         assert_eq!(command_editor_input_context(&term), None);
     }
@@ -1825,7 +1825,7 @@ mod command_editor_context_tests {
         );
         assert_eq!(
             command_editor_view_context(&term),
-            Some(CommandEditorContext { current_dir: None })
+            Some(CommandEditorContext::default())
         );
     }
 
@@ -1841,7 +1841,7 @@ mod command_editor_context_tests {
         );
         assert_eq!(
             command_editor_view_context(&term),
-            Some(CommandEditorContext { current_dir: None })
+            Some(CommandEditorContext::default())
         );
 
         term.process(b"\x1b[?1h\x1b=");
@@ -1850,11 +1850,11 @@ mod command_editor_context_tests {
         assert!(view::app_keypad(term.active()));
         assert_eq!(
             command_editor_view_context(&term),
-            Some(CommandEditorContext { current_dir: None })
+            Some(CommandEditorContext::default())
         );
         assert_eq!(
             command_editor_input_context(&term),
-            Some(CommandEditorContext { current_dir: None })
+            Some(CommandEditorContext::default())
         );
     }
 

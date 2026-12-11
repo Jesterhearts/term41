@@ -22,6 +22,8 @@ pub(crate) struct CatalogKey {
     working_directory: Option<PathBuf>,
     #[cfg(windows)]
     extensions: Option<OsString>,
+    #[cfg(windows)]
+    extensionless: bool,
 }
 
 impl CatalogKey {
@@ -29,6 +31,7 @@ impl CatalogKey {
         config: &CommandEditorConfig,
         environment: Option<&[(OsString, OsString)]>,
         working_directory: Option<&Path>,
+        _shell: Option<hooks41::Shell>,
     ) -> Self {
         let var = |name| launch_var(environment, name);
         Self {
@@ -37,6 +40,8 @@ impl CatalogKey {
             working_directory: working_directory.map(Path::to_owned),
             #[cfg(windows)]
             extensions: var("PATHEXT").or_else(|| Some(".EXE".into())),
+            #[cfg(windows)]
+            extensionless: _shell == Some(hooks41::Shell::Bash),
         }
     }
 }
@@ -65,12 +70,15 @@ impl CommandCatalog {
         let configured_dirs =
             command_dirs(None, &key.binary_dirs, key.working_directory.as_deref());
         #[cfg(windows)]
-        let extensions = key.extensions.as_deref();
+        let discovery = CommandDiscovery {
+            extensions: key.extensions.clone(),
+            extensionless: key.extensionless,
+        };
         #[cfg(not(windows))]
-        let extensions = None;
-        let mut commands = commands_in_dirs(dirs, extensions);
+        let discovery = CommandDiscovery::default();
+        let mut commands = commands_in_dirs(dirs, &discovery);
         let mut paths = BTreeMap::new();
-        for (comparison_key, (name, path)) in commands_in_dirs(configured_dirs, extensions) {
+        for (comparison_key, (name, path)) in commands_in_dirs(configured_dirs, &discovery) {
             if !commands.contains_key(&comparison_key)
                 && let Some(path) = path
                     .to_str()
@@ -126,21 +134,36 @@ fn command_dirs(
 #[cfg(test)]
 fn command_names_in_dirs<I, P>(
     dirs: I,
-    extensions: Option<&OsStr>,
+    _extensions: Option<&OsStr>,
 ) -> Vec<String>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    commands_in_dirs(dirs, extensions)
-        .into_values()
-        .map(|(name, _)| name)
-        .collect()
+    commands_in_dirs(
+        dirs,
+        &CommandDiscovery {
+            #[cfg(windows)]
+            extensions: _extensions.map(OsStr::to_owned),
+            ..Default::default()
+        },
+    )
+    .into_values()
+    .map(|(name, _)| name)
+    .collect()
+}
+
+#[derive(Default)]
+struct CommandDiscovery {
+    #[cfg(windows)]
+    extensions: Option<OsString>,
+    #[cfg(windows)]
+    extensionless: bool,
 }
 
 fn commands_in_dirs<I, P>(
     dirs: I,
-    extensions: Option<&OsStr>,
+    discovery: &CommandDiscovery,
 ) -> BTreeMap<String, (String, PathBuf)>
 where
     I: IntoIterator<Item = P>,
@@ -148,14 +171,14 @@ where
 {
     let mut commands = BTreeMap::new();
     for dir in dirs {
-        collect_commands(dir.as_ref(), extensions, &mut commands);
+        collect_commands(dir.as_ref(), discovery, &mut commands);
     }
     commands
 }
 
 fn collect_commands(
     dir: &Path,
-    extensions: Option<&OsStr>,
+    discovery: &CommandDiscovery,
     commands: &mut BTreeMap<String, (String, PathBuf)>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -169,7 +192,7 @@ fn collect_commands(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if let Some((command, rank)) = command_name(&name, extensions) {
+        if let Some((command, rank)) = command_name(&name, discovery) {
             let candidate = (rank, entry.path(), command.to_owned());
             let best = local
                 .entry(command_comparison_key(command))
@@ -230,7 +253,7 @@ fn is_executable_file(entry: &fs::DirEntry) -> bool {
 #[cfg(unix)]
 fn command_name<'a>(
     name: &'a str,
-    _: Option<&OsStr>,
+    _: &CommandDiscovery,
 ) -> Option<(&'a str, usize)> {
     Some((name, 0))
 }
@@ -238,22 +261,46 @@ fn command_name<'a>(
 #[cfg(windows)]
 fn command_name<'a>(
     name: &'a str,
-    extensions: Option<&OsStr>,
+    discovery: &CommandDiscovery,
 ) -> Option<(&'a str, usize)> {
-    let pathext = extensions?.to_str()?;
-    let extension = Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| format!(".{ext}"))?;
+    let path = Path::new(name);
+    let Some(extension) = path.extension().and_then(OsStr::to_str) else {
+        return discovery.extensionless.then_some((name, 0));
+    };
+    let pathext = discovery.extensions.as_deref()?.to_str()?;
+    let extension = format!(".{extension}");
     let rank = pathext
         .split(';')
         .position(|ext| ext.eq_ignore_ascii_case(&extension))?;
-    Some((Path::new(name).file_stem()?.to_str()?, rank))
+    Some((path.file_stem()?.to_str()?, rank + 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_catalog_includes_an_extensionless_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("script"), "#!/bin/bash\n").unwrap();
+        fs::write(root.path().join("tool.exe"), "").unwrap();
+        let config = CommandEditorConfig {
+            binary_dirs: vec![root.path().into()],
+            ..Default::default()
+        };
+        let environment = [("PATHEXT".into(), ".EXE".into())];
+        let load = |shell| {
+            CommandCatalog::load(CatalogKey::new(
+                &config,
+                Some(&environment),
+                None,
+                Some(shell),
+            ))
+        };
+        assert_eq!(&*load(hooks41::Shell::Bash).names(), ["script", "tool"]);
+        assert_eq!(&*load(hooks41::Shell::PowerShell).names(), ["tool"]);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -290,7 +337,14 @@ mod tests {
         }
         for (extensions, expected) in [(".EXE;.CMD", executable), (".CMD;.EXE", command)] {
             assert_eq!(
-                commands_in_dirs([&first, &second], Some(OsStr::new(extensions)))["TOOL"].1,
+                commands_in_dirs(
+                    [&first, &second],
+                    &CommandDiscovery {
+                        extensions: Some(extensions.into()),
+                        extensionless: false,
+                    }
+                )["TOOL"]
+                    .1,
                 expected
             );
         }
@@ -396,8 +450,8 @@ mod tests {
             binary_dirs: vec![second_dir],
             ..CommandEditorConfig::default()
         };
-        let first_key = CatalogKey::new(&first, Some(&[]), Some(&root));
-        let second_key = CatalogKey::new(&second, Some(&[]), Some(&root));
+        let first_key = CatalogKey::new(&first, Some(&[]), Some(&root), None);
+        let second_key = CatalogKey::new(&second, Some(&[]), Some(&root), None);
         let catalog = CommandCatalog::load(first_key);
 
         assert!(catalog.names().contains(&"first-tool".to_owned()));
@@ -431,8 +485,8 @@ mod tests {
             ("PATH".into(), "tools".into()),
             ("PATHEXT".into(), ".EXE".into()),
         ];
-        let first_key = CatalogKey::new(&config, Some(&first_env), Some(&first));
-        let second_key = CatalogKey::new(&config, Some(&second_env), Some(&second));
+        let first_key = CatalogKey::new(&config, Some(&first_env), Some(&first), None);
+        let second_key = CatalogKey::new(&config, Some(&second_env), Some(&second), None);
         let catalog = CommandCatalog::load(first_key);
         assert_eq!(catalog.names().as_ref(), ["first-tool"]);
         assert!(!catalog.matches(&second_key));
@@ -446,7 +500,7 @@ mod tests {
                 ("path".into(), "bin".into()),
                 ("pathext".into(), ".CMD".into()),
             ];
-            let key = CatalogKey::new(&config, Some(&env), Some(&first));
+            let key = CatalogKey::new(&config, Some(&env), Some(&first), None);
             assert!(!catalog.matches(&key));
             assert!(CommandCatalog::load(key).names().is_empty());
         }

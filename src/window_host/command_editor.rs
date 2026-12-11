@@ -17,9 +17,17 @@ use winit::keyboard::NamedKey;
 use super::InputState;
 use super::TabId;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommandEditorContext {
     pub(crate) current_dir: Option<PathBuf>,
+    pub(crate) filesystem_dir: Option<PathBuf>,
+}
+
+pub(crate) fn completion_directory(terminal: &Terminal) -> Option<&std::path::Path> {
+    terminal
+        .shell_prompt_directory()
+        .map(|(_, physical)| physical)
+        .or_else(|| terminal.local_reported_directory())
 }
 
 pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<CommandEditorContext> {
@@ -35,6 +43,7 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
         current_dir: terminal
             .local_reported_directory()
             .map(std::path::Path::to_owned),
+        filesystem_dir: completion_directory(terminal).map(std::path::Path::to_owned),
     })
 }
 
