@@ -165,6 +165,33 @@ refresh_caches() {
     fi
 }
 
+backup_asset() {
+    backup_from=$1
+    backup_to=$2
+    if [ -d "$backup_from" ]; then
+        die "expected a file at $backup_from"
+    fi
+    if [ -e "$backup_from" ] || [ -L "$backup_from" ]; then
+        cp -pP -- "$backup_from" "$backup_to"
+    fi
+}
+
+publish_asset() {
+    : > "$1.replacing"
+    mv -fT -- "$1" "$2"
+}
+
+restore_asset() {
+    if [ ! -f "$1.replacing" ]; then
+        return 0
+    fi
+    if [ -e "$1.previous" ] || [ -L "$1.previous" ]; then
+        mv -fT -- "$1.previous" "$2"
+    else
+        rm -f -- "$2"
+    fi
+}
+
 install_desktop_assets() {
     root=$1
     data_home=$2
@@ -180,14 +207,43 @@ install_desktop_assets() {
     svg_icon_dir="$data_home/icons/hicolor/scalable/apps"
     png_icon_dir="$data_home/icons/hicolor/128x128/apps"
 
-    mkdir -p -- "$desktop_dir"
+    mkdir -p -- "$desktop_dir" "$svg_icon_dir" "$png_icon_dir"
 
     (
         staging=$(mktemp -d "$desktop_dir/.term41.XXXXXXXX")
+        svg_stage=
+        png_stage=
         desktop="$staging/$app_id.desktop"
         legacy="$staging/$app_name.desktop"
-        trap 'rm -f -- "$desktop" "$legacy"; rmdir -- "$staging"' EXIT
+        desktop_dest="$desktop_dir/$app_id.desktop"
+        legacy_dest="$desktop_dir/$app_name.desktop"
+        svg_dest="$svg_icon_dir/$icon_name.svg"
+        png_dest="$png_icon_dir/$icon_name.png"
+        committed=false
+        # shellcheck disable=SC2329 # Called by the EXIT trap.
+        cleanup() {
+            rollback_ok=true
+            if [ "$committed" = false ]; then
+                restore_asset "$legacy" "$legacy_dest" || rollback_ok=false
+                restore_asset "$desktop" "$desktop_dest" || rollback_ok=false
+                if [ -n "$png_stage" ]; then
+                    restore_asset "$png_stage/icon" "$png_dest" || rollback_ok=false
+                fi
+                if [ -n "$svg_stage" ]; then
+                    restore_asset "$svg_stage/icon" "$svg_dest" || rollback_ok=false
+                fi
+            fi
+            if [ "$rollback_ok" = true ]; then
+                rm -rf -- "$staging" ${svg_stage:+"$svg_stage"} ${png_stage:+"$png_stage"}
+            else
+                printf 'error: could not restore desktop assets; backups are in %s %s %s\n' \
+                    "$staging" "$svg_stage" "$png_stage" >&2
+            fi
+        }
+        trap 'cleanup' EXIT
         trap 'exit 1' HUP INT TERM
+        svg_stage=$(mktemp -d "$svg_icon_dir/.term41.XXXXXXXX")
+        png_stage=$(mktemp -d "$png_icon_dir/.term41.XXXXXXXX")
         write_desktop_file "$desktop" "$exec_command"
         # Keep existing pins launchable without adding a second menu entry.
         cp -- "$desktop" "$legacy"
@@ -195,10 +251,17 @@ install_desktop_assets() {
         if command -v desktop-file-validate >/dev/null 2>&1; then
             desktop-file-validate "$desktop" "$legacy"
         fi
-        mkdir -p -- "$svg_icon_dir" "$png_icon_dir"
-        copy_asset "$icon_svg" "$svg_icon_dir/$icon_name.svg"
-        copy_asset "$icon_png" "$png_icon_dir/$icon_name.png"
-        mv -f -- "$desktop" "$legacy" "$desktop_dir"
+        copy_asset "$icon_svg" "$svg_stage/icon"
+        copy_asset "$icon_png" "$png_stage/icon"
+        backup_asset "$desktop_dest" "$desktop.previous"
+        backup_asset "$legacy_dest" "$legacy.previous"
+        backup_asset "$svg_dest" "$svg_stage/icon.previous"
+        backup_asset "$png_dest" "$png_stage/icon.previous"
+        publish_asset "$svg_stage/icon" "$svg_dest"
+        publish_asset "$png_stage/icon" "$png_dest"
+        publish_asset "$desktop" "$desktop_dest"
+        publish_asset "$legacy" "$legacy_dest"
+        committed=true
     )
 
     refresh_caches "$data_home"

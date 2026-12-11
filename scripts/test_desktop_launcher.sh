@@ -36,6 +36,28 @@ printf 'previous PNG\n' > "$XDG_DATA_HOME/$png"
 for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
     cp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
 done
+
+mkdir "$scratch/bin"
+export TERM41_REAL_INSTALL
+TERM41_REAL_INSTALL=$(command -v install)
+cat > "$scratch/bin/install" <<'EOF'
+#!/usr/bin/env sh
+for arg do
+    case "$arg" in
+        */resources/icon.png) exit 1 ;;
+    esac
+done
+exec "$TERM41_REAL_INSTALL" "$@"
+EOF
+chmod +x "$scratch/bin/install"
+if PATH="$scratch/bin:$PATH" sh "$installer" --exec '/bin/true'; then
+    echo 'The installer accepted a failed second icon copy' >&2
+    exit 1
+fi
+for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+    cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
+done
+
 for data in "$XDG_DATA_HOME" "$scratch/fresh"; do
     if sh "$installer" --data-home "$data" --exec '/bin/true %Z'; then
         echo 'The installer accepted an invalid field code' >&2
