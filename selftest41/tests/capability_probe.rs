@@ -46,12 +46,7 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
             let mut keys = vec![b'j'; index];
             keys.extend_from_slice(b"\rq");
             writer.write(&keys).unwrap();
-            let output = wait_for_output(&mut reader, b"Feature");
-            assert!(
-                output
-                    .windows(restore_modes.len())
-                    .any(|bytes| bytes == restore_modes)
-            );
+            let output = wait_for_output_after(&mut reader, restore_modes, b"Feature");
             assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
         }
         if reprobe {
@@ -102,6 +97,14 @@ fn wait_for_output(
     reader: &mut PtyReader,
     expected: &[u8],
 ) -> Vec<u8> {
+    wait_for_output_after(reader, b"", expected)
+}
+
+fn wait_for_output_after(
+    reader: &mut PtyReader,
+    prefix: &[u8],
+    expected: &[u8],
+) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
     while !reader.output_ended() && Instant::now() < deadline {
@@ -109,10 +112,19 @@ fn wait_for_output(
         let mut bytes = [0; 1024];
         let read = reader.read(&mut bytes);
         output.extend_from_slice(&bytes[..read]);
-        if output
-            .windows(expected.len())
-            .any(|bytes| bytes == expected)
-        {
+        let start = if prefix.is_empty() {
+            Some(0)
+        } else {
+            output
+                .windows(prefix.len())
+                .position(|bytes| bytes == prefix)
+                .map(|pos| pos + prefix.len())
+        };
+        if start.is_some_and(|start| {
+            output[start..]
+                .windows(expected.len())
+                .any(|bytes| bytes == expected)
+        }) {
             return output;
         }
         if read == 0 {
