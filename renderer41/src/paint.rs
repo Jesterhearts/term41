@@ -1006,11 +1006,7 @@ pub fn resolve_painted_cell(
         .unwrap_or(false);
     let cell_attrs = snap_row.attrs[col as usize];
     let block_cursor_here = block_cursor.is_some_and(|(cursor_row, cursor_col)| {
-        cursor_row == row
-            && (cursor_col == col
-                || snap_row
-                    .sized_text_at(col as usize)
-                    .is_some_and(|slice| slice.col == cursor_col as usize))
+        cursor_row == row && text_columns(snap_row, cursor_col).contains(&col)
     });
     let (base_fg, base_bg, background_source) = resolve_dec_color_cell(
         snap,
@@ -1086,16 +1082,48 @@ pub struct TextCursor {
     pub width: u32,
 }
 
+fn text_columns(
+    row: &RowSnapshot,
+    col: u32,
+) -> std::ops::Range<u32> {
+    if let Some(slice) = row.sized_text_at(col as usize) {
+        return slice.col as u32..(slice.col + slice.width) as u32;
+    }
+    let anchor = if col > 0
+        && row
+            .cells
+            .get(col as usize)
+            .is_some_and(|cell| cell.is_empty())
+        && row
+            .cells
+            .get(col as usize - 1)
+            .is_some_and(|cell| !cell.is_empty() && cell != " ")
+    {
+        col - 1
+    } else {
+        col
+    };
+    let wide = row
+        .cells
+        .get(anchor as usize)
+        .is_some_and(|cell| !cell.is_empty() && cell != " ")
+        && row
+            .cells
+            .get(anchor as usize + 1)
+            .is_some_and(|cell| cell.is_empty());
+    anchor..anchor + 1 + u32::from(wide)
+}
+
 pub fn text_cursor(
     snap: &TermSnapshot,
     row: u32,
     col: u32,
 ) -> TextCursor {
-    let slice = snap
+    let snap_row = snap
         .rows
         .get(row as usize)
-        .filter(|snap_row| snap_row.screen_row == row && !snap_row.sticky_prompt)
-        .and_then(|snap_row| snap_row.sized_text_at(col as usize));
+        .filter(|snap_row| snap_row.screen_row == row && !snap_row.sticky_prompt);
+    let slice = snap_row.and_then(|snap_row| snap_row.sized_text_at(col as usize));
     if let Some(slice) = slice {
         let top = row as i32 - i32::from(slice.row_offset);
         TextCursor {
@@ -1104,10 +1132,11 @@ pub fn text_cursor(
             width: slice.width as u32,
         }
     } else {
+        let columns = snap_row.map_or(col..col + 1, |row| text_columns(row, col));
         TextCursor {
             rows: row as i32..row as i32 + 1,
-            col,
-            width: 1,
+            col: columns.start,
+            width: columns.end - columns.start,
         }
     }
 }

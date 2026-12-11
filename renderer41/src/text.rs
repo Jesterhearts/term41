@@ -160,11 +160,11 @@ pub fn terminal_glyph_y(
     offset: f32,
     texture: Range<f32>,
 ) -> Option<(Range<f32>, Range<f32>)> {
-    if fills_cell
-        && layout.columns.is_none()
-        && layout.size.vertical_layout(layout.row_offset) == (0.0, 1.0)
-    {
-        Some((row_top..row_top + cell_h, texture))
+    if fills_cell && layout.columns.is_none() {
+        let (top, scale) = layout.size.vertical_layout(layout.row_offset);
+        let origin = row_top + top * cell_h;
+        let sample_scale = scale * cell_h / (texture.end - texture.start);
+        glyph_axis(origin, sample_scale, texture, row_top..row_top + cell_h)
     } else {
         glyph_y(row_top, cell_h, layout, offset, texture)
     }
