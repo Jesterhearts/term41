@@ -1459,6 +1459,28 @@ mod tests {
     }
 
     #[test]
+    fn block_cursor_fills_both_cells_of_a_wide_glyph_from_either_column() {
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process("\u{ff2d}".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let snap = output.output_buffer();
+        let row = &snap.rows[0];
+        assert!(row.cells[1].is_empty());
+        for cursor_col in [0, 1] {
+            for col in [0, 1] {
+                assert!(
+                    resolve_painted_cell(snap, row, 0, col, Some((0, cursor_col)), false)
+                        .fill_is_block_cursor
+                );
+            }
+            assert!(
+                !resolve_painted_cell(snap, row, 0, 2, Some((0, cursor_col)), false)
+                    .fill_is_block_cursor
+            );
+        }
+    }
+
+    #[test]
     fn visible_row_cols_clamps_to_short_row_data() {
         let dec = terminal41::dec_color_state_from_palette(&ColorPalette::default());
         let mut snap = test_snapshot(dec);

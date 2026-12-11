@@ -170,6 +170,28 @@ pub fn terminal_glyph_y(
     }
 }
 
+#[test]
+fn double_height_full_blocks_fill_each_row_at_a_fractional_pitch() {
+    let top = terminal_glyph_y(
+        true,
+        0.0,
+        16.5,
+        GlyphLayout::line(terminal41::LineAttr::DoubleHeightTop),
+        0.0,
+        0.0..16.0,
+    );
+    let bottom = terminal_glyph_y(
+        true,
+        16.5,
+        16.5,
+        GlyphLayout::line(terminal41::LineAttr::DoubleHeightBottom),
+        0.0,
+        0.0..16.0,
+    );
+    assert_eq!(top, Some((0.0..16.5, 0.0..8.0)));
+    assert_eq!(bottom, Some((16.5..33.0, 8.0..16.0)));
+}
+
 pub fn glyph_x(
     cell_left: f32,
     cell_w: f32,
