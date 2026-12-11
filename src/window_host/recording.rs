@@ -297,8 +297,8 @@ fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.rec");
         let id = TabId(1);
-        let (mut endpoint, _pty, _reader) =
-            super::tests::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        let (mut endpoint, _pty, _worker) =
+            super::tests::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
         host.input.endpoints.insert(id, endpoint);
         let prepared = PreparedRecording::with_test_writer(path, Vec::new());

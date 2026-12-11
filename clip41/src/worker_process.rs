@@ -543,6 +543,49 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_request_drops_the_clipboard_backend_before_exit() {
+        const DROP_FILE: &str = "TERM41_TEST_CLIPBOARD_DROP_FILE";
+        if let Some(path) = std::env::var_os(DROP_FILE) {
+            struct Ownership(std::ffi::OsString);
+            impl Drop for Ownership {
+                fn drop(&mut self) {
+                    std::fs::write(&self.0, b"released").unwrap();
+                }
+            }
+            assert_eq!(
+                run_worker(|| Ok(Ownership(path)), |_, _| Ok(vec![OK])),
+                ExitCode::SUCCESS
+            );
+            return;
+        }
+        let marker =
+            std::env::temp_dir().join(format!("term41-clipboard-dropped-{}", std::process::id()));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker_process::tests::shutdown_request_drops_the_clipboard_backend_before_exit",
+            ])
+            .env(DROP_FILE, &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        write_frame(&mut input, &[SHUTDOWN]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("clipboard worker did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), b"released");
+        std::fs::remove_file(marker).unwrap();
+    }
+
+    #[test]
     fn owner_loss_stops_a_worker_blocked_in_its_backend() {
         use std::time::Duration;
         use std::time::Instant;

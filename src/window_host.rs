@@ -56,3 +56,5 @@ pub(crate) use tests::read_pty_until;
 pub(crate) use tests::test_pty;
 #[cfg(all(test, unix))]
 pub(crate) use tests::test_pty_with_wakeup;
+#[cfg(all(test, unix))]
+pub(crate) use tests::test_running_pty;

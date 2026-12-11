@@ -1039,6 +1039,42 @@ pub(crate) fn test_pty_with_wakeup(
 }
 
 #[cfg(unix)]
+pub(crate) fn test_running_pty(
+    id: TabId,
+    terminal: Terminal,
+    script: &str,
+) -> (
+    InputEndpoint,
+    pty_pipe41::Pty,
+    std::sync::Arc<terminal41::TerminalThread>,
+) {
+    use std::sync::Arc;
+
+    let worker = Arc::new(terminal41::TerminalThread::new());
+    let (mut endpoint, pty, reader) =
+        test_pty_with_wakeup(id, terminal, script, worker.thread_handle.clone());
+    endpoint.terminal_worker = Arc::downgrade(&worker);
+    let (publisher, snapshots) =
+        terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+    endpoint.snapshot_output = Arc::new(snapshots.into());
+    let output = endpoint.recorder.clone();
+    let finish = endpoint.recorder.clone();
+    worker
+        .spawn_with_shutdown(
+            format!("test-terminal-{}", id.0),
+            endpoint.terminal.clone(),
+            reader,
+            publisher,
+            Box::new(|| {}),
+            Box::new(move |bytes| output.write_chunk(bytes)),
+            Box::new(|_| {}),
+            Box::new(move |end| finish.finish_session(end.into())),
+        )
+        .unwrap();
+    (endpoint, pty, worker)
+}
+
+#[cfg(unix)]
 pub(crate) fn read_pty_until(
     reader: &mut pty_pipe41::PtyReader,
     expected: &[u8],

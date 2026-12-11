@@ -429,6 +429,7 @@ impl RenderHost {
     fn restore_software_renderer(&mut self) {
         warn!("GPU surface or device unavailable; continuing with software rendering");
         self.renderer = None;
+        self.last_visible_images.clear();
         self.proxy
             .send_event(WindowMessage::RestoreSoftwareRenderer(Box::new(
                 self.font_system.fork(),
@@ -2049,7 +2050,7 @@ fn check_last_tab_recording_close(child_exited: bool) {
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecordingEnd;
     use crate::window_host::headless_host;
-    use crate::window_host::test_pty;
+    use crate::window_host::test_running_pty;
 
     struct GatedFile {
         file: std::fs::File,
@@ -2123,7 +2124,7 @@ fn check_last_tab_recording_close(child_exited: bool) {
         .unwrap();
         (session.tab, session.endpoint, Some(session.start_terminal))
     } else {
-        let (endpoint, pty, _reader) = test_pty(
+        let (endpoint, pty, terminal_thread) = test_running_pty(
             id,
             terminal41::test_support::TestTerm::new_80x24().inner,
             "exec cat",
@@ -2136,7 +2137,7 @@ fn check_last_tab_recording_close(child_exited: bool) {
             route: endpoint.route.clone(),
             pty,
             window_sync_epoch: 0,
-            terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+            terminal_thread,
         };
         (tab, endpoint, None)
     };

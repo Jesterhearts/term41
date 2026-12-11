@@ -1782,6 +1782,39 @@ mod integration_tests {
     }
 
     #[test]
+    fn resize_keeps_the_top_line_of_live_and_archived_scrollback() {
+        let top_line = |term: &mut TestTerm| {
+            crate::snapshot::snapshot_terminal(&mut term.inner).rows[0]
+                .cells
+                .concat()
+        };
+        for archived in [false, true] {
+            let mut term = TestTerm::new(12, 3, 100, 16, 8);
+            if archived {
+                term.process(b"\x1b]133;A\x07$ cmd\x1b]133;B\x07\r\n\x1b]133;C\x07");
+            }
+            for line in 0..8 {
+                term.process(format!("{line:02}abcdefgh\r\n").as_bytes());
+            }
+            if archived {
+                term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+                assert_eq!(term.active.scrollback_blocks.len(), 1);
+            }
+            let top = if archived { 3 } else { 2 };
+            let offset = super::rendered_scrollback_len(&term.active, &term.viewport) - top;
+            term.set_viewport_offset(offset);
+            assert!(top_line(&mut term).starts_with("02abcd"));
+            term.resize(6, 3);
+            assert_eq!(top_line(&mut term), "02abcd");
+            term.resize(12, 3);
+            assert!(top_line(&mut term).starts_with("02abcdefgh"));
+            term.set_viewport_offset(0);
+            term.resize(6, 3);
+            assert_eq!(term.active.offset, 0);
+        }
+    }
+
+    #[test]
     fn narrowing_distinguishes_a_printed_space_from_unused_cells() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
         term.process(b"abc ");

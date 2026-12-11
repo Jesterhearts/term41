@@ -20,12 +20,15 @@ fn height_only_resize_keeps_the_view_in_completed_command_history() {
     }
     term.process(b"\x1b]133;A\x07$ new prompt");
     assert_eq!(term.scroll_viewport_up(6), 6);
+    let (_, mut before) = terminal_snapshot_buffer(&mut term);
+    before.update();
+    let top = before.read().rows[0].cells.clone();
 
     term.resize(20, 5);
     let (_, mut output) = terminal_snapshot_buffer(&mut term);
     output.update();
     let snapshot = output.read();
-    assert_eq!(snapshot.viewport_offset, 6);
+    assert_eq!(snapshot.rows[0].cells, top);
     assert!(
         snapshot
             .rows
