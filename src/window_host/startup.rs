@@ -149,8 +149,14 @@ pub(crate) fn present_startup_frame(
         return false;
     }
     let image_sampled_at = Instant::now();
+    let mut committed_during_sync = false;
     let (mut snap, visible_images, blink_sampled_at) = if frozen {
-        match tab.route.presented.lock().clone() {
+        let (scene, is_new) = crate::session::scene_for_synchronized_update(
+            &snapshot,
+            tab.route.presented.lock().clone(),
+        );
+        committed_during_sync = is_new;
+        match scene {
             Some(scene) => (
                 renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snapshot),
                 scene.images.to_vec(),
@@ -182,6 +188,10 @@ pub(crate) fn present_startup_frame(
         renderer41::frame_state::apply_sticky_prompt(&mut snap, sticky_prompt);
         (snap, images, image_sampled_at)
     };
+    if committed_during_sync {
+        // Paint this completed frame once before freezing the software cache.
+        snap.synchronized_update_active = false;
+    }
     let (hovered_button, tab_context_menu, gutter_popup) =
         startup_interaction_snapshot(&host.render);
     if let Some(script) = script {
@@ -200,11 +210,12 @@ pub(crate) fn present_startup_frame(
     };
     let maximized = window.is_maximized();
 
-    let committed = (!frozen).then(|| crate::session::PresentedTerminalScene {
-        snapshot: Arc::new(snap.clone()),
-        images: visible_images.clone().into(),
-        blink_sampled_at,
-    });
+    let committed =
+        (!frozen || committed_during_sync).then(|| crate::session::PresentedTerminalScene {
+            snapshot: Arc::new(snap.clone()),
+            images: visible_images.clone().into(),
+            blink_sampled_at,
+        });
     let delay = presenter.present(
         window,
         tab_id,

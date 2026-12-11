@@ -108,11 +108,70 @@ pub struct TermSnapshot {
     /// True while the command editor should not render or intercept input.
     pub command_editor_hidden: bool,
     pub synchronized_update_active: bool,
+    pub synchronized_scene: Option<Arc<SynchronizedScene>>,
     pub current_title: Option<String>,
     pub activity: Option<crate::TabActivity>,
     /// True when the consumer should discard any cached rows before applying
     /// this snapshot.
     pub reset_cached_rows: bool,
+}
+
+pub struct SynchronizedScene {
+    pub snapshot: Arc<TermSnapshot>,
+    pub images: Arc<[crate::VisibleImage]>,
+    pub sticky_prompt: Option<RowSnapshot>,
+    pub sampled_at: std::time::Instant,
+}
+
+impl std::fmt::Debug for SynchronizedScene {
+    fn fmt(
+        &self,
+        fmt: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        fmt.debug_struct("SynchronizedScene")
+            .field("generation", &self.snapshot.generation)
+            .field("image_count", &self.images.len())
+            .finish()
+    }
+}
+pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
+    let snapshot = Arc::new(snapshot_terminal(terminal));
+    let sticky_prompt = sticky_prompt_for_snapshot(terminal, &snapshot);
+    let sampled_at = std::time::Instant::now();
+    let images = view::visible_image_sources(
+        terminal.active(),
+        terminal.viewport(),
+        terminal.cell_height(),
+        terminal.cell_width(),
+        terminal.kitty_images(),
+        terminal.palette(),
+        sampled_at,
+    )
+    .collect::<Vec<_>>()
+    .into();
+    terminal.synchronized_scene = Some(Arc::new(SynchronizedScene {
+        snapshot,
+        images,
+        sticky_prompt,
+        sampled_at,
+    }));
+}
+
+pub fn sticky_prompt_for_snapshot(
+    terminal: &Terminal,
+    snap: &TermSnapshot,
+) -> Option<RowSnapshot> {
+    if terminal.on_alt_screen() || snap.on_alt_screen || snap.viewport_rows == 0 {
+        return None;
+    }
+    let prompt =
+        view::sticky_prompt_above_view(terminal.active(), terminal.viewport(), snap.viewport_rows)?;
+    let generation = snap
+        .generation
+        .wrapping_mul(1_099_511_628_211)
+        .wrapping_add(prompt.rendered_row)
+        .wrapping_add(1);
+    Some(snapshot_sticky_prompt(terminal, prompt, generation))
 }
 
 pub type TermSnapshotInput = triple_buffer::Input<Arc<TermSnapshot>>;
@@ -324,6 +383,11 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         None
     };
 
+    let synchronized_update_active =
+        host::synchronized_update_active(terminal.modes.synchronized_update_since);
+    if !synchronized_update_active {
+        terminal.synchronized_scene = None;
+    }
     TermSnapshot {
         generation: terminal.snapshot.generation,
         rows,
@@ -344,9 +408,8 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         screen_reverse: terminal.modes.screen_reverse,
         on_alt_screen: terminal.on_alt_screen,
         command_editor_hidden: command_editor_hidden(terminal),
-        synchronized_update_active: host::synchronized_update_active(
-            terminal.modes.synchronized_update_since,
-        ),
+        synchronized_update_active,
+        synchronized_scene: terminal.synchronized_scene.clone(),
         current_title: terminal.metadata.current_title.clone(),
         activity: terminal.activity.for_tab(),
         reset_cached_rows,
@@ -882,6 +945,23 @@ mod tests {
     use crate::FeaturePermissions;
     use crate::TerminalLimits;
     use crate::TerminalProcessor;
+
+    #[test]
+    fn a_second_synchronized_update_keeps_the_latest_completed_frame() {
+        for next in *b"hr" {
+            let mut terminal = crate::test_support::TestTerm::new_80x24().inner;
+            let mut processor = TerminalProcessor::new();
+            let mut bytes = b"\x1b[?2026h\x1b[?2026sA\x1b[?2026l\x1b[?2026".to_vec();
+            bytes.extend([next, b'B']);
+            processor.process_bytes(&mut terminal, &bytes);
+            let incoming = snapshot_terminal(&mut terminal);
+            assert!(incoming.synchronized_update_active);
+            let scene = incoming.synchronized_scene.unwrap();
+            assert_eq!(scene.snapshot.rows[0].cells[0], "A");
+            assert_eq!(scene.snapshot.rows[0].cells[1], " ");
+            assert_eq!(incoming.rows[0].cells[1], "B");
+        }
+    }
     use crate::selection::SelectionMode;
     use crate::selection::extend_rendered_selection;
     use crate::selection::extend_selection;

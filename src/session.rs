@@ -156,6 +156,31 @@ pub(crate) struct PresentedTerminalScene {
     pub(crate) blink_sampled_at: std::time::Instant,
 }
 
+pub(crate) fn scene_for_synchronized_update(
+    incoming: &terminal41::TermSnapshot,
+    presented: Option<PresentedTerminalScene>,
+) -> (Option<PresentedTerminalScene>, bool) {
+    let Some(committed) = &incoming.synchronized_scene else {
+        return (presented, false);
+    };
+    if presented
+        .as_ref()
+        .is_some_and(|scene| scene.snapshot.generation == committed.snapshot.generation)
+    {
+        return (presented, false);
+    }
+    let mut snapshot = committed.snapshot.as_ref().clone();
+    renderer41::frame_state::apply_sticky_prompt(&mut snapshot, committed.sticky_prompt.clone());
+    (
+        Some(PresentedTerminalScene {
+            snapshot: Arc::new(snapshot),
+            images: committed.images.clone(),
+            blink_sampled_at: committed.sampled_at,
+        }),
+        true,
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct PendingPermissions {
     pub(crate) clipboard: Vec<(ClipboardRequest, Option<u32>)>,

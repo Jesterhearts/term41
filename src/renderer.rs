@@ -1289,8 +1289,11 @@ impl RenderHost {
         let mut snap = std::borrow::Cow::Borrowed(snapshots[active_idx].as_ref());
         let route = &self.tabs[active_idx].route;
         let frozen = snap.synchronized_update_active;
+        let mut committed_during_sync = false;
         let frozen_scene = if frozen {
-            let scene = route.presented.lock().clone();
+            let (scene, is_new) =
+                session::scene_for_synchronized_update(&snap, route.presented.lock().clone());
+            committed_during_sync = is_new;
             snap = std::borrow::Cow::Owned(match &scene {
                 Some(scene) => {
                     renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snap)
@@ -1304,7 +1307,7 @@ impl RenderHost {
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
-            frozen_scene.is_some(),
+            frozen_scene.is_some() && !committed_during_sync,
             renderer.terminal_layer_needs_repaint(),
         );
         let was_suspended = self.terminal_area_suspended;
@@ -1439,7 +1442,7 @@ impl RenderHost {
             self.launch_presented = true;
             self.proxy.send_event(WindowMessage::LaunchPresented);
         }
-        if !frozen {
+        if !frozen || committed_during_sync {
             let snapshot = match snap {
                 std::borrow::Cow::Borrowed(_) => snapshots[active_idx].clone(),
                 std::borrow::Cow::Owned(value) => Arc::new(value),

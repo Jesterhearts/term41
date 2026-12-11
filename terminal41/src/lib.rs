@@ -141,6 +141,7 @@ pub use crate::snapshot::TermSnapshotOutput;
 pub use crate::snapshot::TermSnapshotPublisher;
 pub use crate::snapshot::publish_terminal_snapshot;
 pub use crate::snapshot::snapshot_sticky_prompt;
+pub use crate::snapshot::sticky_prompt_for_snapshot;
 pub use crate::snapshot::terminal_snapshot_buffer;
 pub use crate::state::Terminal;
 pub use crate::thread::TerminalOutputEnd;

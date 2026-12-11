@@ -402,6 +402,23 @@ impl TerminalProcessor {
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
                         use vtepp::Action;
+                        if matches!(&action, Action::CsiDispatch { params, intermediates, action: mode @ ('h' | 'r') }
+                            if intermediates.as_slice() == b"?"
+                                && params.iter().any(|p| p.first() == Some(&2026))
+                                && (*mode == 'h' || access.terminal().saved_private_modes.get(&crate::mode::PrivateMode::SynchronizedUpdate) == Some(&true)))
+                            && !host::synchronized_update_active(
+                                access.terminal().modes.synchronized_update_since,
+                            )
+                        {
+                            // A completed frame can be followed by another
+                            // synchronized update in the same PTY read.
+                            popped_before = access.finish_scroll(popped_before);
+                            let terminal = access.terminal();
+                            flush_deferred_palette_rows(terminal);
+                            crate::snapshot::capture_synchronized_scene(terminal);
+                            terminal.active.defer_palette_rows = true;
+                            terminal.stash.defer_palette_rows = true;
+                        }
                         if matches!(&action, Action::ApcDispatch(_))
                             || matches!(&action, Action::OscDispatch(data, _) if data
                                 .strip_prefix(b"1337;")

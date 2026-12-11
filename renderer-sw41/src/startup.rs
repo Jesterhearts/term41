@@ -2957,6 +2957,7 @@ mod tests {
             on_alt_screen: false,
             command_editor_hidden: false,
             synchronized_update_active: false,
+            synchronized_scene: None,
             current_title: None,
             activity: None,
             reset_cached_rows: true,

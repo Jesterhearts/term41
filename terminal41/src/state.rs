@@ -155,6 +155,7 @@ pub struct Terminal {
     /// Row-level snapshot invalidation state. The dirty rows live in one
     /// sidecar vector instead of on individual [`crate::Row`] values.
     pub(crate) snapshot: SnapshotState,
+    pub(crate) synchronized_scene: Option<std::sync::Arc<crate::snapshot::SynchronizedScene>>,
 }
 
 impl Terminal {
@@ -288,6 +289,7 @@ impl Terminal {
                 ..TerminalProtocolState::default()
             },
             snapshot: SnapshotState::default(),
+            synchronized_scene: None,
         };
         let Terminal {
             active,

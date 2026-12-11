@@ -1,38 +1,14 @@
 #[cfg(any(feature = "hardware-accelerated", test))]
 pub(super) use renderer41::frame_state::apply_sticky_prompt as apply_to_snapshot;
-use terminal41::RowSnapshot;
-use terminal41::TermSnapshot;
-use terminal41::Terminal;
-use terminal41::view;
-
-pub(crate) fn row_snapshot(
-    terminal: &Terminal,
-    snap: &TermSnapshot,
-) -> Option<RowSnapshot> {
-    if terminal.on_alt_screen() || snap.on_alt_screen || snap.viewport_rows == 0 {
-        return None;
-    }
-
-    let prompt =
-        view::sticky_prompt_above_view(terminal.active(), terminal.viewport(), snap.viewport_rows)?;
-    let generation = sticky_prompt_generation(snap.generation, prompt.rendered_row);
-    Some(terminal41::snapshot_sticky_prompt(
-        terminal, prompt, generation,
-    ))
-}
-
-fn sticky_prompt_generation(
-    snapshot_generation: u64,
-    rendered_row: u64,
-) -> u64 {
-    snapshot_generation
-        .wrapping_mul(1_099_511_628_211)
-        .wrapping_add(rendered_row)
-        .wrapping_add(1)
-}
+pub(crate) use terminal41::sticky_prompt_for_snapshot as row_snapshot;
 
 #[cfg(test)]
 mod tests {
+    use terminal41::RowSnapshot;
+    use terminal41::TermSnapshot;
+    use terminal41::Terminal;
+    use terminal41::view;
+
     use super::*;
 
     fn snapshot_row_text(row: &RowSnapshot) -> String {
