@@ -79,7 +79,7 @@ pub(crate) fn supervise(
     let input = child.child.stdin.take().expect("piped worker input");
     let output = child.child.stdout.take().expect("piped worker output");
     let (input_tx, input_rx) = mpsc::sync_channel(1);
-    let (output_tx, output_rx) = mpsc::sync_channel::<Option<ScriptOutput>>(1);
+    let (output_tx, output_rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("script-input".into())
         .spawn(move || {
@@ -94,7 +94,9 @@ pub(crate) fn supervise(
     thread::Builder::new()
         .name("script-output".into())
         .spawn(move || {
-            let _ = read_messages(output, &output_tx);
+            let _ = read_messages(output, |received_at, message: Option<ScriptOutput>| {
+                output_tx.send((received_at, message)).is_ok()
+            });
         })?;
 
     let mut next = None;
@@ -123,30 +125,80 @@ pub(crate) fn supervise(
                 Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
         }
-        let remaining = deadline.map_or(CHECK_INTERVAL, |at| {
-            at.saturating_duration_since(Instant::now())
-        });
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Lua worker exceeded its time limit",
-            ));
-        }
-        match output_rx.recv_timeout(remaining.min(CHECK_INTERVAL)) {
-            Ok(Some(output)) => {
+        match receive_worker_output(&output_rx, deadline)? {
+            WorkerReply::Update(output) => {
                 deadline = Some(Instant::now() + WORKER_DEADLINE);
                 report(output);
             }
-            Ok(None) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Lua worker stopped without reporting completion",
-                ));
-            }
+            WorkerReply::Finished => return Ok(()),
+            WorkerReply::Pending => {}
         }
     }
+}
+
+#[derive(Debug)]
+enum WorkerReply {
+    Update(ScriptOutput),
+    Finished,
+    Pending,
+}
+
+fn receive_worker_output(
+    output: &mpsc::Receiver<(Instant, Option<ScriptOutput>)>,
+    deadline: Option<Instant>,
+) -> io::Result<WorkerReply> {
+    let remaining = deadline.map_or(CHECK_INTERVAL, |at| {
+        at.saturating_duration_since(Instant::now())
+    });
+    // A zero-duration receive still checks for replies that arrived while
+    // the supervisor was not scheduled.
+    match output.recv_timeout(remaining.min(CHECK_INTERVAL)) {
+        Ok((received_at, _)) if deadline.is_some_and(|at| received_at > at) => {
+            Err(worker_timeout())
+        }
+        Ok((_, Some(output))) => Ok(WorkerReply::Update(output)),
+        Ok((_, None)) => Ok(WorkerReply::Finished),
+        Err(mpsc::RecvTimeoutError::Timeout) if remaining.is_zero() => Err(worker_timeout()),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(WorkerReply::Pending),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "Lua worker stopped without reporting completion",
+        )),
+    }
+}
+
+fn worker_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Lua worker exceeded its time limit",
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
+    let (send, replies) = mpsc::sync_channel(1);
+    let now = Instant::now();
+    let deadline = now - Duration::from_millis(10);
+    send.send((deadline, Some(ScriptOutput::default())))
+        .unwrap();
+    assert!(matches!(
+        receive_worker_output(&replies, Some(deadline)),
+        Ok(WorkerReply::Update(_))
+    ));
+    send.send((now, Some(ScriptOutput::default()))).unwrap();
+    assert_eq!(
+        receive_worker_output(&replies, Some(deadline))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        receive_worker_output(&replies, Some(deadline))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
 }
 
 struct ScriptChild {
@@ -214,7 +266,7 @@ pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitC
     let reader_failed = input_failed.clone();
     if thread::Builder::new()
         .spawn(move || {
-            if read_messages(io::stdin(), &sender).is_err() {
+            if read_messages(io::stdin(), |_, input| sender.send(input).is_ok()).is_err() {
                 reader_failed.store(true, Ordering::Release);
             }
         })
@@ -304,7 +356,7 @@ fn watch_owner() -> io::Result<()> {
 
 fn read_messages<T: DeserializeOwned>(
     reader: impl Read,
-    sender: &mpsc::SyncSender<T>,
+    mut receive: impl FnMut(Instant, T) -> bool,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
@@ -322,8 +374,9 @@ fn read_messages<T: DeserializeOwned>(
                 "invalid Lua worker frame length",
             ));
         }
+        let received_at = Instant::now();
         let message = serde_json::from_slice(&line)?;
-        if sender.send(message).is_err() {
+        if !receive(received_at, message) {
             return Ok(());
         }
     }

@@ -359,7 +359,7 @@ fn main() -> ExitCode {
     let command: Vec<_> = args.collect();
     let command = (!command.is_empty()).then_some(command);
     let start_time = Instant::now();
-    if let Ok(executable) = std::env::current_exe() {
+    if let Ok(executable) = scripting::worker_executable() {
         clip41::configure_platform_worker(executable);
     }
     if let Some(path) = config41::data_dir_path().map(|dir| dir.join("startup_background_.png")) {

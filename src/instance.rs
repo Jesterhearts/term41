@@ -93,17 +93,26 @@ struct ClientWorker {
     unverified: Weak<Mutex<Option<TcpStream>>>,
 }
 
+fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
+    format!("The requested process may have run. Check its effects before retrying: {error}")
+}
+
 pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
-    #[cfg(windows)]
-    if !windows::can_forward_launch()? {
-        return Ok(Election::Independent);
-    }
     #[cfg(unix)]
     let Some(scope) = display_scope(|name| std::env::var_os(name)) else {
         return Ok(Election::Independent);
     };
     #[cfg(windows)]
-    let scope = windows::launch_scope()?;
+    let scope = match windows::can_forward_launch()
+        .and_then(|eligible| eligible.then(windows::launch_scope).transpose())
+    {
+        Ok(Some(scope)) => scope,
+        Ok(None) => return Ok(Election::Independent),
+        Err(error) => {
+            warn!("Starting without launch forwarding: {error}");
+            return Ok(Election::Independent);
+        }
+    };
     #[cfg(unix)]
     let dir = dirs::runtime_dir().map_or_else(
         || {
@@ -200,17 +209,16 @@ fn elect_before(
                     read_frame(&mut stream, MAX_REPLY_BYTES, REPLY_TIMEOUT).map_err(|error| {
                         io::Error::new(
                             error.kind(),
-                            format!("term41 master did not confirm the launch: {error}"),
+                            unconfirmed_launch_message(format_args!(
+                                "term41 master did not confirm the launch: {error}"
+                            )),
                         )
                     })?;
                 match reply {
                     LaunchReply::Opened => return Ok(Election::Forwarded),
                     LaunchReply::Failed(error) => return Err(io::Error::other(error)),
                     LaunchReply::PossiblyStarted(error) => {
-                        return Err(io::Error::other(format!(
-                            "The requested process may have run. Check its effects before \
-                             retrying: {error}"
-                        )));
+                        return Err(io::Error::other(unconfirmed_launch_message(error)));
                     }
                     LaunchReply::Retry => {}
                 }
@@ -888,6 +896,7 @@ mod tests {
                 panic!("launcher retried after the master stopped during an admitted launch");
             };
             assert!(error.to_string().contains("did not confirm the launch"));
+            assert!(error.to_string().contains("may have run"));
         });
     }
 

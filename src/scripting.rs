@@ -359,10 +359,10 @@ fn discover_script_files(scripts_dir: &Path) -> std::io::Result<Vec<ScriptFile>>
     Ok(scripts)
 }
 
-fn worker_executable() -> std::io::Result<PathBuf> {
+pub(crate) fn worker_executable() -> std::io::Result<PathBuf> {
     if cfg!(target_os = "linux") {
-        // Resolving this link would lose access to the unlinked executable
-        // when an upgrade atomically replaces it.
+        // Resolving the link would lose access to the running image after
+        // an upgrade atomically replaces the executable's original path.
         Ok(PathBuf::from("/proc/self/exe"))
     } else {
         std::env::current_exe()
