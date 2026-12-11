@@ -159,8 +159,9 @@ pub enum Action<'d> {
     /// A complete OSC (Operating System Command) string.
     ///
     /// The payload contains the raw bytes between the OSC introducer and its
-    /// terminator (BEL or ST), with the terminator
-    /// itself excluded. Stays owned because OSCs typically span multiple
+    /// terminator (BEL or ST), with the terminator itself excluded. Unlike
+    /// the DEC parser, this retains controls such as CR in the payload.
+    /// Stays owned because OSCs typically span multiple
     /// `parse()` calls (clipboard/image payloads are large) and are reassembled
     /// inside the parser.
     OscDispatch(Vec<u8>, OscTerminator),
@@ -1263,18 +1264,8 @@ impl Parser {
         &mut self,
         byte: u8,
     ) -> Option<RawAction> {
-        match byte {
-            // BEL terminates the APC string (same xterm extension as OSC).
-            0x07 => {
-                let exit = self.exit_action();
-                self.state = State::Ground;
-                exit
-            }
-            _ => {
-                append_string(&mut self.apc_buf, &mut self.string_overflow, &[byte]);
-                None
-            }
-        }
+        append_string(&mut self.apc_buf, &mut self.string_overflow, &[byte]);
+        None
     }
 
     fn sos_pm_apc(
@@ -1920,6 +1911,20 @@ mod tests {
             collect(b"\x1b^ignored\x9cX"),
             [Owned::PrintAscii(b"X".to_vec())]
         );
+    }
+
+    #[test]
+    fn apc_preserves_bell_across_reads_until_st() {
+        let mut parser = Parser::new();
+        assert!(parser.parse(b"\x1b_payload\x07hidden").next().is_none());
+        assert!(parser.parse(b"\x1b").next().is_none());
+        let mut actions = parser.parse(b"\\X");
+        assert!(matches!(
+            actions.next(),
+            Some(Action::ApcDispatch(payload)) if payload == b"payload\x07hidden"
+        ));
+        assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
+        assert!(actions.next().is_none());
     }
 
     #[test]

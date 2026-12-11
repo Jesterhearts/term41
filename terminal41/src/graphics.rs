@@ -2096,6 +2096,16 @@ mod tests {
     }
 
     #[test]
+    fn text_after_apc_bell_stays_in_the_string_until_st() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_unknown\x07hidden");
+        assert_eq!(term.active.cursor.col, 0);
+        term.process(b"\x1b");
+        term.process(b"\\X");
+        assert_eq!(term.active.cursor.col, 1);
+    }
+
+    #[test]
     fn interrupted_kitty_chunk_does_not_capture_the_next_upload() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=11,m=1;/wAA\x1b\\");

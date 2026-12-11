@@ -330,9 +330,6 @@ pub fn resolve_file_payload_path(
         return Some(path.to_owned());
     }
     let name = path.file_name()?;
-    if !name.to_str()?.contains("tty-graphics-protocol") {
-        return None;
-    }
     let parent = path.parent()?.canonicalize().ok()?;
     let roots = [
         PathBuf::from("/tmp"),
@@ -347,7 +344,13 @@ pub fn resolve_file_payload_path(
         return None;
     }
 
-    Some(parent.join(name))
+    let resolved = parent.join(name);
+    resolved
+        .as_os_str()
+        .as_encoded_bytes()
+        .windows(b"tty-graphics-protocol".len())
+        .any(|part| part == b"tty-graphics-protocol")
+        .then_some(resolved)
 }
 
 pub fn decode_file_payload_from_path(
@@ -1210,12 +1213,20 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("term41-image-{}-{timestamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("tty-graphics-protocol-test");
-        std::fs::write(&path, [12, 34, 56, 255]).unwrap();
         let cmd = parse_command(b"t=t,f=32,s=1,v=1");
-        let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
-        assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
-        assert!(!path.exists());
+        let marked_dir = dir.join("tty-graphics-protocol-dir");
+        std::fs::create_dir(&marked_dir).unwrap();
+        for path in [
+            dir.join("tty-graphics-protocol-test"),
+            marked_dir.join("pixel"),
+        ] {
+            std::fs::write(&path, [12, 34, 56, 255]).unwrap();
+            let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
+            assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
+            assert!(!path.exists());
+        }
+        assert!(resolve_file_payload_path(&dir.join("pixel"), true).is_none());
+        std::fs::remove_dir(marked_dir).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
