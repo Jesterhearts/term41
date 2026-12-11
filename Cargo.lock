@@ -3996,6 +3996,7 @@ dependencies = [
  "font41",
  "image41",
  "log",
+ "lru",
  "palette",
  "renderer41",
  "smol_str 0.3.7",

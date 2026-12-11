@@ -5,7 +5,6 @@ pub use drag_preview::DragPreviewImages;
 pub use drag_preview::drag_preview;
 mod drag_preview;
 
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,6 +84,54 @@ type StartupGlyphKey = (
     Option<[u8; 3]>,
 );
 
+const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_BITMAP_BYTES: usize = 64 * 1024;
+
+struct GlyphCache {
+    rasters: lru::LruCache<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    bytes: usize,
+}
+
+impl GlyphCache {
+    fn new() -> Self {
+        Self {
+            rasters: lru::LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.rasters.clear();
+        self.bytes = 0;
+    }
+
+    fn insert(
+        &mut self,
+        key: StartupGlyphKey,
+        glyph: &Arc<RasterizedGlyph>,
+    ) {
+        if glyph.bitmap.capacity() > MAX_CACHED_BITMAP_BYTES {
+            return;
+        }
+        let cost = glyph_cache_cost(glyph);
+        while self.bytes + cost > GLYPH_CACHE_BYTES {
+            let (_, oldest) = self.rasters.pop_lru().unwrap();
+            self.bytes -= glyph_cache_cost(&oldest);
+        }
+        self.rasters.put(key, glyph.clone());
+        self.bytes += cost;
+    }
+}
+
+fn glyph_cache_cost(glyph: &RasterizedGlyph) -> usize {
+    // Charge for the raster and its entry even for empty bitmaps. The fixed
+    // charge estimates the key, reference counts, list links and table slots.
+    glyph.bitmap.capacity()
+        + size_of::<RasterizedGlyph>()
+        + size_of::<StartupGlyphKey>()
+        + 8 * size_of::<usize>()
+}
+
 struct CachedBackground {
     path: PathBuf,
     playback: BackgroundPlayback,
@@ -122,7 +169,7 @@ pub struct StartupPresenter {
     surface: Surface<Arc<Window>, Arc<Window>>,
     font_system: FontSystem,
     app_started: Instant,
-    glyph_cache: HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    glyph_cache: GlyphCache,
     drcs_glyphs: Option<font41::DrcsGlyphMap>,
     gutter_enabled: bool,
     background: Option<CachedBackground>,
@@ -166,7 +213,7 @@ impl StartupPresenter {
             surface,
             font_system,
             app_started,
-            glyph_cache: HashMap::new(),
+            glyph_cache: GlyphCache::new(),
             drcs_glyphs: None,
             gutter_enabled,
             background: live_background
@@ -971,7 +1018,7 @@ fn startup_frame_has_blinking_text(
 
 fn paint_gutter_popup(
     font_system: &mut FontSystem,
-    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1066,7 +1113,7 @@ fn paint_gutter_popup(
 
 fn paint_tab_context_menu(
     font_system: &mut FontSystem,
-    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1166,7 +1213,7 @@ fn label_row_from_cells(
 
 fn paint_shaped_label(
     font_system: &mut FontSystem,
-    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1324,7 +1371,7 @@ fn paint_row_decorations(
 #[allow(clippy::too_many_arguments)]
 fn paint_command_editor(
     font_system: &mut FontSystem,
-    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     editor: &commands41::CommandLineView,
     layout: &FrameLayout,
@@ -1358,7 +1405,7 @@ fn paint_command_editor(
 
 fn paint_status_line_chrome(
     font_system: &mut FontSystem,
-    glyph_cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    glyph_cache: &mut GlyphCache,
     snap: &TermSnapshot,
     buffer: &mut [u32],
     width: usize,
@@ -1714,7 +1761,7 @@ fn paint_gutter_markers(
 }
 
 fn cached_glyph(
-    cache: &mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    cache: &mut GlyphCache,
     font_system: &FontSystem,
     font_index: usize,
     glyph_id: u16,
@@ -1733,7 +1780,7 @@ fn cached_glyph(
         drcs.as_ref().map(|(geometry, _)| *geometry),
         font_system.colr_foreground(font_index, foreground),
     );
-    if let Some(glyph) = cache.get(&key) {
+    if let Some(glyph) = cache.rasters.get(&key) {
         return glyph.clone();
     }
 
@@ -1752,12 +1799,7 @@ fn cached_glyph(
         dilate_alpha(&mut glyph);
     }
     let glyph = Arc::new(glyph);
-    if glyph.bitmap.len() <= 64 * 1024 {
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, glyph.clone());
-    }
+    cache.insert(key, &glyph);
     glyph
 }
 
@@ -1980,7 +2022,7 @@ mod tests {
     fn tab_menu_uses_the_same_label_colors_in_reverse_video() {
         let mut snap = test_snapshot(40, 12, &[0]);
         let mut fonts = FontSystem::new(None, 16.0, 1);
-        let mut glyphs = HashMap::new();
+        let mut glyphs = GlyphCache::new();
         let menu = TabContextMenu {
             tab_id: renderer41::TabId(1),
             x: 24.0,
@@ -2177,7 +2219,7 @@ mod tests {
         let snap = test_snapshot(4, 1, &[0]);
         let row = label_row("AAAA", snap.palette.fg, snap.palette.bg, false);
         let mut fonts = FontSystem::new(None, 18.0, 1);
-        let mut cache = HashMap::new();
+        let mut cache = GlyphCache::new();
         let mut pixels = [0; 64 * 24];
         paint_shaped_label(
             &mut fonts,
@@ -2190,8 +2232,8 @@ mod tests {
             0.0,
             0.0,
         );
-        assert_eq!(cache.len(), 1);
-        let first = cache.values().next().unwrap().clone();
+        assert_eq!(cache.rasters.len(), 1);
+        let first = cache.rasters.peek_lru().unwrap().1.clone();
         paint_shaped_label(
             &mut fonts,
             &mut cache,
@@ -2203,8 +2245,57 @@ mod tests {
             0.0,
             0.0,
         );
-        assert_eq!(cache.len(), 1);
-        assert!(Arc::ptr_eq(&first, cache.values().next().unwrap()));
+        assert_eq!(cache.rasters.len(), 1);
+        assert!(Arc::ptr_eq(&first, cache.rasters.peek_lru().unwrap().1));
+    }
+
+    #[test]
+    fn a_working_set_of_513_glyphs_stays_cached() {
+        let fonts = FontSystem::new(None, 18.0, 1);
+        let mut cache = GlyphCache::new();
+        let glyphs: Vec<_> = (1..2000)
+            .filter_map(|id| {
+                let glyph = cached_glyph(&mut cache, &fonts, 0, id, 1, false, None, [0; 3]);
+                (!glyph.bitmap.is_empty()).then_some((id, glyph))
+            })
+            .take(513)
+            .collect();
+        assert_eq!(glyphs.len(), 513);
+        for _ in 0..2 {
+            for (id, glyph) in &glyphs {
+                let again = cached_glyph(&mut cache, &fonts, 0, *id, 1, false, None, [0; 3]);
+                assert!(
+                    Arc::ptr_eq(glyph, &again),
+                    "glyph {id} was rasterized again"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cold_glyph_evicts_the_oldest_raster_at_the_byte_limit() {
+        let glyph = Arc::new(RasterizedGlyph {
+            bitmap: vec![0; MAX_CACHED_BITMAP_BYTES],
+            width: 128,
+            height: 128,
+            bearing_x: 0,
+            bearing_y: 0,
+            is_color: false,
+        });
+        let mut cache = GlyphCache::new();
+        let key = |id| (0, id, 1, false, None, None);
+        let capacity = (GLYPH_CACHE_BYTES / glyph_cache_cost(&glyph)) as u16;
+        for id in 0..capacity {
+            cache.insert(key(id), &glyph);
+        }
+        assert!(cache.rasters.get(&key(0)).is_some());
+        cache.insert(key(capacity), &glyph);
+        assert_eq!(cache.rasters.len(), usize::from(capacity));
+        assert!(cache.rasters.peek(&key(0)).is_some());
+        assert!(cache.rasters.peek(&key(1)).is_none());
+        assert!(cache.bytes <= GLYPH_CACHE_BYTES);
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]

@@ -1,9 +1,5 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use config41::ColorPalette;
 use font41::FontSystem;
-use font41::RasterizedGlyph;
 use font41::attrs::CellAttrs;
 use renderer41::Overlays;
 use renderer41::PreeditState;
@@ -15,14 +11,14 @@ use renderer41::overlay::{
 };
 use terminal41::TermSnapshot;
 
-use super::StartupGlyphKey;
+use super::GlyphCache;
 use super::blit_glyph;
 use super::cached_glyph;
 use super::paint_card_spans;
 
 pub(super) struct OverlayPainter<'a> {
     pub font_system: &'a mut FontSystem,
-    pub glyph_cache: &'a mut HashMap<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    pub glyph_cache: &'a mut GlyphCache,
     pub buffer: &'a mut [u32],
     pub width: usize,
     pub height: usize,
@@ -147,7 +143,7 @@ impl OverlayPainter<'_> {
 #[test]
 fn software_toast_paints_the_truncated_wide_path() {
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    let mut glyph_cache = HashMap::new();
+    let mut glyph_cache = GlyphCache::new();
     let (width, height) = (56, 120);
     let layout = FrameLayout {
         cell_w: 8.0,
@@ -206,7 +202,7 @@ mod tests {
             let mut buffer = vec![0; width * height];
             OverlayPainter {
                 font_system: &mut fonts,
-                glyph_cache: &mut HashMap::new(),
+                glyph_cache: &mut GlyphCache::new(),
                 buffer: &mut buffer,
                 width,
                 height,
@@ -253,7 +249,7 @@ mod tests {
         };
         OverlayPainter {
             font_system: &mut font_system,
-            glyph_cache: &mut HashMap::new(),
+            glyph_cache: &mut GlyphCache::new(),
             buffer: &mut buffer,
             width,
             height,

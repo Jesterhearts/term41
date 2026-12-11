@@ -10,6 +10,7 @@ config41.workspace             = true
 font41.workspace               = true
 image41.workspace              = true
 log.workspace                  = true
+lru                            = "0.18.5"
 palette.workspace              = true
 renderer41.workspace           = true
 smol_str.workspace             = true
