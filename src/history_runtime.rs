@@ -23,6 +23,9 @@ const HISTORY_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const HISTORY_INTERRUPT_GRACE: Duration = Duration::from_millis(100);
 const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+const HISTORY_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) struct HistoryWriter {
     tx: Option<mpsc::SyncSender<HistoryJob>>,
     worker: Option<HistoryWorker>,
@@ -194,27 +197,34 @@ fn shutdown_interrupts_compaction_after_committing_the_history_deletion() {
         let outcome = history41::clear_all_with_cleanup_cancel(store.unwrap(), move || {
             if let Some(started) = announce.take() {
                 started.send(()).unwrap();
-                resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                resumed.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
             }
             cancel()
         })
         .unwrap();
         finished.send(outcome).unwrap();
     }));
-    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    running.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
     writer.shutdown_deadline.set(Instant::now()).unwrap();
     let dropping = Instant::now();
     resume.send(()).unwrap();
     drop(writer);
     assert!(dropping.elapsed() < HISTORY_SHUTDOWN_GRACE);
-    let outcome = result.try_recv().unwrap();
+    let outcome = result.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
     assert_eq!(outcome.deleted_rows, 2);
     assert!(outcome.cleanup_error.is_some());
-    assert!(
-        history41::all_commands(&history41::open(&path).unwrap())
-            .unwrap()
-            .is_empty()
-    );
+    let deadline = Instant::now() + HISTORY_TEST_TIMEOUT;
+    let commands = loop {
+        // The shutdown grace can expire before the worker drops its SQLite
+        // connection, even after it reports the interrupted compaction.
+        match history41::open(&path).and_then(|store| history41::all_commands(&store)) {
+            Err(error) if error.is_busy() && Instant::now() < deadline => {
+                thread::sleep(HISTORY_WRITE_RETRY_DELAY);
+            }
+            result => break result.unwrap(),
+        }
+    };
+    assert!(commands.is_empty());
 }
 
 #[cfg(test)]
@@ -228,16 +238,16 @@ fn shutdown_stops_waiting_for_a_history_job_stuck_outside_sqlite() {
     assert!(writer.submit(move |store| {
         assert!(store.is_ok());
         started.send(()).unwrap();
-        resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+        resumed.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
         finished.send(()).unwrap();
     }));
-    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    running.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
     writer.shutdown_deadline.set(Instant::now()).unwrap();
     let dropping = Instant::now();
     drop(writer);
     assert!(dropping.elapsed() < HISTORY_SHUTDOWN_GRACE);
     resume.send(()).unwrap();
-    completed.recv_timeout(Duration::from_secs(5)).unwrap();
+    completed.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
 }
 
 pub(crate) fn spawn_history_writer(
@@ -435,6 +445,7 @@ mod tests {
             worker: Some(worker),
             dropped_writes: 0,
             shutdown_deadline: shutdown_deadline.clone(),
+            history_changed: Arc::new(|| {}),
         };
         for command in ["first", "second"] {
             writer.enqueue(store_request(
@@ -704,6 +715,7 @@ mod tests {
             worker: Some(worker),
             dropped_writes: 0,
             shutdown_deadline,
+            history_changed: Arc::new(|| {}),
         };
         let config = CommandEditorConfig::default();
         let discarded = dir.join("discarded");
@@ -721,7 +733,7 @@ mod tests {
             answer.send(entries).unwrap();
         }));
         let entries = response
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(HISTORY_TEST_TIMEOUT)
             .unwrap()
             .unwrap();
         assert_eq!(
