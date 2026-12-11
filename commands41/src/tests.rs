@@ -163,6 +163,20 @@ fn history_completion_filters_unpasteable_entries_before_ranking() {
     settings.allow_multiline_history = false;
     apply_input(&mut editor, EditorInput::MoveRight, &settings);
     assert_eq!(editor.view(&settings).text, "echo safe");
+
+    editor.clear();
+    settings.allow_multiline_history = true;
+    apply_input(&mut editor, EditorInput::Insert("echo ".into()), &settings);
+    apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+    apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+    assert_eq!(
+        editor.view(&settings).completion.as_deref(),
+        Some("unsafe\nnext line")
+    );
+    settings.allow_multiline_history = false;
+    assert_eq!(editor.view(&settings).completion.as_deref(), Some("safe"));
+    apply_input(&mut editor, EditorInput::MoveRight, &settings);
+    assert_eq!(editor.view(&settings).text, "echo safe");
 }
 
 #[test]

@@ -44,7 +44,6 @@ pub(crate) struct DisplayedCompletion {
     pub(crate) buffer: String,
     pub(crate) cursor: usize,
     pub(crate) current_dir: Option<std::path::PathBuf>,
-    pub(crate) allow_multiline_history: bool,
     pub(crate) offer: Option<CompletionOffer>,
 }
 
@@ -63,9 +62,10 @@ pub(crate) fn discard_paths_for_other_directory(
 
 pub(crate) fn completion_preview(
     editor: &CommandEditor,
+    settings: &EditorSettings,
     offer: Option<&CompletionOffer>,
 ) -> Option<String> {
-    if let Some(selection) = valid_completion_selection(editor) {
+    if let Some(selection) = valid_completion_selection(editor, settings) {
         selection.current_suffix()
     } else if let Some(cycle) = valid_path_cycle(editor) {
         cycle.current_suffix().map(str::to_owned)
@@ -83,9 +83,10 @@ fn valid_path_cycle(editor: &CommandEditor) -> Option<&path::PathCompletionCycle
 
 pub(crate) fn completion_candidate_view(
     editor: &CommandEditor,
+    settings: &EditorSettings,
     offer: Option<&CompletionOffer>,
 ) -> (Vec<String>, usize) {
-    if let Some(selection) = valid_completion_selection(editor) {
+    if let Some(selection) = valid_completion_selection(editor, settings) {
         let candidates = selection
             .candidates
             .iter()
@@ -188,7 +189,8 @@ pub(crate) fn completion_offer(
     editor: &CommandEditor,
     settings: &EditorSettings,
 ) -> Option<CompletionOffer> {
-    if valid_completion_selection(editor).is_some() || valid_path_cycle(editor).is_some() {
+    if valid_completion_selection(editor, settings).is_some() || valid_path_cycle(editor).is_some()
+    {
         return None;
     }
     let history = history_matches(editor, settings);
@@ -220,7 +222,6 @@ fn take_completion_offer(
     if let Some(displayed) = editor.displayed_completion.take()
         && displayed.cursor == editor.cursor
         && displayed.buffer == editor.buffer
-        && displayed.allow_multiline_history == settings.allow_multiline_history
         && (!matches!(displayed.offer, Some(CompletionOffer::Path(_)))
             || displayed.current_dir == settings.current_dir)
     {
@@ -527,6 +528,7 @@ pub(crate) struct CommandCatalog {
 pub(crate) struct CompletionSources {
     words: Vec<String>,
     commands: Vec<crate::CommandCompletion>,
+    allow_multiline_history: bool,
 }
 
 pub(crate) fn sync_completion_sources(
@@ -536,11 +538,13 @@ pub(crate) fn sync_completion_sources(
     let previous = &editor.completion_sources;
     if previous.words != settings.completion_words
         || previous.commands != settings.command_completions
+        || previous.allow_multiline_history != settings.allow_multiline_history
     {
         clear_completion_state(editor);
         editor.completion_sources = CompletionSources {
             words: settings.completion_words.clone(),
             commands: settings.command_completions.clone(),
+            allow_multiline_history: settings.allow_multiline_history,
         };
     }
     discard_paths_for_other_directory(editor, settings);
@@ -733,9 +737,15 @@ impl CompletionSelection {
     }
 }
 
-fn valid_completion_selection(editor: &CommandEditor) -> Option<&CompletionSelection> {
+fn valid_completion_selection<'a>(
+    editor: &'a CommandEditor,
+    settings: &EditorSettings,
+) -> Option<&'a CompletionSelection> {
     let selection = editor.completion_selection.as_ref()?;
-    if selection.cursor == editor.cursor && selection.base == editor.buffer {
+    if selection.cursor == editor.cursor
+        && selection.base == editor.buffer
+        && editor.completion_sources.allow_multiline_history == settings.allow_multiline_history
+    {
         Some(selection)
     } else {
         None

@@ -255,7 +255,7 @@ impl CommandEditor {
         settings: &EditorSettings,
     ) -> CommandLineView {
         let offer = completion::completion_offer(self, settings);
-        self.view_with_offer(offer.as_ref())
+        self.view_with_offer(settings, offer.as_ref())
     }
 
     /// Build the view to publish to the UI and retain the offer it shows.
@@ -266,12 +266,11 @@ impl CommandEditor {
     ) -> CommandLineView {
         completion::sync_completion_sources(self, settings);
         let offer = completion::completion_offer(self, settings);
-        let view = self.view_with_offer(offer.as_ref());
+        let view = self.view_with_offer(settings, offer.as_ref());
         self.displayed_completion = Some(completion::DisplayedCompletion {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
             current_dir: settings.current_dir.clone(),
-            allow_multiline_history: settings.allow_multiline_history,
             offer,
         });
         view
@@ -279,10 +278,12 @@ impl CommandEditor {
 
     fn view_with_offer(
         &self,
+        settings: &EditorSettings,
         offer: Option<&completion::CompletionOffer>,
     ) -> CommandLineView {
-        let completion = completion::completion_preview(self, offer);
-        let (candidates, candidate_index) = completion::completion_candidate_view(self, offer);
+        let completion = completion::completion_preview(self, settings, offer);
+        let (candidates, candidate_index) =
+            completion::completion_candidate_view(self, settings, offer);
         CommandLineView {
             text: self.buffer.clone(),
             cursor: self.cursor,

@@ -380,12 +380,16 @@ fn shell_history_entries(
         history.loaded = None;
         history.next_load = None;
     }
+    let prefer_atuin = reported.is_none()
+        || matches!(reported, Some(ShellHistoryFile::Atuin(_)))
+        || endpoint.hooked_shell == Some(hooks41::Shell::PowerShell);
     if reported == Some(ShellHistoryFile::Disabled)
-        && !(shellhist41::ShellHistoryContext {
-            environment: history.environment.as_deref(),
-            cwd: history.directory.as_deref(),
-        })
-        .has_atuin_session()
+        && (!prefer_atuin
+            || !(shellhist41::ShellHistoryContext {
+                environment: history.environment.as_deref(),
+                cwd: history.directory.as_deref(),
+            })
+            .has_atuin_session())
     {
         return Vec::new();
     }
@@ -407,6 +411,7 @@ fn shell_history_entries(
                 };
                 let options = shellhist41::ShellHistoryOptions {
                     max_entries: limit,
+                    prefer_atuin,
                     ..shellhist41::ShellHistoryOptions::default()
                 };
                 let entries = match &reported {
