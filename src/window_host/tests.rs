@@ -35,6 +35,8 @@ use crate::selection_copy_source;
 
 #[test]
 fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
+    use tracing_subscriber::util::SubscriberInitExt;
+
     let trace = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
@@ -44,22 +46,22 @@ fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
     let marker = "clipboard trace test";
     let encoded = "Y2xpcGJvYXJkIHRyYWNlIHRlc3Q=";
     let request = format!("\x1b]52;c;{encoded}\x07");
-    tracing::subscriber::with_default(subscriber, || {
-        for (policy, expected) in [
-            (config41::PermissionPolicy::Allow, marker),
-            (config41::PermissionPolicy::Deny, "previous value"),
-        ] {
-            let mut term = TestTerm::new_80x24();
-            term.inner.clipboard = clip41::Clipboard::in_memory();
-            let kind = clip41::ClipboardKind::Clipboard;
-            term.inner.clipboard.set(kind, "previous value");
-            let mut config = config41::Config::default();
-            config.feature_permissions.clipboard.write = policy;
-            term.inner.apply_settings((&config).into());
-            term.process(request.as_bytes());
-            assert_eq!(term.inner.clipboard.get(kind).as_deref(), Some(expected));
-        }
-    });
+    let subscriber_guard = subscriber.set_default();
+    for (policy, expected) in [
+        (config41::PermissionPolicy::Allow, marker),
+        (config41::PermissionPolicy::Deny, "previous value"),
+    ] {
+        let mut term = TestTerm::new_80x24();
+        term.inner.clipboard = clip41::Clipboard::in_memory();
+        let kind = clip41::ClipboardKind::Clipboard;
+        term.inner.clipboard.set(kind, "previous value");
+        let mut config = config41::Config::default();
+        config.feature_permissions.clipboard.write = policy;
+        term.inner.apply_settings((&config).into());
+        term.process(request.as_bytes());
+        assert_eq!(term.inner.clipboard.get(kind).as_deref(), Some(expected));
+    }
+    drop(subscriber_guard);
 
     let trace = std::fs::read_to_string(trace.path()).unwrap();
     let action = format!(
