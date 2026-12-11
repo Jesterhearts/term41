@@ -620,12 +620,12 @@ impl RenderHost {
         if renderer.surface_occluded() || renderer.frame_retry_wait().is_some() {
             return renderer.frame_retry_wait();
         }
-        let text_blink_wait = renderer.text_blink_wait();
         let bell = renderer.visual_bell_needs_frame();
         let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = snap.cursor.is_some() && snap.cursor_style.blink;
+        let synchronized = self.terminal_area_suspended || snap.synchronized_update_active;
         drop(output);
         let spark = self.tabs.iter().any(|tab| {
             activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
@@ -636,18 +636,20 @@ impl RenderHost {
             .filter(|_| !self.terminal_area_suspended)
             .filter_map(|image| image.next_frame_in)
             .min();
-        cursor_blinks
-            .then(|| renderer.cursor_blink_wait())
-            .into_iter()
-            .chain(text_blink_wait)
-            .chain(animation_frame_wait(
-                last_frame_duration,
-                bell,
-                spark,
-                image,
-            ))
-            .chain(renderer.background_frame_wait())
-            .min()
+        terminal_blink_wait(
+            synchronized,
+            cursor_blinks.then(|| renderer.cursor_blink_wait()),
+            renderer.text_blink_wait(),
+        )
+        .into_iter()
+        .chain(animation_frame_wait(
+            last_frame_duration,
+            bell,
+            spark,
+            image,
+        ))
+        .chain(renderer.background_frame_wait())
+        .min()
     }
 
     fn sync_software_layout(&self) {
@@ -1720,6 +1722,26 @@ impl RenderHost {
         }
         tab
     }
+}
+
+#[cfg(feature = "hardware-accelerated")]
+fn terminal_blink_wait(
+    synchronized: bool,
+    cursor: Option<Duration>,
+    text: Option<Duration>,
+) -> Option<Duration> {
+    if synchronized {
+        return None;
+    }
+    cursor.into_iter().chain(text).min()
+}
+
+#[cfg(all(test, feature = "hardware-accelerated"))]
+#[test]
+fn an_expired_blink_deadline_does_not_wake_a_synchronized_frame() {
+    let expired = Some(Duration::ZERO);
+    assert_eq!(terminal_blink_wait(true, expired, expired), None);
+    assert_eq!(terminal_blink_wait(false, expired, expired), expired);
 }
 
 #[cfg(feature = "hardware-accelerated")]
