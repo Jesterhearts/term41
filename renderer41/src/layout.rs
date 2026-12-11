@@ -127,8 +127,10 @@ impl FrameLayout {
             |fit| {
                 let [_, _, source_w, source_h] = image.source_bounds();
                 let (source_w, source_h) = (source_w.max(1) as f32, source_h.max(1) as f32);
-                let box_w = (fit.columns != 0).then_some(fit.columns as f32 * self.cell_w);
-                let box_h = (fit.rows != 0).then_some(fit.rows as f32 * self.cell_h);
+                let box_w = (fit.columns != 0)
+                    .then_some((fit.columns as f32 * self.cell_w - fit.x_offset as f32).max(0.0));
+                let box_h = (fit.rows != 0)
+                    .then_some((fit.rows as f32 * self.cell_h - fit.y_offset as f32).max(0.0));
                 let scale = match (box_w, box_h) {
                     (Some(w), Some(h)) => (w / source_w).min(h / source_h),
                     (Some(w), None) => w / source_w,

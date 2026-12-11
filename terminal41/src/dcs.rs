@@ -264,10 +264,11 @@ fn apply_dcs_action(
         ParsedDcsAction::Sixel { params, payload } => {
             let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
             let background = terminal.palette.bg;
+            let transparent = image41::sixel::transparent_background(&params);
             if let Some(image) = access.without_lock(|| {
                 image41::sixel::parse_sixel_with_background(params, &payload, limit, background)
             }) {
-                apply::place_sixel_image(access.terminal(), image);
+                apply::place_sixel_image(access.terminal(), image, transparent);
             }
         }
         ParsedDcsAction::AssignUserPreferredSupplementalSet { ps, payload } => {

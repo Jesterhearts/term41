@@ -463,7 +463,7 @@ impl Terminal {
         image: image41::DecodedImage,
     ) {
         let popped_before = self.active.grid.total_popped;
-        crate::apply::place_sixel_image(self, image);
+        crate::apply::place_sixel_image(self, image, false);
         self.track_scroll(popped_before);
     }
 

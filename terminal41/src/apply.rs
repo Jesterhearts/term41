@@ -367,6 +367,7 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
 pub fn place_sixel_image(
     terminal: &mut Terminal,
     image: image41::DecodedImage,
+    transparent: bool,
 ) {
     let Some(layout) = crate::image::image_layout(
         (image.width, image.height),
@@ -383,14 +384,22 @@ pub fn place_sixel_image(
     let row = screen::active_row_index(&terminal.active, &terminal.viewport);
     let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
     let image_rows = layout.rows;
-    let Some(image) = crate::image::retain_inline_replacement(
-        &mut terminal.active,
-        image,
-        terminal.protocol.limits.inline_graphics_decoded_bytes,
-        (row, col),
-        image_rows.max(1) as usize,
-        terminal.cell_height,
-    ) else {
+    let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
+    let retained = if transparent {
+        // Unpainted pixels and the area outside the patch still show the
+        // older image. Keep both layers under the same decoded-pixel limit.
+        terminal.active.inline_image_budget.retain(image, limit)
+    } else {
+        crate::image::retain_inline_replacement(
+            &mut terminal.active,
+            image,
+            limit,
+            (row, col),
+            image_rows.max(1) as usize,
+            terminal.cell_height,
+        )
+    };
+    let Some(image) = retained else {
         return;
     };
 

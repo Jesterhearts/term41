@@ -42,10 +42,17 @@ pub(crate) fn image_layout(
     }
 
     let (box_width, box_height) = bounds;
+    let available = (
+        box_width.map(|w| w.saturating_sub(x)),
+        box_height.map(|h| h.saturating_sub(y)),
+    );
+    if available.0 == Some(0) || available.1 == Some(0) {
+        return None;
+    }
     let (mut fitted_width, mut fitted_height) =
-        (box_width.unwrap_or(width), box_height.unwrap_or(height));
+        (available.0.unwrap_or(width), available.1.unwrap_or(height));
     if preserve_aspect {
-        let match_width = match bounds {
+        let match_width = match available {
             (Some(w), Some(h)) => {
                 Some(u64::from(w) * u64::from(height) <= u64::from(h) * u64::from(width))
             }
@@ -79,8 +86,8 @@ pub(crate) fn image_layout(
     Some(ImageLayout {
         width: fitted_width,
         height: fitted_height,
-        x: x.checked_add((area_width - fitted_width) / 2)?,
-        y: y.checked_add((area_height - fitted_height) / 2)?,
+        x: x.checked_add((available.0.unwrap_or(fitted_width) - fitted_width) / 2)?,
+        y: y.checked_add((available.1.unwrap_or(fitted_height) - fitted_height) / 2)?,
         cols,
         rows,
     })

@@ -148,12 +148,25 @@ fn decode_image_with_budget(
         "image/png" => decode_png_bounded(data, max_bytes.unwrap_or(usize::MAX)),
         "image/jpeg" => decode_jpeg_bounded(data, max_bytes.unwrap_or(usize::MAX)),
         #[cfg(feature = "oxideav")]
-        "image/gif" | "video/mp4" | "video/webm" | "video/x-matroska" | "video/quicktime"
-        | "video/x-msvideo" => {
+        mime if is_animated_mime(mime) => {
             oxideav_decoder::decode(data, max_bytes.unwrap_or(128 * 1024 * 1024))
         }
         _ => None,
     }
+}
+
+#[cfg(any(feature = "oxideav", test))]
+fn is_animated_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/gif"
+            | "video/mp4"
+            | "video/x-m4v"
+            | "video/webm"
+            | "video/x-matroska"
+            | "video/quicktime"
+            | "video/x-msvideo"
+    )
 }
 
 /// Decode a static encoded image payload in formats that are always available.
@@ -260,7 +273,10 @@ fn decode_jpeg_bounded(
     if expected_len > max_bytes {
         return None;
     }
-    if decoder.input_colorspace() == Some(ColorSpace::RGB) {
+    if matches!(
+        decoder.input_colorspace(),
+        Some(ColorSpace::RGB | ColorSpace::CMYK | ColorSpace::YCCK)
+    ) {
         decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::RGB));
         let rgb = decoder.decode().ok()?;
         if rgb.len() != expected_len / 4 * 3 {

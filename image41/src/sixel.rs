@@ -70,10 +70,7 @@ pub fn parse_sixel_with_background(
     let mut palette = default_palette();
     let mut palette_entry = 0;
 
-    let transparent = params
-        .iter()
-        .nth(1)
-        .is_some_and(|p| p.first().is_some_and(|p| *p == 1));
+    let transparent = transparent_background(&params);
     let background = if transparent {
         Srgba::new(0, 0, 0, 0)
     } else {
@@ -194,6 +191,10 @@ pub fn parse_sixel_with_background(
         height as u32,
         pixels,
     ))
+}
+
+pub fn transparent_background(params: &Params) -> bool {
+    params.iter().nth(1).and_then(|p| p.first()) == Some(&1)
 }
 
 fn process_data(

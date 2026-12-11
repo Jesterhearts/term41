@@ -374,17 +374,7 @@ fn decode_background(
 
 #[cfg(any(feature = "oxideav", test))]
 fn is_animated_format(bytes: &[u8]) -> bool {
-    infer::get(bytes).is_some_and(|kind| {
-        matches!(
-            kind.mime_type(),
-            "image/gif"
-                | "video/mp4"
-                | "video/webm"
-                | "video/x-matroska"
-                | "video/quicktime"
-                | "video/x-msvideo"
-        )
-    })
+    infer::get(bytes).is_some_and(|kind| crate::is_animated_mime(kind.mime_type()))
 }
 
 #[cfg(test)]

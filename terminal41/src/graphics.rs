@@ -1368,8 +1368,13 @@ fn send_kitty_feature_reply(
                 }
             }
         }
-        if action == b'f' && cmd.rows != 0 {
-            let _ = write!(options, ",r={}", cmd.rows);
+        if action == b'f' {
+            if cmd.rows != 0 {
+                let _ = write!(options, ",r={}", cmd.rows);
+            }
+            if cmd.cell_x_offset == 1 {
+                options.push_str(",X=1");
+            }
         }
     }
     conformance::write_apc(output, c1_mode, format_args!("{options};OK"));
@@ -2025,11 +2030,15 @@ fn place_iterm_image(
     cell_width: u32,
     inline_limit: usize,
 ) {
-    let Some(layout) = iterm_image_layout(&cmd, &image, viewport, cell_width, cell_height) else {
-        return;
-    };
     let row = screen::active_row_index(screen, viewport);
     let col = crate::parser::visible_cursor_column(screen, viewport);
+    let columns = crate::parser::current_row_display_cols(screen, viewport);
+    let remaining = columns.saturating_sub(col);
+    let Some(layout) =
+        iterm_image_layout(&cmd, &image, viewport, cell_width, cell_height, remaining)
+    else {
+        return;
+    };
     let Some(image) = crate::image::retain_inline_replacement(
         screen,
         image,
@@ -2072,7 +2081,10 @@ fn place_iterm_image(
     );
 
     if !cmd.do_not_move_cursor {
-        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows);
+        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows - 1);
+        screen.last_char = None;
+        screen.cursor.col =
+            (col + layout.cols).min(crate::parser::current_row_display_cols(screen, viewport));
     }
 }
 
@@ -2082,6 +2094,7 @@ fn iterm_image_layout(
     viewport: &Viewport,
     cell_width: u32,
     cell_height: u32,
+    remaining_columns: u32,
 ) -> Option<crate::image::ImageLayout> {
     use image41::iterm::Dimension;
 
@@ -2094,9 +2107,20 @@ fn iterm_image_layout(
     };
     let width = bound(cmd.width, cell_width, viewport.cols)?;
     let height = bound(cmd.height, cell_height, viewport.rows)?;
+    let available = remaining_columns.checked_mul(cell_width)?;
+    let layout = crate::image::image_layout(
+        (image.width, image.height),
+        (width.map(|w| w.min(available)), height),
+        cmd.preserve_aspect_ratio,
+        (cell_width, cell_height),
+        (0, 0),
+    )?;
+    if layout.width <= available {
+        return Some(layout);
+    }
     crate::image::image_layout(
         (image.width, image.height),
-        (width, height),
+        (Some(available), height),
         cmd.preserve_aspect_ratio,
         (cell_width, cell_height),
         (0, 0),
