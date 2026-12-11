@@ -389,6 +389,9 @@ Everything is optional. At startup, a missing or unparseable file uses built-in 
 settings live-reload on save. If a reload cannot read or parse the file, term41 logs the error and
 keeps the last valid configuration until a later save succeeds.
 
+On macOS and Windows, reducing `scrollback_lines` applies to new tabs. Existing tabs keep their
+limit because the configuration watcher cannot always tell when an in-place save has finished.
+
 Some individual settings accept invalid values by using their field defaults. Run with `warning`
 level logging to see parsing issues.
 
@@ -444,6 +447,7 @@ keybindings = [
 [security.kitty_graphics]
 # files accepts "ask", "all", "*", "allow", "deny", "no", or "none".
 # It controls kitty graphics t=f/t=t file payload reads.
+# On Unix, the sender must clean up temporary image files after term41 reads them.
 # files = "ask"
 
 [security.limits]

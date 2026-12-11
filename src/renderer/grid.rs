@@ -112,7 +112,11 @@ pub(super) fn apply_tab_settings(
 ) {
     let mut terminal = tab.terminal.lock();
     let before = (terminal.viewport().cols, terminal.viewport().rows);
-    terminal.apply_settings(settings);
+    if cfg!(target_os = "linux") {
+        terminal.apply_settings(settings);
+    } else {
+        terminal.apply_settings_preserving_scrollback(settings);
+    }
     if before != (terminal.viewport().cols, terminal.viewport().rows) {
         finish_tab_resize(tab, &mut terminal);
     } else {

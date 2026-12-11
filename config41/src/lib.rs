@@ -608,7 +608,6 @@ max_persistent_history_per_dir = 75
             cfg.command_editor.completion_files,
             [expand_path(PathBuf::from("~/completions/cargo.json"))]
         );
-        assert!(cfg.command_editor.command_completions.is_empty());
         assert_eq!(
             cfg.command_editor.binary_dirs,
             [expand_path(PathBuf::from("~/custom-bin"))]

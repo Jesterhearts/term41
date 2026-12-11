@@ -13,6 +13,7 @@ use notify::Watcher;
 use parking_lot::Mutex;
 
 use crate::Config;
+use crate::command_editor::CompletionCatalogs;
 use crate::schema::parse_config;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -63,13 +64,23 @@ fn load_from(path: &Path) -> Result<Config, ConfigLoadError> {
     })
 }
 
+fn reload_from_with_catalogs(
+    current: &Mutex<Option<Config>>,
+    path: &Path,
+    catalogs: &mut CompletionCatalogs,
+) -> Result<(), ConfigLoadError> {
+    let mut replacement = load_from(path)?;
+    catalogs.refresh(&mut replacement.command_editor);
+    *current.lock() = Some(replacement);
+    Ok(())
+}
+
+#[cfg(test)]
 fn reload_from(
     current: &Mutex<Option<Config>>,
     path: &Path,
 ) -> Result<(), ConfigLoadError> {
-    let replacement = load_from(path)?;
-    *current.lock() = Some(replacement);
-    Ok(())
+    reload_from_with_catalogs(current, path, &mut CompletionCatalogs::default())
 }
 
 pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -137,7 +148,7 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
     if let Some(watcher) = &mut watcher {
         paths.refresh(watcher, &config_path, current.as_ref());
     }
-    let config = match load_from(&config_path) {
+    let mut config = match load_from(&config_path) {
         Ok(config) => config,
         Err(ConfigLoadError::Read { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
@@ -149,12 +160,14 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
             Config::default()
         }
     };
+    let mut catalogs = CompletionCatalogs::default();
+    catalogs.refresh(&mut config.command_editor);
     *current = Some(config.clone());
     drop(current);
 
     if let Some(mut watcher) = watcher {
         paths.refresh(&mut watcher, &config_path, Some(&config));
-        spawn_config_watcher(watcher, events, config_path, paths, on_change);
+        spawn_config_watcher(watcher, events, config_path, paths, catalogs, on_change);
     }
     config
 }
@@ -203,12 +216,21 @@ fn spawn_config_watcher(
     events: mpsc::Receiver<notify::Result<Event>>,
     config_path: PathBuf,
     paths: WatchPaths,
+    catalogs: CompletionCatalogs,
     on_change: impl Fn() + Send + 'static,
 ) {
     std::thread::Builder::new()
         .name("config-watcher".into())
         .spawn(move || {
-            watch_config_events(watcher, events, &config_path, &CONFIG, paths, on_change);
+            watch_config_events(
+                watcher,
+                events,
+                &config_path,
+                &CONFIG,
+                paths,
+                catalogs,
+                on_change,
+            );
         })
         .expect("spawn config watcher");
 }
@@ -219,6 +241,7 @@ fn watch_config_events(
     config_path: &Path,
     current: &Mutex<Option<Config>>,
     mut paths: WatchPaths,
+    mut catalogs: CompletionCatalogs,
     on_change: impl Fn(),
 ) {
     const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -248,7 +271,7 @@ fn watch_config_events(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let reload_needed = std::mem::take(&mut pending_config);
                 let changed = match reload_needed {
-                    true => match reload_from(current, config_path) {
+                    true => match reload_from_with_catalogs(current, config_path, &mut catalogs) {
                         Ok(()) => {
                             paths.refresh(&mut watcher, config_path, current.lock().as_ref());
                             true
@@ -262,16 +285,10 @@ fn watch_config_events(
                 };
                 let completions_changed = std::mem::take(&mut pending_completion);
                 if completions_changed && !changed {
-                    let files = current
-                        .lock()
-                        .as_ref()
-                        .map(|config| config.command_editor.completion_files.clone());
-                    if let Some(files) = files {
-                        let completions =
-                            crate::command_editor::load_command_completion_files(&files);
-                        if let Some(config) = current.lock().as_mut() {
-                            config.command_editor.command_completions = completions;
-                        }
+                    let config = current.lock().as_ref().cloned();
+                    if let Some(mut config) = config {
+                        catalogs.refresh(&mut config.command_editor);
+                        *current.lock() = Some(config);
                     }
                 }
                 let scripts_changed = std::mem::take(&mut pending_scripts);
@@ -350,6 +367,7 @@ fn watch_config_events(
             || (touches_link && path_tree_changed)
             || touches_target_parent
             || completion_parent_changed
+            || (path_tree_changed && touches_completion)
             || script_tree_changed
             || (path_tree_changed && (touches_script || script_target_changed))
         {
@@ -601,6 +619,87 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn follows_a_completion_entry_replaced_by_a_symlink() {
+        with_watched_config("completion-entry", |path, current, changes| {
+            let external = path.parent().unwrap().with_file_name("external");
+            std::fs::create_dir(&external).unwrap();
+            let entry = path.with_file_name("commands.json");
+            let target = external.join("commands.json");
+            std::fs::write(&entry, r#"{"command":"initial"}"#).unwrap();
+            std::fs::write(&target, r#"{"command":"linked"}"#).unwrap();
+            std::fs::write(
+                path,
+                format!(
+                    "[command_editor]\ncompletion_files = ['{}']",
+                    entry.display()
+                ),
+            )
+            .unwrap();
+            let wait_for = |expected: &str| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    changes
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    let config = current.lock();
+                    if config
+                        .as_ref()
+                        .unwrap()
+                        .command_editor
+                        .command_completions
+                        .first()
+                        .is_some_and(|entry| entry.command == expected)
+                    {
+                        break;
+                    }
+                }
+            };
+            wait_for("initial");
+            let replacement = path.with_file_name("replacement");
+            std::os::unix::fs::symlink(&target, &replacement).unwrap();
+            std::fs::rename(&replacement, &entry).unwrap();
+            wait_for("linked");
+            for command in ["first-save", "second-save"] {
+                let replacement = target.with_file_name("replacement");
+                std::fs::write(&replacement, format!(r#"{{"command":"{command}"}}"#)).unwrap();
+                std::fs::rename(&replacement, &target).unwrap();
+                wait_for(command);
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_catalog_retains_its_entries_alongside_other_updates() {
+        with_watched_config("invalid-catalog", |path, _, _| {
+            let first = path.with_file_name("first.json");
+            let second = path.with_file_name("second.json");
+            std::fs::write(&first, r#"{"command":"first"}"#).unwrap();
+            std::fs::write(&second, r#"{"command":"second"}"#).unwrap();
+            let mut editor = crate::CommandEditorConfig {
+                completion_files: vec![first.clone(), second.clone()],
+                ..Default::default()
+            };
+            let mut catalogs = CompletionCatalogs::default();
+            catalogs.refresh(&mut editor);
+            std::fs::write(&first, "{").unwrap();
+            std::fs::write(&second, r#"{"command":"updated"}"#).unwrap();
+            catalogs.refresh(&mut editor);
+            let commands = |editor: &crate::CommandEditorConfig| {
+                editor
+                    .command_completions
+                    .iter()
+                    .map(|entry| entry.command.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(commands(&editor), ["first", "updated"]);
+            editor.completion_files.remove(0);
+            catalogs.refresh(&mut editor);
+            assert_eq!(commands(&editor), ["updated"]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn reloads_external_script_targets_after_each_atomic_save() {
         with_watched_config("external-script", |path, _, changes| {
             let dir = path.parent().unwrap();
@@ -621,7 +720,6 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
     fn with_watched_config(
         name: &str,
         exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>),
@@ -652,6 +750,7 @@ mod tests {
                     watched_path,
                     shared_config,
                     WatchPaths::default(),
+                    CompletionCatalogs::default(),
                     || {
                         let _ = changed.send(());
                     },
@@ -733,9 +832,17 @@ mod tests {
             paths.refresh(&mut watcher, &path, current.lock().as_ref());
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, move || {
-                    let _ = changed.send(());
-                })
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    CompletionCatalogs::default(),
+                    move || {
+                        let _ = changed.send(());
+                    },
+                )
             });
             let replacement = external.join("replacement");
             std::os::unix::fs::symlink("new", &replacement).unwrap();
@@ -797,9 +904,17 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, move || {
-                    let _ = changed.send(());
-                });
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    CompletionCatalogs::default(),
+                    move || {
+                        let _ = changed.send(());
+                    },
+                );
             });
             if replace {
                 reload_from(&current, &path).unwrap();
@@ -855,6 +970,7 @@ mod tests {
                     changed_path,
                     changed_config,
                     WatchPaths::default(),
+                    CompletionCatalogs::default(),
                     || {
                         let _ = changed.send(());
                     },
@@ -946,9 +1062,17 @@ mod tests {
             paths.refresh(&mut watcher, &path, current.lock().as_ref());
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, move || {
-                    let _ = changed.send(());
-                })
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    CompletionCatalogs::default(),
+                    move || {
+                        let _ = changed.send(());
+                    },
+                )
             });
             let replacement = external.join("next");
             std::os::unix::fs::symlink("beta", &replacement).unwrap();
@@ -1023,9 +1147,17 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, move || {
-                    let _ = changed.send(());
-                });
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    CompletionCatalogs::default(),
+                    move || {
+                        let _ = changed.send(());
+                    },
+                );
             });
             std::fs::create_dir_all(completion.parent().unwrap()).unwrap();
             std::fs::write(

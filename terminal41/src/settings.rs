@@ -50,6 +50,22 @@ impl<'a> From<&'a config41::Config> for RuntimeSettings<'a> {
 }
 
 impl crate::Terminal {
+    /// Apply live settings from a source that cannot confirm a completed save.
+    /// A lower scrollback limit would discard rows even if the next reload
+    /// restores it.
+    pub fn apply_settings_preserving_scrollback(
+        &mut self,
+        mut settings: RuntimeSettings<'_>,
+    ) {
+        let primary = if self.on_alt_screen {
+            &self.stash
+        } else {
+            &self.active
+        };
+        settings.scrollback_lines = settings.scrollback_lines.max(primary.grid.scrollback_limit);
+        self.apply_settings(settings);
+    }
+
     /// Apply terminal settings atomically with respect to snapshot
     /// invalidation. Queue any subscribed palette update for the terminal
     /// thread.
@@ -285,6 +301,25 @@ mod tests {
         assert!(!term.default_cursor_style.blink);
         assert_eq!(term.cursor_style.shape, CursorShape::Underline);
         assert!(!term.cursor_style.blink);
+    }
+
+    #[test]
+    fn an_unconfirmed_settings_reload_keeps_existing_scrollback() {
+        let mut term = TestTerm::new(16, 2, 100, 16, 8);
+        for i in 0..50 {
+            term.process(format!("line {i}\r\n").as_bytes());
+        }
+        let baseline = term.active.grid.rows.len();
+        let partial_save = config41::Config {
+            scrollback_lines: 5,
+            ..Default::default()
+        };
+        term.process(b"\x1b[?1049h");
+        term.apply_settings_preserving_scrollback((&partial_save).into());
+        term.process(b"\x1b[?1049l");
+        assert_eq!(term.active.grid.rows.len(), baseline);
+        term.process(b"more output\r\n");
+        assert_eq!(term.active.grid.rows.len(), baseline + 1);
     }
 
     #[test]

@@ -115,13 +115,12 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
             std::path::absolute(&path).unwrap_or(path)
         })
         .collect::<Vec<_>>();
-    let command_completions = load_command_completion_files(&completion_files);
     CommandEditorConfig {
         enabled: settings.enabled.unwrap_or(defaults.enabled),
         vim_mode: settings.vim_mode.unwrap_or(defaults.vim_mode),
         completions: settings.completions.unwrap_or_default(),
         completion_files,
-        command_completions,
+        command_completions: Vec::new(),
         binary_dirs,
         merge_extra_dirs,
         deep_history_integration: settings
@@ -135,24 +134,38 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
     }
 }
 
-pub(crate) fn load_command_completion_files(paths: &[PathBuf]) -> Vec<CommandCompletionConfig> {
-    let mut completions = Vec::new();
-    for path in paths {
-        let loaded = match load_command_completion_file(path) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                warn!(
-                    "failed to load command completion file {}: {error}",
-                    path.display()
-                );
-                continue;
+#[derive(Default)]
+pub(crate) struct CompletionCatalogs(BTreeMap<PathBuf, Vec<CommandCompletionConfig>>);
+
+impl CompletionCatalogs {
+    pub(crate) fn refresh(
+        &mut self,
+        editor: &mut CommandEditorConfig,
+    ) {
+        let mut completions = Vec::new();
+        let paths = &editor.completion_files;
+        self.0.retain(|path, _| paths.contains(path));
+        for path in paths {
+            match load_command_completion_file(path) {
+                Ok(loaded) => {
+                    self.0
+                        .insert(path.clone(), loaded.into_command_completions());
+                }
+                Err(error) => {
+                    warn!(
+                        "failed to load command completion file {}: {error}",
+                        path.display()
+                    );
+                }
             }
-        };
-        for completion in loaded.into_command_completions() {
-            push_command_completion(&mut completions, completion);
+            if let Some(previous) = self.0.get(path) {
+                for completion in previous {
+                    push_command_completion(&mut completions, completion.clone());
+                }
+            }
         }
+        editor.command_completions = completions;
     }
-    completions
 }
 
 fn load_command_completion_file(
@@ -521,10 +534,11 @@ mod tests {
         )
         .expect("write completion file");
 
-        let config = build_command_editor(Some(CommandEditorSettings {
+        let mut config = build_command_editor(Some(CommandEditorSettings {
             completion_files: Some(vec![path.clone()]),
             ..CommandEditorSettings::default()
         }));
+        CompletionCatalogs::default().refresh(&mut config);
 
         assert_eq!(config.completion_files, [path]);
         assert_eq!(
@@ -568,10 +582,11 @@ mod tests {
         )
         .expect("write completion file");
 
-        let config = build_command_editor(Some(CommandEditorSettings {
+        let mut config = build_command_editor(Some(CommandEditorSettings {
             completion_files: Some(vec![path]),
             ..CommandEditorSettings::default()
         }));
+        CompletionCatalogs::default().refresh(&mut config);
 
         assert_eq!(
             config.command_completions,
