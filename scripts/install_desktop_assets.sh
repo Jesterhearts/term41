@@ -325,6 +325,13 @@ main() {
     root=$(repo_root)
     data_home=${data_home:-$(default_data_home)}
 
+    # Lock the directory inode for the whole transaction. Removing a lock file
+    # while another invocation waits could let a third invocation bypass it.
+    command -v flock >/dev/null 2>&1 || die "flock is required to manage desktop assets"
+    mkdir -p -- "$data_home"
+    exec 9< "$data_home"
+    flock -x 9 || die "could not lock the desktop data directory"
+
     if [ "$uninstall" = "true" ]; then
         uninstall_desktop_assets "$data_home"
         exit 0

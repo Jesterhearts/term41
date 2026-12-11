@@ -222,8 +222,8 @@ Includes:
 - silent file placement from iTerm2 escape sequences
 - local file reads from image or graphics protocols without a permission policy
 
-Kitty graphics file and temp-file reads are supported with the `[security.kitty_graphics]` file
-access policy. Temp-file deletion also requires a recognized filename in a temporary directory.
+Kitty graphics file reads (`t=f`) follow the `[security.kitty_graphics]` file access policy.
+Temporary-file transfers (`t=t`) return `ENOTSUP` and leave the file untouched.
 
 Why:
 
@@ -248,8 +248,7 @@ Includes:
 Why:
 
 - It creates a local cross-process data channel for untrusted PTY output.
-- The existing direct, file, and safe temp-file kitty graphics transports are enough for current
-  consumers.
+- The existing direct and file Kitty graphics transports are enough for current consumers.
 - Keeping it unsupported avoids designing local policy, lifetime, and mutation-race semantics for a
   transport that is not needed.
 

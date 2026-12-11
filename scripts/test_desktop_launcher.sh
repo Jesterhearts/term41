@@ -87,3 +87,35 @@ for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.
     cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
     test ! -e "$scratch/fresh/$file"
 done
+
+export TERM41_RENAME_READY="$scratch/rename-ready" TERM41_RENAME_RELEASE="$scratch/rename-release"
+mkfifo "$TERM41_RENAME_READY" "$TERM41_RENAME_RELEASE"
+cat > "$scratch/rename-bin/mv" <<'EOF'
+#!/usr/bin/env sh
+case "${3-}:${4-}" in
+    */term41.desktop:*/applications/term41.desktop)
+        printf 'ready\n' > "$TERM41_RENAME_READY"
+        read -r _ < "$TERM41_RENAME_RELEASE"
+        exit 1
+        ;;
+esac
+exec "$TERM41_REAL_MV" "$@"
+EOF
+PATH="$scratch/rename-bin:$PATH" timeout 10 sh "$installer" --exec '/bin/false' &
+failed_install=$!
+timeout 5 cat "$TERM41_RENAME_READY"
+if flock -n "$XDG_DATA_HOME" true; then
+    echo 'The paused installer does not own the transaction lock' >&2
+    exit 1
+fi
+timeout 10 sh "$installer" --exec '/bin/true' &
+successful_install=$!
+printf 'release\n' > "$TERM41_RENAME_RELEASE"
+if wait "$failed_install"; then
+    echo 'The paused installer accepted a failed final rename' >&2
+    exit 1
+fi
+wait "$successful_install"
+for id in com.jesterhearts.term41 term41; do
+    grep -Fx 'Exec=/bin/true' "$XDG_DATA_HOME/applications/$id.desktop"
+done

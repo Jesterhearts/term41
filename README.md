@@ -93,19 +93,20 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 
 ### Kitty Protocols
 
-| Area                                   | Status    | Notes                                                                                                                        |
-| -------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Kitty keyboard protocol                | Supported | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
-| Kitty graphics direct payloads         | Supported | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
-| Kitty graphics file/temp-file payloads | Supported | File and temp-file media with byte range support and safe temp-file deletion rules.                                          |
-| Kitty graphics placement model         | Supported | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
-| Kitty graphics Unicode placeholders    | Supported | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
-| Kitty graphics animation actions       | Supported | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
-| Kitty graphics shared memory (`t=s`)   | Unplanned | Rejected as a local cross-process attack surface.                                                                            |
-| Kitty file transfer                    | Unplanned | Local file brokerage from untrusted PTY output is outside scope.                                                             |
-| Kitty text sizing protocol             | Supported | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
-| Kitty mouse pointer shapes             | Watching  | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
-| Kitty color protocol additions         | Watching  | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
+| Area                                           | Status      | Notes                                                                                                                        |
+| ---------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Kitty keyboard protocol                        | Supported   | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
+| Kitty graphics direct payloads                 | Supported   | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
+| Kitty graphics file payloads (`t=f`)           | Supported   | File media with byte range support, subject to the file access policy.                                                       |
+| Kitty graphics temporary-file payloads (`t=t`) | Unsupported | Requests return `ENOTSUP` and leave the file untouched.                                                                      |
+| Kitty graphics placement model                 | Supported   | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
+| Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
+| Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
+| Kitty graphics shared memory (`t=s`)           | Unplanned   | Rejected as a local cross-process attack surface.                                                                            |
+| Kitty file transfer                            | Unplanned   | Local file brokerage from untrusted PTY output is outside scope.                                                             |
+| Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
+| Kitty mouse pointer shapes                     | Watching    | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
+| Kitty color protocol additions                 | Watching    | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
 
 ### iTerm2 / OSC 1337
 
@@ -210,6 +211,9 @@ times:
 cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.2 --locked --no-default-features term41
 ```
 
+The 0.2.2 tag still builds `renderer-hw41` and `wgpu` with `--no-default-features`. To omit those
+dependencies, build a current checkout with `--no-default-features`.
+
 From a local checkout, use:
 
 ```sh
@@ -251,8 +255,8 @@ To use software rendering and disable the other default features:
 cargo build --release --no-default-features
 ```
 
-This build does not include `renderer-hw41` or `wgpu`. To enable GIF and video decoding in software,
-add `--features oxideav`. To use OpenGL acceleration with the other defaults disabled, add
+This checkout build does not include `renderer-hw41` or `wgpu`. To enable GIF and video decoding in
+software, add `--features oxideav`. To use OpenGL acceleration with the other defaults disabled, add
 `--features hardware-accelerated` instead.
 
 ### Logging
