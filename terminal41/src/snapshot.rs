@@ -1524,6 +1524,19 @@ mod tests {
     }
 
     #[test]
+    fn combining_at_the_start_of_a_dec_page_cannot_extend_the_previous_page() {
+        let mut term = crate::test_support::TestTerm::new(4, 3, 0, 16, 8);
+        term.process(b"\x1b[1 P\x1b[1;2r\x1b[3;1HabcdE");
+        let last = term.visible_row(2);
+        assert!(last.wrapped);
+        assert_eq!(last.cells[3], "d");
+        term.process(b"\x1b[2 P\x1b[1;1H");
+        term.process("\u{301}".as_bytes());
+        term.process(b"\x1b[1 P");
+        assert_eq!(term.visible_row(2).cells[3], "d");
+    }
+
+    #[test]
     fn bottom_aligned_active_block_selection_uses_active_row() {
         let mut terminal = terminal();
         let mut processor = TerminalProcessor::new();

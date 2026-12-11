@@ -1329,17 +1329,7 @@ fn try_extend_prev_main_cell(
     let (prev_row, mut prev_col) = if screen.cursor.col > 0 && screen.cursor.col <= viewport.cols {
         (active_row, (screen.cursor.col - 1) as usize)
     } else if screen.cursor.col == 0 {
-        let prev_row = active_row.checked_sub(1)?;
-        let row = &screen.grid.rows[prev_row];
-        if !row.wrapped {
-            return None;
-        }
-        let last_col = row
-            .wrap_end
-            .unwrap_or(row.cells.len())
-            .min(row.cells.len())
-            .checked_sub(1)?;
-        (prev_row, last_col)
+        wrapped_predecessor(screen, active_row)?
     } else {
         return None;
     };
@@ -1363,6 +1353,26 @@ fn try_extend_prev_main_cell(
     Some(result)
 }
 
+fn wrapped_predecessor(
+    screen: &Screen,
+    active_row: usize,
+) -> Option<(usize, usize)> {
+    let prev_row = active_row.checked_sub(1)?;
+    if screen
+        .page_memory
+        .as_ref()
+        .is_some_and(|page| prev_row < page.active_page_start())
+    {
+        return None;
+    }
+    let row = screen.grid.rows.get(prev_row)?;
+    if !row.wrapped {
+        return None;
+    }
+    let right = row.wrap_end.unwrap_or(row.cells.len()).min(row.cells.len());
+    Some((prev_row, right.checked_sub(1)?))
+}
+
 fn extend_sized_predecessor(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1372,16 +1382,11 @@ fn extend_sized_predecessor(
     if !matches!(target, WriteTarget::Main { .. }) || suffix.is_ascii() {
         return None;
     }
-    let mut row = screen::active_row_index(screen, viewport);
-    let col = if let Some(col) = screen.cursor.col.checked_sub(1) {
-        col as usize
+    let active_row = screen::active_row_index(screen, viewport);
+    let (row, col) = if let Some(col) = screen.cursor.col.checked_sub(1) {
+        (active_row, col as usize)
     } else {
-        row = row.checked_sub(1)?;
-        let previous = screen.grid.rows.get(row)?;
-        if !previous.wrapped {
-            return None;
-        }
-        previous.cells.len().checked_sub(1)?
+        wrapped_predecessor(screen, active_row)?
     };
     let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
     if slice.text.len().saturating_add(suffix.len()) > MAX_SIZED_TEXT_BYTES {
