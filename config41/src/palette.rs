@@ -267,24 +267,14 @@ pub(crate) fn build_palette(colors: Option<ColorsConfig>) -> ColorPalette {
     }
 
     if let Some(ref sel) = c.selection {
-        pal.selection_bg = sel.background.as_ref().and_then(|s| {
-            Srgb::from_str(s)
-                .ok()
-                .or_else(|| crate::palette_crate::named::from_str(s))
-                .or_else(|| {
-                    warn!("invalid hex color for colors.selection.background: {s:?}; ignoring");
-                    None
-                })
-        });
-        pal.selection_fg = sel.text.as_ref().and_then(|s| {
-            Srgb::from_str(s)
-                .ok()
-                .or_else(|| crate::palette_crate::named::from_str(s))
-                .or_else(|| {
-                    warn!("invalid hex color for colors.selection.text: {s:?}; ignoring");
-                    None
-                })
-        });
+        pal.selection_bg = sel
+            .background
+            .as_deref()
+            .and_then(|s| parse_color_optional(s, "colors.selection.background"));
+        pal.selection_fg = sel
+            .text
+            .as_deref()
+            .and_then(|s| parse_color_optional(s, "colors.selection.text"));
     }
 
     if let Some(ref n) = c.normal {
@@ -319,6 +309,21 @@ pub(crate) fn build_palette(colors: Option<ColorsConfig>) -> ColorPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_unicode_selection_colors_are_ignored() {
+        let invalid = "background = \"#\u{e9}1234\"\ntext = \"#\u{e9}1234\"";
+        let palette = build_palette(Some(
+            toml::from_str(&format!("[selection]\n{invalid}")).unwrap(),
+        ));
+        assert_eq!(palette.selection_bg, None);
+        assert_eq!(palette.selection_fg, None);
+
+        let valid = "[selection]\nbackground = \"#123456\"\ntext = \"white\"";
+        let palette = build_palette(Some(toml::from_str(valid).unwrap()));
+        assert_eq!(palette.selection_bg, Some(Srgb::new(0x12, 0x34, 0x56)));
+        assert_eq!(palette.selection_fg, Some(Srgb::new(255, 255, 255)));
+    }
 
     #[test]
     fn default_extended_palette_matches_xterm_boundaries() {

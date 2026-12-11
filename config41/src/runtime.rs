@@ -318,6 +318,18 @@ fn watch_config_events(
                 | EventKind::Remove(_)
                 | EventKind::Modify(notify::event::ModifyKind::Name(_))
         );
+        if path_tree_changed {
+            let replaced: Vec<_> = paths
+                .external_dirs
+                .iter()
+                .filter(|dir| event.paths.iter().any(|path| dir.starts_with(path)))
+                .cloned()
+                .collect();
+            for dir in replaced {
+                let _ = watcher.unwatch(&dir);
+                paths.external_dirs.remove(&dir);
+            }
+        }
         let base_changed = path_tree_changed && event.paths.iter().any(|path| path == base);
         if base_changed {
             let _ = watcher.unwatch(base);
@@ -571,6 +583,10 @@ impl WatchPaths {
             .chain(self.script_directory.as_deref())
             .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
             .filter_map(|dir| dir.canonicalize().ok())
+            .flat_map(|dir| {
+                let parent = dir.parent().map(Path::to_path_buf);
+                std::iter::once(dir).chain(parent)
+            })
             .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
             .filter(|dir| {
                 config_path
@@ -717,6 +733,55 @@ mod tests {
                 let replacement = target.with_file_name("replacement");
                 std::fs::write(&replacement, format!(r#"{{"command":"{command}"}}"#)).unwrap();
                 std::fs::rename(&replacement, &target).unwrap();
+                wait_for(command);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn follows_catalog_directory_replacement_and_subsequent_saves() {
+        with_watched_config("completion-directory", |path, current, changes| {
+            let directory = path.parent().unwrap().with_file_name("external");
+            let staged = directory.with_file_name("replacement");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::create_dir(&staged).unwrap();
+            let catalog = directory.join("commands.json");
+            std::fs::write(&catalog, r#"{"command":"old"}"#).unwrap();
+            std::fs::write(
+                path,
+                format!(
+                    "[command_editor]\ncompletion_files = ['{}']",
+                    catalog.display()
+                ),
+            )
+            .unwrap();
+            let wait_for = |command| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    changes
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    if current
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .command_editor
+                        .command_completions
+                        .iter()
+                        .any(|entry| entry.command == command)
+                    {
+                        break;
+                    }
+                }
+            };
+            wait_for("old");
+            std::fs::write(staged.join("commands.json"), r#"{"command":"replaced"}"#).unwrap();
+            std::fs::rename(&directory, directory.with_file_name("retired")).unwrap();
+            std::fs::rename(&staged, &directory).unwrap();
+            wait_for("replaced");
+            for command in ["first-save", "second-save"] {
+                std::fs::write(&catalog, format!(r#"{{"command":"{command}"}}"#)).unwrap();
                 wait_for(command);
             }
         });
