@@ -343,8 +343,13 @@ impl Terminal {
 
     /// The effective history file reported by the local shell.
     pub fn shell_prompt_history_path(&self) -> Option<&std::path::Path> {
+        self.shell_prompt_history_file()?.path()
+    }
+
+    /// The history file or disabled state reported by the local shell.
+    pub fn shell_prompt_history_file(&self) -> Option<&crate::ShellHistoryFile> {
         self.trusted_shell_prompt()
-            .then_some(self.shell_prompt_trust.history_path.as_deref())
+            .then_some(self.shell_prompt_trust.history.as_ref())
             .flatten()
     }
 

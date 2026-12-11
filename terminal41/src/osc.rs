@@ -36,7 +36,7 @@ mod color_query;
 mod directory;
 mod hyperlink;
 mod iterm;
-mod shell_integration;
+pub(crate) mod shell_integration;
 pub(crate) use shell_integration::ShellPromptTrust;
 mod title;
 

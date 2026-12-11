@@ -139,7 +139,7 @@ pub(crate) enum TabMessage {
     },
     ShellHistoryLoaded {
         limit: usize,
-        reported_path: Option<PathBuf>,
+        reported: Option<terminal41::ShellHistoryFile>,
         entries: Option<Vec<HistoryEntry>>,
     },
     LocalPasteReady {
@@ -246,7 +246,7 @@ pub(crate) struct InputEndpoint {
 pub(crate) struct SessionShellHistory {
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) directory: Option<PathBuf>,
-    pub(crate) reported_path: Option<PathBuf>,
+    pub(crate) reported: Option<terminal41::ShellHistoryFile>,
     pub(crate) loaded: Option<(usize, Vec<HistoryEntry>)>,
     pub(crate) loading: bool,
     pub(crate) next_load: Option<(usize, Instant)>,

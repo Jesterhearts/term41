@@ -71,11 +71,27 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       fi && printf .
     ); then
       __term41_physical=${__term41_physical%$'\n.'}
+      __term41_emit_history "$__term41_physical"
       if [[ $OSTYPE == msys* ]]; then
         __term41_physical="/$(/usr/bin/cygpath -m -- "$__term41_physical")"
       fi
       printf '\033]133;P;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_physical")"
     fi
+  }
+
+  __term41_emit_history() {
+    local __term41_history=${HISTFILE:-}
+    if [[ ! -o history || -z $__term41_history || ${HISTSIZE:-} == 0 || ${HISTFILESIZE:-} == 0 ]]; then
+      printf '\033]133;H;disabled\007'
+      return
+    fi
+    if [[ $OSTYPE == msys* ]]; then
+      # cygpath resolves relative paths from the actual process directory.
+      __term41_history="/$(/usr/bin/cygpath -am -- "$__term41_history")" || return
+    elif [[ $__term41_history != /* ]]; then
+      __term41_history="$1/$__term41_history"
+    fi
+    printf '\033]133;H;bash;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_history")"
   }
 
   __term41_prompt_command() {
@@ -234,7 +250,20 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     if __term41_physical=$(builtin pwd -P && printf .); then
       __term41_physical=${__term41_physical%$'\n.'}
       printf '\e]133;P;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_physical")"
+      __term41_emit_history "$__term41_physical"
     fi
+  }
+
+  __term41_emit_history() {
+    local __term41_history=${HISTFILE:-}
+    if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ]]; then
+      printf '\e]133;H;disabled\a'
+      return
+    fi
+    if [[ $__term41_history != /* ]]; then
+      __term41_history="$1/$__term41_history"
+    fi
+    printf '\e]133;H;zsh;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_history")"
   }
 
   __term41_precmd() {
@@ -456,7 +485,12 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
 
     function global:__term41EmitHistoryPath {
         if (Get-Module -Name PSReadLine) {
-            $term41HistoryPath = (Get-PSReadLineOption).HistorySavePath
+            $term41HistoryOptions = Get-PSReadLineOption
+            $term41HistoryPath = $term41HistoryOptions.HistorySavePath
+            if ($term41HistoryOptions.HistorySaveStyle -eq 'SaveNothing') {
+                [Console]::Write("$([char]27)]133;H;disabled`a")
+                return
+            }
             if ($term41HistoryPath) {
                 [Console]::Write("$([char]27)]133;H;$(__term41PathUri $term41HistoryPath)`a")
             }
@@ -1661,6 +1695,32 @@ __term41_precmd
             physical.canonicalize().unwrap().display()
         )));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash and Zsh on PATH; run the shell integration tests explicitly"]
+    fn bash_and_zsh_hooks_report_history_paths_and_disabled_state() {
+        for (program, hook, enable) in [
+            ("bash", BASH_HOOK, "set -o history"),
+            ("zsh", ZSH_HOOK, "SAVEHIST=10"),
+        ] {
+            let script = format!(
+                "{hook}\n{enable}\nHISTFILE='startup selected'; __term41_emit_history \
+                 /work\nunset HISTFILE; __term41_emit_history /work"
+            );
+            let output = std::process::Command::new(program)
+                .args(["-c", &script])
+                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains(&format!(
+                "\x1b]133;H;{program};file://localhost/work/startup%20selected\x07"
+            )));
+            assert!(stdout.contains("\x1b]133;H;disabled\x07"));
+        }
     }
 
     #[cfg(unix)]

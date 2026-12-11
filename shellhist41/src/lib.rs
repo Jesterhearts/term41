@@ -259,15 +259,31 @@ fn load_file_history(
     let history_file = history_file_path(context, provider)
         .and_then(|path| context.resolve(&path))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    let raw = read_history_tail(&history_file, provider)?;
+    load_history_file(&history_file, provider, options.max_entries)
+}
+
+/// Read an effective history path reported by a running shell.
+pub fn load_history_file(
+    path: &Path,
+    provider: ShellHistorySource,
+    limit: usize,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    if !matches!(
+        provider,
+        ShellHistorySource::Bash | ShellHistorySource::Zsh | ShellHistorySource::PowerShell
+    ) {
+        return Err(ShellHistoryError::UnsupportedShell(None));
+    }
+    let raw = read_history_tail(path, provider)?;
     let commands = match provider {
         ShellHistorySource::Bash => parse_bash_history(&mark_invalid_history_bytes(&raw)),
         ShellHistorySource::Zsh => {
             parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw)))
         }
-        _ => Vec::new(),
+        ShellHistorySource::PowerShell => parse_powershell_history(&String::from_utf8_lossy(&raw)),
+        _ => unreachable!("file-backed shell validated above"),
     };
-    Ok(entries(provider, commands, options.max_entries))
+    Ok(entries(provider, commands, limit))
 }
 
 fn history_file_path(
@@ -482,12 +498,7 @@ pub fn load_powershell_history_file(
     path: &Path,
     limit: usize,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let raw = read_history_tail(path, ShellHistorySource::PowerShell)?;
-    Ok(entries(
-        ShellHistorySource::PowerShell,
-        parse_powershell_history(&String::from_utf8_lossy(&raw)),
-        limit,
-    ))
+    load_history_file(path, ShellHistorySource::PowerShell, limit)
 }
 
 fn load_atuin_history(

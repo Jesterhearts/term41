@@ -12,14 +12,32 @@ use crate::ShellIntegrationPhase;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
 
+/// The effective history source reported by an authenticated shell prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellHistoryFile {
+    Bash(PathBuf),
+    Zsh(PathBuf),
+    PowerShell(PathBuf),
+    Disabled,
+}
+
+impl ShellHistoryFile {
+    pub fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Bash(path) | Self::Zsh(path) | Self::PowerShell(path) => Some(path),
+            Self::Disabled => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
     pending_directory: Option<(PathBuf, PathBuf)>,
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
-    pending_history_path: Option<PathBuf>,
-    pub(crate) history_path: Option<PathBuf>,
+    pending_history: Option<ShellHistoryFile>,
+    pub(crate) history: Option<ShellHistoryFile>,
     right_prompt_start: Option<(u64, u32)>,
     pub(crate) right_prompt: Option<(u64, std::ops::Range<u32>)>,
 }
@@ -62,17 +80,12 @@ impl ShellPromptTrust {
         }
         let (kind, args) = split_osc(rest);
         if protocol == b"133" && matches!(kind, b"P" | b"H") {
-            let (token, uri) = split_osc(args);
-            if self.matches_token(token)
-                && let Some(DirectoryAction::Set {
-                    path,
-                    local_uri: true,
-                }) = directory::parse_file_uri(uri)
-            {
-                if kind == b"P" {
+            let (token, value) = split_osc(args);
+            if self.matches_token(token) {
+                if kind == b"H" {
+                    self.pending_history = parse_history_file(value);
+                } else if let Some(path) = local_file_path(value) {
                     self.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
-                } else {
-                    self.pending_history_path = Some(path);
                 }
             }
             return;
@@ -91,8 +104,8 @@ impl ShellPromptTrust {
                     if let Some(directory) = self.pending_directory.take() {
                         self.directory = Some(directory);
                     }
-                    if let Some(path) = self.pending_history_path.take() {
-                        self.history_path = Some(path);
+                    if let Some(history) = self.pending_history.take() {
+                        self.history = Some(history);
                     }
                 } else {
                     self.reset_prompt();
@@ -101,7 +114,7 @@ impl ShellPromptTrust {
             Some(ShellIntegrationAction::PromptStart) => {
                 self.authenticated = false;
                 self.directory = None;
-                self.history_path = None;
+                self.history = None;
             }
             Some(_) => self.reset_prompt(),
             None => {}
@@ -148,6 +161,27 @@ impl ShellPromptTrust {
             }
             _ => {}
         }
+    }
+}
+
+fn local_file_path(uri: &[u8]) -> Option<PathBuf> {
+    match directory::parse_file_uri(uri)? {
+        DirectoryAction::Set {
+            path,
+            local_uri: true,
+        } => Some(path),
+        _ => None,
+    }
+}
+
+fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
+    let (format, path) = split_osc(value);
+    match format {
+        b"disabled" if path.is_empty() => Some(ShellHistoryFile::Disabled),
+        b"bash" => local_file_path(path).map(ShellHistoryFile::Bash),
+        b"zsh" => local_file_path(path).map(ShellHistoryFile::Zsh),
+        // Older PowerShell hooks report the URI without a format field.
+        _ => local_file_path(value).map(ShellHistoryFile::PowerShell),
     }
 }
 

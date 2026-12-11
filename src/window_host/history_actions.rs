@@ -224,6 +224,65 @@ fn reported_history_path_takes_priority_over_launch_defaults() {
     );
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn bash_and_zsh_use_their_reported_history_files_and_formats() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    let root = tempfile::tempdir().unwrap();
+    let inherited = root.path().join("inherited.history");
+    std::fs::write(&inherited, "echo inherited\n").unwrap();
+    let environment: crate::session::LaunchEnvironment = vec![
+        ("SHELL".into(), "/bin/bash".into()),
+        ("HISTFILE".into(), inherited.into_os_string()),
+    ]
+    .into();
+    let (mut host, events) = super::tests::headless_host();
+    let config = CommandEditorConfig {
+        deep_history_integration: true,
+        ..Default::default()
+    };
+    for (id, format, contents, expected) in [
+        (TabId(1), "bash", "#1700000000\necho bash\n", "echo bash"),
+        (TabId(2), "zsh", ": 1700000000:0;echo zsh\n", "echo zsh"),
+    ] {
+        let path = root.path().join(format);
+        std::fs::write(&path, contents).unwrap();
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("history-test"));
+        term.process(
+            format!(
+                "\x1b]133;H;term41=history-test;{format};file://localhost{}\x07\
+                 \x1b]133;A\x07\x1b]133;B;term41=history-test\x07",
+                path.display(),
+            )
+            .as_bytes(),
+        );
+        let (mut endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+        endpoint.shell_history.environment = Some(environment.clone());
+        host.input.endpoints.insert(id, endpoint);
+        assert!(shell_history_entries(&mut host, id, &config).is_empty());
+        let AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) =
+            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected the shell history reply");
+        };
+        assert!(tab == id);
+        host.handle_tab_message(tab, reply);
+        let entries = shell_history_entries(&mut host, id, &config);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, expected);
+
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut host.input.endpoints[&id].terminal.lock(),
+            b"\x1b]133;H;term41=history-test;disabled\x07\x1b]133;A\x07\x1b]133;B;term41=history-test\x07",
+        );
+        assert!(shell_history_entries(&mut host, id, &config).is_empty());
+    }
+}
+
 pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
     render.input_state.lock().history_deletion.is_some()
 }
@@ -297,6 +356,9 @@ fn shell_history_entries(
     tab_id: TabId,
     config: &CommandEditorConfig,
 ) -> Vec<HistoryEntry> {
+    use shellhist41::ShellHistorySource;
+    use terminal41::ShellHistoryFile;
+
     let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
         return Vec::new();
     };
@@ -307,15 +369,18 @@ fn shell_history_entries(
         return Vec::new();
     }
 
-    let reported_path = endpoint
+    let reported = endpoint
         .terminal
         .lock()
-        .shell_prompt_history_path()
-        .map(std::path::Path::to_owned);
-    if history.reported_path != reported_path {
-        history.reported_path = reported_path.clone();
+        .shell_prompt_history_file()
+        .cloned();
+    if history.reported != reported {
+        history.reported = reported.clone();
         history.loaded = None;
         history.next_load = None;
+    }
+    if reported == Some(ShellHistoryFile::Disabled) {
+        return Vec::new();
     }
     let limit = config.max_history;
     if !history.loading
@@ -329,10 +394,18 @@ fn shell_history_entries(
         let worker = thread::Builder::new()
             .name("shell-history".into())
             .spawn(move || {
-                let entries = if let Some(path) = &reported_path {
-                    shellhist41::load_powershell_history_file(path, limit)
-                } else {
-                    shellhist41::load_shell_history(
+                let entries = match &reported {
+                    Some(ShellHistoryFile::Bash(path)) => {
+                        shellhist41::load_history_file(path, ShellHistorySource::Bash, limit)
+                    }
+                    Some(ShellHistoryFile::Zsh(path)) => {
+                        shellhist41::load_history_file(path, ShellHistorySource::Zsh, limit)
+                    }
+                    Some(ShellHistoryFile::PowerShell(path)) => {
+                        shellhist41::load_powershell_history_file(path, limit)
+                    }
+                    Some(ShellHistoryFile::Disabled) => Ok(Vec::new()),
+                    None => shellhist41::load_shell_history(
                         shellhist41::ShellHistoryContext {
                             environment: environment.as_deref(),
                             cwd: directory.as_deref(),
@@ -341,7 +414,7 @@ fn shell_history_entries(
                             max_entries: limit,
                             ..shellhist41::ShellHistoryOptions::default()
                         },
-                    )
+                    ),
                 }
                 .map(|entries| {
                     entries
@@ -355,7 +428,7 @@ fn shell_history_entries(
                     tab_id,
                     TabMessage::ShellHistoryLoaded {
                         limit,
-                        reported_path,
+                        reported,
                         entries,
                     },
                 );

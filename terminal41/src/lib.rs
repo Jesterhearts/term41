@@ -105,6 +105,7 @@ pub use crate::io::mouse::MouseTracking;
 pub use crate::metadata::CommandMeta;
 pub use crate::metadata::ShellIntegrationPhase;
 pub use crate::metadata::TerminalMetadata;
+pub use crate::osc::shell_integration::ShellHistoryFile;
 pub(crate) use crate::parser::MainCsiAction;
 pub(crate) use crate::parser::ParsedCsiAction;
 pub use crate::processing::HostInput;
