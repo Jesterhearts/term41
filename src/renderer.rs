@@ -797,38 +797,52 @@ impl RenderHost {
             return;
         }
         let (sender, receiver) = mpsc::sync_channel(1);
+        let (release_staging, staging_released) = mpsc::channel();
         let render_thread = std::thread::current();
         let generation = begin_wallpaper_paste();
+        let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_canceled = canceled.clone();
         let worker = std::thread::Builder::new()
             .name("wallpaper-paste".into())
             .spawn(move || {
-                let _ = sender.send(read_wallpaper_paste(generation));
+                let result = read_wallpaper_paste(generation, &worker_canceled);
+                let staging = result
+                    .as_ref()
+                    .ok()
+                    .map(|paste| paste.file.retain_staging());
+                let _ = sender.send(result);
                 render_thread.unpark();
+                if let Some(staging) = staging {
+                    let _ = staging_released.recv();
+                    drop(staging);
+                }
             });
-        if let Ok(thread) = worker {
+        if worker.is_ok() {
             self.wallpaper_paste = Some(WallpaperPasteWorker {
-                result: receiver,
-                thread: Some(thread),
+                result: Some(receiver),
+                canceled,
+                _release_staging: release_staging,
             });
         }
     }
 
     fn finish_wallpaper_paste(&mut self) {
-        let Some(worker) = &self.wallpaper_paste else {
+        let Some(worker) = &mut self.wallpaper_paste else {
             return;
         };
-        let result = match worker.result.try_recv() {
+        let result = match worker.result.as_ref().unwrap().try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 Err(std::io::Error::other("wallpaper worker stopped"))
             }
         };
-        self.wallpaper_paste = None;
+        worker.result = None;
         if let Err(error) = result.and_then(|paste| self.commit_wallpaper_paste(paste)) {
             warn!("paste-as-background: {error}");
             self.fire_ui_bell();
         }
+        self.wallpaper_paste = None;
     }
 
     fn commit_wallpaper_paste(

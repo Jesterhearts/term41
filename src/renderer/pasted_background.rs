@@ -1,5 +1,7 @@
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -113,8 +115,16 @@ fn encode_png_rgba(
 
 pub(super) struct WallpaperPaste {
     generation: u64,
-    staging: PathBuf,
+    staging: Arc<StagedWallpaper>,
     destination: PathBuf,
+}
+
+pub(super) struct StagedWallpaper(PathBuf);
+
+impl Drop for StagedWallpaper {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 pub(super) struct PreparedWallpaperPaste {
@@ -124,21 +134,25 @@ pub(super) struct PreparedWallpaperPaste {
 }
 
 pub(super) struct WallpaperPasteWorker {
-    pub(super) result: std::sync::mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>,
-    pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    pub(super) result: Option<std::sync::mpsc::Receiver<std::io::Result<PreparedWallpaperPaste>>>,
+    pub(super) canceled: Arc<AtomicBool>,
+    pub(super) _release_staging: std::sync::mpsc::Sender<()>,
 }
 
 impl Drop for WallpaperPasteWorker {
     fn drop(&mut self) {
-        // Joining lets the worker reap its clipboard helper. The receiver
-        // then drops any uncommitted result and removes its staging file.
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.canceled.store(true, Ordering::Release);
+        // The worker holds the staging file until its release channel closes.
+        // Drop the buffered result before that channel so cleanup stays there.
+        self.result.take();
     }
 }
 
 impl WallpaperPaste {
+    pub(super) fn retain_staging(&self) -> Arc<StagedWallpaper> {
+        self.staging.clone()
+    }
+
     #[cfg(feature = "hardware-accelerated")]
     pub(super) fn destination(&self) -> &Path {
         &self.destination
@@ -152,7 +166,7 @@ impl WallpaperPaste {
         if *generation != self.generation {
             return Ok(None);
         }
-        playback.rename_source(&self.staging, &self.destination)?;
+        playback.rename_source(&self.staging.0, &self.destination)?;
         if let Err(error) = remove_pasted_backgrounds_except(Some(&self.destination)) {
             tracing::warn!("could not remove an older pasted wallpaper: {error}");
         }
@@ -160,14 +174,14 @@ impl WallpaperPaste {
     }
 }
 
-impl Drop for WallpaperPaste {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.staging);
-    }
-}
-
-pub(super) fn read_wallpaper_paste(generation: u64) -> std::io::Result<PreparedWallpaperPaste> {
+pub(super) fn read_wallpaper_paste(
+    generation: u64,
+    canceled: &AtomicBool,
+) -> std::io::Result<PreparedWallpaperPaste> {
     let bytes = clipboard_wallpaper()?;
+    if canceled.load(Ordering::Acquire) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let destination = pasted_background_dir()
         .map(|dir| dir.join(SAVED_WALLPAPER))
         .ok_or_else(|| std::io::Error::other("no data directory is available"))?;
@@ -190,15 +204,18 @@ pub(super) fn read_wallpaper_paste(generation: u64) -> std::io::Result<PreparedW
     let mut file = file.open(&staging)?;
     let paste = WallpaperPaste {
         generation,
-        staging,
+        staging: Arc::new(StagedWallpaper(staging)),
         destination,
     };
     let written = std::io::Write::write_all(&mut file, &bytes);
     drop(file);
     written?;
-    let mut playback = BackgroundPlayback::open(&paste.staging)?;
+    if canceled.load(Ordering::Acquire) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut playback = BackgroundPlayback::open(&paste.staging.0)?;
     let first = playback
-        .first_frame()
+        .first_frame_until_canceled(canceled)
         .ok_or_else(|| std::io::Error::other("could not decode the pasted wallpaper"))?;
     Ok(PreparedWallpaperPaste {
         file: paste,
@@ -222,4 +239,36 @@ fn clipboard_wallpaper() -> std::io::Result<std::sync::Arc<[u8]>> {
     let mut data = Vec::new();
     encode_png_rgba(&mut data, image.width, image.height, &image.rgba)?;
     Ok(data.into())
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_a_pending_paste_does_not_wait_for_a_blocked_worker() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (result, receiver) = mpsc::sync_channel(1);
+    let (release, _staging) = mpsc::channel();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let worker = WallpaperPasteWorker {
+        result: Some(receiver),
+        canceled: canceled.clone(),
+        _release_staging: release,
+    };
+    let (resume, blocked) = mpsc::channel();
+    let read = std::thread::spawn(move || {
+        blocked.recv().unwrap();
+        drop(result);
+    });
+    let (done, returned) = mpsc::channel();
+    let render = std::thread::spawn(move || {
+        drop(worker);
+        let _ = done.send(());
+    });
+    let promptly = returned.recv_timeout(Duration::from_secs(2)).is_ok();
+    resume.send(()).unwrap();
+    read.join().unwrap();
+    render.join().unwrap();
+    assert!(promptly);
+    assert!(canceled.load(Ordering::Acquire));
 }
