@@ -49,7 +49,7 @@ pub(crate) fn show_recording_start_popup(
         "Escape to cancel.".to_string(),
     ];
     host.modals.recording_popup = Some(RecordingPopupState::PendingStart { tab_id, path });
-    update_recording_popup_view(host, Some(RecordingPopupView { lines }));
+    update_recording_popup_view(host, Some(RecordingPopupView::new(lines)));
 }
 
 pub(crate) fn prepare_recording_start(
@@ -163,13 +163,11 @@ pub(crate) fn settle_close_recording(
             *failed = true;
             update_recording_popup_view(
                 host,
-                Some(RecordingPopupView {
-                    lines: vec![
-                        "Output recording did not finish".into(),
-                        recording_result_message(result),
-                        "Press Enter to close or Escape to keep the window open.".into(),
-                    ],
-                }),
+                Some(RecordingPopupView::new(vec![
+                    "Output recording did not finish".into(),
+                    recording_result_message(result),
+                    "Press Enter to close or Escape to keep the window open.".into(),
+                ])),
             );
         } else if recordings.is_empty() && !*failed {
             let confirmed = confirmed.clone();
@@ -199,7 +197,7 @@ pub(crate) fn finalize_recordings_before_close(
         .iter()
         .filter_map(|id| host.input.endpoints.get(id))
         .filter_map(|endpoint| {
-            let recording = endpoint.recorder.begin_window_close()?;
+            let recording = endpoint.recorder.begin_finish()?;
             recording.drain(endpoint.terminal_worker.upgrade().as_deref());
             Some(recording)
         })
@@ -215,14 +213,12 @@ pub(crate) fn finalize_recordings_before_close(
     });
     update_recording_popup_view(
         host,
-        Some(RecordingPopupView {
-            lines: vec![
-                "Finishing output recordings".into(),
-                "The window will close when the files are ready.".into(),
-                "Press Enter to leave partial files and close.".into(),
-                "Press Escape to keep the window open.".into(),
-            ],
-        }),
+        Some(RecordingPopupView::new(vec![
+            "Finishing output recordings".into(),
+            "The window will close when the files are ready.".into(),
+            "Press Enter to leave partial files and close.".into(),
+            "Press Escape to keep the window open.".into(),
+        ])),
     );
 }
 
@@ -244,6 +240,10 @@ fn close_after_recordings(
     host: &mut WindowHost,
     confirmed: Vec<TabId>,
 ) {
+    let close = match host.modals.recording_close_tab.take() {
+        Some(tab) => crate::renderer::RenderEvent::CloseTabAfterRecordings(tab),
+        None => crate::renderer::RenderEvent::CloseWindowAfterRecordings(confirmed),
+    };
     dismiss_recording_popup(
         &mut host.modals,
         &host.input,
@@ -251,10 +251,7 @@ fn close_after_recordings(
         &host.startup,
         host.window.as_ref(),
     );
-    super::send(
-        &mut host.render,
-        crate::renderer::RenderEvent::CloseWindowAfterRecordings(confirmed),
-    );
+    super::send(&mut host.render, close);
 }
 
 pub(crate) fn recording_result_message(result: &RecordingResult) -> String {

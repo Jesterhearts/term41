@@ -185,12 +185,55 @@ enum WindowStart {
 pub(crate) struct PreparedWindow {
     cwd: Option<PathBuf>,
     environment: Option<LaunchEnvironment>,
+    umask: Option<u16>,
     config: config41::Config,
     font_system: FontSystem,
     render_thread_handle: Arc<OnceLock<thread::Thread>>,
     tab_id: TabId,
     position: Option<PhysicalPosition<i32>>,
     command: Option<Option<Vec<OsString>>>,
+    #[cfg(target_os = "linux")]
+    activation: DesktopActivation,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DesktopActivation {
+    wayland: Option<String>,
+    x11: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopActivation {
+    fn take_from(environment: &mut Vec<(OsString, OsString)>) -> Self {
+        let mut tokens = Self::default();
+        environment.retain(|(key, value)| {
+            let slot = match key.to_str() {
+                Some("XDG_ACTIVATION_TOKEN") => &mut tokens.wayland,
+                Some("DESKTOP_STARTUP_ID") => &mut tokens.x11,
+                _ => return true,
+            };
+            *slot = value
+                .to_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            false
+        });
+        tokens
+    }
+
+    fn for_window(
+        self,
+        event_loop: &ActiveEventLoop,
+    ) -> Option<winit::window::ActivationToken> {
+        use winit::platform::wayland::ActiveEventLoopExtWayland;
+        let token = if event_loop.is_wayland() {
+            self.wayland
+        } else {
+            self.x11
+        };
+        token.map(winit::window::ActivationToken::from_raw)
+    }
 }
 
 struct PendingWindow {
@@ -203,6 +246,7 @@ struct PendingWindow {
     size: PhysicalSize<u32>,
     scale_factor: Option<f64>,
     input_events: Vec<WindowEvent>,
+    pointer: Option<PhysicalPosition<f64>>,
     deadline: Instant,
     latest: Instant,
 }
@@ -262,16 +306,23 @@ fn prepare_window(
     PreparedWindow {
         cwd,
         environment,
+        umask: None,
         config,
         font_system,
         render_thread_handle,
         tab_id,
         position,
         command,
+        #[cfg(target_os = "linux")]
+        activation: DesktopActivation::default(),
     }
 }
 
 fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
+    #[cfg(target_os = "linux")]
+    let mut launch = launch;
+    #[cfg(target_os = "linux")]
+    let activation = DesktopActivation::take_from(&mut launch.environment);
     let cwd = launch.cwd.map(PathBuf::from);
     #[cfg(windows)]
     let cwd = cwd.or_else(|| {
@@ -283,11 +334,18 @@ fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
             .filter(|dir| dir.is_dir())
             .or_else(dirs::home_dir)
     });
-    prepare_window(
+    let mut prepared = prepare_window(
         cwd,
         WindowStart::Session(launch.command),
         Some(launch.environment.into()),
-    )
+    );
+    prepared.umask = launch.umask;
+    #[cfg(target_os = "linux")]
+    let prepared = PreparedWindow {
+        activation,
+        ..prepared
+    };
+    prepared
 }
 
 const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
@@ -315,6 +373,8 @@ fn create_pending_window(
         config.opacity,
         config.gutter,
         fixed_metrics.is_some(),
+        #[cfg(target_os = "linux")]
+        std::mem::take(&mut prepared.activation).for_window(event_loop),
     )
     .map_err(|error| LaunchReply::Failed(error.to_string()))?;
     let size = window.inner_size();
@@ -326,7 +386,6 @@ fn create_pending_window(
         fonts.fork(),
         scale,
         config.gutter,
-        crate::renderer::effective_bg_path(config).map(|path| (path, config.background_opacity)),
         app_started,
     );
     let ready = match &mut presenter {
@@ -350,6 +409,7 @@ fn create_pending_window(
         size,
         scale_factor: None,
         input_events: Vec::new(),
+        pointer: None,
         deadline: now + CONFIGURE_SETTLE_TIME,
         latest: now + Duration::from_millis(250),
     })
@@ -391,6 +451,7 @@ fn spawn_prepared_session(
                     cwd: prepared.cwd.clone(),
                     command,
                     environment: prepared.environment.clone(),
+                    umask: prepared.umask,
                     window_sync_epoch: 0,
                 },
                 config,
@@ -489,6 +550,13 @@ struct PendingMove {
     // The app can recover an attachment until the destination renderer
     // takes the tab. Its input endpoint stays in the source until then.
     attachment: Option<(WindowAddress, Arc<Mutex<Option<Tab>>>)>,
+    presentation: Option<MovePresentation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MovePresentation {
+    Waiting,
+    RollingBack,
 }
 
 struct AppHost {
@@ -648,6 +716,7 @@ impl AppHost {
             mut presenter,
             size,
             input_events,
+            pointer,
             start_time,
             ..
         } = pending;
@@ -770,7 +839,11 @@ impl AppHost {
                 config_reload: config_reload.clone(),
             },
             keyboard: KeyboardRuntime::default(),
-            mouse: MouseRuntime::default(),
+            mouse: MouseRuntime {
+                pos: pointer.map(Into::into).unwrap_or_default(),
+                position_known: pointer.is_some(),
+                ..MouseRuntime::default()
+            },
             metrics: WindowMetrics {
                 window_size: window.inner_size().into(),
                 initial_size,
@@ -928,6 +1001,7 @@ impl AppHost {
         &mut self,
         address: WindowAddress,
     ) {
+        self.finish_presented_moves(address);
         if let Some(requester) = self.pending_presentations.remove(&address) {
             self.finish_window_launch(requester.as_ref(), LaunchReply::Opened);
         }
@@ -1081,14 +1155,17 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
         }
         if let Some(launch) = self.initial_launch.take() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let prepared = prepare_forwarded_window(launch);
-            #[cfg(not(windows))]
-            let prepared = prepare_window(
-                launch.cwd.map(PathBuf::from),
-                WindowStart::Session(launch.command),
-                None,
-            );
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let prepared = PreparedWindow {
+                umask: launch.umask,
+                ..prepare_window(
+                    launch.cwd.map(PathBuf::from),
+                    WindowStart::Session(launch.command),
+                    None,
+                )
+            };
             self.begin_window_launch(event_loop, prepared, None, self.start_time);
         }
     }
@@ -1106,6 +1183,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 | WindowEvent::KeyboardInput { .. }
                 | WindowEvent::Ime(_)
                 | WindowEvent::Occluded(_) => pending.input_events.push(event),
+                WindowEvent::CursorMoved { position, .. } => pending.pointer = Some(position),
+                WindowEvent::CursorLeft { .. } => pending.pointer = None,
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     if pending.spawning.is_some() {
                         pending.input_events.push(event);
@@ -1291,7 +1370,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         self.pick_tab_destination(address, tab);
                     }
                     message => {
-                        if let Err(error) = host.handle_message(message) {
+                        if let Err(error) = host.handle_message(message)
+                            && !self.rollback_unpresented_move(address)
+                        {
                             self.close_window(id, Err(error));
                         }
                     }
@@ -1378,6 +1459,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         for (id, error) in failed {
             self.close_window(id, Err(error));
         }
+        self.recover_unpresented_moves();
         let finishing_windows = self.initial_launch.is_none()
             && self.running_renderers.is_empty()
             && self.configuring_windows.is_empty()
@@ -1405,6 +1487,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 now,
             );
         let children_pending = self.session_workers.load(Ordering::Acquire) != 0
+            || crate::renderer::tab_launch_cleanup_pending()
             || pty_pipe41::child_cleanup_pending()
             || crate::scripting::script_cleanup_pending();
         let child_cleanup_pending = wait_for_child_cleanup(
@@ -1604,9 +1687,52 @@ mod tests {
                 "printf started > started".into(),
             ]),
             environment: Vec::new(),
+            umask: Some(0o077),
         });
+        assert_eq!(prepared.umask, Some(0o077));
         assert!(prepared.command.flatten().is_some());
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_sessions_create_files_with_their_requesting_launchers_mask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (umask, mode) in [(0o022, 0o644), (0o077, 0o600)] {
+            let path = dir.path().join(format!("mask-{umask:o}"));
+            let mut prepared = prepare_forwarded_window(Launch {
+                cwd: Some(dir.path().as_os_str().to_owned()),
+                command: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf ok > \"$1\"".into(),
+                    "sh".into(),
+                    path.clone().into_os_string(),
+                ]),
+                environment: Vec::new(),
+                umask: Some(umask),
+            });
+            prepared
+                .render_thread_handle
+                .set(thread::current())
+                .unwrap();
+            let (send, _events) = mpsc::channel();
+            let session =
+                spawn_prepared_session(&mut prepared, (80, 24), WindowEventSender::Headless(send))
+                    .unwrap()
+                    .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.tab.route.exited.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "forwarded child did not exit");
+                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
     }
 
     #[cfg(unix)]

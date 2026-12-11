@@ -49,6 +49,8 @@ pub(crate) struct Launch {
     pub(crate) cwd: Option<OsString>,
     pub(crate) command: Option<Vec<OsString>>,
     pub(crate) environment: Vec<(OsString, OsString)>,
+    #[serde(default)]
+    pub(crate) umask: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -683,6 +685,7 @@ mod tests {
             cwd: Some(OsString::from(format!("directory {id}"))),
             command: Some(vec![format!("command {id}").into(), OsString::new()]),
             environment: vec![("TERM41_TEST".into(), id.to_string().into())],
+            umask: Some(0o077),
         }
     }
 

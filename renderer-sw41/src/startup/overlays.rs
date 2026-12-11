@@ -83,13 +83,10 @@ impl OverlayPainter<'_> {
             );
         }
         if let Some(modal) = &overlays.permission_modal {
-            self.paint(
-                overlay::permission_modal(modal, layout, &style, size),
-                layout,
-            );
+            self.paint(overlay::permission_modal(modal, layout, size), layout);
         } else if let Some(modal) = &overlays.history_confirmation {
             self.paint(
-                overlay::history_confirmation_modal(modal, layout, &style, size),
+                overlay::history_confirmation_modal(modal, layout, size),
                 layout,
             );
         }
@@ -192,10 +189,10 @@ mod tests {
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
         let palette = ColorPalette::default();
         let mut overlays = Overlays {
-            history_confirmation: Some(renderer41::HistoryConfirmationModal {
-                title: "Close 2 terminal sessions?".into(),
-                message: "Enter closes this window and its sessions. Escape cancels.".into(),
-            }),
+            history_confirmation: Some(renderer41::HistoryConfirmationModal::new(
+                "Close 2 terminal sessions?".into(),
+                "Enter closes this window and its sessions. Escape cancels.".into(),
+            )),
             ..Overlays::default()
         };
         let mut paint = |overlays: &Overlays| {
@@ -231,12 +228,14 @@ mod tests {
         let (width, height) = (800, 600);
         let layout = FrameLayout::new(&font_system, 0, true, height as u32);
         let mut buffer = vec![0; width * height];
-        let palette = ColorPalette::default();
-        let style = CardStyle::new(&palette, layout.cell_h);
-        let modal = PermissionModal {
-            feature: "the clipboard".to_owned(),
-            hovered: Some(PermissionChoice::Allow),
+        let palette = ColorPalette {
+            fg: palette::Srgb::new(42, 42, 42),
+            bg: palette::Srgb::new(42, 42, 42),
+            ..ColorPalette::default()
         };
+        let style = CardStyle::consent(layout.cell_h);
+        let mut modal = PermissionModal::new("the clipboard".to_owned());
+        modal.hovered = Some(PermissionChoice::Allow);
         let buttons = permission_button_layout(
             &modal.feature,
             layout.cell_w,

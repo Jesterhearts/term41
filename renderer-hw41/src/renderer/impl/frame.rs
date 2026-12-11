@@ -673,7 +673,9 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(popup) = gutter_popup {
+    if layout.gutter_px > 0.0
+        && let Some(popup) = gutter_popup
+    {
         render_gutter_popup(
             renderer,
             font_system,
@@ -690,17 +692,10 @@ pub(super) fn build_render_geometry(
     }
 
     let modal = permission_modal
-        .map(|modal| {
-            renderer41::overlay::permission_modal(modal, &chrome_layout, &card_style, surface_size)
-        })
+        .map(|modal| renderer41::overlay::permission_modal(modal, &chrome_layout, surface_size))
         .or_else(|| {
             history_confirmation.map(|modal| {
-                renderer41::overlay::history_confirmation_modal(
-                    modal,
-                    &chrome_layout,
-                    &card_style,
-                    surface_size,
-                )
+                renderer41::overlay::history_confirmation_modal(modal, &chrome_layout, surface_size)
             })
         });
     if let Some(modal) = modal {

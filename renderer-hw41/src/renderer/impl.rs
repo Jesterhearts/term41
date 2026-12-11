@@ -1085,6 +1085,24 @@ impl Renderer {
             middle_image_geometry,
             over_text_image_geometry,
         );
+        let consent_geometry = renderer41::card::ConsentGeometry {
+            cell: (
+                font_system.cell_width as f32,
+                font_system.cell_height as f32,
+            ),
+            surface: (
+                self.surface_config.width as f32,
+                self.surface_config.height as f32,
+            ),
+            tab_bar_h: layout.tab_bar_h,
+        };
+        if let Some(modal) = permission_modal {
+            modal.acknowledge_if_readable(consent_geometry, Instant::now());
+        } else if let Some(modal) = recording_popup {
+            modal.acknowledge_if_readable(consent_geometry, layout.gutter_px, Instant::now());
+        } else if let Some(modal) = history_confirmation {
+            modal.acknowledge_if_readable(consent_geometry, Instant::now());
+        }
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
     }

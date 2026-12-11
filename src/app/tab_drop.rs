@@ -25,8 +25,11 @@ impl AppHost {
         let Some(host) = self.windows.get(&source.id) else {
             return;
         };
-        let screen = screen_position(host, position);
-        let target = screen.and_then(|point| self.tab_bar_at(source.id, point));
+        let Some(screen) = screen_position(host, position) else {
+            // Wayland can detach only through a compositor-confirmed drop.
+            return;
+        };
+        let target = self.tab_bar_at(source.id, screen);
         self.complete_tab_drop(
             source,
             tab,

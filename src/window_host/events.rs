@@ -59,8 +59,6 @@ use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::compute_gutter_width;
-#[cfg(feature = "hardware-accelerated")]
-use crate::renderer::effective_bg_path;
 use crate::unpark_thread_if_started;
 
 pub(crate) fn create_window(
@@ -70,6 +68,7 @@ pub(crate) fn create_window(
     opacity: f32,
     gutter: bool,
     fixed_pixels: bool,
+    #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
 ) -> Result<Arc<Window>, OsError> {
     let gutter_width = if gutter {
         compute_gutter_width(cell_width)
@@ -93,6 +92,13 @@ pub(crate) fn create_window(
         .with_inner_size(size);
     #[cfg(target_os = "linux")]
     let attrs = attrs.with_name("com.jesterhearts.term41", "com.jesterhearts.term41");
+    #[cfg(target_os = "linux")]
+    let attrs = if let Some(token) = activation {
+        use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+        attrs.with_activation_token(token)
+    } else {
+        attrs
+    };
 
     let window = event_loop.create_window(attrs)?;
     window.set_ime_allowed(true);
@@ -117,7 +123,13 @@ impl WindowHost {
                     ),
                 );
             }
-            TabMessage::ClipboardWriteFailed => show_toast(self, "Could not copy to the clipboard"),
+            TabMessage::ClipboardWritten(outcome) => match outcome {
+                clip41::WriteOutcome::System => {}
+                clip41::WriteOutcome::LocalOnly => {
+                    show_toast(self, super::selection::LOCAL_COPY_NOTICE)
+                }
+                clip41::WriteOutcome::Failed => show_toast(self, "Could not copy to the clipboard"),
+            },
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
             TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
             TabMessage::RecordingReady(result) => super::finish_recording_start(self, id, result),
@@ -291,12 +303,12 @@ impl WindowHost {
                 }
             }
             WindowMessage::SoftwareBackground {
-                path,
+                background,
                 opacity,
                 replace,
             } => {
                 if let Some(presenter) = &mut self.startup.presenter {
-                    presenter.set_background(path, opacity, replace);
+                    presenter.set_background(background, opacity, replace);
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -456,8 +468,8 @@ impl WindowHost {
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
             }
-            WindowMessage::DownloadFinished(result) => {
-                super::downloads::finish_save(self, result);
+            WindowMessage::DownloadFinished(approval, result) => {
+                super::downloads::finish_save(self, &approval, result);
             }
             WindowMessage::ShowCloseWindowConfirmation(tabs) => {
                 super::open_close_window_confirmation(self, tabs);
@@ -580,7 +592,6 @@ impl WindowHost {
             fonts,
             scale_factor,
             config.gutter,
-            effective_bg_path(config).map(|path| (path, config.background_opacity)),
             self.startup.app_started,
         );
         self.startup.present_failures = 0;
@@ -596,13 +607,13 @@ impl WindowHost {
         // An immediate resize, such as on Wayland, may not emit Resized.
         if let Some(window) = &self.window
             && let Some(applied) = window.request_inner_size(size)
-            && self.metrics.window_size != applied.into()
+            && (self.metrics.window_size != applied.into() || applied != size)
         {
             self.handle_resize(applied);
         }
     }
 
-    fn handle_resize(
+    pub(super) fn handle_resize(
         &mut self,
         size: PhysicalSize<u32>,
     ) {
@@ -617,6 +628,16 @@ impl WindowHost {
         update_hovered_tab_bar_button(&self.render, None);
         if self.metrics.window_size != size.into() {
             self.startup.present_failures = 0;
+            let mut state = self.render.input_state.lock();
+            if let Some(modal) = state.permission_modal.as_mut() {
+                modal.invalidate_presentation();
+            }
+            if let Some(modal) = state.history_confirmation.as_mut() {
+                modal.invalidate_presentation();
+            }
+            if let Some(modal) = state.recording_popup.as_mut() {
+                modal.invalidate_presentation();
+            }
         }
         self.metrics.window_size = size.into();
         refresh_command_editor_view(self);
@@ -810,6 +831,7 @@ impl WindowHost {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                self.mouse.position_known = false;
                 update_hovered_tab_bar_button(&self.render, None);
                 self.render.input_state.lock().image_hover_pointer = None;
                 notify_interaction_changed(

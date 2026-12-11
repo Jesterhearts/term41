@@ -358,6 +358,18 @@ fn main() -> ExitCode {
     }
     let command: Vec<_> = args.collect();
     let command = (!command.is_empty()).then_some(command);
+    // Capture the process mask before startup can create any background
+    // threads. The broker must never change its own mask for another launch.
+    #[cfg(unix)]
+    let umask = {
+        let mask = rustix::process::umask(
+            rustix::fs::Mode::RWXU | rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO,
+        );
+        rustix::process::umask(mask);
+        Some((mask.bits() & 0o777) as u16)
+    };
+    #[cfg(not(unix))]
+    let umask = None;
     let start_time = Instant::now();
     if let Ok(executable) = scripting::worker_executable() {
         clip41::configure_platform_worker(executable);
@@ -380,7 +392,7 @@ fn main() -> ExitCode {
         .with(LogToastLayer)
         .init();
 
-    let result = run_launch(start_time, command);
+    let result = run_launch(start_time, command, umask);
     result.unwrap_or_else(|error| {
         eprintln!("Failed to launch term41: {error}");
         ExitCode::FAILURE
@@ -390,6 +402,7 @@ fn main() -> ExitCode {
 fn run_launch(
     start_time: Instant,
     command: Option<Vec<OsString>>,
+    umask: Option<u16>,
 ) -> std::io::Result<ExitCode> {
     let cwd = match std::env::current_dir() {
         Ok(path) => Some(path.into_os_string()),
@@ -405,6 +418,7 @@ fn run_launch(
         cwd,
         command,
         environment: std::env::vars_os().collect(),
+        umask,
     };
     let master = match instance::elect(&launch)? {
         instance::Election::Master(master) => Some(master),

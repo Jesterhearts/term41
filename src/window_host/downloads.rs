@@ -43,7 +43,7 @@ impl Drop for FileWrite {
 
 pub(crate) struct PendingDownload {
     tab_id: TabId,
-    approval: Option<Arc<AtomicBool>>,
+    approval: Arc<AtomicBool>,
 }
 
 pub(crate) enum SaveOutcome {
@@ -52,33 +52,21 @@ pub(crate) enum SaveOutcome {
     ConfirmSaveCopy { path: PathBuf, bytes: Vec<u8> },
 }
 
-impl PendingDownload {
-    pub(super) fn blocks_permission(
-        &self,
-        request: &PermissionRequest,
-    ) -> bool {
-        self.approval.is_some()
-            || matches!(
-                request,
-                PermissionRequest::ItermDownload(_) | PermissionRequest::SaveDownloadCopy { .. }
-            )
-    }
-
-    pub(crate) fn cancel_for_tab(
-        &mut self,
-        tab_id: TabId,
-    ) {
-        if self.tab_id == tab_id
-            && let Some(approval) = self.approval.take()
-        {
-            approval.store(false, Ordering::Release);
-        }
+pub(super) fn cancel_for_tab(
+    slot: &mut Option<PendingDownload>,
+    tab_id: TabId,
+) {
+    if slot
+        .as_ref()
+        .is_some_and(|pending| pending.tab_id == tab_id)
+    {
+        *slot = None;
     }
 }
 
 impl Drop for PendingDownload {
     fn drop(&mut self) {
-        self.cancel_for_tab(self.tab_id);
+        self.approval.store(false, Ordering::Release);
     }
 }
 
@@ -175,15 +163,10 @@ fn run_save_worker(
                         "The file save worker stopped unexpectedly",
                     ))
                 });
-            proxy.send_event(WindowMessage::DownloadFinished(result));
+            proxy.send_event(WindowMessage::DownloadFinished(worker_approval, result));
         });
     match worker {
-        Ok(_) => {
-            host.modals.pending_download = Some(PendingDownload {
-                tab_id,
-                approval: Some(approval),
-            })
-        }
+        Ok(_) => host.modals.pending_download = Some(PendingDownload { tab_id, approval }),
         Err(error) => show_toast(host, format!("Could not start file save: {error}")),
     }
 }
@@ -278,21 +261,33 @@ fn save_staged_download(
 
 pub(super) fn finish_save(
     host: &mut WindowHost,
+    approval: &Arc<AtomicBool>,
     result: io::Result<SaveOutcome>,
 ) {
+    if host
+        .modals
+        .pending_download
+        .as_ref()
+        .is_none_or(|pending| !Arc::ptr_eq(&pending.approval, approval))
+    {
+        if let Ok(SaveOutcome::Saved(path)) = result {
+            show_toast(host, format!("File saved to {}", path.display()));
+        }
+        return;
+    }
     if let Some(download) = host.modals.pending_download.take() {
         match result {
             Ok(SaveOutcome::Saved(path)) => {
                 show_toast(host, format!("File saved to {}", path.display()));
             }
-            Ok(SaveOutcome::ConfirmSaveCopy { path, bytes }) if download.approval.is_some() => {
+            Ok(SaveOutcome::ConfirmSaveCopy { path, bytes }) => {
                 super::request_permission(
                     host,
                     download.tab_id,
                     PermissionRequest::SaveDownloadCopy { path, bytes },
                 );
             }
-            Err(error) if download.approval.is_some() => {
+            Err(error) => {
                 show_toast(host, format!("Could not save file: {error}"));
             }
             _ => {}
@@ -309,14 +304,16 @@ mod tests {
 
     fn receive_save_result(
         events: &std::sync::mpsc::Receiver<crate::app::AppEvent>
-    ) -> io::Result<SaveOutcome> {
+    ) -> (Arc<AtomicBool>, io::Result<SaveOutcome>) {
         let event = events
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        let crate::app::AppEvent::Window(_, WindowMessage::DownloadFinished(result)) = event else {
+        let crate::app::AppEvent::Window(_, WindowMessage::DownloadFinished(approval, result)) =
+            event
+        else {
             panic!("expected the save worker result");
         };
-        result
+        (approval, result)
     }
 
     #[test]
@@ -332,9 +329,9 @@ mod tests {
         );
         assert!(host.modals.permission_modal.is_none());
 
-        let result = receive_save_result(&events);
+        let (approval, result) = receive_save_result(&events);
         assert!(result.is_err());
-        finish_save(&mut host, result);
+        finish_save(&mut host, &approval, result);
         assert!(host.modals.pending_download.is_none());
         assert!(host.modals.permission_modal.is_some());
     }
@@ -360,7 +357,8 @@ mod tests {
         run_save_worker(&mut host, id, move |approval| {
             save_download(destination, b"incoming".to_vec(), false, approval)
         });
-        finish_save(&mut host, receive_save_result(&events));
+        let (approval, result) = receive_save_result(&events);
+        finish_save(&mut host, &approval, result);
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert!(matches!(
             &host.modals.permission_modal.as_ref().unwrap().request,
@@ -370,10 +368,10 @@ mod tests {
         fs::write(&path, b"intervening save").unwrap();
         fs::write(dir.path().join("download (1)"), b"another file").unwrap();
         settle_permission_modal(&mut host, PermissionDecision::Allow);
-        let result = receive_save_result(&events);
+        let (approval, result) = receive_save_result(&events);
         let expected_copy = dir.path().join("download (2)");
         assert!(matches!(&result, Ok(SaveOutcome::Saved(copy)) if copy == &expected_copy));
-        finish_save(&mut host, result);
+        finish_save(&mut host, &approval, result);
         assert_eq!(fs::read(&path).unwrap(), b"intervening save");
         assert_eq!(
             fs::read(dir.path().join("download (1)")).unwrap(),
@@ -394,16 +392,16 @@ mod tests {
     fn leaving_the_owning_tab_or_window_revokes_the_save() {
         for close_window in [false, true] {
             let approval = Arc::new(AtomicBool::new(true));
-            let mut pending = PendingDownload {
+            let mut pending = Some(PendingDownload {
                 tab_id: TabId(1),
-                approval: Some(approval.clone()),
-            };
-            pending.cancel_for_tab(TabId(2));
+                approval: approval.clone(),
+            });
+            cancel_for_tab(&mut pending, TabId(2));
             assert!(approval.load(Ordering::Acquire));
             if close_window {
                 drop(pending);
             } else {
-                pending.cancel_for_tab(TabId(1));
+                cancel_for_tab(&mut pending, TabId(1));
             }
             assert!(!approval.load(Ordering::Acquire));
         }
@@ -435,12 +433,27 @@ mod tests {
         super::super::request_permission(
             &mut host,
             new,
-            PermissionRequest::OpenLink("https://example.org".to_owned()),
+            PermissionRequest::ItermDownload(ItermDownload {
+                suggested_name: None,
+                bytes: vec![1],
+            }),
         );
         assert_eq!(host.modals.permission_modal.as_ref().unwrap().tab_id, new);
+        assert!(host.modals.pending_download.is_none());
+        let (resume_new, wait_new) = mpsc::channel();
+        run_save_worker(&mut host, new, move |approval| {
+            wait_new.recv().unwrap();
+            assert!(approval.load(Ordering::Acquire));
+            Ok(SaveOutcome::Canceled)
+        });
         resume.send(()).unwrap();
-        finish_save(&mut host, receive_save_result(&events));
-        assert_eq!(host.modals.permission_modal.as_ref().unwrap().tab_id, new);
+        let (old_approval, result) = receive_save_result(&events);
+        finish_save(&mut host, &old_approval, result);
+        assert_eq!(host.modals.pending_download.as_ref().unwrap().tab_id, new);
+        resume_new.send(()).unwrap();
+        let (approval, result) = receive_save_result(&events);
+        finish_save(&mut host, &approval, result);
+        assert!(host.modals.pending_download.is_none());
     }
 
     #[test]
@@ -477,7 +490,7 @@ mod tests {
         ));
         resume.send(()).unwrap();
         assert!(matches!(
-            receive_save_result(&events).unwrap(),
+            receive_save_result(&events).1.unwrap(),
             SaveOutcome::Canceled
         ));
         assert!(!path.exists());

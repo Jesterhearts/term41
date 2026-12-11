@@ -104,7 +104,7 @@ pub(crate) enum WindowMessage {
     RestoreSoftwareRenderer(Box<font41::FontSystem>),
     SoftwareScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
     SoftwareBackground {
-        path: Option<PathBuf>,
+        background: Option<(PathBuf, image41::background::BackgroundPlayback)>,
         opacity: f32,
         replace: bool,
     },
@@ -125,14 +125,17 @@ pub(crate) enum WindowMessage {
         tabs: Vec<TabId>,
     },
     ShowToast(String),
-    DownloadFinished(std::io::Result<super::downloads::SaveOutcome>),
+    DownloadFinished(
+        Arc<AtomicBool>,
+        std::io::Result<super::downloads::SaveOutcome>,
+    ),
 }
 
 /// Worker replies addressed to a session follow it across window moves.
 pub(crate) enum TabMessage {
     TerminalEffects(TerminalEffects),
     PtyWriteFailed(String),
-    ClipboardWriteFailed,
+    ClipboardWritten(clip41::WriteOutcome),
     PermissionRequestsReady,
     KittyFileReady(Box<terminal41::PreparedKittyFile>),
     RecordingReady(std::io::Result<crate::output_recording::PreparedRecording>),
@@ -270,21 +273,14 @@ pub(crate) struct SessionShellHistory {
     pub(crate) next_load: Option<(usize, Instant)>,
 }
 
-#[derive(Clone)]
-pub(crate) struct RecordingPopupView {
-    pub(crate) lines: Vec<String>,
-}
+pub(crate) use renderer41::RecordingPopup as RecordingPopupView;
 
 #[derive(Clone)]
 pub(crate) struct ToastView {
     pub(crate) text: String,
 }
 
-#[derive(Clone)]
-pub(crate) struct HistoryConfirmationView {
-    pub(crate) title: String,
-    pub(crate) message: String,
-}
+pub(crate) use renderer41::HistoryConfirmationModal as HistoryConfirmationView;
 
 pub(crate) enum Confirmation {
     CloseWindow(Vec<TabId>),
@@ -330,7 +326,6 @@ impl PermissionRequest {
 pub(crate) struct PermissionModalState {
     pub(crate) tab_id: TabId,
     pub(crate) request: PermissionRequest,
-    pub(crate) shown_at: Instant,
     pub(crate) pressed: Option<renderer::PermissionChoice>,
 }
 
@@ -399,9 +394,7 @@ impl InputState {
                 .recording_popup
                 .as_ref()
                 .filter(|_| active == Some(ModalInput::Recording))
-                .map(|popup| renderer41::RecordingPopup {
-                    lines: popup.lines.clone(),
-                }),
+                .cloned(),
             permission_modal: self.permission_modal.clone(),
             command_palette: self
                 .window_picker
@@ -418,10 +411,7 @@ impl InputState {
                 .history_confirmation
                 .as_ref()
                 .filter(|_| active == Some(ModalInput::Confirmation))
-                .map(|modal| renderer41::HistoryConfirmationModal {
-                    title: modal.title.clone(),
-                    message: modal.message.clone(),
-                }),
+                .cloned(),
             history_deletion: self
                 .history_deletion
                 .as_ref()
@@ -601,10 +591,11 @@ pub(crate) enum ImeOwner {
     Canceled,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct ModifierPress {
     pub(crate) tab_id: TabId,
     pub(crate) deferred: bool,
+    pub(crate) release_bytes: Vec<u8>,
+    pub(crate) release: pty_pipe41::WriteReservation,
 }
 
 pub(crate) struct ForwardedKey {
@@ -627,6 +618,7 @@ pub(crate) enum ForwardedKeyEncoding {
 #[derive(Default)]
 pub(crate) struct MouseRuntime {
     pub(crate) pos: (f64, f64),
+    pub(crate) position_known: bool,
     pub(crate) mouse_buttons: MouseButtonState,
     pub(crate) reported_presses: HashMap<MouseButton, ReportedMousePress>,
     pub(crate) last_motion_position: Option<(u32, u32)>,
@@ -648,11 +640,11 @@ pub(crate) struct MouseRuntime {
     pub(crate) scroll_carry: (f64, f64),
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct ReportedMousePress {
     pub(crate) tab: TabId,
     pub(crate) position: MouseReportPosition,
     pub(crate) deferred: bool,
+    pub(crate) release: pty_pipe41::WriteReservation,
 }
 
 #[derive(Clone, Copy)]
@@ -852,7 +844,7 @@ mod tests {
         assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Tab(0)));
         assert_eq!(state.overlays().image_hover_pointer, Some((12.0, 40.0)));
 
-        state.recording_popup = Some(RecordingPopupView { lines: vec![] });
+        state.recording_popup = Some(RecordingPopupView::new(vec![]));
         assert_eq!(state.tab_bar_hover(), None);
         assert_eq!(state.overlays().image_hover_pointer, None);
         state.hovered_tab_bar_button = Some(renderer::TabBarHover::Close);
@@ -861,10 +853,7 @@ mod tests {
         state.recording_popup = None;
         state.hovered_tab_bar_button = Some(renderer::TabBarHover::Tab(0));
         assert_eq!(state.tab_bar_hover(), Some(renderer::TabBarHover::Tab(0)));
-        state.permission_modal = Some(PermissionModal {
-            feature: "test".into(),
-            hovered: None,
-        });
+        state.permission_modal = Some(PermissionModal::new("test".into()));
         assert_eq!(state.tab_bar_hover(), None);
 
         state.permission_modal = None;

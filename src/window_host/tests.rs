@@ -123,7 +123,10 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             config_reload: Default::default(),
         },
         keyboard: KeyboardRuntime::default(),
-        mouse: MouseRuntime::default(),
+        mouse: MouseRuntime {
+            position_known: true,
+            ..MouseRuntime::default()
+        },
         metrics: WindowMetrics {
             window_size: (640, 384),
             initial_size: None,
@@ -364,8 +367,14 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
 
 #[cfg(unix)]
 #[test]
-fn canceling_renewed_window_confirmation_restores_the_original_closing_tab() {
+fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
+    use std::sync::mpsc;
+
+    use crate::renderer::RenderEvent;
+
     let (mut host, _) = headless_host();
+    let (send, actions) = mpsc::channel();
+    host.render.event_tx = send;
     let original = TabId(1);
     let newly_attached = TabId(2);
     let term = || TestTerm::new_80x24().inner;
@@ -380,13 +389,67 @@ fn canceling_renewed_window_confirmation_restores_the_original_closing_tab() {
     host.input.active_tab = Some(newly_attached);
     host.input.closing_tabs.insert(original);
     super::recording::finalize_recordings_before_close(&mut host, vec![original], vec![original]);
-    open_close_window_confirmation(&mut host, vec![original, newly_attached]);
-    cancel_confirmation(&mut host);
-    assert!(!host.input.closing_tabs.contains(&original));
-    super::events::select_input_tab(&mut host, original);
-    assert_eq!(host.input.active_tab, Some(original));
-    super::events::request_close_tab(&mut host, original);
-    assert!(host.input.closing_tabs.contains(&original));
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(RenderEvent::CloseTabAfterRecordings(tab)) if tab == original
+    ));
+    assert_eq!(host.input.active_tab, Some(newly_attached));
+    assert!(host.modals.confirmation.is_none());
+}
+
+#[cfg(unix)]
+pub(super) fn reserve_remaining_input(
+    writer: &mut pty_pipe41::PtyWriter
+) -> Vec<pty_pipe41::WriteReservation> {
+    let reservations = (0..usize::BITS)
+        .rev()
+        .filter_map(|bit| writer.reserve_write(1 << bit).ok())
+        .collect();
+    assert_eq!(
+        writer.write(b"full").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    reservations
+}
+
+#[cfg(unix)]
+#[test]
+fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
+    use std::time::Duration;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    let (endpoint, _pty, mut reader) =
+        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    {
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = 1;
+    }
+    host.metrics.window_size = (640, 408);
+    host.mouse.pos = (12.0, 40.0);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    assert_eq!(read_pty_until(&mut reader, b"M", timeout), b"\x1b[<0;2;2M");
+    let other_input =
+        reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    drop(other_input);
+    host.input
+        .endpoints
+        .get_mut(&tab)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"\x1b[<0;2;2m|");
 }
 
 #[cfg(unix)]

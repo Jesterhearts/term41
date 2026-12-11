@@ -1,4 +1,3 @@
-use std::time::Duration;
 use std::time::Instant;
 
 use super::PermissionDecision;
@@ -17,12 +16,12 @@ use crate::renderer::PermissionModal;
 pub(crate) const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
 
-pub(crate) fn permission_modal_ready(
-    shown_at: Instant,
-    window: Option<&winit::window::Window>,
-) -> bool {
-    shown_at.elapsed() >= Duration::from_millis(300)
-        && window.is_some_and(winit::window::Window::has_focus)
+pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
+    let state = host.render.input_state.lock();
+    state.permission_modal.as_ref().is_some_and(|modal| {
+        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
+        modal.approval_ready(geometry, Instant::now())
+    })
 }
 
 pub(crate) fn update_permission_modal_view(
@@ -104,11 +103,7 @@ pub(super) fn queue_permission_request(
     }
     let modal = host.modals.permission_modal.as_ref();
     if modal.is_some()
-        || host
-            .modals
-            .pending_download
-            .as_ref()
-            .is_some_and(|download| download.blocks_permission(&request))
+        || host.modals.pending_download.is_some()
         || matches!(
             host.modals.recording_popup,
             Some(super::RecordingPopupState::FinishingWindow { .. })
@@ -183,15 +178,11 @@ fn show_permission_modal(
     host.modals.permission_modal = Some(PermissionModalState {
         tab_id,
         request,
-        shown_at: Instant::now(),
         pressed: None,
     });
     update_permission_modal_view(
         host,
-        Some(PermissionModal {
-            feature: format!("{title}: {detail}"),
-            hovered: None,
-        }),
+        Some(PermissionModal::new(format!("{title}: {detail}"))),
     );
 }
 
@@ -209,6 +200,7 @@ pub(crate) fn settle_permission_modal(
 
 pub(crate) fn show_next_permission(host: &mut WindowHost) {
     if host.modals.permission_modal.is_none()
+        && host.modals.pending_download.is_none()
         && !matches!(
             host.modals.recording_popup,
             Some(super::RecordingPopupState::FinishingWindow { .. })
@@ -219,13 +211,7 @@ pub(crate) fn show_next_permission(host: &mut WindowHost) {
         )
     {
         let queue = &mut host.modals.queued_permission_requests;
-        let index = queue.iter().position(|(_, request)| {
-            host.modals
-                .pending_download
-                .as_ref()
-                .is_none_or(|download| !download.blocks_permission(request))
-        });
-        if let Some((tab_id, next)) = index.and_then(|index| queue.remove(index)) {
+        if let Some((tab_id, next)) = queue.pop_front() {
             show_permission_modal(host, tab_id, next);
         }
     }
@@ -235,9 +221,7 @@ pub(crate) fn discard_tab_permissions(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if let Some(download) = &mut host.modals.pending_download {
-        download.cancel_for_tab(tab_id);
-    }
+    super::downloads::cancel_for_tab(&mut host.modals.pending_download, tab_id);
     let mut queued = std::mem::take(&mut host.modals.queued_permission_requests);
     while let Some((tab, request)) = queued.pop_front() {
         if tab == tab_id {

@@ -189,7 +189,6 @@ impl StartupPresenter {
         mut font_system: FontSystem,
         scale_factor: f64,
         gutter_enabled: bool,
-        live_background: Option<(PathBuf, f32)>,
         app_started: Instant,
     ) -> Option<Self> {
         let context = match Context::new(window.clone()) {
@@ -220,8 +219,7 @@ impl StartupPresenter {
             ime_cursor_area: None,
             drcs_glyphs: None,
             gutter_enabled,
-            background: live_background
-                .and_then(|(path, dim)| load_cached_background(path, dim.clamp(0.0, 1.0), false)),
+            background: None,
             bell_started: None,
             first_frame: true,
             terminal: TerminalFrameCache::default(),
@@ -285,20 +283,27 @@ impl StartupPresenter {
 
     pub fn set_background(
         &mut self,
-        path: Option<PathBuf>,
+        background: Option<(PathBuf, BackgroundPlayback)>,
         dim: f32,
         replace: bool,
     ) {
         let dim = dim.clamp(0.0, 1.0);
         if !replace
-            && let Some(background) = &mut self.background
-            && path.as_ref() == Some(&background.path)
-            && (background.frame.is_some() || background.playback.next_frame_in().is_some())
+            && let Some(current) = &mut self.background
+            && background
+                .as_ref()
+                .is_some_and(|(path, _)| *path == current.path)
+            && (current.frame.is_some() || current.playback.next_frame_in().is_some())
         {
-            background.dim = dim;
+            current.dim = dim;
             return;
         }
-        self.background = path.and_then(|path| load_cached_background(path, dim, replace));
+        self.background = background.map(|(path, playback)| CachedBackground {
+            path,
+            playback,
+            frame: None,
+            dim,
+        });
     }
 
     pub fn notify_bell(&mut self) {
@@ -766,6 +771,22 @@ impl StartupPresenter {
             return Err(err);
         }
         self.terminal.commit_present(terminal_suspended, prepared);
+        let consent_geometry = renderer41::card::ConsentGeometry {
+            cell: (chrome_layout.cell_w, chrome_layout.cell_h),
+            surface: (width as f32, height as f32),
+            tab_bar_h: chrome_layout.tab_bar_h,
+        };
+        if let Some(modal) = &overlays.permission_modal {
+            modal.acknowledge_if_readable(consent_geometry, Instant::now());
+        } else if let Some(modal) = &overlays.recording_popup {
+            modal.acknowledge_if_readable(
+                consent_geometry,
+                chrome_layout.gutter_px,
+                Instant::now(),
+            );
+        } else if let Some(modal) = &overlays.history_confirmation {
+            modal.acknowledge_if_readable(consent_geometry, Instant::now());
+        }
 
         if let Some(cursor) = frame.snap.cursor {
             let area = renderer41::layout::cursor_cell_rect(&frame.snap, cursor, &layout);
@@ -1513,26 +1534,6 @@ fn paint_status_line_chrome(
         x,
         y as f32,
     );
-}
-
-fn load_cached_background(
-    path: PathBuf,
-    dim: f32,
-    reload: bool,
-) -> Option<CachedBackground> {
-    let playback = if reload {
-        BackgroundPlayback::reload(&path)
-    } else {
-        BackgroundPlayback::open(&path)
-    }
-    .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
-    .ok()?;
-    Some(CachedBackground {
-        path,
-        playback,
-        frame: None,
-        dim,
-    })
 }
 
 fn paint_cached_background(

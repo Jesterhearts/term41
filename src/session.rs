@@ -131,6 +131,7 @@ pub(crate) struct SessionRequest {
     pub(crate) command: Option<Vec<OsString>>,
     /// Launcher's environment for a window opened by another term41 process.
     pub(crate) environment: Option<LaunchEnvironment>,
+    pub(crate) umask: Option<u16>,
     pub(crate) window_sync_epoch: u64,
 }
 
@@ -242,6 +243,7 @@ pub(crate) fn spawn_session(
         cwd,
         command,
         environment,
+        umask,
         window_sync_epoch,
     } = request;
     let cell_width = fonts.cell_width;
@@ -289,7 +291,7 @@ pub(crate) fn spawn_session(
     let child_route = route.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
-        Pty::spawn(
+        Pty::spawn_with_umask(
             id,
             viewport.cols,
             viewport.rows,
@@ -300,6 +302,7 @@ pub(crate) fn spawn_session(
             environment.as_deref(),
             config.shell_integration.hooks || config.command_editor.enabled,
             cwd,
+            umask,
             terminal_thread.thread_handle.clone(),
             move |_, status| {
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());

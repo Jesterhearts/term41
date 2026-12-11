@@ -123,6 +123,8 @@ pub(crate) enum CopySelection {
     },
 }
 
+pub(super) const LOCAL_COPY_NOTICE: &str = "Copied within term41 only";
+
 pub(crate) fn finish_copy_selection(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -132,7 +134,7 @@ pub(crate) fn finish_copy_selection(
     match outcome {
         clip41::WriteOutcome::System => {}
         clip41::WriteOutcome::LocalOnly => {
-            show_toast(host, "Copied within term41 only");
+            show_toast(host, LOCAL_COPY_NOTICE);
             return;
         }
         clip41::WriteOutcome::Failed => {
@@ -185,7 +187,7 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
-    let Some(new_sel) = extend_mouse_selection(target, terminal, cell) else {
+    let Some(new_sel) = extend_mouse_selection(target, terminal, cell, false) else {
         return false;
     };
     terminal.set_selection(Some(new_sel));
@@ -261,7 +263,7 @@ pub(crate) fn apply_selection_autoscroll(
     if scrolled == 0 {
         return false;
     }
-    if let Some(new_sel) = extend_mouse_selection(target, terminal, cell) {
+    if let Some(new_sel) = extend_mouse_selection(target, terminal, cell, false) {
         terminal.set_selection(Some(new_sel));
     }
     terminal.invalidate_snapshot_rows();

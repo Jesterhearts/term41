@@ -1,12 +1,93 @@
 #[derive(Clone)]
 pub struct RecordingPopup {
     pub lines: Vec<String>,
+    presented: crate::card::ConsentPresentation,
+}
+
+impl RecordingPopup {
+    pub fn new(lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            presented: Default::default(),
+        }
+    }
+
+    pub fn acknowledge_if_readable(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+        gutter: f32,
+        now: std::time::Instant,
+    ) {
+        self.presented.acknowledge(
+            geometry,
+            crate::overlay::recording_popup_fits(self, geometry, gutter),
+            now,
+        );
+    }
+
+    pub fn was_presented_at(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+        gutter: f32,
+    ) -> bool {
+        crate::overlay::recording_popup_fits(self, geometry, gutter)
+            && self
+                .presented
+                .visible_for(geometry, std::time::Instant::now())
+                .is_some()
+    }
+
+    pub fn invalidate_presentation(&mut self) {
+        self.presented = Default::default();
+    }
 }
 
 #[derive(Clone)]
 pub struct HistoryConfirmationModal {
     pub title: String,
     pub message: String,
+    presented: crate::card::ConsentPresentation,
+}
+
+impl HistoryConfirmationModal {
+    pub fn new(
+        title: String,
+        message: String,
+    ) -> Self {
+        Self {
+            title,
+            message,
+            presented: crate::card::ConsentPresentation::default(),
+        }
+    }
+
+    pub fn acknowledge_if_readable(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+        now: std::time::Instant,
+    ) {
+        let fits = crate::overlay::history_confirmation_fits(
+            &self.title,
+            &self.message,
+            geometry.cell,
+            geometry.surface,
+            geometry.tab_bar_h,
+        );
+        self.presented.acknowledge(geometry, fits, now);
+    }
+
+    pub fn was_presented_at(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+    ) -> bool {
+        self.presented
+            .visible_for(geometry, std::time::Instant::now())
+            .is_some()
+    }
+
+    pub fn invalidate_presentation(&mut self) {
+        self.presented = Default::default();
+    }
 }
 
 #[derive(Clone)]

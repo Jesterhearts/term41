@@ -115,6 +115,17 @@ pub(crate) fn handle_recording_popup_key(
     let Some(popup) = host.modals.recording_popup.as_ref() else {
         return false;
     };
+    if *key == Key::Named(NamedKey::Enter) {
+        let state = host.render.input_state.lock();
+        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
+        if !state
+            .recording_popup
+            .as_ref()
+            .is_some_and(|view| view.was_presented_at(geometry, state.gutter_width as f32))
+        {
+            return true;
+        }
+    }
     match popup {
         RecordingPopupState::PendingStart { tab_id, path } => match key {
             Key::Named(NamedKey::Enter) => {
@@ -160,17 +171,20 @@ pub(crate) fn handle_permission_modal_key(
     host: &mut WindowHost,
     key: &Key,
 ) {
-    let Some(modal) = &host.modals.permission_modal else {
-        return;
-    };
-    if !super::permissions::permission_modal_ready(modal.shown_at, host.window.as_deref()) {
+    if host.modals.permission_modal.is_none()
+        || !host
+            .window
+            .as_deref()
+            .is_some_and(winit::window::Window::has_focus)
+    {
         return;
     }
     let modifiers = host.keyboard.modifiers | host.keyboard.physical_modifiers.modifiers();
     let Some(decision) = permission_key_decision(key, modifiers) else {
         return;
     };
-    if decision == PermissionDecision::Allow && !super::permission_details_fit(host) {
+    if decision == PermissionDecision::Allow && !super::permissions::permission_approval_ready(host)
+    {
         return;
     }
     settle_permission_modal(host, decision);
@@ -588,11 +602,7 @@ fn resolve_clipboard_request(
             request,
             target.terminal_thread.get().cloned(),
             process_group.map(|group| (target.foreground.clone(), group)),
-            move |outcome| {
-                if outcome == clip41::WriteOutcome::Failed {
-                    proxy.send_tab_event(tab_id, TabMessage::ClipboardWriteFailed);
-                }
-            },
+            move |outcome| proxy.send_tab_event(tab_id, TabMessage::ClipboardWritten(outcome)),
         )
     };
     let replies = match replies {
@@ -1482,8 +1492,8 @@ pub(crate) fn run_local_action(
                 show_toast(host, "Waiting for canceled recording setup to finish");
             } else if target.recording_start == super::state::RecordingStart::Preparing {
                 show_toast(host, "Preparing output recording");
-            } else if target.recorder.is_busy() {
-                target.recorder.stop();
+            } else if let Some(recording) = target.recorder.begin_finish() {
+                recording.drain(target.terminal_worker.upgrade().as_deref());
                 show_toast(host, "Finishing output recording");
             } else if target.route.exited.load(Ordering::Acquire)
                 || target.route.output_drained.load(Ordering::Acquire)
@@ -1662,6 +1672,10 @@ fn handle_key_press(
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
     let bindings = keybindings(&host.render);
     let binding = bindings.lookup(&key, modifiers).or_else(|| {
+        #[cfg(target_os = "macos")]
+        if modifiers.alt_key() {
+            return bindings.lookup(&key_without_modifiers, modifiers);
+        }
         if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
             && !modifiers.alt_key()
         {
@@ -2259,18 +2273,13 @@ pub(crate) fn handle_modifiers_changed(
         }
         let pressed = mods.contains(flag);
         if pressed {
-            if let Some(tab_id) = new_press_tab {
-                let deferred = input
-                    .endpoints
-                    .get(&tab_id)
-                    .is_some_and(super::terminal_paste_pending);
-                let press = super::ModifierPress { tab_id, deferred };
-                if write_dec_modifier_report(input, press, key, true) {
-                    *owner = Some(press);
-                }
+            if let Some(tab_id) = new_press_tab
+                && let Some(target) = input.endpoints.get_mut(&tab_id)
+            {
+                *owner = send_dec_modifier_press(target, tab_id, key);
             }
         } else if let Some(press) = owner.take() {
-            write_dec_modifier_report(input, press, key, false);
+            send_dec_modifier_release(input, press);
         }
     }
 }
@@ -2284,23 +2293,37 @@ const DEC_MODIFIERS: [(terminal41::DecModifierKey, ModifiersState); 3] = [
     ),
 ];
 
-fn write_dec_modifier_report(
+fn send_dec_modifier_press(
+    target: &mut InputEndpoint,
+    tab_id: TabId,
+    key: terminal41::DecModifierKey,
+) -> Option<super::ModifierPress> {
+    let (bytes, release_bytes) = {
+        let terminal = target.terminal.lock();
+        (
+            terminal.dec_modifier_key_report(key, true)?,
+            terminal.dec_modifier_key_report(key, false)?,
+        )
+    };
+    let release = target.writer.reserve_write(release_bytes.len()).ok()?;
+    target.writer.write(&bytes).ok()?;
+    Some(super::ModifierPress {
+        tab_id,
+        deferred: super::terminal_paste_pending(target),
+        release_bytes,
+        release,
+    })
+}
+
+fn send_dec_modifier_release(
     input: &mut InputRuntime,
     press: super::ModifierPress,
-    key: terminal41::DecModifierKey,
-    pressed: bool,
-) -> bool {
-    let Some(target) = input.endpoints.get_mut(&press.tab_id) else {
-        return false;
-    };
-    let bytes = target.terminal.lock().dec_modifier_key_report(key, pressed);
-    if let Some(bytes) = bytes {
-        if pressed || press.deferred {
-            return target.writer.write(&bytes).is_ok();
-        }
-        return target.writer.write_reply(&bytes).is_ok();
+) {
+    if let Some(target) = input.endpoints.get_mut(&press.tab_id) {
+        let _ = target
+            .writer
+            .write_reserved(press.release, &press.release_bytes, !press.deferred);
     }
-    false
 }
 
 pub(crate) fn release_tab_keys(
@@ -2327,15 +2350,9 @@ pub(crate) fn release_tab_keys(
     host.keyboard
         .forwarded_keys
         .retain(|_, forwarded| forwarded.tab_id != tab);
-    for ((key, _), owner) in DEC_MODIFIERS
-        .into_iter()
-        .zip(&mut host.keyboard.dec_modifier_owners)
-    {
-        if let Some(press) = *owner
-            && press.tab_id == tab
-        {
-            *owner = None;
-            write_dec_modifier_report(&mut host.input, press, key, false);
+    for owner in &mut host.keyboard.dec_modifier_owners {
+        if owner.as_ref().is_some_and(|press| press.tab_id == tab) {
+            send_dec_modifier_release(&mut host.input, owner.take().unwrap());
         }
     }
 }
@@ -2733,7 +2750,7 @@ mod tests {
                 &external,
                 history_runtime::store_request(
                     command.into(),
-                    dir.path().to_owned(),
+                    std::path::PathBuf::from("/workspace/project"),
                     &config41::CommandEditorConfig::default(),
                 ),
             )
@@ -3399,7 +3416,16 @@ mod tests {
         host.input.endpoints.insert(second, second_endpoint);
         host.input.active_tab = Some(first);
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        let press_bytes = b"\x1b_:0041\x1b\\";
+        assert_eq!(
+            read_pty_until(&mut first_reader, press_bytes, timeout),
+            press_bytes
+        );
+        let other_input = super::super::tests::reserve_remaining_input(
+            &mut host.input.endpoints.get_mut(&first).unwrap().writer,
+        );
         super::super::events::select_input_tab(&mut host, second);
+        drop(other_input);
         host.input.endpoints[&second]
             .terminal
             .lock()
@@ -3418,7 +3444,7 @@ mod tests {
         }
         assert_eq!(
             read_pty_until(&mut first_reader, b"|", timeout),
-            b"\x1b_:0041\x1b\\\x1b_:0040\x1b\\|"
+            b"\x1b_:0040\x1b\\|"
         );
         assert_eq!(read_pty_until(&mut second_reader, b"|", timeout), b"|");
     }
@@ -4488,6 +4514,145 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn toggling_recording_off_keeps_output_buffered_before_stop() {
+        use std::sync::Arc;
+
+        let (mut host, _) = super::super::tests::headless_host();
+        let tab = TabId(1);
+        let worker = Arc::new(terminal41::TerminalThread::new());
+        let (mut endpoint, _pty, mut output) = super::super::tests::test_pty_with_wakeup(
+            tab,
+            TestTerm::new_80x24().inner,
+            "printf tail; read -r line",
+            worker.thread_handle.clone(),
+        );
+        let timeout = Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + timeout;
+        while output.buffered_output_len() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PTY did not buffer the tail"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        endpoint.terminal_worker = Arc::downgrade(&worker);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recordings/stop.rec");
+        let prepared = crate::output_recording::RecorderControl::prepare(path.clone()).unwrap();
+        let (finished, completed) = mpsc::channel();
+        let recorder = endpoint.recorder.clone();
+        recorder
+            .start(prepared, move |result| finished.send(result).unwrap())
+            .unwrap();
+        let terminal = endpoint.terminal.clone();
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal.lock());
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        assert!(run_local_action(
+            &mut host,
+            Action::ToggleOutputRecording,
+            tab
+        ));
+        worker.spawn(
+            "recording-toggle-test".into(),
+            terminal,
+            output,
+            publisher,
+            Box::new(|| {}),
+            Box::new(move |bytes| recorder.write_chunk(bytes)),
+            Box::new(|_| {}),
+        );
+        assert!(matches!(
+            completed.recv_timeout(timeout).unwrap().end,
+            crate::output_recording::RecordingEnd::Complete
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), b"tail");
+    }
+
+    #[test]
+    fn close_confirmation_requires_a_readable_presented_frame() {
+        let (mut host, _) = super::super::tests::headless_host();
+        let (send, events) = std::sync::mpsc::channel();
+        host.render.event_tx = send;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 2;
+        }
+        let tabs = vec![TabId(1), TabId(2)];
+        super::super::interaction::open_close_window_confirmation(&mut host, tabs.clone());
+        let enter = |host: &mut WindowHost| {
+            let key = Key::Named(NamedKey::Enter);
+            let physical = PhysicalKey::Code(KeyCode::Enter);
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                false,
+                key.clone(),
+                None,
+            );
+            handle_key_release(host, physical, &key);
+        };
+        let acknowledge = |host: &WindowHost| {
+            let state = host.render.input_state.lock();
+            let geometry =
+                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+            state
+                .history_confirmation
+                .as_ref()
+                .unwrap()
+                .acknowledge_if_readable(geometry, Instant::now());
+        };
+        host.metrics.window_size = (640, 480);
+        enter(&mut host);
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, RenderEvent::CloseWindowConfirmed(_)))
+        );
+        acknowledge(&host);
+        let stale = host
+            .render
+            .input_state
+            .lock()
+            .history_confirmation
+            .clone()
+            .unwrap();
+        host.handle_resize(winit::dpi::PhysicalSize::new(640, 40));
+        enter(&mut host);
+        acknowledge(&host);
+        enter(&mut host);
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, RenderEvent::CloseWindowConfirmed(_)))
+        );
+        host.handle_resize(winit::dpi::PhysicalSize::new(640, 480));
+        {
+            let state = host.render.input_state.lock();
+            let geometry =
+                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+            stale.acknowledge_if_readable(geometry, Instant::now());
+        }
+        enter(&mut host);
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, RenderEvent::CloseWindowConfirmed(_)))
+        );
+        acknowledge(&host);
+        enter(&mut host);
+        assert!(events.try_iter().any(
+            |event| matches!(event, RenderEvent::CloseWindowConfirmed(closed) if closed == tabs)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn recording_confirmation_requires_a_fresh_enter_press() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
@@ -4547,6 +4712,26 @@ mod tests {
         );
         handle_key_release(&mut host, physical, &key);
         press(&mut host, false);
+        assert!(host.modals.recording_popup.is_some());
+        handle_key_release(&mut host, physical, &key);
+        for height in [40, size.1] {
+            host.metrics.window_size.1 = height;
+            {
+                let state = host.render.input_state.lock();
+                let geometry =
+                    super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                state
+                    .recording_popup
+                    .as_ref()
+                    .unwrap()
+                    .acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
+            }
+            press(&mut host, false);
+            if height == 40 {
+                assert!(host.modals.recording_popup.is_some());
+                handle_key_release(&mut host, physical, &key);
+            }
+        }
         assert!(host.modals.recording_popup.is_none());
         assert!(
             host.input.endpoints[&tab].recording_start

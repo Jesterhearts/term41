@@ -6,10 +6,12 @@ pub(crate) mod script_status;
 pub(crate) mod sticky_prompt;
 mod tab_ui;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::Thread;
@@ -119,6 +121,7 @@ pub(crate) enum RenderEvent {
     },
     CloseWindowConfirmed(Vec<TabId>),
     CloseWindowAfterRecordings(Vec<TabId>),
+    CloseTabAfterRecordings(TabId),
     CancelWindowClose,
     RestoreConfiguredBackground,
     /// The window's DPI scale factor changed (e.g. moved to a different
@@ -185,12 +188,39 @@ pub struct RenderHost {
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
     wallpaper_paste: Option<WallpaperPasteWorker>,
+    queued_tab_launches: VecDeque<session::SessionLaunch>,
+    tab_launch: Option<PendingTabLaunch>,
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
     waiting_for_recordings: bool,
     #[cfg(feature = "hardware-accelerated")]
     launch_presented: bool,
+}
+
+static TAB_LAUNCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn tab_launch_cleanup_pending() -> bool {
+    TAB_LAUNCH_WORKERS.load(Ordering::Acquire) != 0
+}
+
+struct TabLaunchWorker;
+
+impl Drop for TabLaunchWorker {
+    fn drop(&mut self) {
+        TAB_LAUNCH_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PendingTabLaunch {
+    canceled: Arc<AtomicBool>,
+    result: mpsc::Receiver<std::io::Result<session::Session>>,
+}
+
+impl Drop for PendingTabLaunch {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Release);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -250,6 +280,8 @@ impl RenderHost {
             #[cfg(feature = "hardware-accelerated")]
             ime_cursor_area: None,
             wallpaper_paste: None,
+            queued_tab_launches: VecDeque::new(),
+            tab_launch: None,
             input_state,
             should_exit: false,
             waiting_for_recordings: false,
@@ -479,7 +511,7 @@ impl RenderHost {
         }
     }
 
-    fn drain_render_events(&mut self) {
+    pub(crate) fn drain_render_events(&mut self) {
         self.finish_wallpaper_paste();
         let mut pending_resize = None;
         while !self.should_exit {
@@ -503,6 +535,9 @@ impl RenderHost {
         let bell = self.input_state.lock().pending_bell.take();
         if let Some(tab_id) = bell.filter(|_| !self.should_exit) {
             self.handle_bell(tab_id);
+        }
+        if !self.should_exit && !self.waiting_for_recordings {
+            self.advance_tab_launches();
         }
     }
 
@@ -570,7 +605,10 @@ impl RenderHost {
                     let idx = before
                         .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                         .unwrap_or(self.tabs.len());
-                    grid::apply_tab_settings(&tab, settings::RuntimeSettings::from(&self.config));
+                    // The source can already have adopted a higher scrollback
+                    // limit before this renderer receives its reload event.
+                    let latest = config();
+                    grid::apply_tab_settings(&tab, settings::RuntimeSettings::from(&latest));
                     if self.current_window_grid_size().is_none() {
                         update_terminal_cell_dimensions(&tab, &self.font_system);
                     }
@@ -695,7 +733,13 @@ impl RenderHost {
             RenderEvent::Action(action) => {
                 self.run_action(*action);
             }
-            RenderEvent::SpawnNewTab(launch) => self.spawn_new_tab_in_dir(launch.clone()),
+            RenderEvent::SpawnNewTab(launch) => {
+                if self.queued_tab_launches.len() < 128 {
+                    self.queued_tab_launches.push_back(launch.clone());
+                } else {
+                    self.report_tab_launch_failure(std::io::Error::other("too many pending tabs"));
+                }
+            }
             RenderEvent::SetActiveTab(tab_id) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.activate_tab_idx(idx);
@@ -718,6 +762,12 @@ impl RenderHost {
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
                 self.waiting_for_recordings = false;
                 self.request_close_window(Some(tabs), true)
+            }
+            RenderEvent::CloseTabAfterRecordings(id) => {
+                self.waiting_for_recordings = false;
+                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *id) {
+                    self.close_tab(idx);
+                }
             }
             RenderEvent::CancelWindowClose => self.waiting_for_recordings = false,
             RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
@@ -930,8 +980,19 @@ impl RenderHost {
             }
             return;
         }
+        let background = path.and_then(|path| {
+            use image41::background::BackgroundPlayback;
+            let playback = if replace {
+                BackgroundPlayback::reload(&path)
+            } else {
+                BackgroundPlayback::open(&path)
+            }
+            .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
+            .ok()?;
+            Some((path, playback))
+        });
         self.proxy.send_event(WindowMessage::SoftwareBackground {
-            path,
+            background,
             opacity,
             replace,
         });
@@ -1027,64 +1088,116 @@ impl RenderHost {
         self.tabs.iter().find(|t| t.id == self.active_tab_id)
     }
 
-    fn spawn_new_tab_in_dir(
-        &mut self,
-        launch: session::SessionLaunch,
-    ) {
-        let id = session::next_tab_id();
-        let launch = match launch.prepare() {
-            Ok(launch) => launch,
-            Err(error) => {
-                self.proxy.send_event(WindowMessage::NewInputTabFailed {
-                    tab_id: self.active_tab().map(|tab| tab.id),
-                    error,
-                });
-                return;
+    fn advance_tab_launches(&mut self) {
+        if let Some(pending) = &self.tab_launch {
+            let result = match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(std::io::Error::other("tab setup worker stopped"))
+                }
+            };
+            self.tab_launch.take();
+            match result {
+                Ok(session) => self.install_new_tab(session),
+                Err(error) => self.report_tab_launch_failure(error),
             }
-        };
+        }
+        while let Some(launch) = self.queued_tab_launches.pop_front() {
+            match self.start_tab_launch(launch) {
+                Ok(pending) => {
+                    self.tab_launch = Some(pending);
+                    break;
+                }
+                Err(error) => self.report_tab_launch_failure(error),
+            }
+        }
+    }
 
+    fn report_tab_launch_failure(
+        &self,
+        error: std::io::Error,
+    ) {
+        self.proxy.send_event(WindowMessage::NewInputTabFailed {
+            tab_id: self.active_tab().map(|tab| tab.id),
+            error,
+        });
+    }
+
+    fn start_tab_launch(
+        &self,
+        launch: session::SessionLaunch,
+    ) -> std::io::Result<PendingTabLaunch> {
+        let id = session::next_tab_id();
         let (cols, rows) = self
             .current_window_grid_size()
             .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
         let mut session_config = self.config.clone();
         session_config.command_editor.enabled =
             self.input_state.lock().command_editor_config.enabled;
+        let launch_directory = self.launch_directory.clone();
+        let resize_epoch = self.window_resize_epoch;
+        let fonts = self.font_system.fork();
+        let wake = self.render_thread_handle.clone();
+        let events = self.proxy.event_sender();
+        let (finished, result) = mpsc::sync_channel(1);
+        let canceled = Arc::new(AtomicBool::new(false));
+        let worker_canceled = canceled.clone();
+        TAB_LAUNCH_WORKERS.fetch_add(1, Ordering::AcqRel);
+        let worker = TabLaunchWorker;
+        std::thread::Builder::new()
+            .name("tab-session".into())
+            .spawn(move || {
+                let _worker = worker;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let check_canceled = || {
+                        if worker_canceled.load(Ordering::Acquire) {
+                            Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    check_canceled()?;
+                    let launch = launch.prepare()?;
+                    check_canceled()?;
+                    session::spawn_session(
+                        session::SessionRequest {
+                            id,
+                            cols,
+                            rows,
+                            scrollback_lines: session_config.scrollback_lines,
+                            cwd: launch.cwd.or(launch_directory),
+                            command: None,
+                            environment: launch.environment,
+                            umask: None,
+                            window_sync_epoch: resize_epoch,
+                        },
+                        &session_config,
+                        &fonts,
+                        wake.clone(),
+                        events,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(std::io::Error::other("tab setup panicked")));
+                if !worker_canceled.load(Ordering::Acquire) {
+                    let _ = finished.send(result);
+                    crate::unpark_thread_if_started(&wake);
+                }
+            })?;
+        Ok(PendingTabLaunch { canceled, result })
+    }
 
-        // The budget comes from the config, never from a neighbouring tab.
-        // Reading it off the active tab's visible screen picked up the alt
-        // screen's zero whenever a full-screen app was in the foreground, and
-        // a tab born with no budget never gets one back -- reload_config is
-        // the only thing that revisits the limit, and it only runs when the
-        // config file changes.
-        let session = match session::spawn_session(
-            session::SessionRequest {
-                id,
-                cols,
-                rows,
-                scrollback_lines: self.config.scrollback_lines,
-                cwd: launch.cwd.or_else(|| self.launch_directory.clone()),
-                command: None,
-                environment: launch.environment,
-                window_sync_epoch: self.window_resize_epoch,
-            },
-            &session_config,
-            &self.font_system,
-            self.render_thread_handle.clone(),
-            self.proxy.event_sender(),
-        ) {
-            Ok(session) => session,
-            Err(error) => {
-                self.proxy.send_event(WindowMessage::NewInputTabFailed {
-                    tab_id: self.active_tab().map(|tab| tab.id),
-                    error,
-                });
-                return;
-            }
-        };
-
+    fn install_new_tab(
+        &mut self,
+        session: session::Session,
+    ) {
+        let id = session.tab.id;
+        let latest = config();
+        grid::apply_tab_settings(&session.tab, settings::RuntimeSettings::from(&latest));
+        update_terminal_cell_dimensions(&session.tab, &self.font_system);
         self.tabs.push(session.tab);
         self.active_tab_id = id;
-        self.sync_input_state();
+        self.recalculate_grid_size();
 
         // The window thread installs the input endpoint and sets visibility
         // before the child can query its new terminal.
@@ -1188,6 +1301,15 @@ impl RenderHost {
 
         if cfg.gutter != self.config.gutter {
             self.config.gutter = cfg.gutter;
+            if !cfg.gutter {
+                let popup = self.input_state.lock().gutter_popup.take();
+                if let Some(popup) = popup
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.tab_id)
+                {
+                    tab.terminal.lock().clear_selection();
+                    crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+                }
+            }
             #[cfg(feature = "hardware-accelerated")]
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_gutter_enabled(cfg.gutter);
@@ -1931,17 +2053,25 @@ fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
     );
     crate::window_host::input::run_local_action(&mut window, Action::ToggleCommandEditor, id);
     let home = tempfile::tempdir().unwrap();
-    renderer.spawn_new_tab_in_dir(session::SessionLaunch {
-        environment: Some(
-            vec![
-                ("SHELL".into(), "/bin/bash".into()),
-                ("HOME".into(), home.path().as_os_str().to_owned()),
-                ("PATH".into(), "/usr/bin:/bin".into()),
-            ]
-            .into(),
-        ),
-        ..Default::default()
-    });
+    let pending = renderer
+        .start_tab_launch(session::SessionLaunch {
+            environment: Some(
+                vec![
+                    ("SHELL".into(), "/bin/bash".into()),
+                    ("HOME".into(), home.path().as_os_str().to_owned()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    let session = pending
+        .result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    renderer.install_new_tab(session);
     let endpoint = events
         .try_iter()
         .find_map(|event| match event {
@@ -2117,6 +2247,7 @@ fn check_last_tab_recording_close(child_exited: bool) {
                     ("SHELL".into(), shell.into_os_string()),
                     ("HOME".into(), dir.path().as_os_str().to_owned()),
                 ])),
+                umask: None,
                 window_sync_epoch: 0,
             },
             &config,

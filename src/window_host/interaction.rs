@@ -65,18 +65,27 @@ pub(crate) fn open_close_window_confirmation(
     host.modals.confirmation = Some(Confirmation::CloseWindow(tabs));
     update_history_confirmation_view(
         host,
-        Some(HistoryConfirmationView {
-            title: if count == 1 {
+        Some(HistoryConfirmationView::new(
+            if count == 1 {
                 "Close the new terminal session?".to_owned()
             } else {
                 format!("Close {count} terminal sessions?")
             },
-            message: "Enter closes this window and its sessions. Escape cancels.".to_owned(),
-        }),
+            "Enter closes this window and its sessions. Escape cancels.".to_owned(),
+        )),
     );
 }
 
 pub(crate) fn confirm_dialog(host: &mut WindowHost) {
+    let visible = {
+        let state = host.render.input_state.lock();
+        state.history_confirmation.as_ref().is_some_and(|view| {
+            view.was_presented_at(consent_geometry(&state, host.metrics.window_size))
+        })
+    };
+    if !visible {
+        return;
+    }
     let Some(confirmation) = host.modals.confirmation.take() else {
         return;
     };
@@ -92,6 +101,21 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
             submit_history_mutation(host, confirmation);
             show_pending_close_confirmation(host);
         }
+    }
+}
+
+pub(super) fn consent_geometry(
+    state: &super::InputState,
+    (width, height): (u32, u32),
+) -> renderer41::card::ConsentGeometry {
+    renderer41::card::ConsentGeometry {
+        cell: (state.cell_width as f32, state.cell_height as f32),
+        surface: (width as f32, height as f32),
+        tab_bar_h: if state.tab_count > 0 {
+            renderer41::layout::tab_bar_height(state.cell_height) as f32
+        } else {
+            0.0
+        },
     }
 }
 

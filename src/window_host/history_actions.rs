@@ -132,6 +132,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
                     ]
                     .into(),
                 ),
+                umask: None,
                 window_sync_epoch: 0,
             },
             &config,
@@ -600,10 +601,10 @@ pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::ClearAll));
     update_history_confirmation_view(
         host,
-        Some(HistoryConfirmationView {
-            title: "Clear all history?".to_owned(),
-            message: "Enter clears all persistent command history. Escape cancels.".to_owned(),
-        }),
+        Some(HistoryConfirmationView::new(
+            "Clear all history?".to_owned(),
+            "Enter clears all persistent command history. Escape cancels.".to_owned(),
+        )),
     );
 }
 
@@ -633,13 +634,13 @@ pub(crate) fn open_clear_directory_history_confirmation(
     };
     update_history_confirmation_view(
         host,
-        Some(HistoryConfirmationView {
-            title: "Clear directory history?".to_owned(),
-            message: format!(
+        Some(HistoryConfirmationView::new(
+            "Clear directory history?".to_owned(),
+            format!(
                 "Enter clears persistent history for {}. Escape cancels.",
-                directory
+                directory.escape_debug()
             ),
-        }),
+        )),
     );
 }
 
@@ -863,9 +864,9 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
     )));
     update_history_confirmation_view(
         host,
-        Some(HistoryConfirmationView {
-            title: format!("Delete {count} history entries?"),
-            message: "Enter deletes the matching entries. Escape cancels.".to_owned(),
-        }),
+        Some(HistoryConfirmationView::new(
+            format!("Delete {count} history entries?"),
+            "Enter deletes the matching entries. Escape cancels.".to_owned(),
+        )),
     );
 }

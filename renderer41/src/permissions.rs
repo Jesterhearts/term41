@@ -1,5 +1,10 @@
+use std::time::Duration;
+use std::time::Instant;
+
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::card::ConsentGeometry;
+use crate::card::ConsentPresentation;
 use crate::text::chrome_grapheme_width;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +17,51 @@ pub enum PermissionChoice {
 pub struct PermissionModal {
     pub feature: String,
     pub hovered: Option<PermissionChoice>,
+    // Each prompt owns its acknowledgement, including clones held by an
+    // in-flight renderer. A late frame cannot arm a replacement prompt.
+    presented: ConsentPresentation,
+}
+
+impl PermissionModal {
+    pub fn new(feature: String) -> Self {
+        Self {
+            feature,
+            hovered: None,
+            presented: ConsentPresentation::default(),
+        }
+    }
+
+    pub fn acknowledge_if_readable(
+        &self,
+        geometry: ConsentGeometry,
+        now: Instant,
+    ) {
+        let (cell_w, cell_h) = geometry.cell;
+        let (surface_w, surface_h) = geometry.surface;
+        let fits = permission_details_fit(
+            &self.feature,
+            cell_w,
+            cell_h,
+            surface_w,
+            surface_h,
+            geometry.tab_bar_h,
+        );
+        self.presented.acknowledge(geometry, fits, now);
+    }
+
+    pub fn approval_ready(
+        &self,
+        geometry: ConsentGeometry,
+        now: Instant,
+    ) -> bool {
+        self.presented
+            .visible_for(geometry, now)
+            .is_some_and(|shown| shown >= Duration::from_millis(300))
+    }
+
+    pub fn invalidate_presentation(&mut self) {
+        self.presented = ConsentPresentation::default();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,7 +197,7 @@ fn permission_text_height(
     (((surface_h - tab_bar_h) / cell_h) as usize).saturating_sub(4)
 }
 
-fn permission_lines(
+pub(crate) fn permission_lines(
     feature: &str,
     width: usize,
 ) -> Vec<String> {
@@ -185,6 +235,37 @@ fn point_in_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_requires_a_readable_frame_of_the_same_request() {
+        let first = PermissionModal::new("First request".into());
+        let next = PermissionModal::new("Next request".into());
+        let created = Instant::now();
+        let presented = created + Duration::from_secs(4);
+        let normal = ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (640.0, 320.0),
+            tab_bar_h: 24.0,
+        };
+        let short = ConsentGeometry {
+            surface: (640.0, 40.0),
+            ..normal
+        };
+        let wide = ConsentGeometry {
+            surface: (784.0, 320.0),
+            ..normal
+        };
+        assert!(!first.approval_ready(normal, presented));
+        first.acknowledge_if_readable(short, presented);
+        assert!(!first.approval_ready(short, presented + Duration::from_secs(1)));
+        first.clone().acknowledge_if_readable(normal, presented);
+        assert!(!first.approval_ready(normal, presented + Duration::from_millis(299)));
+        assert!(first.approval_ready(normal, presented + Duration::from_millis(300)));
+        assert!(!first.approval_ready(wide, presented + Duration::from_secs(1)));
+        assert!(!next.approval_ready(normal, presented + Duration::from_secs(1)));
+        first.acknowledge_if_readable(short, presented + Duration::from_secs(2));
+        assert!(!first.approval_ready(normal, presented + Duration::from_secs(3)));
+    }
 
     #[test]
     fn permission_buttons_are_centered_in_panel() {

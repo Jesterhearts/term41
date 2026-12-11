@@ -12,6 +12,7 @@ pub use command_completion::command_completion;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_row_at;
+pub use history_confirmation::history_confirmation_fits;
 pub use history_confirmation::history_confirmation_modal;
 pub use history_deletion::history_deletion;
 pub use history_deletion::history_deletion_visible_rows;
@@ -19,6 +20,7 @@ pub use image_tooltip::image_tooltip;
 use palette::Srgb;
 pub use permission_modal::permission_modal;
 pub use recording_popup::recording_popup;
+pub(crate) use recording_popup::recording_popup_fits;
 use smol_str::SmolStr;
 use terminal41::TermSnapshot;
 pub use toast::toast;
@@ -334,32 +336,21 @@ mod tests {
         let overlays = [
             toast(&crate::Toast { text: path.clone() }, &layout, &style, size),
             recording_popup(
-                &crate::RecordingPopup {
-                    lines: vec![path.clone()],
-                },
-                &layout,
-                &style,
-                size,
-            ),
-            history_confirmation_modal(
-                &crate::HistoryConfirmationModal {
-                    title: path.clone(),
-                    message: path,
-                },
+                &crate::RecordingPopup::new(vec![path.clone()]),
                 &layout,
                 &style,
                 size,
             ),
         ];
-        for overlay in overlays {
+        for (index, overlay) in overlays.into_iter().enumerate() {
             let label = &overlay.labels[0];
             assert!(
                 label.cells.iter().any(|cell| cell.is_empty()),
                 "wide cell continuation"
             );
             assert!(
-                label.cells.iter().any(|cell| cell == "\u{2026}"),
-                "visible truncation marker"
+                label.cells.iter().any(|cell| cell == "\u{2026}") == (index == 0),
+                "only the toast truncates the path"
             );
             for label in overlay.labels {
                 let right = label.x + label.cells.len() as f32 * layout.cell_w;

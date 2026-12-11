@@ -96,6 +96,7 @@ pub(crate) fn handle_cursor_moved(
     over_another_bar: bool,
 ) {
     host.mouse.pos = (x, y);
+    host.mouse.position_known = true;
     if let Some(owner) = super::modal_input_owner(host) {
         host.mouse.last_motion_position = None;
         update_resize_cursor(host);
@@ -233,7 +234,15 @@ pub(crate) fn handle_cursor_moved(
         let Some(tab) = host.input.active_tab else {
             return;
         };
-        send_reported_mouse_button(host, tab, button, MouseEventKind::Motion, pos, bypass_paste);
+        send_reported_mouse_button(
+            host,
+            tab,
+            button,
+            MouseEventKind::Motion,
+            pos,
+            bypass_paste,
+            None,
+        );
         return;
     }
 
@@ -366,6 +375,7 @@ pub(crate) fn permission_choice_at(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn permission_details_fit(host: &WindowHost) -> bool {
     let state = host.render.input_state.lock();
     let tab_bar_h = if state.tab_count > 0 {
@@ -397,6 +407,9 @@ pub(crate) fn handle_mouse_input(
     button: MouseButton,
     over_another_bar: bool,
 ) {
+    if pressed && !host.mouse.position_known {
+        return;
+    }
     if !pressed {
         host.mouse.mouse_buttons.set(button, false);
         if let Some(press) = host.mouse.reported_presses.remove(&button) {
@@ -416,6 +429,7 @@ pub(crate) fn handle_mouse_input(
                     MouseEventKind::Release,
                     position,
                     !press.deferred,
+                    Some(press.release),
                 );
             }
             return;
@@ -495,10 +509,13 @@ pub(crate) fn release_tab_mouse_buttons(
     tab: TabId,
 ) {
     for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
-        if let Some(&press) = host.mouse.reported_presses.get(&button)
-            && press.tab == tab
+        if host
+            .mouse
+            .reported_presses
+            .get(&button)
+            .is_some_and(|press| press.tab == tab)
         {
-            host.mouse.reported_presses.remove(&button);
+            let press = host.mouse.reported_presses.remove(&button).unwrap();
             host.mouse.mouse_buttons.set(button, false);
             if let Some(button) = terminal_mouse_button(button) {
                 send_reported_mouse_button(
@@ -508,6 +525,7 @@ pub(crate) fn release_tab_mouse_buttons(
                     MouseEventKind::Release,
                     press.position,
                     !press.deferred,
+                    Some(press.release),
                 );
             }
         }
@@ -521,9 +539,7 @@ fn handle_modal_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) {
-    if owner == ModalInput::Permission
-        && let Some(modal) = host.modals.permission_modal.as_mut()
-    {
+    if owner == ModalInput::Permission && host.modals.permission_modal.is_some() {
         if button == MouseButton::Left {
             let choice = permission_choice_at(
                 &host.render,
@@ -531,8 +547,13 @@ fn handle_modal_mouse_input(
                 host.mouse.pos.0,
                 host.mouse.pos.1,
             );
-            let ready =
-                super::permissions::permission_modal_ready(modal.shown_at, host.window.as_deref());
+            let ready = host
+                .window
+                .as_deref()
+                .is_some_and(winit::window::Window::has_focus)
+                && (choice != Some(PermissionChoice::Allow)
+                    || super::permissions::permission_approval_ready(host));
+            let modal = host.modals.permission_modal.as_mut().unwrap();
             if pressed {
                 modal.pressed = choice.filter(|_| ready);
             } else if let Some(choice) = modal
@@ -783,18 +804,20 @@ fn handle_popup_mouse_input(
         }
     }
 
-    if pressed
-        && button == MouseButton::Left
-        && host.render.input_state.lock().gutter_popup.is_some()
-    {
+    if pressed && host.render.input_state.lock().gutter_popup.is_some() {
         if let Some(item) = gutter_popup_item_at(
             &host.render,
             &host.metrics,
             host.mouse.pos.0,
             host.mouse.pos.1,
         ) {
-            execute_popup_action(host, item);
+            if button == MouseButton::Left {
+                execute_popup_action(host, item);
+            }
             return MouseHandling::Handled;
+        }
+        if button != MouseButton::Left {
+            return MouseHandling::Unhandled;
         }
         close_gutter_popup(&host.render, &mut host.input);
         if !is_in_gutter(&host.mouse, &host.render) {
@@ -930,18 +953,32 @@ fn report_mouse_press_to_app(
         && let Some(pos) = app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
         && let Some(tab) = host.input.active_tab
     {
-        let deferred = host
-            .input
-            .endpoints
-            .get(&tab)
-            .is_some_and(super::terminal_paste_pending);
-        if send_reported_mouse_button(host, tab, term_button, MouseEventKind::Press, pos, false) {
+        let Some(target) = host.input.endpoints.get_mut(&tab) else {
+            return MouseHandling::Handled;
+        };
+        let deferred = super::terminal_paste_pending(target);
+        // SGR reports can contain two ten-digit pixel coordinates. Reserve
+        // room for that encoding even if the application changes modes.
+        const MAX_MOUSE_REPORT_BYTES: usize = 28;
+        let Ok(release) = target.writer.reserve_write(MAX_MOUSE_REPORT_BYTES) else {
+            return MouseHandling::Handled;
+        };
+        if send_reported_mouse_button(
+            host,
+            tab,
+            term_button,
+            MouseEventKind::Press,
+            pos,
+            false,
+            None,
+        ) {
             host.mouse.reported_presses.insert(
                 button,
                 super::ReportedMousePress {
                     tab,
                     position: pos,
                     deferred,
+                    release,
                 },
             );
         }
@@ -957,6 +994,7 @@ fn send_reported_mouse_button(
     kind: MouseEventKind,
     pos: MouseReportPosition,
     bypass_paste: bool,
+    reservation: Option<pty_pipe41::WriteReservation>,
 ) -> bool {
     let mods = mouse_modifiers(&host.keyboard);
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
@@ -971,7 +1009,23 @@ fn send_reported_mouse_button(
         pixel_y: pos.pixel_y,
         mods,
     });
-    let sent = if bypass_paste {
+    let sent = if let Some(reservation) = reservation {
+        let mut terminal = target.terminal.lock();
+        let bytes = apply_host_input(&mut terminal, input).host_bytes;
+        if bytes.is_empty() {
+            false
+        } else if target
+            .writer
+            .write_reserved(reservation, &bytes, bypass_paste)
+            .is_ok()
+        {
+            reset_viewport_and_invalidate(&mut terminal);
+            crate::unpark_thread_if_started(&target.terminal_thread);
+            true
+        } else {
+            false
+        }
+    } else if bypass_paste {
         let mut terminal = target.terminal.lock();
         let bytes = apply_host_input(&mut terminal, input).host_bytes;
         let sent = target.writer.write_reply(&bytes).is_ok();
@@ -1000,29 +1054,40 @@ fn handle_terminal_mouse_input(
     let (col, viewport_row) = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
     match (button, pressed) {
         (MouseButton::Left, true) => {
-            if host.keyboard.modifiers.control_key()
-                && let Some(tab_id) = host.input.active_tab
-                && let Some(target) = host.input.endpoints.get(&tab_id)
+            let Some(tab_id) = host.input.active_tab else {
+                return;
+            };
+            let Some(target) = host.input.endpoints.get(&tab_id) else {
+                return;
+            };
+            let mut terminal = target.terminal.lock();
+            if let Some(window) = &host.window
+                && !target
+                    .route
+                    .presented
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|scene| terminal.matches_render_snapshot(&scene.snapshot))
             {
-                let url = {
-                    let terminal = target.terminal.lock();
-                    let link = if let Some(prompt) =
-                        sticky_prompt_at_pointer(target, &terminal, viewport_row)
-                    {
-                        view::hyperlink_in_row(prompt.row, &terminal.hyperlinks, col)
-                    } else {
-                        view::rendered_hyperlink_at(
-                            terminal.active(),
-                            terminal.viewport(),
-                            &terminal.hyperlinks,
-                            terminal.on_alt_screen(),
-                            viewport_row,
-                            col,
-                        )
-                    };
-                    link.map(str::to_owned)
+                window.request_redraw();
+                return;
+            }
+            let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
+            if host.keyboard.modifiers.control_key() {
+                let link = if let Some(prompt) = &prompt {
+                    view::hyperlink_in_row(prompt.row, &terminal.hyperlinks, col)
+                } else {
+                    view::rendered_hyperlink_at(
+                        terminal.active(),
+                        terminal.viewport(),
+                        &terminal.hyperlinks,
+                        terminal.on_alt_screen(),
+                        viewport_row,
+                        col,
+                    )
                 };
-                if let Some(url) = url {
+                if let Some(url) = link.map(str::to_owned) {
+                    drop(terminal);
                     if url.split_once("://").is_some_and(|(scheme, rest)| {
                         !rest.is_empty()
                             && (scheme.eq_ignore_ascii_case("https")
@@ -1033,35 +1098,23 @@ fn handle_terminal_mouse_input(
                     return;
                 }
             }
-            if host.keyboard.modifiers.shift_key() {
-                let extended = if let Some(target) = active_input_target(&mut host.input) {
-                    let mut terminal = target.terminal.lock();
-                    if let Some(new_selection) =
-                        extend_mouse_selection(target, &terminal, (col, viewport_row))
-                    {
-                        terminal.set_selection(Some(new_selection));
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if extended {
-                    if let Some(tab_id) = host.input.active_tab {
-                        clear_command_editor_selection_for_tab(host, tab_id);
-                    }
-                    host.mouse.left_drag_active = true;
-                    host.mouse.selection_drag_moved = true;
-                    refresh_selection_autoscroll_direction(host);
-                    notify_interaction_changed(
-                        &host.input,
-                        &mut host.render,
-                        &host.startup,
-                        host.window.as_ref(),
-                    );
-                    return;
-                }
+            if host.keyboard.modifiers.shift_key()
+                && let Some(selection) =
+                    extend_mouse_selection(target, &terminal, (col, viewport_row), true)
+            {
+                terminal.set_selection(Some(selection));
+                drop(terminal);
+                clear_command_editor_selection_for_tab(host, tab_id);
+                host.mouse.left_drag_active = true;
+                host.mouse.selection_drag_moved = true;
+                refresh_selection_autoscroll_direction(host);
+                notify_interaction_changed(
+                    &host.input,
+                    &mut host.render,
+                    &host.startup,
+                    host.window.as_ref(),
+                );
+                return;
             }
             host.mouse.click_count = next_click_count(&host.mouse, (col, viewport_row));
             host.mouse.last_click_cell = Some((col, viewport_row));
@@ -1071,27 +1124,21 @@ fn handle_terminal_mouse_input(
                 3 => SelectionMode::Line,
                 _ => SelectionMode::Char,
             };
-            if let Some(target) = active_input_target(&mut host.input) {
-                let mut terminal = target.terminal.lock();
-                let selection = if let Some(prompt) =
-                    sticky_prompt_at_pointer(target, &terminal, viewport_row)
-                {
-                    start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
-                } else {
-                    start_rendered_selection(
-                        terminal.active(),
-                        terminal.viewport(),
-                        terminal.on_alt_screen(),
-                        col,
-                        viewport_row,
-                        mode,
-                    )
-                };
-                terminal.set_selection(selection);
-            }
-            if let Some(tab_id) = host.input.active_tab {
-                clear_command_editor_selection_for_tab(host, tab_id);
-            }
+            let selection = if let Some(prompt) = prompt {
+                start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
+            } else {
+                start_rendered_selection(
+                    terminal.active(),
+                    terminal.viewport(),
+                    terminal.on_alt_screen(),
+                    col,
+                    viewport_row,
+                    mode,
+                )
+            };
+            terminal.set_selection(selection);
+            drop(terminal);
+            clear_command_editor_selection_for_tab(host, tab_id);
             host.mouse.left_drag_active = true;
             host.mouse.selection_drag_moved = false;
             refresh_selection_autoscroll_direction(host);
@@ -1170,8 +1217,16 @@ pub(crate) fn extend_mouse_selection(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
     (col, row): (u32, u32),
+    restart_at_start: bool,
 ) -> Option<terminal41::selection::Selection> {
     let selection = terminal.selection()?;
+    let restarted;
+    let selection = if restart_at_start {
+        restarted = selection.restart_at_ordered_start();
+        &restarted
+    } else {
+        selection
+    };
     if let Some(prompt) = sticky_prompt_at_pointer(target, terminal, row) {
         extend_document_selection(selection, terminal.active(), prompt.rendered_row, col)
     } else {
@@ -2032,6 +2087,9 @@ pub(crate) fn gutter_popup_item_at(
     y: f64,
 ) -> Option<usize> {
     let state = render.input_state.lock();
+    if state.gutter_width == 0 {
+        return None;
+    }
     popup_item_at(
         state.gutter_popup.as_ref(),
         x,

@@ -11,10 +11,10 @@ use crate::permissions::visible_permission_lines;
 pub fn permission_modal(
     modal: &PermissionModal,
     layout: &FrameLayout,
-    style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
 ) -> Overlay {
     let mut overlay = Overlay::default();
+    let style = &CardStyle::consent(layout.cell_h);
     let panel = permission_panel_rect(
         &modal.feature,
         layout.cell_w,

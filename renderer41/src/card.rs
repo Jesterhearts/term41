@@ -1,9 +1,52 @@
 //! Theme and pixel geometry for floating UI surfaces.
 
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+
 use config41::ColorPalette;
 use palette::Srgb;
 
 use crate::text::blend;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct ConsentGeometry {
+    pub cell: (f32, f32),
+    pub surface: (f32, f32),
+    pub tab_bar_h: f32,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ConsentPresentation(Arc<Mutex<Option<(ConsentGeometry, Instant)>>>);
+
+impl ConsentPresentation {
+    pub(crate) fn acknowledge(
+        &self,
+        geometry: ConsentGeometry,
+        fully_visible: bool,
+        now: Instant,
+    ) {
+        let mut presented = self.0.lock().unwrap();
+        if !fully_visible {
+            *presented = None;
+        } else if presented.is_none_or(|(previous, _)| previous != geometry) {
+            *presented = Some((geometry, now));
+        }
+    }
+
+    pub(crate) fn visible_for(
+        &self,
+        geometry: ConsentGeometry,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.0
+            .lock()
+            .unwrap()
+            .filter(|(previous, _)| *previous == geometry)
+            .map(|(_, first)| now.saturating_duration_since(first))
+    }
+}
 
 pub struct CardStyle {
     pub surface: Srgb<u8>,
@@ -16,6 +59,18 @@ pub struct CardStyle {
 }
 
 impl CardStyle {
+    pub fn consent(cell_h: f32) -> Self {
+        Self {
+            surface: Srgb::new(24, 29, 38),
+            border: Srgb::new(114, 130, 155),
+            text: Srgb::new(250, 251, 255),
+            muted: Srgb::new(206, 215, 229),
+            control: Srgb::new(43, 55, 72),
+            highlight: Srgb::new(58, 77, 106),
+            radius: (cell_h * 0.28).round().clamp(3.0, 10.0),
+        }
+    }
+
     pub fn new(
         palette: &ColorPalette,
         cell_h: f32,
