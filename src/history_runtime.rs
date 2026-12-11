@@ -337,8 +337,11 @@ mod tests {
             ));
         }
         failure.recv_timeout(Duration::from_secs(5)).unwrap();
+        // This test checks reopen and write order. Allow time for SQLite to
+        // create the database on a busy filesystem; the grace period has a
+        // separate test.
         shutdown_deadline
-            .set(Instant::now() + HISTORY_SHUTDOWN_GRACE)
+            .set(Instant::now() + Duration::from_secs(30))
             .unwrap();
         resume.send(()).unwrap();
         drop(writer);
