@@ -4,10 +4,13 @@ use std::sync::Arc;
 use super::Selection;
 use super::SelectionMode;
 use super::SelectionPoint;
-use super::endpoints::{extend_to_hit, start_at_hit};
+use super::endpoints::extend_to_hit;
+use super::endpoints::start_at_hit;
 use super::text::append_selected_row;
+use crate::Row;
+use crate::RowSnapshot;
+use crate::TermSnapshot;
 use crate::screen::row::CellSpace;
-use crate::{Row, RowSnapshot, TermSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedRow {
