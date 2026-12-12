@@ -95,7 +95,7 @@ pub struct ConfigChange {
 
 struct InstalledConfig {
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", test)),
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
         allow(dead_code)
     )]
     deferred: Vec<&'static str>,
@@ -854,7 +854,7 @@ impl ReloadStatus {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn deferred_settings_warning(
         &self,
         path: &Path,
@@ -869,6 +869,12 @@ impl ReloadStatus {
             #[cfg(target_os = "macos")]
             Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
                 "the macOS file watcher cannot distinguish a completed save from an ongoing write. \
+                 Restart term41 after the save finishes to apply these settings."
+                    .into()
+            }
+            #[cfg(target_os = "windows")]
+            Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
+                "the Windows file watcher cannot distinguish a completed save from an ongoing write. \
                  Restart term41 after the save finishes to apply these settings."
                     .into()
             }
@@ -1066,7 +1072,11 @@ fn watch_config_events(
                         catalogs.update_editor(&mut replacement.config.command_editor);
                         let installed = install_config(current, replacement, status.confidence());
                         change = installed.change;
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        ))]
                         if let Some(warning) =
                             status.deferred_settings_warning(config_path, &installed.deferred)
                         {
@@ -1746,6 +1756,101 @@ mod tests {
         assert_eq!(trim("5"), None);
         assert_eq!(trim("10"), None);
         assert_eq!(limit(), 10);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_in_place_save_reports_only_deferred_history_reductions() {
+        use notify::event::CreateKind;
+        use notify::event::DataChange;
+        use notify::event::ModifyKind;
+        use notify::event::RenameMode;
+
+        let path = Path::new(r"C:\Users\term41\AppData\Roaming\term41\config.toml");
+        let previous = Config::default();
+        let previous_limit = previous.command_editor.max_persistent_history_per_dir;
+        for kind in [
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ] {
+            assert!(write_complete(kind, false));
+            assert!(!confirmed_save(kind));
+            let status = ReloadStatus::Confidence(save_confidence(kind));
+            assert_eq!(status.confidence(), ConfigReload::Debounced);
+            for value in ["5", "0", "'5'", "-1", "[5]", "true", "2.5", "500"] {
+                let current = Mutex::new(Some(previous.clone()));
+                let text = format!(
+                    "opacity = 0.7\n[command_editor]\nmax_persistent_history_per_dir = {value}"
+                );
+                let parsed = parse_loaded_config(path, &text).unwrap();
+                let installed = install_config(&current, parsed, status.confidence());
+                assert_eq!(installed.change.persistent_history_trim, None);
+                let warning = status.deferred_settings_warning(path, &installed.deferred);
+                let config = current.lock().clone().unwrap();
+                assert_eq!(config.opacity, 0.7);
+                assert_eq!(config.reload, ConfigReload::Debounced);
+                if matches!(value, "5" | "0") {
+                    assert_eq!(
+                        config.command_editor.max_persistent_history_per_dir,
+                        previous_limit
+                    );
+                    assert_eq!(
+                        installed.deferred,
+                        ["command_editor.max_persistent_history_per_dir"]
+                    );
+                    let warning = warning.unwrap();
+                    assert!(warning.contains("command_editor.max_persistent_history_per_dir"));
+                    assert!(warning.contains(&path.display().to_string()));
+                    assert!(warning.contains("Windows file watcher"));
+                    assert!(warning.contains("Restart term41 after the save finishes"));
+                    assert!(!warning.contains("Linux"));
+                    assert!(!warning.contains("macOS"));
+                } else {
+                    assert!(installed.deferred.is_empty());
+                    assert!(warning.is_none());
+                    let expected = if value == "500" { 500 } else { previous_limit };
+                    assert_eq!(
+                        config.command_editor.max_persistent_history_per_dir,
+                        expected
+                    );
+                }
+            }
+            assert!(status.deferred_settings_warning(path, &[]).is_none());
+        }
+
+        let current = Mutex::new(Some(previous));
+        for value in ["", "[command_editor]\nenabled = true"] {
+            let parsed = parse_loaded_config(path, value).unwrap();
+            let installed = install_config(&current, parsed, ConfigReload::Debounced);
+            assert!(installed.deferred.is_empty());
+            assert_eq!(installed.change.persistent_history_trim, None);
+        }
+        let unconfirmed = ReloadStatus::Confidence(ConfigReload::Unconfirmed);
+        assert!(
+            unconfirmed
+                .deferred_settings_warning(path, &["command_editor.max_persistent_history_per_dir"])
+                .unwrap()
+                .contains("Restart term41 after the save finishes")
+        );
+        for mode in [RenameMode::To, RenameMode::Both] {
+            let kind = EventKind::Modify(ModifyKind::Name(mode));
+            assert!(confirmed_save(kind));
+            assert_eq!(save_confidence(kind), ConfigReload::Confirmed);
+        }
+        let status = ReloadStatus::Confidence(ConfigReload::Confirmed);
+        assert!(
+            status
+                .deferred_settings_warning(path, &["command_editor.max_persistent_history_per_dir"])
+                .is_none()
+        );
+        let parsed =
+            parse_loaded_config(path, "[command_editor]\nmax_persistent_history_per_dir = 5")
+                .unwrap();
+        let installed = install_config(&current, parsed, status.confidence());
+        assert_eq!(installed.change.persistent_history_trim, Some(5));
+        assert!(installed.deferred.is_empty());
     }
 
     #[cfg(target_os = "macos")]
