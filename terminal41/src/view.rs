@@ -178,20 +178,35 @@ impl crate::Terminal {
         }
     }
 
+    pub(crate) fn invalidate_scrolled_selection(&mut self) {
+        let rows = &self.active.grid.scrolled_rows;
+        if rows.is_empty() {
+            return;
+        }
+        let intersects = self.selection.as_ref().is_some_and(|selection| {
+            let offset = if selection.rendered {
+                screen::active_block_document_base(&self.active)
+                    - self.active.grid.total_popped as u64
+            } else {
+                0
+            };
+            let (start, end) = selection.ordered();
+            rows.iter().any(|rows| {
+                let first = offset + rows.start as u64;
+                let end_exclusive = offset + rows.end as u64;
+                (first <= end.row && start.row < end_exclusive)
+                    || (first..end_exclusive).contains(&selection.origin.row)
+            })
+        });
+        self.active.grid.scrolled_rows.clear();
+        if intersects {
+            self.clear_selection();
+        }
+    }
+
     pub(crate) fn validate_retained_selection(&mut self) {
-        let shifted = self.active.grid.first_shifted_row.take();
+        self.invalidate_scrolled_selection();
         if self.selection.as_ref().is_some_and(|selection| {
-            if let Some(shifted) = shifted {
-                let row = if selection.rendered {
-                    screen::active_block_document_base(&self.active)
-                        .saturating_add(shifted.saturating_sub(self.active.grid.total_popped) as u64)
-                } else {
-                    shifted as u64
-                };
-                if selection.ordered().1.row >= row {
-                    return true;
-                }
-            }
             [selection.anchor, selection.head, selection.origin]
                 .iter()
                 .any(|point| {

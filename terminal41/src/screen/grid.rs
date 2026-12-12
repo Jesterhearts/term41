@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use palette::Srgb;
 
@@ -92,7 +93,7 @@ pub struct Grid {
     /// A write can touch sized text outside the cursor row.
     pub(crate) sized_text_changed: bool,
     pub(crate) combined_predecessor_row: Option<usize>,
-    pub(crate) first_shifted_row: Option<usize>,
+    pub(crate) scrolled_rows: Vec<Range<usize>>,
     /// Default foreground color for new / cleared cells (from palette).
     pub default_fg: Srgb<u8>,
     pub(crate) default_fg_source: ColorSource,
@@ -102,6 +103,25 @@ pub struct Grid {
 }
 
 impl Grid {
+    fn record_scrolled_rows(
+        &mut self,
+        rows: Range<usize>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let rows = self.total_popped + rows.start..self.total_popped + rows.end;
+        if let Some(last) = self.scrolled_rows.last_mut()
+            && last.start <= rows.end
+            && rows.start <= last.end
+        {
+            last.start = last.start.min(rows.start);
+            last.end = last.end.max(rows.end);
+        } else {
+            self.scrolled_rows.push(rows);
+        }
+    }
+
     /// Back the viewport's implicit blank rows and return its starting index.
     pub(crate) fn ensure_viewport_rows(
         &mut self,
@@ -276,7 +296,7 @@ mod tests {
             total_popped: 0,
             sized_text_changed: false,
             combined_predecessor_row: None,
-            first_shifted_row: None,
+            scrolled_rows: Vec::new(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -677,7 +697,7 @@ mod tests {
             total_popped: 0,
             sized_text_changed: false,
             combined_predecessor_row: None,
-            first_shifted_row: None,
+            scrolled_rows: Vec::new(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1023,7 +1043,7 @@ mod tests {
             total_popped: 0,
             sized_text_changed: false,
             combined_predecessor_row: None,
-            first_shifted_row: None,
+            scrolled_rows: Vec::new(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1094,7 +1114,7 @@ mod tests {
             total_popped: 0,
             sized_text_changed: false,
             combined_predecessor_row: None,
-            first_shifted_row: None,
+            scrolled_rows: Vec::new(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1123,7 +1143,7 @@ mod tests {
             total_popped: 0,
             sized_text_changed: false,
             combined_predecessor_row: None,
-            first_shifted_row: None,
+            scrolled_rows: Vec::new(),
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
