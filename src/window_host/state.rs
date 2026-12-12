@@ -580,6 +580,21 @@ pub(crate) struct CommandRuntime {
     pub(crate) recent_history_retry: Option<(PathBuf, usize, Instant)>,
 }
 
+impl CommandRuntime {
+    pub(crate) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
+        Self {
+            path_completions: Default::default(),
+            catalog: CommandCatalog::default(),
+            catalog_updated: None,
+            catalog_loading: false,
+            history_writer,
+            recent_history: None,
+            recent_history_loading: false,
+            recent_history_retry: None,
+        }
+    }
+}
+
 pub(crate) struct RecentHistory {
     pub(crate) cwd: PathBuf,
     pub(crate) limit: usize,
@@ -715,6 +730,7 @@ pub(crate) struct WindowMetrics {
     pub(crate) new_tab_text: SmolStr,
 }
 
+#[derive(Default)]
 pub(crate) struct ModalRuntime {
     pub(crate) history_lookup_generation: u64,
     pub(crate) history_deletion_opening: bool,

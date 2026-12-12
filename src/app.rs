@@ -35,7 +35,6 @@ use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 use winit::window::WindowId;
 
-use crate::command_catalog::CommandCatalog;
 use crate::history_runtime;
 use crate::history_runtime::HistoryWriter;
 use crate::instance::Launch;
@@ -1143,16 +1142,7 @@ impl AppHost {
                 launch_environment: environment.clone(),
                 launch_umask: umask,
             },
-            command: CommandRuntime {
-                path_completions: Default::default(),
-                catalog: CommandCatalog::default(),
-                catalog_updated: None,
-                catalog_loading: false,
-                history_writer: self.history_writer.clone(),
-                recent_history: None,
-                recent_history_loading: false,
-                recent_history_retry: None,
-            },
+            command: CommandRuntime::new(self.history_writer.clone()),
             render: RenderRuntime {
                 input_state: input_state.clone(),
                 event_tx,
@@ -1172,20 +1162,7 @@ impl AppHost {
                 initial_size,
                 new_tab_text: config.new_tab_text.clone(),
             },
-            modals: ModalRuntime {
-                history_lookup_generation: 0,
-                history_deletion_opening: false,
-                recording_popup: None,
-                permission_modal: None,
-                pending_download: None,
-                confirmation: None,
-                pending_close_confirmation: None,
-                recording_close_tabs: None,
-                #[cfg(any(target_os = "macos", test))]
-                quit_recording_review: false,
-                queued_permission_requests: VecDeque::new(),
-                toast_deadline: None,
-            },
+            modals: ModalRuntime::default(),
         };
         if let Some(start_terminal) = start_terminal {
             start_terminal().map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;

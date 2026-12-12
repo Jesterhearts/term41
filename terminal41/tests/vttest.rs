@@ -303,23 +303,21 @@ fn default_tab_stops_every_8_columns() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scs_g0_drawing_translates_box_chars() {
+fn scs_g0_switches_between_drawing_and_ascii_across_input_chunks() {
     let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b(0"); // G0 = DEC drawing
-    t.process(b"\x1b[Hlqqk"); // ┌──┐
-    assert_eq!(t.cell_char(0, 0), '\u{250C}'); // ┌
-    assert_eq!(t.cell_char(0, 1), '\u{2500}'); // ─
-    assert_eq!(t.cell_char(0, 2), '\u{2500}'); // ─
-    assert_eq!(t.cell_char(0, 3), '\u{2510}'); // ┐
-}
 
-#[test]
-fn scs_g0_ascii_restores_normal() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b(0"); // drawing
-    t.process(b"\x1b(B"); // back to ASCII
-    t.process(b"\x1b[Hq"); // should be literal 'q'
-    assert_eq!(t.cell_char(0, 0), 'q');
+    t.process(b"\x1b(");
+    t.process(b"0");
+    t.process(b"lqqk");
+    assert_eq!(t.row_text(0).trim_end(), "\u{250C}\u{2500}\u{2500}\u{2510}");
+
+    t.process(b"\x1b(");
+    t.process(b"B");
+    t.process(b"lqqk");
+    assert_eq!(
+        t.row_text(0).trim_end(),
+        "\u{250C}\u{2500}\u{2500}\u{2510}lqqk"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -327,19 +325,21 @@ fn scs_g0_ascii_restores_normal() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn da1_responds() {
+fn fragmented_da1_request_replies_after_final_byte() {
     let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[c");
-    let out = t.take_pending_output();
-    assert!(out.starts_with(b"\x1b[?63;"));
+    t.process(b"\x1b[");
+    assert!(t.take_pending_output().is_empty());
+    t.process(b"c");
+    assert_eq!(t.take_pending_output(), b"\x1b[?63;4;7;21;22;28c");
 }
 
 #[test]
-fn da2_responds() {
+fn fragmented_da2_request_replies_after_final_byte() {
     let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[>c");
-    let out = t.take_pending_output();
-    assert!(out.starts_with(b"\x1b[>41;"));
+    t.process(b"\x1b[>");
+    assert!(t.take_pending_output().is_empty());
+    t.process(b"c");
+    assert_eq!(t.take_pending_output(), b"\x1b[>41;0;0c");
 }
 
 #[test]

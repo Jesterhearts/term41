@@ -59,16 +59,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             launch_environment: None,
             launch_umask: None,
         },
-        command: CommandRuntime {
-            path_completions: Default::default(),
-            catalog: Default::default(),
-            catalog_updated: None,
-            catalog_loading: false,
-            history_writer: Default::default(),
-            recent_history: None,
-            recent_history_loading: false,
-            recent_history_retry: None,
-        },
+        command: CommandRuntime::new(Default::default()),
         render: RenderRuntime {
             input_state: Default::default(),
             event_tx: mpsc::channel().0,
@@ -87,19 +78,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             initial_size: None,
             new_tab_text: Default::default(),
         },
-        modals: ModalRuntime {
-            history_lookup_generation: 0,
-            history_deletion_opening: false,
-            recording_popup: None,
-            permission_modal: None,
-            pending_download: None,
-            confirmation: None,
-            pending_close_confirmation: None,
-            recording_close_tabs: None,
-            quit_recording_review: false,
-            queued_permission_requests: Default::default(),
-            toast_deadline: None,
-        },
+        modals: ModalRuntime::default(),
     };
     (host, app_rx)
 }
