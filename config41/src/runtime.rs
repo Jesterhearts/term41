@@ -2450,7 +2450,8 @@ mod tests {
             let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
             std::fs::write(
                 &path,
-                "opacity = 0.5\nscrollback_lines = 1000\n[command_editor]\nmax_persistent_history_per_dir = 20",
+                "opacity = 0.5\nscrollback_lines = \
+                 1000\n[command_editor]\nmax_persistent_history_per_dir = 20",
             )
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
