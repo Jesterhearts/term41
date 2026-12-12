@@ -597,24 +597,33 @@ mod tests {
         let path = dir.path().join("history.sqlite3");
         let external_store = history41::open_recovering(&path).unwrap();
         let (notify, changes) = mpsc::channel();
-        let mut writer = spawn_history_writer(path, move || {
+        let writer = spawn_history_writer(path, move || {
             let _ = notify.send(());
         })
         .unwrap();
-        writer.enqueue(store_request(
-            "cargo check".into(),
-            dir.path().into(),
-            &CommandEditorConfig::default(),
-        ));
+
+        // The worker records the database version before it runs its first job.
         let (ready, ready_rx) = mpsc::channel();
         assert!(writer.submit(move |store| {
-            ready
-                .send(history41::all_commands(store.unwrap()).unwrap().len())
-                .unwrap();
+            let _ = ready.send(store.map(|_| ()).map_err(ToString::to_string));
         }));
-        assert_eq!(ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-        history41::clear_all(&external_store).unwrap();
-        changes.recv_timeout(Duration::from_secs(5)).unwrap();
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("history worker did not report readiness")
+            .expect("history worker could not open the database");
+
+        history41::store_command(
+            &external_store,
+            store_request(
+                "cargo check".into(),
+                dir.path().into(),
+                &CommandEditorConfig::default(),
+            ),
+        )
+        .unwrap();
+        changes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle history worker did not report the external write");
     }
 
     #[test]
