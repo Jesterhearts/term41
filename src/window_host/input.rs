@@ -2003,7 +2003,6 @@ pub(crate) fn handle_key_release(
         host.keyboard.lock_keys,
         c1_mode,
     );
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
     if let Err(error) = target
         .writer
         .write_reserved(reservation, &bytes, !forwarded.deferred)
@@ -3499,6 +3498,70 @@ mod tests {
         assert_eq!(
             read_pty_until(&mut reader, b"|", timeout),
             b"\x1b[127;5:1u\x1b[127;1:3u\x7f|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owed_kitty_release_preserves_local_scrollback() {
+        use config41::keybindings::Keybindings;
+
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        host.render.input_state.lock().keybindings = Keybindings::defaults();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        for _ in 0..50 {
+            term.process(b"line\r\n");
+        }
+        term.process(b"\x1b[>11u");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let press = |host: &mut WindowHost, key: Key, physical| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                false,
+                key,
+                None,
+            );
+        };
+        let held = PhysicalKey::Code(KeyCode::KeyA);
+        press(&mut host, Key::Character("a".into()), held);
+        handle_modifiers_changed(&mut host, ModifiersState::SHIFT);
+        let page_up = PhysicalKey::Code(KeyCode::PageUp);
+        press(&mut host, Key::Named(NamedKey::PageUp), page_up);
+        handle_key_release(&mut host, page_up);
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        let viewport_offset = |host: &WindowHost| {
+            view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+        };
+        assert_eq!(viewport_offset(&host), 24);
+
+        handle_key_release(&mut host, held);
+        assert_eq!(viewport_offset(&host), 24);
+        assert!(!host.keyboard.forwarded_keys.contains_key(&held));
+        assert!(!host.keyboard.local_keys.contains_key(&held));
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[97;1:1u\x1b[97;1:3u|"
         );
     }
 
