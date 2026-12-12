@@ -6,19 +6,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr::null_mut;
 
 use windows_sys::Win32::Globalization::CSTR_EQUAL;
 use windows_sys::Win32::Globalization::CSTR_GREATER_THAN;
 use windows_sys::Win32::Globalization::CSTR_LESS_THAN;
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
-use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use winreg::RegKey;
-use winreg::enums::HKEY_CURRENT_USER;
-use winreg::enums::HKEY_LOCAL_MACHINE;
-use winreg::enums::REG_EXPAND_SZ;
-use winreg::enums::REG_SZ;
 
 use crate::LaunchCommand;
 
@@ -55,41 +48,8 @@ impl Command {
             for (key, value) in std::env::vars_os() {
                 command.env(key, value);
             }
-            command.registry_environment();
         }
         command
-    }
-
-    fn registry_environment(&mut self) {
-        for (hive, path) in [
-            (
-                HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
-            (HKEY_CURRENT_USER, "Environment"),
-        ] {
-            let Ok(key) = RegKey::predef(hive).open_subkey(path) else {
-                continue;
-            };
-            for (name, value) in key.enum_values_os_string().flatten() {
-                if hive == HKEY_LOCAL_MACHINE && name.eq_ignore_ascii_case("USERNAME") {
-                    continue;
-                }
-                let Ok(mut value) = registry_string(&value) else {
-                    continue;
-                };
-                if hive == HKEY_CURRENT_USER
-                    && name.eq_ignore_ascii_case("PATH")
-                    && let Some(base) = self.get_env("PATH")
-                {
-                    let mut joined = base.to_owned();
-                    joined.push(";");
-                    joined.push(value);
-                    value = joined;
-                }
-                self.env(name, value);
-            }
-        }
     }
 
     pub(crate) fn env(
@@ -201,6 +161,7 @@ impl Command {
         self.get_env("PATH")
             .into_iter()
             .flat_map(std::env::split_paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
             .find_map(|dir| {
                 let path = cwd.join(dir).join(executable);
                 path.is_absolute().then(|| self.candidate(&path)).flatten()
@@ -329,37 +290,6 @@ fn compare_env(
     }
 }
 
-fn registry_string(value: &winreg::RegValue<'_>) -> io::Result<OsString> {
-    if !matches!(value.vtype, REG_SZ | REG_EXPAND_SZ) {
-        return Err(invalid("not a registry string"));
-    }
-    let mut wide: Vec<_> = value
-        .bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(u16::from_le_bytes)
-        .take_while(|&unit| unit != 0)
-        .collect();
-    if value.vtype == REG_SZ {
-        return Ok(OsString::from_wide(&wide));
-    }
-    wide.push(0);
-    let mut cap = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), null_mut(), 0) };
-    loop {
-        if cap == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buffer = vec![0; cap as usize];
-        let used = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buffer.as_mut_ptr(), cap) };
-        if used != 0 && used <= cap {
-            return Ok(OsString::from_wide(&buffer[..used as usize - 1]));
-        }
-        cap = used;
-    }
-}
-
 fn system_cmd() -> io::Result<PathBuf> {
     let mut buffer = vec![0; 260];
     loop {
@@ -463,6 +393,48 @@ mod tests {
             error
                 .to_string()
                 .contains("Cannot launch Windows batch file")
+        );
+    }
+
+    #[test]
+    fn empty_path_entries_do_not_search_the_launch_directory() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("tool.exe"), b"").unwrap();
+        let environment = [("PATH".into(), ";missing;;".into())];
+        let launch = Command::new(
+            LaunchCommand::Argv(vec!["tool".into()]),
+            Some(&environment),
+            Some(cwd.path()),
+        );
+        assert_eq!(
+            launch.resolve(OsStr::new("tool")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(launch.resolve(OsStr::new(r".\tool")).unwrap().is_file());
+    }
+
+    #[test]
+    fn inherited_environment_keeps_process_local_path() {
+        const MARKER: &str = "TERM41_WINDOWS_TEST_LOCAL_PATH";
+        const PATH: &str = r"C:\term41-process-local-path-override";
+        if std::env::var_os(MARKER).is_some() {
+            let launch = Command::new(LaunchCommand::Argv(Vec::new()), None, None);
+            assert_eq!(launch.get_env("Path"), Some(OsStr::new(PATH)));
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows::launch::tests::inherited_environment_keeps_process_local_path",
+            ])
+            .env(MARKER, "1")
+            .env("PATH", PATH)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
         );
     }
 

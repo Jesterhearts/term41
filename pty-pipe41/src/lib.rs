@@ -134,6 +134,13 @@ pub fn child_cleanup_pending() -> bool {
 
 struct ChildWatcherLifetime;
 
+impl ChildWatcherLifetime {
+    fn new() -> Self {
+        LIVE_CHILD_WATCHERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
 impl Drop for ChildWatcherLifetime {
     fn drop(&mut self) {
         LIVE_CHILD_WATCHERS.fetch_sub(1, Ordering::AcqRel);
@@ -393,6 +400,10 @@ impl PtyReader {
 
 impl Drop for PtyReader {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(disable_input) = self.disable_input.take() {
+            disable_input();
+        }
         // This wakes a full-buffer wait. Also release any blocked native
         // read, even if other session handles still own the PTY.
         self.stop_pump.store(true, Ordering::Release);
@@ -936,21 +947,30 @@ impl Pty {
         let pump = thread::Builder::new()
             .name("pty-reader".into())
             .spawn(move || {
+                let mut reader = reader;
                 pump_reader(
                     start_time,
-                    reader,
+                    &mut reader,
                     data_thread.clone(),
                     pump_pending_read,
                     pump_stop,
                     &pump_output,
                     disable_pump_input,
                 );
+                if let Some(consumer) = data_thread.get() {
+                    consumer.unpark();
+                }
                 #[cfg(windows)]
                 if let Some(console) = legacy_pump_console {
                     console.close();
-                }
-                if let Some(consumer) = data_thread.get() {
-                    consumer.unpark();
+                } else {
+                    let reached_native_end = matches!(
+                        pump_output.lock().state,
+                        PumpOutput::Ended(PtyOutputEnd::Eof | PtyOutputEnd::ReadFailed)
+                    );
+                    if !reached_native_end {
+                        reader.discard();
+                    }
                 }
             })
             .map_err(child_started_error)?;
@@ -984,8 +1004,7 @@ impl Pty {
             .map_or((None, None), |(exit, read, cancel)| {
                 (Some((exit, read)), Some(cancel))
             });
-        LIVE_CHILD_WATCHERS.fetch_add(1, Ordering::AcqRel);
-        let lifetime = ChildWatcherLifetime;
+        let lifetime = ChildWatcherLifetime::new();
         let child_watcher = thread::Builder::new()
             .name("child-watcher".into())
             .spawn(move || {
@@ -1252,10 +1271,12 @@ impl Drop for ChildGuard {
             return;
         }
         #[cfg(unix)]
-        self.signal(libc::SIGKILL);
-        #[cfg(not(unix))]
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        {
+            self.signal(libc::SIGKILL);
+            let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        self.child.rollback();
     }
 }
 
@@ -3640,8 +3661,13 @@ mod tests {
                 let deadline = Instant::now() + TEST_TIMEOUT * 3;
                 while Instant::now() < deadline {
                     if probe.is_file() {
-                        println!("descendant-still-attached-after-cutoff");
-                        std::io::stdout().flush().unwrap();
+                        let mut stdout = std::io::stdout().lock();
+                        let line = [b'x'; 4096];
+                        for _ in 0..(1024 * 1024 / line.len()) {
+                            stdout.write_all(&line).unwrap();
+                            stdout.write_all(b"\r\n").unwrap();
+                        }
+                        stdout.flush().unwrap();
                         std::fs::File::create_new(ready.with_extension("ack")).unwrap();
                         break;
                     }
@@ -3733,7 +3759,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn conpty_forced_cutoff_stops_the_native_pump_with_tab_retained() {
+    fn conpty_forced_cutoff_stops_delivering_io_with_tab_retained() {
         check_conpty_cutoff(false);
     }
 
@@ -3835,7 +3861,7 @@ mod tests {
         );
 
         let deadline = Instant::now() + TEST_TIMEOUT;
-        while !pump.is_finished() || !writer_worker.is_finished() {
+        while (!released && !pump.is_finished()) || !writer_worker.is_finished() {
             reader.read(&mut [0; MAX_READ_CHUNK]);
             assert!(
                 Instant::now() < deadline,
@@ -3846,7 +3872,6 @@ mod tests {
             );
             thread::park_timeout(IO_RETRY_INTERVAL);
         }
-        pump.join().unwrap();
         writer_worker.join().unwrap();
         assert_eq!(failed_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
@@ -3863,10 +3888,50 @@ mod tests {
                 );
                 thread::park_timeout(IO_RETRY_INTERVAL);
             }
+            assert_eq!(reader.buffered_output_len(), 0);
             std::fs::remove_file(probe).unwrap();
             std::fs::remove_file(ack).unwrap();
         }
         drop((pty, writer));
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !pump.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "reader remained active after console drop"
+            );
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        }
+        pump.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_startup_rollback_returns_with_transport_undrained() {
+        let (finished, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let command = WindowsCommand::new(
+                LaunchCommand::Cmd("for /L %i in (1,1,10000000) do @echo term41-output".into()),
+                None,
+                None,
+            );
+            let windows::Session {
+                console,
+                output,
+                input,
+                process,
+                ..
+            } = PlatformMaster::spawn(pty_size(80, 24, 8, 16), command).unwrap();
+            let child = ChildGuard {
+                child: process,
+                reaped: false,
+            };
+            thread::sleep(Duration::from_millis(100));
+            drop(child);
+            finished.send(()).unwrap();
+            drop((console, output, input));
+        });
+        done.recv_timeout(TEST_TIMEOUT).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

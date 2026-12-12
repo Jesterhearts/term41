@@ -41,6 +41,8 @@ use windows_sys::Win32::System::Threading::SetEvent;
 use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+use super::pipe_security::PipeSecurity;
+
 pub(super) fn raw(handle: &OwnedHandle) -> HANDLE {
     handle.as_raw_handle()
 }
@@ -70,6 +72,8 @@ fn pipe_pair(input: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
             GENERIC_WRITE,
         )
     };
+    let mut security = PipeSecurity::new()?;
+    let attributes = security.attributes();
     let server = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
@@ -79,7 +83,7 @@ fn pipe_pair(input: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
             write_buffer,
             read_buffer,
             0,
-            null(),
+            &attributes,
         )
     };
     if server == INVALID_HANDLE_VALUE {
@@ -146,9 +150,10 @@ impl StopRead {
 }
 
 pub(crate) struct Output {
-    pub(super) pipe: Arc<OwnedHandle>,
+    pipe: OwnedHandle,
     completed: OwnedHandle,
     stop: StopRead,
+    discard_stop: StopRead,
 }
 
 impl Output {
@@ -156,9 +161,10 @@ impl Output {
         let (pipe, peer) = pipe_pair(false)?;
         Ok((
             Self {
-                pipe: Arc::new(pipe),
+                pipe,
                 completed: event()?,
                 stop: StopRead(Arc::new(event()?)),
+                discard_stop: StopRead(Arc::new(event()?)),
             },
             peer,
         ))
@@ -167,17 +173,25 @@ impl Output {
     pub(crate) fn stop_handle(&self) -> StopRead {
         self.stop.clone()
     }
-}
 
-impl Read for Output {
-    fn read(
+    pub(super) fn discard_stop_handle(&self) -> StopRead {
+        self.discard_stop.clone()
+    }
+
+    pub(crate) fn discard(&mut self) {
+        let mut buffer = [0; crate::MAX_READ_CHUNK];
+        let stop = raw(&self.discard_stop.0);
+        while matches!(self.read_until_stopped(&mut buffer, stop), Ok(n) if n != 0) {}
+    }
+
+    fn read_until_stopped(
         &mut self,
         buf: &mut [u8],
+        stop: HANDLE,
     ) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let stop = raw(&self.stop.0);
         match unsafe { WaitForSingleObject(stop, 0) } {
             WAIT_OBJECT_0 => return Err(io::ErrorKind::Interrupted.into()),
             WAIT_FAILED => return Err(io::Error::last_os_error()),
@@ -225,6 +239,15 @@ impl Read for Output {
         } else {
             read_error(io::Error::last_os_error())
         }
+    }
+}
+
+impl Read for Output {
+    fn read(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        self.read_until_stopped(buf, raw(&self.stop.0))
     }
 }
 

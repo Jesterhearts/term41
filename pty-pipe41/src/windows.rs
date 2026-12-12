@@ -1,5 +1,6 @@
 mod launch;
 mod pipe;
+mod pipe_security;
 
 use std::io;
 use std::mem::size_of;
@@ -17,6 +18,7 @@ pub(crate) use launch::Command;
 use parking_lot::Mutex;
 use pipe::Input;
 use pipe::Output;
+use pipe::StopRead;
 use pipe::raw;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -34,7 +36,6 @@ use windows_sys::Win32::System::Threading::CreateProcessW;
 use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE;
@@ -48,6 +49,7 @@ use windows_sys::core::HRESULT;
 use windows_sys::s;
 use windows_sys::w;
 
+use crate::ChildWatcherLifetime;
 use crate::PtySize;
 
 type Release = unsafe extern "system" fn(HPCON) -> HRESULT;
@@ -75,18 +77,19 @@ impl Drop for NativeConsole {
 }
 
 #[derive(Clone)]
-pub(crate) struct CloseConsole(mpsc::SyncSender<()>);
+pub(crate) struct CloseConsole(mpsc::SyncSender<ChildWatcherLifetime>);
 
 impl CloseConsole {
     pub(crate) fn close(&self) {
-        let _ = self.0.try_send(());
+        let _ = self.0.try_send(ChildWatcherLifetime::new());
     }
 }
 
 pub(crate) struct Console {
     handle: Arc<Mutex<Option<NativeConsole>>>,
     close: CloseConsole,
-    _retained_pipes: Option<(Arc<OwnedHandle>, Arc<OwnedHandle>)>,
+    discard_stop: StopRead,
+    _retained_input: Option<Arc<OwnedHandle>>,
 }
 
 impl Console {
@@ -103,7 +106,7 @@ impl Console {
         thread::Builder::new()
             .name("conpty-close".into())
             .spawn(move || {
-                let _ = receive.recv();
+                let _cleanup = receive.recv();
                 let console = closer.lock().take();
                 drop(console);
             })?;
@@ -121,10 +124,11 @@ impl Console {
         let mut console = Self {
             handle,
             close: CloseConsole(send),
-            _retained_pipes: None,
+            discard_stop: output.discard_stop_handle(),
+            _retained_input: None,
         };
         drop((input_peer, output_peer));
-        let (process, legacy_close) = console.start(prepared, &output, &input)?;
+        let (process, legacy_close) = console.start(prepared, &input)?;
         Ok(Session {
             console,
             output,
@@ -137,7 +141,6 @@ impl Console {
     fn start(
         &mut self,
         mut prepared: launch::Prepared,
-        output: &Output,
         input: &Input,
     ) -> io::Result<(Process, Option<CloseConsole>)> {
         let handle = self.handle.lock();
@@ -174,10 +177,11 @@ impl Console {
         let process = Process {
             handle: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
             id: info.dwProcessId,
+            close: self.close.clone(),
         };
         drop(thread);
         let legacy = if release_console(console) {
-            self._retained_pipes = Some((output.pipe.clone(), input.pipe.clone()));
+            self._retained_input = Some(input.pipe.clone());
             None
         } else {
             Some(self.close.clone())
@@ -199,6 +203,7 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
+        self.discard_stop.cancel();
         self.close.close();
     }
 }
@@ -280,6 +285,7 @@ impl Drop for Attributes {
 pub(crate) struct Process {
     handle: OwnedHandle,
     id: u32,
+    close: CloseConsole,
 }
 
 impl Process {
@@ -291,8 +297,12 @@ impl Process {
         self.wait_for(0)
     }
 
-    pub(crate) fn wait(&self) -> io::Result<()> {
-        self.wait_for(INFINITE).map(|_| ())
+    pub(crate) fn rollback(&self) {
+        self.close.close();
+        let _ = self.kill();
+        if !matches!(self.wait_for(250), Ok(Some(_))) {
+            log::debug!("PTY process {} did not finish during cleanup", self.id);
+        }
     }
 
     fn wait_for(

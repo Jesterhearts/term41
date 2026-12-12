@@ -3593,7 +3593,6 @@ dependencies = [
  "pty-process",
  "tempfile",
  "windows-sys 0.101.0",
- "winreg",
 ]
 
 [[package]]
