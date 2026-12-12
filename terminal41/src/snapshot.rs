@@ -138,11 +138,19 @@ pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
     let snapshot = Arc::new(snapshot_terminal(terminal));
     let sticky_prompt = sticky_prompt_for_snapshot(terminal, &snapshot);
     let sampled_at = std::time::Instant::now();
-    let images = view::visible_image_sources(
+    let nominal_height = terminal.cell_height();
+    let row_pitch = if snapshot.search_active {
+        nominal_height.saturating_mul(snapshot.total_rows).max(1) as f32
+            / snapshot.total_rows.saturating_add(1) as f32
+    } else {
+        nominal_height as f32
+    };
+    let images = view::visible_image_sources_at_pitch(
         terminal.active(),
         terminal.viewport(),
-        terminal.cell_height(),
+        nominal_height,
         terminal.cell_width(),
+        row_pitch,
         terminal.kitty_images(),
         terminal.palette(),
         sampled_at,

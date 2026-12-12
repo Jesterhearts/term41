@@ -580,11 +580,33 @@ pub fn visible_image_sources(
     palette: &crate::ColorPalette,
     now: Instant,
 ) -> impl Iterator<Item = VisibleImage> {
-    lifecycle_ops::visible_images(
+    visible_image_sources_at_pitch(
         screen,
         viewport,
         cell_height,
         cell_width,
+        cell_height as f32,
+        kitty_images,
+        palette,
+        now,
+    )
+}
+
+pub fn visible_image_sources_at_pitch(
+    screen: &Screen,
+    viewport: &Viewport,
+    cell_height: u32,
+    cell_width: u32,
+    row_pitch: f32,
+    kitty_images: &image41::kitty::KittyImageStore,
+    palette: &crate::ColorPalette,
+    now: Instant,
+) -> impl Iterator<Item = VisibleImage> {
+    lifecycle_ops::visible_images(
+        screen,
+        viewport,
+        (cell_width, cell_height),
+        row_pitch,
         kitty_images,
         palette,
         now,

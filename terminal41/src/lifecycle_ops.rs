@@ -294,8 +294,8 @@ fn last_prompt_before<'a>(
 pub(crate) fn visible_images(
     screen: &Screen,
     viewport: &Viewport,
-    cell_height: u32,
-    cell_width: u32,
+    cell_size: (u32, u32),
+    row_pitch: f32,
     kitty_images: &image41::kitty::KittyImageStore,
     palette: &ColorPalette,
     now: Instant,
@@ -306,7 +306,8 @@ pub(crate) fn visible_images(
 
     let mut visible = visible_physical_images(
         screen,
-        (cell_width, cell_height),
+        cell_size,
+        row_pitch,
         viewport_top,
         viewport_bottom,
         kitty_images,
@@ -317,8 +318,8 @@ pub(crate) fn visible_images(
         &mut visible,
         screen,
         view,
-        cell_height,
-        cell_width,
+        cell_size.1,
+        cell_size.0,
         kitty_images,
         now,
     );
@@ -368,6 +369,7 @@ fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, i32, u32, u64) {
 fn visible_physical_images(
     screen: &Screen,
     cell_size: (u32, u32),
+    row_pitch: f32,
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
@@ -383,6 +385,7 @@ fn visible_physical_images(
             0,
             None,
             cell_size,
+            row_pitch,
             viewport_top,
             viewport_bottom,
             kitty_images,
@@ -402,6 +405,7 @@ fn visible_physical_images(
             rendered_base,
             Some(block_bottom),
             cell_size,
+            row_pitch,
             viewport_top,
             viewport_bottom,
             kitty_images,
@@ -417,6 +421,7 @@ fn visible_physical_images(
         rendered_base,
         None,
         cell_size,
+        row_pitch,
         viewport_top,
         viewport_bottom,
         kitty_images,
@@ -434,6 +439,7 @@ fn append_visible_physical_images(
     rendered_base: usize,
     block_bottom: Option<usize>,
     cell_size: (u32, u32),
+    row_pitch: f32,
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
@@ -454,15 +460,25 @@ fn append_visible_physical_images(
             continue;
         };
         let rendered_row = rendered_base as i64 + row;
-        let img_bottom = rendered_row + img.rows_from_anchor(cell_size.1) as i64;
         let clip_bottom = block_bottom.filter(|_| img.relative_to.is_none());
-        let bottom = clip_bottom.map_or(img_bottom, |bottom| img_bottom.min(bottom as i64));
         if rendered_row >= viewport_bottom as i64
-            || bottom <= viewport_top as i64
-            || bottom <= rendered_row
+            || clip_bottom
+                .is_some_and(|bottom| bottom as i64 <= rendered_row.max(viewport_top as i64))
         {
             continue;
         }
+        let screen_row = rendered_row - viewport_top as i64;
+        if screen_row < 0
+            && screen_row + img.rows_from_anchor(cell_size.1) as i64 <= 0
+            && !image_reaches_viewport_at_reduced_pitch(img, screen_row, cell_size, row_pitch)
+        {
+            continue;
+        }
+        let cell_fit = img
+            .iterm_geometry
+            .and_then(|geometry| geometry.render_fit(cell_size))
+            .map(crate::ImageCellFit::Iterm)
+            .or_else(|| img.kitty_geometry?.render_fit());
         let scale = usize::try_from(row)
             .ok()
             .and_then(|row| rows.get(row))
@@ -524,27 +540,11 @@ fn append_visible_physical_images(
             placement_order: img.id,
             kitty_image_id: img.kitty_image_id,
             kitty_pixel_revision,
-            screen_row: (rendered_row - viewport_top as i64) as i32,
+            screen_row: screen_row as i32,
             screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             clip_cell: None,
             clip_bottom_row: clip_bottom.map(|row| (row - viewport_top) as u32),
-            cell_fit: img
-                .iterm_geometry
-                .and_then(|geometry| geometry.render_fit(cell_size))
-                .map(crate::ImageCellFit::Iterm)
-                .or_else(|| {
-                    let geometry = img.kitty_geometry?;
-                    let (columns, rows) = geometry.cell_span;
-                    let (x_offset, y_offset) = geometry.offsets;
-                    (geometry.clipped_rows == 0 && (columns != 0 || rows != 0)).then_some(
-                        crate::ImageCellFit::Kitty {
-                            columns,
-                            rows,
-                            x_offset,
-                            y_offset,
-                        },
-                    )
-                }),
+            cell_fit,
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
             clipped_top_px: img.clipped_top_px(),
@@ -555,6 +555,36 @@ fn append_visible_physical_images(
             z_index: img.z_index,
         });
     }
+}
+
+fn image_reaches_viewport_at_reduced_pitch(
+    img: &PlacedImage,
+    screen_row: i64,
+    (cell_width, cell_height): (u32, u32),
+    row_pitch: f32,
+) -> bool {
+    if !(row_pitch > 0.0 && row_pitch < cell_height as f32)
+        || img
+            .iterm_geometry
+            .is_some_and(|geometry| geometry.render_fit((cell_width, cell_height)).is_some())
+    {
+        return false;
+    }
+    let bottom = if let Some((geometry, fit)) = img
+        .kitty_geometry
+        .and_then(|geometry| Some((geometry, geometry.render_fit()?)))
+    {
+        let (_, y, w, h) = fit
+            .kitty_rect(geometry.source_size, (cell_width as f32, row_pitch))
+            .unwrap();
+        if w == 0.0 || h == 0.0 {
+            return false;
+        }
+        y + h
+    } else {
+        img.cell_y_offset as f32 + img.display_height as f32
+    };
+    screen_row as f32 * row_pitch + bottom > 0.0
 }
 
 fn image_viewport_bounds(
@@ -1771,6 +1801,74 @@ mod tests {
             .find(|image| image.id == image_id)
             .expect("completed block image visible after scrolling back");
         assert_eq!(image.screen_row, 0);
+    }
+
+    #[test]
+    fn reduced_pitch_preserves_archive_clips_and_animation() {
+        use std::time::Duration;
+
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"old\r\nrow\r\nlast");
+        let animated = placed_test_image(&mut term, 0);
+        placed_test_image(&mut term, 0);
+        let frame_delay = Duration::from_millis(100);
+        let now = Instant::now();
+        let animated_placement = term.active.images.get_mut(&animated).unwrap();
+        animated_placement.placed_at = now;
+        animated_placement.cell_y_offset = 10;
+        let image = image41::DecodedImage {
+            width: 1,
+            height: 16,
+            frames: Arc::from([
+                image41::Frame {
+                    pixels: vec![0; 64],
+                    delay: frame_delay,
+                },
+                image41::Frame {
+                    pixels: vec![255; 64],
+                    delay: frame_delay,
+                },
+            ]),
+            play_count: None,
+        };
+        let replacement = term
+            .active
+            .inline_image_budget
+            .retain(image, usize::MAX)
+            .unwrap();
+        term.active.images.get_mut(&animated).unwrap().image = replacement;
+        term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
+        assert_eq!(term.active.scrollback_blocks[0].grid.rows.len(), 3);
+        assert!(
+            term.active.scrollback_blocks[0]
+                .images
+                .contains_key(&animated)
+        );
+        assert_eq!(rendered_view_top(&term.active, &term.viewport, 4), 4);
+        let images = |term: &TestTerm, pitch, sampled_at| {
+            crate::view::visible_image_sources_at_pitch(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                pitch,
+                term.kitty_images(),
+                term.palette(),
+                sampled_at,
+            )
+            .collect::<Vec<_>>()
+        };
+        assert!(images(&term, 6.0, now).is_empty());
+        assert_eq!(term.scroll_viewport_up(2), 2);
+        assert!(images(&term, 16.0, now).is_empty());
+        let visible = images(&term, 12.8, now + frame_delay);
+        assert_eq!(visible.len(), 1);
+        let image = &visible[0];
+        assert_eq!(image.id, animated);
+        assert_eq!(image.screen_row, -2);
+        assert_eq!(image.clip_bottom_row, Some(1));
+        assert_eq!(image.frame_index, 1);
+        assert_eq!(image.next_frame_in, Some(frame_delay));
     }
 
     #[test]

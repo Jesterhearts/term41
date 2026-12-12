@@ -183,6 +183,17 @@ impl KittyPlacementGeometry {
     ) -> Option<ImageLayout> {
         kitty_image_layout(self.source_size, self.cell_span, cell_size, self.offsets)
     }
+
+    pub(crate) fn render_fit(self) -> Option<ImageCellFit> {
+        let (columns, rows) = self.cell_span;
+        let (x_offset, y_offset) = self.offsets;
+        (self.clipped_rows == 0 && (columns != 0 || rows != 0)).then_some(ImageCellFit::Kitty {
+            columns,
+            rows,
+            x_offset,
+            y_offset,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -806,6 +817,43 @@ pub enum ImageCellFit {
         y_offset: u32,
     },
     Iterm(ItermCellFit),
+}
+
+impl ImageCellFit {
+    pub fn kitty_rect(
+        self,
+        (source_width, source_height): (u32, u32),
+        (cell_width, row_pitch): (f32, f32),
+    ) -> Option<(f32, f32, f32, f32)> {
+        let Self::Kitty {
+            columns,
+            rows,
+            x_offset,
+            y_offset,
+        } = self
+        else {
+            return None;
+        };
+        let (source_width, source_height) =
+            (source_width.max(1) as f32, source_height.max(1) as f32);
+        let box_width =
+            (columns != 0).then_some((columns as f32 * cell_width - x_offset as f32).max(0.0));
+        let box_height =
+            (rows != 0).then_some((rows as f32 * row_pitch - y_offset as f32).max(0.0));
+        let scale = match (box_width, box_height) {
+            (Some(w), Some(h)) => (w / source_width).min(h / source_height),
+            (Some(w), None) => w / source_width,
+            (None, Some(h)) => h / source_height,
+            (None, None) => 1.0,
+        };
+        let (width, height) = (source_width * scale, source_height * scale);
+        Some((
+            x_offset as f32 + (box_width.unwrap_or(width) - width) * 0.5,
+            y_offset as f32 + (box_height.unwrap_or(height) - height) * 0.5,
+            width,
+            height,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

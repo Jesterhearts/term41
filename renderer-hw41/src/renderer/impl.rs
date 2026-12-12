@@ -745,6 +745,20 @@ impl Renderer {
         }
     }
 
+    pub fn terminal_row_pitch(
+        &self,
+        fonts: &FontSystem,
+        tab_bar_visible: bool,
+        snap: &TermSnapshot,
+    ) -> f32 {
+        FrameLayout::snapshot_row_pitch(
+            fonts.cell_height,
+            tab_bar_visible,
+            self.surface_config.height,
+            snap,
+        )
+    }
+
     pub fn terminal_layer_needs_repaint(&self) -> bool {
         self.terminal_layer.needs_full_repaint
     }

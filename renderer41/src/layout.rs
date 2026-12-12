@@ -179,32 +179,12 @@ impl FrameLayout {
             Some(ImageCellFit::Iterm(fit)) if self.cell_h < fit.nominal_cell_height as f32 => {
                 self.fit_iterm_image(image, fit)
             }
-            Some(ImageCellFit::Kitty {
-                columns,
-                rows,
-                x_offset,
-                y_offset,
-            }) => {
+            Some(fit @ ImageCellFit::Kitty { .. }) => {
                 let [_, _, source_w, source_h] = image.source_bounds();
-                let (source_w, source_h) = (source_w.max(1) as f32, source_h.max(1) as f32);
-                let box_w = (columns != 0)
-                    .then_some((columns as f32 * self.cell_w - x_offset as f32).max(0.0));
-                let box_h =
-                    (rows != 0).then_some((rows as f32 * self.cell_h - y_offset as f32).max(0.0));
-                let scale = match (box_w, box_h) {
-                    (Some(w), Some(h)) => (w / source_w).min(h / source_h),
-                    (Some(w), None) => w / source_w,
-                    (None, Some(h)) => h / source_h,
-                    (None, None) => 1.0,
-                };
-                let (w, h) = (source_w * scale, source_h * scale);
-                (
-                    x_offset as f32 + (box_w.unwrap_or(w) - w) * 0.5,
-                    y_offset as f32 + (box_h.unwrap_or(h) - h) * 0.5,
-                    w,
-                    h + crop,
-                    crop,
-                )
+                let (x, y, w, h) = fit
+                    .kitty_rect((source_w, source_h), (self.cell_w, self.cell_h))
+                    .unwrap();
+                (x, y, w, h + crop, crop)
             }
             _ => (
                 image.cell_x_offset as f32,
@@ -272,6 +252,25 @@ impl FrameLayout {
         (x, y, width, height, crop)
     }
 
+    pub fn snapshot_row_pitch(
+        nominal_height: u32,
+        tab_bar_visible: bool,
+        window_height: u32,
+        snap: &TermSnapshot,
+    ) -> f32 {
+        let tab_bar = if tab_bar_visible {
+            tab_bar_height(nominal_height)
+        } else {
+            0
+        };
+        terminal_cell_pitch(
+            window_height.saturating_sub(tab_bar),
+            nominal_height,
+            snap.total_rows,
+            snap.search_active,
+        )
+    }
+
     pub fn for_snapshot(
         fonts: &font41::FontSystem,
         gutter: u32,
@@ -280,12 +279,8 @@ impl FrameLayout {
         snap: &TermSnapshot,
     ) -> Self {
         let mut layout = Self::new(fonts, gutter, tab_bar_visible, window_height);
-        layout.cell_h = terminal_cell_pitch(
-            window_height.saturating_sub(layout.tab_bar_h as u32),
-            fonts.cell_height,
-            snap.total_rows,
-            snap.search_active,
-        );
+        layout.cell_h =
+            Self::snapshot_row_pitch(fonts.cell_height, tab_bar_visible, window_height, snap);
         layout
     }
 
@@ -639,6 +634,53 @@ mod image_tests {
                 rect,
                 "{dimensions}"
             );
+        }
+    }
+
+    #[test]
+    fn find_reveals_a_pixel_image_tail_without_resizing_the_terminal() {
+        use terminal41::view::SearchAction;
+
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        place(&mut term, "width=8px;height=29px;preserveAspectRatio=0");
+        term.process(b"\r\n1\r\n2\r\n3\r\n4\r\n5");
+        let window_height = tab_bar_height(16) + 64;
+        for find_open in [false, true, false] {
+            term.update_search(if find_open {
+                SearchAction::Open
+            } else {
+                SearchAction::Close
+            });
+            let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+            let snap = output.output_buffer();
+            assert_eq!((snap.viewport_rows, snap.viewport_offset), (4, 0));
+            assert_eq!(term.cell_height(), 16);
+            let pitch = FrameLayout::snapshot_row_pitch(16, true, window_height, snap);
+            let images: Vec<_> = terminal41::view::visible_image_sources_at_pitch(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                pitch,
+                term.kitty_images(),
+                term.palette(),
+                Instant::now(),
+            )
+            .collect();
+            assert_eq!(images.len(), usize::from(find_open));
+            if find_open {
+                let image = &images[0];
+                assert_eq!(image.screen_row, -2);
+                let (_, y, _, h) = layout(8.0, pitch).image_rect(image);
+                assert_eq!(h, 29.0);
+                assert!(y < 0.0 && y + h > 3.0);
+                term.process(b"\x1b[?2026h");
+                let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+                let committed = output.output_buffer().synchronized_scene.as_ref().unwrap();
+                assert_eq!(committed.images.len(), 1);
+                assert_eq!(committed.images[0].id, image.id);
+                term.process(b"\x1b[?2026l");
+            }
         }
     }
 
