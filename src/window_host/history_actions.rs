@@ -247,7 +247,8 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
     let mut capped = b";1700000000\n".to_vec();
     capped.resize(capped.len() + 4 * 1024 * 1024, b'x');
     capped.extend_from_slice(
-        b"\npartial command\n;1700000001\necho custom\n#1700000002\nlast line\n",
+        b"\npartial command\n;1700000001\necho custom\n#1700000002\nlast line\n\
+          ;1700000003\necho ambiguous tail\necho unframed tail\n",
     );
     for (id, format, contents, expected) in [
         (
