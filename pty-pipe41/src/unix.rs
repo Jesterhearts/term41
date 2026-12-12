@@ -18,39 +18,9 @@ use std::process::Command;
 use pty_process::blocking::Pts;
 use pty_process::blocking::Pty;
 
+use crate::ExitStatus;
 use crate::LaunchCommand;
 use crate::PtySize;
-
-#[derive(Debug, Clone)]
-pub struct ExitStatus {
-    code: u32,
-    signal: Option<String>,
-}
-
-impl ExitStatus {
-    pub fn with_exit_code(code: u32) -> Self {
-        Self { code, signal: None }
-    }
-
-    pub fn with_signal(signal: &str) -> Self {
-        Self {
-            code: 1,
-            signal: Some(signal.to_owned()),
-        }
-    }
-
-    pub fn success(&self) -> bool {
-        self.code == 0 && self.signal.is_none()
-    }
-
-    pub fn exit_code(&self) -> u32 {
-        self.code
-    }
-
-    pub fn signal(&self) -> Option<&str> {
-        self.signal.as_deref()
-    }
-}
 
 impl From<std::process::ExitStatus> for ExitStatus {
     fn from(status: std::process::ExitStatus) -> Self {
@@ -97,21 +67,6 @@ fn signal_description(signal: libc::c_int) -> Option<&'static str> {
         libc::SIGSYS => "Bad system call",
         _ => return None,
     })
-}
-
-impl std::fmt::Display for ExitStatus {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        if self.success() {
-            f.write_str("Success")
-        } else if let Some(signal) = &self.signal {
-            write!(f, "Terminated by {signal}")
-        } else {
-            write!(f, "Exited with code {}", self.code)
-        }
-    }
 }
 
 pub(super) fn open(size: PtySize) -> io::Result<(Pty, Pts)> {

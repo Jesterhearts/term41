@@ -31,6 +31,7 @@ pub struct PermissionLayout {
     pub panel: Rect,
     pub lines: Vec<String>,
     pub page: Option<(usize, usize)>,
+    page_start: usize,
     pub buttons: Vec<PermissionButton>,
 }
 
@@ -89,6 +90,7 @@ impl PermissionModal {
                 panel,
                 lines,
                 page: None,
+                page_start: 0,
                 buttons: buttons.into_iter().collect(),
             };
         }
@@ -152,10 +154,12 @@ impl PermissionModal {
                 6.0,
             );
         }
+        let page_start = lines.iter().take(page * rows).map(String::len).sum();
         PermissionLayout {
             panel: (x, y, panel_w, panel_h),
             lines: lines.into_iter().skip(page * rows).take(rows).collect(),
             page: Some((page, pages)),
+            page_start,
             buttons,
         }
     }
@@ -209,23 +213,35 @@ impl PermissionModal {
         forward: bool,
         now: Instant,
     ) -> bool {
-        let Some((page, pages)) = self.layout(geometry).page else {
-            return false;
-        };
+        self.navigate_with_review_progress(geometry, forward, now)
+            .is_some()
+    }
+
+    pub fn navigate_with_review_progress(
+        &mut self,
+        geometry: ConsentGeometry,
+        forward: bool,
+        now: Instant,
+    ) -> Option<usize> {
+        let layout = self.layout(geometry);
+        let (page, pages) = layout.page?;
         let next = if forward {
             if page + 1 >= pages || self.presented.visible_for(geometry, now).is_none() {
-                return false;
+                return None;
             }
             page + 1
-        } else if page > 0 {
-            page - 1
         } else {
-            return false;
+            page.checked_sub(1)?
+        };
+        let reviewed_bytes = if forward {
+            layout.page_start + layout.lines.iter().map(String::len).sum::<usize>()
+        } else {
+            0
         };
         self.page = Some((geometry, next));
         self.hovered = None;
         self.presented = ConsentPresentation::default();
-        true
+        Some(reviewed_bytes)
     }
 
     pub fn invalidate_presentation(&mut self) {

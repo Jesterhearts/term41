@@ -196,7 +196,7 @@ pub(crate) struct PendingLocalPaste {
     pub(crate) requested_at: Instant,
     pub(crate) destination: LocalPasteDestination,
     pub(crate) skip_submit_guard: bool,
-    pub(crate) awaiting_consent: bool,
+    pub(crate) raw_review: Option<super::permissions::RawPasteReview>,
     pub(crate) foreground: Option<u32>,
     pub(crate) editor_actions: Vec<DeferredEditorAction>,
     pub(crate) search_keys: Vec<(Key, ModifiersState)>,
@@ -675,14 +675,14 @@ pub(crate) enum ImeOwner {
 
 pub(crate) struct ModifierPress {
     pub(crate) tab_id: TabId,
-    pub(crate) deferred: bool,
+    pub(crate) delivery: pty_pipe41::InputDelivery,
     pub(crate) release_bytes: Vec<u8>,
     pub(crate) release: pty_pipe41::WriteReservation,
 }
 
 pub(crate) struct ForwardedKey {
     pub(crate) tab_id: TabId,
-    pub(crate) deferred: bool,
+    pub(crate) delivery: pty_pipe41::InputDelivery,
     pub(crate) encoding: ForwardedKeyEncoding,
     pub(crate) release: Option<(KittyKeyIdentity, pty_pipe41::WriteReservation)>,
 }
@@ -726,7 +726,7 @@ pub(crate) struct MouseRuntime {
 pub(crate) struct ReportedMousePress {
     pub(crate) tab: TabId,
     pub(crate) position: MouseReportPosition,
-    pub(crate) deferred: bool,
+    pub(crate) delivery: pty_pipe41::InputDelivery,
     pub(crate) release: pty_pipe41::WriteReservation,
 }
 

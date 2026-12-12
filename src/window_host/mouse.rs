@@ -230,15 +230,12 @@ pub(crate) fn handle_cursor_moved(
         .into_iter()
         .find_map(|(button, held)| {
             let press = host.mouse.reported_presses.get(&button)?;
-            (held && Some(press.tab) == host.input.active_tab)
-                .then_some((terminal_mouse_button(button)?, press.deferred))
+            (held && Some(press.tab) == host.input.active_tab && !press.delivery.discarded())
+                .then_some((terminal_mouse_button(button)?, press.delivery.clone()))
         });
-        let (button, bypass_paste) =
-            press.map_or((TermMouseButton::None, false), |(button, deferred)| {
-                // A press delivered before a paste still owns the drag. Send
-                // its motion on the same path as the release, even if the paste
-                // fails.
-                (button, !deferred)
+        let (button, delivery) = press
+            .map_or((TermMouseButton::None, None), |(button, delivery)| {
+                (button, Some(delivery))
             });
         let Some(tab) = host.input.active_tab else {
             return;
@@ -249,7 +246,7 @@ pub(crate) fn handle_cursor_moved(
             button,
             MouseEventKind::Motion,
             pos,
-            bypass_paste,
+            delivery.as_ref(),
             None,
         );
         return;
@@ -408,7 +405,7 @@ pub(crate) fn handle_mouse_input(
                     button,
                     MouseEventKind::Release,
                     position,
-                    !press.deferred,
+                    Some(&press.delivery),
                     Some(press.release),
                 );
             }
@@ -509,7 +506,7 @@ pub(crate) fn release_tab_mouse_buttons(
                     button,
                     MouseEventKind::Release,
                     press.position,
-                    !press.deferred,
+                    Some(&press.delivery),
                     Some(press.release),
                 );
             }
@@ -973,20 +970,19 @@ fn report_mouse_press_to_app(
         let Some(target) = host.input.endpoints.get_mut(&tab) else {
             return MouseHandling::Handled;
         };
-        let deferred = super::terminal_paste_pending(target);
         // SGR reports can contain two ten-digit pixel coordinates. Reserve
         // room for that encoding even if the application changes modes.
         const MAX_MOUSE_REPORT_BYTES: usize = 28;
         let Ok(release) = target.writer.reserve_write(MAX_MOUSE_REPORT_BYTES) else {
             return MouseHandling::Handled;
         };
-        if send_reported_mouse_button(
+        if let Some(delivery) = send_reported_mouse_button(
             host,
             tab,
             term_button,
             MouseEventKind::Press,
             pos,
-            false,
+            None,
             None,
         ) {
             host.mouse.reported_presses.insert(
@@ -994,7 +990,7 @@ fn report_mouse_press_to_app(
                 super::ReportedMousePress {
                     tab,
                     position: pos,
-                    deferred,
+                    delivery,
                     release,
                 },
             );
@@ -1010,13 +1006,11 @@ fn send_reported_mouse_button(
     button: TermMouseButton,
     kind: MouseEventKind,
     pos: MouseReportPosition,
-    bypass_paste: bool,
+    delivery: Option<&pty_pipe41::InputDelivery>,
     reservation: Option<pty_pipe41::WriteReservation>,
-) -> bool {
+) -> Option<pty_pipe41::InputDelivery> {
     let mods = mouse_modifiers(&host.keyboard);
-    let Some(target) = host.input.endpoints.get_mut(&tab) else {
-        return false;
-    };
+    let target = host.input.endpoints.get_mut(&tab)?;
     let input = HostInput::Mouse(HostMouse {
         kind,
         button,
@@ -1026,27 +1020,26 @@ fn send_reported_mouse_button(
         pixel_y: pos.pixel_y,
         mods,
     });
-    let sent = if let Some(reservation) = reservation {
-        let bytes = apply_host_input(&mut target.terminal.lock(), input).host_bytes;
-        let sent = !bytes.is_empty()
-            && target
+    let bytes = apply_host_input(&mut target.terminal.lock(), input).host_bytes;
+    let sent = if bytes.is_empty() {
+        None
+    } else if let Some(delivery) = delivery {
+        let result = if let Some(reservation) = reservation {
+            target
                 .writer
-                .write_reserved(reservation, &bytes, bypass_paste)
-                .is_ok();
-        if sent {
-            crate::unpark_thread_if_started(&target.terminal_thread);
-        }
-        sent
-    } else if bypass_paste {
-        let bytes = apply_host_input(&mut target.terminal.lock(), input).host_bytes;
-        let sent = target.writer.write_reply(&bytes).is_ok();
-        if sent && !bytes.is_empty() {
-            crate::unpark_thread_if_started(&target.terminal_thread);
-        }
-        sent
+                .write_reserved_followup(delivery, reservation, &bytes)
+        } else {
+            target.writer.write_followup(delivery, &bytes, true)
+        };
+        result.ok().map(|_| delivery.clone())
     } else {
-        emit_host_input(target, input, false)
+        super::shell_editing::invalidate_shell_submission(target);
+        super::suspend_shell_editing(target);
+        target.writer.write_tracked(&bytes).ok()
     };
+    if sent.is_some() {
+        crate::unpark_thread_if_started(&target.terminal_thread);
+    }
     notify_interaction_changed(
         &host.input,
         &mut host.render,

@@ -15,6 +15,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 #[cfg(test)]
@@ -24,53 +25,83 @@ use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(windows)]
-use portable_pty::Child;
-#[cfg(windows)]
-use portable_pty::CommandBuilder;
-#[cfg(windows)]
-use portable_pty::MasterPty;
-#[cfg(windows)]
-use portable_pty::PtySize;
-#[cfg(windows)]
-use portable_pty::native_pty_system;
-#[cfg(windows)]
-use portable_pty::win::conpty::CancelInputWrite;
-#[cfg(windows)]
-use portable_pty::win::conpty::ConPtyMasterPty;
-
 #[macro_use]
 extern crate log;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::process::Child as PlatformChild;
 
-#[cfg(windows)]
-pub use portable_pty::ExitStatus;
-#[cfg(unix)]
-pub use unix::ExitStatus;
 #[cfg(unix)]
 use unix::shell_command;
+#[cfg(windows)]
+use windows::Command as WindowsCommand;
+#[cfg(windows)]
+use windows::Console as PlatformMaster;
+#[cfg(windows)]
+use windows::Process as PlatformChild;
 
 #[cfg(unix)]
 type PlatformMaster = pty_process::blocking::Pty;
-#[cfg(windows)]
-type PlatformMaster = Box<dyn MasterPty + Send>;
-#[cfg(windows)]
-type PlatformChild = Box<dyn Child + Send + Sync>;
 
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PtySize {
     rows: u16,
     cols: u16,
     pixel_width: u16,
     pixel_height: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExitStatus {
+    code: u32,
+    signal: Option<String>,
+}
+
+impl ExitStatus {
+    pub fn with_exit_code(code: u32) -> Self {
+        Self { code, signal: None }
+    }
+
+    pub fn with_signal(signal: &str) -> Self {
+        Self {
+            code: 1,
+            signal: Some(signal.to_owned()),
+        }
+    }
+
+    pub fn success(&self) -> bool {
+        self.code == 0 && self.signal.is_none()
+    }
+
+    pub fn exit_code(&self) -> u32 {
+        self.code
+    }
+
+    pub fn signal(&self) -> Option<&str> {
+        self.signal.as_deref()
+    }
+}
+
+impl std::fmt::Display for ExitStatus {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        if self.success() {
+            f.write_str("Success")
+        } else if let Some(signal) = &self.signal {
+            write!(f, "Terminated by {signal}")
+        } else {
+            write!(f, "Exited with code {}", self.code)
+        }
+    }
 }
 
 /// Maximum number of bytes read from the PTY in one pump iteration.
@@ -87,6 +118,7 @@ const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_PASTE_WRITE: usize = 4096;
 const INTERRUPT_HEADROOM: usize = 128;
 
+#[cfg_attr(windows, derive(Clone))]
 pub enum LaunchCommand {
     Argv(Vec<OsString>),
     #[cfg(windows)]
@@ -430,8 +462,6 @@ pub struct PtyWriter {
     queue: Arc<parking_lot::Mutex<WriterQueue>>,
     capacity: usize,
     pump: Thread,
-    #[cfg(windows)]
-    cancel_native_write: Option<CancelInputWrite>,
     #[cfg(all(test, windows))]
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -450,12 +480,79 @@ impl Drop for WriteReservation {
     }
 }
 
+#[repr(u8)]
+enum DeliveryState {
+    Held,
+    Released,
+    Discarded,
+}
+
+#[derive(Clone, Default)]
+pub struct InputDelivery(Option<Arc<AtomicU8>>);
+
+impl InputDelivery {
+    fn held() -> Self {
+        Self(Some(Arc::new(AtomicU8::new(DeliveryState::Held as u8))))
+    }
+
+    fn is(
+        &self,
+        state: DeliveryState,
+    ) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|delivery| delivery.load(Ordering::Acquire) == state as u8)
+    }
+
+    fn set(
+        &self,
+        state: DeliveryState,
+    ) {
+        if let Some(delivery) = &self.0 {
+            delivery.store(state as u8, Ordering::Release);
+        }
+    }
+
+    pub fn discarded(&self) -> bool {
+        self.is(DeliveryState::Discarded)
+    }
+
+    fn matches(
+        &self,
+        other: &Self,
+    ) -> bool {
+        self.0
+            .as_ref()
+            .zip(other.0.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+#[derive(Default)]
+struct HeldInput {
+    bytes: Vec<u8>,
+    delivery: InputDelivery,
+}
+
+impl HeldInput {
+    fn release(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.delivery).set(DeliveryState::Released);
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for HeldInput {
+    fn drop(&mut self) {
+        self.delivery.set(DeliveryState::Discarded);
+    }
+}
+
 #[derive(Default)]
 struct WriterQueue {
     chunks: VecDeque<WriterChunk>,
     bytes: usize,
     reserved: usize,
-    deferred: Option<Vec<u8>>,
+    deferred: Option<HeldInput>,
     active_paste: Option<ActivePaste>,
     closed: bool,
     failure: Option<String>,
@@ -475,8 +572,11 @@ impl WriterQueue {
         &self,
         capacity: usize,
     ) -> usize {
-        capacity
-            .saturating_sub(self.bytes + self.reserved + self.deferred.as_ref().map_or(0, Vec::len))
+        capacity.saturating_sub(
+            self.bytes
+                + self.reserved
+                + self.deferred.as_ref().map_or(0, |input| input.bytes.len()),
+        )
     }
 
     fn finish_chunk(
@@ -486,12 +586,13 @@ impl WriterQueue {
         if !self.closed {
             self.bytes -= len;
             if let Some(ActivePaste { held, .. }) = self.active_paste.take()
-                && !held.is_empty()
+                && !held.bytes.is_empty()
             {
                 self.chunks.push_front(WriterChunk {
-                    bytes: held,
+                    bytes: held.release(),
                     permitted: None,
                     paste: None,
+                    delivery: InputDelivery::default(),
                 });
             }
         }
@@ -502,7 +603,8 @@ impl WriterQueue {
             && !active.canceled
         {
             active.canceled = true;
-            self.bytes -= std::mem::take(&mut active.held).len();
+            self.bytes -= active.held.bytes.len();
+            active.held = HeldInput::default();
             Some(0)
         } else {
             None
@@ -510,8 +612,12 @@ impl WriterQueue {
         let mut index = 0;
         self.chunks.retain(|chunk| {
             if let Some(paste) = &chunk.paste {
-                self.bytes -= chunk.bytes.len() + paste.held.len();
+                paste.held.delivery.set(DeliveryState::Discarded);
+                self.bytes -= chunk.bytes.len() + paste.held.bytes.len();
                 first.get_or_insert(index);
+                false
+            } else if chunk.delivery.discarded() {
+                self.bytes -= chunk.bytes.len();
                 false
             } else {
                 index += 1;
@@ -527,16 +633,17 @@ impl WriterQueue {
         paste: WriterPaste,
     ) {
         let (bytes, paste) = if bytes.is_empty() {
-            (paste.held, None)
+            (paste.held.release(), None)
         } else {
             (bytes, Some(paste))
         };
         if !bytes.is_empty() {
-            self.bytes += bytes.len() + paste.as_ref().map_or(0, |paste| paste.held.len());
+            self.bytes += bytes.len() + paste.as_ref().map_or(0, |paste| paste.held.bytes.len());
             self.chunks.push_back(WriterChunk {
                 bytes,
                 permitted: None,
                 paste,
+                delivery: InputDelivery::default(),
             });
         }
     }
@@ -545,6 +652,7 @@ impl WriterQueue {
         &mut self,
         bytes: &[u8],
         permitted: Option<Box<dyn Fn() -> bool + Send>>,
+        delivery: InputDelivery,
     ) {
         if bytes.is_empty() {
             return;
@@ -554,6 +662,8 @@ impl WriterQueue {
             && permitted.is_none()
             && last.permitted.is_none()
             && last.paste.is_none()
+            && ((delivery.0.is_none() && last.delivery.0.is_none())
+                || delivery.matches(&last.delivery))
             && last.bytes.len() + bytes.len() <= MAX_READ_CHUNK
         {
             last.bytes.extend_from_slice(bytes);
@@ -562,6 +672,7 @@ impl WriterQueue {
                 bytes: bytes.to_vec(),
                 permitted,
                 paste: None,
+                delivery,
             });
         }
     }
@@ -571,17 +682,18 @@ struct WriterChunk {
     bytes: Vec<u8>,
     permitted: Option<Box<dyn Fn() -> bool + Send>>,
     paste: Option<WriterPaste>,
+    delivery: InputDelivery,
 }
 
 struct ActivePaste {
     canceled: bool,
-    held: Vec<u8>,
+    held: HeldInput,
 }
 
 struct WriterPaste {
     span: Range<usize>,
     frame_len: usize,
-    held: Vec<u8>,
+    held: HeldInput,
 }
 
 impl WriterPaste {
@@ -609,7 +721,7 @@ impl WriterPaste {
         Ok(Self {
             span,
             frame_len,
-            held: Vec::new(),
+            held: HeldInput::default(),
         })
     }
 }
@@ -741,14 +853,10 @@ impl Pty {
         let size = pty_size(cols, rows, cell_width, cell_height);
         #[cfg(unix)]
         let (master, slave) = unix::open(size)?;
-        #[cfg(windows)]
-        let pair = native_pty_system()
-            .openpty(size)
-            .map_err(io::Error::other)?;
 
         let launch = shell_command(command, shell_hooks, environment, cwd.as_deref());
         #[cfg(unix)]
-        let launch = launch.map_err(|error| unix_spawn_error(cwd.as_deref(), error));
+        let launch = launch.map_err(|error| spawn_error(cwd.as_deref(), error));
         let (mut cmd, hooks) = launch?;
         #[cfg(not(unix))]
         let _ = umask;
@@ -766,55 +874,42 @@ impl Pty {
         }
         #[cfg(unix)]
         let (reader, writer, cancel_reader_poll) = unix_master_io(&master)?;
-        #[cfg(windows)]
-        let console = (pair.master.as_ref() as &dyn MasterPty)
-            .downcast_ref::<ConPtyMasterPty>()
-            .ok_or_else(|| io::Error::other("native Windows PTY is not ConPTY"))?;
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         #[cfg(unix)]
-        let pty_writer = PtyWriter::spawn(writer)?;
-
+        let (child, pty_writer) = {
+            let pty_writer = PtyWriter::spawn(writer)?;
+            let child = unix::spawn(cmd, slave, umask)
+                .map_err(|error| spawn_error(cwd.as_deref(), error))?;
+            (
+                ChildGuard {
+                    child,
+                    reaped: false,
+                },
+                pty_writer,
+            )
+        };
+        #[cfg(windows)]
+        let windows::Session {
+            console: master,
+            output: reader,
+            input: writer,
+            process,
+            legacy_close: legacy_console,
+        } = PlatformMaster::spawn(size, cmd).map_err(|error| spawn_error(cwd.as_deref(), error))?;
+        #[cfg(windows)]
         let child = ChildGuard {
-            #[cfg(unix)]
-            child: unix::spawn(cmd, slave, umask)
-                .map_err(|error| unix_spawn_error(cwd.as_deref(), error))?,
-            #[cfg(windows)]
-            child: pair.slave.spawn_command(cmd).map_err(|error| match cwd {
-                Some(dir) => io::Error::other(format!(
-                    "Could not start session in {}: {error:#}",
-                    dir.display()
-                )),
-                None => io::Error::other(error),
-            })?,
+            child: process,
             reaped: false,
         };
         #[cfg(windows)]
-        let (reader, cancel_output) = console
-            .take_reader()
-            .map_err(|error| child_started_error(io::Error::other(error)))?;
+        let pty_writer = PtyWriter::spawn_with_input(writer, MAX_QUEUED_INPUT, true)
+            .map_err(child_started_error)?;
         #[cfg(windows)]
-        let (close_console, console_released) = console.close_handle();
-        #[cfg(windows)]
-        let pty_writer = {
-            let (writer, cancel) = console
-                .take_cancelable_writer()
-                .map_err(|error| child_started_error(io::Error::other(error)))?;
-            let mut pty_writer = PtyWriter::spawn(writer).map_err(child_started_error)?;
-            pty_writer.cancel_native_write = Some(cancel);
-            pty_writer
-        };
-        #[cfg(windows)]
-        let legacy_console = (!console_released).then_some(close_console);
+        let cancel_output = reader.stop_handle();
+        #[cfg(all(test, windows))]
+        let console_released = legacy_console.is_none();
         #[cfg(windows)]
         let legacy_pump_console = legacy_console.clone();
-        // Drop our handle on the slave so the child is the only side keeping
-        // it open; that way closing the master at shutdown delivers SIGHUP
-        // (or the ConPTY equivalent) cleanly.
-        #[cfg(windows)]
-        let master = {
-            drop(pair.slave);
-            pair.master
-        };
 
         #[cfg(unix)]
         debug!(
@@ -823,7 +918,7 @@ impl Pty {
             master.as_raw_fd(),
         );
         #[cfg(not(unix))]
-        debug!("Spawned child with PID {:?}.", child.child.process_id());
+        debug!("Spawned child with PID {}.", child.child.id());
 
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
@@ -1017,7 +1112,7 @@ fn resize_master(
     #[cfg(unix)]
     let resize = |size| unix::resize(&master.lock(), size);
     #[cfg(windows)]
-    let resize = |size| master.lock().resize(size).map_err(io::Error::other);
+    let resize = |size| master.lock().resize(size);
     send_pty_size(&mut sent_size.lock(), size, resize)
 }
 
@@ -1050,8 +1145,7 @@ fn pty_size(
     }
 }
 
-#[cfg(unix)]
-fn unix_spawn_error(
+fn spawn_error(
     cwd: Option<&std::path::Path>,
     error: io::Error,
 ) -> io::Error {
@@ -1070,44 +1164,21 @@ fn shell_command(
     shell_hooks: bool,
     environment: Option<&[(OsString, OsString)]>,
     cwd: Option<&std::path::Path>,
-) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
-    let explicit_command = command.filter(|command| match command {
-        LaunchCommand::Argv(argv) => !argv.is_empty(),
-        #[cfg(windows)]
-        LaunchCommand::Cmd(_) => true,
-    });
-    let use_hooks = shell_hooks && explicit_command.is_none();
-    let mut builder = match explicit_command {
-        Some(LaunchCommand::Argv(argv)) => command_builder(argv),
-        #[cfg(windows)]
-        Some(LaunchCommand::Cmd(command)) => CommandBuilder::new_cmd(command),
-        // new_default_prog resolves to $SHELL (or the passwd entry) on
-        // Unix and to %ComSpec%/cmd.exe on Windows, and arranges login-shell
-        // argv0 semantics where applicable.
-        None => CommandBuilder::new_default_prog(),
-    };
-    if let Some(environment) = environment {
-        builder.env_clear();
-        for (key, value) in environment {
-            builder.env(key, value);
-        }
-    }
-    // A forwarded launch with no cwd must not pick up the master's cwd.
-    if let Some(dir) = cwd {
-        builder.cwd(dir);
-    } else if environment.is_none()
-        && let Ok(dir) = std::env::current_dir()
-    {
-        builder.cwd(dir);
-    }
+) -> io::Result<(WindowsCommand, Option<hooks41::InstalledHooks>)> {
+    let mode = command.unwrap_or_else(|| LaunchCommand::Argv(Vec::new()));
+    let use_hooks = shell_hooks && matches!(&mode, LaunchCommand::Argv(argv) if argv.is_empty());
+    let inherited_cwd = (cwd.is_none() && environment.is_none())
+        .then(|| std::env::current_dir().ok())
+        .flatten();
+    let mut launch = WindowsCommand::new(mode, environment, cwd.or(inherited_cwd.as_deref()));
     let hooks = if use_hooks {
-        let shell = builder.default_shell_path().map_err(io::Error::other)?;
+        let shell = launch.default_shell_path()?;
         let detection = hooks41::detect_shell_path(Some(&shell));
         let hook_environment = hooks41::HookEnvironment {
-            zdotdir: builder.get_env("ZDOTDIR"),
-            bash_env: builder.get_env("ENV"),
-            posixly_correct: builder.get_env("POSIXLY_CORRECT"),
-            shellopts: builder.get_env("SHELLOPTS"),
+            zdotdir: launch.get_env("ZDOTDIR"),
+            bash_env: launch.get_env("ENV"),
+            posixly_correct: launch.get_env("POSIXLY_CORRECT"),
+            shellopts: launch.get_env("SHELLOPTS"),
         };
         match hooks41::install_shell_hooks_with_environment(detection, hook_environment) {
             Ok(hooks) => hooks,
@@ -1121,23 +1192,12 @@ fn shell_command(
     };
     if let Some(hooks) = &hooks {
         let command = hooks.command();
-        let argv = builder.get_argv_mut();
-        argv.push(command.program.clone());
-        argv.extend(command.args.iter().cloned());
+        launch.set_argv(command.program.clone(), command.args.iter().cloned());
         for (key, value) in &command.env {
-            builder.env(key, value);
+            launch.env(key, value);
         }
     }
-    Ok((builder, hooks))
-}
-
-#[cfg(windows)]
-fn command_builder(argv: Vec<OsString>) -> CommandBuilder {
-    let mut iter = argv.into_iter();
-    let program = iter.next().expect("argv non-empty");
-    let mut builder = CommandBuilder::new(program);
-    builder.args(iter);
-    builder
+    Ok((launch, hooks))
 }
 
 impl Drop for Pty {
@@ -1296,37 +1356,39 @@ impl PtyWriter {
     pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + Sync + use<> {
         let queue = self.queue.clone();
         let pump = self.pump.clone();
-        #[cfg(windows)]
-        let cancel_native_write = self.cancel_native_write.clone();
         move || {
             queue.lock().close();
-            #[cfg(windows)]
-            if let Some(cancel) = &cancel_native_write {
-                cancel.cancel();
-            }
             pump.unpark();
         }
     }
 
+    #[cfg(any(unix, test))]
     fn spawn(writer: impl Write + Send + 'static) -> io::Result<Self> {
         Self::spawn_with_capacity(writer, MAX_QUEUED_INPUT)
     }
 
+    #[cfg(any(unix, test))]
     fn spawn_with_capacity(
         writer: impl Write + Send + 'static,
         capacity: usize,
+    ) -> io::Result<Self> {
+        Self::spawn_with_input(writer, capacity, false)
+    }
+
+    fn spawn_with_input(
+        writer: impl Write + Send + 'static,
+        capacity: usize,
+        serialize_write: bool,
     ) -> io::Result<Self> {
         let queue = Arc::new(parking_lot::Mutex::new(WriterQueue::default()));
         let reader = WriterQueueReader(queue.clone());
         let worker = thread::Builder::new()
             .name("pty-writer".into())
-            .spawn(move || pump_writer(writer, reader))?;
+            .spawn(move || pump_writer(writer, reader, serialize_write))?;
         Ok(Self {
             queue,
             capacity,
             pump: worker.thread().clone(),
-            #[cfg(windows)]
-            cancel_native_write: None,
             #[cfg(all(test, windows))]
             worker: Some(worker),
         })
@@ -1342,7 +1404,10 @@ impl PtyWriter {
         if queue.deferred.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        queue.deferred = Some(Vec::new());
+        queue.deferred = Some(HeldInput {
+            bytes: Vec::new(),
+            delivery: InputDelivery::held(),
+        });
         Ok(())
     }
 
@@ -1351,7 +1416,24 @@ impl PtyWriter {
         &mut self,
         data: &[u8],
     ) -> io::Result<()> {
-        self.enqueue(data, false, None)
+        self.write_tracked(data).map(|_| ())
+    }
+
+    pub fn write_tracked(
+        &mut self,
+        data: &[u8],
+    ) -> io::Result<InputDelivery> {
+        self.enqueue(data, false, None, None, None)
+    }
+
+    pub fn write_followup(
+        &mut self,
+        delivery: &InputDelivery,
+        data: &[u8],
+        bypass_deferred: bool,
+    ) -> io::Result<()> {
+        self.enqueue(data, bypass_deferred, None, Some(delivery), None)
+            .map(|_| ())
     }
 
     pub fn reserve_write(
@@ -1378,24 +1460,18 @@ impl PtyWriter {
         data: &[u8],
         reply: bool,
     ) -> io::Result<()> {
-        if !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut queue = self.queue.lock();
-        if queue.closed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        queue.reserved -= reservation.bytes;
-        let mut reservation = reservation;
-        reservation.bytes = 0;
-        if !reply && let Some(deferred) = &mut queue.deferred {
-            deferred.extend_from_slice(data);
-        } else {
-            queue.push(data, None);
-        }
-        drop(queue);
-        self.pump.unpark();
-        Ok(())
+        self.enqueue(data, reply, None, None, Some(reservation))
+            .map(|_| ())
+    }
+
+    pub fn write_reserved_followup(
+        &mut self,
+        delivery: &InputDelivery,
+        reservation: WriteReservation,
+        data: &[u8],
+    ) -> io::Result<()> {
+        self.enqueue(data, true, None, Some(delivery), Some(reservation))
+            .map(|_| ())
     }
 
     /// Queue a terminal-generated reply without waiting for a pending paste.
@@ -1406,7 +1482,7 @@ impl PtyWriter {
         if data.is_empty() {
             return Ok(());
         }
-        self.enqueue(data, true, None)
+        self.enqueue(data, true, None, None, None).map(|_| ())
     }
 
     /// Deliver a sensitive reply only while its recipient is in the foreground.
@@ -1421,35 +1497,57 @@ impl PtyWriter {
             data,
             true,
             Some(Box::new(move || foreground.process_group() == Some(group))),
+            None,
+            None,
         )
+        .map(|_| ())
     }
 
     fn enqueue(
         &mut self,
         data: &[u8],
-        reply: bool,
+        bypass_deferred: bool,
         permitted: Option<Box<dyn Fn() -> bool + Send>>,
-    ) -> io::Result<()> {
+        delivery: Option<&InputDelivery>,
+        mut reservation: Option<WriteReservation>,
+    ) -> io::Result<InputDelivery> {
+        if reservation.as_ref().is_some_and(|reservation| {
+            !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes
+        }) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut queue = self.queue.lock();
+        if let Some(reservation) = &mut reservation {
+            queue.reserved -= reservation.bytes;
+            reservation.bytes = 0;
+        }
+        if delivery.is_some_and(InputDelivery::discarded) {
+            return Ok(InputDelivery::default());
+        }
         if queue.closed {
             debug!("Discarding PTY input: writer is closed");
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if data.len() > queue.available(self.capacity) {
+        if reservation.is_none() && data.len() > queue.available(self.capacity) {
             debug!(
                 "Discarding {} bytes of PTY input: queue is full",
                 data.len()
             );
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if !reply && let Some(deferred) = &mut queue.deferred {
-            deferred.extend_from_slice(data);
-            return Ok(());
+        let held_delivery = delivery.filter(|delivery| delivery.is(DeliveryState::Held));
+        if let Some(deferred) = &mut queue.deferred
+            && held_delivery.map_or(!bypass_deferred, |delivery| {
+                delivery.matches(&deferred.delivery)
+            })
+        {
+            deferred.bytes.extend_from_slice(data);
+            return Ok(deferred.delivery.clone());
         }
-        queue.push(data, permitted);
+        queue.push(data, permitted, held_delivery.cloned().unwrap_or_default());
         drop(queue);
         self.pump.unpark();
-        Ok(())
+        Ok(InputDelivery::default())
     }
 
     /// Discard held user input without affecting queued protocol replies.
@@ -1458,7 +1556,7 @@ impl PtyWriter {
             .lock()
             .deferred
             .take()
-            .is_some_and(|data| !data.is_empty())
+            .is_some_and(|input| !input.bytes.is_empty())
     }
 
     pub fn write_edit_paste(
@@ -1503,7 +1601,7 @@ impl PtyWriter {
         }
         let deferred = queue.deferred.take().unwrap_or_default();
         let mut paste = WriterPaste::new(data, 0..data.len(), bracketed)?;
-        if data.len() + deferred.len() > queue.available(self.capacity) {
+        if data.len() + deferred.bytes.len() > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         paste.held = deferred;
@@ -1536,10 +1634,11 @@ impl PtyWriter {
                     bytes: data.to_vec(),
                     permitted: None,
                     paste: None,
+                    delivery: InputDelivery::default(),
                 },
             );
         } else {
-            queue.push(data, None);
+            queue.push(data, None, InputDelivery::default());
         }
         queue.reserved += release_bytes;
         drop(queue);
@@ -1568,6 +1667,7 @@ impl Drop for WriterQueueReader {
 fn pump_writer(
     mut writer: impl Write,
     reader: WriterQueueReader,
+    serialize_write: bool,
 ) {
     'pump: loop {
         let mut queue = reader.0.lock();
@@ -1603,7 +1703,6 @@ fn pump_writer(
                 .active_paste
                 .as_ref()
                 .is_some_and(|paste| paste.canceled);
-            drop(queue);
 
             let mut end = chunk.bytes.len();
             let mut limit = MAX_READ_CHUNK;
@@ -1652,7 +1751,15 @@ fn pump_writer(
                 }
             }
             let end = (offset + limit).min(end);
-            match writer.write(&chunk.bytes[offset..end]) {
+            let result = if serialize_write {
+                let result = writer.write(&chunk.bytes[offset..end]);
+                drop(queue);
+                result
+            } else {
+                drop(queue);
+                writer.write(&chunk.bytes[offset..end])
+            };
+            match result {
                 Ok(0) => {
                     fail_writer(&reader, io::ErrorKind::WriteZero.into());
                     break 'pump;
@@ -2251,13 +2358,15 @@ mod tests {
         })
         .unwrap();
         writer
-            .enqueue(b"drop", true, Some(Box::new(|| false)))
+            .enqueue(b"drop", true, Some(Box::new(|| false)), None, None)
             .unwrap();
         writer
             .enqueue(
                 b"private text",
                 true,
                 Some(Box::new(move || recipient_present.load(Ordering::Acquire))),
+                None,
+                None,
             )
             .unwrap();
         writer.write_reply(b"!").unwrap();
@@ -2398,6 +2507,92 @@ mod tests {
         let expected = [press.as_slice(), release].concat();
         assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
         respond.send(Ok(expected.len())).unwrap();
+    }
+
+    #[test]
+    fn canceled_paste_discards_followups_but_not_independent_input() {
+        for active in [false, true] {
+            let (mut writer, attempted, respond) = stepped_writer(8192);
+            let independent = writer.write_tracked(b"before").unwrap();
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"before");
+            writer.begin_deferred_write().unwrap();
+            let held = writer.write_tracked(b"held press").unwrap();
+            let release = writer.reserve_write(16).unwrap();
+            writer.finish_deferred_paste(b"paste", false).unwrap();
+            if active {
+                respond.send(Ok(6)).unwrap();
+                assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"paste");
+            }
+            assert!(!held.discarded());
+            writer.write_followup(&held, b"held repeat", true).unwrap();
+            writer.write(b"ordinary").unwrap();
+            writer
+                .write_reserved_followup(&held, release, b"held release")
+                .unwrap();
+            writer.write_interrupt(b"interrupt", 0).unwrap();
+            assert!(held.discarded());
+            assert!(!independent.discarded());
+            let in_flight = if active {
+                b"paste".len()
+            } else {
+                b"before".len()
+            };
+            assert_eq!(
+                writer.queue.lock().bytes,
+                in_flight + b"interruptordinary".len()
+            );
+            let release = writer.reserve_write(16).unwrap();
+            writer
+                .write_reserved_followup(&held, release, b"late release")
+                .unwrap();
+            let release = writer.reserve_write(16).unwrap();
+            writer
+                .write_reserved_followup(&independent, release, b"owed release")
+                .unwrap();
+            assert_eq!(writer.queue.lock().reserved, 0);
+            respond
+                .send(if active {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(6)
+                })
+                .unwrap();
+            writer.write(b"|").unwrap();
+            let mut output = Vec::new();
+            while !output.ends_with(b"|") {
+                let bytes = attempted.recv_timeout(TEST_TIMEOUT).unwrap();
+                output.extend_from_slice(&bytes);
+                respond.send(Ok(bytes.len())).unwrap();
+            }
+            assert_eq!(output, b"interruptordinaryowed release|");
+        }
+    }
+
+    #[test]
+    fn released_held_input_keeps_its_followup_through_a_later_paste() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        writer.begin_deferred_write().unwrap();
+        let held = writer.write_tracked(b"press").unwrap();
+        let release = writer.reserve_write(16).unwrap();
+        writer.finish_deferred_paste(b"first", false).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"first");
+        respond.send(Ok(5)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"press");
+        respond.send(Ok(1)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"ress");
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"discard").unwrap();
+        writer
+            .write_reserved_followup(&held, release, b"release")
+            .unwrap();
+        writer.finish_deferred_paste(b"second", false).unwrap();
+        writer.write_interrupt(b"interrupt", 0).unwrap();
+        assert!(!held.discarded());
+        respond.send(Ok(4)).unwrap();
+        for expected in [b"release".as_slice(), b"interrupt"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
     }
 
     #[test]
@@ -2764,7 +2959,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn default_shell_without_hooks_uses_portable_default_program() {
+    fn default_shell_without_hooks_uses_windows_default_program() {
         let (builder, hooks) = shell_command(None, false, None, None).unwrap();
 
         assert!(builder.is_default_prog());
@@ -3147,6 +3342,61 @@ mod tests {
     }
 
     #[cfg(windows)]
+    const ARGV_FIXTURE: [&str; 6] = [
+        "",
+        "two words",
+        "a\"b",
+        r#"ends with \"#,
+        r#"backslash\"quote"#,
+        "%PATH% & |",
+    ];
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_argv_fixture() {
+        if std::env::var_os("TERM41_CONPTY_ARGV_FIXTURE").is_none() {
+            return;
+        }
+        let actual: Vec<_> = std::env::args_os().skip(5).collect();
+        assert_eq!(actual, ARGV_FIXTURE.map(OsString::from));
+        assert_eq!(std::fs::read("cwd marker").unwrap(), b"expected cwd");
+        std::process::exit(37);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_launch_preserves_native_argv_environment_and_cwd() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("cwd marker"), b"expected cwd").unwrap();
+        let mut argv = vec![std::env::current_exe().unwrap().into_os_string()];
+        argv.extend(
+            ["--exact", "tests::conpty_argv_fixture", "--nocapture", "--"].map(OsString::from),
+        );
+        argv.extend(ARGV_FIXTURE.map(OsString::from));
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        environment.push(("TERM41_CONPTY_ARGV_FIXTURE".into(), "1".into()));
+        let (exited, exit) = mpsc::channel();
+        let _session = Pty::spawn(
+            42u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(argv),
+            Some(&environment),
+            false,
+            Some(cwd.path().to_owned()),
+            Arc::default(),
+            move |_, status| {
+                let _ = exited.send(status.map(|status| status.exit_code()));
+            },
+        )
+        .unwrap();
+        assert_eq!(exit.recv_timeout(TEST_TIMEOUT).unwrap(), Some(37));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn explicit_cmd_runs_a_quoted_batch_path_with_a_quoted_argument() {
         let dir = tempfile::tempdir().unwrap();
@@ -3301,10 +3551,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn default_shell_accepts_missing_and_relative_comspec() {
-        let mut builder = CommandBuilder::new_default_prog();
-        builder.env_remove("ComSpec");
-        builder.env_remove("PATH");
-        let shell = builder.get_shell();
+        let builder = WindowsCommand::new(LaunchCommand::Argv(Vec::new()), Some(&[]), None);
+        let shell = builder.default_shell_path().unwrap();
         let shell = std::path::Path::new(&shell);
         assert!(shell.is_absolute() && shell.is_file());
         let cwd =
@@ -3313,7 +3561,6 @@ mod tests {
         std::fs::create_dir_all(&relative).unwrap();
         let relative_shell = relative.join("cmd.exe");
         std::fs::copy(shell, &relative_shell).unwrap();
-        let system = native_pty_system();
         for (comspec, directory, expected_shell) in [
             (None, cwd.as_path(), shell),
             (Some("cmd.exe"), cwd.as_path(), shell),
@@ -3324,18 +3571,25 @@ mod tests {
             ),
         ] {
             let mut builder = builder.clone();
-            builder.cwd(directory);
+            builder.set_cwd(directory);
             if let Some(comspec) = comspec {
                 builder.env("ComSpec", comspec);
             }
-            assert_eq!(std::path::Path::new(&builder.get_shell()), expected_shell);
-            let pair = system.openpty(PtySize::default()).unwrap();
-            let mut writer = pair.master.take_writer().unwrap();
-            let mut child = pair.slave.spawn_command(builder).unwrap();
-            writer.write_all(b"exit /B 23\r").unwrap();
+            assert_eq!(
+                std::path::Path::new(&builder.default_shell_path().unwrap()),
+                expected_shell
+            );
+            let windows::Session {
+                console: _console,
+                output: _output,
+                mut input,
+                process,
+                ..
+            } = PlatformMaster::spawn(pty_size(80, 24, 8, 16), builder).unwrap();
+            input.write_all(b"exit /B 23\r").unwrap();
             let deadline = Instant::now() + TEST_TIMEOUT;
             let status = loop {
-                if let Some(status) = child.try_wait().unwrap() {
+                if let Some(status) = process.try_wait().unwrap() {
                     break status;
                 }
                 assert!(Instant::now() < deadline, "default shell did not exit");
@@ -3477,17 +3731,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn conpty_cancellation_signaled_before_read_still_wakes_it() {
-        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-        let console = (pair.master.as_ref() as &dyn MasterPty)
-            .downcast_ref::<ConPtyMasterPty>()
-            .unwrap();
-        let (mut reader, cancel) = console.take_reader().unwrap();
+        let command = WindowsCommand::new(LaunchCommand::Argv(Vec::new()), None, None);
+        let windows::Session {
+            console: _console,
+            mut output,
+            input: _input,
+            process,
+            ..
+        } = PlatformMaster::spawn(pty_size(80, 24, 8, 16), command).unwrap();
+        let process = ChildGuard {
+            child: process,
+            reaped: false,
+        };
+        let cancel = output.stop_handle();
         cancel.cancel();
         let (done, result) = mpsc::channel();
         let pump = thread::spawn(move || {
             let mut data = [0; MAX_READ_CHUNK];
             loop {
-                match reader.read(&mut data) {
+                match output.read(&mut data) {
                     Ok(read) if read != 0 => {}
                     outcome => {
                         done.send(outcome).unwrap();
@@ -3501,21 +3763,7 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::Interrupted
         ));
         pump.join().unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn conpty_cancellation_signaled_before_write_rejects_it() {
-        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-        let console = (pair.master.as_ref() as &dyn MasterPty)
-            .downcast_ref::<ConPtyMasterPty>()
-            .unwrap();
-        let (mut writer, cancel) = console.take_cancelable_writer().unwrap();
-        cancel.cancel();
-        assert_eq!(
-            writer.write(b"late input").unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        drop(process);
     }
 
     #[cfg(windows)]
@@ -3559,6 +3807,8 @@ mod tests {
                     let _ = attempt.try_send(());
                     true
                 })),
+                None,
+                None,
             )
             .unwrap();
         attempted.recv_timeout(TEST_TIMEOUT).unwrap();

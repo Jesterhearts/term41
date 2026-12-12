@@ -883,7 +883,9 @@ fn handle_command_editor_input(
             EditOutcome::Canceled => {
                 if control_c {
                     super::shell_editing::invalidate_shell_submission(target);
-                    if target.writer.write_interrupt(b"\x03", 0).is_ok() {
+                    let result = target.writer.write_interrupt(b"\x03", 0);
+                    discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
+                    if result.is_ok() {
                         super::shell_editing::suspend_shell_editing_at(target, prompt);
                         unpark_thread_if_started(&target.terminal_thread);
                         (true, None)
@@ -1062,7 +1064,7 @@ pub(crate) fn request_local_paste(
             requested_at,
             destination,
             skip_submit_guard: false,
-            awaiting_consent: false,
+            raw_review: None,
             foreground,
             editor_actions: Vec::new(),
             search_keys: Vec::new(),
@@ -1142,7 +1144,6 @@ fn is_paste_submit_key(
 
 // Bound how long later terminal writes can wait for the clipboard.
 const LOCAL_PASTE_TIMEOUT: Duration = Duration::from_secs(1);
-const RAW_PASTE_CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RAW_PASTE_REVIEW_BYTES: usize = 16 * 1024;
 
 pub(crate) fn expire_local_pastes(
@@ -1157,16 +1158,14 @@ pub(crate) fn expire_local_pastes(
         let Some(pending) = &endpoint.pending_local_paste else {
             continue;
         };
-        let deadline = pending.requested_at
-            + if pending.awaiting_consent {
-                RAW_PASTE_CONSENT_TIMEOUT
-            } else {
-                LOCAL_PASTE_TIMEOUT
-            };
+        let deadline = pending.raw_review.as_ref().map_or(
+            pending.requested_at + LOCAL_PASTE_TIMEOUT,
+            super::permissions::RawPasteReview::deadline,
+        );
         if now >= deadline
-            || (pending.awaiting_consent && endpoint.route.exited.load(Ordering::Acquire))
+            || (pending.raw_review.is_some() && endpoint.route.exited.load(Ordering::Acquire))
         {
-            expired_consent |= pending.awaiting_consent;
+            expired_consent |= pending.raw_review.is_some();
             let pending = endpoint.pending_local_paste.take().unwrap();
             let canceled = cancel_pending_paste(
                 endpoint,
@@ -1204,8 +1203,9 @@ fn cancel_pending_paste(
     // The queued input may submit a command that depended on the pasted text.
     match pending.destination {
         LocalPasteDestination::Terminal => {
-            settle_deferred_input(devices, tab_id, false);
-            endpoint.writer.cancel_deferred_write()
+            let canceled = endpoint.writer.cancel_deferred_write();
+            discard_unforwarded_input(devices, tab_id);
+            canceled
         }
         LocalPasteDestination::Editor => !pending.editor_actions.is_empty(),
         LocalPasteDestination::Search => {
@@ -1222,7 +1222,7 @@ pub(super) fn cancel_raw_paste_on_detach(
     if let Some(endpoint) = host.input.endpoints.get_mut(&tab_id)
         && let Some(pending) = endpoint
             .pending_local_paste
-            .take_if(|paste| paste.awaiting_consent)
+            .take_if(|paste| paste.raw_review.is_some())
     {
         cancel_pending_paste(
             endpoint,
@@ -1246,36 +1246,24 @@ fn cancel_paste_for_interrupt(
     }
 }
 
-fn settle_deferred_input(
+fn discard_unforwarded_input(
     (keyboard, mouse): (&mut KeyboardRuntime, &mut super::MouseRuntime),
     tab_id: TabId,
-    committed: bool,
 ) {
-    keyboard.forwarded_keys.retain(|_, key| {
-        if key.tab_id != tab_id || !key.deferred {
-            return true;
-        }
-        key.deferred = false;
-        committed
-    });
+    keyboard
+        .forwarded_keys
+        .retain(|_, key| key.tab_id != tab_id || !key.delivery.discarded());
     for owner in &mut keyboard.dec_modifier_owners {
-        if let Some(press) = owner
-            && press.tab_id == tab_id
-            && press.deferred
+        if owner
+            .as_ref()
+            .is_some_and(|press| press.tab_id == tab_id && press.delivery.discarded())
         {
-            press.deferred = false;
-            if !committed {
-                *owner = None;
-            }
+            *owner = None;
         }
     }
-    mouse.reported_presses.retain(|_, press| {
-        if press.tab != tab_id || !press.deferred {
-            return true;
-        }
-        press.deferred = false;
-        committed
-    });
+    mouse
+        .reported_presses
+        .retain(|_, press| press.tab != tab_id || !press.delivery.discarded());
 }
 
 fn show_paste_cancellation(
@@ -1316,7 +1304,7 @@ pub(crate) fn finish_local_paste(
     if endpoint.pending_local_paste.as_ref().is_none_or(|pending| {
         pending.requested_at != requested_at
             || pending.destination != target.destination
-            || pending.awaiting_consent
+            || pending.raw_review.is_some()
     }) {
         return;
     }
@@ -1356,7 +1344,7 @@ pub(crate) fn finish_local_paste(
                 } else if !raw_paste_target_matches(endpoint, target, pending.foreground) {
                     Err("Paste canceled because the terminal state changed")
                 } else {
-                    pending.awaiting_consent = true;
+                    pending.raw_review = Some(super::permissions::RawPasteReview::new(requested_at));
                     endpoint.pending_local_paste = Some(pending);
                     super::request_permission(
                         host,
@@ -1370,14 +1358,7 @@ pub(crate) fn finish_local_paste(
                     return;
                 }
             }
-            LocalPasteDestination::Terminal => finish_terminal_paste(
-                endpoint,
-                tab_id,
-                target,
-                &text,
-                None,
-                (&mut host.keyboard, &mut host.mouse),
-            ),
+            LocalPasteDestination::Terminal => finish_terminal_paste(endpoint, target, &text, None),
         }
     } else {
         Err("Clipboard paste returned no text")
@@ -1414,11 +1395,13 @@ pub(super) fn raw_paste_pending(
         endpoint
             .pending_local_paste
             .as_ref()
-            .is_some_and(|pending| pending.awaiting_consent && pending.requested_at == requested_at)
+            .is_some_and(|pending| {
+                pending.raw_review.is_some() && pending.requested_at == requested_at
+            })
     })
 }
 
-fn raw_paste_target_matches(
+pub(super) fn raw_paste_target_matches(
     endpoint: &InputEndpoint,
     target: LocalPasteTarget,
     foreground: Option<u32>,
@@ -1446,7 +1429,7 @@ fn resolve_raw_paste(
     let devices = (&mut host.keyboard, &mut host.mouse);
     let result = if decision == PermissionDecision::Deny {
         Err("Multiline paste canceled")
-    } else if requested_at.elapsed() >= RAW_PASTE_CONSENT_TIMEOUT {
+    } else if Instant::now() >= pending.raw_review.as_ref().unwrap().deadline() {
         Err("Clipboard paste request expired")
     } else if !active
         || host.input.closing_tabs.contains(&tab_id)
@@ -1454,14 +1437,7 @@ fn resolve_raw_paste(
     {
         Err("Paste canceled because the terminal state changed")
     } else {
-        finish_terminal_paste(
-            endpoint,
-            tab_id,
-            target,
-            text,
-            Some(pending.foreground),
-            (&mut *devices.0, &mut *devices.1),
-        )
+        finish_terminal_paste(endpoint, target, text, Some(pending.foreground))
     };
     if let Err(reason) = result {
         let canceled = cancel_pending_paste(endpoint, &pending, devices, tab_id);
@@ -1474,11 +1450,9 @@ fn resolve_raw_paste(
 
 fn finish_terminal_paste(
     endpoint: &mut InputEndpoint,
-    tab_id: TabId,
     target: LocalPasteTarget,
     text: &str,
     consent_foreground: Option<Option<u32>>,
-    devices: (&mut KeyboardRuntime, &mut super::MouseRuntime),
 ) -> Result<(), &'static str> {
     super::shell_editing::invalidate_shell_submission(endpoint);
     let mut terminal = endpoint.terminal.lock();
@@ -1507,7 +1481,6 @@ fn finish_terminal_paste(
         .map_err(|_| "Could not paste: terminal input is full or closed; queued input canceled")?;
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    settle_deferred_input(devices, tab_id, true);
     super::shell_editing::suspend_shell_editing_at(endpoint, target.prompt);
     unpark_thread_if_started(&endpoint.terminal_thread);
     Ok(())
@@ -2126,24 +2099,26 @@ fn handle_key_press(
     let Some(target) = host.input.endpoints.get_mut(&active_tab_id) else {
         return;
     };
-    let deferred = super::terminal_paste_pending(target);
     let interrupt = plain_control_character_key(local_key, modifiers, "c");
 
     if let Some(selector) = dec_udk_selector(&key, host.keyboard.modifiers) {
         let bytes = { target.terminal.lock().user_defined_key(selector) };
         if let Some(bytes) = bytes {
             super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-            if let Err(error) = target.writer.write(&bytes) {
-                show_pty_input_error(host, error);
-                return;
-            }
+            let delivery = match target.writer.write_tracked(&bytes) {
+                Ok(delivery) => delivery,
+                Err(error) => {
+                    show_pty_input_error(host, error);
+                    return;
+                }
+            };
             super::handoff_shell_input(target, &bytes);
             reset_viewport_and_invalidate(&mut target.terminal.lock());
             record_forwarded_key(
                 &mut host.keyboard,
                 physical,
                 active_tab_id,
-                deferred,
+                delivery,
                 ForwardedKeyEncoding::Sequence(bytes),
                 None,
             );
@@ -2208,7 +2183,9 @@ fn handle_key_press(
         let release_bytes = if release_identity.is_some() { 64 } else { 0 };
         let result = if interrupt {
             super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-            target.writer.write_interrupt(&bytes, release_bytes)
+            let result = target.writer.write_interrupt(&bytes, release_bytes);
+            discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), active_tab_id);
+            result.map(|reservation| (pty_pipe41::InputDelivery::default(), reservation))
         } else {
             let reservation = if release_bytes != 0 {
                 target.writer.reserve_write(release_bytes).map(Some)
@@ -2217,12 +2194,12 @@ fn handle_key_press(
             };
             reservation.and_then(|reservation| {
                 super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-                target.writer.write(&bytes)?;
-                Ok(reservation)
+                let delivery = target.writer.write_tracked(&bytes)?;
+                Ok((delivery, reservation))
             })
         };
-        let release = match result {
-            Ok(reservation) => release_identity.zip(reservation),
+        let (delivery, release) = match result {
+            Ok((delivery, reservation)) => (delivery, release_identity.zip(reservation)),
             Err(error) => {
                 show_pty_input_error(host, error);
                 return;
@@ -2234,7 +2211,7 @@ fn handle_key_press(
             &mut host.keyboard,
             physical,
             active_tab_id,
-            deferred,
+            delivery,
             ForwardedKeyEncoding::Terminal {
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
@@ -2283,25 +2260,29 @@ fn handle_key_press(
 
     if let Some(bytes) = bytes {
         super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-        if let Err(error) =
-            crate::perf_ctrl_c::record_ctrl_c_write(active_tab_id, ctrl_c_started, || {
-                if interrupt {
-                    target.writer.write_interrupt(&bytes, 0).map(|_| ())
-                } else {
-                    target.writer.write(&bytes)
-                }
-            })
-        {
-            show_pty_input_error(host, error);
-            return;
-        }
+        let result = crate::perf_ctrl_c::record_ctrl_c_write(active_tab_id, ctrl_c_started, || {
+            if interrupt {
+                let result = target.writer.write_interrupt(&bytes, 0);
+                discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), active_tab_id);
+                result.map(|_| pty_pipe41::InputDelivery::default())
+            } else {
+                target.writer.write_tracked(&bytes)
+            }
+        });
+        let delivery = match result {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                show_pty_input_error(host, error);
+                return;
+            }
+        };
         super::handoff_shell_input(target, &bytes);
         reset_viewport_and_invalidate(&mut target.terminal.lock());
         record_forwarded_key(
             &mut host.keyboard,
             physical,
             active_tab_id,
-            deferred,
+            delivery,
             ForwardedKeyEncoding::Terminal {
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
@@ -2339,6 +2320,9 @@ pub(crate) fn handle_key_release(
     let Some(forwarded) = host.keyboard.forwarded_keys.remove(&physical) else {
         return;
     };
+    if forwarded.delivery.discarded() {
+        return;
+    }
     let Some((identity, reservation)) = forwarded.release else {
         return;
     };
@@ -2369,9 +2353,10 @@ pub(crate) fn handle_key_release(
         modifiers.remove(ModifiersState::ALT);
     }
     let bytes = identity.release(modifiers, host.keyboard.lock_keys, c1_mode);
-    if let Err(error) = target
-        .writer
-        .write_reserved(reservation, &bytes, !forwarded.deferred)
+    if let Err(error) =
+        target
+            .writer
+            .write_reserved_followup(&forwarded.delivery, reservation, &bytes)
     {
         show_pty_input_error(host, error);
         return;
@@ -2388,7 +2373,7 @@ fn record_forwarded_key(
     keyboard: &mut KeyboardRuntime,
     physical: PhysicalKey,
     tab_id: TabId,
-    deferred: bool,
+    delivery: pty_pipe41::InputDelivery,
     encoding: ForwardedKeyEncoding,
     release: Option<(KittyKeyIdentity, pty_pipe41::WriteReservation)>,
 ) {
@@ -2396,7 +2381,7 @@ fn record_forwarded_key(
         physical,
         ForwardedKey {
             tab_id,
-            deferred,
+            delivery,
             encoding,
             release,
         },
@@ -2410,6 +2395,9 @@ fn forward_recorded_repeat(
     current_text: Option<&str>,
 ) {
     let forwarded = &host.keyboard.forwarded_keys[&physical];
+    if forwarded.delivery.discarded() {
+        return;
+    }
     let Some(target) = host.input.endpoints.get_mut(&forwarded.tab_id) else {
         return;
     };
@@ -2500,13 +2488,10 @@ fn forward_recorded_repeat(
         return;
     };
     super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-    let written = if !forwarded.deferred && forwarded.release.is_some() {
-        // Repeats of a press already sent to the terminal must use the same
-        // queue as its release, including if the pending paste is canceled.
-        target.writer.write_reply(&bytes)
-    } else {
-        target.writer.write(&bytes)
-    };
+    let written =
+        target
+            .writer
+            .write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some());
     if let Err(error) = written {
         show_pty_input_error(host, error);
         return;
@@ -2702,10 +2687,10 @@ fn send_dec_modifier_press(
         )
     };
     let release = target.writer.reserve_write(release_bytes.len()).ok()?;
-    target.writer.write(&bytes).ok()?;
+    let delivery = target.writer.write_tracked(&bytes).ok()?;
     Some(super::ModifierPress {
         tab_id,
-        deferred: super::terminal_paste_pending(target),
+        delivery,
         release_bytes,
         release,
     })
@@ -2716,9 +2701,11 @@ fn send_dec_modifier_release(
     press: super::ModifierPress,
 ) {
     if let Some(target) = input.endpoints.get_mut(&press.tab_id) {
-        let _ = target
-            .writer
-            .write_reserved(press.release, &press.release_bytes, !press.deferred);
+        let _ = target.writer.write_reserved_followup(
+            &press.delivery,
+            press.release,
+            &press.release_bytes,
+        );
     }
 }
 
@@ -2920,7 +2907,7 @@ fn route_local_input(
         let awaiting_consent = target
             .pending_local_paste
             .as_ref()
-            .is_some_and(|paste| paste.awaiting_consent);
+            .is_some_and(|paste| paste.raw_review.is_some());
         cancel_paste_for_interrupt(target, (&mut host.keyboard, &mut host.mouse), tab_id);
         if awaiting_consent {
             super::permissions::discard_stale_raw_paste_permissions(host);
@@ -5632,6 +5619,130 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn raw_paste_review_grants_more_time_only_for_new_pages() {
+        use super::super::permissions::RAW_PASTE_REVIEW_IDLE;
+        use super::super::permissions::RawPasteReview;
+        use super::super::permissions::navigate_permission_modal_at;
+
+        let (mut host, replies) = super::super::tests::headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
+            tab,
+            term.inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        let read =
+            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
+        assert_eq!(read(&mut reader, b"ready"), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.input.window_focused = true;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let text = format!("{}end|", "line\n".repeat(55));
+        begin_raw_paste_test(&mut host, tab, &text);
+        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+
+        let now = Instant::now();
+        let requested_at = now - RAW_PASTE_REVIEW_IDLE - Duration::from_secs(5);
+        let initial_deadline = requested_at + RAW_PASTE_REVIEW_IDLE;
+        let pending = host
+            .input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .pending_local_paste
+            .as_mut()
+            .unwrap();
+        pending.requested_at = requested_at;
+        pending.raw_review = Some(RawPasteReview::new(requested_at));
+        let PermissionRequest::RawPaste {
+            requested_at: modal_request,
+            ..
+        } = &mut host.modals.permission_modal.as_mut().unwrap().request
+        else {
+            panic!("expected a raw paste review");
+        };
+        *modal_request = requested_at;
+
+        let present = |host: &WindowHost, at| {
+            let state = host.render.input_state.lock();
+            let geometry =
+                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+            let view = state.permission_modal.as_ref().unwrap();
+            view.acknowledge_if_readable(geometry, at);
+            view.layout(geometry).page.unwrap()
+        };
+        let first_progress = initial_deadline - Duration::from_secs(1);
+        navigate_permission_modal_at(&mut host, true, first_progress);
+        assert_eq!(
+            expire_local_pastes(&mut host, first_progress),
+            Some(initial_deadline)
+        );
+        assert_eq!(present(&host, first_progress).0, 0);
+        navigate_permission_modal_at(&mut host, true, first_progress);
+        let renewed_deadline = first_progress + RAW_PASTE_REVIEW_IDLE;
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+        let (page, pages) = present(&host, now);
+        assert!(pages > 2);
+        assert_eq!(page, 1);
+        paste_test_key(
+            &mut host,
+            Key::Named(NamedKey::PageDown),
+            KeyCode::PageDown,
+            true,
+        );
+        paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+        assert!(host.modals.permission_modal.is_some());
+        assert_eq!(present(&host, now).0, 1);
+
+        let mut processor = terminal41::TerminalProcessor::new();
+        let terminal = host.input.endpoints[&tab].terminal.clone();
+        let _ = processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004h");
+        navigate_permission_modal_at(&mut host, true, now);
+        assert_eq!(present(&host, now).0, 2);
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+        let _ = processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004l");
+        navigate_permission_modal_at(&mut host, false, now);
+
+        navigate_permission_modal_at(&mut host, false, now);
+        assert_eq!(present(&host, now).0, 0);
+        navigate_permission_modal_at(&mut host, true, now);
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+
+        host.handle_resize(winit::dpi::PhysicalSize::new(400, 240));
+        assert_eq!(present(&host, now).0, 0);
+        navigate_permission_modal_at(&mut host, true, now);
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+
+        let (_, pages) = present(&host, now);
+        for expected_page in 1..pages {
+            assert_eq!(
+                present(&host, now - Duration::from_secs(1)).0,
+                expected_page
+            );
+            if expected_page + 1 < pages {
+                navigate_permission_modal_at(&mut host, true, now);
+            }
+        }
+        assert_eq!(
+            expire_local_pastes(&mut host, now),
+            Some(now + RAW_PASTE_REVIEW_IDLE)
+        );
+        paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+        assert!(host.modals.permission_modal.is_none());
+        assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+        assert_eq!(read(&mut reader, b"|"), text.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn raw_multiline_paste_does_not_survive_target_change_or_expiry() {
         let (mut host, replies) = super::super::tests::headless_host();
         let tab = TabId(1);
@@ -5694,14 +5805,12 @@ mod tests {
                     host.input.endpoints.insert(tab, endpoint);
                 }
                 _ => {
+                    let deadline = requested_at + super::super::permissions::RAW_PASTE_REVIEW_IDLE;
                     assert_eq!(
                         expire_local_pastes(&mut host, requested_at + LOCAL_PASTE_TIMEOUT),
-                        Some(requested_at + RAW_PASTE_CONSENT_TIMEOUT)
+                        Some(deadline)
                     );
-                    assert_eq!(
-                        expire_local_pastes(&mut host, requested_at + RAW_PASTE_CONSENT_TIMEOUT),
-                        None
-                    );
+                    assert_eq!(expire_local_pastes(&mut host, deadline), None);
                 }
             }
             assert!(host.modals.permission_modal.is_none());
@@ -6099,23 +6208,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ctrl_c_cuts_off_an_accepted_clipboard_paste() {
+        use winit::event::MouseButton;
+
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
         use super::super::tests::test_pty;
         use crate::app::AppEvent;
 
         let gate = tempfile::tempdir().unwrap();
-        let script = format!(
-            "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null; printf paused; while [ ! \
-             -f '{}' ]; do sleep 0.01; done; exec cat",
-            gate.path().join("read").display(),
-        );
         for (bracketed, kitty, first, interrupt) in [
             (false, false, b"ppaused".as_slice(), b"\x03".as_slice()),
             (true, false, b"\x1bpaused", b"\x03"),
-            (true, true, b"\x1bpaused", b"\x1b[99;5:1u\x1b[99;5:3u"),
+            (
+                true,
+                true,
+                b"\x1b[97;1:1u\x1bpaused",
+                b"\x1b[99;5:1u\x1b[99;5:3u",
+            ),
         ] {
             let read = gate.path().join("read");
+            let count = first.len() - b"paused".len();
+            let script = format!(
+                "stty raw -echo; printf ready; dd bs=1 count={count} 2>/dev/null; printf paused; \
+                 while [ ! -f '{}' ]; do sleep 0.01; done; exec cat",
+                read.display(),
+            );
             let (mut host, replies) = headless_host();
             let tab = TabId(1);
             let mut term = TestTerm::new_80x24();
@@ -6124,7 +6241,15 @@ mod tests {
                 term.process(b"\x1b[?2004h");
             }
             if kitty {
-                term.process(b"\x1b[>11u");
+                let config = config41::Config {
+                    feature_permissions: config41::FeaturePermissions {
+                        udks: config41::ProgramAllowlist::AllowAll,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                term.apply_settings((&config).into());
+                term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[>11u\x1b[4;2+r");
             }
             let text = "p".repeat(1024 * 1024);
             term.clipboard.set(ClipboardKind::Clipboard, &text);
@@ -6133,12 +6258,33 @@ mod tests {
             assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
+            let key = |host: &mut WindowHost, text: &str, code, repeat| {
+                paste_test_key(host, Key::Character(text.into()), code, repeat);
+            };
+            if kitty {
+                {
+                    let mut state = host.render.input_state.lock();
+                    state.cell_width = 8;
+                    state.cell_height = 16;
+                    state.tab_count = 1;
+                }
+                host.metrics.window_size = (640, 408);
+                host.mouse.pos = (12.0, 40.0);
+                key(&mut host, "a", KeyCode::KeyA, false);
+            }
             request_local_paste(
                 &mut host,
                 tab,
                 ClipboardKind::Clipboard,
                 LocalPasteDestination::Terminal,
             );
+            if kitty {
+                key(&mut host, "b", KeyCode::KeyB, false);
+                super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Left, false);
+                assert!(host.mouse.reported_presses.contains_key(&MouseButton::Left));
+                handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+                assert!(host.keyboard.dec_modifier_owners[1].is_some());
+            }
             loop {
                 if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
                     replies.recv_timeout(timeout).unwrap()
@@ -6149,10 +6295,30 @@ mod tests {
             }
             assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
             assert_eq!(read_pty_until(&mut reader, b"paused", timeout), first);
+            if kitty {
+                key(&mut host, "b", KeyCode::KeyB, true);
+            }
             press_ctrl_c(&mut host);
+            let mut suffix = interrupt.to_vec();
+            if kitty {
+                host.keyboard.modifiers = ModifiersState::CONTROL;
+                handle_modifiers_changed(&mut host, ModifiersState::empty());
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyB));
+                super::super::mouse::handle_mouse_input(&mut host, false, MouseButton::Left, false);
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
+                suffix.extend_from_slice(b"\x1b[97;1:3u");
+            }
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            suffix.push(b'|');
             std::fs::write(&read, b"").unwrap();
-            let output = read_pty_until(&mut reader, interrupt, timeout);
-            let prefix = output.strip_suffix(interrupt).unwrap();
+            let output = read_pty_until(&mut reader, b"|", timeout);
+            let prefix = output.strip_suffix(suffix.as_slice()).unwrap();
             let body = if bracketed {
                 prefix
                     .strip_prefix(b"[200~")

@@ -1,3 +1,4 @@
+use std::time::Duration;
 use std::time::Instant;
 
 use super::PermissionDecision;
@@ -15,6 +16,48 @@ use crate::renderer::PermissionModal;
 
 pub(crate) const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
+
+pub(super) const RAW_PASTE_REVIEW_IDLE: Duration = Duration::from_secs(60);
+const RAW_PASTE_REVIEW_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) struct RawPasteReview {
+    deadline: Instant,
+    expires_at: Instant,
+    reviewed_bytes: usize,
+}
+
+impl RawPasteReview {
+    pub(super) fn new(requested_at: Instant) -> Self {
+        Self {
+            deadline: requested_at + RAW_PASTE_REVIEW_IDLE,
+            expires_at: requested_at + RAW_PASTE_REVIEW_LIFETIME,
+            reviewed_bytes: 0,
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn can_advance(
+        &self,
+        now: Instant,
+        reviewed_bytes: usize,
+    ) -> bool {
+        now < self.deadline && reviewed_bytes > self.reviewed_bytes
+    }
+
+    fn advance(
+        &mut self,
+        now: Instant,
+        reviewed_bytes: usize,
+    ) {
+        if self.can_advance(now, reviewed_bytes) {
+            self.reviewed_bytes = reviewed_bytes;
+            self.deadline = (now + RAW_PASTE_REVIEW_IDLE).min(self.expires_at);
+        }
+    }
+}
 
 pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
     let state = host.render.input_state.lock();
@@ -36,17 +79,48 @@ pub(super) fn navigate_permission_modal(
     host: &mut WindowHost,
     forward: bool,
 ) {
-    let changed = {
+    navigate_permission_modal_at(host, forward, Instant::now());
+}
+
+pub(super) fn navigate_permission_modal_at(
+    host: &mut WindowHost,
+    forward: bool,
+    now: Instant,
+) {
+    let Some(modal) = &mut host.modals.permission_modal else {
+        return;
+    };
+    let reviewed_bytes = {
         let mut state = host.render.input_state.lock();
         let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
         state
             .permission_modal
             .as_mut()
-            .is_some_and(|modal| modal.navigate(geometry, forward, Instant::now()))
+            .and_then(|view| view.navigate_with_review_progress(geometry, forward, now))
     };
-    if changed {
-        if let Some(modal) = &mut host.modals.permission_modal {
-            modal.pressed = None;
+    if let Some(reviewed_bytes) = reviewed_bytes {
+        modal.pressed = None;
+        if forward
+            && let PermissionRequest::RawPaste {
+                requested_at,
+                target,
+                ..
+            } = &modal.request
+            && host.input.active_tab == Some(modal.tab_id)
+            && !host.input.closing_tabs.contains(&modal.tab_id)
+            && host.input.pending_tab_focus.is_none()
+            && let Some(endpoint) = host.input.endpoints.get_mut(&modal.tab_id)
+            && let Some(pending) = &endpoint.pending_local_paste
+            && pending.requested_at == *requested_at
+            && let Some(review) = &pending.raw_review
+            && review.can_advance(now, reviewed_bytes)
+            && super::input::raw_paste_target_matches(endpoint, *target, pending.foreground)
+            && let Some(review) = endpoint
+                .pending_local_paste
+                .as_mut()
+                .and_then(|pending| pending.raw_review.as_mut())
+        {
+            review.advance(now, reviewed_bytes);
         }
         notify_interaction_changed(
             &host.input,
@@ -311,5 +385,33 @@ pub(crate) fn discard_tab_permissions(
         settle_permission_modal(host, PermissionDecision::Deny);
     } else {
         show_next_permission(host);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_paste_review_cannot_extend_at_expiry_or_beyond_the_lifetime() {
+        let request = Instant::now();
+        let mut review = RawPasteReview::new(request);
+        review.advance(request + RAW_PASTE_REVIEW_IDLE, 1);
+        assert_eq!(review.deadline(), request + RAW_PASTE_REVIEW_IDLE);
+
+        let lifetime = request + RAW_PASTE_REVIEW_LIFETIME;
+        let mut now = request + RAW_PASTE_REVIEW_IDLE / 2;
+        let mut bytes = 0;
+        while now < lifetime {
+            bytes += 1;
+            review.advance(now, bytes);
+            assert_eq!(
+                review.deadline(),
+                (now + RAW_PASTE_REVIEW_IDLE).min(lifetime)
+            );
+            now += RAW_PASTE_REVIEW_IDLE / 2;
+        }
+        review.advance(lifetime, bytes + 1);
+        assert_eq!(review.deadline(), lifetime);
     }
 }
