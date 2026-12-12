@@ -145,6 +145,11 @@ pub(crate) fn apply(
             if bytes.starts_with(b"133;A;term41=")
                 || bytes.starts_with(b"133;B;term41=")
                 || bytes.starts_with(b"133;C;term41=")
+                || bytes.strip_prefix(b"133;D;").is_some_and(|args| {
+                    args.splitn(2, |&byte| byte == b';')
+                        .nth(1)
+                        .is_some_and(|args| args.starts_with(b"term41="))
+                })
                 || bytes.starts_with(b"133;P;term41=")
                 || bytes.starts_with(b"133;H;term41="));
     let action = dispatch::classify_action(
@@ -304,7 +309,7 @@ pub(crate) fn apply(
     if terminal.on_alt_screen != was_on_alt_screen {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
         terminal.clear_selection();
-        terminal.shell_prompt_trust.reset_prompt();
+        terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
     }
     if had_selection_before_archive {
         if terminal.selection.is_none() {

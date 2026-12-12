@@ -521,12 +521,13 @@ mod tests {
             ..Default::default()
         };
         let mut most_recent = "";
-        for (report, shell, policy, command, save) in [
-            ("", "", "", "echo no history report", true),
+        for (report, shell, policy, completion, command, save) in [
+            ("", "", "", "D;0", "echo no history report", true),
             (
                 "\x1b]133;H;term41=test-token;unknown\x07",
                 "",
                 "",
+                "D;0",
                 "echo unknown report",
                 true,
             ),
@@ -534,6 +535,7 @@ mod tests {
                 "\x1b]133;H;term41=wrong;disabled\x07",
                 "",
                 "",
+                "D;0",
                 "echo wrong token",
                 true,
             ),
@@ -541,14 +543,16 @@ mod tests {
                 "\x1b]133;H;term41=test-token;disabled\x07",
                 "",
                 "",
+                "D;0",
                 "echo disabled",
                 false,
             ),
-            ("", "", "", " echo leading space", false),
+            ("", "", "", "D;0", " echo leading space", false),
             (
                 "",
                 ";term41=test-token;zsh=1",
                 ";zsh-history-filtered",
+                "D;0",
                 "echo zsh filtered",
                 false,
             ),
@@ -556,6 +560,7 @@ mod tests {
                 "",
                 ";term41=test-token;zsh=2",
                 "",
+                "D;0",
                 "echo zsh unknown",
                 false,
             ),
@@ -563,6 +568,7 @@ mod tests {
                 "",
                 ";term41=test-token;zsh=3",
                 ";zsh-history",
+                "D;0",
                 "echo zsh allowed",
                 true,
             ),
@@ -570,8 +576,49 @@ mod tests {
                 "",
                 ";term41=test-token;powershell=1",
                 ";powershell-history-unknown",
+                "D;0",
                 "Write-Output powershell",
                 false,
+            ),
+            (
+                "\x1b]133;H;term41=test-token;disabled\x07",
+                ";term41=test-token;fish=1",
+                ";fish-history-pending",
+                "D;0;term41=test-token;fish-history",
+                "echo fish private at prompt",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;fish=2",
+                ";fish-history-pending",
+                "D;0;term41=test-token;fish-history-disabled",
+                "echo fish private during command",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;fish=3",
+                ";fish-history-pending",
+                "D;0;term41=wrong;fish-history",
+                "echo fish unauthenticated completion",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;fish=4",
+                "",
+                "D;0",
+                "echo fish missing permission",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;fish=5",
+                ";fish-history-pending",
+                "D;0;term41=test-token;fish-history",
+                "echo fish allowed",
+                true,
             ),
         ] {
             let prompt = format!(
@@ -591,12 +638,16 @@ mod tests {
             ));
             assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
 
-            let execution = format!(
-                "\x1b]133;C;term41=test-token{policy}\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \
-                 \x1b]133;B;term41=test-token\x07"
-            );
+            let execution = format!("\x1b]133;C;term41=test-token{policy}\x07");
             let effects = processor.process_bytes(&mut terminal.lock(), execution.as_bytes());
-            assert_eq!(terminal.lock().last_executed_shell_prompt(), prompt);
+            if policy == ";fish-history-pending" {
+                apply_terminal_effects(&mut host, tab, effects);
+                assert_ne!(terminal.lock().last_executed_shell_prompt(), prompt);
+            }
+            let next_prompt = format!(
+                "\x1b]133;{completion}\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07"
+            );
+            let effects = processor.process_bytes(&mut terminal.lock(), next_prompt.as_bytes());
             apply_terminal_effects(&mut host, tab, effects);
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
             let mut editor = endpoint.command_editor.clone();
@@ -607,10 +658,20 @@ mod tests {
             }
             assert_eq!(editor.view(&settings).text, most_recent);
         }
-        super::super::tests::wait_for_history_writer(&host);
-        drop(host);
-        let store = history41::open(&path).unwrap();
-        let mut saved: Vec<_> = history41::all_commands(&store)
+        let (send, receive) = std::sync::mpsc::channel();
+        assert!(
+            host.command
+                .history_writer
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .submit(move |store| {
+                    send.send(history41::all_commands(store.unwrap()).unwrap())
+                        .unwrap();
+                })
+        );
+        let mut saved: Vec<_> = receive
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .into_iter()
             .map(|entry| entry.command)
@@ -619,6 +680,7 @@ mod tests {
         assert_eq!(
             saved,
             [
+                "echo fish allowed",
                 "echo no history report",
                 "echo unknown report",
                 "echo wrong token",

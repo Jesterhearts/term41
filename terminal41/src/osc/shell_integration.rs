@@ -52,6 +52,7 @@ impl ShellHistoryFile {
 pub(crate) enum PromptShell {
     Bash,
     Zsh,
+    Fish,
     PowerShell,
 }
 
@@ -62,6 +63,7 @@ pub(crate) struct ShellPromptTrust {
     pub(crate) prompt_id: u64,
     pub(crate) executed_prompt: Option<(u64, bool)>,
     pub(crate) execution_prompt: Option<(u64, Option<PromptShell>)>,
+    fish_execution_allows_history: Option<bool>,
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
     redrawing_prompt: bool,
@@ -92,6 +94,17 @@ impl ShellPromptTrust {
             executed_prompt: self.executed_prompt,
             ..Self::default()
         };
+    }
+
+    pub(crate) fn reset_prompt_for_screen_switch(&mut self) {
+        let fish_completion = self
+            .fish_execution_allows_history
+            .zip(self.execution_prompt);
+        self.reset_prompt();
+        if let Some((history_enabled, execution_prompt)) = fish_completion {
+            self.fish_execution_allows_history = Some(history_enabled);
+            self.execution_prompt = Some(execution_prompt);
+        }
     }
 
     pub(crate) fn clear_right_prompt(&mut self) {
@@ -186,17 +199,28 @@ impl ShellPromptTrust {
                 self.authenticated = false;
                 if !self.redrawing_prompt {
                     self.execution_prompt = None;
+                    self.fish_execution_allows_history = None;
                     self.directory = None;
                     self.history = None;
                 }
             }
             Some(ShellIntegrationAction::OutputStart) => {
                 let execution_prompt = self.execution_prompt;
+                let fish_execution_allows_history = self.fish_execution_allows_history;
+                let history_enabled = self.history != Some(ShellHistoryFile::Disabled);
                 self.reset_prompt();
                 let (token, history) = split_osc(args);
                 if protocol == b"133" && self.matches_token(token) {
                     if let Some((prompt, shell)) = execution_prompt {
+                        if shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
+                            self.execution_prompt = execution_prompt;
+                            self.fish_execution_allows_history = Some(
+                                fish_execution_allows_history.unwrap_or(true) && history_enabled,
+                            );
+                            return true;
+                        }
                         let record_history = match shell {
+                            Some(PromptShell::Fish) => false,
                             Some(PromptShell::Bash) => history == b"bash-history",
                             Some(PromptShell::Zsh) => history == b"zsh-history",
                             Some(PromptShell::PowerShell) => false,
@@ -206,9 +230,24 @@ impl ShellPromptTrust {
                     }
                 } else {
                     self.execution_prompt = execution_prompt;
+                    self.fish_execution_allows_history = fish_execution_allows_history;
                 }
             }
-            Some(_) => self.reset_prompt(),
+            Some(ShellIntegrationAction::CommandFinished { .. }) => {
+                if protocol == b"133"
+                    && phase == ShellIntegrationPhase::Output
+                    && let Some(history_enabled) = self.fish_execution_allows_history
+                    && let Some((prompt, Some(PromptShell::Fish))) = self.execution_prompt
+                {
+                    let (exit, args) = split_osc(args);
+                    let (token, policy) = split_osc(args);
+                    if self.matches_token(token) && parse_exit_status(exit).is_some() {
+                        self.executed_prompt =
+                            Some((prompt, history_enabled && policy == b"fish-history"));
+                    }
+                }
+                self.reset_prompt();
+            }
             None => {}
         }
         true
@@ -342,11 +381,104 @@ fn zsh_and_powershell_history_do_not_fall_back_to_a_bare_execution_marker() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn fish_history_requires_an_authenticated_start_and_completion_for_the_submitted_prompt() {
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    let start = "133;C;term41=local;fish-history-pending";
+    let allow = "133;D;7;term41=local;fish-history";
+    for (index, (report_disabled, execution, completion, allowed)) in [
+        (false, start, allow, true),
+        (false, start, allow, true),
+        (
+            false,
+            start,
+            "133;D;0;term41=local;fish-history-disabled",
+            false,
+        ),
+        (true, start, allow, false),
+        (false, start, "133;D;0;term41=wrong;fish-history", false),
+        (
+            false,
+            start,
+            "133;D;invalid;term41=local;fish-history",
+            false,
+        ),
+        (false, start, "633;D;0;term41=local;fish-history", false),
+        (
+            false,
+            start,
+            "133;D;0;term41=local;fish-history;extra",
+            false,
+        ),
+        (false, start, "133;D;0", false),
+        (false, "133;C;term41=local", allow, false),
+        (
+            false,
+            "133;C;term41=wrong;fish-history-pending",
+            allow,
+            false,
+        ),
+        (
+            false,
+            "633;C;term41=local;fish-history-pending",
+            allow,
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report = if report_disabled {
+            "\x1b]133;H;term41=local;disabled\x07"
+        } else {
+            ""
+        };
+        term.process(
+            format!(
+                "\r\n\x1b]133;A;term41=local;fish={}\x07{report}$ \x1b]133;B;term41=local\x07",
+                index + 1,
+            )
+            .as_bytes(),
+        );
+        let prompt = term.shell_prompt_id().unwrap();
+        term.process(format!("\x1b]{execution}\x07").as_bytes());
+        assert!(!term.shell_prompt_allows_history(prompt));
+        if execution == start {
+            assert_eq!(term.shell_prompt_awaiting_execution(), Some(prompt));
+            assert_ne!(term.last_executed_shell_prompt(), Some(prompt));
+        }
+        if index == 1 {
+            term.process(b"\x1b[?1049h\x1b]133;D;7;term41=local;fish-history\x07\x1b[?1049l");
+            assert!(!term.shell_prompt_allows_history(prompt));
+        }
+        term.effects.input_context_changed = false;
+        term.process(format!("\x1b]{completion}\x07").as_bytes());
+        assert_eq!(term.shell_prompt_allows_history(prompt), allowed);
+        assert_eq!(term.shell_prompt_awaiting_execution(), None);
+        if allowed {
+            assert!(term.effects.input_context_changed);
+            assert_eq!(term.last_executed_shell_prompt(), Some(prompt));
+            assert!(
+                term.active
+                    .grid
+                    .rows
+                    .iter()
+                    .any(|row| row.exit_status == Some(7))
+            );
+        }
+        term.process(format!("\x1b]{allow}\x07").as_bytes());
+        assert_eq!(term.shell_prompt_allows_history(prompt), allowed);
+    }
+}
+
 fn parse_prompt_serial(args: &[u8]) -> Option<(PromptShell, u64)> {
     let (shell, serial) = split_key_value(args)?;
     let shell = match shell {
         b"bash" => PromptShell::Bash,
         b"zsh" => PromptShell::Zsh,
+        b"fish" => PromptShell::Fish,
         b"powershell" => PromptShell::PowerShell,
         _ => return None,
     };
@@ -638,10 +770,11 @@ fn absolute_to_local(
 /// without the numeric status doesn't accidentally paint every prompt red.
 fn parse_shell_integration_exit(args: &[u8]) -> i32 {
     let (first, _) = split_osc(args);
-    std::str::from_utf8(first)
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0)
+    parse_exit_status(first).unwrap_or(0)
+}
+
+fn parse_exit_status(bytes: &[u8]) -> Option<i32> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
