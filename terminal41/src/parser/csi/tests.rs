@@ -159,7 +159,7 @@ fn csi_parse_maps_ansi_mode_query_semantically() {
 fn csi_parse_maps_status_display_semantically() {
     assert!(with_csi_action(b"\x1b[2$~", |action| matches!(
         action,
-        ParsedCsiAction::SetStatusDisplay { mode: 2 }
+        ParsedCsiAction::Resize(ResizeCsiAction::StatusDisplay(2))
     )));
 }
 

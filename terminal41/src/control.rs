@@ -125,6 +125,7 @@ impl<'a> ControlState<'a> {
 pub(crate) fn apply_csi(
     state: ControlState<'_>,
     action: crate::CsiAction<'_>,
+    preparation: crate::parser::CsiPreparation,
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     match action {
@@ -146,29 +147,6 @@ pub(crate) fn apply_csi(
             use crate::parser::ParsedCsiAction;
             use crate::parser::StatusLineCsiAction;
 
-            match &action {
-                ParsedCsiAction::ResetWithConfirmation { confirmation_param } => {
-                    state.hard_reset();
-                    if let Some(value) = confirmation_param {
-                        crate::conformance::write_csi(
-                            &mut effects.host_bytes,
-                            crate::C1Mode::SevenBit,
-                            format_args!("{value}*q"),
-                        );
-                    }
-                    return crate::dispatch::PendingApplication::ResetTextEncoding;
-                }
-                ParsedCsiAction::Main(MainCsiAction::SelfTest { requested_tests }) => {
-                    if requested_tests.is_empty()
-                        || requested_tests.iter().any(|test| matches!(test, 0 | 1))
-                    {
-                        state.hard_reset();
-                        return crate::dispatch::PendingApplication::ResetTextEncoding;
-                    }
-                    return crate::dispatch::PendingApplication::None;
-                }
-                _ => {}
-            }
             let repeat = match action {
                 ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count }) => {
                     Some((false, count.max(1)))
@@ -184,16 +162,7 @@ pub(crate) fn apply_csi(
                     remaining,
                 };
             }
-            let reset_encoding = matches!(action, ParsedCsiAction::SetConformanceLevel { .. })
-                || (matches!(action, ParsedCsiAction::SoftReset)
-                    && !state.modes.vt52_mode
-                    && state.modes.conformance_level.supports_c1_negotiation());
-            crate::parser::csi_apply(state, action, effects);
-            if reset_encoding {
-                crate::dispatch::PendingApplication::ResetTextEncoding
-            } else {
-                crate::dispatch::PendingApplication::None
-            }
+            crate::parser::csi_apply(state, action, preparation, effects)
         }
     }
 }

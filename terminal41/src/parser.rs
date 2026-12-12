@@ -36,8 +36,10 @@ mod status;
 mod text;
 pub(crate) mod write;
 
+pub(crate) use self::csi::CsiPreparation;
 pub(crate) use self::csi::csi_apply;
 pub(crate) use self::csi::csi_parse;
+pub(crate) use self::csi::csi_preparation;
 pub(crate) use self::esc::esc_apply;
 pub(crate) use self::esc::esc_parse;
 pub(crate) use self::status::apply_status_line_csi;
@@ -170,25 +172,14 @@ pub(super) enum ParsedCsiAction<'a> {
     SelectActiveDisplay {
         mode: u16,
     },
-    SetStatusDisplay {
-        mode: u16,
-    },
     ReportStatus {
         selector: u16,
     },
     QueryAnsiMode {
         mode: u16,
     },
-    ResizeColumns {
-        cols: u16,
-    },
     Rectangle(csi::rect::RectAction),
-    SetScreenLines {
-        lines: u16,
-    },
-    SetWindowLines {
-        lines: u16,
-    },
+    Resize(ResizeCsiAction),
     SetAttrChangeExtent {
         extent: grid::AttrChangeExtent,
     },
@@ -228,6 +219,9 @@ pub(super) enum ParsedCsiAction<'a> {
     ResetWithConfirmation {
         confirmation_param: Option<u16>,
     },
+    SelfTest {
+        requested_tests: Vec<u16>,
+    },
     SetLocalFunctions {
         params: BorrowedParams<'a>,
     },
@@ -244,11 +238,16 @@ pub(super) enum ParsedCsiAction<'a> {
     StatusLine(StatusLineCsiAction<'a>),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ResizeCsiAction {
+    Columns(u16),
+    ScreenLines(u16),
+    WindowLines(u16),
+    StatusDisplay(u16),
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum MainCsiAction<'a> {
-    SelfTest {
-        requested_tests: Vec<u16>,
-    },
     ReportPrimaryDeviceAttrs,
     DeviceStatusReport {
         selector: u16,
@@ -261,28 +260,7 @@ pub(super) enum MainCsiAction<'a> {
     RepeatLastChar {
         count: u16,
     },
-    CursorUp {
-        count: u16,
-    },
-    CursorDown {
-        count: u16,
-    },
-    CursorForward {
-        count: u16,
-    },
-    CursorBackward {
-        count: u16,
-    },
-    CursorNextLine {
-        count: u16,
-    },
-    CursorPreviousLine {
-        count: u16,
-    },
-    CursorPosition {
-        row: u16,
-        col: u16,
-    },
+    MoveCursor(CursorMove),
     EraseInDisplay {
         mode: u16,
     },
@@ -291,18 +269,6 @@ pub(super) enum MainCsiAction<'a> {
     },
     SetGraphicsRendition {
         params: BorrowedParams<'a>,
-    },
-    LinePositionAbsolute {
-        row: u16,
-    },
-    CursorHorizontalAbsolute {
-        col: u16,
-    },
-    CursorForwardRelative {
-        count: u16,
-    },
-    CursorVerticalRelative {
-        count: u16,
     },
     InsertLines {
         count: u16,
@@ -341,12 +307,6 @@ pub(super) enum MainCsiAction<'a> {
     PrevPage {
         count: u16,
     },
-    CursorForwardTabulation {
-        count: u16,
-    },
-    CursorBackwardTabulation {
-        count: u16,
-    },
     TabClear {
         mode: u16,
     },
@@ -354,6 +314,23 @@ pub(super) enum MainCsiAction<'a> {
         enable: bool,
         modes: Vec<mode::AnsiMode>,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CursorMove {
+    Up(u16),
+    Down(u16),
+    Forward(u16),
+    Backward(u16),
+    NextLine(u16),
+    PreviousLine(u16),
+    Position { row: u16, col: u16 },
+    LineAbsolute(u16),
+    HorizontalAbsolute(u16),
+    ForwardRelative(u16),
+    VerticalRelative(u16),
+    ForwardTab(u16),
+    BackwardTab(u16),
 }
 
 #[derive(Debug, Clone)]

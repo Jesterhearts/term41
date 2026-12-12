@@ -13,6 +13,8 @@ use crate::dispatch;
 use crate::dynamic_color::effective_runtime_palette;
 use crate::feature;
 use crate::graphics;
+use crate::parser::CsiPreparation;
+use crate::parser::csi_preparation;
 use crate::screen;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
@@ -94,6 +96,55 @@ fn legacy_emoji_compatibility_active(terminal: &Terminal) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollbackPreparation {
+    Preserve,
+    Resize,
+    Archive,
+    Graphics,
+}
+
+fn action_preparation(
+    action: &dispatch::TerminalAction<'_>
+) -> (CsiPreparation, ScrollbackPreparation) {
+    use dispatch::CsiAction;
+    use dispatch::OscAction;
+    use dispatch::TerminalAction;
+    let scrollback = match action {
+        TerminalAction::Csi(action) => {
+            let csi = match action {
+                CsiAction::Parsed(parsed) => csi_preparation(parsed),
+                CsiAction::Ignore | CsiAction::Special(_) => CsiPreparation::None,
+            };
+            let scrollback = match csi {
+                CsiPreparation::Resize => ScrollbackPreparation::Resize,
+                CsiPreparation::CancelWrap | CsiPreparation::None => {
+                    ScrollbackPreparation::Preserve
+                }
+            };
+            return (csi, scrollback);
+        }
+        TerminalAction::Osc(OscAction::Standard(bytes, _))
+            if bytes.starts_with(b"133;A") || bytes.starts_with(b"633;A") =>
+        {
+            ScrollbackPreparation::Archive
+        }
+        // Image decoding can release the lock. Placement captures the reading
+        // position.
+        TerminalAction::Osc(OscAction::ItermGraphics(_)) | TerminalAction::Apc(_) => {
+            ScrollbackPreparation::Graphics
+        }
+        TerminalAction::Ignore
+        | TerminalAction::Basic(_)
+        | TerminalAction::Vt52(_)
+        | TerminalAction::Esc(_)
+        | TerminalAction::Osc(OscAction::Standard(..) | OscAction::TextSizing(_)) => {
+            ScrollbackPreparation::Preserve
+        }
+    };
+    (CsiPreparation::None, scrollback)
+}
+
 /// Apply a single parsed VTE action to the terminal state.
 ///
 /// Hook/Put/Unhook (DCS accumulation) are handled by the terminal thread
@@ -160,25 +211,11 @@ pub(crate) fn apply(
         &mut terminal.vt52_cursor_addr,
         &mut action,
     );
-    let may_resize = match &action {
-        dispatch::TerminalAction::Csi(crate::CsiAction::Parsed(
-            crate::ParsedCsiAction::ResizeColumns { .. }
-            | crate::ParsedCsiAction::SetScreenLines { .. }
-            | crate::ParsedCsiAction::SetWindowLines { .. }
-            | crate::ParsedCsiAction::SetStatusDisplay { .. },
-        )) => true,
-        dispatch::TerminalAction::Csi(crate::CsiAction::Parsed(
-            crate::ParsedCsiAction::SetPrivateModes { modes, .. }
-            | crate::ParsedCsiAction::RestorePrivateModes { modes },
-        )) => modes.iter().any(|param| param.first() == Some(&3)),
-        _ => false,
-    };
-    let may_archive = matches!(
-        &action,
-        dispatch::TerminalAction::Osc(dispatch::OscAction::Standard(bytes, _))
-            if bytes.starts_with(b"133;A") || bytes.starts_with(b"633;A")
-    );
-    if may_resize || may_archive {
+    let (csi, scrollback) = action_preparation(&action);
+    if matches!(
+        scrollback,
+        ScrollbackPreparation::Resize | ScrollbackPreparation::Archive
+    ) {
         access.terminal().settle_scrollback();
     }
     let terminal = access.terminal();
@@ -210,15 +247,13 @@ pub(crate) fn apply(
     }
     let was_on_alt_screen = terminal.on_alt_screen;
     let old_cols = terminal.viewport.cols;
-    let had_selection_before_archive = may_archive && terminal.selection.is_some();
-    // Image decoding can release the terminal lock. Preserve the reading
-    // position when advancing the cursor after the image is placed instead.
-    let reading_position = (!may_resize
-        && !was_on_alt_screen
-        && !matches!(
-            action,
-            dispatch::TerminalAction::Apc(_)
-                | dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_))
+    let had_selection_before_archive =
+        scrollback == ScrollbackPreparation::Archive && terminal.selection.is_some();
+    // Let resize handle the reading position using the new dimensions.
+    let reading_position = (!was_on_alt_screen
+        && matches!(
+            scrollback,
+            ScrollbackPreparation::Preserve | ScrollbackPreparation::Archive
         ))
     .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
     .flatten();
@@ -264,7 +299,12 @@ pub(crate) fn apply(
             ) {
                 graphics::erase_visible_kitty_placements(terminal);
             }
-            crate::control::apply_csi(crate::control::ControlState::new(terminal), action, effects)
+            crate::control::apply_csi(
+                crate::control::ControlState::new(terminal),
+                action,
+                csi,
+                effects,
+            )
         }
         dispatch::TerminalAction::Esc(action) => {
             let dispatch::EscAction::Parsed(action) = action;
@@ -352,7 +392,13 @@ pub(crate) fn apply_repeat_slice(
     let scope = snapshot_dirty::snapshot_dirty_scope(terminal, &classified, before);
     let search_scope = snapshot_dirty::search_dirty_scope(&classified, before);
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
-    crate::parser::csi_apply(crate::control::ControlState::new(terminal), action, effects);
+    let preparation = csi_preparation(&action);
+    crate::parser::csi_apply(
+        crate::control::ControlState::new(terminal),
+        action,
+        preparation,
+        effects,
+    );
     terminal.invalidate_scrolled_selection();
     terminal.invalidate_edited_selection();
     if screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position)
