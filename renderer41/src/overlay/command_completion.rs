@@ -4,6 +4,8 @@ use terminal41::TermSnapshot;
 use unicode_width::UnicodeWidthStr;
 
 use super::Label;
+use crate::PreeditField;
+use crate::PreeditState;
 use crate::RecordingPopup;
 use crate::card::CardPaint;
 use crate::card::CardStyle;
@@ -26,8 +28,14 @@ pub enum CompletionPaint {
 pub fn command_editor_for_completion<'a>(
     editor: Option<&'a CommandLineView>,
     recording_popup: Option<&RecordingPopup>,
+    preedit: Option<&PreeditState>,
 ) -> Option<&'a CommandLineView> {
-    editor.filter(|_| recording_popup.is_none())
+    editor.filter(|_| {
+        recording_popup.is_none()
+            && !preedit.is_some_and(|state| {
+                state.field == PreeditField::Terminal && !state.text.is_empty()
+            })
+    })
 }
 
 /// Paint operations in order: ghost text, popup card, then each candidate.
@@ -180,7 +188,7 @@ mod tests {
             })
         };
         for active in [None, Some(&confirmation), None] {
-            let paint = command_editor_for_completion(Some(&editor), active)
+            let paint = command_editor_for_completion(Some(&editor), active, None)
                 .map(|editor| command_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if active.is_some() {
@@ -198,6 +206,63 @@ mod tests {
                         .iter()
                         .any(|op| matches!(op, CompletionPaint::Rects(rects) if !rects.is_empty()))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_preedit_hides_ghost_text_and_candidates_until_cleared() {
+        let (mut snap, layout, editor) = completion_fixture();
+        snap.cursor = Some((3, 1));
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let active = PreeditState {
+            text: "\u{754c}".into(),
+            cursor: None,
+            field: PreeditField::Terminal,
+        };
+        let empty = PreeditState::default();
+        let find = PreeditState {
+            field: PreeditField::Find,
+            ..active.clone()
+        };
+        let palette = PreeditState {
+            field: PreeditField::CommandPalette,
+            ..active.clone()
+        };
+        let history = PreeditState {
+            field: PreeditField::HistoryFilter,
+            ..active.clone()
+        };
+
+        for (preedit, hidden) in [
+            (None, false),
+            (Some(&active), true),
+            (None, false),
+            (Some(&empty), false),
+            (Some(&find), false),
+            (Some(&palette), false),
+            (Some(&history), false),
+        ] {
+            let paint = command_editor_for_completion(Some(&editor), None, preedit)
+                .map(|editor| command_completion(&snap, editor, &layout, &style))
+                .unwrap_or_default();
+            if hidden {
+                assert!(paint.is_empty());
+            } else {
+                assert!(matches!(
+                    paint.as_slice(),
+                    [
+                        CompletionPaint::Label { label: ghost, ghost: true, .. },
+                        CompletionPaint::Rects(card),
+                        CompletionPaint::Label { ghost: false, .. },
+                        CompletionPaint::Rects(highlight),
+                        CompletionPaint::Label { label: selected, ghost: false, .. },
+                    ] if ghost.cells.concat() == "\u{754c}"
+                        && selected.cells.concat() == "ne\u{2026}"
+                        && selected.color == style.text
+                        && !card.is_empty()
+                        && !highlight.is_empty()
+                ));
             }
         }
     }

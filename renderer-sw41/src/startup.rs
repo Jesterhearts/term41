@@ -696,6 +696,7 @@ impl StartupPresenter {
         if let Some(command_editor) = renderer41::overlay::command_editor_for_completion(
             command_editor,
             overlays.recording_popup.as_ref(),
+            overlays.preedit.as_ref(),
         ) {
             paint_command_editor(
                 overlay_painter.font_system,

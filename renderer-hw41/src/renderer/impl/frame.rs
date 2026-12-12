@@ -606,7 +606,7 @@ pub(super) fn build_render_geometry(
     };
 
     if let Some(command_editor) =
-        renderer41::overlay::command_editor_for_completion(command_editor, recording_popup)
+        renderer41::overlay::command_editor_for_completion(command_editor, recording_popup, preedit)
         && !snap.search_active
     {
         render_command_editor(
