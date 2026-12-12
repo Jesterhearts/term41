@@ -1970,6 +1970,55 @@ mod integration_tests {
     }
 
     #[test]
+    fn narrowing_wide_wraps_preserves_copy_find_and_printed_space_metadata() {
+        use crate::view::SearchAction;
+
+        for (cols, input, text, last_row) in [
+            (6, "界界z", "界界z", 1),
+            (
+                8,
+                "界\x1b[1m\x1b]8;;https://example.com\x07a \x1b]8;;\x07\x1b[0m界z",
+                "界a 界z",
+                2,
+            ),
+        ] {
+            let mut term = TestTerm::new(cols, 4, 10, 16, 8);
+            term.process(b"\x1b#6");
+            term.process(input.as_bytes());
+            let link = term.visible_row(0).links[3];
+            term.inner.update_search(SearchAction::Open);
+            term.inner.update_search(SearchAction::Append(text));
+            assert_eq!(term.search.matches.len(), 1);
+
+            term.resize(3, 4);
+            let first = term.visible_row(0);
+            assert_eq!(first.line_attr, super::row::LineAttr::DoubleWidth);
+            assert_eq!(first.wrap_end, Some(2));
+            assert_eq!(&first.cells[..2], &["界", ""]);
+            assert_eq!(term.search.matches.len(), 1);
+            let start =
+                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, &term.active, &term.viewport, 2, last_row);
+            assert_eq!(
+                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+                Some(text),
+            );
+            if last_row == 2 {
+                let row = term.visible_row(1);
+                assert_eq!(row.wrap_end, Some(2));
+                assert_eq!(row.spaces[1], super::row::CellSpace::Printed);
+                assert!(row.attrs[1].contains(CellAttrs::BOLD));
+                assert!(link.is_some());
+                assert_eq!(row.links[1], link);
+            }
+
+            term.resize(16, 4);
+            assert!(visible_row_text(&term, 0).starts_with(text));
+            assert_eq!(term.search.matches.len(), 1);
+        }
+    }
+
+    #[test]
     fn a_sized_text_continuation_replaces_previously_printed_spaces() {
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b[2;1Habc ");

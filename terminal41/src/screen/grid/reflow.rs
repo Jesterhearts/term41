@@ -239,6 +239,7 @@ fn grow(
                     bg_source,
                 );
                 dst_col = content - src_col;
+                grid.rows[dst].wrap_end = grid.rows[dst].wrapped.then_some(dst_col);
                 src += 1;
                 src_col = 0;
             }
@@ -270,10 +271,11 @@ fn shrink(
                 // A wide glyph in a one-column terminal keeps its anchor,
                 // as it does when printed directly at that width.
                 let split = if boundary == 0 { 2 } else { boundary };
+                let wrap_end = (split < new_width as usize).then_some(split);
                 if split > target_cols && content == split {
                     line.truncate(new_width);
-                    line.wrap_end = None;
-                    line.has_wide_cells = false;
+                    line.wrap_end = wrap_end.filter(|_| line.wrapped);
+                    line.has_wide_cells = cells_contain_wide(&line.cells);
                     for p in positions.iter_mut().filter(|p| p.row == row) {
                         p.col = usize::from(p.col >= split);
                     }
@@ -306,7 +308,7 @@ fn shrink(
                     underline_index: line.underline_index.split_off(split),
                     links: line.links.split_off(split),
                     wrapped: line.wrapped,
-                    wrap_end: line.wrap_end,
+                    wrap_end: line.wrapped.then_some(content - split),
                     prompt_start: false,
                     command_start_col: None,
                     output_start: false,
@@ -323,7 +325,7 @@ fn shrink(
                 move_markers_after_split(&mut line, &mut overflow, split as u32);
 
                 line.wrapped = true;
-                line.wrap_end = (split < new_width as usize).then_some(split.min(target_cols));
+                line.wrap_end = wrap_end;
                 line.resize_styled(
                     new_width,
                     grid.default_fg,
@@ -405,6 +407,7 @@ fn shrink(
                     shift_markers_left(continuation, to_copy);
                     let remaining = continuation.len() as usize - to_copy;
                     continuation.truncate(remaining as u32);
+                    continuation.wrap_end = continuation.wrapped.then_some(next_content - to_copy);
                     break;
                 }
             }
@@ -454,7 +457,6 @@ fn shift_sized_text_left(
         slice.col = col;
         true
     });
-    row.wrap_end = row.wrap_end.map(|end| end.saturating_sub(columns));
 }
 
 fn move_markers_after_split(
