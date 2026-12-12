@@ -180,6 +180,7 @@ fn apply_vt52_esc(
                 );
             } else if screen.cursor.row > 0 {
                 screen.cursor.row -= 1;
+                clamp_cursor_to_row_width(screen, viewport);
             }
         }
         Vt52EscAction::EraseToEndOfScreen => {
@@ -324,6 +325,7 @@ fn apply_esc_reverse_index(
         }
     } else if screen.cursor.row > 0 {
         screen.cursor.row -= 1;
+        clamp_cursor_to_row_width(screen, screen_view);
     }
 }
 
@@ -675,6 +677,50 @@ mod tests {
         // Cursor must not be affected.
         assert_eq!(screen.cursor.row, 0);
         assert_eq!(screen.cursor.col, 0);
+    }
+
+    #[test]
+    fn reverse_index_clamps_to_the_destination_line_width() {
+        for line_size in [b'3', b'4', b'6'] {
+            for reverse_index in [b"\x1bM".as_slice(), b"\x1b G\x8d", b"\x1b[?2l\x1bI"] {
+                let (mut screen, mut viewport) = setup();
+                let mut input = b"\x1b[2;3r\x1b[2;1H\x1b#".to_vec();
+                input.push(line_size);
+                input.extend_from_slice(b"\x1b[3;9H");
+                input.extend_from_slice(reverse_index);
+                feed(&input, &mut screen, &mut viewport);
+                assert_eq!((screen.cursor.row, screen.cursor.col), (1, 4));
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_index_scrolls_double_width_lines_only_inside_the_region() {
+        let (mut screen, mut viewport) = setup();
+        feed(
+            b"A\r\n\x1b#6B\r\nC\r\nD\x1b[2;3r\x1b[2;5H\x1bM",
+            &mut screen,
+            &mut viewport,
+        );
+        assert_eq!((screen.cursor.row, screen.cursor.col), (1, 4));
+        assert_eq!(row_text(&screen, &viewport, 0).trim_end(), "A");
+        assert!(row_text(&screen, &viewport, 1).trim_end().is_empty());
+        assert_eq!(row_text(&screen, &viewport, 2).trim_end(), "B");
+        assert_eq!(row_text(&screen, &viewport, 3).trim_end(), "D");
+        assert_eq!(row_display_cols(&screen, &viewport, 1), TEST_COLS);
+        assert_eq!(row_display_cols(&screen, &viewport, 2), TEST_COLS / 2);
+    }
+
+    #[test]
+    fn reverse_index_cancels_pending_wrap_on_normal_width_lines() {
+        let (mut screen, mut viewport) = setup();
+        feed(b"\x1b[2;1H0123456789", &mut screen, &mut viewport);
+        assert_eq!(screen.cursor.col, TEST_COLS);
+        feed(b"\x1bM", &mut screen, &mut viewport);
+        assert_eq!((screen.cursor.row, screen.cursor.col), (0, TEST_COLS - 1));
+        feed(b"X", &mut screen, &mut viewport);
+        assert_eq!(row_text(&screen, &viewport, 0), "         X");
+        assert_eq!(row_text(&screen, &viewport, 1), "0123456789");
     }
 
     // -- DEC Special Graphics (SCS) ------------------------------------------
