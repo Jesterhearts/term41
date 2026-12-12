@@ -35,7 +35,6 @@ pub(crate) use renderer41::TabInfo;
 pub(crate) use renderer41::compute_gutter_width;
 pub(crate) use renderer41::gutter_popup_origin;
 pub(crate) use renderer41::permission_modal_button_at;
-use terminal41::settings;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
@@ -634,7 +633,7 @@ impl RenderHost {
                     // The source can already have adopted a higher scrollback
                     // limit before this renderer receives its reload event.
                     let latest = config();
-                    grid::apply_tab_settings(attached, settings::RuntimeSettings::from(&latest));
+                    grid::apply_tab_settings(attached, &latest);
                     if self.current_window_grid_size().is_none() {
                         update_terminal_cell_dimensions(attached, &self.font_system);
                     }
@@ -1244,7 +1243,7 @@ impl RenderHost {
     ) {
         let id = session.tab.id;
         let latest = config();
-        grid::apply_tab_settings(&session.tab, settings::RuntimeSettings::from(&latest));
+        grid::apply_tab_settings(&session.tab, &latest);
         update_terminal_cell_dimensions(&session.tab, &self.font_system);
         self.tabs.push(session.tab);
         let foreground = {
@@ -1322,7 +1321,7 @@ impl RenderHost {
         let cfg = config();
 
         for tab in &mut self.tabs {
-            grid::apply_tab_settings(tab, settings::RuntimeSettings::from(&cfg));
+            grid::apply_tab_settings(tab, &cfg);
         }
         self.config.keybindings = cfg.keybindings;
         self.sync_input_state();

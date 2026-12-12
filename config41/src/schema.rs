@@ -195,6 +195,7 @@ pub(crate) fn parse_config(
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
     Ok(Config {
+        reload: crate::ConfigReload::default(),
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),

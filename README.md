@@ -420,8 +420,9 @@ Everything is optional. At startup, a missing or unparseable file uses built-in 
 settings live-reload on save. If a reload cannot read or parse the file, term41 logs the error and
 keeps the last valid configuration until a later save succeeds.
 
-On macOS and Windows, reducing `scrollback_lines` applies to new tabs. Existing tabs keep their
-limit because the configuration watcher cannot always tell when an in-place save has finished.
+A lower `scrollback_lines` limit applies to existing tabs only when the configuration watcher can
+confirm a completed save. On macOS and Windows, an in-place save may only update the limit for
+new tabs.
 
 Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop

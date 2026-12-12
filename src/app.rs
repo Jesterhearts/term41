@@ -770,10 +770,7 @@ impl AppHost {
         // Apply it before the terminal starts interpreting child output.
         prepared.reconcile_config(config41::config());
         if let Some(session) = &session {
-            crate::renderer::grid::apply_tab_settings(
-                &session.tab,
-                terminal41::settings::RuntimeSettings::from(&prepared.config),
-            );
+            crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
         }
         let initial_size = session.is_some().then(|| size.into());
         let PreparedWindow {

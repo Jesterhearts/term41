@@ -79,8 +79,11 @@ fn parse_loaded_config(
     })
 }
 
-enum ConfigReload {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConfigReload {
     Confirmed,
+    Debounced,
+    #[default]
     Unconfirmed,
 }
 
@@ -111,6 +114,7 @@ fn install_config(
         replacement.gutter = previous.gutter;
         replacement.status_line = previous.status_line;
     }
+    replacement.reload = reload;
     *current = Some(replacement);
 }
 
@@ -1125,13 +1129,7 @@ fn watch_config_events(
                 deadline = Some(Instant::now() + DEBOUNCE);
             } else if write_complete(event.kind, link) || appeared_in_directory {
                 publication_retry = None;
-                pending_config = Some(
-                    if !cfg!(target_os = "linux") || confirmed_save(event.kind) {
-                        ConfigReload::Confirmed
-                    } else {
-                        ConfigReload::Unconfirmed
-                    },
-                );
+                pending_config = Some(save_confidence(event.kind));
                 pending_config_create = None;
                 deadline = Some(Instant::now() + DEBOUNCE);
             } else if let Some(create) = &mut pending_config_create {
@@ -1172,6 +1170,16 @@ fn write_complete(
             EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
             _ => false,
         }
+}
+
+fn save_confidence(kind: EventKind) -> ConfigReload {
+    if confirmed_save(kind) {
+        ConfigReload::Confirmed
+    } else if cfg!(target_os = "linux") {
+        ConfigReload::Unconfirmed
+    } else {
+        ConfigReload::Debounced
+    }
 }
 
 fn confirmed_save(kind: EventKind) -> bool {
@@ -1364,6 +1372,39 @@ impl WatchPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_snapshot_keeps_the_confidence_of_its_save_event() {
+        use notify::event::DataChange;
+        use notify::event::ModifyKind;
+        use notify::event::RenameMode;
+
+        let current = Mutex::new(Some(Config::default()));
+        let replacement = Config {
+            scrollback_lines: 5,
+            ..Config::default()
+        };
+        let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        install_config(&current, replacement.clone(), save_confidence(data));
+        {
+            let current = current.lock();
+            let config = current.as_ref().unwrap();
+            if cfg!(target_os = "linux") {
+                assert_eq!(config.reload, ConfigReload::Unconfirmed);
+                assert_eq!(config.scrollback_lines, crate::DEFAULT_SCROLLBACK);
+            } else {
+                assert_eq!(config.reload, ConfigReload::Debounced);
+                assert_eq!(config.scrollback_lines, 5);
+            }
+        }
+
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        install_config(&current, replacement, save_confidence(rename));
+        let current = current.lock();
+        let config = current.as_ref().unwrap();
+        assert_eq!(config.reload, ConfigReload::Confirmed);
+        assert_eq!(config.scrollback_lines, 5);
+    }
 
     #[test]
     fn due_reload_keeps_its_place_in_a_busy_event_queue() {

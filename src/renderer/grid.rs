@@ -1,6 +1,9 @@
+use config41::Config;
+use config41::ConfigReload;
 use font41::FontSystem;
 use renderer_sw41::StartupPresenter;
 use terminal41::Terminal;
+use terminal41::settings::RuntimeSettings;
 
 use crate::window_host::Tab;
 
@@ -108,20 +111,56 @@ pub(super) fn retry_tab_pty_size(tab: &Tab) {
 
 pub(crate) fn apply_tab_settings(
     tab: &Tab,
-    settings: terminal41::settings::RuntimeSettings<'_>,
+    config: &Config,
 ) {
     let mut terminal = tab.terminal.lock();
     let before = (terminal.viewport().cols, terminal.viewport().rows);
-    if cfg!(target_os = "linux") {
-        terminal.apply_settings(settings);
-    } else {
-        terminal.apply_settings_preserving_scrollback(settings);
-    }
+    apply_terminal_settings(&mut terminal, config);
     if before != (terminal.viewport().cols, terminal.viewport().rows) {
         finish_tab_resize(tab, &mut terminal);
     } else {
         crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
     }
+}
+
+fn apply_terminal_settings(
+    terminal: &mut Terminal,
+    config: &Config,
+) {
+    let settings = RuntimeSettings::from(config);
+    match config.reload {
+        ConfigReload::Confirmed => terminal.apply_settings(settings),
+        ConfigReload::Debounced | ConfigReload::Unconfirmed => {
+            terminal.apply_settings_preserving_scrollback(settings);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_confirmed_reload_trims_existing_scrollback() {
+    use terminal41::test_support::TestTerm;
+    use terminal41::view::rendered_rows_len;
+
+    let mut term = TestTerm::new(16, 2, 100, 16, 8);
+    for i in 0..50 {
+        term.process(format!("line {i}\r\n").as_bytes());
+    }
+    let rows = |term: &TestTerm| rendered_rows_len(term.active(), &term.viewport());
+    let initial_rows = rows(&term);
+    assert!(initial_rows > 7);
+    let mut config = Config {
+        scrollback_lines: 5,
+        ..Config::default()
+    };
+    for reload in [ConfigReload::Unconfirmed, ConfigReload::Debounced] {
+        config.reload = reload;
+        apply_terminal_settings(&mut term.inner, &config);
+        assert_eq!(rows(&term), initial_rows);
+    }
+    config.reload = ConfigReload::Confirmed;
+    apply_terminal_settings(&mut term.inner, &config);
+    assert_eq!(rows(&term), 7);
 }
 
 #[cfg(all(test, unix))]
@@ -246,7 +285,7 @@ mod tests {
             status_line: config41::StatusLineMode::Indicator,
             ..config41::Config::default()
         };
-        super::apply_tab_settings(&tab, (&config).into());
+        super::apply_tab_settings(&tab, &config);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;29;100;522;900t"

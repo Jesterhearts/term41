@@ -32,6 +32,7 @@ pub(crate) use deserialize::usize_opt;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
+pub use runtime::ConfigReload;
 pub use runtime::config;
 pub use runtime::data_dir_path;
 pub(crate) use runtime::dedupe_paths;
@@ -201,6 +202,7 @@ pub enum BellMode {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub reload: ConfigReload,
     pub opacity: f32,
     pub fonts: Option<String>,
     pub font_size: f32,
@@ -237,6 +239,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            reload: ConfigReload::default(),
             opacity: 1.0,
             fonts: None,
             font_size: 24.0,
