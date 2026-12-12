@@ -351,60 +351,69 @@ fn shape_with_font_fallback(
                 let buffer = if let Some(buffer) = preferred_shapes.remove(&cache_key) {
                     buffer
                 } else {
-                    // Keep joining context without forming a ligature across
-                    // a face or foreground boundary.
-                    let mut buffer = Buffer::new();
-                    buffer.push_str(&inputs.row_text[run.clone()]);
-                    buffer.set_pre_context(&inputs.row_text[..run.start]);
-                    buffer.set_post_context(&inputs.row_text[run.end..]);
-                    buffer.guess_segment_properties();
-
-                    let direction = buffer.direction();
-                    let script = buffer.script();
-                    let key = PlanKey {
-                        font_index: font_idx,
-                        direction,
-                        script,
-                    };
-
-                    let plan = font_system.plan_cache.entry(key).or_insert_with(|| {
-                        harfrust::ShapePlan::new(
-                            &loaded.shaping_font,
-                            direction,
-                            script,
-                            buffer.language(),
-                            &[],
-                        )
-                    });
-
-                    if let Err(err) =
-                        harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().plan(Some(plan)))
-                    {
-                        warn!("failed to shape row with font {font_idx}: {err}");
+                    let Some(buffer) = shape_range(
+                        inputs.row_text,
+                        run.clone(),
+                        font_idx,
+                        &shaper,
+                        &mut font_system.plan_cache,
+                        None,
+                    ) else {
                         continue;
-                    }
+                    };
                     buffer
                 };
 
-                apply_shaped_output(
-                    font_system,
-                    ApplyShapedInputs {
-                        cells: inputs.cells,
-                        col_map,
-                        font_idx,
-                        loaded,
-                        font_ref: &font_ref,
-                        output: &buffer,
-                        preferred: inputs.preferred,
-                        wants_nerd_symbol: inputs.wants_nerd_symbol,
-                        pass,
-                    },
-                    ApplyShapedState {
-                        has_glyph: state.has_glyph,
-                        result: state.result,
-                        partial: &mut partial,
-                    },
-                );
+                let shaped = ApplyShapedInputs {
+                    cells: inputs.cells,
+                    col_map,
+                    font_idx,
+                    loaded,
+                    font_ref: &font_ref,
+                    output: &buffer,
+                    preferred: inputs.preferred,
+                    wants_nerd_symbol: inputs.wants_nerd_symbol,
+                    pass,
+                };
+                let mut apply_state = ApplyShapedState {
+                    has_glyph: state.has_glyph,
+                    result: state.result,
+                    partial: &mut partial,
+                };
+                if apply_shaped_output(font_system, &shaped, &mut apply_state) {
+                    let mut start = 0;
+                    while start < col_map.len() {
+                        let covered = apply_state.has_glyph[usize::from(col_map[start])];
+                        let end = start
+                            + col_map[start..]
+                                .iter()
+                                .take_while(|&&col| {
+                                    apply_state.has_glyph[usize::from(col)] == covered
+                                })
+                                .count();
+                        if !covered
+                            && let Some(retry) = shape_range(
+                                inputs.row_text,
+                                run.start + start..run.start + end,
+                                font_idx,
+                                &shaper,
+                                &mut font_system.plan_cache,
+                                Some(&buffer),
+                            )
+                        {
+                            apply_shaped_output(
+                                font_system,
+                                &ApplyShapedInputs {
+                                    col_map: &col_map[start..end],
+                                    output: &retry,
+                                    ..shaped
+                                },
+                                &mut apply_state,
+                            );
+                        }
+                        start = end;
+                    }
+                }
                 // The unrestricted pass uses the same shaping inputs.
                 if pass == 0 && preferred_shapes.len() < 16 {
                     preferred_shapes.insert(cache_key, buffer);
@@ -423,6 +432,45 @@ fn shape_with_font_fallback(
             covered.fill(true);
         }
     }
+}
+
+fn shape_range(
+    row_text: &str,
+    range: Range<usize>,
+    font_idx: usize,
+    shaper: &ShaperFont<'_, '_>,
+    plan_cache: &mut HashMap<PlanKey, harfrust::ShapePlan>,
+    segment: Option<&Buffer>,
+) -> Option<Buffer> {
+    let mut buffer = Buffer::new();
+    buffer.push_str(&row_text[range.clone()]);
+    // Keep joining context without forming a ligature across
+    // a face or foreground boundary.
+    buffer.set_pre_context(&row_text[..range.start]);
+    buffer.set_post_context(&row_text[range.end..]);
+    if let Some(segment) = segment {
+        buffer.set_direction(segment.direction());
+        buffer.set_script(segment.script());
+        buffer.set_language(segment.language().cloned());
+    } else {
+        buffer.guess_segment_properties();
+    }
+
+    let direction = buffer.direction();
+    let script = buffer.script();
+    let key = PlanKey {
+        font_index: font_idx,
+        direction,
+        script,
+    };
+    let plan = plan_cache.entry(key).or_insert_with(|| {
+        harfrust::ShapePlan::new(shaper, direction, script, buffer.language(), &[])
+    });
+    if let Err(err) = harfrust::shape(shaper, &mut buffer, ShapeOptions::new().plan(Some(plan))) {
+        warn!("failed to shape row with font {font_idx}: {err}");
+        return None;
+    }
+    Some(buffer)
 }
 
 fn fallback_font_order(
@@ -519,9 +567,10 @@ fn script_runs(
 
 fn apply_shaped_output(
     font_system: &FontSystem,
-    inputs: ApplyShapedInputs<'_>,
-    state: ApplyShapedState<'_>,
-) {
+    inputs: &ApplyShapedInputs<'_>,
+    state: &mut ApplyShapedState<'_>,
+) -> bool {
+    let mut overlaps_uncovered = false;
     let infos = inputs.output.glyph_infos();
     let positions = inputs.output.glyph_positions();
     let scale = font_system.font_size / inputs.loaded.units_per_em;
@@ -545,7 +594,8 @@ fn apply_shaped_output(
             .min(inputs.col_map.len());
         let max_col = inputs.col_map[end - 1];
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(max_col)];
-        if covered.iter().any(|&has| has) {
+        if covered.contains(&true) {
+            overlaps_uncovered |= inputs.pass == 1 && covered.contains(&false);
             continue;
         }
 
@@ -622,6 +672,7 @@ fn apply_shaped_output(
             covered.fill(true);
         }
     }
+    overlaps_uncovered
 }
 
 fn all_visible_cells_covered(
@@ -819,6 +870,61 @@ mod tests {
                 .width
                 == 0
         }));
+    }
+
+    #[test]
+    fn fallback_retries_uncovered_cells_of_an_overlapping_ligature() {
+        let fixture = include_bytes!("../resources/fonts/fallback-ligature-test.ttc");
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        fonts.pending_fonts = None;
+        fonts.fonts = Arc::new(crate::loader::FontSet {
+            faces: (0..2)
+                .map(|index| {
+                    Arc::new(LazyFontFace::new(
+                        fontdb::Source::Binary(Arc::new(fixture)),
+                        index,
+                        false,
+                        false,
+                        false,
+                        false,
+                    ))
+                })
+                .collect(),
+            families: vec![FamilyVariants {
+                regular: 0,
+                bold: None,
+                italic: None,
+                bold_italic: None,
+            }],
+        });
+        let cells = ["f", "i", "i"].map(SmolStr::new);
+        let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+        assert_eq!(
+            glyphs
+                .iter()
+                .map(|glyph| (
+                    glyph.col,
+                    glyph.cells_wide,
+                    glyph.font_index,
+                    glyph.glyph_id
+                ))
+                .collect::<Vec<_>>(),
+            [(0, 1, 0, 1), (1, 2, 1, 3)]
+        );
+
+        Arc::get_mut(&mut fonts.fonts).unwrap().families[0].regular = 1;
+        let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+        assert_eq!(glyphs.len(), 1);
+        let glyph = &glyphs[0];
+        assert_eq!(
+            (
+                glyph.col,
+                glyph.cells_wide,
+                glyph.font_index,
+                glyph.glyph_id
+            ),
+            (0, 3, 1, 4)
+        );
     }
 
     #[test]
