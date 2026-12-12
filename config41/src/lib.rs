@@ -271,8 +271,6 @@ impl Default for Config {
 mod tests {
     use std::path::Path;
 
-    use utils41::blend_colors;
-
     use super::*;
     use crate::palette_crate::Srgb;
 
@@ -779,10 +777,7 @@ max_persistent_history_per_dir = 75
         assert_eq!(cfg.palette.fg, Srgb::new(204, 204, 204));
         assert_eq!(cfg.palette.bg, Srgb::new(0, 0, 0));
         assert_eq!(cfg.palette.status_line_fg, cfg.palette.fg);
-        assert_eq!(
-            cfg.palette.status_line_bg,
-            blend_colors(cfg.palette.bg, cfg.palette.fg, 0.25)
-        );
+        assert_eq!(cfg.palette.status_line_bg, Srgb::new(51, 51, 51));
         assert!(cfg.palette.cursor.is_none());
         assert!(cfg.palette.cursor_text.is_none());
         assert!(cfg.palette.selection_bg.is_none());
@@ -794,15 +789,12 @@ max_persistent_history_per_dir = 75
         let cfg = parse(
             r##"
 [colors.primary]
-foreground = "#f0f0f0"
+foreground = "#f1f2f3"
 background = "#101820"
 "##,
         );
         assert_eq!(cfg.palette.status_line_fg, cfg.palette.fg);
-        assert_eq!(
-            cfg.palette.status_line_bg,
-            blend_colors(cfg.palette.bg, cfg.palette.status_line_fg, 0.25)
-        );
+        assert_eq!(cfg.palette.status_line_bg, Srgb::new(72, 79, 85));
     }
 
     #[test]

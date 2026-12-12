@@ -22,8 +22,18 @@ use crate::command_editor::read_catalog;
 use crate::schema::ParsedConfig;
 use crate::schema::parse_config;
 
+mod catalog_events;
+mod publication;
+
+use catalog_events::CatalogEvents;
+use publication::ConfigGeneration;
+use publication::ConfigPublication;
+use publication::confirmed_save;
+use publication::save_confidence;
+
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 enum ConfigLoadError {
@@ -616,318 +626,6 @@ impl PendingCreate {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug)]
-enum ConfigGeneration {}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq, Eq)]
-struct ConfigGeneration {
-    target: PathBuf,
-    device: u64,
-    inode: u64,
-    len: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-    links: u64,
-    mode: u32,
-}
-
-impl ConfigGeneration {
-    fn read(path: &Path) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            let target = path.canonicalize().ok()?;
-            let metadata = path.metadata().ok()?;
-            metadata
-                .is_file()
-                .then(|| Self::from_metadata(target, &metadata))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = path;
-            None
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn from_metadata(
-        target: PathBuf,
-        metadata: &std::fs::Metadata,
-    ) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-
-        Self {
-            target,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            len: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            links: metadata.nlink(),
-            mode: metadata.mode(),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn same_file_and_mtime(
-        &self,
-        other: &Self,
-    ) -> bool {
-        self.target == other.target
-            && self.device == other.device
-            && self.inode == other.inode
-            && self.len == other.len
-            && self.modified == other.modified
-    }
-
-    #[cfg(target_os = "linux")]
-    fn changed_while_loading(
-        &self,
-        observed: Option<Self>,
-    ) -> Option<PublicationLoad> {
-        match observed {
-            Some(observed) if *self == observed => None,
-            Some(observed) if self.same_file_and_mtime(&observed) => Some(PublicationLoad::Retry),
-            _ => Some(PublicationLoad::Superseded),
-        }
-    }
-
-    fn load(
-        &self,
-        path: &Path,
-        read_busy: bool,
-    ) -> PublicationLoad {
-        #[cfg(target_os = "linux")]
-        {
-            self.load_with_lease(path, read_busy, read_lease::acquire)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (path, read_busy);
-            match *self {}
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn load_with_lease(
-        &self,
-        path: &Path,
-        read_busy: bool,
-        acquire_lease: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
-    ) -> PublicationLoad {
-        let Some(snapshot) = Self::read(path).filter(|snapshot| self.same_file_and_mtime(snapshot))
-        else {
-            return PublicationLoad::Superseded;
-        };
-        let metadata_changed = *self != snapshot;
-        let read_error = |source| ConfigLoadError::Read {
-            path: path.to_owned(),
-            source,
-        };
-        let file = match crate::open_regular_file(path) {
-            Ok(file) => file,
-            Err(source) => {
-                return PublicationLoad::Ready((
-                    Err(read_error(source)),
-                    if metadata_changed {
-                        ReloadStatus::MetadataChanged
-                    } else {
-                        ReloadStatus::Confidence(ConfigReload::Unconfirmed)
-                    },
-                ));
-            }
-        };
-        let lease = acquire_lease(&file);
-        let busy = lease
-            .as_ref()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
-        if let Some(change) = snapshot.changed_while_loading(
-            file.metadata()
-                .ok()
-                .map(|metadata| Self::from_metadata(snapshot.target.clone(), &metadata)),
-        ) {
-            return change;
-        }
-        if busy && (!read_busy || metadata_changed) {
-            return PublicationLoad::Retry;
-        }
-        if metadata_changed && let Err(error) = &lease {
-            let source = std::io::Error::new(
-                error.kind(),
-                format!(
-                    "file metadata changed after saving and Linux read lease is unavailable \
-                     ({error}); save again to retry"
-                ),
-            );
-            return PublicationLoad::Ready((
-                Err(read_error(source)),
-                ReloadStatus::MetadataChanged,
-            ));
-        }
-        let contents = crate::read_regular_file(&file, MAX_CONFIG_BYTES);
-        if let Some(change) = snapshot.changed_while_loading(Self::read(path)) {
-            return change;
-        }
-        drop(file);
-        let contents = contents.map_err(read_error);
-        if busy {
-            return PublicationLoad::Busy(contents);
-        }
-        let status = match lease {
-            Ok(()) if metadata_changed => ReloadStatus::MetadataChanged,
-            Ok(()) => ReloadStatus::Confidence(ConfigReload::Confirmed),
-            Err(error) => ReloadStatus::LeaseUnavailable(error),
-        };
-        PublicationLoad::Ready((contents, status))
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-mod read_lease {
-    use std::fs::File;
-    use std::io;
-    use std::mem::MaybeUninit;
-    use std::os::fd::AsRawFd as _;
-
-    use linux_raw_sys::general as linux;
-
-    pub(super) fn acquire(file: &File) -> io::Result<()> {
-        let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
-        unsafe {
-            if libc::sigemptyset(signals.as_mut_ptr()) != 0
-                || libc::sigaddset(signals.as_mut_ptr(), libc::SIGIO) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let error =
-                libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut());
-            if error != 0 {
-                return Err(io::Error::from_raw_os_error(error));
-            }
-            let owner = linux::f_owner_ex {
-                type_: linux::F_OWNER_TID as libc::c_int,
-                pid: libc::gettid(),
-            };
-            let fd = file.as_raw_fd();
-            if libc::fcntl(fd, linux::F_SETOWN_EX as libc::c_int, &raw const owner) == -1
-                || libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK as libc::c_int) == -1
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-}
-
-enum PublicationLoad {
-    #[cfg(target_os = "linux")]
-    Ready((Result<String, ConfigLoadError>, ReloadStatus)),
-    #[cfg(target_os = "linux")]
-    Busy(Result<String, ConfigLoadError>),
-    #[cfg(target_os = "linux")]
-    Retry,
-    #[cfg(target_os = "linux")]
-    Superseded,
-}
-
-enum PendingConfig {
-    Confirmed(Option<ConfigGeneration>),
-    Reload(ConfigReload),
-}
-
-enum ReloadStatus {
-    Confidence(ConfigReload),
-    #[cfg(target_os = "linux")]
-    LeaseUnavailable(std::io::Error),
-    #[cfg(target_os = "linux")]
-    MetadataChanged,
-}
-
-impl ReloadStatus {
-    fn confidence(&self) -> ConfigReload {
-        match self {
-            Self::Confidence(confidence) => *confidence,
-            #[cfg(target_os = "linux")]
-            Self::LeaseUnavailable(_) | Self::MetadataChanged => ConfigReload::Unconfirmed,
-        }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    fn deferred_settings_warning(
-        &self,
-        path: &Path,
-        deferred: &[&str],
-    ) -> Option<String> {
-        if deferred.is_empty() {
-            return None;
-        }
-        let settings = deferred.join(", ");
-        let path = path.display();
-        let reason: String = match self {
-            #[cfg(target_os = "macos")]
-            Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
-                "the macOS file watcher cannot distinguish a completed save from an ongoing write. \
-                 Restart term41 after the save finishes to apply these settings."
-                    .into()
-            }
-            #[cfg(target_os = "windows")]
-            Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
-                "the Windows file watcher cannot distinguish a completed save from an ongoing \
-                 write. Restart term41 after the save finishes to apply these settings."
-                    .into()
-            }
-            Self::Confidence(_) => return None,
-            #[cfg(target_os = "linux")]
-            Self::LeaseUnavailable(error) => format!(
-                "Linux read lease unavailable ({error}). Restart term41 after saving to apply \
-                 these settings."
-            ),
-            #[cfg(target_os = "linux")]
-            Self::MetadataChanged => {
-                "file metadata changed after saving. Save again to apply these settings.".into()
-            }
-        };
-        Some(format!(
-            "Deferred config settings: {settings}. Could not confirm the save of {path}: {reason}"
-        ))
-    }
-}
-
-type ConfigReplacement = (Result<ParsedConfig, ConfigLoadError>, ReloadStatus);
-
-struct ConfigRetry;
-
-impl PendingConfig {
-    fn load(
-        &self,
-        path: &Path,
-    ) -> Result<Option<ConfigReplacement>, ConfigRetry> {
-        match self {
-            Self::Confirmed(Some(generation)) => match generation.load(path, false) {
-                #[cfg(target_os = "linux")]
-                PublicationLoad::Ready((text, status)) => Ok(Some((
-                    text.and_then(|text| parse_loaded_config(path, &text)),
-                    status,
-                ))),
-                #[cfg(target_os = "linux")]
-                PublicationLoad::Busy(_) | PublicationLoad::Retry => Err(ConfigRetry),
-                #[cfg(target_os = "linux")]
-                PublicationLoad::Superseded => Ok(None),
-            },
-            Self::Confirmed(None) => Ok(None),
-            Self::Reload(reload) => Ok(Some((load_from(path), ReloadStatus::Confidence(*reload)))),
-        }
-    }
-}
-
-struct PendingConfigCreate {
-    access: PendingCreate,
-    generation: Option<ConfigGeneration>,
-    applied_tentatively: bool,
-}
-
 fn watch_config_events(
     mut watcher: RecommendedWatcher,
     mut events: WatchEvents,
@@ -937,7 +635,6 @@ fn watch_config_events(
     mut catalogs: CompletionCatalogs,
     on_change: impl Fn(ConfigChange),
 ) {
-    const DEBOUNCE: Duration = Duration::from_millis(100);
     let scripts_dir = config_path.with_file_name("scripts");
     let base = config_path
         .parent()
@@ -951,13 +648,9 @@ fn watch_config_events(
         );
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
-    let mut pending_config: Option<PendingConfig> = None;
-    let mut pending_config_create: Option<PendingConfigCreate> = None;
-    let mut publication_retry: Option<Instant> = None;
+    let mut publication = ConfigPublication::default();
     let mut pending_rescan = false;
-    let mut pending_completion = BTreeSet::new();
-    let mut pending_completion_create: BTreeMap<PathBuf, PendingCreate> = BTreeMap::new();
-    let mut pending_completion_link = BTreeSet::new();
+    let mut catalog_events = CatalogEvents::default();
     let mut pending_scripts = false;
     let mut deadline: Option<Instant> = None;
     loop {
@@ -972,7 +665,7 @@ fn watch_config_events(
             on_change(ConfigChange::default());
         }
         loads.start_pending(read_catalog);
-        let due = deadline.into_iter().chain(publication_retry).min();
+        let due = deadline.into_iter().chain(publication.retry_at()).min();
         let wait_until = if loads.running != 0 {
             let check_results = Instant::now() + Duration::from_millis(25);
             Some(due.map_or(check_results, |at| at.min(check_results)))
@@ -989,83 +682,12 @@ fn watch_config_events(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(WatchMessage::Flush(queued_at)) => {
                 let flush = deadline.is_some_and(|at| at <= queued_at);
-                let retry = publication_retry.is_some_and(|at| at <= queued_at);
+                let retry = publication.retry_at().is_some_and(|at| at <= queued_at);
                 if !flush && !retry {
                     continue;
                 }
-                if retry {
-                    publication_retry = None;
-                }
-                let create = pending_config_create.take_if(|create| {
-                    create.access.ready() && (retry || (flush && !create.applied_tentatively))
-                });
                 let from_rescan = flush && std::mem::take(&mut pending_rescan);
-                let pending = if flush || retry {
-                    pending_config.take()
-                } else {
-                    None
-                }
-                .or((create.is_some() || from_rescan)
-                    .then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)));
-                let replacement = pending.and_then(|pending| {
-                    if let Some(create) = create
-                        && let Some(generation) = &create.generation
-                    {
-                        match generation.load(config_path, !create.applied_tentatively) {
-                            #[cfg(target_os = "linux")]
-                            PublicationLoad::Ready((text, status)) => Some((
-                                text.and_then(|text| parse_loaded_config(config_path, &text)),
-                                status,
-                            )),
-                            #[cfg(target_os = "linux")]
-                            PublicationLoad::Superseded => None,
-                            #[cfg(target_os = "linux")]
-                            PublicationLoad::Busy(text) => {
-                                pending_config_create = Some(PendingConfigCreate {
-                                    applied_tentatively: true,
-                                    ..create
-                                });
-                                publication_retry = Some(Instant::now() + DEBOUNCE);
-                                Some((
-                                    text.and_then(|text| parse_loaded_config(config_path, &text)),
-                                    ReloadStatus::Confidence(ConfigReload::Unconfirmed),
-                                ))
-                            }
-                            #[cfg(target_os = "linux")]
-                            PublicationLoad::Retry => {
-                                pending_config_create = Some(create);
-                                publication_retry = Some(Instant::now() + DEBOUNCE);
-                                None
-                            }
-                        }
-                    } else {
-                        match pending.load(config_path) {
-                            Ok(replacement) => replacement,
-                            Err(ConfigRetry) => {
-                                pending_config = Some(pending);
-                                publication_retry = Some(Instant::now() + DEBOUNCE);
-                                None
-                            }
-                        }
-                    }
-                });
-                let (completions_changed, completion_links) = if flush {
-                    let mut completions_changed = std::mem::take(&mut pending_completion);
-                    pending_completion_create.retain(|path, create| {
-                        if create.ready() {
-                            completions_changed.insert(path.clone());
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    (
-                        completions_changed,
-                        std::mem::take(&mut pending_completion_link),
-                    )
-                } else {
-                    (BTreeSet::new(), BTreeSet::new())
-                };
+                let replacement = publication.flush(config_path, retry, from_rescan);
                 let mut change = ConfigChange::default();
                 let changed = match replacement {
                     Some((Ok(mut replacement), status)) => {
@@ -1083,7 +705,9 @@ fn watch_config_events(
                             warn!("{warning}");
                             let advice = match status {
                                 #[cfg(target_os = "linux")]
-                                ReloadStatus::MetadataChanged => "save the config again.",
+                                publication::ReloadStatus::MetadataChanged => {
+                                    "save the config again."
+                                }
                                 _ => "restart term41 after saving.",
                             };
                             tracing::warn!(target: "term41::user_notification", "Config settings deferred; {advice}");
@@ -1094,7 +718,7 @@ fn watch_config_events(
                     Some((Err(error), _status)) => {
                         warn!("{error}; keeping the last valid configuration");
                         #[cfg(target_os = "linux")]
-                        if matches!(_status, ReloadStatus::MetadataChanged) {
+                        if matches!(_status, publication::ReloadStatus::MetadataChanged) {
                             tracing::warn!(
                                 target: "term41::user_notification",
                                 "Config changed after saving and could not be reloaded; check its permissions and save again."
@@ -1104,15 +728,15 @@ fn watch_config_events(
                     }
                     None => false,
                 };
-                if let Some(config) = current.lock().as_ref() {
-                    pending_completion_create
-                        .retain(|path, _| config.command_editor.completion_files.contains(path));
-                    loads.request(
-                        &config.command_editor.completion_files,
-                        |path| from_rescan || completions_changed.contains(path),
-                        |path| completion_links.contains(path),
-                    );
-                }
+                catalog_events.flush(
+                    &mut loads,
+                    current
+                        .lock()
+                        .as_ref()
+                        .map(|config| config.command_editor.completion_files.as_slice()),
+                    flush,
+                    from_rescan,
+                );
                 let scripts_changed = flush && std::mem::take(&mut pending_scripts);
                 if scripts_changed && !changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
@@ -1129,12 +753,8 @@ fn watch_config_events(
         if event.need_rescan() {
             // Missed events may include a new write. Earlier events can no
             // longer confirm the contents we will read after the rescan.
-            pending_config = None;
-            pending_config_create = None;
-            publication_retry = None;
-            pending_completion.clear();
-            pending_completion_create.clear();
-            pending_completion_link.clear();
+            publication.cancel();
+            catalog_events.reset();
             for dir in std::mem::take(&mut paths.external_dirs) {
                 let _ = watcher.unwatch(&dir);
             }
@@ -1150,7 +770,7 @@ fn watch_config_events(
             refresh_watches(&mut paths, &mut watcher, config_path, current);
             pending_rescan = true;
             pending_scripts = true;
-            deadline = Some(Instant::now() + DEBOUNCE);
+            deadline = Some(Instant::now() + WATCH_DEBOUNCE);
             continue;
         }
         let touches_link = event.paths.iter().any(|path| path == config_path);
@@ -1241,82 +861,21 @@ fn watch_config_events(
                 .paths
                 .iter()
                 .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
-        // Linux reports a hard-link publication as Create, with no open
-        // or close-write under the new name. An ordinary create may still
-        // have an open writer, even if no bytes have been written yet.
-        let linux_create = cfg!(target_os = "linux") && matches!(event.kind, EventKind::Create(_));
-        let linux_open = cfg!(target_os = "linux")
-            && matches!(
-                event.kind,
-                EventKind::Access(notify::event::AccessKind::Open(_))
-            );
-        let linux_modify = cfg!(target_os = "linux")
-            && matches!(
-                event.kind,
-                EventKind::Modify(notify::event::ModifyKind::Data(_))
-            );
-        let linux_close_read = cfg!(target_os = "linux")
-            && matches!(
-                event.kind,
-                EventKind::Access(notify::event::AccessKind::Close(
-                    notify::event::AccessMode::Read
-                ))
-            );
-        // IN_OPEN has no access-mode information. An empty new file might
-        // still be waiting for its first write. A nonempty split save will
-        // have a Modify event, so opening a populated published file for
-        // reading does not have to cancel its reload.
-        let is_empty = |path: &Path| !path.metadata().is_ok_and(|metadata| metadata.len() != 0);
-        let mut completion_tree_changed = false;
-        for (catalog, watched) in &paths.completions {
-            let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
-            let touches_parent = path_tree_changed
-                && event.paths.iter().any(|path| {
-                    watched.links.contains(path)
-                        || watched
-                            .files
-                            .iter()
-                            .any(|file| file != path && file.starts_with(path))
-                });
-            completion_tree_changed |= touches_parent || (touches_file && path_tree_changed);
-            let catalog_linked = matches!(event.kind, EventKind::Create(_))
-                && event.paths.iter().any(|path| {
-                    watched.links.contains(path)
-                        && path.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
-                });
-            if (touches_file && (write_complete(event.kind, catalog_linked) || removed))
-                || (touches_parent && !touches_file)
-            {
-                pending_completion_create.remove(catalog);
-                pending_completion.insert(catalog.clone());
-                deadline = Some(Instant::now() + DEBOUNCE);
-            } else if touches_file {
-                if linux_create {
-                    pending_completion.remove(catalog);
-                    pending_completion_create.insert(catalog.clone(), PendingCreate::default());
-                    pending_completion_link.insert(catalog.clone());
-                    deadline = Some(Instant::now() + DEBOUNCE);
-                } else if linux_modify {
-                    pending_completion_create.remove(catalog);
-                    pending_completion.remove(catalog);
-                } else if let Some(create) = pending_completion_create.get_mut(catalog) {
-                    if linux_open {
-                        create.opened(
-                            event
-                                .paths
-                                .iter()
-                                .any(|path| watched.files.contains(path) && is_empty(path)),
-                        );
-                    } else if linux_close_read && create.closed_read() {
-                        deadline = Some(Instant::now() + DEBOUNCE);
-                    }
-                }
-            }
+        let activity = LinuxFileEvent::from_kind(event.kind);
+        let catalog_change = catalog_events.record(
+            &event,
+            &paths.completions,
+            path_tree_changed,
+            removed,
+            activity,
+        );
+        if catalog_change.debounce {
+            deadline = Some(Instant::now() + WATCH_DEBOUNCE);
         }
         if base_changed
             || (touches_link && path_tree_changed)
             || touches_target_parent
-            || completion_tree_changed
+            || catalog_change.paths_changed
             || script_tree_changed
             || script_target_parent_changed
             || (path_tree_changed && (touches_script || script_target_changed))
@@ -1346,56 +905,35 @@ fn watch_config_events(
                     ))
                 )
                 && event.paths.last().is_some_and(is_config_link);
-            if removed || linux_modify || config_moved_away {
-                publication_retry = None;
-                pending_config_create = None;
-                pending_config = None;
-            } else if (linux_create && !appeared_in_directory) || renamed_link {
-                publication_retry = None;
-                pending_config = None;
-                let publication = event
+            if removed || activity == LinuxFileEvent::Write || config_moved_away {
+                publication.cancel();
+            } else if (activity == LinuxFileEvent::Create && !appeared_in_directory) || renamed_link
+            {
+                let published_file = event
                     .paths
                     .iter()
                     .any(|path| is_config_file(path) || is_config_link(path));
-                pending_config_create = Some(PendingConfigCreate {
-                    access: PendingCreate::default(),
-                    generation: if renamed_link {
-                        event_generation
-                    } else if publication {
-                        ConfigGeneration::read(config_path)
-                    } else {
-                        None
-                    },
-                    applied_tentatively: false,
-                });
-                deadline = Some(Instant::now() + DEBOUNCE);
+                let generation = if renamed_link {
+                    event_generation
+                } else if published_file {
+                    ConfigGeneration::read(config_path)
+                } else {
+                    None
+                };
+                publication.created(generation);
+                deadline = Some(Instant::now() + WATCH_DEBOUNCE);
             } else if write_complete(event.kind, link) || appeared_in_directory {
-                publication_retry = None;
-                let reload = save_confidence(event.kind);
-                pending_config = Some(
-                    if cfg!(target_os = "linux") && reload == ConfigReload::Confirmed {
-                        PendingConfig::Confirmed(event_generation)
-                    } else {
-                        PendingConfig::Reload(reload)
-                    },
-                );
-                pending_config_create = None;
-                deadline = Some(Instant::now() + DEBOUNCE);
-            } else if let Some(create) = &mut pending_config_create {
-                if linux_open && event.paths.iter().any(is_config_file) {
-                    create.access.opened(
-                        event
-                            .paths
-                            .iter()
-                            .any(|path| is_config_file(path) && is_empty(path)),
-                    );
-                } else if linux_close_read && create.access.closed_read() {
-                    if create.applied_tentatively {
-                        publication_retry = Some(Instant::now() + DEBOUNCE);
-                    } else {
-                        deadline = Some(Instant::now() + DEBOUNCE);
-                    }
-                }
+                publication.saved(save_confidence(event.kind), event_generation);
+                deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+            } else if activity == LinuxFileEvent::Open && event.paths.iter().any(is_config_file) {
+                publication.opened(|| {
+                    event
+                        .paths
+                        .iter()
+                        .any(|path| is_config_file(path) && file_is_empty(path))
+                });
+            } else if activity == LinuxFileEvent::CloseRead {
+                publication.closed_read(&mut deadline);
             }
         }
         if script_tree_changed
@@ -1404,9 +942,46 @@ fn watch_config_events(
                 && (write_complete(event.kind, link) || removed))
         {
             pending_scripts = true;
-            deadline = Some(Instant::now() + DEBOUNCE);
+            deadline = Some(Instant::now() + WATCH_DEBOUNCE);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxFileEvent {
+    Create,
+    Write,
+    Open,
+    CloseRead,
+    Other,
+}
+
+impl LinuxFileEvent {
+    fn from_kind(kind: EventKind) -> Self {
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        use notify::event::ModifyKind;
+
+        if !cfg!(target_os = "linux") {
+            return Self::Other;
+        }
+        match kind {
+            // Hard links are published without open or close-write events under
+            // the new name.
+            EventKind::Create(_) => Self::Create,
+            EventKind::Modify(ModifyKind::Data(_)) => Self::Write,
+            EventKind::Access(AccessKind::Open(_)) => Self::Open,
+            EventKind::Access(AccessKind::Close(AccessMode::Read)) => Self::CloseRead,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn file_is_empty(path: &Path) -> bool {
+    // IN_OPEN does not include the access mode. An empty new file might still
+    // be waiting for its first write. A later data modification invalidates a
+    // populated publication.
+    !path.metadata().is_ok_and(|metadata| metadata.len() != 0)
 }
 
 fn write_complete(
@@ -1419,29 +994,6 @@ fn write_complete(
             EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
             _ => false,
         }
-}
-
-fn save_confidence(kind: EventKind) -> ConfigReload {
-    if confirmed_save(kind) {
-        ConfigReload::Confirmed
-    } else if cfg!(target_os = "linux") {
-        ConfigReload::Unconfirmed
-    } else {
-        ConfigReload::Debounced
-    }
-}
-
-fn confirmed_save(kind: EventKind) -> bool {
-    use notify::event::AccessKind;
-    use notify::event::AccessMode;
-    use notify::event::ModifyKind;
-    use notify::event::RenameMode;
-
-    matches!(
-        kind,
-        EventKind::Access(AccessKind::Close(AccessMode::Write))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-    )
 }
 
 #[derive(Default)]
@@ -1620,6 +1172,8 @@ impl WatchPaths {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    use super::publication::ReloadStatus;
     use super::*;
 
     #[test]
@@ -1955,83 +1509,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn unavailable_lease_reports_only_settings_that_were_deferred() {
-        use std::io;
-
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "term41-config-lease-{}-{stamp}",
-            std::process::id()
-        ));
-        let path = base.join("config.toml");
-        std::fs::create_dir(&base).unwrap();
-        std::fs::write(
-            &path,
-            "opacity = 0.5\nfonts = 'monospace'\nfont_size = 28\nfont_supersampling = 2\ngutter = \
-             false\nstatus_line = 'indicator'\nscrollback_lines = \
-             1000\n[command_editor]\nmax_history = 250\nmax_persistent_history_per_dir = 50",
-        )
-        .unwrap();
-        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let current = Mutex::new(Some(Config::default()));
-        let generation = ConfigGeneration::read(&path).unwrap();
-        let deny_lease = |_: &std::fs::File| Err(io::Error::from_raw_os_error(libc::EACCES));
-        let PublicationLoad::Ready((Ok(text), status)) =
-            generation.load_with_lease(&path, false, deny_lease)
-        else {
-            panic!("expected a readable snapshot despite the denied lease");
-        };
-        assert_eq!(status.confidence(), ConfigReload::Unconfirmed);
-        let replacement = parse_loaded_config(&path, &text).unwrap();
-        let deferred = install_config(&current, replacement, status.confidence()).deferred;
-        assert_eq!(
-            deferred,
-            [
-                "scrollback_lines",
-                "command_editor.max_persistent_history_per_dir",
-                "fonts",
-                "font_size",
-                "font_supersampling",
-                "gutter",
-                "status_line"
-            ]
-        );
-        let warning = status.deferred_settings_warning(&path, &deferred).unwrap();
-        assert!(warning.contains(&deferred.join(", ")));
-        assert!(warning.contains(&path.display().to_string()));
-        assert!(warning.contains("Linux read lease unavailable"));
-        assert!(warning.contains(&io::Error::from_raw_os_error(libc::EACCES).to_string()));
-        assert!(warning.contains("Restart term41"));
-        assert!(status.deferred_settings_warning(&path, &[]).is_none());
-        {
-            let current = current.lock();
-            let config = current.as_ref().unwrap();
-            assert_eq!(config.opacity, 0.5);
-            assert_eq!(config.command_editor.max_history, 250);
-            assert_eq!(config.scrollback_lines, crate::DEFAULT_SCROLLBACK);
-            assert_eq!(config.font_size, Config::default().font_size);
-            assert_eq!(
-                config.command_editor.max_persistent_history_per_dir,
-                crate::CommandEditorConfig::default().max_persistent_history_per_dir
-            );
-        }
-        drop(writer);
-        let PublicationLoad::Ready((Ok(text), status)) = generation.load(&path, false) else {
-            panic!("expected a confirmed snapshot after the writer closed");
-        };
-        assert_eq!(status.confidence(), ConfigReload::Confirmed);
-        let replacement = parse_loaded_config(&path, &text).unwrap();
-        assert!(
-            install_config(&current, replacement, status.confidence())
-                .deferred
-                .is_empty()
-        );
-        assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1000);
-        std::fs::remove_dir_all(base).unwrap();
-    }
-
     #[test]
     fn due_reload_keeps_its_place_in_a_busy_event_queue() {
         use notify::event::DataChange;
@@ -2295,31 +1772,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn publication_rejects_a_modified_or_replaced_generation() {
-        with_watched_config("publication-generation", |path, _, _| {
-            let target = path.parent().unwrap().with_file_name("target.toml");
-            std::fs::write(&target, "font_size = 18").unwrap();
-            std::os::unix::fs::symlink(&target, path).unwrap();
-            let original = ConfigGeneration::read(path).unwrap();
-            std::fs::write(&target, "font_size = 24\ngutter = false").unwrap();
-            assert!(matches!(
-                original.load(path, false),
-                PublicationLoad::Superseded
-            ));
-
-            let original = ConfigGeneration::read(path).unwrap();
-            let replacement = target.with_file_name("replacement");
-            std::fs::write(&replacement, "font_size = 24\ngutter = false").unwrap();
-            std::fs::rename(replacement, &target).unwrap();
-            assert!(matches!(
-                original.load(path, false),
-                PublicationLoad::Superseded
-            ));
-        });
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn native_watcher_reads_empty_hard_link_after_read_only_close() {
         with_watched_config_events("empty-hard-link", |path, current, changes, delivery| {
             std::fs::write(path, "opacity = 0.7").unwrap();
@@ -2346,6 +1798,95 @@ mod tests {
                 Config::default().opacity
             );
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    struct SyntheticEvents<'a> {
+        config_path: &'a Path,
+        sender: Arc<mpsc::Sender<WatchMessage>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SyntheticEvents<'_> {
+        fn report(
+            &self,
+            kind: EventKind,
+            path: &Path,
+        ) {
+            self.event(Event::new(kind).add_path(path.to_owned()));
+        }
+
+        fn event(
+            &self,
+            event: Event,
+        ) {
+            self.sender
+                .send(WatchMessage::event(Ok(event), self.config_path))
+                .unwrap();
+        }
+
+        fn flush(&self) {
+            self.sender
+                .send(WatchMessage::Flush(
+                    Instant::now() + Duration::from_secs(30),
+                ))
+                .unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct SyntheticWatcher<'a> {
+        watcher: RecommendedWatcher,
+        events: WatchEvents,
+        input: SyntheticEvents<'a>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl<'a> SyntheticWatcher<'a> {
+        fn new(config_path: &'a Path) -> Self {
+            let watcher = watch_config_dir(config_path, |_| {}).unwrap();
+            let (sender, events) = watch_event_channel();
+            let input = SyntheticEvents {
+                config_path,
+                sender,
+            };
+            Self {
+                watcher,
+                events,
+                input,
+            }
+        }
+
+        fn start<'scope>(
+            self,
+            scope: &'scope std::thread::Scope<'scope, '_>,
+            current: &'scope Mutex<Option<Config>>,
+        ) -> (SyntheticEvents<'a>, mpsc::Receiver<ConfigChange>)
+        where
+            'a: 'scope,
+        {
+            let Self {
+                watcher,
+                events,
+                input,
+            } = self;
+            let config_path = input.config_path;
+            let (changed, changes) = mpsc::channel();
+            scope.spawn(move || {
+                watch_config_events(
+                    watcher,
+                    events,
+                    config_path,
+                    current,
+                    WatchPaths::default(),
+                    CompletionCatalogs::default(),
+                    |change| {
+                        let _ = changed.send(change);
+                    },
+                );
+            });
+            (input, changes)
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2381,29 +1922,8 @@ mod tests {
         std::thread::scope(|scope| {
             // Feed the events Linux can deliver when two opens collapse into
             // one. A real writer remains open until the confirmed-save step.
-            let watcher = watch_config_dir(&path, |_| {}).unwrap();
-            let (send, events) = watch_event_channel();
-            let (changed, changes) = mpsc::channel();
-            let watched = &path;
-            let shared = &current;
-            scope.spawn(move || {
-                watch_config_events(
-                    watcher,
-                    events,
-                    watched,
-                    shared,
-                    WatchPaths::default(),
-                    CompletionCatalogs::default(),
-                    |change| changed.send(change).unwrap(),
-                );
-            });
-            let report = |kind| {
-                send.send(WatchMessage::event(
-                    Ok(Event::new(kind).add_path(path.clone())),
-                    &path,
-                ))
-                .unwrap()
-            };
+            let (input, changes) = SyntheticWatcher::new(&path).start(scope, &current);
+            let report = |kind| input.report(kind, &path);
             let mut draft = std::fs::File::create_new(&path).unwrap();
             std::fs::File::open(&path).unwrap();
             report(EventKind::Create(CreateKind::File));
@@ -2488,7 +2008,7 @@ mod tests {
                     std::process::id()
                 ));
                 let path = base.join("config.toml");
-                let watcher = watch_config_dir(&path, |_| {}).unwrap();
+                let watcher = SyntheticWatcher::new(&path);
                 std::fs::write(
                     &path,
                     "scrollback_lines = 50000\nfont_size = 31\n[command_editor]\nmax_history = \
@@ -2497,17 +2017,8 @@ mod tests {
                 .unwrap();
                 let current = Mutex::new(Some(load_from(&path).unwrap().resolve(None)));
                 std::thread::scope(|scope| {
-                    let (send, events) = watch_event_channel();
-                    let (changed, changes) = mpsc::channel();
-                    let report = |kind, touched: &Path| {
-                        send.send(WatchMessage::event(
-                            Ok(Event::new(kind).add_path(touched.to_owned())),
-                            &path,
-                        ))
-                        .unwrap();
-                    };
                     if !writer_open {
-                        report(save, &path);
+                        watcher.input.report(save, &path);
                     }
                     let mut draft = std::fs::File::create(&path).unwrap();
                     write!(
@@ -2517,30 +2028,17 @@ mod tests {
                     )
                     .unwrap();
                     let draft = if writer_open {
-                        report(save, &path);
+                        watcher.input.report(save, &path);
                         Some(draft)
                     } else {
                         drop(draft);
                         None
                     };
-                    report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
-                    send.send(WatchMessage::Flush(
-                        Instant::now() + Duration::from_secs(30),
-                    ))
-                    .unwrap();
-                    let watched = &path;
-                    let shared = &current;
-                    scope.spawn(move || {
-                        watch_config_events(
-                            watcher,
-                            events,
-                            watched,
-                            shared,
-                            WatchPaths::default(),
-                            CompletionCatalogs::default(),
-                            |_| changed.send(()).unwrap(),
-                        );
-                    });
+                    watcher
+                        .input
+                        .report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+                    watcher.input.flush();
+                    let (input, changes) = watcher.start(scope, &current);
                     changes.recv_timeout(Duration::from_secs(5)).unwrap();
                     {
                         let config = current.lock();
@@ -2552,7 +2050,7 @@ mod tests {
                     }
                     drop(draft);
                     if !writer_open {
-                        report(
+                        input.report(
                             EventKind::Access(AccessKind::Close(AccessMode::Write)),
                             &path,
                         );
@@ -2588,7 +2086,7 @@ mod tests {
             std::process::id()
         ));
         let path = base.join("config.toml");
-        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        let watcher = SyntheticWatcher::new(&path);
         let current = Mutex::new(Some(Config {
             opacity: 0.7,
             scrollback_lines: 50_000,
@@ -2599,15 +2097,6 @@ mod tests {
             ..Config::default()
         }));
         std::thread::scope(|scope| {
-            let (send, events) = watch_event_channel();
-            let (changed, changes) = mpsc::channel();
-            let report = |kind, touched: &Path| {
-                send.send(WatchMessage::event(
-                    Ok(Event::new(kind).add_path(touched.to_owned())),
-                    &path,
-                ))
-                .unwrap();
-            };
             let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
             std::fs::write(
                 &path,
@@ -2616,31 +2105,18 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            report(save, &path);
+            watcher.input.report(save, &path);
             let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            report(
+            watcher.input.report(
                 EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
                 &path,
             );
-            report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
-            send.send(WatchMessage::Flush(
-                Instant::now() + Duration::from_secs(30),
-            ))
-            .unwrap();
-            let watched = &path;
-            let shared = &current;
-            scope.spawn(move || {
-                watch_config_events(
-                    watcher,
-                    events,
-                    watched,
-                    shared,
-                    WatchPaths::default(),
-                    CompletionCatalogs::default(),
-                    |change| changed.send(change).unwrap(),
-                );
-            });
+            watcher
+                .input
+                .report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+            watcher.input.flush();
+            let (input, changes) = watcher.start(scope, &current);
             assert_eq!(
                 changes
                     .recv_timeout(Duration::from_secs(5))
@@ -2666,7 +2142,7 @@ mod tests {
                 assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
             }
 
-            report(save, &path);
+            input.report(save, &path);
             assert_eq!(
                 changes
                     .recv_timeout(Duration::from_secs(5))
@@ -2701,40 +2177,21 @@ mod tests {
             scrollback_lines: 50_000,
             ..Config::default()
         }));
-        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        let watcher = SyntheticWatcher::new(&path);
         std::thread::scope(|scope| {
-            let (send, events) = watch_event_channel();
-            let (changed, changes) = mpsc::channel();
-            let save = || {
-                Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
-                    .add_path(path.clone())
-            };
+            let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
 
             // Queue events before starting the consumer. The write that
             // truncated the saved file is among the events lost before rescan.
             std::fs::write(&path, "scrollback_lines = 50000").unwrap();
-            send.send(WatchMessage::event(Ok(save()), &path)).unwrap();
+            watcher.input.report(save, &path);
             let mut draft = std::fs::File::create(&path).unwrap();
             writeln!(draft, "scrollback_lines = 1000\nbackground_opacity = 0.7").unwrap();
-            send.send(WatchMessage::event(
-                Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
-                &path,
-            ))
-            .unwrap();
+            watcher
+                .input
+                .event(Event::new(EventKind::Other).set_flag(Flag::Rescan));
 
-            let watched = &path;
-            let shared = &current;
-            scope.spawn(move || {
-                watch_config_events(
-                    watcher,
-                    events,
-                    watched,
-                    shared,
-                    WatchPaths::default(),
-                    CompletionCatalogs::default(),
-                    |_| changed.send(()).unwrap(),
-                );
-            });
+            let (input, changes) = watcher.start(scope, &current);
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
             {
                 let config = current.lock();
@@ -2744,7 +2201,7 @@ mod tests {
             }
 
             drop(draft);
-            send.send(WatchMessage::event(Ok(save()), &path)).unwrap();
+            input.report(save, &path);
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1_000);
         });
