@@ -1,4 +1,5 @@
 use crate::Screen;
+use crate::Terminal;
 use crate::Viewport;
 use crate::screen;
 
@@ -79,6 +80,34 @@ pub fn active_screen_row_at_viewport_row(
         idx -= 1;
     }
     Some(idx)
+}
+
+impl Terminal {
+    pub fn host_mouse_row_at_viewport_row(
+        &self,
+        viewport_row: u32,
+    ) -> Option<u32> {
+        let screen = &self.active;
+        let viewport = &self.viewport;
+        if viewport_row >= viewport.rows {
+            return None;
+        }
+        if self.on_alt_screen || screen::page_memory_active(screen) {
+            return Some(viewport_row);
+        }
+
+        let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport);
+        let viewport_rows = viewport.rows as usize;
+        let padding = viewport_rows.saturating_sub(rendered_len);
+        let rendered_row = (viewport_row as usize).checked_sub(padding)?;
+        let rendered_top = rendered_len
+            .saturating_sub(viewport_rows)
+            .saturating_sub(screen.offset as usize);
+        let grid_row = (rendered_top + rendered_row).checked_sub(screen.completed_block_rows)?;
+        let live_top = screen::screen_viewport(screen, viewport).top_index(screen.grid.rows.len());
+        let live_row = grid_row.checked_sub(live_top)?;
+        (grid_row < screen.grid.rows.len() && live_row < viewport_rows).then_some(live_row as u32)
+    }
 }
 
 pub(crate) fn absolute_row_to_local(

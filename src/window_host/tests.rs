@@ -2066,7 +2066,7 @@ mod wheel_scroll_tests {
         );
         assert_eq!(
             wheel_scroll_lines(&mut carry, (0.5, 0.0), CELL, false),
-            (1, 0)
+            (-1, 0)
         );
         assert_eq!(
             wheel_scroll_lines(&mut carry, (0.0, 0.5), CELL, false),

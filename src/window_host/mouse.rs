@@ -1268,7 +1268,7 @@ pub(crate) fn wheel_scroll_lines(
         (raw_x, raw_y)
     };
     (
-        take_whole_lines(&mut carry.0, delta_x),
+        take_whole_lines(&mut carry.0, -delta_x),
         take_whole_lines(&mut carry.1, -delta_y),
     )
 }
@@ -1781,7 +1781,11 @@ pub(crate) fn app_mouse_report_position_at(
         0,
         host.metrics.window_size.1,
     );
-    app_mouse_report_position_for_terminal(&terminal, pos, cell_h)
+    let report_pos = app_mouse_report_position_for_terminal(&terminal, pos, cell_h)?;
+    if sticky_prompt_at_pointer(target, &terminal, pos.row).is_some() {
+        return None;
+    }
+    Some(report_pos)
 }
 
 pub(crate) fn app_mouse_report_position_for_terminal(
@@ -1789,12 +1793,7 @@ pub(crate) fn app_mouse_report_position_for_terminal(
     pos: MouseReportPosition,
     cell_h: u32,
 ) -> Option<MouseReportPosition> {
-    let row = terminal41::selection::active_screen_row_at_viewport_row(
-        terminal.active(),
-        terminal.viewport(),
-        terminal.on_alt_screen(),
-        pos.row,
-    )?;
+    let row = terminal.host_mouse_row_at_viewport_row(pos.row)?;
     let cell_h = cell_h.max(1);
     let pixel_y = row
         .saturating_mul(cell_h)
@@ -1812,6 +1811,160 @@ pub(crate) fn app_mouse_report_position_for_terminal(
         pixel_y,
         ..pos
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use terminal41::test_support::TestTerm;
+
+    use super::*;
+
+    fn report_position(
+        term: &TestTerm,
+        row: u32,
+    ) -> Option<(u32, u32)> {
+        let pos = MouseReportPosition {
+            col: 3,
+            row,
+            pixel_x: 33,
+            pixel_y: row * 20 + 7,
+        };
+        app_mouse_report_position_for_terminal(term, pos, 20).map(|pos| (pos.row, pos.pixel_y))
+    }
+
+    #[test]
+    fn app_mouse_position_excludes_plain_scrollback_but_reports_visible_live_rows() {
+        let mut term = TestTerm::new(10, 3, 100, 20, 10);
+        term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+        assert_eq!(report_position(&term, 0), Some((0, 7)));
+        assert_eq!(term.scroll_viewport_up(1), 1);
+        assert_eq!(report_position(&term, 0), None);
+        assert_eq!(report_position(&term, 1), Some((0, 7)));
+        assert_eq!(report_position(&term, 2), Some((1, 27)));
+    }
+
+    #[test]
+    fn app_mouse_position_excludes_history_within_the_active_command_block() {
+        let mut term = TestTerm::new(10, 5, 100, 20, 10);
+        term.process(b"old\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
+
+        assert_eq!(report_position(&term, 0), Some((0, 7)));
+        assert_eq!(report_position(&term, 4), Some((4, 87)));
+        assert_eq!(term.scroll_viewport_up(4), 4);
+        for row in 0..4 {
+            assert_eq!(report_position(&term, row), None);
+        }
+        assert_eq!(report_position(&term, 4), Some((0, 7)));
+    }
+
+    #[test]
+    fn app_mouse_position_excludes_padding_above_a_short_primary_screen() {
+        let mut term = TestTerm::new(10, 5, 100, 20, 10);
+        term.process(b"live");
+
+        assert_eq!(report_position(&term, 3), None);
+        assert_eq!(report_position(&term, 4), Some((0, 7)));
+        assert_eq!(report_position(&term, 5), None);
+    }
+
+    #[test]
+    fn app_mouse_position_uses_display_coordinates_in_dec_page_memory() {
+        let mut term = TestTerm::new(10, 6, 100, 20, 10);
+        term.process(b"\x1b[72tABCDE\r\nFGHIJ\x1b[6;1H\n");
+        assert_eq!(term.row_text(0).trim_end(), "FGHIJ");
+        assert_eq!(report_position(&term, 0), Some((0, 7)));
+        assert_eq!(report_position(&term, 5), Some((5, 107)));
+
+        term.process(b"\x1b[2 P\x1b[Hsecond");
+        assert_eq!(term.row_text(0).trim_end(), "second");
+        assert_eq!(report_position(&term, 0), Some((0, 7)));
+        assert_eq!(report_position(&term, 6), None);
+    }
+
+    #[test]
+    fn app_mouse_position_uses_display_coordinates_on_the_alternate_screen() {
+        let mut term = TestTerm::new(10, 3, 100, 20, 10);
+        term.process(b"primary\x1b[?1049halt");
+        term.resize(10, 5);
+
+        assert!(term.on_alt_screen());
+        assert_eq!(report_position(&term, 0), Some((0, 7)));
+        assert_eq!(report_position(&term, 4), Some((4, 87)));
+        assert_eq!(report_position(&term, 5), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_mouse_reports_skip_history_and_encode_live_clicks_and_horizontal_wheels() {
+        use std::time::Duration;
+
+        use crate::window_host::tests::headless_host;
+        use crate::window_host::tests::read_pty_until;
+        use crate::window_host::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1000h\x1b[?1006h");
+        assert_eq!(term.scroll_viewport_up(1), 1);
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (80, tab_bar + 48);
+        let click = |host: &mut WindowHost, y: u32| {
+            host.mouse.pos = (12.0, f64::from(y));
+            handle_mouse_input(host, true, MouseButton::Left, false);
+            handle_mouse_input(host, false, MouseButton::Left, false);
+        };
+        click(&mut host, tab_bar + 8);
+        click(&mut host, tab_bar + 24);
+        assert!(app_mouse_report_position_at(&mut host, 12.0, f64::from(tab_bar + 8)).is_none());
+        handle_mouse_wheel(&mut host, 1.0, 0.0, false);
+        handle_mouse_wheel(&mut host, -8.0, 0.0, true);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[<0;2;1M\x1b[<0;2;2m\x1b[<66;2;2M\x1b[<67;2;2M|"
+        );
+    }
+
+    #[test]
+    fn horizontal_wheel_deltas_follow_winit_direction_for_lines_and_pixels() {
+        for (step, pixels) in [(0.5, false), (5.0, true)] {
+            let mut carry = (0.0, 0.0);
+            assert_eq!(
+                wheel_scroll_lines(&mut carry, (step, 0.0), (10, 20), pixels),
+                (0, 0)
+            );
+            assert_eq!(
+                wheel_scroll_lines(&mut carry, (step, 0.0), (10, 20), pixels),
+                (-1, 0)
+            );
+            assert_eq!(
+                wheel_scroll_lines(&mut carry, (-2.0 * step, 0.0), (10, 20), pixels),
+                (1, 0)
+            );
+        }
+    }
 }
 
 pub(crate) fn mouse_motion_position_key(
