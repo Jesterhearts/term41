@@ -525,6 +525,16 @@ mod integration_tests {
 
     use crate::test_support::TestTerm;
 
+    const VTREX_GLYPH_BYTES: &[u8; 8] = b":</`wWna";
+
+    fn vtrex_soft_font_terminal() -> TestTerm {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        for pcn in [15u16, 26, 28, 55, 64, 65, 78, 87] {
+            term.process(format!("\x1bP1;{pcn};1;6;0;2;16;0{{ @~~~~~~\x1b\\").as_bytes());
+        }
+        term
+    }
+
     #[test]
     fn decdld_loads_and_designates_soft_charset() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
@@ -655,14 +665,11 @@ mod integration_tests {
 
     #[test]
     fn vtrex_soft_font_load_contains_trex_and_cactus_glyph_defs() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        for pcn in [15u16, 26, 28, 55, 64, 65, 78, 87] {
-            term.process(format!("\x1bP1;{pcn};1;6;0;2;16;0{{ @~~~~~~\x1b\\").as_bytes());
-        }
+        let term = vtrex_soft_font_terminal();
         let glyphs = term.drcs_render_glyphs();
         let geometry = font41::DrcsGeometryClass::Col80Line24;
 
-        for byte in *b":</`wWna" {
+        for &byte in VTREX_GLYPH_BYTES {
             let glyph_id = byte as u16 - b'!' as u16;
             assert!(
                 glyphs.contains_key(&(geometry, glyph_id)),
@@ -673,10 +680,7 @@ mod integration_tests {
 
     #[test]
     fn vtrex_trex_and_cactus_drcs_glyphs_rasterize_non_empty() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        for pcn in [15u16, 26, 28, 55, 64, 65, 78, 87] {
-            term.process(format!("\x1bP1;{pcn};1;6;0;2;16;0{{ @~~~~~~\x1b\\").as_bytes());
-        }
+        let term = vtrex_soft_font_terminal();
 
         let mut font_system = font41::FontSystem::new(None, 16.0, 1);
         let glyphs = term.drcs_render_glyphs();
@@ -685,7 +689,7 @@ mod integration_tests {
             glyphs: &glyphs,
         };
 
-        for byte in *b":</`wWna" {
+        for &byte in VTREX_GLYPH_BYTES {
             let glyph_id = byte as u16 - b'!' as u16;
             let cell = font41::encode_drcs_char(glyph_id).unwrap().to_string();
             let shaped = font_system.shape_row_with_drcs(
@@ -708,10 +712,7 @@ mod integration_tests {
 
     #[test]
     fn vtrex_page_composition_copies_cactus_and_trex_to_visible_page() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        for pcn in [15u16, 26, 28, 55, 64, 65, 78, 87] {
-            term.process(format!("\x1bP1;{pcn};1;6;0;2;16;0{{ @~~~~~~\x1b\\").as_bytes());
-        }
+        let mut term = vtrex_soft_font_terminal();
 
         term.process(b"\x1b[?64l");
         term.process(b"\x1b[2 P\x1b( @");

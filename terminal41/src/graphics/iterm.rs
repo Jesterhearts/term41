@@ -1,0 +1,433 @@
+use std::time::Instant;
+
+use crate::PlacedImage;
+use crate::Screen;
+use crate::Viewport;
+use crate::screen;
+
+pub(crate) fn is_iterm_image_cmd(rest: &[u8]) -> bool {
+    rest.starts_with(b"File=")
+        || rest.starts_with(b"MultipartFile=")
+        || rest.starts_with(b"FilePart=")
+        || rest == b"FileEnd"
+}
+
+pub(crate) fn handle_iterm_graphics(
+    rest: &[u8],
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    effects: &mut crate::TerminalEffects,
+) {
+    let terminal = access.terminal();
+    let limits = terminal.protocol.limits;
+    let chunked = &mut terminal.images.iterm_chunked;
+    let payload_limit = limits.inline_graphics_payload_bytes;
+    let cmd = if let Some(chunk) = image41::iterm::parse_file_part(rest) {
+        chunked.push(chunk, payload_limit);
+        None
+    } else if image41::iterm::is_file_end(rest) {
+        chunked.finish(payload_limit)
+    } else if rest.starts_with(b"MultipartFile=") {
+        if let Some(header) = image41::iterm::parse_multipart_start(rest) {
+            chunked.begin(header);
+        } else {
+            chunked.cancel();
+        }
+        None
+    } else {
+        image41::iterm::parse_file(rest, payload_limit)
+    };
+    let Some(cmd) = cmd else {
+        return;
+    };
+    if !cmd.inline {
+        effects.offer_download(crate::ItermDownload {
+            suggested_name: cmd.name,
+            bytes: cmd.payload,
+        });
+        return;
+    }
+    if let Some(image) = access.without_lock(|| {
+        image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
+    }) {
+        let terminal = access.terminal();
+        let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
+        place_iterm_image(
+            cmd,
+            image,
+            &mut terminal.active,
+            &terminal.viewport,
+            &mut terminal.images.next_image_id,
+            terminal.cell_height,
+            terminal.cell_width,
+            terminal.protocol.limits.inline_graphics_decoded_bytes,
+        );
+        screen::restore_reading_position(
+            &mut terminal.active,
+            &terminal.viewport,
+            reading_position,
+        );
+    }
+}
+
+fn place_iterm_image(
+    cmd: image41::iterm::ItermCommand,
+    image: image41::DecodedImage,
+    screen: &mut Screen,
+    viewport: &Viewport,
+    next_image_id: &mut u64,
+    cell_height: u32,
+    cell_width: u32,
+    inline_limit: usize,
+) {
+    let row = screen::active_row_index(screen, viewport);
+    let col = crate::parser::visible_cursor_column(screen, viewport);
+    let columns = crate::parser::current_row_display_cols(screen, viewport);
+    let remaining = columns.saturating_sub(col);
+    use image41::iterm::Dimension;
+    let available_width = if matches!(cmd.width, Dimension::Pixels(_)) {
+        Dimension::Pixels(remaining.saturating_mul(cell_width))
+    } else {
+        Dimension::Cells(remaining)
+    };
+    let geometry = crate::image::ItermPlacementGeometry {
+        width: cmd.width,
+        height: cmd.height,
+        viewport_size: (viewport.cols, viewport.rows),
+        available_width,
+        preserve_aspect: cmd.preserve_aspect_ratio,
+        trimmed_rows: 0,
+        crop: None,
+    };
+    let Some(layout) = geometry.layout((image.width, image.height), (cell_width, cell_height))
+    else {
+        return;
+    };
+    let Some(image) = crate::image::retain_iterm_replacement(
+        screen,
+        image,
+        inline_limit,
+        (row, col),
+        layout.rows as usize,
+        cell_height,
+    ) else {
+        return;
+    };
+
+    let id = *next_image_id;
+    *next_image_id += 1;
+
+    screen.images.insert(
+        id,
+        PlacedImage {
+            image,
+            placement_charge: None,
+            kitty_geometry: None,
+            sixel_geometry: None,
+            iterm_geometry: geometry.uses_cell_units().then_some(geometry),
+            name: cmd
+                .name
+                .as_deref()
+                .map(|name| crate::osc::bounded_metadata(name, 1024).into()),
+            id,
+            kitty_image_id: None,
+            is_kitty: false,
+            kitty_placement_id: None,
+            relative_to: None,
+            row,
+            col,
+            display_width: layout.width,
+            display_height: layout.height,
+            cell_x_offset: layout.x,
+            cell_y_offset: layout.y,
+            z_index: 0,
+            placed_at: Instant::now(),
+        },
+    );
+
+    if !cmd.do_not_move_cursor {
+        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows - 1);
+        screen.last_char = None;
+        screen.cursor.col =
+            (col + layout.cols).min(crate::parser::current_row_display_cols(screen, viewport));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::TerminalLimits;
+    use crate::graphics::tests::visible_images;
+    use crate::settings;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn iterm_downloads_offer_bytes_without_displaying_them() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]1337;File=name=YS50eHQ=;size=999:YQ==\x07");
+        term.process(b"\x1b]1337;MultipartFile=name=Yi50eHQ=;inline=0\x1b\\");
+        term.process(b"\x1b]1337;FilePart=Y\x1b\\\x1b]1337;FilePart=mM=\x1b\\");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        term.process(b"\x1b]1337;FileEnd\x1b\\");
+
+        let downloads = &term.effects.iterm_downloads;
+        assert_eq!(downloads.len(), 2);
+        assert_eq!(downloads[0].suggested_name.as_deref(), Some("a.txt"));
+        assert_eq!(downloads[0].bytes, b"a");
+        assert_eq!(downloads[1].suggested_name.as_deref(), Some("b.txt"));
+        assert_eq!(downloads[1].bytes, b"bc");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn iterm_download_batches_keep_the_first_four_and_count_overflow() {
+        let downloads = [
+            "\x1b]1337;File=name=YQ==:YQ==\x07",
+            "\x1b]1337;File=name=Yg==:Yg==\x07",
+            "\x1b]1337;File=name=Yw==:Yw==\x07",
+            "\x1b]1337;File=name=ZA==:ZA==\x07",
+            "\x1b]1337;File=name=ZQ==:ZQ==\x07",
+        ];
+        for split in [0, 3] {
+            let mut term = TestTerm::new_80x24();
+            term.process(downloads[..split].concat().as_bytes());
+            term.process(downloads[split..].concat().as_bytes());
+            let offers = &term.effects.iterm_downloads;
+            let names: Vec<_> = offers
+                .iter()
+                .map(|offer| offer.suggested_name.as_deref().unwrap())
+                .collect();
+            assert_eq!(names, ["a", "b", "c", "d"]);
+            assert_eq!(term.effects.dropped_iterm_downloads, 1);
+        }
+    }
+
+    #[test]
+    fn iterm_does_not_offer_invalid_or_partial_downloads() {
+        let mut term = TestTerm::new_80x24();
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                inline_graphics_payload_bytes: 4,
+                ..TerminalLimits::default()
+            },
+        );
+        term.process(b"\x1b]1337;File=:%%%%\x07\x1b]1337;File=:YWJjZA==\x07");
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(b"\x1b]1337;FilePart=x\x07\x1b]1337;FileEnd\x07");
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(b"\x1b]1337;FilePart=Yg==\x18\x1b]1337;FileEnd\x07");
+        assert!(term.effects.iterm_downloads.is_empty());
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=Y\x07");
+        term.process(b"\x1b]1337;FilePart=w==\x07\x1b]1337;FileEnd\x07");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        assert_eq!(term.effects.iterm_downloads.pop().unwrap().bytes, b"c");
+
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(b"\x1bc\x1b]1337;FileEnd\x07");
+        assert!(term.effects.iterm_downloads.is_empty());
+
+        term.process(b"\x1b]1337;File=:\x07");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        assert!(term.effects.iterm_downloads[0].bytes.is_empty());
+    }
+
+    #[test]
+    fn iterm_discards_over_budget_multipart_and_accepts_a_new_transfer() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        let mut term = TestTerm::new_80x24();
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                inline_graphics_payload_bytes: PNG.len(),
+                inline_graphics_decoded_bytes: 4,
+                ..TerminalLimits::default()
+            },
+        );
+        let (first, last) = PNG.split_at(37);
+        let parts = format!("\x1b]1337;FilePart={first}\x07\x1b]1337;FilePart={last}\x07");
+        let start = b"\x1b]1337;MultipartFile=inline=1;name=cGljdHVyZS5wbmc=\x07";
+        let finish = b"\x1b]1337;FileEnd\x07";
+
+        term.process(start);
+        term.process(parts.as_bytes());
+        term.process(b"\x1b]1337;FilePart= \x07");
+        term.process(finish);
+        assert!(visible_images(&term).is_empty());
+
+        term.process(format!("\x1b]1337;File=inline=1;height=50000px:{PNG}\x07").as_bytes());
+        assert!(visible_images(&term).is_empty());
+        assert_eq!(term.active.cursor.row, 0);
+
+        term.process(start);
+        term.process(parts.as_bytes());
+        term.process(finish);
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].name.as_deref(), Some("picture.png"));
+    }
+
+    #[test]
+    fn iterm_cells_refit_on_cell_metric_changes_without_scaling_pixel_dimensions() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        let mut term = TestTerm::new(10, 8, 0, 16, 8);
+        for (col, width, height) in [
+            (1, "2", "3"),
+            (4, "2", "23px"),
+            (8, "9px", "19px"),
+            (10, "8px", "2"),
+        ] {
+            term.process(
+                format!(
+                    "\x1b[1;{col}H\x1b]1337;File=inline=1;doNotMoveCursor=1;preserveAspectRatio=0;\
+                     width={width};height={height}:{PNG}\x07"
+                )
+                .as_bytes(),
+            );
+        }
+        let cursor = term.cursor();
+        let images = visible_images(&term);
+        for (image, size) in images.iter().zip([(16, 48), (16, 23), (9, 19), (8, 32)]) {
+            assert_eq!((image.display_width, image.display_height), size);
+        }
+        assert_eq!(images.len(), 4);
+        term.set_cell_dimensions(6, 24);
+        let zoomed = visible_images(&term);
+        assert_eq!(zoomed.len(), 4);
+        for ((old, new), size) in
+            images
+                .iter()
+                .zip(zoomed)
+                .zip([(12, 72), (12, 23), (9, 19), (8, 48)])
+        {
+            assert_eq!((new.display_width, new.display_height), size);
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.source_bounds(), new.source_bounds());
+            assert_eq!(old.screen_col, new.screen_col);
+        }
+        assert_eq!(term.cursor(), cursor);
+    }
+
+    #[test]
+    fn iterm_cell_resize_preserves_the_fraction_of_source_already_cropped() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        term.process(format!("\x1b]1337;File=inline=1;width=40px;height=3:{PNG}\x07").as_bytes());
+        let original = visible_images(&term).pop().unwrap();
+        assert_eq!(original.cell_y_offset, 4);
+        term.process(b"\x1b[4;1H\n");
+        let trimmed = visible_images(&term).pop().unwrap();
+        assert_eq!((trimmed.display_height, trimmed.clipped_top_px), (28, 12));
+        term.set_cell_dimensions(12, 10);
+        let zoomed = visible_images(&term).pop().unwrap();
+        assert_eq!(zoomed.id, original.id);
+        assert_eq!(zoomed.cell_y_offset, 0);
+        assert_eq!(
+            (
+                zoomed.display_width,
+                zoomed.display_height,
+                zoomed.clipped_top_px
+            ),
+            (30, 21, 9)
+        );
+        assert_eq!(zoomed.source_bounds(), original.source_bounds());
+    }
+
+    #[test]
+    fn iterm_keeps_its_visible_rows_and_scale_after_the_anchor_is_recycled() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for history in [0, 1] {
+            let mut term = TestTerm::new(10, 4, history, 16, 8);
+            term.process(
+                format!("\x1b]1337;File=inline=1;width=23px;height=47px:{PNG}\x07").as_bytes(),
+            );
+            assert_eq!(term.cursor(), (2, 3));
+            let original = visible_images(&term).pop().unwrap();
+            assert_eq!(original.cell_y_offset, 12);
+            assert_eq!((original.display_width, original.display_height), (23, 23));
+
+            term.process(b"\x1b[4;1H");
+            if history != 0 {
+                term.process(b"\n");
+                let image = visible_images(&term).pop().unwrap();
+                assert_eq!(image.screen_row, -1);
+                assert_eq!(image.clipped_top_px, 0);
+            }
+            for clipped in [4, 20] {
+                term.process(b"\n");
+                if history != 0 {
+                    assert_eq!(visible_images(&term).len(), usize::from(clipped == 4));
+                    term.scroll_viewport_up(1);
+                }
+                let images = visible_images(&term);
+                assert_eq!(images.len(), 1);
+                let image = &images[0];
+                assert_eq!(image.id, original.id);
+                assert_eq!(image.screen_row, 0);
+                assert_eq!(image.cell_y_offset, 0);
+                assert_eq!(image.clipped_top_px, clipped);
+                assert_eq!(image.display_height + clipped, original.display_height);
+                assert_eq!(image.display_width, original.display_width);
+                assert_eq!(image.source_bounds(), original.source_bounds());
+                if history != 0 {
+                    term.scroll_viewport_down(1);
+                }
+            }
+            term.process(b"\n");
+            assert!(term.active.images.is_empty());
+        }
+    }
+
+    #[test]
+    fn iterm_full_erase_clips_inline_images_at_the_scrollback_boundary() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for height in ["47px", "3"] {
+            let input =
+                format!("\x1b]1337;File=inline=1;width=23px;height={height}:{PNG}\x07\x1b[4;1H\n");
+            let mut term = TestTerm::new(10, 4, 1, 16, 8);
+            term.process(input.as_bytes());
+            let original = visible_images(&term).pop().unwrap();
+            assert_eq!(original.screen_row, -1);
+
+            term.process(b"\x1b[2J");
+            assert!(visible_images(&term).is_empty());
+            assert_eq!(term.scroll_viewport_up(1), 1);
+            let retained = visible_images(&term).pop().unwrap();
+            assert_eq!(retained.id, original.id);
+            assert_eq!(retained.screen_row, 0);
+            assert_eq!(retained.clip_bottom_row, Some(1));
+            assert_eq!(retained.display_width, original.display_width);
+            assert_eq!(retained.display_height, original.display_height);
+            assert_eq!(retained.cell_y_offset, original.cell_y_offset);
+            assert_eq!(retained.source_bounds(), original.source_bounds());
+            assert_eq!(retained.cell_fit.is_some(), height == "3");
+            assert_eq!(term.scroll_viewport_down(1), 1);
+
+            term.process(b"\x1b[3J");
+            assert!(visible_images(&term).is_empty());
+            assert!(term.active.images.is_empty());
+
+            for erase in [b"\x1b[H\x1b[2J\x1b[3J", b"\x1b[H\x1b[0J\x1b[3J"] {
+                let mut term = TestTerm::new(10, 4, 1, 16, 8);
+                term.process(input.as_bytes());
+                term.process(erase);
+                assert!(visible_images(&term).is_empty());
+                assert!(term.active.images.is_empty());
+            }
+        }
+    }
+}

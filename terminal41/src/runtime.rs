@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -47,8 +48,7 @@ fn finish_output_prefix(
     }
 }
 
-pub(crate) const TERMINAL_BATCH_TIME_BUDGET: std::time::Duration =
-    std::time::Duration::from_millis(4);
+pub(crate) const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
 
 pub(crate) fn run_terminal_thread(
     terminal: Arc<Mutex<Terminal>>,
@@ -219,12 +219,17 @@ pub(crate) fn run_terminal_thread(
     }
 }
 
-pub(crate) fn terminal_batch_budget_exhausted(batch_start: std::time::Instant) -> bool {
-    batch_start.elapsed() >= TERMINAL_BATCH_TIME_BUDGET
+pub(crate) fn terminal_batch_budget_exhausted(batch_start: Instant) -> bool {
+    terminal_batch_time_limit_reached(batch_start.elapsed())
+}
+
+fn terminal_batch_time_limit_reached(elapsed: Duration) -> bool {
+    elapsed >= TERMINAL_BATCH_TIME_BUDGET
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use std::time::Instant;
 
     use parking_lot::Mutex;
@@ -281,8 +286,11 @@ mod tests {
 
     #[test]
     fn terminal_batch_budget_trips_on_time_limit() {
-        let start = std::time::Instant::now() - super::TERMINAL_BATCH_TIME_BUDGET;
-        assert!(super::terminal_batch_budget_exhausted(start));
+        let limit = super::TERMINAL_BATCH_TIME_BUDGET;
+        assert!(!super::terminal_batch_time_limit_reached(
+            limit - Duration::from_nanos(1)
+        ));
+        assert!(super::terminal_batch_time_limit_reached(limit));
     }
 
     #[cfg(unix)]

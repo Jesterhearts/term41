@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use super::CellDimensions;
-use super::remove_detached_screen_placements;
+use super::deletion::remove_detached_screen_placements;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
