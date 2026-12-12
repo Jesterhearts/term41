@@ -171,9 +171,10 @@ pub(crate) struct KittyPlacementGeometry {
     pub(crate) source_size: (u32, u32),
     pub(crate) cell_span: (u32, u32),
     pub(crate) offsets: (u32, u32),
-    pub(crate) cell_height: u32,
+    pub(crate) cell_size: (u32, u32),
     pub(crate) clipped_rows: u32,
     pub(crate) clipped_pixels: u32,
+    pub(crate) crop: f64,
 }
 
 impl KittyPlacementGeometry {
@@ -187,12 +188,22 @@ impl KittyPlacementGeometry {
     pub(crate) fn render_fit(self) -> Option<ImageCellFit> {
         let (columns, rows) = self.cell_span;
         let (x_offset, y_offset) = self.offsets;
-        (self.clipped_rows == 0 && (columns != 0 || rows != 0)).then_some(ImageCellFit::Kitty {
+        (columns != 0 || rows != 0).then_some(ImageCellFit::Kitty {
             columns,
             rows,
             x_offset,
             y_offset,
+            trimmed_rows: self.clipped_rows,
+            crop: self.crop,
         })
+    }
+
+    fn trimmed_layout(self) -> (f32, f32, f32, f32) {
+        let (width, height) = self.cell_size;
+        self.render_fit()
+            .unwrap()
+            .kitty_rect(self.source_size, (width as f32, height as f32))
+            .unwrap()
     }
 }
 
@@ -530,11 +541,29 @@ impl PlacedImage {
         rows: usize,
         new_row: usize,
     ) -> bool {
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+        if let Some(mut geometry) = self.kitty_geometry
+            && geometry.render_fit().is_some()
+        {
+            if self.display_height == 0 {
+                return false;
+            }
+            let (_, y, _, height) = geometry.trimmed_layout();
+            let pixels = f64::from(rows) * f64::from(geometry.cell_size.1);
+            if pixels >= f64::from(y + height) {
+                return false;
+            }
+            geometry.crop = (geometry.crop
+                + (pixels - f64::from(y.max(0.0))).max(0.0) / f64::from(height))
+            .min(1.0);
+            geometry.clipped_rows = geometry.clipped_rows.saturating_add(rows);
+            self.row = new_row;
+            self.update_trimmed_kitty_layout(geometry);
+            return self.display_height != 0;
+        }
         let cell_height = if let Some(geometry) = &mut self.kitty_geometry {
-            geometry.clipped_rows = geometry
-                .clipped_rows
-                .saturating_add(u32::try_from(rows).unwrap_or(u32::MAX));
-            geometry.cell_height
+            geometry.clipped_rows = geometry.clipped_rows.saturating_add(rows);
+            geometry.cell_size.1
         } else if let PlacedImageData::Iterm { cell_height, .. } = self.image {
             cell_height
         } else if let Some(cell_height) = self.sixel_cell_height {
@@ -542,7 +571,6 @@ impl PlacedImage {
         } else {
             return false;
         };
-        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
         let pixels = rows.saturating_mul(cell_height);
         let clipped = pixels.saturating_sub(self.cell_y_offset);
         self.cell_y_offset = self.cell_y_offset.saturating_sub(pixels);
@@ -607,14 +635,32 @@ impl PlacedImage {
                 self.display_height = 0;
                 return;
             };
+            geometry.cell_size = cell_size;
+            if geometry.clipped_rows != 0 && geometry.render_fit().is_some() {
+                let geometry = *geometry;
+                self.update_trimmed_kitty_layout(geometry);
+                return;
+            }
             self.display_width = layout.width;
-            geometry.cell_height = cell_size.1;
             let pixels_above_anchor = geometry.clipped_rows.saturating_mul(cell_size.1);
             geometry.clipped_pixels = pixels_above_anchor.saturating_sub(layout.y);
             self.display_height = layout.height.saturating_sub(geometry.clipped_pixels);
             self.cell_x_offset = layout.x;
             self.cell_y_offset = layout.y.saturating_sub(pixels_above_anchor);
         }
+    }
+
+    fn update_trimmed_kitty_layout(
+        &mut self,
+        mut geometry: KittyPlacementGeometry,
+    ) {
+        let (x, y, width, height) = geometry.trimmed_layout();
+        self.cell_x_offset = x as u32;
+        self.cell_y_offset = y as u32;
+        self.display_width = width.ceil() as u32;
+        self.display_height = ((y + height).ceil() as u32).saturating_sub(self.cell_y_offset);
+        geometry.clipped_pixels = (-y) as u32;
+        self.kitty_geometry = Some(geometry);
     }
 
     pub(crate) fn clipped_top_px(&self) -> u32 {
@@ -815,6 +861,8 @@ pub enum ImageCellFit {
         rows: u32,
         x_offset: u32,
         y_offset: u32,
+        trimmed_rows: u32,
+        crop: f64,
     },
     Iterm(ItermCellFit),
 }
@@ -830,6 +878,8 @@ impl ImageCellFit {
             rows,
             x_offset,
             y_offset,
+            trimmed_rows,
+            crop,
         } = self
         else {
             return None;
@@ -846,10 +896,30 @@ impl ImageCellFit {
             (None, Some(h)) => h / source_height,
             (None, None) => 1.0,
         };
-        let (width, height) = (source_width * scale, source_height * scale);
+        let (mut width, mut height) = (source_width * scale, source_height * scale);
+        let mut y = y_offset as f32 + (box_height.unwrap_or(height) - height) * 0.5;
+        if trimmed_rows != 0 {
+            let trimmed_px = trimmed_rows as f32 * row_pitch;
+            let remaining = if rows == 0 {
+                f32::INFINITY
+            } else {
+                rows.saturating_sub(trimmed_rows) as f32 * row_pitch
+            };
+            if crop >= 1.0 || remaining <= 0.0 || height <= 0.0 {
+                return Some((0.0, 0.0, 0.0, 0.0));
+            }
+            let fitted_height = height.min((f64::from(remaining) / (1.0 - crop)) as f32);
+            width *= fitted_height / height;
+            height = fitted_height;
+            y = if crop > 0.0 {
+                -(crop * f64::from(height)) as f32
+            } else {
+                (y - trimmed_px).clamp(0.0, (remaining - height).max(0.0))
+            };
+        }
         Some((
             x_offset as f32 + (box_width.unwrap_or(width) - width) * 0.5,
-            y_offset as f32 + (box_height.unwrap_or(height) - height) * 0.5,
+            y,
             width,
             height,
         ))

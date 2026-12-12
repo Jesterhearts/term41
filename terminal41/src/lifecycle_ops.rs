@@ -468,17 +468,31 @@ fn append_visible_physical_images(
             continue;
         }
         let screen_row = rendered_row - viewport_top as i64;
-        if screen_row < 0
-            && screen_row + img.rows_from_anchor(cell_size.1) as i64 <= 0
-            && !image_reaches_viewport_at_reduced_pitch(img, screen_row, cell_size, row_pitch)
-        {
-            continue;
-        }
         let cell_fit = img
             .iterm_geometry
             .and_then(|geometry| geometry.render_fit(cell_size))
             .map(crate::ImageCellFit::Iterm)
             .or_else(|| img.kitty_geometry?.render_fit());
+        let reaches_viewport = if let Some(
+            fit @ crate::ImageCellFit::Kitty {
+                trimmed_rows: 1.., ..
+            },
+        ) = cell_fit
+        {
+            kitty_image_reaches_viewport(
+                fit,
+                img.kitty_geometry.unwrap().source_size,
+                screen_row,
+                cell_size.0,
+                row_pitch,
+            )
+        } else {
+            screen_row + img.rows_from_anchor(cell_size.1) as i64 > 0
+                || image_reaches_viewport_at_reduced_pitch(img, screen_row, cell_size, row_pitch)
+        };
+        if !reaches_viewport {
+            continue;
+        }
         let scale = usize::try_from(row)
             .ok()
             .and_then(|row| rows.get(row))
@@ -570,21 +584,42 @@ fn image_reaches_viewport_at_reduced_pitch(
     {
         return false;
     }
-    let bottom = if let Some((geometry, fit)) = img
-        .kitty_geometry
-        .and_then(|geometry| Some((geometry, geometry.render_fit()?)))
+    if let Some(geometry) = img.kitty_geometry
+        && let Some(fit) = geometry.render_fit()
     {
-        let (_, y, w, h) = fit
-            .kitty_rect(geometry.source_size, (cell_width as f32, row_pitch))
-            .unwrap();
-        if w == 0.0 || h == 0.0 {
-            return false;
-        }
-        y + h
-    } else {
-        img.cell_y_offset as f32 + img.display_height as f32
-    };
+        return kitty_image_reaches_viewport(
+            fit,
+            geometry.source_size,
+            screen_row,
+            cell_width,
+            row_pitch,
+        );
+    }
+    let bottom = img.cell_y_offset as f32 + img.display_height as f32;
     screen_row as f32 * row_pitch + bottom > 0.0
+}
+
+fn kitty_image_reaches_viewport(
+    fit: crate::ImageCellFit,
+    source_size: (u32, u32),
+    screen_row: i64,
+    cell_width: u32,
+    row_pitch: f32,
+) -> bool {
+    if let crate::ImageCellFit::Kitty {
+        rows,
+        trimmed_rows: trimmed_rows @ 1..,
+        ..
+    } = fit
+        && rows != 0
+        && screen_row + i64::from(rows.saturating_sub(trimmed_rows)) <= 0
+    {
+        return false;
+    }
+    let (_, y, w, h) = fit
+        .kitty_rect(source_size, (cell_width as f32, row_pitch))
+        .unwrap();
+    w > 0.0 && h > 0.0 && screen_row as f32 * row_pitch + (y + h) > 0.0
 }
 
 fn image_viewport_bounds(
@@ -949,6 +984,8 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                         rows: placement.rows,
                         x_offset: placement.cell_x_offset,
                         y_offset: placement.cell_y_offset,
+                        trimmed_rows: 0,
+                        crop: 0.0,
                     }),
                     cell_x_offset: image.layout.x,
                     cell_y_offset: image.layout.y,
@@ -1801,6 +1838,32 @@ mod tests {
             .find(|image| image.id == image_id)
             .expect("completed block image visible after scrolling back");
         assert_eq!(image.screen_row, 0);
+    }
+
+    #[test]
+    fn trimmed_kitty_tail_is_culled_using_its_fitted_height() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[2;4r\x1b[2;1H\x1b_Ga=T,f=32,s=1,v=1,i=7,r=3,C=1;/wAA/w==\x1b\\");
+        term.process(b"\x1b[4;1H\n\x1b[r\x1b[4;1H\n\n\n");
+        let images = |term: &TestTerm, pitch| {
+            crate::view::visible_image_sources_at_pitch(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                pitch,
+                term.kitty_images(),
+                term.palette(),
+                Instant::now(),
+            )
+            .collect::<Vec<_>>()
+        };
+        assert!(images(&term, 16.0).is_empty());
+        assert!(images(&term, 12.8).is_empty());
+        assert_eq!(term.scroll_viewport_up(1), 1);
+        let visible = images(&term, 12.8);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].screen_row, -1);
     }
 
     #[test]

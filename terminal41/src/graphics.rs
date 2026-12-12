@@ -885,9 +885,10 @@ fn prepare_kitty_placement(
         source_size: (width, height),
         cell_span: (cmd.columns, cmd.rows),
         offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
-        cell_height: cell_size.1,
+        cell_size,
         clipped_rows: 0,
         clipped_pixels: 0,
+        crop: 0.0,
     };
     let layout = geometry.layout(cell_size).ok_or("EINVAL")?;
 

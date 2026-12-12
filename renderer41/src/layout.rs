@@ -109,6 +109,10 @@ impl ClipRect {
             || matches!(
                 image.cell_fit,
                 Some(ImageCellFit::Iterm(ItermCellFit { crop: Some(_), .. }))
+                    | Some(ImageCellFit::Kitty {
+                        trimmed_rows: 1..,
+                        ..
+                    })
             )
         {
             let rect = layout.image_geometry(image);
@@ -184,7 +188,7 @@ impl FrameLayout {
                 let (x, y, w, h) = fit
                     .kitty_rect((source_w, source_h), (self.cell_w, self.cell_h))
                     .unwrap();
-                (x, y, w, h + crop, crop)
+                (x, y.max(0.0), w, h, (-y).max(0.0))
             }
             _ => (
                 image.cell_x_offset as f32,
@@ -682,6 +686,59 @@ mod image_tests {
                 term.process(b"\x1b[?2026l");
             }
         }
+    }
+
+    #[test]
+    fn trimmed_kitty_refits_in_find_and_accumulates_crop_across_zoom() {
+        use terminal41::view::SearchAction;
+
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=3,i=7,c=6,r=4,y=1,h=1,C=1;AAAA//8AAP8AAAD/\x1b\\");
+        let original = image(&term);
+        assert_eq!(original.source_bounds(), [0, 1, 1, 1]);
+        assert_eq!(
+            layout(8.0, 16.0).image_rect(&original),
+            (0.0, 8.0, 48.0, 48.0)
+        );
+        term.process(b"\x1b[4;1H\n");
+
+        let check = |term: &TestTerm, pitch, fraction: f32, retained_height: f32| {
+            let image = image(term);
+            assert_eq!(image.id, original.id);
+            assert_eq!(image.source_bounds(), original.source_bounds());
+            assert_eq!(image.screen_row, 0);
+            let layout = layout(term.cell_width() as f32, pitch);
+            let (x, y, w, h) = layout.image_rect(&image);
+            assert!((-y / h - fraction).abs() < 0.0001);
+            assert!((y + h - retained_height).abs() < 0.0001);
+            assert!((w - h).abs() < 0.0001);
+            assert!((x + w * 0.5 - 3.0 * layout.cell_w).abs() < 0.0001);
+            let clip = ClipRect {
+                left: 0.0,
+                top: -16.0,
+                right: 80.0,
+                bottom: 64.0,
+            };
+            assert_eq!(clip.for_image(&image, &layout).top, 0.0);
+        };
+        for find_open in [false, true, false] {
+            term.update_search(if find_open {
+                SearchAction::Open
+            } else {
+                SearchAction::Close
+            });
+            let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+            let pitch = FrameLayout::snapshot_row_pitch(16, false, 64, output.output_buffer());
+            check(&term, pitch, 1.0 / 6.0, 40.0_f32.min(3.0 * pitch));
+        }
+
+        term.set_cell_dimensions(10, 12);
+        check(&term, 12.0, 1.0 / 6.0, 36.0);
+        term.process(b"\n");
+        check(&term, 12.0, 4.0 / 9.0, 24.0);
+        check(&term, 9.6, 4.0 / 9.0, 19.2);
+        term.set_cell_dimensions(8, 16);
+        check(&term, 16.0, 4.0 / 9.0, 48.0 * (1.0 - 4.0 / 9.0));
     }
 
     #[test]
