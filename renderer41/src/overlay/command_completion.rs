@@ -27,11 +27,13 @@ pub enum CompletionPaint {
 
 pub fn command_editor_for_completion<'a>(
     editor: Option<&'a CommandLineView>,
+    menu_open: bool,
     recording_popup: Option<&RecordingPopup>,
     preedit: Option<&PreeditState>,
 ) -> Option<&'a CommandLineView> {
     editor.filter(|_| {
-        recording_popup.is_none()
+        !menu_open
+            && recording_popup.is_none()
             && !preedit.is_some_and(|state| {
                 state.field == PreeditField::Terminal && !state.text.is_empty()
             })
@@ -167,6 +169,32 @@ mod tests {
     }
 
     #[test]
+    fn menus_hide_all_completion_paint_without_changing_the_editor_view() {
+        let (mut snap, layout, editor) = completion_fixture();
+        snap.cursor = Some((2, 1));
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        for menu_open in [false, true, false] {
+            let visible = command_editor_for_completion(Some(&editor), menu_open, None, None);
+            let paint = visible
+                .map(|editor| command_completion(&snap, editor, &layout, &style))
+                .unwrap_or_default();
+            if menu_open {
+                assert!(paint.is_empty());
+            } else {
+                assert!(std::ptr::eq(visible.unwrap(), &editor));
+                assert!(
+                    paint
+                        .iter()
+                        .any(|op| matches!(op, CompletionPaint::Rects(rects) if !rects.is_empty()))
+                );
+                for ghost in [true, false] {
+                    assert!(paint.iter().any(|op| matches!(op, CompletionPaint::Label { ghost: is_ghost, .. } if *is_ghost == ghost)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn recording_confirmation_hides_ghost_text_and_candidates_until_dismissed() {
         let (mut snap, layout, editor) = completion_fixture();
         snap.viewport_cols = 40;
@@ -188,7 +216,7 @@ mod tests {
             })
         };
         for active in [None, Some(&confirmation), None] {
-            let paint = command_editor_for_completion(Some(&editor), active, None)
+            let paint = command_editor_for_completion(Some(&editor), false, active, None)
                 .map(|editor| command_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if active.is_some() {
@@ -243,7 +271,7 @@ mod tests {
             (Some(&palette), false),
             (Some(&history), false),
         ] {
-            let paint = command_editor_for_completion(Some(&editor), None, preedit)
+            let paint = command_editor_for_completion(Some(&editor), false, None, preedit)
                 .map(|editor| command_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if hidden {

@@ -719,8 +719,10 @@ impl StartupPresenter {
         };
         let terminal_anchor =
             overlay_painter.paint_terminal(&frame.snap, &layout, overlays.preedit.as_ref());
+        let menu_open = tab_context_menu.is_some() || gutter_popup.is_some();
         if let Some(command_editor) = renderer41::overlay::command_editor_for_completion(
             command_editor,
+            menu_open,
             overlays.recording_popup.as_ref(),
             overlays.preedit.as_ref(),
         ) {
@@ -735,7 +737,6 @@ impl StartupPresenter {
                 height,
             );
         }
-        let menu_open = tab_context_menu.is_some() || gutter_popup.is_some();
         if !menu_open && let Some(tooltip) = tab_tooltip.as_ref() {
             paint_tab_tooltip(
                 overlay_painter.font_system,

@@ -197,6 +197,156 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a Wayland compositor and graphics adapter"]
+fn open_menus_emit_no_completion_foreground_or_background_geometry() {
+    use commands41::CommandEditorCursorStyle;
+    use commands41::CommandLineView;
+    use renderer41::TabInfo;
+    use terminal41::prompt::PromptRef;
+    use terminal41::test_support::TestTerm;
+    use winit::event_loop::EventLoop;
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+    let event_loop = EventLoop::builder()
+        .with_any_thread(true)
+        .with_wayland()
+        .build()
+        .unwrap();
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+    #[allow(deprecated)]
+    let window = event_loop
+        .create_window(Window::default_attributes().with_inner_size(size))
+        .unwrap();
+    let prepared = Renderer::prepare(
+        event_loop.owned_display_handle(),
+        PowerPreference::default(),
+        None,
+        1.0,
+    )
+    .unwrap();
+    let size = window.inner_size();
+    let surface = prepared.surface_factory().create(Arc::new(window)).unwrap();
+    let started = Instant::now();
+    let mut renderer =
+        Renderer::from_prepared(prepared, surface, size, 1.0, true, VSync::Off, started).unwrap();
+    let mut term = TestTerm::new(40, 12, 0, fonts.cell_height, fonts.cell_width);
+    term.process(b"\x1b[2;3H");
+    let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let snap = snapshots.read();
+    let tabs = [TabBarEntry::Tab(TabInfo {
+        label: "Shell",
+        active: true,
+        activity: None,
+        drag_left: None,
+    })];
+    let layout = frame::frame_layout(&renderer, &fonts, &tabs, snap);
+    let editor = CommandLineView {
+        text: "ec".into(),
+        cursor: 2,
+        cursor_style: CommandEditorCursorStyle::Beam,
+        spans: Vec::new(),
+        selection: None,
+        completion: Some("ho".into()),
+        candidates: vec!["echo".into(), "eclipse".into()],
+        candidate_index: 1,
+    };
+    let gutter = GutterPopup {
+        tab_id: TabId(1),
+        prompt: PromptRef {
+            rendered_row: 0,
+            active_abs_row: Some(0),
+        },
+        anchor_x: 0.0,
+        anchor_y: layout.tab_bar_h,
+        duration_text: None,
+        hovered_item: Some(1),
+    };
+    let mut build =
+        |tab_menu, gutter_popup: Option<&GutterPopup>, editor: Option<&CommandLineView>| {
+            let controls = WindowControls {
+                image_hover_pointer: None,
+                hovered: None,
+                maximized: false,
+                tab_menu,
+            };
+            renderer
+                .glyph_atlas
+                .begin_frame(fonts.font_generation(), &snap.drcs_glyphs);
+            let (geometry, _) = frame::build_render_geometry(
+                &mut renderer,
+                &mut fonts,
+                snap,
+                &[],
+                &tabs,
+                "+".into(),
+                &controls,
+                &[],
+                gutter_popup,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                editor,
+                &layout,
+                false,
+                started,
+            );
+            renderer.glyph_atlas.end_frame();
+            geometry
+        };
+    let foreground = |geometry: &FgGeometry| -> Vec<_> {
+        geometry
+            .batches
+            .iter()
+            .flat_map(|batch| batch.vertices.iter().map(|v| (v.pos, v.color)))
+            .collect()
+    };
+    let open = build(None, None, Some(&editor));
+    assert!(!open.overlay_bg_vertices.is_empty());
+    for fg in [&open.overlay_fg, &open.terminal_overlay_fg] {
+        assert!(foreground(fg).iter().any(|([x, y], _)| {
+            *x >= layout.gutter_px
+                && *x < POPUP_WIDTH_CELLS * layout.cell_w
+                && *y >= layout.tab_bar_h
+                && *y < layout.tab_bar_h + GUTTER_MENU_ITEMS.len() as f32 * layout.cell_h
+        }));
+    }
+    for (tab_menu, gutter_popup) in [(Some((0.0, Some(1))), None), (None, Some(&gutter))] {
+        let menu = build(tab_menu, gutter_popup, None);
+        let actual = build(tab_menu, gutter_popup, Some(&editor));
+        let menu_fg = if tab_menu.is_some() {
+            &actual.overlay_fg
+        } else {
+            &actual.top_overlay_fg
+        };
+        assert!(!foreground(menu_fg).is_empty());
+        for (actual, expected) in [
+            (&actual.overlay_fg, &menu.overlay_fg),
+            (&actual.terminal_overlay_fg, &menu.terminal_overlay_fg),
+            (&actual.top_overlay_fg, &menu.top_overlay_fg),
+        ] {
+            assert_eq!(foreground(actual), foreground(expected));
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&actual.overlay_bg_vertices),
+            bytemuck::cast_slice::<_, u8>(&menu.overlay_bg_vertices)
+        );
+    }
+    let closed = build(None, None, Some(&editor));
+    assert_eq!(foreground(&closed.overlay_fg), foreground(&open.overlay_fg));
+    assert_eq!(
+        foreground(&closed.terminal_overlay_fg),
+        foreground(&open.terminal_overlay_fg)
+    );
+    assert_eq!(closed.overlay_bg_indices, open.overlay_bg_indices);
+}
+
 mod geometry_tests {
     use std::sync::Arc;
 
