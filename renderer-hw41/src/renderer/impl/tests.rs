@@ -1,3 +1,5 @@
+use terminal41::RowSnapshot;
+
 use super::*;
 
 #[test]
@@ -100,7 +102,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         z_index: IMAGE_CELL_BACKGROUND_Z - 1,
     };
     let controls = WindowControls {
-        image_hover_pointer: None,
         hovered: None,
         maximized: false,
         tab_menu: None,
@@ -118,7 +119,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
     let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
         let frame = r.acquire_frame().expect("acquire Wayland frame");
-        r.render(
+        let presented = r.render(
             frame,
             &mut fonts,
             TabId(1),
@@ -128,17 +129,12 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             SmolStr::default(),
             &controls,
             None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            &Overlays::default(),
             None,
             false,
             start + Duration::from_millis(ms),
         );
+        assert!(presented.is_some());
         let expected = col.map(|col| (col as f32 * cell_w, cell_w));
         let masks = &r.terminal_layer.cell_background_rects[0];
         assert_eq!(masks.len(), usize::from(expected.is_some()), "at {ms} ms");
@@ -273,7 +269,6 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
     let mut build =
         |tab_menu, gutter_popup: Option<&GutterPopup>, editor: Option<&CommandLineView>| {
             let controls = WindowControls {
-                image_hover_pointer: None,
                 hovered: None,
                 maximized: false,
                 tab_menu,
@@ -291,13 +286,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
                 &controls,
                 &[],
                 gutter_popup,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                &Overlays::default().resolve(),
                 editor,
                 &layout,
                 false,

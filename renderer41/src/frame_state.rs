@@ -14,6 +14,19 @@ pub const RAPID_TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(250);
 
 pub const BELL_FLASH_DURATION: Duration = Duration::from_millis(150);
 
+/// The host has already selected the terminal contents for this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TerminalFrameMode {
+    Live,
+    Frozen { refresh_rows: bool },
+}
+
+impl TerminalFrameMode {
+    pub fn is_frozen(self) -> bool {
+        matches!(self, Self::Frozen { .. })
+    }
+}
+
 pub fn bell_flash_alpha(elapsed: Duration) -> Option<u8> {
     (elapsed < BELL_FLASH_DURATION).then(|| {
         let progress = elapsed.as_secs_f32() / BELL_FLASH_DURATION.as_secs_f32();
@@ -35,6 +48,15 @@ pub fn duration_until_next_phase(
     let period_nanos = half_period.as_nanos();
     let remaining_nanos = period_nanos - elapsed.as_nanos() % period_nanos;
     Duration::from_nanos(remaining_nanos as u64)
+}
+
+pub fn cursor_blink_phase(
+    frame_time: Instant,
+    elapsed: Duration,
+) -> (bool, Instant) {
+    let off = blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD);
+    let deadline = frame_time + duration_until_next_phase(elapsed, CURSOR_BLINK_HALF_PERIOD);
+    (off, deadline)
 }
 
 pub fn next_text_blink_deadline(
@@ -132,6 +154,55 @@ pub fn apply_sticky_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blink_phase_toggles_on_half_period_boundaries() {
+        let half = Duration::from_millis(500);
+        assert!(!blink_phase_off(Duration::from_millis(499), half));
+        assert!(blink_phase_off(Duration::from_millis(500), half));
+        assert!(blink_phase_off(Duration::from_millis(999), half));
+        assert!(!blink_phase_off(Duration::from_millis(1000), half));
+    }
+
+    #[test]
+    fn duration_until_next_phase_returns_remaining_half_period() {
+        let remaining =
+            duration_until_next_phase(Duration::from_millis(125), Duration::from_millis(500));
+        assert_eq!(remaining, Duration::from_millis(375));
+    }
+
+    #[test]
+    fn early_redraws_keep_the_same_cursor_blink_deadline() {
+        let started = Instant::now();
+        let first_deadline = started + Duration::from_millis(500);
+        for elapsed in [100, 300, 499] {
+            let elapsed = Duration::from_millis(elapsed);
+            assert_eq!(
+                cursor_blink_phase(started + elapsed, elapsed),
+                (false, first_deadline)
+            );
+        }
+        assert_eq!(
+            cursor_blink_phase(first_deadline, Duration::from_millis(500)),
+            (true, started + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn an_initial_synchronized_frame_keeps_chrome_without_showing_partial_text() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[1$~\x1b]2;Shell\x07\x1b[?2026hpartial");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let incoming = output.read();
+        let first = initial_synchronized_snapshot(incoming);
+        assert_eq!(first.current_title.as_deref(), Some("Shell"));
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(Some(first.rows[0].screen_row), incoming.status_line_row);
+        assert!(first.cursor.is_none());
+        assert!(first.input_caret.is_none());
+        assert!(first.command_editor_hidden);
+        assert!(first.reset_cached_rows);
+    }
 
     #[test]
     fn synchronized_update_suspends_previously_rendered_terminal_area() {

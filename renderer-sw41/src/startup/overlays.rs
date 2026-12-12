@@ -1,8 +1,10 @@
 use config41::ColorPalette;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
+#[cfg(test)]
 use renderer41::Overlays;
 use renderer41::PreeditState;
+use renderer41::ResolvedOverlays;
 use renderer41::card::CardStyle;
 use renderer41::layout::FrameLayout;
 use renderer41::overlay;
@@ -38,44 +40,18 @@ impl OverlayPainter<'_> {
 
     pub(super) fn paint_top(
         &mut self,
-        overlays: &Overlays,
+        overlays: &ResolvedOverlays<'_>,
         layout: &FrameLayout,
         palette: &ColorPalette,
-    ) -> Option<Option<overlay::ImeAnchor>> {
+    ) -> Option<overlay::ImeAnchor> {
         let style = CardStyle::new(palette, layout.cell_h);
         let size = (self.width as f32, self.height as f32);
-        if let Some(toast) = &overlays.toast {
+        if let Some(toast) = overlays.toast {
             self.paint(overlay::toast(toast, layout, &style, size), layout);
         }
-        let anchor = overlay::dialog_query_overlay(
-            layout,
-            &style,
-            size,
-            overlays.permission_modal.is_some()
-                || overlays.history_confirmation.is_some()
-                || overlays.recording_popup.is_some(),
-            overlays.command_palette.as_ref(),
-            overlays.history_deletion.as_ref(),
-            overlays.preedit.as_ref(),
-        )
-        .map(|dialog| {
-            let anchor = dialog.ime_anchor;
-            self.paint(dialog, layout);
-            anchor
-        });
-        if let Some(modal) = &overlays.permission_modal {
-            self.paint(overlay::permission_modal(modal, layout, size), layout);
-        } else if let Some(modal) = &overlays.recording_popup {
-            self.paint(
-                overlay::recording_popup(modal, layout, &style, size),
-                layout,
-            );
-        } else if let Some(modal) = &overlays.history_confirmation {
-            self.paint(
-                overlay::history_confirmation_modal(modal, layout, size),
-                layout,
-            );
-        }
+        let dialog = overlays.dialog_overlay(layout, &style, size)?;
+        let anchor = dialog.ime_anchor;
+        self.paint(dialog, layout);
         anchor
     }
 
@@ -175,7 +151,8 @@ fn software_toast_paints_the_truncated_wide_path() {
             &Overlays {
                 toast: Some(renderer41::Toast { text }),
                 ..Default::default()
-            },
+            }
+            .resolve(),
             &layout,
             &ColorPalette::default(),
         );
@@ -231,8 +208,7 @@ mod tests {
                 width,
                 height,
             }
-            .paint_top(&overlays, &layout, &palette)
-            .flatten()
+            .paint_top(&overlays.resolve(), &layout, &palette)
             .unwrap();
             let pixel = buffer[((y + h) as usize - 1) * width + x as usize - 1];
             assert_eq!(
@@ -264,7 +240,7 @@ mod tests {
                 width,
                 height,
             }
-            .paint_top(overlays, &layout, &palette);
+            .paint_top(&overlays.resolve(), &layout, &palette);
             buffer
         };
         let confirmation = paint(&overlays);
@@ -273,6 +249,9 @@ mod tests {
             String::new(),
             [renderer41::HistoryDeletionRow::new("echo a command", "/tmp").into()].into(),
         ));
+        overlays.toast = Some(renderer41::Toast {
+            text: "Hidden toast".into(),
+        });
         assert_eq!(paint(&overlays), confirmation);
     }
 
@@ -306,7 +285,7 @@ mod tests {
                 width,
                 height,
             }
-            .paint_top(&overlays, &layout, &ColorPalette::default());
+            .paint_top(&overlays.resolve(), &layout, &ColorPalette::default());
             buffer
         };
         let first = paint(&modal);
@@ -381,7 +360,7 @@ mod tests {
             width,
             height,
         }
-        .paint_top(&overlays, &layout, &palette);
+        .paint_top(&overlays.resolve(), &layout, &palette);
 
         let fill = |(x, y, w, h): (f32, f32, f32, f32)| {
             // Sample past the label, inside the control.

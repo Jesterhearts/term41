@@ -1,10 +1,7 @@
-use config41::ColorPalette;
 use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use renderer41::paint::blink_animation_enabled;
-use renderer41::paint::row_paintable_cols;
 use renderer41::paint::visible_row_cols;
-use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
@@ -124,83 +121,5 @@ pub(super) fn row_blink_key(
     RowBlinkKey {
         blink_off: blink_off && blink_attrs.contains(CellAttrs::BLINK),
         rapid_blink_off: rapid_blink_off && blink_attrs.contains(CellAttrs::RAPID_BLINK),
-    }
-}
-
-pub(super) fn blank_cached_row(
-    screen_row: u32,
-    cols: u32,
-    palette: &ColorPalette,
-) -> RowSnapshot {
-    let cols = cols as usize;
-    RowSnapshot {
-        screen_row,
-        generation: 0,
-        cells: vec![smol_str::SmolStr::new_inline(" "); cols],
-        attrs: vec![CellAttrs::default(); cols],
-        fg: vec![palette.fg; cols],
-        bg: vec![palette.bg; cols],
-        fg_source: vec![terminal41::ColorSource::Default; cols],
-        bg_source: vec![terminal41::ColorSource::Default; cols],
-        underline_color: vec![None; cols],
-        has_link: vec![false; cols],
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        selected: vec![false; cols],
-        matched: vec![false; cols],
-        active_match: vec![false; cols],
-        prompt_start: false,
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-    }
-}
-
-pub(super) fn cached_rows_match_snapshot_shape(
-    rows: &[std::sync::Arc<RowSnapshot>],
-    snap: &TermSnapshot,
-) -> bool {
-    rows.iter()
-        .all(|row| row_paintable_cols(row) == snap.viewport_cols as usize)
-}
-
-pub(super) fn update_cached_row(
-    incoming: &std::sync::Arc<RowSnapshot>,
-    cached: &mut std::sync::Arc<RowSnapshot>,
-    generation: &mut u64,
-    geometry: &mut [Option<CachedRowKey>],
-) {
-    if *generation == incoming.generation
-        && cached.sticky_prompt == incoming.sticky_prompt
-        && (!incoming.sticky_prompt || cached == incoming)
-    {
-        return;
-    }
-    *generation = incoming.generation;
-    cached.clone_from(incoming);
-    invalidate_row_cache_with_neighbors(geometry, incoming.screen_row as usize);
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn sticky_prompt_replaces_same_generation_and_can_be_unpinned() {
-        let original = Arc::new(blank_cached_row(0, 2, &ColorPalette::default()));
-        let mut pinned = original.as_ref().clone();
-        pinned.sticky_prompt = true;
-        pinned.cells[0] = smol_str::SmolStr::new_inline("$");
-        let pinned = Arc::new(pinned);
-        let mut cached = original.clone();
-        let mut generation = original.generation;
-        let mut geometry = [None];
-        update_cached_row(&pinned, &mut cached, &mut generation, &mut geometry);
-        assert!(Arc::ptr_eq(&cached, &pinned));
-        update_cached_row(&original, &mut cached, &mut generation, &mut geometry);
-        assert!(Arc::ptr_eq(&cached, &original));
     }
 }

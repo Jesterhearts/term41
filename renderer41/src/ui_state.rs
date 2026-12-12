@@ -221,3 +221,264 @@ pub struct Overlays {
     pub preedit: Option<PreeditState>,
     pub image_hover_pointer: Option<(f32, f32)>,
 }
+
+#[derive(Clone, Copy)]
+enum Dialog<'a> {
+    Permission(&'a crate::PermissionModal),
+    Recording(&'a RecordingPopup),
+    Confirmation(&'a HistoryConfirmationModal),
+    Palette(&'a CommandPaletteView),
+    History(&'a HistoryDeletionView),
+}
+
+pub struct ResolvedOverlays<'a> {
+    dialog: Option<Dialog<'a>>,
+    preedit: Option<&'a PreeditState>,
+    pub toast: Option<&'a Toast>,
+    pub image_hover_pointer: Option<(f32, f32)>,
+}
+
+impl Overlays {
+    pub fn resolve(&self) -> ResolvedOverlays<'_> {
+        let dialog = self
+            .permission_modal
+            .as_ref()
+            .map(Dialog::Permission)
+            .or_else(|| self.recording_popup.as_ref().map(Dialog::Recording))
+            .or_else(|| self.history_confirmation.as_ref().map(Dialog::Confirmation))
+            .or_else(|| self.command_palette.as_ref().map(Dialog::Palette))
+            .or_else(|| self.history_deletion.as_ref().map(Dialog::History));
+        let mut resolved = ResolvedOverlays {
+            dialog,
+            preedit: self.preedit.as_ref(),
+            toast: self.toast.as_ref(),
+            image_hover_pointer: self.image_hover_pointer,
+        };
+        if resolved.modal_open() {
+            resolved.toast = None;
+            resolved.image_hover_pointer = None;
+        }
+        resolved
+    }
+}
+
+impl ResolvedOverlays<'_> {
+    pub fn modal_open(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(Dialog::Permission(_) | Dialog::Recording(_) | Dialog::Confirmation(_))
+        )
+    }
+
+    pub fn terminal_preedit(&self) -> Option<&PreeditState> {
+        self.preedit.filter(|_| self.dialog.is_none())
+    }
+
+    pub fn command_editor_for_completion<'a>(
+        &self,
+        editor: Option<&'a commands41::CommandLineView>,
+        menu_open: bool,
+    ) -> Option<&'a commands41::CommandLineView> {
+        crate::overlay::command_editor_for_completion(
+            editor,
+            menu_open || self.dialog.is_some(),
+            None,
+            self.preedit,
+        )
+    }
+
+    pub fn dialog_overlay(
+        &self,
+        layout: &crate::layout::FrameLayout,
+        style: &crate::card::CardStyle,
+        size: (f32, f32),
+    ) -> Option<crate::overlay::Overlay> {
+        use crate::overlay;
+        Some(match self.dialog? {
+            Dialog::Permission(modal) => overlay::permission_modal(modal, layout, size),
+            Dialog::Recording(popup) => overlay::recording_popup(popup, layout, style, size),
+            Dialog::Confirmation(modal) => overlay::history_confirmation_modal(modal, layout, size),
+            Dialog::Palette(palette) => {
+                overlay::command_palette(palette, layout, style, size, self.preedit)
+            }
+            Dialog::History(history) => {
+                overlay::history_deletion(history, layout, style, size, self.preedit)
+            }
+        })
+    }
+
+    pub fn ime_anchor(
+        &self,
+        dialog_anchor: Option<crate::overlay::ImeAnchor>,
+        terminal_anchor: Option<crate::overlay::ImeAnchor>,
+    ) -> Option<crate::overlay::ImeAnchor> {
+        if self.dialog.is_some() {
+            dialog_anchor
+        } else {
+            terminal_anchor
+        }
+    }
+
+    pub fn acknowledge_presentation(
+        &self,
+        presented: bool,
+        geometry: crate::card::ConsentGeometry,
+        gutter: f32,
+        now: std::time::Instant,
+    ) {
+        if !presented {
+            return;
+        }
+        match self.dialog {
+            Some(Dialog::Permission(modal)) => modal.acknowledge_if_readable(geometry, now),
+            Some(Dialog::Recording(modal)) => modal.acknowledge_if_readable(geometry, gutter, now),
+            Some(Dialog::Confirmation(modal)) => modal.acknowledge_if_readable(geometry, now),
+            Some(Dialog::History(view)) => view.acknowledge_if_reviewable(geometry, now),
+            Some(Dialog::Palette(_)) | None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn failed_presentation_does_not_acknowledge_the_winning_modal() {
+        let mut overlays = Overlays {
+            permission_modal: Some(crate::PermissionModal::new("Access clipboard?".into())),
+            recording_popup: Some(RecordingPopup::new(vec!["Save recording?".into()])),
+            history_confirmation: Some(HistoryConfirmationModal::new(
+                "Close?".into(),
+                "Close the session".into(),
+            )),
+            toast: Some(Toast {
+                text: "Toast".into(),
+            }),
+            image_hover_pointer: Some((30.0, 30.0)),
+            preedit: Some(PreeditState {
+                text: "composition".into(),
+                ..PreeditState::default()
+            }),
+            ..Overlays::default()
+        };
+        let geometry = crate::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 600.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let resolved = overlays.resolve();
+        assert!(resolved.toast.is_none());
+        assert!(resolved.image_hover_pointer.is_none());
+        assert!(resolved.terminal_preedit().is_none());
+        assert_eq!(resolved.ime_anchor(None, Some((0.0, 0.0, 8.0, 16.0))), None);
+        resolved.acknowledge_presentation(false, geometry, 0.0, now);
+        assert!(
+            !overlays
+                .permission_modal
+                .as_ref()
+                .unwrap()
+                .approval_ready(geometry, later)
+        );
+        resolved.acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(
+            overlays
+                .permission_modal
+                .as_ref()
+                .unwrap()
+                .approval_ready(geometry, later)
+        );
+        assert!(
+            !overlays
+                .recording_popup
+                .as_ref()
+                .unwrap()
+                .was_presented_at(geometry, 0.0)
+        );
+        assert!(
+            !overlays
+                .history_confirmation
+                .as_ref()
+                .unwrap()
+                .was_presented_at(geometry)
+        );
+
+        overlays.permission_modal = None;
+        overlays
+            .resolve()
+            .acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(
+            overlays
+                .recording_popup
+                .as_ref()
+                .unwrap()
+                .was_presented_at(geometry, 0.0)
+        );
+        assert!(
+            !overlays
+                .history_confirmation
+                .as_ref()
+                .unwrap()
+                .was_presented_at(geometry)
+        );
+    }
+
+    #[test]
+    fn palette_takes_the_ime_anchor_while_history_review_waits() {
+        let mut overlays = Overlays {
+            command_palette: Some(CommandPaletteView {
+                query: "Find".into(),
+                labels: Vec::new(),
+                selected: 0,
+                show_cursor: true,
+            }),
+            history_deletion: Some(HistoryDeletionView::new(
+                "find".into(),
+                [HistoryDeletionRow::new("find .", "/tmp").into()].into(),
+            )),
+            toast: Some(Toast {
+                text: "Toast".into(),
+            }),
+            ..Overlays::default()
+        };
+        let geometry = crate::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 600.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
+        let resolved = overlays.resolve();
+        assert!(resolved.toast.is_some());
+        let palette_anchor = Some((30.0, 20.0, 8.0, 16.0));
+        let terminal_anchor = Some((0.0, 0.0, 8.0, 16.0));
+        assert_eq!(
+            resolved.ime_anchor(palette_anchor, terminal_anchor),
+            palette_anchor
+        );
+        resolved.acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(
+            !overlays
+                .history_deletion
+                .as_ref()
+                .unwrap()
+                .was_presented_at(geometry)
+        );
+
+        overlays.command_palette = None;
+        overlays
+            .resolve()
+            .acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(
+            overlays
+                .history_deletion
+                .as_ref()
+                .unwrap()
+                .was_presented_at(geometry)
+        );
+    }
+}

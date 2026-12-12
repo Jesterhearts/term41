@@ -34,10 +34,15 @@ pub(crate) use renderer41::TabBarHover;
 pub(crate) use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabInfo;
 pub(crate) use renderer41::compute_gutter_width;
+use renderer41::frame_state::TerminalFrameMode;
+#[cfg(not(any(feature = "hardware-accelerated", test)))]
+use renderer41::frame_state::apply_sticky_prompt;
 pub(crate) use renderer41::gutter_popup_origin;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
+#[cfg(any(feature = "hardware-accelerated", test))]
+use self::sticky_prompt::apply_to_snapshot as apply_sticky_prompt;
 use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::app::WindowProxy;
@@ -89,9 +94,6 @@ cfg_if::cfg_if! {
             TAB_SPARK_INTERVAL, activity_animates, should_suspend_terminal_area,
         };
         use terminal41::VisibleImage;
-        use tracing::debug_span;
-
-        use crate::renderer::script_status::apply_script_status_line;
         use crate::window_host::command_editor_view_for_input_tab;
     }
 }
@@ -185,7 +187,7 @@ pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     painted_captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
     #[cfg(feature = "hardware-accelerated")]
-    last_visible_images: Vec<VisibleImage>,
+    last_visible_images: Arc<[VisibleImage]>,
 
     /// Last known window size in physical pixels. Updated on Resized events.
     window_size: (u32, u32),
@@ -280,6 +282,129 @@ fn captured_selection_changed(
         (None, None) => false,
         _ => true,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalFrameSource {
+    Live,
+    NewCapture,
+    PreviousPresentation,
+    ChromeOnly,
+}
+
+pub(crate) struct PreparedTerminalFrame {
+    pub(crate) scene: session::PresentedTerminalScene,
+    pub(crate) captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
+    source: TerminalFrameSource,
+}
+
+impl PreparedTerminalFrame {
+    pub(crate) fn mode(&self) -> TerminalFrameMode {
+        match self.source {
+            TerminalFrameSource::Live => TerminalFrameMode::Live,
+            TerminalFrameSource::PreviousPresentation => TerminalFrameMode::Frozen {
+                refresh_rows: false,
+            },
+            TerminalFrameSource::NewCapture | TerminalFrameSource::ChromeOnly => {
+                TerminalFrameMode::Frozen { refresh_rows: true }
+            }
+        }
+    }
+
+    pub(crate) fn commit_if_presented(
+        &self,
+        route: &session::SessionRoute,
+        presented: bool,
+    ) {
+        if presented
+            && matches!(
+                self.source,
+                TerminalFrameSource::Live | TerminalFrameSource::NewCapture
+            )
+        {
+            route.commit_presentation(self.scene.clone());
+        }
+    }
+}
+
+pub(crate) fn prepare_terminal_frame(
+    incoming: &Arc<terminal41::TermSnapshot>,
+    route: &session::SessionRoute,
+    terminal: &Mutex<terminal41::Terminal>,
+    row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
+    script_status: Option<(&StatusText, u64)>,
+) -> Option<PreparedTerminalFrame> {
+    let (mut scene, source) = if incoming.synchronized_update_active {
+        let (scene, is_new) =
+            session::scene_for_synchronized_update(incoming, route.presented.lock().clone());
+        if let Some(mut scene) = scene {
+            scene.snapshot = Arc::new(renderer41::frame_state::suspended_terminal_snapshot(
+                &scene.snapshot,
+                incoming,
+            ));
+            let source = if is_new {
+                TerminalFrameSource::NewCapture
+            } else {
+                TerminalFrameSource::PreviousPresentation
+            };
+            (scene, source)
+        } else {
+            (
+                session::PresentedTerminalScene {
+                    snapshot: Arc::new(renderer41::frame_state::initial_synchronized_snapshot(
+                        incoming,
+                    )),
+                    images: Arc::new([]),
+                    blink_sampled_at: Instant::now(),
+                },
+                TerminalFrameSource::ChromeOnly,
+            )
+        }
+    } else {
+        let terminal = terminal.lock();
+        if !terminal.matches_render_snapshot(incoming) {
+            return None;
+        }
+        let sampled_at = Instant::now();
+        let images = terminal41::view::visible_image_sources_at_pitch(
+            terminal.active(),
+            terminal.viewport(),
+            terminal.cell_height(),
+            terminal.cell_width(),
+            row_pitch(incoming),
+            terminal.kitty_images(),
+            terminal.palette(),
+            sampled_at,
+        )
+        .collect();
+        let mut snapshot = incoming.clone();
+        if let Some(prompt) = sticky_prompt::row_snapshot(&terminal, incoming) {
+            apply_sticky_prompt(Arc::make_mut(&mut snapshot), Some(prompt));
+        }
+        (
+            session::PresentedTerminalScene {
+                snapshot,
+                images,
+                blink_sampled_at: sampled_at,
+            },
+            TerminalFrameSource::Live,
+        )
+    };
+    if let Some((status, generation)) = script_status
+        && scene.snapshot.status_line_row.is_some()
+    {
+        script_status::apply_script_status_line(
+            Arc::make_mut(&mut scene.snapshot),
+            Some(status),
+            generation,
+        );
+    }
+    let captured_selection = session::captured_selection_for_scene(route, &scene);
+    Some(PreparedTerminalFrame {
+        scene,
+        source,
+        captured_selection,
+    })
 }
 
 const TAB_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -415,7 +540,7 @@ impl RenderHost {
             #[cfg(feature = "hardware-accelerated")]
             painted_captured_selection: None,
             #[cfg(feature = "hardware-accelerated")]
-            last_visible_images: Vec::new(),
+            last_visible_images: Arc::new([]),
             window_size: (0, 0),
             window_resize_epoch: 0,
             initial_font_sync: true,
@@ -617,7 +742,7 @@ impl RenderHost {
     fn restore_software_renderer(&mut self) {
         warn!("GPU surface or device unavailable; continuing with software rendering");
         self.renderer = None;
-        self.last_visible_images.clear();
+        self.last_visible_images = Arc::new([]);
         self.proxy
             .send_event(WindowMessage::RestoreSoftwareRenderer(Box::new(
                 self.font_system.fork(),
@@ -1732,36 +1857,7 @@ impl RenderHost {
             .iter()
             .map(|tab| tab.snapshot_output.lock().read().clone())
             .collect();
-        let mut snap = std::borrow::Cow::Borrowed(snapshots[active_idx].as_ref());
-        let route = &self.tabs[active_idx].route;
-        let frozen = snap.synchronized_update_active;
-        let mut committed_during_sync = false;
-        let frozen_scene = if frozen {
-            let (scene, is_new) =
-                session::scene_for_synchronized_update(&snap, route.presented.lock().clone());
-            committed_during_sync = is_new;
-            snap = std::borrow::Cow::Owned(match &scene {
-                Some(scene) => {
-                    renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snap)
-                }
-                None => renderer41::frame_state::initial_synchronized_snapshot(&snap),
-            });
-            scene
-        } else {
-            None
-        };
-        let frozen_selection = frozen_scene
-            .as_ref()
-            .and_then(|scene| session::captured_selection_for_scene(route, scene));
-        let selection_changed =
-            captured_selection_changed(&self.painted_captured_selection, &frozen_selection);
-        let suspend_terminal_area = should_suspend_terminal_area(
-            active_tab_id,
-            self.last_rendered_tab_id,
-            frozen_scene.is_some() && !committed_during_sync && !selection_changed,
-            renderer.terminal_layer_needs_repaint(),
-        );
-        let was_suspended = self.terminal_area_suspended;
+        let tab = &self.tabs[active_idx];
 
         let (tab_drag, slot) = {
             let state = self.input_state.lock();
@@ -1800,45 +1896,31 @@ impl RenderHost {
         };
         let controls = WindowControls {
             hovered: hovered_button,
-            image_hover_pointer: overlays.image_hover_pointer,
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
             tab_menu: tab_context_menu.as_ref().map(|m| (m.x, m.hovered_item)),
         };
 
-        let terminal_geometry = if frozen {
-            None
-        } else {
-            let geometry = debug_span!("reading terminal state").in_scope(|| {
-                let terminal = self.tabs[active_idx].terminal.lock();
-                if !terminal.matches_render_snapshot(&snap) {
-                    return None;
-                }
-                let images = debug_span!("recording visible images").in_scope(|| {
-                    let row_pitch = renderer.terminal_row_pitch(
-                        &self.font_system,
-                        !tab_infos.is_empty(),
-                        &snap,
-                    );
-                    terminal41::view::visible_image_sources_at_pitch(
-                        terminal.active(),
-                        terminal.viewport(),
-                        terminal.cell_height(),
-                        terminal.cell_width(),
-                        row_pitch,
-                        terminal.kitty_images(),
-                        terminal.palette(),
-                        Instant::now(),
-                    )
-                    .collect::<Vec<_>>()
-                });
-                let sticky_prompt_row = sticky_prompt::row_snapshot(&terminal, &snap);
-                Some((images, sticky_prompt_row))
-            });
-            let Some(geometry) = geometry else {
-                return;
-            };
-            Some(geometry)
+        let Some(mut frame) = prepare_terminal_frame(
+            &snapshots[active_idx],
+            &tab.route,
+            &tab.terminal,
+            |snap| renderer.terminal_row_pitch(&self.font_system, !tab_infos.is_empty(), snap),
+            script_output
+                .status_text
+                .as_ref()
+                .map(|status| (status, self.script_status_generation)),
+        ) else {
+            return;
         };
+        let frozen = frame.mode().is_frozen();
+        let selection_changed =
+            captured_selection_changed(&self.painted_captured_selection, &frame.captured_selection);
+        let suspend_terminal_area = should_suspend_terminal_area(
+            active_tab_id,
+            self.last_rendered_tab_id,
+            frame.source == TerminalFrameSource::PreviousPresentation && !selection_changed,
+            renderer.terminal_layer_needs_repaint(),
+        );
 
         // Reject stale snapshots before acquiring a swapchain image. Vulkan
         // can retain an acquired image if we drop it without presenting it.
@@ -1846,90 +1928,46 @@ impl RenderHost {
         let Some(acquired) = renderer.acquire_frame() else {
             return;
         };
-        let sticky_prompt_row = terminal_geometry.and_then(|(images, sticky_prompt_row)| {
-            self.last_visible_images = images;
-            sticky_prompt_row
-        });
-        if frozen {
-            self.last_visible_images.clear();
-            if let Some(scene) = &frozen_scene {
-                self.last_visible_images.extend_from_slice(&scene.images);
-            }
+        if !frozen {
+            frame.scene.blink_sampled_at = Instant::now();
         }
-        self.terminal_area_suspended = frozen;
-        if !suspend_terminal_area && (frozen || was_suspended) {
+        if selection_changed || (!suspend_terminal_area && (frozen || self.terminal_area_suspended))
+        {
             renderer.invalidate_terminal_rows();
         }
-        if sticky_prompt_row.is_some() {
-            sticky_prompt::apply_to_snapshot(snap.to_mut(), sticky_prompt_row);
-        }
-        if script_output.status_text.is_some() && snap.status_line_row.is_some() {
-            apply_script_status_line(
-                snap.to_mut(),
-                script_output.status_text.as_ref(),
-                self.script_status_generation,
-            );
-        }
-        self.last_rendered_tab_id = Some(active_tab_id);
-        let blink_sampled_at = frozen_scene
-            .as_ref()
-            .map_or_else(Instant::now, |scene| scene.blink_sampled_at);
-        let committed =
-            (!frozen || committed_during_sync).then(|| crate::session::PresentedTerminalScene {
-                snapshot: match &snap {
-                    std::borrow::Cow::Borrowed(_) => snapshots[active_idx].clone(),
-                    std::borrow::Cow::Owned(value) => Arc::new(value.clone()),
-                },
-                images: self.last_visible_images.clone().into(),
-                blink_sampled_at,
-            });
-        let captured_selection = if frozen {
-            frozen_selection
-        } else {
-            committed
-                .as_ref()
-                .and_then(|scene| session::captured_selection_for_scene(route, scene))
-        };
-        if captured_selection_changed(&self.painted_captured_selection, &captured_selection) {
-            renderer.invalidate_terminal_rows();
-        }
-        if !suspend_terminal_area && let Some(selection) = &captured_selection {
+        let mut snap = std::borrow::Cow::Borrowed(frame.scene.snapshot.as_ref());
+        if !suspend_terminal_area && let Some(selection) = &frame.captured_selection {
             selection.apply_highlights(snap.to_mut());
         }
-        let ime_anchor = renderer.render(
+        let presented = renderer.render(
             acquired,
             &mut self.font_system,
             active_tab_id,
-            &self.last_visible_images,
+            &frame.scene.images,
             &snap,
             &tab_infos,
             self.config.new_tab_text.clone(),
             &controls,
             gutter_popup.as_ref(),
-            overlays.recording_popup.as_ref(),
-            overlays.permission_modal.as_ref(),
-            overlays.command_palette.as_ref(),
-            overlays.history_confirmation.as_ref(),
-            overlays.history_deletion.as_ref(),
-            overlays.toast.as_ref(),
-            overlays.preedit.as_ref(),
+            &overlays,
             command_editor.as_ref(),
             suspend_terminal_area,
-            blink_sampled_at,
+            frame.scene.blink_sampled_at,
         );
-        if !renderer.lost_device_or_surface() {
-            self.painted_captured_selection = captured_selection;
-            if let Some(committed) = committed {
-                route.commit_presentation(committed);
-            }
+        frame.commit_if_presented(&tab.route, presented.is_some());
+        if let Some(presented) = presented {
+            self.terminal_area_suspended = frozen;
+            self.last_rendered_tab_id = Some(active_tab_id);
+            self.last_visible_images = frame.scene.images;
+            self.painted_captured_selection = frame.captured_selection;
             self.input_state.lock().last_presented_tab = Some(active_tab_id);
             if !self.launch_presented {
                 tracing::debug!("Presented first GPU frame");
                 self.launch_presented = true;
                 self.proxy.send_event(WindowMessage::LaunchPresented);
             }
+            self.update_ime_cursor_area(presented.ime_anchor);
         }
-        self.update_ime_cursor_area(ime_anchor);
     }
 
     fn update_script_status(

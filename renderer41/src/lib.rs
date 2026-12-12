@@ -10,6 +10,7 @@ pub mod layout;
 pub mod overlay;
 pub mod paint;
 pub mod permissions;
+pub mod row_cache;
 mod tab_ui;
 pub mod text;
 mod ui_state;
@@ -49,6 +50,7 @@ pub use ui_state::Overlays;
 pub use ui_state::PreeditField;
 pub use ui_state::PreeditState;
 pub use ui_state::RecordingPopup;
+pub use ui_state::ResolvedOverlays;
 pub use ui_state::Toast;
 
 /// Stable identifier for a tab. The host assigns IDs and does not reuse them,

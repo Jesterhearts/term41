@@ -16,20 +16,13 @@ use config41::VSync;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
-use renderer41::CURSOR_BLINK_HALF_PERIOD;
-use renderer41::CommandPaletteView;
 use renderer41::GUTTER_MENU_ITEMS;
 use renderer41::GutterPopup;
-use renderer41::HistoryConfirmationModal;
-use renderer41::HistoryDeletionView;
+use renderer41::Overlays;
 use renderer41::POPUP_WIDTH_CELLS;
-use renderer41::PermissionModal;
-use renderer41::PreeditState;
-use renderer41::RecordingPopup;
 use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
 use renderer41::TabId;
-use renderer41::Toast;
 use renderer41::compute_gutter_width;
 use renderer41::gutter_popup_origin;
 use renderer41::layout::ClipRect;
@@ -48,6 +41,7 @@ use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::status_line_label_row;
 use renderer41::paint::visible_row_cols;
+use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
 #[cfg(test)]
@@ -56,7 +50,6 @@ use renderer41::text::glyph_x;
 use renderer41::text::glyph_y;
 use smol_str::SmolStr;
 use smol_str::ToSmolStr;
-use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 #[cfg(feature = "vulkan")]
@@ -119,8 +112,6 @@ use row_cache::CachedRowKey;
 use row_cache::RowGutterMarkerKey;
 use row_cache::RowLayoutKey;
 use row_cache::RowRenderKey;
-use row_cache::blank_cached_row;
-use row_cache::cached_rows_match_snapshot_shape;
 use row_cache::invalidate_row_cache_with_neighbors;
 use row_cache::row_blink_key;
 use row_cache::row_cursor_key;
@@ -142,14 +133,19 @@ use vertices::pack_color;
 use vertices::push_rect;
 
 /// CSD window control state passed to the renderer each frame.
+#[derive(Clone, Copy)]
 pub struct WindowControls {
-    pub image_hover_pointer: Option<(f32, f32)>,
     /// Which tab or button the mouse is hovering, if any.
     pub hovered: Option<TabBarHover>,
     /// Whether the window is currently maximized (affects the maximize icon).
     pub maximized: bool,
     /// Tab context menu state, if open: (x position, hovered item index).
     pub tab_menu: Option<(f32, Option<usize>)>,
+}
+
+/// A submitted frame whose device and surface were healthy at presentation.
+pub struct PresentedFrame {
+    pub ime_anchor: Option<renderer41::overlay::ImeAnchor>,
 }
 
 pub struct Renderer {
@@ -202,9 +198,7 @@ pub struct Renderer {
     gutter_enabled: bool,
 
     /// Materialized terminal rows reconstructed from dirty row snapshots.
-    terminal_rows: Vec<Arc<RowSnapshot>>,
-    terminal_row_generations: Vec<u64>,
-    terminal_snapshot_applied: Option<(TabId, u64)>,
+    terminal_rows: SnapshotRows,
     terminal_block_y_offset_rows: u32,
     terminal_cell_pitch: f32,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
@@ -701,9 +695,7 @@ impl Renderer {
             frame_retry_at: None,
             surface_occluded: false,
             gutter_enabled,
-            terminal_rows: Vec::new(),
-            terminal_row_generations: Vec::new(),
-            terminal_snapshot_applied: None,
+            terminal_rows: SnapshotRows::default(),
             terminal_block_y_offset_rows: 0,
             terminal_cell_pitch: 0.0,
             row_geometry_cache: Vec::new(),
@@ -1052,17 +1044,16 @@ impl Renderer {
         new_tab_text: SmolStr,
         controls: &WindowControls,
         gutter_popup: Option<&GutterPopup>,
-        recording_popup: Option<&RecordingPopup>,
-        permission_modal: Option<&PermissionModal>,
-        command_palette: Option<&CommandPaletteView>,
-        history_confirmation: Option<&HistoryConfirmationModal>,
-        history_deletion: Option<&HistoryDeletionView>,
-        toast: Option<&Toast>,
-        preedit: Option<&PreeditState>,
+        overlays: &Overlays,
         command_editor: Option<&commands41::CommandLineView>,
         suspend_terminal_area: bool,
         blink_sampled_at: Instant,
-    ) -> Option<(f32, f32, f32, f32)> {
+    ) -> Option<PresentedFrame> {
+        let overlays = overlays.resolve();
+        let mut controls = *controls;
+        if overlays.modal_open() {
+            controls.tab_menu = None;
+        }
         let mut layout = frame::frame_layout(self, font_system, tabs, snap);
         let command_editor = visible_command_editor(command_editor, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
@@ -1129,19 +1120,13 @@ impl Renderer {
             self,
             font_system,
             snap,
-            &terminal_rows,
+            terminal_rows.rows(),
             tabs,
             new_tab_text,
-            controls,
+            &controls,
             visible_images,
             gutter_popup,
-            recording_popup,
-            permission_modal,
-            command_palette,
-            history_confirmation,
-            history_deletion,
-            toast,
-            preedit,
+            &overlays,
             command_editor,
             &layout,
             suspend_terminal_area,
@@ -1156,6 +1141,7 @@ impl Renderer {
             middle_image_geometry,
             over_text_image_geometry,
         );
+        let presented = !self.lost_device_or_surface();
         let consent_geometry = renderer41::card::ConsentGeometry {
             cell: (
                 font_system.cell_width as f32,
@@ -1167,21 +1153,15 @@ impl Renderer {
             ),
             tab_bar_h: layout.tab_bar_h,
         };
-        if let Some(modal) = permission_modal {
-            modal.acknowledge_if_readable(consent_geometry, Instant::now());
-        } else if let Some(modal) = recording_popup {
-            modal.acknowledge_if_readable(consent_geometry, layout.gutter_px, Instant::now());
-        } else if let Some(modal) = history_confirmation {
-            modal.acknowledge_if_readable(consent_geometry, Instant::now());
-        } else if command_palette.is_none()
-            && !self.lost_device_or_surface()
-            && let Some(view) = history_deletion
-        {
-            view.acknowledge_if_reviewable(consent_geometry, Instant::now());
-        }
+        overlays.acknowledge_presentation(
+            presented,
+            consent_geometry,
+            layout.gutter_px,
+            Instant::now(),
+        );
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
-        ime_anchor
+        presented.then_some(PresentedFrame { ime_anchor })
     }
 
     /// Clear all cached glyphs so they are re-rasterized at the current
@@ -1193,7 +1173,7 @@ impl Renderer {
     }
 
     pub fn invalidate_terminal_rows(&mut self) {
-        self.terminal_snapshot_applied = None;
+        self.terminal_rows.invalidate();
     }
 
     /// Trigger a visual bell flash. Idempotent within the flash window:

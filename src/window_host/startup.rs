@@ -164,71 +164,29 @@ pub(crate) fn present_startup_frame(
         // The PTY thread requests a redraw when it publishes the resized grid.
         return false;
     }
-    let image_sampled_at = Instant::now();
-    let mut committed_during_sync = false;
-    let mut captured_selection = None;
-    let (mut snap, visible_images, blink_sampled_at) = if frozen {
-        let (scene, is_new) = crate::session::scene_for_synchronized_update(
-            &snapshot,
-            tab.route.presented.lock().clone(),
-        );
-        committed_during_sync = is_new;
-        match scene {
-            Some(scene) => {
-                let snap = renderer41::frame_state::suspended_terminal_snapshot(
-                    &scene.snapshot,
-                    &snapshot,
-                );
-                captured_selection =
-                    crate::session::captured_selection_for_scene(&tab.route, &scene);
-                (snap, scene.images.to_vec(), scene.blink_sampled_at)
-            }
-            None => (
-                renderer41::frame_state::initial_synchronized_snapshot(&snapshot),
-                Vec::new(),
-                image_sampled_at,
-            ),
-        }
-    } else {
-        let mut snap = (*snapshot).clone();
-        let terminal = tab.terminal.lock();
-        if !terminal.matches_render_snapshot(&snap) {
-            return false;
-        }
-        let sticky_prompt = renderer::sticky_prompt::row_snapshot(&terminal, &snap);
-        let row_pitch = renderer41::layout::FrameLayout::snapshot_row_pitch(
-            presenter.font_system().cell_height,
-            !tabs.is_empty(),
-            size.height,
-            &snap,
-        );
-        let images = terminal41::view::visible_image_sources_at_pitch(
-            terminal.active(),
-            terminal.viewport(),
-            terminal.cell_height(),
-            terminal.cell_width(),
-            row_pitch,
-            terminal.kitty_images(),
-            terminal.palette(),
-            image_sampled_at,
-        )
-        .collect::<Vec<_>>();
-        renderer41::frame_state::apply_sticky_prompt(&mut snap, sticky_prompt);
-        (snap, images, image_sampled_at)
+    let Some(frame) = renderer::prepare_terminal_frame(
+        &snapshot,
+        &tab.route,
+        &tab.terminal,
+        |snap| {
+            renderer41::layout::FrameLayout::snapshot_row_pitch(
+                presenter.font_system().cell_height,
+                !tabs.is_empty(),
+                size.height,
+                snap,
+            )
+        },
+        script.and_then(|script| {
+            script
+                .status
+                .as_ref()
+                .map(|status| (status, script.generation))
+        }),
+    ) else {
+        return false;
     };
-    if committed_during_sync {
-        // Paint this completed frame once before freezing the software cache.
-        snap.synchronized_update_active = false;
-    }
     let (hovered_button, tab_context_menu, gutter_popup) =
         startup_interaction_snapshot(&host.render);
-    if let Some(script) = script {
-        renderer::script_status::apply_script_status_line(
-            &mut snap,
-            script.status.as_ref(),
-            script.generation,
-        );
-    }
     let (command_editor, overlays) = {
         let input_state = host.render.input_state.lock();
         (
@@ -242,24 +200,13 @@ pub(crate) fn present_startup_frame(
     };
     let maximized = window.is_maximized();
 
-    let committed =
-        (!frozen || committed_during_sync).then(|| crate::session::PresentedTerminalScene {
-            snapshot: Arc::new(snap.clone()),
-            images: visible_images.clone().into(),
-            blink_sampled_at,
-        });
-    if !frozen {
-        captured_selection = committed
-            .as_ref()
-            .and_then(|scene| crate::session::captured_selection_for_scene(&tab.route, scene));
-    }
     let delay = presenter.present(
         window,
         tab_id,
-        snap,
-        None,
-        visible_images,
-        blink_sampled_at,
+        frame.scene.snapshot.as_ref().clone(),
+        frame.scene.images.to_vec(),
+        frame.scene.blink_sampled_at,
+        frame.mode(),
         &tabs,
         host.metrics.new_tab_text.clone(),
         hovered_button,
@@ -268,13 +215,11 @@ pub(crate) fn present_startup_frame(
         command_editor.as_ref(),
         &overlays,
         maximized,
-        captured_selection,
+        frame.captured_selection.clone(),
     );
     let success = delay.is_ok();
+    frame.commit_if_presented(&tab.route, success);
     if success {
-        if let Some(committed) = committed {
-            tab.route.commit_presentation(committed);
-        }
         host.render.input_state.lock().last_presented_tab = Some(tab_id);
         if !host.startup.launch_presented {
             host.startup.launch_presented = true;
@@ -331,6 +276,97 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
             Some(Duration::from_secs(1))
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
+    use renderer41::frame_state::TerminalFrameMode;
+
+    let (tab, _pty, _reader) = super::test_pty(
+        TabId(1),
+        terminal41::test_support::TestTerm::new_80x24().inner,
+        "exec cat",
+    );
+    let mut processor = terminal41::TerminalProcessor::new();
+    let mut publish = |bytes: &[u8]| {
+        let mut terminal = tab.terminal.lock();
+        processor.process_bytes(&mut terminal, bytes);
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.read().clone()
+    };
+    let prepare = |snap: &Arc<terminal41::TermSnapshot>| {
+        renderer::prepare_terminal_frame(snap, &tab.route, &tab.terminal, |_| 16.0, None).unwrap()
+    };
+    let text =
+        |frame: &renderer::PreparedTerminalFrame| frame.scene.snapshot.rows[0].cells.concat();
+    let live = prepare(&publish(
+        b"\x1b[2$~\x1b[1$}old status\x1b[0$}first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\",
+    ));
+    assert_eq!(live.scene.images.len(), 1);
+    live.commit_if_presented(&tab.route, true);
+
+    let incoming = publish(b" ready\x1b[?2026h partial");
+    let capture = prepare(&incoming);
+    assert!(matches!(
+        capture.mode(),
+        TerminalFrameMode::Frozen { refresh_rows: true }
+    ));
+    assert_eq!(text(&capture).trim_end(), "first ready");
+    assert_eq!(capture.scene.images.len(), 1);
+    capture.commit_if_presented(&tab.route, false);
+    assert!(Arc::ptr_eq(
+        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &live.scene.snapshot,
+    ));
+
+    let retry = prepare(&incoming);
+    assert!(matches!(
+        retry.mode(),
+        TerminalFrameMode::Frozen { refresh_rows: true }
+    ));
+    retry.commit_if_presented(&tab.route, true);
+
+    // The next presenter reads the same route after the surface handoff.
+    let handoff = prepare(&publish(b" output\x1b[1$}\rnew status\x1b[0$}"));
+    assert!(matches!(
+        handoff.mode(),
+        TerminalFrameMode::Frozen {
+            refresh_rows: false
+        }
+    ));
+    assert_eq!(text(&handoff).trim_end(), "first ready");
+    assert_eq!(
+        handoff
+            .scene
+            .snapshot
+            .rows
+            .last()
+            .unwrap()
+            .cells
+            .concat()
+            .trim_end(),
+        "new status",
+    );
+    assert!(Arc::ptr_eq(&retry.scene.images, &handoff.scene.images));
+    assert_eq!(handoff.scene.blink_sampled_at, retry.scene.blink_sampled_at);
+    assert_eq!(
+        handoff.scene.snapshot.input_caret,
+        retry.scene.snapshot.input_caret
+    );
+
+    let resumed = prepare(&publish(b"\x1b[?2026l"));
+    assert!(matches!(resumed.mode(), TerminalFrameMode::Live));
+    assert_eq!(text(&resumed).trim_end(), "first ready partial output");
+    assert_ne!(
+        resumed.scene.snapshot.input_caret,
+        handoff.scene.snapshot.input_caret
+    );
+    resumed.commit_if_presented(&tab.route, true);
+    assert!(Arc::ptr_eq(
+        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &resumed.scene.snapshot,
+    ));
 }
 
 #[cfg(all(test, unix))]

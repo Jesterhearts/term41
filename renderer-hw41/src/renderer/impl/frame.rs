@@ -4,22 +4,18 @@ use std::time::Instant;
 use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
-use renderer41::CommandPaletteView;
 use renderer41::GutterPopup;
-use renderer41::HistoryConfirmationModal;
-use renderer41::HistoryDeletionView;
-use renderer41::PermissionModal;
-use renderer41::PreeditState;
-use renderer41::RecordingPopup;
+use renderer41::ResolvedOverlays;
 use renderer41::TabId;
-use renderer41::Toast;
 use renderer41::card::CardStyle;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
+use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::cell_background_spans;
+use renderer41::row_cache::RowChanges;
 use renderer41::text::raster_glyph_x;
 use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
@@ -50,9 +46,6 @@ use super::TerminalLayer;
 use super::WindowControls;
 use super::append_cached_row_geometry;
 use super::append_gutter_marker;
-use super::blank_cached_row;
-use super::cached_rows_match_snapshot_shape;
-use super::chrome::cursor_blink_phase;
 use super::chrome::cursor_state_from_snapshot;
 use super::chrome::render_command_editor;
 use super::chrome::render_gutter_popup;
@@ -98,63 +91,26 @@ pub(super) fn apply_terminal_snapshot_rows(
     snap: &TermSnapshot,
     block_y_offset_rows: u32,
 ) {
-    let total_rows = snap
-        .rows
-        .iter()
-        .map(|row| row.screen_row as usize + 1)
-        .max()
-        .unwrap_or(0);
-    let previous = renderer
-        .terminal_snapshot_applied
-        .replace((tab_id, snap.generation));
-    if previous.is_none_or(|(tab, generation)| {
-        tab != tab_id || (snap.reset_cached_rows && generation != snap.generation)
-    }) || renderer.terminal_rows.len() != total_rows
-        || renderer.terminal_block_y_offset_rows != block_y_offset_rows
-        || !cached_rows_match_snapshot_shape(&renderer.terminal_rows, snap)
+    let layout_changed = renderer.terminal_block_y_offset_rows != block_y_offset_rows;
+    renderer.terminal_block_y_offset_rows = block_y_offset_rows;
+    let changes = renderer.terminal_rows.update(tab_id, snap);
+    let reset = matches!(changes, RowChanges::Reset);
+    if let RowChanges::Updated(indices) = changes {
+        for &index in indices {
+            if index < renderer.row_geometry_cache.len() {
+                invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, index);
+            }
+        }
+    }
+    if reset
+        || layout_changed
+        || renderer.row_geometry_cache.len() != renderer.terminal_rows.rows().len()
     {
-        renderer.terminal_rows = (0..total_rows)
-            .map(|row| blank_cached_row(row as u32, snap.viewport_cols, &snap.palette).into())
-            .collect();
-        renderer.terminal_row_generations = vec![u64::MAX; total_rows];
         renderer.row_geometry_cache.clear();
-        renderer.row_geometry_cache.resize_with(total_rows, || None);
-        renderer.terminal_layer.needs_full_repaint = true;
-        renderer.terminal_block_y_offset_rows = block_y_offset_rows;
-    } else if renderer.row_geometry_cache.len() != total_rows {
         renderer
-            .terminal_row_generations
-            .resize(total_rows, u64::MAX);
-        renderer.row_geometry_cache.clear();
-        renderer.row_geometry_cache.resize_with(total_rows, || None);
+            .row_geometry_cache
+            .resize_with(renderer.terminal_rows.rows().len(), || None);
         renderer.terminal_layer.needs_full_repaint = true;
-    }
-
-    for (idx, row) in renderer.terminal_rows.iter_mut().enumerate() {
-        if renderer.terminal_row_generations[idx] == u64::MAX
-            && (row.fg.first() != Some(&snap.palette.fg)
-                || row.bg.first() != Some(&snap.palette.bg))
-        {
-            *row = blank_cached_row(idx as u32, snap.viewport_cols, &snap.palette).into();
-            invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, idx);
-        }
-    }
-
-    for row in &snap.rows {
-        let idx = row.screen_row as usize;
-        if idx >= renderer.terminal_rows.len() {
-            renderer.terminal_rows.resize_with(idx + 1, || {
-                blank_cached_row(idx as u32, snap.viewport_cols, &snap.palette).into()
-            });
-            renderer.terminal_row_generations.resize(idx + 1, u64::MAX);
-            renderer.row_geometry_cache.resize_with(idx + 1, || None);
-        }
-        super::row_cache::update_cached_row(
-            row,
-            &mut renderer.terminal_rows[idx],
-            &mut renderer.terminal_row_generations[idx],
-            &mut renderer.row_geometry_cache,
-        );
     }
 }
 
@@ -162,33 +118,12 @@ pub(super) fn apply_terminal_snapshot_status_row(
     renderer: &mut Renderer,
     snap: &TermSnapshot,
 ) {
-    let Some(status_row_idx) = snap.status_line_row.map(|row| row as usize) else {
-        return;
-    };
-    let Some(row) = snap
-        .rows
-        .iter()
-        .find(|row| row.screen_row as usize == status_row_idx)
-    else {
-        return;
-    };
-    if status_row_idx >= renderer.terminal_rows.len() {
-        renderer.terminal_rows.resize_with(status_row_idx + 1, || {
-            blank_cached_row(status_row_idx as u32, snap.viewport_cols, &snap.palette).into()
-        });
-        renderer
-            .terminal_row_generations
-            .resize(status_row_idx + 1, u64::MAX);
+    if let Some(index) = renderer.terminal_rows.update_status_row(snap) {
         renderer
             .row_geometry_cache
-            .resize_with(status_row_idx + 1, || None);
+            .resize_with(renderer.terminal_rows.rows().len(), || None);
+        invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, index);
     }
-    super::row_cache::update_cached_row(
-        row,
-        &mut renderer.terminal_rows[status_row_idx],
-        &mut renderer.terminal_row_generations[status_row_idx],
-        &mut renderer.row_geometry_cache,
-    );
 }
 
 pub(super) fn frame_layout(
@@ -333,13 +268,7 @@ pub(super) fn build_render_geometry(
     controls: &WindowControls,
     visible_images: &[VisibleImage],
     gutter_popup: Option<&GutterPopup>,
-    recording_popup: Option<&RecordingPopup>,
-    permission_modal: Option<&PermissionModal>,
-    command_palette: Option<&CommandPaletteView>,
-    history_confirmation: Option<&HistoryConfirmationModal>,
-    history_deletion: Option<&HistoryDeletionView>,
-    toast: Option<&Toast>,
-    preedit: Option<&PreeditState>,
+    overlays: &ResolvedOverlays<'_>,
     command_editor: Option<&commands41::CommandLineView>,
     layout: &FrameLayout,
     suspend_terminal_area: bool,
@@ -495,6 +424,7 @@ pub(super) fn build_render_geometry(
         &mut geometry.terminal_overlay_fg,
     );
 
+    let modal_open = overlays.modal_open();
     let tab_tooltip = render_tab_bar(
         renderer,
         font_system,
@@ -514,7 +444,7 @@ pub(super) fn build_render_geometry(
         snap,
         layout,
         renderer.surface_config.width as f32,
-        preedit,
+        overlays.terminal_preedit(),
     );
     let terminal_anchor = terminal_overlay.ime_anchor;
     render_overlay(
@@ -533,7 +463,10 @@ pub(super) fn build_render_geometry(
     );
     let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
     let menu_open = controls.tab_menu.is_some() || gutter_popup.is_some();
-    if !menu_open && let Some(tooltip) = &tab_tooltip {
+    if !menu_open
+        && !modal_open
+        && let Some(tooltip) = &tab_tooltip
+    {
         render_tab_tooltip(
             renderer,
             font_system,
@@ -547,9 +480,9 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
-        controls.image_hover_pointer,
+        overlays.image_hover_pointer,
         menu_open,
-        suspend_terminal_area,
+        snap.synchronized_update_active,
         snap.search_active,
         command_editor,
     ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
@@ -571,7 +504,7 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(toast) = toast {
+    if let Some(toast) = overlays.toast {
         render_overlay(
             renderer,
             font_system,
@@ -583,36 +516,25 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    let ime_anchor = if let Some(dialog) = renderer41::overlay::dialog_query_overlay(
-        &chrome_layout,
-        &card_style,
-        surface_size,
-        permission_modal.is_some() || history_confirmation.is_some() || recording_popup.is_some(),
-        command_palette,
-        history_deletion,
-        preedit,
-    ) {
-        let anchor = dialog.ime_anchor;
-        render_overlay(
-            renderer,
-            font_system,
-            dialog,
-            &chrome_layout,
-            &mut geometry.dialog_bg_vertices,
-            &mut geometry.dialog_bg_indices,
-            &mut geometry.dialog_fg,
-        );
-        anchor
-    } else {
-        terminal_anchor
-    };
+    let dialog_anchor = overlays
+        .dialog_overlay(&chrome_layout, &card_style, surface_size)
+        .and_then(|dialog| {
+            let anchor = dialog.ime_anchor;
+            render_overlay(
+                renderer,
+                font_system,
+                dialog,
+                &chrome_layout,
+                &mut geometry.dialog_bg_vertices,
+                &mut geometry.dialog_bg_indices,
+                &mut geometry.dialog_fg,
+            );
+            anchor
+        });
+    let ime_anchor = overlays.ime_anchor(dialog_anchor, terminal_anchor);
 
-    if let Some(command_editor) = renderer41::overlay::command_editor_for_completion(
-        command_editor,
-        menu_open,
-        recording_popup,
-        preedit,
-    ) && !snap.search_active
+    if let Some(command_editor) = overlays.command_editor_for_completion(command_editor, menu_open)
+        && !snap.search_active
     {
         render_command_editor(
             renderer,
@@ -627,7 +549,8 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if layout.gutter_px > 0.0
+    if !modal_open
+        && layout.gutter_px > 0.0
         && let Some(popup) = gutter_popup
     {
         render_gutter_popup(
@@ -642,44 +565,6 @@ pub(super) fn build_render_geometry(
             &mut geometry.top_overlay_bg_vertices,
             &mut geometry.top_overlay_bg_indices,
             &mut geometry.top_overlay_fg,
-        );
-    }
-
-    let modal = permission_modal
-        .map(|modal| renderer41::overlay::permission_modal(modal, &chrome_layout, surface_size))
-        .or_else(|| {
-            recording_popup.map(|modal| {
-                renderer41::overlay::recording_popup(
-                    modal,
-                    &chrome_layout,
-                    &card_style,
-                    surface_size,
-                )
-            })
-        })
-        .or_else(|| {
-            history_confirmation.map(|modal| {
-                renderer41::overlay::history_confirmation_modal(modal, &chrome_layout, surface_size)
-            })
-        });
-    if let Some(modal) = modal {
-        geometry.top_overlay_bg_vertices.clear();
-        geometry.top_overlay_bg_indices.clear();
-        geometry.top_overlay_fg = Default::default();
-        geometry.toast_bg_vertices.clear();
-        geometry.toast_bg_indices.clear();
-        geometry.toast_fg = Default::default();
-        geometry.dialog_bg_vertices.clear();
-        geometry.dialog_bg_indices.clear();
-        geometry.dialog_fg = Default::default();
-        render_overlay(
-            renderer,
-            font_system,
-            modal,
-            &chrome_layout,
-            &mut geometry.dialog_bg_vertices,
-            &mut geometry.dialog_bg_indices,
-            &mut geometry.dialog_fg,
         );
     }
 
