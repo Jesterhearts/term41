@@ -64,12 +64,22 @@ cp "$executable" "$installer_path/term41"
 install_with_cargo_paths
 check_launchers "$installer_path/term41"
 
-install_with_cargo_paths --exec '/bin/true'
+install_with_cargo_paths --exec 'true --literal-argument'
 for id in com.jesterhearts.term41 term41; do
-    grep -Fx 'Exec=/bin/true' "$XDG_DATA_HOME/applications/$id.desktop"
+    grep -Fx 'Exec=true --literal-argument' "$XDG_DATA_HOME/applications/$id.desktop"
 done
 install_with_cargo_paths --exec-path "$executable"
 check_launchers "$executable"
+
+bare_dir="$scratch/invocation directory"
+bare_name=term41-off-path
+mkdir "$bare_dir"
+cp "$executable" "$bare_dir/$bare_name"
+(
+    cd "$bare_dir"
+    install_with_cargo_paths --exec-path "$bare_name"
+)
+check_launchers "$bare_dir/$bare_name"
 
 rm "$installer_path/term41" "$cargo_root/bin/term41"
 mkdir "$cargo_root/bin/term41"
@@ -79,6 +89,16 @@ check_launchers "$cargo_home/bin/term41"
 chmod -x "$cargo_home/bin/term41"
 install_with_cargo_paths
 check_launchers "$fixture_home/.cargo/bin/term41"
+
+fallback_repo="$scratch/fallback-repo"
+launch_path="$scratch/launch-path"
+mkdir -p "$fallback_repo/scripts" "$launch_path"
+ln -s "$root/resources" "$fallback_repo/resources"
+ln -s "$installer" "$fallback_repo/scripts/install_desktop_assets.sh"
+PATH="$installer_path" HOME="$fallback_repo" CARGO_INSTALL_ROOT='' CARGO_HOME='' \
+    sh "$fallback_repo/scripts/install_desktop_assets.sh"
+cp "$executable" "$launch_path/term41"
+PATH="$launch_path:$PATH" check_launchers "$launch_path/term41"
 
 svg=icons/hicolor/scalable/apps/term41.svg
 png=icons/hicolor/128x128/apps/term41.png

@@ -13,7 +13,8 @@ Install a user-local .desktop launcher and hicolor icon assets for term41.
 
 Options:
     --exec COMMAND     Exact Exec= command to write into the .desktop file.
-    --exec-path PATH   Quote a binary path for Exec=. Defaults to an installed
+    --exec-path PATH   Quote a binary path for Exec=. Relative paths are resolved
+                       from the current directory. Defaults to an installed
                        term41 binary when found.
     --data-home DIR    XDG data directory to install into.
                        Defaults to XDG_DATA_HOME if absolute, otherwise ~/.local/share.
@@ -76,12 +77,12 @@ default_exec_command() {
 quote_exec_path() {
     case $1 in
         /*) ;;
-        */*)
+        *)
             # Keep any trailing newlines in the directory name. Remove only
             # the newline printed by pwd and the sentinel after it.
             current=$(pwd -P && printf '.') || die "could not resolve the working directory"
             current=${current%??}
-            set -- "$current/$1"
+            set -- "${current%/}/$1"
             ;;
     esac
     # GIO looks up the executable before expanding percent escapes.
@@ -358,7 +359,13 @@ main() {
         exit 0
     fi
 
-    exec_command=${exec_command:-$(quote_exec_path "$(default_exec_command "$root")")}
+    if [ -z "$exec_command" ]; then
+        default_exec=$(default_exec_command "$root")
+        case $default_exec in
+            */*) exec_command=$(quote_exec_path "$default_exec") ;;
+            *) exec_command=$(quote_exec_argument "$default_exec") ;;
+        esac
+    fi
     install_desktop_assets "$root" "$data_home" "$exec_command"
 }
 
