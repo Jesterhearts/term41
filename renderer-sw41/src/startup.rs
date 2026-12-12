@@ -1737,11 +1737,35 @@ fn blit_scaled_rgba(
 
     let scale_x = src_w as f32 / dst_w;
     let scale_y = src_h as f32 / dst_h;
+    let area_x = scale_x > 2.0;
+    let area_y = scale_y > 2.0;
     for y in min_y..max_y {
         let src_y = ((y as f32 + 0.5 - dst_y) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y_span = if area_y {
+            [
+                (y as f32 - dst_y) * scale_y,
+                (y as f32 + 1.0 - dst_y) * scale_y,
+            ]
+            .map(|edge| edge.clamp(0.0, src_h as f32))
+        } else {
+            [src_y, src_y + 1.0]
+        };
         for x in min_x..max_x {
             let src_x = ((x as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let [r, g, b, alpha] = sample_bilinear_rgba(pixels, stride, src_w, src_h, src_x, src_y);
+            let [r, g, b, alpha] = if area_x || area_y {
+                let x_span = if area_x {
+                    [
+                        (x as f32 - dst_x) * scale_x,
+                        (x as f32 + 1.0 - dst_x) * scale_x,
+                    ]
+                    .map(|edge| edge.clamp(0.0, src_w as f32))
+                } else {
+                    [src_x, src_x + 1.0]
+                };
+                sample_area_rgba(pixels, stride, x_span, y_span)
+            } else {
+                sample_bilinear_rgba(pixels, stride, src_w, src_h, src_x, src_y)
+            };
             let idx = y * width + x;
             let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
             buffer[idx] = blend_rgba_over(
@@ -1753,6 +1777,34 @@ fn blit_scaled_rgba(
             );
         }
     }
+}
+
+fn sample_area_rgba(
+    pixels: &[u8],
+    stride: usize,
+    [left, right]: [f32; 2],
+    [top, bottom]: [f32; 2],
+) -> [u8; 4] {
+    let mut alpha = 0.0;
+    let mut rgb = [0.0; 3];
+    for y in top.floor() as usize..bottom.ceil() as usize {
+        let dy = bottom.min(y as f32 + 1.0) - top.max(y as f32);
+        for x in left.floor() as usize..right.ceil() as usize {
+            let dx = right.min(x as f32 + 1.0) - left.max(x as f32);
+            let [r, g, b, a] = rgba_at(pixels, stride, x, y);
+            let weighted_alpha = f64::from(a) * f64::from(dx) * f64::from(dy);
+            alpha += weighted_alpha;
+            for (sum, channel) in rgb.iter_mut().zip([r, g, b]) {
+                *sum += f64::from(channel) * weighted_alpha;
+            }
+        }
+    }
+    if alpha == 0.0 {
+        return [0; 4];
+    }
+    let [r, g, b] = rgb.map(|sum| (sum / alpha).round() as u8);
+    let area = f64::from(right - left) * f64::from(bottom - top);
+    [r, g, b, (alpha / area).round() as u8]
 }
 
 fn sample_bilinear_rgba(
@@ -2932,6 +2984,64 @@ mod tests {
             assert_eq!(buffer[0], if left == 0.0 { 0xff0000 } else { 0 });
             assert_eq!(buffer[1..], [0xdf0020, 0x60009f, 0x0000ff]);
         }
+    }
+
+    #[test]
+    fn scaled_rgba_blit_averages_stripes_when_minifying() {
+        let mut pixels = vec![255; 400 * 400 * 4];
+        for row in pixels.chunks_exact_mut(400 * 4) {
+            for stripe in row.chunks_exact_mut(4 * 4) {
+                stripe[..3].fill(0);
+            }
+        }
+        let mut buffer = vec![0; 100 * 100];
+        blit_scaled_rgba(
+            &mut buffer,
+            100,
+            100,
+            [0.0, 0.0, 100.0, 100.0],
+            0.0,
+            0.0,
+            100.0,
+            100.0,
+            400,
+            400,
+            [0, 0, 400, 400],
+            &pixels,
+            1.0,
+        );
+
+        assert!(buffer.iter().all(|&pixel| pixel == 0xbfbfbf));
+    }
+
+    #[test]
+    fn scaled_rgba_blit_weights_fractional_minification_by_alpha() {
+        let pixels = [
+            [255, 255, 255, 255],
+            [0, 255, 0, 0],
+            [0, 255, 0, 0],
+            [0, 255, 0, 0],
+            [255, 0, 0, 255],
+            [255, 255, 255, 255],
+        ];
+        let mut buffer = [0x0000ff];
+        blit_scaled_rgba(
+            &mut buffer,
+            1,
+            1,
+            [0.0, 0.0, 1.0, 1.0],
+            0.125,
+            0.0,
+            1.0,
+            1.0,
+            6,
+            1,
+            [1, 0, 4, 1],
+            pixels.as_flattened(),
+            1.0,
+        );
+
+        assert_eq!(buffer[0], 0x2400db);
     }
 
     #[test]
