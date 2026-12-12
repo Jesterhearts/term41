@@ -839,7 +839,7 @@ impl Renderer {
             playback,
             first,
         )
-        .ok_or_else(|| std::io::Error::other("wallpaper exceeds the renderer's texture size"))?;
+        .ok_or_else(|| std::io::Error::other("could not prepare wallpaper pixels for upload"))?;
         if save()? {
             self.background_load = None;
             self.install_background(Some(background));

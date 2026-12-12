@@ -144,16 +144,25 @@ impl FrameReader {
     ) -> oxideav_core::Result<Picture> {
         self.params_watch
             .observe(&*self.decoder, &mut self.stream.params);
+        let (width, height) = self
+            .stream
+            .params
+            .width
+            .zip(self.stream.params.height)
+            .ok_or_else(|| Error::invalid("video dimensions are unknown"))?;
+        let limit = self
+            .budget
+            .as_ref()
+            .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
+        let bytes = crate::kitty::rgba_bytes(width, height)
+            .filter(|&bytes| bytes <= limit)
+            .ok_or_else(|| Error::resource_exhausted("packed video frame byte budget exceeded"))?;
         if let Some(budget) = &mut self.budget {
-            let (width, height) = self
-                .stream
-                .params
-                .width
-                .zip(self.stream.params.height)
-                .ok_or_else(|| Error::invalid("video dimensions are unknown"))?;
-            let bytes = crate::kitty::rgba_bytes(width, height)
-                .filter(|&bytes| bytes <= budget.bytes_left && budget.frames_left > 0)
-                .ok_or_else(|| Error::resource_exhausted("inline image frame budget exceeded"))?;
+            if budget.frames_left == 0 {
+                return Err(Error::resource_exhausted(
+                    "inline image frame budget exceeded",
+                ));
+            }
             budget.bytes_left -= bytes;
             budget.frames_left -= 1;
         }

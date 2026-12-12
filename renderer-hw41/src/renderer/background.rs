@@ -22,6 +22,7 @@ use bytemuck::Pod;
 use bytemuck::Zeroable;
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
+use image41::background::BackgroundUpload;
 use wgpu::util::DeviceExt;
 
 /// One vertex of the background quad: position in pixels, UV into the
@@ -44,6 +45,7 @@ pub(crate) struct Background {
     width: u32,
     height: u32,
     playback: BackgroundPlayback,
+    upload: BackgroundUpload,
     /// `background_opacity` config - RGB multiplier in `[0.0, 1.0]`.
     dim: f32,
 
@@ -123,41 +125,20 @@ impl Background {
         playback: BackgroundPlayback,
         first: &BackgroundFrame,
     ) -> Option<Self> {
-        let max_dimension = device.limits().max_texture_dimension_2d;
-        if first.width == 0 || first.height == 0 || first.width.max(first.height) > max_dimension {
-            warn!(
-                "Skipping background {}: {}x{} exceeds the supported texture size of \
-                 {max_dimension}",
-                path.display(),
-                first.width,
-                first.height
-            );
+        let mut upload = BackgroundUpload::new(
+            (first.width, first.height),
+            device.limits().max_texture_dimension_2d,
+        )?;
+        let (width, height) = upload.size();
+        let Some(pixels) = upload.premultiplied_pixels(first) else {
+            warn!("Cannot prepare background {} for upload", path.display());
             return None;
+        };
+        let texture = create_texture(device, width, height);
+        upload_frame(queue, &texture, pixels);
+        if first.delay.is_none() {
+            upload.release_scratch();
         }
-        Some(Self::build(
-            device,
-            queue,
-            layout,
-            path,
-            first,
-            playback,
-            dim,
-            window_size,
-        ))
-    }
-
-    fn build(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        path: PathBuf,
-        first: &BackgroundFrame,
-        playback: BackgroundPlayback,
-        dim: f32,
-        window_size: (u32, u32),
-    ) -> Self {
-        let texture = create_texture(device, first.width, first.height);
-        upload_frame(queue, &texture, first.width, first.height, &first.pixels);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bg_image_sampler"),
@@ -199,18 +180,19 @@ impl Background {
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        Self {
+        Some(Self {
             path,
             width: first.width,
             height: first.height,
             playback,
+            upload,
             dim,
             texture,
             bind_group,
             vbuf,
             ibuf,
             window_size,
-        }
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -255,14 +237,10 @@ impl Background {
         &mut self,
         queue: &wgpu::Queue,
     ) {
-        if let Some(frame) = self.playback.advance() {
-            upload_frame(
-                queue,
-                &self.texture,
-                frame.width,
-                frame.height,
-                &frame.pixels,
-            );
+        if let Some(frame) = self.playback.advance()
+            && let Some(pixels) = self.upload.premultiplied_pixels(&frame)
+        {
+            upload_frame(queue, &self.texture, pixels);
         }
     }
 
@@ -322,8 +300,8 @@ fn create_texture(
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bg_image_texture"),
         size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -339,25 +317,9 @@ fn create_texture(
 fn upload_frame(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
-    width: u32,
-    height: u32,
     pixels: &[u8],
 ) {
-    let premultiplied;
-    let (rgba, _) = pixels.as_chunks::<4>();
-    let pixels = if rgba.iter().any(|pixel| pixel[3] != 255) {
-        premultiplied = rgba
-            .iter()
-            .flat_map(|pixel| {
-                let alpha = u16::from(pixel[3]);
-                let scale = |channel: u8| ((u16::from(channel) * alpha + 127) / 255) as u8;
-                [scale(pixel[0]), scale(pixel[1]), scale(pixel[2]), pixel[3]]
-            })
-            .collect::<Vec<_>>();
-        &premultiplied
-    } else {
-        pixels
-    };
+    let size = texture.size();
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -368,14 +330,10 @@ fn upload_frame(
         pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
+            bytes_per_row: Some(size.width * 4),
+            rows_per_image: None,
         },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
+        size,
     );
 }
 

@@ -584,6 +584,75 @@ mod tests {
 
     #[test]
     #[ignore = "requires a graphics adapter"]
+    fn oversized_wallpaper_keeps_its_original_cover_crop() {
+        use image41::background::BackgroundFrame;
+        use image41::background::BackgroundPlayback;
+
+        let (device, queue) = crate::graphics_device();
+        let (screen_layout, screen) = test_screen(&device, 4);
+        let wallpaper_layout = background::bind_group_layout(&device);
+        let (_, _, _, BgImagePipeline(pipeline), _) = build_pipeline_for_format(
+            TextureFormat::Rgba8Unorm,
+            &device,
+            None,
+            &screen_layout,
+            &wallpaper_layout,
+            &GlyphAtlas::new(&device),
+            &ImageAtlas::new(&device),
+        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
+        let playback = BackgroundPlayback::open(&path).unwrap();
+        let limit = device.limits().max_texture_dimension_2d as usize;
+        let mut row = [0, 0, 0, 255].repeat(limit * 2);
+        for pixel in row[(limit - 4) * 4..(limit + 4) * 4].as_chunks_mut::<4>().0 {
+            pixel[0] = 255;
+        }
+        let frame = BackgroundFrame {
+            width: (limit * 2) as u32,
+            height: 3,
+            pixels: row.repeat(3),
+            delay: None,
+        };
+        let wallpaper = background::Background::from_loaded(
+            &device,
+            &queue,
+            &wallpaper_layout,
+            path,
+            1.0,
+            (4, 1),
+            playback,
+            &frame,
+        )
+        .unwrap();
+
+        let target = test_target(&device, 4);
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            draw_wallpaper(&mut pass, &pipeline, &screen, &wallpaper, 255);
+        }
+        let pixels = read_target(&device, &queue, encoder, &target);
+        assert_eq!(pixels.len(), 16);
+        for (pixel, red) in pixels.as_chunks::<4>().0.iter().zip([64, 255, 255, 64]) {
+            assert!(pixel[0].abs_diff(red) <= 2, "{pixels:?}");
+            assert_eq!(pixel[1..], [0, 0, 255]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
     fn explicit_sgr_backgrounds_mask_deep_kitty_images_at_every_opacity() {
         verify_image_layers(false);
     }

@@ -17,6 +17,10 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+mod upload;
+
+pub use upload::BackgroundUpload;
+
 static SOURCES: LazyLock<Mutex<HashMap<SourceKey, Weak<PlaybackLease>>>> =
     LazyLock::new(Mutex::default);
 const DECODE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
@@ -32,7 +36,7 @@ pub fn supports_wallpaper(bytes: Arc<[u8]>) -> bool {
     if is_animated_format(&bytes) {
         return crate::oxideav_decoder::FrameReader::open_shared(bytes).is_some();
     }
-    crate::decode_image_bounded(&bytes, MAX_DECODED_BYTES).is_some()
+    crate::decode_static_rgba(&bytes, MAX_DECODED_BYTES).is_some()
 }
 
 pub struct BackgroundFrame {
@@ -355,21 +359,19 @@ fn decode_background(
         return;
     }
 
-    let Some(image) = crate::decode_image_bounded(&bytes, MAX_DECODED_BYTES) else {
+    let Some((width, height, pixels)) = crate::decode_static_rgba(&bytes, MAX_DECODED_BYTES) else {
         log::warn!("background image: could not decode {}", path.display());
         return;
     };
-    if let Some(frame) = image.frames.first() {
-        publish_frame(
-            &worker.0,
-            BackgroundFrame {
-                pixels: frame.pixels.clone(),
-                width: image.width,
-                height: image.height,
-                delay: None,
-            },
-        );
-    }
+    publish_frame(
+        &worker.0,
+        BackgroundFrame {
+            pixels,
+            width,
+            height,
+            delay: None,
+        },
+    );
 }
 
 #[cfg(any(feature = "oxideav", test))]
@@ -462,6 +464,7 @@ mod tests {
         let mut playback = BackgroundPlayback::open(&staging).unwrap();
         assert!(playback.first_frame().unwrap().delay.is_some());
         playback.rename_source(&staging, &saved).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         let second = BackgroundPlayback::open(&saved).unwrap();
         assert!(Arc::ptr_eq(&playback.source, &second.source));
 
@@ -581,6 +584,34 @@ mod tests {
         assert_eq!(latest.pixels[0], 240);
         assert!(Arc::ptr_eq(&latest, &slow.advance().unwrap()));
         assert!(slow.advance().is_none());
+    }
+
+    #[test]
+    fn oversized_animation_uploads_only_new_playback_frames() {
+        let shared = Arc::new(SharedFrames::default());
+        let mut playback = BackgroundPlayback {
+            source: Arc::new(PlaybackLease(shared.clone())),
+            seen: 0,
+        };
+        let mut upload = super::BackgroundUpload::new((9, 1), 4).unwrap();
+        for color in [[240, 0, 0, 255], [0, 240, 0, 255]] {
+            assert!(publish_frame(
+                &shared,
+                BackgroundFrame {
+                    pixels: color.repeat(9),
+                    width: 9,
+                    height: 1,
+                    delay: Some(Duration::ZERO),
+                }
+            ));
+            let frame = playback.advance().unwrap();
+            assert_eq!(
+                upload.premultiplied_pixels(&frame).unwrap(),
+                color.repeat(4)
+            );
+            assert_eq!(frame.pixels, color.repeat(9));
+            assert!(playback.advance().is_none());
+        }
     }
 
     #[test]

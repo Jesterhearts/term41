@@ -183,10 +183,17 @@ pub(crate) fn decode_png_or_jpeg_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    let kind = infer::get(data)?;
-    match kind.mime_type() {
-        "image/png" => decode_png_bounded(data, max_bytes),
-        "image/jpeg" => decode_jpeg_bounded(data, max_bytes),
+    let (width, height, pixels) = decode_static_rgba(data, max_bytes)?;
+    Some(DecodedImage::single_frame(width, height, pixels))
+}
+
+fn decode_static_rgba(
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    match infer::get(data)?.mime_type() {
+        "image/png" => decode_png_rgba(data, max_bytes),
+        "image/jpeg" => decode_jpeg_rgba(data, max_bytes),
         _ => None,
     }
 }
@@ -200,6 +207,14 @@ fn decode_png_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
+    let (width, height, pixels) = decode_png_rgba(data, max_bytes)?;
+    Some(DecodedImage::single_frame(width, height, pixels))
+}
+
+fn decode_png_rgba(
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let info = decoder.read_header_info().ok()?;
@@ -245,7 +260,7 @@ fn decode_png_bounded(
         png::ColorType::Indexed => return None,
     };
 
-    Some(DecodedImage::single_frame(width, height, pixels))
+    Some((width, height, pixels))
 }
 
 /// Decode a JPEG into RGBA pixels. JPEG has no alpha channel, so the decoder
@@ -258,6 +273,14 @@ fn decode_jpeg_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
+    let (width, height, pixels) = decode_jpeg_rgba(data, max_bytes)?;
+    Some(DecodedImage::single_frame(width, height, pixels))
+}
+
+fn decode_jpeg_rgba(
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
     use image::DynamicImage;
     use image::RgbaImage;
     use image::metadata::Orientation;
@@ -305,11 +328,7 @@ fn decode_jpeg_bounded(
     let mut image = DynamicImage::ImageRgba8(RgbaImage::from_raw(width, height, pixels)?);
     image.apply_orientation(orientation);
     let rgba = image.into_rgba8();
-    Some(DecodedImage::single_frame(
-        rgba.width(),
-        rgba.height(),
-        rgba.into_raw(),
-    ))
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
 #[cfg(test)]
