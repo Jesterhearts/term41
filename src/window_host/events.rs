@@ -759,6 +759,67 @@ impl WindowHost {
         }
     }
 
+    fn cancel_stale_ime_owner(
+        &mut self,
+        recipient: ImeOwner,
+    ) {
+        if let Some(owner @ ImeOwner::Tab { .. }) = self.keyboard.ime_owner
+            && owner != recipient
+        {
+            // Keep the canceled owner until the IME commits or begins a fresh
+            // composition, even if the old UI is reopened in the meantime.
+            self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+            update_preedit(self, None);
+        }
+    }
+
+    fn handle_ime_event(
+        &mut self,
+        event: Ime,
+    ) {
+        let recipient = super::input::active_ime_owner(self);
+        self.cancel_stale_ime_owner(recipient);
+
+        match event {
+            Ime::Enabled => {}
+            Ime::Disabled => {
+                self.keyboard.ime_preedit_active = false;
+                self.keyboard.ime_owner = None;
+                update_preedit(self, None);
+            }
+            Ime::Preedit(text, cursor) => {
+                if !text.is_empty() && !self.keyboard.ime_preedit_active {
+                    self.keyboard.ime_owner = Some(recipient);
+                }
+                self.keyboard.ime_preedit_active = !text.is_empty();
+                let preedit = if !text.is_empty() && self.keyboard.ime_owner == Some(recipient) {
+                    preedit_field(recipient).map(|field| PreeditState {
+                        text,
+                        cursor,
+                        field,
+                    })
+                } else {
+                    None
+                };
+                update_preedit(self, preedit);
+            }
+            Ime::Commit(text) => {
+                let owner = self.keyboard.ime_owner.take();
+                if let Some(input) = &mut self.input.new_tab_input {
+                    if !matches!(owner, Some(ImeOwner::Tab { .. } | ImeOwner::Canceled)) {
+                        input.push(NewTabEvent::ImeCommit(text));
+                    }
+                } else if owner.is_none()
+                    || (matches!(recipient, ImeOwner::Tab { .. }) && owner == Some(recipient))
+                {
+                    handle_ime_commit(self, &text);
+                }
+                self.keyboard.ime_preedit_active = false;
+                update_preedit(self, None);
+            }
+        }
+    }
+
     pub(crate) fn handle_window_event(
         &mut self,
         event: WindowEvent,
@@ -772,30 +833,17 @@ impl WindowHost {
                 event.state,
             );
         }
-        if let Some(owner @ ImeOwner::Tab(..)) = self.keyboard.ime_owner
+        if let WindowEvent::Ime(ime) = event {
+            self.handle_ime_event(ime);
+            return;
+        }
+        if matches!(self.keyboard.ime_owner, Some(ImeOwner::Tab { .. }))
             && matches!(
                 event,
-                WindowEvent::KeyboardInput { .. }
-                    | WindowEvent::MouseInput { .. }
-                    | WindowEvent::Ime(_)
+                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
             )
-            && owner != super::input::active_ime_owner(self)
         {
-            // Keep the canceled owner until the IME commits or begins a fresh
-            // composition, even if the old UI is reopened in the meantime.
-            self.keyboard.ime_owner = Some(ImeOwner::Canceled);
-            update_preedit(self, None);
-        }
-        if let Some(input) = &mut self.input.new_tab_input
-            && let WindowEvent::Ime(Ime::Commit(text)) = event
-        {
-            let owner = self.keyboard.ime_owner.take();
-            self.keyboard.ime_preedit_active = false;
-            if !matches!(owner, Some(ImeOwner::Tab(..) | ImeOwner::Canceled)) {
-                input.push(NewTabEvent::ImeCommit(text));
-            }
-            update_preedit(self, None);
-            return;
+            self.cancel_stale_ime_owner(super::input::active_ime_owner(self));
         }
         if let WindowEvent::KeyboardInput {
             event: key,
@@ -966,47 +1014,6 @@ impl WindowHost {
                 return;
             }
 
-            WindowEvent::Ime(ime) => match ime {
-                Ime::Enabled => return,
-                Ime::Disabled => {
-                    self.keyboard.ime_preedit_active = false;
-                    self.keyboard.ime_owner = None;
-                    update_preedit(self, None);
-                    return;
-                }
-                Ime::Preedit(text, cursor) => {
-                    let recipient = super::input::active_ime_owner(self);
-                    if !text.is_empty() && !self.keyboard.ime_preedit_active {
-                        self.keyboard.ime_owner = Some(recipient);
-                    }
-                    self.keyboard.ime_preedit_active = !text.is_empty();
-                    let preedit = if !text.is_empty() && self.keyboard.ime_owner == Some(recipient)
-                    {
-                        preedit_field(recipient).map(|field| PreeditState {
-                            text,
-                            cursor,
-                            field,
-                        })
-                    } else {
-                        None
-                    };
-                    update_preedit(self, preedit);
-                    return;
-                }
-                Ime::Commit(text) => {
-                    let owner = self.keyboard.ime_owner.take();
-                    let recipient = super::input::active_ime_owner(self);
-                    if owner.is_none()
-                        || (matches!(recipient, ImeOwner::Tab(..)) && owner == Some(recipient))
-                    {
-                        handle_ime_commit(self, &text);
-                    }
-                    self.keyboard.ime_preedit_active = false;
-                    update_preedit(self, None);
-                    return;
-                }
-            },
-
             _ => return,
         };
         send(&mut self.render, ev);
@@ -1018,16 +1025,22 @@ fn preedit_field(owner: ImeOwner) -> Option<PreeditField> {
     use super::ModalInput;
 
     match owner {
-        ImeOwner::Tab(_, LocalKeyOwner::Find(_)) => Some(PreeditField::Find),
-        ImeOwner::Tab(_, LocalKeyOwner::Modal(ModalInput::CommandPalette)) => {
-            Some(PreeditField::CommandPalette)
-        }
-        ImeOwner::Tab(_, LocalKeyOwner::Modal(ModalInput::HistoryDeletion)) => {
-            Some(PreeditField::HistoryFilter)
-        }
-        ImeOwner::Tab(_, LocalKeyOwner::Terminal(_) | LocalKeyOwner::Editor(_)) => {
-            Some(PreeditField::Terminal)
-        }
+        ImeOwner::Tab {
+            owner: LocalKeyOwner::Find(_),
+            ..
+        } => Some(PreeditField::Find),
+        ImeOwner::Tab {
+            owner: LocalKeyOwner::Modal(ModalInput::CommandPalette),
+            ..
+        } => Some(PreeditField::CommandPalette),
+        ImeOwner::Tab {
+            owner: LocalKeyOwner::Modal(ModalInput::HistoryDeletion),
+            ..
+        } => Some(PreeditField::HistoryFilter),
+        ImeOwner::Tab {
+            owner: LocalKeyOwner::Terminal(_) | LocalKeyOwner::Editor(_),
+            ..
+        } => Some(PreeditField::Terminal),
         _ => None,
     }
 }
@@ -1217,7 +1230,7 @@ fn set_input_tab(
     host.input.active_tab = tab_id;
     if previous != tab_id {
         if host.keyboard.ime_owner.is_some() {
-            if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab(owner, _)) if Some(owner) != tab_id)
+            if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab { tab, .. }) if Some(tab) != tab_id)
             {
                 host.keyboard.ime_owner = Some(ImeOwner::Canceled);
             }

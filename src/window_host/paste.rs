@@ -1815,7 +1815,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn disabling_the_editor_cancels_a_pending_paste_and_dependent_enter() {
+    fn disabling_the_editor_cancels_a_pending_paste_and_dependent_input() {
         check_editor_paste_ordering(true);
     }
 
@@ -2116,11 +2116,22 @@ mod tests {
                 ClipboardKind::Clipboard
             ));
             super::super::command_runtime::toggle_command_editor(&mut host);
+            host.handle_window_event(
+                winit::event::WindowEvent::Ime(winit::event::Ime::Preedit(
+                    "composing".into(),
+                    None,
+                )),
+                false,
+            );
             type_key(&mut host, Key::Named(NamedKey::Enter));
             deliver_clipboard_reply(&mut host);
             expect_toast(
                 &host,
                 "Paste canceled because the command editor closed; queued input canceled",
+            );
+            host.handle_window_event(
+                winit::event::WindowEvent::Ime(winit::event::Ime::Commit("stale".into())),
+                false,
             );
             assert_eq!(capture_input(&mut host), PTY_MARKER);
             return;

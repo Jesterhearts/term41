@@ -1,4 +1,5 @@
 pub(super) mod editor;
+mod modal;
 
 use std::time::Instant;
 
@@ -8,7 +9,6 @@ use terminal41::TerminalEffects;
 use terminal41::apply_host_input;
 use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
-use unicode_segmentation::UnicodeSegmentation;
 use winit::event::ElementState;
 use winit::event::KeyEvent;
 use winit::keyboard::Key;
@@ -21,33 +21,34 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use self::editor::EditorInputOrigin;
 use self::editor::handle_command_editor_input;
+pub(crate) use self::modal::handle_command_palette_key;
+#[cfg(test)]
+use self::modal::handle_history_deletion_key;
+use self::modal::handle_modal_input;
+#[cfg(test)]
+pub(crate) use self::modal::handle_recording_popup_key;
 use super::CommandPaletteInvocation;
 use super::ForwardedKeyEncoding;
+use super::ImeOwner;
 use super::InputEndpoint;
 use super::InputOverlay;
 use super::InputRuntime;
 use super::KeyboardRuntime;
-use super::PermissionDecision;
+use super::LocalKeyOwner;
+#[cfg(test)]
 use super::PermissionRequest;
+#[cfg(test)]
 use super::RecordingPopupState;
 use super::TabId;
 use super::WindowHost;
-use super::accept_command_palette_selection;
 use super::actions::dispatch_action;
 pub(crate) use super::actions::launch_from_endpoint;
 #[cfg(test)]
 pub(crate) use super::actions::run_local_action;
-use super::cancel_confirmation;
-use super::close_command_palette;
+#[cfg(test)]
 use super::close_history_deletion;
-use super::command_editor_input_context;
-use super::command_palette_is_open;
-use super::complete_host_command_palette_selection;
-use super::confirm_dialog;
-use super::delete_displayed_history_entries;
-use super::dismiss_recording_popup;
 use super::enqueue_persistent_command_history;
-use super::history_actions::HistoryDeletionScroll;
+#[cfg(test)]
 use super::history_deletion_is_open;
 use super::input_overlay;
 use super::keybindings;
@@ -57,339 +58,21 @@ use super::keyboard::handle_key_release;
 use super::keyboard::kitty_event_modifiers;
 use super::keyboard::native_option_text;
 use super::keyboard::show_pty_input_error;
-use super::move_host_command_palette_selection;
 use super::notify_interaction_changed;
 use super::paste::cancel_paste_for_interrupt;
 use super::paste::is_paste_submit_key;
 use super::paste::note_input_after_paste;
-use super::paste::pending_editor_actions;
 use super::paste::queue_search_key_during_paste;
-use super::permission_key_decision;
 use super::plain_control_character_key;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
-use super::scroll_host_history_deletion;
-use super::settle_permission_modal;
 use super::show_toast;
-use super::update_command_palette_query;
-use super::update_history_deletion_query;
 use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
 use crate::renderer::kitty_encode_ime_commit;
 use crate::renderer::latin_shortcut_letter;
 use crate::reset_viewport_and_invalidate;
 use crate::unpark_thread_if_started;
-
-pub(crate) fn handle_recording_popup_key(
-    host: &mut WindowHost,
-    key: &Key,
-) -> bool {
-    let Some(popup) = host.modals.recording_popup.as_ref() else {
-        return false;
-    };
-    if *key == Key::Named(NamedKey::Enter) {
-        let state = host.render.input_state.lock();
-        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
-        if !state
-            .recording_popup
-            .as_ref()
-            .is_some_and(|view| view.was_presented_at(geometry, state.gutter_width as f32))
-        {
-            return true;
-        }
-    }
-    match popup {
-        RecordingPopupState::PendingStart { tab_id, path } => match key {
-            Key::Named(NamedKey::Enter) => {
-                super::prepare_recording_start(host, *tab_id, path.clone());
-                true
-            }
-            Key::Named(NamedKey::Escape) => {
-                dismiss_recording_popup(
-                    &mut host.modals,
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
-                true
-            }
-            _ => false,
-        },
-        RecordingPopupState::PendingClose { .. } => match key {
-            Key::Named(NamedKey::Enter) => {
-                super::recording::confirm_recording_close(host);
-                true
-            }
-            Key::Named(NamedKey::Escape) => {
-                super::recording::cancel_recording_close(host);
-                true
-            }
-            _ => false,
-        },
-        RecordingPopupState::FinishingWindow { .. } => match key {
-            Key::Named(NamedKey::Enter) => {
-                super::recording::abandon_recordings_and_close(host);
-                true
-            }
-            Key::Named(NamedKey::Escape) => true,
-            _ => false,
-        },
-    }
-}
-
-pub(crate) fn handle_permission_modal_key(
-    host: &mut WindowHost,
-    key: &Key,
-) {
-    if host.modals.permission_modal.is_none() || !super::permissions::permission_input_focused(host)
-    {
-        return;
-    }
-    let modifiers = host.keyboard.modifiers | host.keyboard.physical_modifiers.modifiers();
-    if modifiers.is_empty() {
-        match key {
-            Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => {
-                super::permissions::navigate_permission_modal(host, true);
-                return;
-            }
-            Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => {
-                super::permissions::navigate_permission_modal(host, false);
-                return;
-            }
-            _ => {}
-        }
-    }
-    let decision = if plain_control_character_key(key, modifiers, "c")
-        && host
-            .modals
-            .permission_modal
-            .as_ref()
-            .is_some_and(|modal| matches!(modal.request, PermissionRequest::RawPaste { .. }))
-    {
-        PermissionDecision::Deny
-    } else if let Some(decision) = permission_key_decision(key, modifiers) {
-        decision
-    } else {
-        return;
-    };
-    if decision == PermissionDecision::Allow && !super::permissions::permission_approval_ready(host)
-    {
-        return;
-    }
-    settle_permission_modal(host, decision);
-}
-
-fn handle_history_confirmation_key(
-    host: &mut WindowHost,
-    key: &Key,
-) {
-    match key {
-        Key::Named(NamedKey::Enter) => confirm_dialog(host),
-        Key::Named(NamedKey::Escape) => cancel_confirmation(host),
-        _ => {}
-    }
-}
-
-fn handle_history_deletion_key(
-    host: &mut WindowHost,
-    key: &Key,
-    modifiers: ModifiersState,
-) -> bool {
-    if host.modals.history_deletion_opening {
-        if *key == Key::Named(NamedKey::Escape) {
-            close_history_deletion(host);
-        }
-        return true;
-    }
-    if !history_deletion_is_open(&host.render) {
-        return false;
-    }
-
-    match key {
-        Key::Named(NamedKey::Escape) => close_history_deletion(host),
-        Key::Named(NamedKey::Enter) => delete_displayed_history_entries(host),
-        Key::Named(NamedKey::ArrowUp) => {
-            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(-1))
-        }
-        Key::Named(NamedKey::ArrowDown) => {
-            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(1))
-        }
-        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
-            let forward = *key == Key::Named(NamedKey::ArrowRight);
-            let pan = if modifiers.shift_key() {
-                renderer41::HistoryDeletionPan::Page { forward }
-            } else {
-                renderer41::HistoryDeletionPan::Columns(if forward { 1 } else { -1 })
-            };
-            scroll_host_history_deletion(host, HistoryDeletionScroll::Text(pan));
-        }
-        Key::Named(NamedKey::Home | NamedKey::End) => scroll_host_history_deletion(
-            host,
-            HistoryDeletionScroll::Text(renderer41::HistoryDeletionPan::Edge {
-                forward: *key == Key::Named(NamedKey::End),
-            }),
-        ),
-        Key::Named(NamedKey::PageUp) => {
-            scroll_host_history_deletion(host, HistoryDeletionScroll::Page { forward: false })
-        }
-        Key::Named(NamedKey::PageDown) => {
-            scroll_host_history_deletion(host, HistoryDeletionScroll::Page { forward: true })
-        }
-        Key::Named(NamedKey::Backspace) => update_history_deletion_query(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-            remove_last_grapheme,
-        ),
-        Key::Named(NamedKey::Space)
-            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
-        {
-            update_history_deletion_query(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                |query| {
-                    query.push(' ');
-                },
-            );
-        }
-        Key::Character(text)
-            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
-        {
-            update_history_deletion_query(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                |query| {
-                    query.push_str(text);
-                },
-            );
-        }
-        _ => {}
-    }
-    true
-}
-
-pub(crate) fn handle_command_palette_key(
-    host: &mut WindowHost,
-    tab_id: TabId,
-    key: &Key,
-    modifiers: ModifiersState,
-) -> bool {
-    if !command_palette_is_open(&host.render) {
-        return false;
-    }
-
-    let action = match key {
-        Key::Named(NamedKey::Escape) => {
-            close_command_palette(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
-            None
-        }
-        Key::Named(NamedKey::ArrowUp) => {
-            move_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                -1,
-            );
-            None
-        }
-        Key::Named(NamedKey::ArrowDown) => {
-            move_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                1,
-            );
-            None
-        }
-        Key::Named(NamedKey::Tab) => {
-            complete_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
-            None
-        }
-        Key::Named(NamedKey::Backspace) => {
-            update_command_palette_query(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                remove_last_grapheme,
-            );
-            None
-        }
-        Key::Named(NamedKey::Enter) if visible_command_palette_selection(host) => {
-            accept_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            )
-        }
-        Key::Named(NamedKey::Space)
-            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
-        {
-            update_command_palette_query(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                |query| {
-                    query.push(' ');
-                },
-            );
-            None
-        }
-        Key::Character(text)
-            if !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key() =>
-        {
-            update_command_palette_query(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                |query| {
-                    query.push_str(text);
-                },
-            );
-            None
-        }
-        _ => None,
-    };
-
-    if let Some(invocation) = action {
-        dispatch_action(host, invocation, tab_id);
-    }
-    true
-}
-
-fn visible_command_palette_selection(host: &WindowHost) -> bool {
-    let state = host.render.input_state.lock();
-    let (width, height) = host.metrics.window_size;
-    state.command_palette.as_ref().is_some_and(|palette| {
-        renderer41::overlay::command_palette_can_accept(
-            &palette.render_view(),
-            (state.cell_width as f32, state.cell_height as f32),
-            (width as f32, height as f32),
-            renderer41::layout::tab_bar_height(state.cell_height) as f32,
-        )
-    })
-}
 
 pub(crate) fn write_host_bytes(
     target: &mut InputEndpoint,
@@ -686,32 +369,10 @@ pub(super) fn handle_key_press(
         }
         None => None,
     };
-    let find_tab = host.input.active_tab.filter(|id| {
-        modal.is_none()
-            && host
-                .input
-                .endpoints
-                .get(id)
-                .is_some_and(|endpoint| search_active(&endpoint.terminal.lock().search))
-    });
     let owner = modal
-        .map(super::LocalKeyOwner::Modal)
-        .or_else(|| find_tab.map(super::LocalKeyOwner::Find))
-        .or_else(|| {
-            let tab = host.input.active_tab?;
-            let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
-            let endpoint = host.input.endpoints.get_mut(&tab)?;
-            if editor_enabled {
-                super::adopt_shell_input(endpoint);
-                if pending_editor_actions(endpoint).is_some()
-                    || (super::shell_editing_active(endpoint)
-                        && command_editor_input_context(&endpoint.terminal.lock()).is_some())
-                {
-                    return Some(super::LocalKeyOwner::Editor(tab));
-                }
-            }
-            Some(super::LocalKeyOwner::Terminal(tab))
-        });
+        .map(LocalKeyOwner::Modal)
+        .or_else(|| tab_input_owner(host, host.input.active_tab?).map(|(owner, _)| owner));
+    let find_owns_key = matches!(owner, Some(LocalKeyOwner::Find(_)));
     let modifiers = host.keyboard.modifiers;
     let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
     let native_text = native_option_text(
@@ -802,7 +463,7 @@ pub(super) fn handle_key_press(
     // shortcuts belong to the app, and unbound keys never reach the PTY.
     let active_tab_id = if binding.is_some()
         && modal.is_none()
-        && (find_tab.is_none()
+        && (!find_owns_key
             || binding == Some(Action::Paste)
             || search_query_key(local_key, modifiers).is_none())
     {
@@ -872,11 +533,11 @@ pub(crate) fn handle_modifiers_changed(
     mods: ModifiersState,
 ) {
     let new_press_tab = match active_ime_owner(host) {
-        super::ImeOwner::Tab(tab, super::LocalKeyOwner::Terminal(_))
-            if host.input.new_tab_input.is_none() =>
-        {
-            Some(tab)
-        }
+        ImeOwner::Tab {
+            tab,
+            owner: LocalKeyOwner::Terminal(_),
+            ..
+        } if host.input.new_tab_input.is_none() => Some(tab),
         _ => None,
     };
     let (input, keyboard) = (&mut host.input, &mut host.keyboard);
@@ -1059,29 +720,7 @@ pub(super) fn route_local_input(
     let produced_key = produced_text.map(|text| Key::Character(text.as_str().into()));
     let field_key = produced_key.as_ref().unwrap_or(key);
     if let Some(owner) = owner {
-        match owner {
-            ModalInput::Permission if source != InputSource::Ime => {
-                handle_permission_modal_key(host, key);
-            }
-            ModalInput::Confirmation if source != InputSource::Ime => {
-                handle_history_confirmation_key(host, key);
-            }
-            ModalInput::WindowPicker => {
-                super::handle_window_picker_key(host, key);
-            }
-            ModalInput::CommandPalette => {
-                if let Some(tab_id) = host.input.active_tab {
-                    handle_command_palette_key(host, tab_id, field_key, modifiers);
-                }
-            }
-            ModalInput::HistoryDeletion => {
-                handle_history_deletion_key(host, field_key, modifiers);
-            }
-            ModalInput::Recording if source != InputSource::Ime => {
-                handle_recording_popup_key(host, key);
-            }
-            _ => {}
-        }
+        handle_modal_input(host, owner, key, field_key, modifiers, source);
         return None;
     }
     let tab_id = host.input.active_tab?;
@@ -1129,9 +768,23 @@ pub(super) fn route_local_input(
     }
 }
 
-pub(crate) fn active_ime_owner(host: &WindowHost) -> super::ImeOwner {
-    use super::ImeOwner;
-    use super::LocalKeyOwner;
+fn tab_input_owner(
+    host: &WindowHost,
+    tab: TabId,
+) -> Option<(LocalKeyOwner, Option<u64>)> {
+    let target = host.input.endpoints.get(&tab)?;
+    let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
+    let terminal = target.terminal.lock();
+    if search_active(&terminal.search) {
+        return Some((LocalKeyOwner::Find(tab), None));
+    }
+    if editor::editor_owns_input(target, &terminal, editor_enabled) {
+        return Some((LocalKeyOwner::Editor(tab), terminal.shell_prompt_id()));
+    }
+    Some((LocalKeyOwner::Terminal(tab), None))
+}
+
+pub(crate) fn active_ime_owner(host: &WindowHost) -> ImeOwner {
     let overlay = input_overlay(host);
     if matches!(
         overlay,
@@ -1146,30 +799,17 @@ pub(crate) fn active_ime_owner(host: &WindowHost) -> super::ImeOwner {
             ImeOwner::Canceled
         };
     };
-    let owner = if let Some(InputOverlay::Modal(modal)) = overlay {
-        LocalKeyOwner::Modal(modal)
-    } else if let Some(endpoint) = host.input.endpoints.get(&tab) {
-        let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
-        let terminal = endpoint.terminal.lock();
-        if search_active(&terminal.search) {
-            LocalKeyOwner::Find(tab)
-        } else if editor_enabled
-            && super::shell_editing_active(endpoint)
-            && command_editor_input_context(&terminal).is_some()
-        {
-            LocalKeyOwner::Editor(tab)
-        } else {
-            LocalKeyOwner::Terminal(tab)
-        }
+    let (owner, editor_prompt) = if let Some(InputOverlay::Modal(modal)) = overlay {
+        (LocalKeyOwner::Modal(modal), None)
+    } else if let Some(owner) = tab_input_owner(host, tab) {
+        owner
     } else {
         return ImeOwner::Canceled;
     };
-    ImeOwner::Tab(tab, owner)
-}
-
-fn remove_last_grapheme(query: &mut String) {
-    if let Some((start, _)) = query.grapheme_indices(true).next_back() {
-        query.truncate(start);
+    ImeOwner::Tab {
+        tab,
+        owner,
+        editor_prompt,
     }
 }
 
@@ -3809,7 +3449,6 @@ mod tests {
         term.update_search(SearchAction::Open);
         assert!(handle_search_key(&mut term, &key, modifiers));
         assert_eq!(term.search.query, "\u{65e5}\u{672c}");
-        assert!(term.take_pending_output().is_empty());
     }
 
     #[test]

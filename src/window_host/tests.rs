@@ -18,8 +18,6 @@ use winit::keyboard::NamedKey;
 use super::test_support::capture_pty_input;
 #[cfg(unix)]
 use super::test_support::ready_echo_pty;
-#[cfg(unix)]
-use super::test_support::reserve_remaining_input;
 use super::*;
 
 #[test]
@@ -225,6 +223,85 @@ fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh|".into())), false);
     assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"fresh|");
+}
+
+#[cfg(unix)]
+#[test]
+fn ime_composition_waits_for_editor_paste_and_does_not_cross_prompts() {
+    use std::time::Duration;
+
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    use super::paste::request_editor_paste;
+    use crate::app::AppEvent;
+
+    let (mut host, replies) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("paste-test"));
+    term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
+    term.clipboard = clip41::Clipboard::in_memory();
+    term.clipboard.set(ClipboardKind::Clipboard, "paste ");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    host.render.input_state.lock().command_editor_config.enabled = true;
+    let timeout = Duration::from_secs(5);
+    let preedit = |host: &mut WindowHost, text: &str| {
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit(text.into(), None)), false);
+    };
+    let commit = |host: &mut WindowHost, text: &str| {
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit(text.into())), false);
+    };
+    let deliver_paste_reply = |host: &mut WindowHost| loop {
+        if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+            replies.recv_timeout(timeout).unwrap()
+        {
+            host.handle_tab_message(id, reply);
+            break;
+        }
+    };
+    let mut capture_input = |host: &mut WindowHost| {
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        capture_pty_input(writer, &mut reader, timeout)
+    };
+
+    preedit(&mut host, "composing");
+    assert!(request_editor_paste(
+        &mut host,
+        tab,
+        ClipboardKind::Clipboard
+    ));
+    handle_key_press(
+        &mut host,
+        Key::Character("c".into()),
+        winit::keyboard::KeyLocation::Standard,
+        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC),
+        false,
+        Key::Character("c".into()),
+        Some("c".into()),
+    );
+    commit(&mut host, "composed");
+    assert_eq!(capture_input(&mut host), b"|");
+    deliver_paste_reply(&mut host);
+    assert_eq!(capture_input(&mut host), b"paste composed|");
+
+    assert!(request_editor_paste(
+        &mut host,
+        tab,
+        ClipboardKind::Clipboard
+    ));
+    preedit(&mut host, "old prompt");
+    terminal41::TerminalProcessor::new().process_bytes(
+        &mut host.input.endpoints[&tab].terminal.lock(),
+        b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07",
+    );
+    deliver_paste_reply(&mut host);
+    commit(&mut host, "stale");
+    preedit(&mut host, "new prompt");
+    commit(&mut host, "fresh");
+    assert_eq!(capture_input(&mut host), b"fresh|");
 }
 
 #[cfg(unix)]
@@ -642,41 +719,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
 
 #[cfg(unix)]
 #[test]
-fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
-    use std::time::Duration;
-
-    let (mut host, _) = headless_host();
-    let tab = TabId(1);
-    let mut term = TestTerm::new_80x24();
-    term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-    let timeout = Duration::from_secs(5);
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-    }
-    host.metrics.window_size = (640, 408);
-    host.mouse.pos = (12.0, 40.0);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    assert_eq!(read_pty_until(&mut reader, b"M", timeout), b"\x1b[<0;2;2M");
-    let other_input =
-        reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    drop(other_input);
-    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-    assert_eq!(
-        capture_pty_input(writer, &mut reader, timeout),
-        b"\x1b[<0;2;2m|"
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     use std::time::Duration;
     use std::time::Instant;
@@ -804,7 +846,11 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     assert!(host.keyboard.ime_preedit_active);
     assert_eq!(
         host.keyboard.ime_owner,
-        Some(ImeOwner::Tab(new, LocalKeyOwner::Terminal(new)))
+        Some(ImeOwner::Tab {
+            tab: new,
+            owner: LocalKeyOwner::Terminal(new),
+            editor_prompt: None,
+        })
     );
     super::events::select_input_tab(&mut host, original);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("next".into())), false);

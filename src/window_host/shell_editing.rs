@@ -153,39 +153,73 @@ fn prepare_shell_input(
     editor: &mut commands41::CommandEditor,
     editing: &mut ShellEditing,
 ) {
-    let prompt = terminal.shell_prompt_id();
+    match shell_input_adoption(terminal, editing) {
+        ShellInputAdoption::Keep => {}
+        ShellInputAdoption::Suspend => editing.suspended = true,
+        ShellInputAdoption::Clear => {
+            if editing.sent.take().is_some() {
+                editor.clear();
+                editing.confirmed = None;
+            }
+        }
+        ShellInputAdoption::Adopt(prompt) => {
+            editor.clear();
+            editing.prompt = Some(prompt);
+            editing.suspended = false;
+            editing.sent = Some((String::new(), 0));
+            editing.paste = None;
+            editing.confirmed = Some(editor.clone());
+        }
+    }
+}
+
+enum ShellInputAdoption {
+    Keep,
+    Suspend,
+    Clear,
+    Adopt(u64),
+}
+
+fn shell_input_adoption(
+    terminal: &Terminal,
+    editing: &ShellEditing,
+) -> ShellInputAdoption {
     if terminal.on_alt_screen()
         || matches!(
             terminal.metadata.shell_integration_phase,
             ShellIntegrationPhase::Output | ShellIntegrationPhase::Finished
         )
     {
-        editing.suspended = true;
-        return;
+        return ShellInputAdoption::Suspend;
     }
     if terminal.metadata.shell_integration_phase != ShellIntegrationPhase::Command {
-        return;
+        return ShellInputAdoption::Keep;
     }
-    if !terminal.trusted_shell_prompt() {
-        editing.suspended = true;
-        return;
+    let Some(prompt) = terminal.shell_prompt_id() else {
+        return ShellInputAdoption::Suspend;
+    };
+    if editing.prompt == Some(prompt) && (editing.sent.is_some() || editing.suspended) {
+        return ShellInputAdoption::Keep;
     }
-    if editing.prompt == prompt && (editing.sent.is_some() || editing.suspended) {
-        return;
+    if terminal41::view::shell_prompt_is_empty(terminal) {
+        ShellInputAdoption::Adopt(prompt)
+    } else {
+        ShellInputAdoption::Clear
     }
-    if !terminal41::view::shell_prompt_is_empty(terminal) {
-        if editing.sent.take().is_some() {
-            editor.clear();
-            editing.confirmed = None;
-        }
-        return;
+}
+
+pub(super) fn shell_editing_available(
+    target: &InputEndpoint,
+    terminal: &Terminal,
+) -> bool {
+    if terminal_paste_pending(target) {
+        return false;
     }
-    editor.clear();
-    editing.prompt = prompt;
-    editing.suspended = false;
-    editing.sent = Some((String::new(), 0));
-    editing.paste = None;
-    editing.confirmed = Some(editor.clone());
+    match shell_input_adoption(terminal, &target.shell_editing) {
+        ShellInputAdoption::Keep => shell_editing_active(target),
+        ShellInputAdoption::Adopt(_) => true,
+        ShellInputAdoption::Suspend | ShellInputAdoption::Clear => false,
+    }
 }
 
 pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {

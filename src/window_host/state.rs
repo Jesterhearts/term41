@@ -623,7 +623,13 @@ pub(crate) enum LocalKeyOwner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImeOwner {
-    Tab(TabId, LocalKeyOwner),
+    Tab {
+        tab: TabId,
+        owner: LocalKeyOwner,
+        // The same editor on a new shell prompt cannot finish an old
+        // composition.
+        editor_prompt: Option<u64>,
+    },
     PendingTab,
     Canceled,
 }

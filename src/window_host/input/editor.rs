@@ -3,6 +3,7 @@ use commands41::EditorInput;
 use commands41::VimKey;
 use commands41::apply_input;
 use smol_str::SmolStr;
+use terminal41::Terminal;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
@@ -11,6 +12,7 @@ use super::is_standalone_modifier;
 use crate::reset_tab_viewport_and_invalidate;
 use crate::unpark_thread_if_started;
 use crate::window_host::InputEndpoint;
+use crate::window_host::LocalPasteDestination;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::clear_terminal_selection_for_tab;
@@ -35,6 +37,22 @@ pub(in crate::window_host) enum EditorInputOrigin {
     Ime,
     ReplayedKeyboard,
     ReplayedIme,
+}
+
+pub(super) fn editor_owns_input(
+    target: &InputEndpoint,
+    terminal: &Terminal,
+    enabled: bool,
+) -> bool {
+    // An in-flight editor paste keeps later input in order even if editing was
+    // disabled or the prompt stopped accepting edits before the reply arrived.
+    target
+        .pending_local_paste
+        .as_ref()
+        .is_some_and(|paste| paste.destination() == LocalPasteDestination::Editor)
+        || (enabled
+            && command_editor_input_context(terminal).is_some()
+            && shell_editing::shell_editing_available(target, terminal))
 }
 
 impl EditorInputOrigin {

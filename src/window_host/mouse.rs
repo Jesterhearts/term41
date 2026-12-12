@@ -2449,6 +2449,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
+        use std::time::Duration;
+
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::read_pty_until;
+        use crate::window_host::test_support::ready_echo_pty;
+        use crate::window_host::test_support::reserve_remaining_input;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let timeout = Duration::from_secs(5);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        host.metrics.window_size = (640, 408);
+        host.mouse.pos = (12.0, 40.0);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert_eq!(read_pty_until(&mut reader, b"M", timeout), b"\x1b[<0;2;2M");
+        let other_input =
+            reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        drop(other_input);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, timeout),
+            b"\x1b[<0;2;2m|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rejected_mouse_press_preserves_pending_shell_history() {
         use crate::window_host::shell_editing::tests::assert_submitted_command_recalled;
         use crate::window_host::shell_editing::tests::endpoint_with_pending_submission;
