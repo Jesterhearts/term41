@@ -24,6 +24,7 @@ use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use pty_pipe41::LaunchCommand;
 use renderer41::POPUP_WIDTH_CELLS;
 use terminal41::PasteMode;
 use terminal41::Terminal;
@@ -321,6 +322,67 @@ fn mouse_report_position_from_pixels(
     }
 }
 
+fn parse_launch_command(args: Vec<OsString>) -> Result<Option<LaunchCommand>, &'static str> {
+    let mut args = args.into_iter().peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        #[cfg(windows)]
+        Some("--cmd") => {
+            args.next();
+            let command = args
+                .next()
+                .filter(|command| !command.is_empty() && args.next().is_none())
+                .ok_or("--cmd requires exactly one nonempty COMMAND_STRING operand")?;
+            return Ok(Some(LaunchCommand::Cmd(command)));
+        }
+        Some("--") => {
+            args.next();
+        }
+        _ => {}
+    }
+    let argv: Vec<_> = args.collect();
+    Ok((!argv.is_empty()).then_some(LaunchCommand::Argv(argv)))
+}
+
+#[test]
+fn ordinary_cli_preserves_argv_after_the_separator() {
+    let argv = ["--cmd", r#"C:\Program Files\app.exe"#, "two words", ""];
+    let args = ["--"].into_iter().chain(argv).map(OsString::from).collect();
+    let Some(LaunchCommand::Argv(parsed)) = parse_launch_command(args).unwrap() else {
+        panic!("expected ordinary argv");
+    };
+    assert_eq!(parsed, argv.map(OsString::from));
+}
+
+#[test]
+fn ordinary_cli_does_not_infer_cmd_mode() {
+    let argv = ["cmd.exe", "/C", r#"type "source file.txt""#];
+    let Some(LaunchCommand::Argv(parsed)) =
+        parse_launch_command(argv.map(OsString::from).into()).unwrap()
+    else {
+        panic!("expected ordinary argv");
+    };
+    assert_eq!(parsed, argv.map(OsString::from));
+}
+
+#[cfg(windows)]
+#[test]
+fn cmd_cli_preserves_exactly_one_quoted_command_string() {
+    let command = r#"".\copy file.cmd" "source file.txt""#;
+    let Some(LaunchCommand::Cmd(parsed)) =
+        parse_launch_command(["--cmd", command].map(OsString::from).into()).unwrap()
+    else {
+        panic!("expected a cmd command string");
+    };
+    assert_eq!(parsed, command);
+    for args in [
+        &["--cmd"][..],
+        &["--cmd", ""],
+        &["--cmd", "type", "file.txt"],
+    ] {
+        assert!(parse_launch_command(args.iter().map(OsString::from).collect()).is_err());
+    }
+}
+
 fn main() -> ExitCode {
     use tracing_subscriber::fmt::format::FmtSpan;
     use tracing_subscriber::layer::SubscriberExt;
@@ -333,12 +395,16 @@ fn main() -> ExitCode {
     if let Some(result) = scripting::run_script_worker(&args) {
         return result;
     }
-    let mut args = args.into_iter().peekable();
-    match args.peek().and_then(|arg| arg.to_str()) {
+    match args.first().and_then(|arg| arg.to_str()) {
         Some("--help" | "-h") => {
             println!(
                 "Usage: term41 [--] [COMMAND [ARG ...]]\n\nOptions:\n  -h, --help     Show this \
                  help\n  -V, --version  Show the version"
+            );
+            #[cfg(windows)]
+            println!(
+                "  --cmd COMMAND_STRING  Run one command string in system cmd.exe in a dedicated \
+                 process"
             );
             return ExitCode::SUCCESS;
         }
@@ -346,13 +412,15 @@ fn main() -> ExitCode {
             println!("term41 {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Some("--") => {
-            args.next();
-        }
         _ => {}
     }
-    let command: Vec<_> = args.collect();
-    let command = (!command.is_empty()).then_some(command);
+    let command = match parse_launch_command(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("term41: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Capture the process mask before startup can create any background
     // threads. The broker must never change its own mask for another launch.
     #[cfg(unix)]
@@ -396,7 +464,7 @@ fn main() -> ExitCode {
 
 fn run_launch(
     start_time: Instant,
-    command: Option<Vec<OsString>>,
+    command: Option<LaunchCommand>,
     umask: Option<u16>,
 ) -> std::io::Result<ExitCode> {
     let cwd = match std::env::current_dir() {
@@ -409,13 +477,24 @@ fn run_launch(
         }
         Err(_) => None,
     };
+    let (argv, cmd): (_, Option<OsString>) = match command {
+        Some(LaunchCommand::Argv(argv)) => (Some(argv), None),
+        #[cfg(windows)]
+        Some(LaunchCommand::Cmd(command)) => (None, Some(command)),
+        None => (None, None),
+    };
     let launch = instance::Launch {
         cwd,
-        command,
+        command: argv,
         environment: std::env::vars_os().collect(),
         umask,
     };
-    let master = match instance::elect(&launch)? {
+    let election = if cmd.is_some() {
+        instance::Election::Independent
+    } else {
+        instance::elect(&launch)?
+    };
+    let master = match election {
         instance::Election::Master(master) => Some(master),
         instance::Election::Independent => None,
         instance::Election::Forwarded => return Ok(ExitCode::SUCCESS),
@@ -445,7 +524,13 @@ fn run_launch(
         });
     }
 
-    app::run(launch, start_time, master)
+    app::run(
+        launch,
+        start_time,
+        master,
+        #[cfg(windows)]
+        cmd,
+    )
 }
 
 fn resolve_command_palette_working_directory(

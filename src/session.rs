@@ -19,6 +19,7 @@ use commands41::CommandEditor;
 use config41::Config;
 use font41::FontSystem;
 use parking_lot::Mutex;
+use pty_pipe41::LaunchCommand;
 use pty_pipe41::Pty;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
@@ -131,7 +132,7 @@ pub(crate) struct SessionRequest {
     /// Working directory for the child process. `None` inherits ours.
     pub(crate) cwd: Option<PathBuf>,
     /// Program to run in place of the user's shell, from the command line.
-    pub(crate) command: Option<Vec<OsString>>,
+    pub(crate) command: Option<LaunchCommand>,
     /// Launcher's environment for a window opened by another term41 process.
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) umask: Option<u16>,
@@ -326,7 +327,7 @@ pub(crate) fn spawn_session(
     let child_route = route.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
-        Pty::spawn_with_umask(
+        Pty::spawn_command(
             id,
             viewport.cols,
             viewport.rows,

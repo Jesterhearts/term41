@@ -48,6 +48,12 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 const MAX_QUEUED_INPUT: usize = 128 * 1024 * 1024;
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
+pub enum LaunchCommand {
+    Argv(Vec<OsString>),
+    #[cfg(windows)]
+    Cmd(OsString),
+}
+
 static LIVE_CHILD_WATCHERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether a PTY child watcher still owns process cleanup.
@@ -534,6 +540,41 @@ impl Pty {
     where
         TabId: Send + 'static + Into<u64>,
     {
+        Self::spawn_command(
+            tab_id,
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            term_features,
+            command.map(LaunchCommand::Argv),
+            environment,
+            shell_hooks,
+            cwd,
+            umask,
+            data_thread,
+            child_exited,
+        )
+    }
+
+    pub fn spawn_command<TabId>(
+        tab_id: TabId,
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
+        term_features: Option<String>,
+        command: Option<LaunchCommand>,
+        environment: Option<&[(OsString, OsString)]>,
+        shell_hooks: bool,
+        cwd: Option<std::path::PathBuf>,
+        umask: Option<u16>,
+        data_thread: Arc<OnceLock<Thread>>,
+        child_exited: impl FnOnce(TabId, Option<portable_pty::ExitStatus>) + Send + 'static,
+    ) -> io::Result<(Self, PtyWriter, PtyReader)>
+    where
+        TabId: Send + 'static + Into<u64>,
+    {
         let start_time = std::time::Instant::now();
 
         if let Some(dir) = &cwd {
@@ -852,15 +893,21 @@ fn pty_size(
 }
 
 fn shell_command(
-    command: Option<Vec<OsString>>,
+    command: Option<LaunchCommand>,
     shell_hooks: bool,
     environment: Option<&[(OsString, OsString)]>,
     cwd: Option<&std::path::Path>,
 ) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
-    let explicit_command = command.filter(|argv| !argv.is_empty());
+    let explicit_command = command.filter(|command| match command {
+        LaunchCommand::Argv(argv) => !argv.is_empty(),
+        #[cfg(windows)]
+        LaunchCommand::Cmd(_) => true,
+    });
     let use_hooks = shell_hooks && explicit_command.is_none();
     let mut builder = match explicit_command {
-        Some(argv) => command_builder(argv),
+        Some(LaunchCommand::Argv(argv)) => command_builder(argv),
+        #[cfg(windows)]
+        Some(LaunchCommand::Cmd(command)) => CommandBuilder::new_cmd(command),
         // new_default_prog resolves to $SHELL (or the passwd entry) on
         // Unix and to %ComSpec%/cmd.exe on Windows, and arranges login-shell
         // argv0 semantics where applicable.
@@ -2365,7 +2412,10 @@ mod tests {
     fn explicit_command_ignores_shell_hooks_flag() {
         let environment = [("SHELL".into(), "/missing/bash".into())];
         let (builder, hooks) = shell_command(
-            Some(vec!["/missing/bash".into(), "-i".into()]),
+            Some(LaunchCommand::Argv(vec![
+                "/missing/bash".into(),
+                "-i".into(),
+            ])),
             true,
             Some(&environment),
             None,
@@ -2378,6 +2428,45 @@ mod tests {
         );
         assert_eq!(builder.get_env("SHELL"), Some(OsStr::new("/missing/bash")));
         assert!(hooks.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_cmd_runs_a_quoted_batch_path_with_a_quoted_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source file.txt"), b"quoted path").unwrap();
+        std::fs::write(
+            dir.path().join("copy file.cmd"),
+            b"@type %1 > \"copied file.txt\"\r\n",
+        )
+        .unwrap();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (_pty, _writer, _reader) = Pty::spawn_command(
+            42u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(LaunchCommand::Cmd(
+                r#"".\copy file.cmd" "source file.txt""#.into(),
+            )),
+            None,
+            true,
+            Some(dir.path().to_owned()),
+            None,
+            Arc::new(OnceLock::new()),
+            move |id, status| {
+                let _ = exit_tx.send((id, status.map(|status| status.exit_code())));
+            },
+        )
+        .unwrap();
+
+        assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), (42, Some(0)));
+        assert_eq!(
+            std::fs::read(dir.path().join("copied file.txt")).unwrap(),
+            b"quoted path"
+        );
     }
 
     #[test]

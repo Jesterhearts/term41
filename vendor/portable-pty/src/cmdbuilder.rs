@@ -245,6 +245,9 @@ fn get_base_env() -> BTreeMap<OsString, EnvEntry> {
 #[cfg_attr(feature = "serde_support", derive(Serialize, Deserialize))]
 pub struct CommandBuilder {
     args: Vec<OsString>,
+    #[cfg(windows)]
+    #[cfg_attr(feature = "serde_support", serde(skip))]
+    cmd_command: Option<OsString>,
     envs: BTreeMap<OsString, EnvEntry>,
     cwd: Option<OsString>,
     #[cfg(unix)]
@@ -256,20 +259,15 @@ impl CommandBuilder {
     /// Create a new builder instance with argv\[0\] set to the specified
     /// program.
     pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
-        Self {
-            args: vec![program.as_ref().to_owned()],
-            envs: get_base_env(),
-            cwd: None,
-            #[cfg(unix)]
-            umask: None,
-            controlling_tty: true,
-        }
+        Self::from_argv(vec![program.as_ref().to_owned()])
     }
 
     /// Create a new builder instance from a pre-built argument vector
     pub fn from_argv(args: Vec<OsString>) -> Self {
         Self {
             args,
+            #[cfg(windows)]
+            cmd_command: None,
             envs: get_base_env(),
             cwd: None,
             #[cfg(unix)]
@@ -298,18 +296,15 @@ impl CommandBuilder {
     /// Create a new builder instance that will run some idea of a default
     /// program.  Such a builder will panic if `arg` is called on it.
     pub fn new_default_prog() -> Self {
-        Self {
-            args: vec![],
-            envs: get_base_env(),
-            cwd: None,
-            #[cfg(unix)]
-            umask: None,
-            controlling_tty: true,
-        }
+        Self::from_argv(Vec::new())
     }
 
     /// Returns true if this builder was created via `new_default_prog`
     pub fn is_default_prog(&self) -> bool {
+        #[cfg(windows)]
+        if self.cmd_command.is_some() {
+            return false;
+        }
         self.args.is_empty()
     }
 
@@ -816,8 +811,32 @@ impl CommandBuilder {
         system_command_prompt()
     }
 
+    pub fn new_cmd(command: OsString) -> Self {
+        Self {
+            cmd_command: Some(command),
+            ..Self::new_default_prog()
+        }
+    }
+
     pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
         let mut cmdline = Vec::<u16>::new();
+
+        if let Some(command) = &self.cmd_command {
+            anyhow::ensure!(
+                self.args.is_empty(),
+                "cmd command cannot be combined with argv"
+            );
+            anyhow::ensure!(
+                !command.encode_wide().any(|c| c == 0),
+                "invalid encoding for cmd command string"
+            );
+            let exe = system_command_prompt()?;
+            Self::append_quoted(&exe, &mut cmdline);
+            cmdline.extend(" /D /S /C \"".encode_utf16());
+            cmdline.extend(command.encode_wide());
+            cmdline.extend([b'"' as u16, 0]);
+            return Ok((exe.encode_wide().chain([0]).collect(), cmdline));
+        }
 
         let exe: OsString = if self.is_default_prog() {
             self.default_shell_path()?
@@ -1054,6 +1073,28 @@ mod tests {
             builder.search_path(OsStr::new("tool.v2")).unwrap(),
             dotted.as_os_str()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_cmd_uses_the_system_prompt_and_preserves_inner_quotes() {
+        let mut builder = CommandBuilder::new_cmd(r#"".\copy file.cmd" "source file.txt""#.into());
+        builder.env("ComSpec", r".\other.exe");
+        let (exe, cmdline) = builder.cmdline().unwrap();
+        assert_eq!(
+            exe,
+            system_command_prompt()
+                .unwrap()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        );
+        assert!(cmdline.ends_with(
+            &r#" /D /S /C "".\copy file.cmd" "source file.txt"""#
+                .encode_utf16()
+                .chain([0])
+                .collect::<Vec<_>>()
+        ));
     }
 
     #[cfg(windows)]

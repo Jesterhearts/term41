@@ -267,6 +267,24 @@ If something is broken and you want to get more diagnostics:
 RUST_LOG=info cargo run --release
 ```
 
+## Command Line
+
+`term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the
+specified arguments. Use `--` to stop term41 from interpreting the first argument as an option.
+
+On Windows, `term41 --cmd COMMAND_STRING` runs one command string using the system `cmd.exe`
+with `/D /S /C`. Supply the whole string as one nonempty CLI argument, preserving the quotes
+cmd should see. For example, from PowerShell 7.3 or later in its default argument-passing mode:
+
+```powershell
+term41 --cmd 'type "source file.txt" > "copied file.txt"'
+```
+
+`--cmd` always opens its initial window in a dedicated term41 process instead of forwarding to
+an existing instance. It intentionally enables cmd shell syntax; pass only command strings you
+trust. Ordinary arguments are not converted into a shell command string, and `.bat` and `.cmd`
+files cannot be launched directly. Use `--cmd` with an explicit command string to run a batch file.
+
 ## Security Model
 
 While there is a broad feature set implemented, certain features carry security considerations

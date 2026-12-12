@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use font41::FontSystem;
 use parking_lot::Mutex;
+use pty_pipe41::LaunchCommand;
 use renderer_sw41::StartupPresenter;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -185,7 +186,7 @@ impl WindowEventSender {
 }
 
 enum WindowStart {
-    Session(Option<Vec<OsString>>),
+    Session(Option<LaunchCommand>),
     Transfer {
         id: TabId,
         position: Option<PhysicalPosition<i32>>,
@@ -201,7 +202,7 @@ pub(crate) struct PreparedWindow {
     render_thread_handle: Arc<OnceLock<thread::Thread>>,
     tab_id: TabId,
     position: Option<PhysicalPosition<i32>>,
-    command: Option<Option<Vec<OsString>>>,
+    command: Option<Option<LaunchCommand>>,
     #[cfg(target_os = "linux")]
     activation: DesktopActivation,
 }
@@ -352,7 +353,7 @@ fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
     });
     let prepared = prepare_window(
         cwd,
-        WindowStart::Session(launch.command),
+        WindowStart::Session(launch.command.map(LaunchCommand::Argv)),
         Some(launch.environment.into()),
         launch.umask,
     );
@@ -608,6 +609,8 @@ struct AppHost {
     child_shutdown_deadline: Option<Instant>,
     session_workers: Arc<AtomicUsize>,
     initial_launch: Option<Launch>,
+    #[cfg(windows)]
+    initial_cmd: Option<OsString>,
     initial_command_requested: bool,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -618,6 +621,7 @@ pub(crate) fn run(
     launch: Launch,
     start_time: Instant,
     master: Option<Master>,
+    #[cfg(windows)] initial_cmd: Option<OsString>,
 ) -> io::Result<ExitCode> {
     let event_loop = tracing::debug_span!("create_event_loop")
         .in_scope(|| EventLoop::with_user_event().build())
@@ -643,6 +647,11 @@ pub(crate) fn run(
         Some(launch),
         start_time,
     );
+    #[cfg(windows)]
+    if initial_cmd.is_some() {
+        host.initial_cmd = initial_cmd;
+        host.initial_command_requested = true;
+    }
     event_loop.run_app(&mut host).map_err(io::Error::other)?;
     Ok(host.exit_status)
 }
@@ -682,6 +691,8 @@ impl AppHost {
                 .as_ref()
                 .is_some_and(|launch| launch.command.is_some()),
             initial_launch,
+            #[cfg(windows)]
+            initial_cmd: None,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
             exit_status: ExitCode::SUCCESS,
@@ -1298,10 +1309,19 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(launch) = self.initial_launch.take() {
             #[cfg(any(windows, target_os = "linux"))]
             let prepared = prepare_forwarded_window(launch);
+            #[cfg(windows)]
+            let prepared = if let Some(command) = self.initial_cmd.take() {
+                PreparedWindow {
+                    command: Some(Some(LaunchCommand::Cmd(command))),
+                    ..prepared
+                }
+            } else {
+                prepared
+            };
             #[cfg(not(any(windows, target_os = "linux")))]
             let prepared = prepare_window(
                 launch.cwd.map(PathBuf::from),
-                WindowStart::Session(launch.command),
+                WindowStart::Session(launch.command.map(LaunchCommand::Argv)),
                 None,
                 launch.umask,
             );
@@ -2052,7 +2072,7 @@ mod tests {
             // Use a one-shot shell to check the file mode without sending
             // interactive input.
             let follow_up_path = dir.path().join(format!("follow-up-{umask:o}"));
-            follow_up.command = Some(Some(command(&follow_up_path)));
+            follow_up.command = Some(Some(LaunchCommand::Argv(command(&follow_up_path))));
             let follow_up = spawn_prepared_session(&mut follow_up, (80, 24), send)
                 .unwrap()
                 .unwrap();
@@ -2071,7 +2091,7 @@ mod tests {
     fn prepared_sessions_apply_current_permissions_before_processing_output() {
         let mut prepared = prepare_window(
             None,
-            WindowStart::Session(Some(vec!["/bin/cat".into()])),
+            WindowStart::Session(Some(LaunchCommand::Argv(vec!["/bin/cat".into()]))),
             None,
             None,
         );
