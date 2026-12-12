@@ -39,6 +39,7 @@ const PROOF_TIMEOUT: Duration = Duration::from_millis(500);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(55);
 const TOKEN_BYTES: usize = 16;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -75,13 +76,107 @@ pub(crate) struct Master {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct LaunchId(u64);
+pub(crate) struct LaunchId {
+    sequence: u64,
+    pub(crate) deadline: Instant,
+}
 
-#[derive(Default)]
+#[cfg(test)]
+impl LaunchId {
+    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            sequence: 0,
+            deadline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchStage {
+    Queued,
+    Preparing,
+    Configuring,
+    StartingSession,
+    Presenting,
+}
+
+impl LaunchStage {
+    fn timeout(self) -> LaunchReply {
+        match self {
+            Self::Queued | Self::Preparing | Self::Configuring => LaunchReply::Failed(
+                "Timed out preparing the window before starting the command".into(),
+            ),
+            Self::StartingSession => {
+                LaunchReply::PossiblyStarted("Timed out during session setup".into())
+            }
+            Self::Presenting => {
+                LaunchReply::PossiblyStarted("Timed out waiting for the first frame".into())
+            }
+        }
+    }
+}
+
+struct PendingLaunch {
+    stage: LaunchStage,
+    reply: mpsc::SyncSender<LaunchReply>,
+}
+
 struct Admission {
     closed: bool,
     next_id: u64,
-    pending: HashMap<LaunchId, mpsc::SyncSender<LaunchReply>>,
+    launch_timeout: Duration,
+    pending: HashMap<LaunchId, PendingLaunch>,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            next_id: 0,
+            launch_timeout: LAUNCH_TIMEOUT,
+            pending: HashMap::new(),
+        }
+    }
+}
+
+impl Admission {
+    fn complete(
+        &mut self,
+        id: LaunchId,
+        reply: Option<LaunchReply>,
+        now: Instant,
+    ) {
+        let expired = now >= id.deadline;
+        if (expired || reply.is_some())
+            && let Some(pending) = self.pending.remove(&id)
+        {
+            let reply = if expired {
+                pending.stage.timeout()
+            } else {
+                reply.unwrap()
+            };
+            let _ = pending.reply.send(reply);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        id: LaunchId,
+        from: LaunchStage,
+        to: LaunchStage,
+        now: Instant,
+    ) -> bool {
+        self.complete(id, None, now);
+        let Some(pending) = self
+            .pending
+            .get_mut(&id)
+            .filter(|pending| pending.stage == from)
+        else {
+            return false;
+        };
+        pending.stage = to;
+        true
+    }
 }
 
 pub(crate) struct Server {
@@ -524,7 +619,7 @@ fn serve_launch(
     stream.write_all(server_token)?;
     let launch = read_frame(&mut stream, MAX_REQUEST_BYTES, HANDSHAKE_TIMEOUT)?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    {
+    let id = {
         // Shutdown and accepting a request must have a single order. Once
         // queued, the event loop stays alive until it handles the request.
         let mut state = admission.lock();
@@ -532,19 +627,39 @@ fn serve_launch(
             drop(state);
             return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
         }
-        let id = LaunchId(state.next_id);
+        let id = LaunchId {
+            sequence: state.next_id,
+            deadline: Instant::now() + state.launch_timeout,
+        };
         state.next_id += 1;
-        state.pending.insert(id, reply_tx);
+        state.pending.insert(
+            id,
+            PendingLaunch {
+                stage: LaunchStage::Queued,
+                reply: reply_tx,
+            },
+        );
         if !notify(id, launch) {
             state.pending.remove(&id);
             state.closed = true;
             drop(state);
             return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
         }
-    }
-    let mut reply = reply_rx
-        .recv()
-        .map_err(|_| io::Error::other("term41 stopped during launch"))?;
+        id
+    };
+    let stopped = || io::Error::other("term41 stopped during launch");
+    let mut reply = loop {
+        let remaining = id.deadline.saturating_duration_since(Instant::now());
+        match reply_rx.recv_timeout(remaining) {
+            Ok(reply) => break reply,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= id.deadline => {
+                admission.lock().complete(id, None, Instant::now());
+                break reply_rx.try_recv().map_err(|_| stopped())?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
+        }
+    };
     if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
         // JSON can use six bytes for a single control byte.
         let limit = (MAX_REPLY_BYTES - 128) / 6;
@@ -562,11 +677,26 @@ impl Server {
         id: LaunchId,
         reply: LaunchReply,
     ) {
-        let Some(sender) = self.admission.lock().pending.remove(&id) else {
-            warn!("launch event without a pending request");
-            return;
-        };
-        let _ = sender.send(reply);
+        self.admission
+            .lock()
+            .complete(id, Some(reply), Instant::now());
+    }
+
+    pub(crate) fn expire(
+        &self,
+        id: LaunchId,
+        now: Instant,
+    ) {
+        self.admission.lock().complete(id, None, now);
+    }
+
+    pub(crate) fn advance(
+        &self,
+        id: LaunchId,
+        from: LaunchStage,
+        to: LaunchStage,
+    ) -> bool {
+        self.admission.lock().advance(id, from, to, Instant::now())
     }
 
     pub(crate) fn close_if_idle(&self) -> bool {
@@ -944,6 +1074,135 @@ mod tests {
             assert!(error.to_string().contains("did not confirm the launch"));
             assert!(error.to_string().contains("may have run"));
         });
+    }
+
+    #[test]
+    fn deadline_before_session_setup_prevents_any_late_start() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let id = LaunchId::with_deadline(deadline);
+        let (reply, result) = mpsc::sync_channel(1);
+        let mut admission = Admission::default();
+        admission.pending.insert(
+            id,
+            PendingLaunch {
+                stage: LaunchStage::Configuring,
+                reply,
+            },
+        );
+
+        assert!(!admission.advance(
+            id,
+            LaunchStage::Configuring,
+            LaunchStage::StartingSession,
+            deadline
+        ));
+        assert!(!admission.advance(
+            id,
+            LaunchStage::Configuring,
+            LaunchStage::StartingSession,
+            deadline
+        ));
+        admission.complete(id, Some(LaunchReply::Opened), deadline);
+        assert!(
+            matches!(result.try_recv(), Ok(LaunchReply::Failed(error)) if error.contains("before starting"))
+        );
+        assert!(matches!(
+            result.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn completion_at_the_deadline_uses_the_current_stage_and_cannot_retry() {
+        for (stage, detail) in [
+            (LaunchStage::StartingSession, "session setup"),
+            (LaunchStage::Presenting, "first frame"),
+        ] {
+            let before = Instant::now();
+            let deadline = before + Duration::from_secs(1);
+            let id = LaunchId::with_deadline(deadline);
+            let (reply, result) = mpsc::sync_channel(1);
+            let mut admission = Admission::default();
+            admission.pending.insert(
+                id,
+                PendingLaunch {
+                    stage: LaunchStage::Configuring,
+                    reply,
+                },
+            );
+            assert!(admission.advance(
+                id,
+                LaunchStage::Configuring,
+                LaunchStage::StartingSession,
+                before
+            ));
+            assert!(!admission.advance(
+                id,
+                LaunchStage::Configuring,
+                LaunchStage::StartingSession,
+                before
+            ));
+            if stage == LaunchStage::Presenting {
+                assert!(admission.advance(
+                    id,
+                    LaunchStage::StartingSession,
+                    LaunchStage::Presenting,
+                    before
+                ));
+            }
+            admission.complete(id, Some(LaunchReply::Opened), deadline);
+            assert!(
+                matches!(result.try_recv(), Ok(LaunchReply::PossiblyStarted(error)) if error.contains(detail))
+            );
+            assert!(admission.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reply_committed_before_the_deadline_survives_later_expiration() {
+        let before = Instant::now();
+        let deadline = before + Duration::from_secs(1);
+        let id = LaunchId::with_deadline(deadline);
+        let (reply, result) = mpsc::sync_channel(1);
+        let mut admission = Admission::default();
+        admission.pending.insert(
+            id,
+            PendingLaunch {
+                stage: LaunchStage::Presenting,
+                reply,
+            },
+        );
+        admission.complete(id, Some(LaunchReply::Opened), before);
+        admission.complete(id, None, deadline);
+        assert!(matches!(result.try_recv(), Ok(LaunchReply::Opened)));
+        assert!(matches!(
+            result.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_silent_gui_releases_the_client_and_pending_admission() {
+        let dir = TestDir::new();
+        let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
+            panic!("expected a cold start");
+        };
+        let (launch_tx, launch_rx) = mpsc::channel();
+        let server = master
+            .listen(move |id, _| launch_tx.send(id).is_ok())
+            .unwrap();
+        server.admission.lock().launch_timeout = Duration::from_millis(50);
+
+        let mut stream = connect(&master.endpoint_path).unwrap();
+        write_frame(&mut stream, &launch(1), MAX_REQUEST_BYTES).unwrap();
+        let id = launch_rx.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
+        assert!(matches!(
+            read_frame(&mut stream, MAX_REPLY_BYTES, HANDSHAKE_TIMEOUT).unwrap(),
+            LaunchReply::Failed(_)
+        ));
+        assert!(server.close_if_idle());
+        server.complete(id, LaunchReply::Opened);
+        assert!(!server.advance(id, LaunchStage::Queued, LaunchStage::Preparing));
     }
 
     #[test]
