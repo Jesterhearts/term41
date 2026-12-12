@@ -59,6 +59,7 @@ impl LineAttr {
 pub(crate) enum CellSpace {
     Ordinary,
     Printed,
+    Erased,
     ResizePadding,
 }
 
@@ -263,7 +264,7 @@ impl Row {
         let n = cols as usize;
         Self {
             cells: vec![blank_cell(); n],
-            spaces: vec![CellSpace::Ordinary; n],
+            spaces: vec![CellSpace::Erased; n],
             fg: vec![fg; n],
             fg_index: vec![fg_source; n],
             bg: vec![bg; n],
@@ -348,7 +349,7 @@ impl Row {
         (printed..self.cells.len())
             .rev()
             .find(|&col| {
-                self.spaces[col] != CellSpace::ResizePadding
+                self.spaces[col] == CellSpace::Ordinary
                     && (self.fg_index[col] != ColorSource::Default
                         || self.bg_index[col] != ColorSource::Default
                         || !self.attrs[col].is_empty()
@@ -602,7 +603,7 @@ impl Row {
             self.clipped_wide = false;
         }
         self.cells[range.clone()].fill(blank_cell());
-        self.spaces[range.clone()].fill(CellSpace::Ordinary);
+        self.spaces[range.clone()].fill(CellSpace::Erased);
         self.fg[range.clone()].fill(fg);
         self.fg_index[range.clone()].fill(fg_source);
         self.bg[range.clone()].fill(bg);
@@ -631,7 +632,7 @@ impl Row {
                     self.clipped_wide = false;
                 }
                 self.cells[i] = blank_cell();
-                self.spaces[i] = CellSpace::Ordinary;
+                self.spaces[i] = CellSpace::Erased;
                 self.fg[i] = fg;
                 self.fg_index[i] = fg_source;
                 self.bg[i] = bg;
@@ -894,7 +895,12 @@ impl Row {
                 _ => {}
             }
         }
-        if self.attrs[col] != previous && self.spaces[col] == CellSpace::ResizePadding {
+        if self.attrs[col] != previous
+            && matches!(
+                self.spaces[col],
+                CellSpace::Erased | CellSpace::ResizePadding
+            )
+        {
             self.spaces[col] = CellSpace::Ordinary;
         }
     }
@@ -940,7 +946,10 @@ impl Row {
         if flags.is_empty() && !toggle_ul {
             return;
         }
-        if self.spaces[col] == CellSpace::ResizePadding {
+        if matches!(
+            self.spaces[col],
+            CellSpace::Erased | CellSpace::ResizePadding
+        ) {
             self.spaces[col] = CellSpace::Ordinary;
         }
         self.attrs[col] ^= flags;

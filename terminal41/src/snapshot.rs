@@ -1210,6 +1210,62 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_after_background_erase_keeps_text_cursor_and_paint() {
+        use crate::test_support::TestTerm;
+
+        for alternate in [false, true] {
+            let mut term = TestTerm::new(8, 4, 100, 16, 8);
+            if alternate {
+                term.process(b"\x1b[?1049h");
+            }
+            term.process(b"\x1b[44m\x1b[2J\x1b[Hhello");
+            term.resize(7, 4);
+
+            let snap = snapshot_terminal(&mut term.inner);
+            assert_eq!(snap.cursor, Some((0, 5)), "alternate: {alternate}");
+            assert_eq!(snap.rows.len(), 4);
+            assert_eq!(snapshot_row_text(&snap.rows[0]), "hello  ");
+            for (row, rendered) in snap.rows.iter().enumerate() {
+                assert_eq!(rendered.screen_row, row as u32);
+                assert_eq!(rendered.bg_source, [crate::ColorSource::Indexed(4); 7]);
+                assert_eq!(rendered.bg, [term.palette.ansi[4]; 7]);
+                if row != 0 {
+                    assert_eq!(snapshot_row_text(rendered), "       ");
+                }
+            }
+            assert_eq!(term.active.grid.rows.len(), 4);
+            assert!(term.active.grid.rows.iter().all(|row| !row.wrapped));
+        }
+    }
+
+    #[test]
+    fn narrowing_reflows_printed_spaces_but_not_erase_padding() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"hello\x1b[41m  \x1b[44m\x1b[K");
+        term.resize(6, 4);
+
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(snap.cursor, Some((1, 1)));
+        assert_eq!(snap.rows.len(), 2);
+        assert_eq!(snapshot_row_text(&snap.rows[0]), "hello ");
+        assert_eq!(snap.rows[0].bg_source[5], crate::ColorSource::Indexed(1));
+        assert_eq!(snap.rows[1].bg_source[0], crate::ColorSource::Indexed(1));
+        assert_eq!(snap.rows[1].bg_source[1], crate::ColorSource::Indexed(4));
+
+        term.resize(7, 4);
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(snap.cursor, Some((0, 6)));
+        assert_eq!(snap.rows.len(), 1);
+        assert_eq!(snapshot_row_text(&snap.rows[0]), "hello  ");
+        assert_eq!(
+            snap.rows[0].bg_source[5..],
+            [crate::ColorSource::Indexed(1); 2]
+        );
+    }
+
+    #[test]
     fn pending_wrap_draws_cursor_in_the_last_column() {
         use crate::test_support::TestTerm;
 
