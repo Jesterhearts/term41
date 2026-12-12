@@ -791,6 +791,7 @@ impl Renderer {
         opacity: f32,
     ) {
         let opacity = opacity.clamp(0.0, 1.0);
+        self.set_background_dim(opacity);
         if let Some(pending) = self
             .background_load
             .as_mut()
@@ -799,13 +800,10 @@ impl Renderer {
             pending.dim = opacity;
             return;
         }
-        let had_wallpaper = self.has_wallpaper();
-        if let (Some(path), Some(bg)) = (path, self.background.as_mut())
+        if let (Some(path), Some(bg)) = (path, self.background.as_ref())
             && bg.path() == path
         {
             self.background_load = None;
-            bg.set_dim(&self.queue, opacity);
-            self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
             return;
         }
         self.load_background(path, opacity, false);
@@ -817,7 +815,20 @@ impl Renderer {
         path: Option<&std::path::Path>,
         opacity: f32,
     ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        self.set_background_dim(opacity);
         self.load_background(path, opacity, true);
+    }
+
+    fn set_background_dim(
+        &mut self,
+        opacity: f32,
+    ) {
+        let had_wallpaper = self.has_wallpaper();
+        if let Some(bg) = self.background.as_mut() {
+            bg.set_dim(&self.queue, opacity);
+        }
+        self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
     }
 
     /// Build the new background before committing its saved file.
@@ -826,7 +837,7 @@ impl Renderer {
         path: std::path::PathBuf,
         opacity: f32,
         playback: image41::background::BackgroundPlayback,
-        first: &image41::background::BackgroundFrame,
+        first: Arc<image41::background::BackgroundFrame>,
         save: impl FnOnce() -> std::io::Result<bool>,
     ) -> std::io::Result<()> {
         let background = Background::from_loaded(
@@ -902,7 +913,7 @@ impl Renderer {
                             pending.dim,
                             (self.surface_config.width, self.surface_config.height),
                             playback,
-                            &first,
+                            first,
                         )
                     });
                     self.install_background(background);

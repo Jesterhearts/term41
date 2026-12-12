@@ -46,6 +46,7 @@ pub(crate) struct Background {
     height: u32,
     playback: BackgroundPlayback,
     upload: BackgroundUpload,
+    initial_frame: Option<Arc<BackgroundFrame>>,
     /// `background_opacity` config - RGB multiplier in `[0.0, 1.0]`.
     dim: f32,
 
@@ -90,11 +91,7 @@ pub(crate) fn start_load(
             if cancel_load.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let playback = if reload {
-                BackgroundPlayback::reload(&source)
-            } else {
-                BackgroundPlayback::open(&source)
-            };
+            let playback = BackgroundPlayback::open_with_activity(&source, reload, false);
             let loaded = playback
                 .inspect_err(|error| warn!("Cannot open background {}: {error}", source.display()))
                 .ok()
@@ -122,22 +119,28 @@ impl Background {
         path: PathBuf,
         dim: f32,
         window_size: (u32, u32),
-        playback: BackgroundPlayback,
-        first: &BackgroundFrame,
+        mut playback: BackgroundPlayback,
+        first: Arc<BackgroundFrame>,
     ) -> Option<Self> {
         let mut upload = BackgroundUpload::new(
             (first.width, first.height),
             device.limits().max_texture_dimension_2d,
         )?;
         let (width, height) = upload.size();
-        let Some(pixels) = upload.premultiplied_pixels(first) else {
+        if !upload.accepts_frame(&first) {
             warn!("Cannot prepare background {} for upload", path.display());
             return None;
-        };
+        }
         let texture = create_texture(device, width, height);
-        upload_frame(queue, &texture, pixels);
-        if first.delay.is_none() {
-            upload.release_scratch();
+        if dim != 0.0 {
+            let Some(pixels) = upload.premultiplied_pixels(&first) else {
+                warn!("Cannot prepare background {} for upload", path.display());
+                return None;
+            };
+            upload_frame(queue, &texture, pixels);
+            if first.delay.is_none() {
+                upload.release_scratch();
+            }
         }
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -180,12 +183,14 @@ impl Background {
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        playback.set_active(dim != 0.0);
         Some(Self {
             path,
             width: first.width,
             height: first.height,
             playback,
             upload,
+            initial_frame: (dim == 0.0).then_some(first),
             dim,
             texture,
             bind_group,
@@ -210,10 +215,18 @@ impl Background {
         queue: &wgpu::Queue,
         dim: f32,
     ) {
-        if (self.dim - dim).abs() < f32::EPSILON && self.is_visible() == (dim != 0.0) {
+        let was_visible = self.is_visible();
+        if (self.dim - dim).abs() < f32::EPSILON && was_visible == (dim != 0.0) {
             return;
         }
         self.dim = dim;
+        self.playback.set_active(self.is_visible());
+        if !self.is_visible() {
+            return;
+        }
+        if !was_visible {
+            self.frame_advance(queue);
+        }
         let verts = fill_vertices(self.window_size, self.width, self.height, dim);
         queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&verts));
     }
@@ -229,6 +242,9 @@ impl Background {
             return;
         }
         self.window_size = window_size;
+        if !self.is_visible() {
+            return;
+        }
         let verts = fill_vertices(window_size, self.width, self.height, self.dim);
         queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&verts));
     }
@@ -237,10 +253,19 @@ impl Background {
         &mut self,
         queue: &wgpu::Queue,
     ) {
-        if let Some(frame) = self.playback.advance()
-            && let Some(pixels) = self.upload.premultiplied_pixels(&frame)
-        {
-            upload_frame(queue, &self.texture, pixels);
+        if !self.is_visible() {
+            return;
+        }
+        let current = self.playback.advance();
+        for frame in current.iter().chain(self.initial_frame.iter()) {
+            if let Some(pixels) = self.upload.premultiplied_pixels(frame) {
+                upload_frame(queue, &self.texture, pixels);
+                if frame.delay.is_none() {
+                    self.upload.release_scratch();
+                }
+                self.initial_frame = None;
+                break;
+            }
         }
     }
 
@@ -392,6 +417,39 @@ mod tests {
     ) -> ([f32; 2], [f32; 2]) {
         let v = fill_vertices(window, img.0, img.1, 1.0);
         (v[0].uv, v[3].uv)
+    }
+
+    #[cfg(feature = "oxideav")]
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn hidden_wallpaper_defers_upload_and_stops_requesting_frames() {
+        let (device, queue) = crate::graphics_device();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../image41/tests/fixtures/vp8-25fps.webm");
+        let mut playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
+        let first = playback.first_frame().unwrap();
+        let mut wallpaper = Background::from_loaded(
+            &device,
+            &queue,
+            &bind_group_layout(&device),
+            path,
+            0.0,
+            (4, 4),
+            playback,
+            first.clone(),
+        )
+        .unwrap();
+        wallpaper.frame_advance(&queue);
+        assert!(Arc::ptr_eq(
+            wallpaper.initial_frame.as_ref().unwrap(),
+            &first
+        ));
+        assert!(wallpaper.next_frame_in().is_none());
+        wallpaper.set_dim(&queue, f32::EPSILON / 2.0);
+        assert!(wallpaper.initial_frame.is_none());
+        assert!(wallpaper.next_frame_in().is_some());
+        wallpaper.set_dim(&queue, 0.0);
+        assert!(wallpaper.next_frame_in().is_none());
     }
 
     #[test]

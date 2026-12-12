@@ -154,6 +154,40 @@ struct CachedBackground {
     dim: f32,
 }
 
+impl CachedBackground {
+    fn set_dim(
+        &mut self,
+        dim: f32,
+    ) {
+        self.dim = dim;
+        self.playback.set_active(dim != 0.0);
+    }
+
+    fn paint(
+        &mut self,
+        buffer: &mut [u32],
+        width: usize,
+        height: usize,
+    ) -> (bool, Option<Instant>) {
+        if self.dim == 0.0 {
+            return (false, None);
+        }
+        if let Some(frame) = self.playback.advance() {
+            self.frame = Some(frame);
+        }
+        let has_wallpaper = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| paint_cached_background(buffer, width, height, frame, self.dim));
+        let sampled_at = Instant::now();
+        let deadline = self
+            .playback
+            .next_frame_in()
+            .map(|delay| sampled_at + delay);
+        (has_wallpaper, deadline)
+    }
+}
+
 struct StartupFrame {
     snap: TermSnapshot,
     visible_images: Vec<VisibleImage>,
@@ -298,7 +332,7 @@ impl StartupPresenter {
 
     pub fn set_background(
         &mut self,
-        background: Option<(PathBuf, BackgroundPlayback)>,
+        background: Option<(PathBuf, Option<BackgroundPlayback>)>,
         dim: f32,
         replace: bool,
     ) {
@@ -308,16 +342,20 @@ impl StartupPresenter {
             && background
                 .as_ref()
                 .is_some_and(|(path, _)| *path == current.path)
-            && (current.frame.is_some() || current.playback.next_frame_in().is_some())
+            && current.playback.is_usable()
         {
-            current.dim = dim;
+            current.set_dim(dim);
             return;
         }
-        self.background = background.map(|(path, playback)| CachedBackground {
-            path,
-            playback,
-            frame: None,
-            dim,
+        self.background = background.and_then(|(path, playback)| {
+            let mut playback = playback?;
+            playback.set_active(dim != 0.0);
+            Some(CachedBackground {
+                path,
+                playback,
+                frame: None,
+                dim,
+            })
         });
     }
 
@@ -329,14 +367,16 @@ impl StartupPresenter {
         &mut self,
         path: PathBuf,
         dim: f32,
-        playback: BackgroundPlayback,
+        mut playback: BackgroundPlayback,
         first: Arc<BackgroundFrame>,
     ) {
+        let dim = dim.clamp(0.0, 1.0);
+        playback.set_active(dim != 0.0);
         self.background = Some(CachedBackground {
             path,
             playback,
             frame: Some(first),
-            dim: dim.clamp(0.0, 1.0),
+            dim,
         });
     }
 
@@ -450,29 +490,12 @@ impl StartupPresenter {
             buffer.as_mut(),
             pack_rgb(renderer41::paint::terminal_base_background(&frame.snap)),
         );
-        let (has_wallpaper, background_deadline) =
-            self.background
-                .as_mut()
-                .map_or((false, None), |background| {
-                    if let Some(frame) = background.playback.advance() {
-                        background.frame = Some(frame);
-                    }
-                    let has_wallpaper = background.frame.as_ref().is_some_and(|frame| {
-                        paint_cached_background(
-                            buffer.as_mut(),
-                            width,
-                            height,
-                            frame,
-                            background.dim,
-                        )
-                    });
-                    let sampled_at = Instant::now();
-                    let deadline = background
-                        .playback
-                        .next_frame_in()
-                        .map(|delay| sampled_at + delay);
-                    (has_wallpaper, deadline)
-                });
+        let (has_wallpaper, background_deadline) = self
+            .background
+            .as_mut()
+            .map_or((false, None), |background| {
+                background.paint(buffer.as_mut(), width, height)
+            });
         let has_background = has_wallpaper || !under_background.is_empty();
         let tab_sampled_at = Instant::now();
         let tab_tooltip = paint_tab_bar(
@@ -2156,6 +2179,30 @@ mod tests {
             );
             assert_eq!(buffer, expected, "dim {dim}");
         }
+    }
+
+    #[cfg(feature = "oxideav")]
+    #[test]
+    fn hidden_wallpaper_retains_frame_without_scheduling_redraw() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../image41/tests/fixtures/vp8-25fps.webm");
+        let mut playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
+        let first = playback.first_frame().unwrap();
+        let mut background = CachedBackground {
+            path,
+            playback,
+            frame: Some(first.clone()),
+            dim: 0.0,
+        };
+        let mut buffer = [0; 1];
+        assert_eq!(background.paint(&mut buffer, 1, 1), (false, None));
+        assert!(Arc::ptr_eq(background.frame.as_ref().unwrap(), &first));
+        background.set_dim(f32::EPSILON / 2.0);
+        let (visible, deadline) = background.paint(&mut buffer, 1, 1);
+        assert!(visible);
+        assert!(deadline.is_some());
+        background.set_dim(0.0);
+        assert_eq!(background.paint(&mut buffer, 1, 1), (false, None));
     }
 
     #[test]

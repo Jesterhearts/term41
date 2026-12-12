@@ -213,7 +213,7 @@ pub(super) fn read_wallpaper_paste(
     if canceled.load(Ordering::Acquire) {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
-    let mut playback = BackgroundPlayback::open(&paste.staging.0)?;
+    let mut playback = BackgroundPlayback::open_with_activity(&paste.staging.0, false, false)?;
     let first = playback
         .first_frame_until_canceled(canceled)
         .ok_or_else(|| std::io::Error::other("could not decode the pasted wallpaper"))?;

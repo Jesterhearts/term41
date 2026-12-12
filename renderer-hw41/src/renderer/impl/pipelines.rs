@@ -504,7 +504,7 @@ mod tests {
             0.5,
             (4, 1),
             playback,
-            &frame,
+            std::sync::Arc::new(frame),
         )
         .unwrap();
 
@@ -621,7 +621,7 @@ mod tests {
             1.0,
             (4, 1),
             playback,
-            &frame,
+            std::sync::Arc::new(frame),
         )
         .unwrap();
 
@@ -725,12 +725,12 @@ mod tests {
             1.0,
             (7, 1),
             playback,
-            &BackgroundFrame {
+            std::sync::Arc::new(BackgroundFrame {
                 width: 1,
                 height: 1,
                 pixels: vec![0, 255, 0, 255],
                 delay: None,
-            },
+            }),
         )
         .unwrap();
 

@@ -43,11 +43,18 @@ impl BackgroundUpload {
         self.size
     }
 
+    pub fn accepts_frame(
+        &self,
+        frame: &BackgroundFrame,
+    ) -> bool {
+        (frame.width, frame.height) == self.source && frame.pixels.len() == self.source_bytes
+    }
+
     pub fn premultiplied_pixels<'a>(
         &'a mut self,
         frame: &'a BackgroundFrame,
     ) -> Option<&'a [u8]> {
-        if (frame.width, frame.height) != self.source || frame.pixels.len() != self.source_bytes {
+        if !self.accepts_frame(frame) {
             return None;
         }
         let pixels = frame.pixels.as_chunks::<4>().0;

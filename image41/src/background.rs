@@ -48,16 +48,77 @@ pub struct BackgroundFrame {
 }
 
 /// A view of a shared decoder's current frame, with its own last-seen frame
-/// number. Playback runs while at least one view is alive. The decoder only
-/// keeps the current frame and one upcoming frame, so a slow view can skip
-/// frames without stalling playback.
-#[derive(Clone)]
+/// number. The decoder only keeps the current frame and one upcoming frame,
+/// so a slow view can skip frames without stalling playback.
 pub struct BackgroundPlayback {
     source: Arc<PlaybackLease>,
     seen: u64,
+    active: bool,
+}
+
+impl Clone for BackgroundPlayback {
+    fn clone(&self) -> Self {
+        let mut playback = Self::new(self.source.clone(), self.active);
+        playback.seen = self.seen;
+        playback
+    }
+}
+
+impl Drop for BackgroundPlayback {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
 }
 
 impl BackgroundPlayback {
+    fn new(
+        source: Arc<PlaybackLease>,
+        active: bool,
+    ) -> Self {
+        let mut playback = Self {
+            source,
+            seen: 0,
+            active: false,
+        };
+        playback.set_active(active);
+        playback
+    }
+
+    pub fn set_active(
+        &mut self,
+        active: bool,
+    ) {
+        if self.active == active {
+            return;
+        }
+        let shared = &self.source.0;
+        let mut state = shared.state.lock().unwrap();
+        self.active = active;
+        if active {
+            state.active += 1;
+            if state.active == 1 {
+                state.next_frame_at = state
+                    .remaining
+                    .take()
+                    .and_then(|delay| Instant::now().checked_add(delay));
+                shared.changed.notify_all();
+            }
+        } else {
+            state.active -= 1;
+            if state.active == 0 {
+                state.remaining = state
+                    .next_frame_at
+                    .take()
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+                shared.changed.notify_all();
+            }
+        }
+    }
+
+    pub fn is_usable(&self) -> bool {
+        self.source.is_usable()
+    }
+
     /// Save a staged source while keeping its decoder available at the new
     /// path.
     pub fn rename_source(
@@ -74,19 +135,27 @@ impl BackgroundPlayback {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        open_playback(path, false)
+        Self::open_with_activity(path, false, true)
     }
 
     /// Start a new generation after an explicit replacement. Existing
     /// subscribers can keep showing the previous generation.
     pub fn reload(path: &Path) -> io::Result<Self> {
-        open_playback(path, true)
+        Self::open_with_activity(path, true, true)
+    }
+
+    pub fn open_with_activity(
+        path: &Path,
+        reload: bool,
+        active: bool,
+    ) -> io::Result<Self> {
+        open_playback(path, reload, active)
     }
 
     /// Join the current generation without starting a decoder on a cache miss.
     pub fn subscribe(path: &Path) -> Option<Self> {
         let (key, _) = open_source_file(path).ok()?;
-        find_source(&SOURCES.lock().unwrap(), &key).map(|source| Self { source, seen: 0 })
+        find_source(&SOURCES.lock().unwrap(), &key).map(|source| Self::new(source, true))
     }
 
     /// Get the current frame, waiting if the decoder has not published one yet.
@@ -124,10 +193,16 @@ impl BackgroundPlayback {
     /// Return the current frame if it has changed, without waiting for
     /// decoding.
     pub fn advance(&mut self) -> Option<Arc<BackgroundFrame>> {
+        if !self.active {
+            return None;
+        }
         take_new_frame(&self.source.0.state.lock().unwrap(), &mut self.seen)
     }
 
     pub fn next_frame_in(&self) -> Option<Duration> {
+        if !self.active {
+            return None;
+        }
         let state = self.source.0.state.lock().unwrap();
         if self.seen != state.sequence {
             return Some(Duration::ZERO);
@@ -168,7 +243,14 @@ fn open_source_file(path: &Path) -> io::Result<(SourceKey, File)> {
             "not a regular file",
         ));
     }
-    let file = File::open(&path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(&path)?;
     let key = source_key(path, &file)?;
     Ok((key, file))
 }
@@ -180,6 +262,12 @@ fn source_key(
     // Use the opened file's metadata so an atomic replacement cannot key the
     // decoder on one file while the worker reads a different file.
     let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     Ok(SourceKey {
         path,
         len: metadata.len(),
@@ -207,12 +295,21 @@ struct FrameState {
     frame: Option<Arc<BackgroundFrame>>,
     sequence: u64,
     next_frame_at: Option<Instant>,
+    remaining: Option<Duration>,
+    active: usize,
     finished: bool,
 }
 
 // All subscribers share one lease through an Arc. The last subscriber or
 // the worker's separate lease can end playback.
 struct PlaybackLease(Arc<SharedFrames>);
+
+impl PlaybackLease {
+    fn is_usable(&self) -> bool {
+        let state = self.0.state.lock().unwrap();
+        !state.finished || state.frame.is_some()
+    }
+}
 
 impl Drop for PlaybackLease {
     fn drop(&mut self) {
@@ -226,32 +323,31 @@ fn find_source(
     key: &SourceKey,
 ) -> Option<Arc<PlaybackLease>> {
     let source = sources.get(key)?.upgrade()?;
-    let state = source.0.state.lock().unwrap();
-    let usable = !state.finished || state.frame.is_some();
-    drop(state);
-    usable.then_some(source)
+    source.is_usable().then_some(source)
 }
 
 fn open_playback(
     path: &Path,
     reload: bool,
+    active: bool,
 ) -> io::Result<BackgroundPlayback> {
     let (key, file) = open_source_file(path)?;
     let mut sources = SOURCES.lock().unwrap();
     sources.retain(|_, source| source.strong_count() != 0);
     if !reload && let Some(source) = find_source(&sources, &key) {
-        return Ok(BackgroundPlayback { source, seen: 0 });
+        return Ok(BackgroundPlayback::new(source, active));
     }
 
     let shared = Arc::new(SharedFrames::default());
     let source = Arc::new(PlaybackLease(shared.clone()));
+    let playback = BackgroundPlayback::new(source.clone(), active);
     let worker = PlaybackLease(shared);
     let path = key.path.clone();
     std::thread::Builder::new()
         .name("bg-decoder".into())
         .spawn(move || decode_background(worker, file, &path))?;
     sources.insert(key, Arc::downgrade(&source));
-    Ok(BackgroundPlayback { source, seen: 0 })
+    Ok(playback)
 }
 
 fn take_new_frame(
@@ -270,23 +366,43 @@ fn publish_frame(
     frame: BackgroundFrame,
 ) -> bool {
     let mut state = shared.state.lock().unwrap();
-    if let Some(deadline) = state.next_frame_at {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        (state, _) = shared
-            .changed
-            .wait_timeout_while(state, wait, |state| !state.finished)
-            .unwrap();
+    loop {
+        if state.finished {
+            return false;
+        }
+        if state.frame.is_some() && state.active == 0 {
+            state = shared.changed.wait(state).unwrap();
+        } else if let Some(wait) = state
+            .next_frame_at
+            .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+        {
+            (state, _) = shared.changed.wait_timeout(state, wait).unwrap();
+        } else {
+            break;
+        }
     }
-    if state.finished {
-        return false;
+    if state.active == 0 {
+        state.remaining = frame.delay;
+    } else {
+        state.next_frame_at = frame
+            .delay
+            .and_then(|delay| Instant::now().checked_add(delay));
     }
-    state.next_frame_at = frame
-        .delay
-        .and_then(|delay| Instant::now().checked_add(delay));
     state.frame = Some(Arc::new(frame));
     state.sequence += 1;
     shared.changed.notify_all();
     true
+}
+
+#[cfg(feature = "oxideav")]
+fn wait_for_active_view(shared: &SharedFrames) -> bool {
+    !shared
+        .changed
+        .wait_while(shared.state.lock().unwrap(), |state| {
+            state.active == 0 && !state.finished
+        })
+        .unwrap()
+        .finished
 }
 
 fn decode_background(
@@ -347,7 +463,7 @@ fn decode_background(
                 height,
                 delay: Some(delay.max(Duration::from_millis(1))),
             };
-            if !publish_frame(&worker.0, frame) {
+            if !publish_frame(&worker.0, frame) || !wait_for_active_view(&worker.0) {
                 return;
             }
             next = reader.next_frame_looping();
@@ -527,11 +643,8 @@ mod tests {
     fn canceling_a_first_frame_wait_keeps_the_other_subscriber_connected() {
         let shared = Arc::new(SharedFrames::default());
         let source = Arc::new(PlaybackLease(shared.clone()));
-        let mut canceled = BackgroundPlayback {
-            source: source.clone(),
-            seen: 0,
-        };
-        let mut retained = BackgroundPlayback { source, seen: 0 };
+        let mut canceled = BackgroundPlayback::new(source.clone(), true);
+        let mut retained = BackgroundPlayback::new(source, true);
 
         assert!(
             canceled
@@ -556,10 +669,7 @@ mod tests {
     #[test]
     fn playback_stops_waiting_if_the_decoder_exits_without_a_frame() {
         let shared = Arc::new(SharedFrames::default());
-        let mut playback = BackgroundPlayback {
-            source: Arc::new(PlaybackLease(shared.clone())),
-            seen: 0,
-        };
+        let mut playback = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), true);
         let worker = PlaybackLease(shared);
         assert_eq!(playback.next_frame_in(), Some(DECODE_RETRY_INTERVAL));
         drop(worker);
@@ -571,15 +681,12 @@ mod tests {
     fn new_and_slow_subscribers_pick_up_the_current_animation_frame() {
         let shared = Arc::new(SharedFrames::default());
         let source = Arc::new(PlaybackLease(shared.clone()));
-        let mut slow = BackgroundPlayback {
-            source: source.clone(),
-            seen: 0,
-        };
+        let mut slow = BackgroundPlayback::new(source.clone(), true);
 
         for pixel in [120, 180, 240] {
             assert!(publish_frame(&shared, test_frame(pixel, Duration::ZERO)));
         }
-        let mut newcomer = BackgroundPlayback { source, seen: 0 };
+        let mut newcomer = BackgroundPlayback::new(source, true);
         let latest = newcomer.first_frame().unwrap();
         assert_eq!(latest.pixels[0], 240);
         assert!(Arc::ptr_eq(&latest, &slow.advance().unwrap()));
@@ -589,10 +696,7 @@ mod tests {
     #[test]
     fn oversized_animation_uploads_only_new_playback_frames() {
         let shared = Arc::new(SharedFrames::default());
-        let mut playback = BackgroundPlayback {
-            source: Arc::new(PlaybackLease(shared.clone())),
-            seen: 0,
-        };
+        let mut playback = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), true);
         let mut upload = super::BackgroundUpload::new((9, 1), 4).unwrap();
         for color in [[240, 0, 0, 255], [0, 240, 0, 255]] {
             assert!(publish_frame(
@@ -617,10 +721,7 @@ mod tests {
     #[test]
     fn animation_respects_frame_delay_and_delivers_the_last_frame_on_exit() {
         let shared = Arc::new(SharedFrames::default());
-        let mut playback = BackgroundPlayback {
-            source: Arc::new(PlaybackLease(shared.clone())),
-            seen: 0,
-        };
+        let mut playback = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), true);
         let worker = PlaybackLease(shared);
         let start = Instant::now();
         let delay = Duration::from_millis(25);
@@ -638,10 +739,7 @@ mod tests {
     #[test]
     fn animation_stops_after_the_last_subscriber_leaves() {
         let shared = Arc::new(SharedFrames::default());
-        let playback = BackgroundPlayback {
-            source: Arc::new(PlaybackLease(shared.clone())),
-            seen: 0,
-        };
+        let playback = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), true);
         assert!(publish_frame(
             &shared,
             test_frame(120, Duration::from_secs(60))
@@ -651,6 +749,91 @@ mod tests {
             &shared,
             test_frame(240, Duration::from_secs(60))
         ));
+    }
+
+    #[cfg(feature = "oxideav")]
+    #[test]
+    fn hidden_animation_keeps_its_frame_and_resumes_without_the_file() {
+        let file = std::env::temp_dir().join(format!("term41-hidden-{}.webm", std::process::id()));
+        std::fs::write(&file, include_bytes!("../tests/fixtures/vp8-25fps.webm")).unwrap();
+        let mut hidden = BackgroundPlayback::open_with_activity(&file, false, false).unwrap();
+        let first = hidden.first_frame().unwrap();
+        assert!(first.delay.is_some());
+        assert_eq!(hidden.next_frame_in(), None);
+        std::fs::remove_file(file).unwrap();
+
+        let shared = hidden.source.0.clone();
+        assert_no_new_frame(&shared, 1);
+        let mut visible = hidden.clone();
+        visible.set_active(true);
+        assert_eq!(hidden.next_frame_in(), None);
+        wait_for_new_frame(&shared, 1);
+        assert!(hidden.advance().is_none());
+        drop(visible);
+        let paused = shared.state.lock().unwrap().sequence;
+        assert_no_new_frame(&shared, paused);
+        hidden.set_active(true);
+        assert!(hidden.advance().is_some());
+        wait_for_new_frame(&shared, paused);
+    }
+
+    #[cfg(feature = "oxideav")]
+    fn assert_no_new_frame(
+        shared: &SharedFrames,
+        sequence: u64,
+    ) {
+        let (state, timeout) = shared
+            .changed
+            .wait_timeout_while(
+                shared.state.lock().unwrap(),
+                Duration::from_millis(120),
+                |state| state.sequence == sequence && !state.finished,
+            )
+            .unwrap();
+        assert!(timeout.timed_out());
+        assert_eq!(state.sequence, sequence);
+    }
+
+    #[cfg(feature = "oxideav")]
+    fn wait_for_new_frame(
+        shared: &SharedFrames,
+        sequence: u64,
+    ) -> u64 {
+        let (state, _) = shared
+            .changed
+            .wait_timeout_while(
+                shared.state.lock().unwrap(),
+                Duration::from_secs(5),
+                |state| state.sequence == sequence && !state.finished,
+            )
+            .unwrap();
+        assert!(state.sequence > sequence);
+        state.sequence
+    }
+
+    #[test]
+    fn dropping_the_last_hidden_view_wakes_a_paused_worker() {
+        let shared = Arc::new(SharedFrames::default());
+        let mut view = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), false);
+        assert!(publish_frame(
+            &shared,
+            test_frame(20, Duration::from_secs(60))
+        ));
+        assert!(view.first_frame().is_some());
+        let worker = shared.clone();
+        let (complete, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            complete
+                .send(publish_frame(&worker, test_frame(40, Duration::ZERO)))
+                .unwrap();
+        });
+        assert!(matches!(
+            finished.recv_timeout(Duration::from_millis(25)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(view);
+        assert!(!finished.recv_timeout(Duration::from_secs(5)).unwrap());
+        thread.join().unwrap();
     }
 
     fn test_frame(

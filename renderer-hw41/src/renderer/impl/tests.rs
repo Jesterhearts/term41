@@ -187,7 +187,13 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         delay: None,
     };
     renderer
-        .commit_background(wallpaper_path.clone(), 0.0, playback, &first, || Ok(true))
+        .commit_background(
+            wallpaper_path.clone(),
+            0.0,
+            playback,
+            Arc::new(first),
+            || Ok(true),
+        )
         .unwrap();
     check_frame(&mut renderer, snap, 1001, Some(2), false);
     for (elapsed_ms, dim, repaint) in [(1002, 0.5, true), (1003, 1.0, false), (1004, 0.0, true)] {

@@ -1245,7 +1245,7 @@ impl RenderHost {
                 file.destination().to_path_buf(),
                 self.config.background_opacity,
                 playback.clone(),
-                &first,
+                first,
                 || file.save(&playback).map(|path| path.is_some()),
             );
         }
@@ -1290,16 +1290,14 @@ impl RenderHost {
             }
             return;
         }
-        let background = path.and_then(|path| {
-            use image41::background::BackgroundPlayback;
-            let playback = if replace {
-                BackgroundPlayback::reload(&path)
-            } else {
-                BackgroundPlayback::open(&path)
-            }
-            .inspect_err(|error| warn!("background image: cannot open {}: {error}", path.display()))
-            .ok()?;
-            Some((path, playback))
+        let background = path.map(|path| {
+            let playback =
+                image41::background::BackgroundPlayback::open_with_activity(&path, replace, false)
+                    .inspect_err(|error| {
+                        warn!("background image: cannot open {}: {error}", path.display())
+                    })
+                    .ok();
+            (path, playback)
         });
         self.proxy.send_event(WindowMessage::SoftwareBackground {
             background,
