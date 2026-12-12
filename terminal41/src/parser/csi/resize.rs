@@ -1,0 +1,423 @@
+use crate::ColorPalette;
+use crate::StatusDisplayKind;
+use crate::TerminalModes;
+use crate::Viewport;
+use crate::control::ScreenBuffers;
+use crate::lifecycle_ops;
+use crate::metadata::TerminalMetadata;
+use crate::screen;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResizeCsiAction {
+    Columns(u16),
+    ScreenLines(u16),
+    WindowLines(u16),
+    StatusDisplay(u16),
+}
+
+const VALID_SCREEN_LINE_COUNTS: &[u16] = &[24, 25, 36, 48];
+const VALID_PAGE_LINE_COUNTS: &[u16] = &[24, 25, 36, 48, 72, 144];
+
+pub(super) fn valid_page_lines(lines: u16) -> Option<u32> {
+    VALID_PAGE_LINE_COUNTS
+        .contains(&lines)
+        .then_some(u32::from(lines))
+}
+
+/// Apply a CSI geometry command and return the requested host size, if any.
+pub(super) fn apply(
+    action: ResizeCsiAction,
+    mut screens: ScreenBuffers<'_>,
+    palette: &ColorPalette,
+    metadata: &mut TerminalMetadata,
+    allow_host_resize: bool,
+) -> Option<(u32, u32)> {
+    match action {
+        ResizeCsiAction::StatusDisplay(mode) => {
+            let ScreenBuffers {
+                active, viewport, ..
+            } = screens;
+            let status_display = match mode {
+                1 => StatusDisplayKind::Indicator,
+                2 => StatusDisplayKind::HostWritable,
+                _ => StatusDisplayKind::None,
+            };
+            let total_rows = lifecycle_ops::total_rows(active, viewport);
+            viewport.rows = crate::apply_status_display_mode(
+                active,
+                total_rows,
+                viewport.cols,
+                status_display,
+                palette,
+            );
+            None
+        }
+        _ if !allow_host_resize => None,
+        ResizeCsiAction::Columns(cols @ (80 | 132)) if u32::from(cols) != screens.viewport.cols => {
+            let cols = u32::from(cols);
+            let size = resize_host_columns(&mut screens, metadata, cols, PageMemoryResize::Fit);
+            screens.active.right_margin = cols - 1;
+            screens.active.cursor.col = screens.active.cursor.col.min(cols - 1);
+            Some(size)
+        }
+        ResizeCsiAction::ScreenLines(lines)
+            if VALID_SCREEN_LINE_COUNTS.contains(&lines)
+                && u32::from(lines) != screens.viewport.rows =>
+        {
+            Some(resize_screen_lines(screens, u32::from(lines)))
+        }
+        ResizeCsiAction::WindowLines(lines) => {
+            resize_window_lines(screens, metadata, valid_page_lines(lines)?)
+        }
+        _ => None,
+    }
+}
+
+enum PageMemoryResize {
+    Fit,
+    Keep,
+}
+
+fn resize_host_columns(
+    screens: &mut ScreenBuffers<'_>,
+    metadata: &mut TerminalMetadata,
+    cols: u32,
+    page_memory: PageMemoryResize,
+) -> (u32, u32) {
+    let ScreenBuffers {
+        active,
+        stash,
+        viewport,
+        on_alt_screen,
+        ..
+    } = screens;
+    let old_cols = viewport.cols;
+    let host_rows = lifecycle_ops::total_rows(active, viewport);
+    for (screen, primary) in [
+        (&mut **active, !**on_alt_screen),
+        (&mut **stash, **on_alt_screen),
+    ] {
+        let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
+        screen::resize_screen(
+            screen,
+            old_cols,
+            rows,
+            cols,
+            rows,
+            primary.then_some(&mut *metadata),
+        );
+        if matches!(page_memory, PageMemoryResize::Fit) && screen::page_memory_active(screen) {
+            let page_rows = screen::page_rows(screen).unwrap_or(rows);
+            screen::resize_page_memory(screen, &Viewport { rows, cols, top: 0 }, page_rows);
+        }
+    }
+    viewport.cols = cols;
+    (cols, host_rows)
+}
+
+fn resize_screen_lines(
+    screens: ScreenBuffers<'_>,
+    rows: u32,
+) -> (u32, u32) {
+    let ScreenBuffers {
+        active,
+        stash,
+        viewport,
+        ..
+    } = screens;
+    let cols = viewport.cols;
+    let page_rows = screen::page_rows(active).unwrap_or(rows.max(viewport.rows));
+    let old_total_rows = lifecycle_ops::total_rows(active, viewport);
+    // DECSNLS requests main rows. Reserve room for a configured status line
+    // even if it is currently hidden.
+    let new_total_rows = rows + screen::configured_status_line_rows(active);
+    for screen in [active, stash] {
+        let (old_rows, new_rows) = screen::fit_resize_rows(screen, old_total_rows, new_total_rows);
+        screen::resize_page_memory(
+            screen,
+            &Viewport {
+                rows: new_rows,
+                cols,
+                top: 0,
+            },
+            page_rows,
+        );
+        screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
+    }
+    viewport.rows = rows;
+    (cols, new_total_rows)
+}
+
+fn resize_window_lines(
+    screens: ScreenBuffers<'_>,
+    metadata: &mut TerminalMetadata,
+    rows: u32,
+) -> Option<(u32, u32)> {
+    let ScreenBuffers {
+        active,
+        stash,
+        viewport,
+        on_alt_screen,
+        ..
+    } = screens;
+    // A page can be taller than the window without changing the host size.
+    if screen::page_memory_active(active) && rows >= viewport.rows {
+        for screen in [active, stash] {
+            screen::resize_page_memory(screen, viewport, rows);
+        }
+        return None;
+    }
+    if rows == viewport.rows {
+        return None;
+    }
+
+    let cols = viewport.cols;
+    let total_rows = rows + screen::configured_status_line_rows(active);
+    lifecycle_ops::resize(
+        active,
+        stash,
+        viewport,
+        cols,
+        total_rows,
+        metadata,
+        *on_alt_screen,
+    );
+    Some((cols, total_rows))
+}
+
+pub(super) fn apply_deccolm(
+    screens: &mut ScreenBuffers<'_>,
+    modes: &mut TerminalModes,
+    metadata: &mut TerminalMetadata,
+    enable: bool,
+    pending_resize: &mut Option<(u32, u32)>,
+) {
+    if !modes.allow_deccolm || enable == modes.deccolm_saved_cols.is_some() {
+        return;
+    }
+    let old_cols = screens.viewport.cols;
+    let new_cols = if enable {
+        modes.deccolm_saved_cols = Some(old_cols);
+        132
+    } else {
+        modes.deccolm_saved_cols.take().unwrap_or(old_cols)
+    };
+    *pending_resize = Some(resize_host_columns(
+        screens,
+        metadata,
+        new_cols,
+        PageMemoryResize::Keep,
+    ));
+    let ScreenBuffers {
+        active, viewport, ..
+    } = screens;
+    if !modes.decncsm {
+        screen::clear_visible(active, viewport);
+    }
+    active.scroll_top = 0;
+    active.scroll_bottom = viewport.rows.saturating_sub(1);
+    active.left_margin = 0;
+    active.right_margin = new_cols.saturating_sub(1);
+    active.cursor = screen::grid::Cursor::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::ParsedCsiAction;
+    use crate::parser::test_support::setup_term;
+    use crate::parser::test_support::with_csi_action;
+    use crate::screen::rendered_scrollback_len;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn page_geometry_commands_queue_host_resize() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1b[36*|\x1b[132$|");
+        assert_eq!(term.take_pending_host_resize(), None);
+        assert_eq!((term.viewport.cols, term.viewport.rows), (80, 24));
+        term.allow_host_resize();
+        term.process(b"\x1b[36*|");
+        assert_eq!(term.take_pending_host_resize(), Some((80, 36)));
+        term.process(b"\x1b[132$|");
+        assert_eq!(term.take_pending_host_resize(), Some((132, 36)));
+    }
+
+    #[test]
+    fn window_line_request_needs_host_resize_permission() {
+        let mut term = TestTerm::new(80, 30, 100, 16, 8);
+        term.process(b"\x1b[25t");
+        assert_eq!(term.viewport.rows, 30);
+        assert!(term.active.page_memory.is_none());
+        assert_eq!(term.take_pending_host_resize(), None);
+
+        term.allow_host_resize();
+        term.process(b"\x1b[25t\x1b[r\x1b[999;1H");
+        assert_eq!(term.viewport.rows, 25);
+        assert_eq!(term.active.cursor.row, 24);
+        assert_eq!(term.take_pending_host_resize(), Some((80, 25)));
+        assert_eq!(term.take_pending_host_resize(), None);
+    }
+
+    #[test]
+    fn deccolm_ignored_without_mode_40() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(b"\x1b[?3h");
+        assert_eq!(term.viewport.cols, 80);
+    }
+
+    #[test]
+    fn deccolm_set_resizes_to_132_and_clears() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(b"A\x1b[5UF\x1b[5V");
+        assert_eq!(term.viewport.cols, 80);
+        term.process(b"\x1b[?40h\x1b[?3h");
+        assert_eq!(term.viewport.cols, 132);
+        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.active.cursor.col, 0);
+        assert_eq!(term.active.scroll_top, 0);
+        let pages = term.active.page_memory.as_ref().unwrap();
+        assert_eq!(term.active.grid.rows[pages.page_starts[0]].cells[0], " ");
+        assert_eq!(term.active.grid.rows[pages.page_starts[5]].cells[0], "F");
+    }
+
+    #[test]
+    fn deccolm_reset_restores_original_width() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(b"\x1b[?40h");
+        term.process(b"\x1b[?3h\x1b[?3h");
+        assert_eq!(term.viewport.cols, 132);
+        term.process(b"\x1b[?3l");
+        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.active.cursor.row, 0);
+    }
+
+    #[test]
+    fn host_column_resize_keeps_the_top_line_in_scrollback() {
+        let top_line = |term: &mut TestTerm| {
+            crate::snapshot::snapshot_terminal(&mut term.inner).rows[0]
+                .cells
+                .concat()
+        };
+        let mut term = TestTerm::new(132, 3, 100, 16, 8);
+        term.allow_host_resize();
+        for line in 0..8 {
+            term.process(format!("{line:02}{}\r\n", "x".repeat(98)).as_bytes());
+        }
+        let scrollback = rendered_scrollback_len(&term.active, &term.viewport);
+        term.set_viewport_offset(scrollback - 2);
+        assert_eq!(
+            top_line(&mut term),
+            format!("02{}{}", "x".repeat(98), " ".repeat(32))
+        );
+
+        term.process(b"\x1b[80$|");
+
+        assert_eq!(term.effects.resize_request, Some((80, 3)));
+        assert_eq!(top_line(&mut term), format!("02{}", "x".repeat(78)));
+    }
+
+    #[test]
+    fn csi_parse_maps_status_display_semantically() {
+        assert!(with_csi_action(b"\x1b[2$~", |action| matches!(
+            action,
+            ParsedCsiAction::Resize(ResizeCsiAction::StatusDisplay(2))
+        )));
+    }
+
+    #[test]
+    fn decsnls_resizes_visible_rows_and_activates_page_memory() {
+        let mut term = setup_term();
+        term.allow_host_resize();
+        term.process(b"\x1b[36*|");
+        assert_eq!(term.viewport.rows, 36);
+        assert_eq!(
+            term.active
+                .page_memory
+                .as_ref()
+                .map(|page| page.lines_per_page),
+            Some(36)
+        );
+    }
+
+    #[test]
+    fn decsnls_keeps_alternate_pages_separate_with_primary_status_line() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[2$~\x1b[1$}status\x1b[0$}\x1b[36*|");
+        assert_eq!(term.viewport.rows, 36);
+        assert_eq!(term.take_pending_host_resize(), Some((80, 37)));
+        let status = crate::view::status_line_row(&term.active).unwrap();
+        assert_eq!(status.cells.concat().trim_end(), "status");
+
+        term.process(b"\x1b[?47h");
+        assert_eq!(term.viewport.rows, 37);
+
+        // Write on both sides of the boundary between alternate pages 1 and 2.
+        term.process(b"\x1b[1UB\x1b[1V\x1b[37;1HA");
+        assert_eq!(term.row_text(36).trim_end(), "A");
+        term.process(b"\x1b[1U");
+        assert_eq!(term.row_text(0).trim_end(), "B");
+        term.process(b"\x1b[1V");
+        assert_eq!(term.row_text(36).trim_end(), "A");
+
+        term.process(b"\x1b[?47l");
+        assert_eq!(term.viewport.rows, 36);
+        let status = crate::view::status_line_row(&term.active).unwrap();
+        assert_eq!(status.cells.concat().trim_end(), "status");
+    }
+
+    #[test]
+    fn window_line_request_does_not_enable_page_memory() {
+        let mut term = setup_term();
+        term.allow_host_resize();
+        term.process(b"\x1b[72t");
+        assert_eq!(term.viewport.rows, 72);
+        assert!(term.active.page_memory.is_none());
+    }
+
+    #[test]
+    fn decscpp_resizes_columns() {
+        let mut term = setup_term();
+        term.allow_host_resize();
+        term.process(b"\x1b[132$|");
+        assert_eq!(term.viewport.cols, 132);
+        assert_eq!(term.active.right_margin, 131);
+    }
+
+    #[test]
+    fn column_mode_is_reported_and_restored_only_with_resize_permission() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[?40h\x1b[?3h\x1b[?3s\x1b[?3$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
+        assert_eq!(term.viewport().cols, 132);
+        term.process(b"\x1b[?3l");
+        term.protocol.feature_permissions.host_resize = false;
+        term.process(b"\x1b[?3r\x1b[?3$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
+        assert_eq!(term.viewport().cols, 80);
+        term.allow_host_resize();
+        term.process(b"\x1b[?3r");
+        assert_eq!(term.viewport().cols, 132);
+    }
+
+    #[test]
+    fn restoring_deccolm_applies_mode_changes_in_parameter_order() {
+        let mut t = TestTerm::new_80x24();
+        t.allow_host_resize();
+        t.process(b"\x1b[?40;3h\x1b[?40;3s\x1b[?3;40l");
+        assert_eq!(t.effects.resize_request.take(), Some((80, 24)));
+
+        t.process(b"\x1b[?3;40r");
+        assert_eq!(t.viewport.cols, 80);
+        assert_eq!(t.effects.resize_request, None);
+
+        t.process(b"\x1b[?3r");
+        assert_eq!(t.viewport.cols, 132);
+        assert_eq!(t.effects.resize_request, Some((132, 24)));
+    }
+}

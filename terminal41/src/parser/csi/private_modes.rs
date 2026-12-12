@@ -2,8 +2,7 @@
 
 use std::time::Instant;
 
-use super::PageMemoryResize;
-use super::resize_host_columns;
+use super::resize::apply_deccolm;
 use crate::CursorStyle;
 use crate::DecColorState;
 use crate::MouseEncoding;
@@ -17,7 +16,6 @@ use crate::control::ControlState;
 use crate::control::ScreenBuffers;
 use crate::io::mouse::set_encoding_mode;
 use crate::io::mouse::set_tracking_mode;
-use crate::metadata::TerminalMetadata;
 use crate::mode;
 use crate::mode::PrivateMode;
 use crate::parser::BorrowedParams;
@@ -91,49 +89,6 @@ fn private_mode_to_restore(
         _ => true,
     };
     needs_restore.then_some(saved)
-}
-
-fn apply_deccolm(
-    screens: &mut ScreenBuffers<'_>,
-    modes: &mut TerminalModes,
-    metadata: &mut TerminalMetadata,
-    enable: bool,
-    pending_resize: &mut Option<(u32, u32)>,
-) {
-    if !modes.allow_deccolm || enable == modes.deccolm_saved_cols.is_some() {
-        return;
-    }
-    let ScreenBuffers {
-        active: screen,
-        stash,
-        viewport,
-        on_alt_screen,
-        ..
-    } = screens;
-    let old_cols = viewport.cols;
-    let new_cols = if enable {
-        modes.deccolm_saved_cols = Some(old_cols);
-        132
-    } else {
-        modes.deccolm_saved_cols.take().unwrap_or(old_cols)
-    };
-    let rows = viewport.rows;
-    *pending_resize = Some(resize_host_columns(
-        [screen, stash],
-        viewport,
-        !**on_alt_screen,
-        metadata,
-        new_cols,
-        PageMemoryResize::Keep,
-    ));
-    if !modes.decncsm {
-        screen::clear_visible(screen, viewport);
-    }
-    screen.scroll_top = 0;
-    screen.scroll_bottom = rows.saturating_sub(1);
-    screen.left_margin = 0;
-    screen.right_margin = new_cols.saturating_sub(1);
-    screen.cursor = screen::grid::Cursor::default();
 }
 
 pub(super) fn set_left_right_margin_mode(

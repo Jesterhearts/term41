@@ -180,7 +180,7 @@ pub(super) enum ParsedCsiAction<'a> {
         mode: u16,
     },
     Rectangle(csi::rect::RectAction),
-    Resize(ResizeCsiAction),
+    Resize(csi::resize::ResizeCsiAction),
     SetAttrChangeExtent {
         extent: grid::AttrChangeExtent,
     },
@@ -237,14 +237,6 @@ pub(super) enum ParsedCsiAction<'a> {
     ReportTertiaryDeviceAttrs,
     Main(MainCsiAction<'a>),
     StatusLine(StatusLineCsiAction<'a>),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ResizeCsiAction {
-    Columns(u16),
-    ScreenLines(u16),
-    WindowLines(u16),
-    StatusDisplay(u16),
 }
 
 #[derive(Debug, Clone)]
@@ -500,17 +492,6 @@ impl TryFrom<u16> for TabClearMode {
     }
 }
 
-const VALID_SCREEN_LINE_COUNTS: &[u16] = &[24, 25, 36, 48];
-const VALID_PAGE_LINE_COUNTS: &[u16] = &[24, 25, 36, 48, 72, 144];
-
-fn valid_screen_lines(ps: u16) -> Option<u32> {
-    VALID_SCREEN_LINE_COUNTS.contains(&ps).then_some(ps as u32)
-}
-
-fn valid_page_lines(ps: u16) -> Option<u32> {
-    VALID_PAGE_LINE_COUNTS.contains(&ps).then_some(ps as u32)
-}
-
 fn can_negotiate_c1(modes: &TerminalModes) -> bool {
     !modes.vt52_mode && modes.conformance_level.supports_c1_negotiation()
 }
@@ -703,6 +684,10 @@ pub(super) mod test_support {
     pub(super) const TEST_COLS: u32 = 10;
     pub(super) const TEST_ROWS: u32 = 4;
 
+    pub(super) fn setup_term() -> TestTerm {
+        TestTerm::new(TEST_COLS, TEST_ROWS, 100, 16, 8)
+    }
+
     pub(super) fn setup() -> (Screen, Viewport) {
         let screen = Screen::new(
             TEST_COLS,
@@ -780,92 +765,6 @@ pub(super) mod test_support {
             }
         }
         panic!("no ESC dispatch from input {input:?}");
-    }
-
-    /// Cell metrics for the parser tests. Only image placement math reads
-    /// them, but they have to be non-zero for row/column conversions to be
-    /// meaningful.
-    const TEST_CELL_HEIGHT: u32 = 16;
-    const TEST_CELL_WIDTH: u32 = 8;
-
-    /// Drive `input` through the production byte pipeline against the caller's
-    /// screen and viewport, returning the bytes the terminal wants written back
-    /// to the PTY.
-    ///
-    /// The caller's screen and viewport are swapped into a real [`Terminal`]
-    /// for the duration of the call, so these tests take the same
-    /// `TerminalProcessor` -> `apply` path the live terminal does. That path
-    /// carries work the dispatch functions do not: snapshot dirty tracking,
-    /// command-history block clearing, VT52 cursor addressing, DCS
-    /// accumulation, and post-scroll image/metadata fixups. Driving the
-    /// dispatch builders directly from here would mean maintaining a second
-    /// copy of that loop and keeping it in sync by hand.
-    fn feed_pipeline(
-        chunks: &[&[u8]],
-        screen: &mut Screen,
-        viewport: &mut Viewport,
-    ) -> Vec<u8> {
-        let mut term = TestTerm::new(
-            viewport.cols,
-            viewport.rows,
-            screen.grid.scrollback_limit,
-            TEST_CELL_HEIGHT,
-            TEST_CELL_WIDTH,
-        );
-        std::mem::swap(&mut term.inner.active, screen);
-        term.inner.viewport = *viewport;
-        term.allow_host_resize();
-
-        for chunk in chunks {
-            term.process(chunk);
-        }
-
-        std::mem::swap(&mut term.inner.active, screen);
-        *viewport = term.inner.viewport;
-        term.take_pending_output()
-    }
-
-    /// Drive `input` through the terminal pipeline, discarding host replies.
-    pub(super) fn feed(
-        input: &[u8],
-        screen: &mut Screen,
-        viewport: &mut Viewport,
-    ) {
-        let _ = feed_pipeline(&[input], screen, viewport);
-    }
-
-    /// Like [`feed`] but pushes each chunk through one processor in turn, so
-    /// tests can exercise sequences split across PTY read boundaries.
-    pub(super) fn feed_chunks(
-        chunks: &[&[u8]],
-        screen: &mut Screen,
-        viewport: &mut Viewport,
-    ) {
-        let _ = feed_pipeline(chunks, screen, viewport);
-    }
-
-    pub(super) fn row_text(
-        screen: &Screen,
-        viewport: &Viewport,
-        row: u32,
-    ) -> String {
-        let first_visible = screen.grid.rows.len() - viewport.rows as usize;
-        let r = first_visible + row as usize;
-        let mut s = String::new();
-        for cell in &screen.grid.rows[r].cells {
-            s.push_str(cell);
-        }
-        s
-    }
-
-    /// Like [`feed`] but returns the bytes written by query responses
-    /// (DECRQM, DSR, etc.).
-    pub(super) fn feed_with_output(
-        input: &[u8],
-        screen: &mut Screen,
-        viewport: &mut Viewport,
-    ) -> Vec<u8> {
-        feed_pipeline(&[input], screen, viewport)
     }
 }
 
@@ -1414,19 +1313,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn page_geometry_commands_queue_host_resize() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.process(b"\x1b[36*|\x1b[132$|");
-        assert_eq!(term.take_pending_host_resize(), None);
-        assert_eq!((term.viewport.cols, term.viewport.rows), (80, 24));
-        term.allow_host_resize();
-        term.process(b"\x1b[36*|");
-        assert_eq!(term.take_pending_host_resize(), Some((80, 36)));
-        term.process(b"\x1b[132$|");
-        assert_eq!(term.take_pending_host_resize(), Some((132, 36)));
-    }
-
-    #[test]
     fn soft_reset_changes_text_decoding_only_when_accepted() {
         for (level, expected) in [(61, "\u{c3}\u{a9}"), (64, "\u{e9}")] {
             let mut term = TestTerm::new_80x24();
@@ -1471,22 +1357,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn window_line_request_needs_host_resize_permission() {
-        let mut term = TestTerm::new(80, 30, 100, 16, 8);
-        term.process(b"\x1b[25t");
-        assert_eq!(term.viewport.rows, 30);
-        assert!(term.active.page_memory.is_none());
-        assert_eq!(term.take_pending_host_resize(), None);
-
-        term.allow_host_resize();
-        term.process(b"\x1b[25t\x1b[r\x1b[999;1H");
-        assert_eq!(term.viewport.rows, 25);
-        assert_eq!(term.active.cursor.row, 24);
-        assert_eq!(term.take_pending_host_resize(), Some((80, 25)));
-        assert_eq!(term.take_pending_host_resize(), None);
-    }
-
-    #[test]
     fn page_memory_keeps_one_page_in_a_tall_viewport() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[U");
@@ -1524,42 +1394,6 @@ mod integration_tests {
         for r in term.active.grid.rows.iter().rev().take(3) {
             assert_eq!(r.content_len(), 0);
         }
-    }
-
-    #[test]
-    fn deccolm_ignored_without_mode_40() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.allow_host_resize();
-        term.process(b"\x1b[?3h");
-        assert_eq!(term.viewport.cols, 80);
-    }
-
-    #[test]
-    fn deccolm_set_resizes_to_132_and_clears() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.allow_host_resize();
-        term.process(b"A\x1b[5UF\x1b[5V");
-        assert_eq!(term.viewport.cols, 80);
-        term.process(b"\x1b[?40h\x1b[?3h");
-        assert_eq!(term.viewport.cols, 132);
-        assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.scroll_top, 0);
-        let pages = term.active.page_memory.as_ref().unwrap();
-        assert_eq!(term.active.grid.rows[pages.page_starts[0]].cells[0], " ");
-        assert_eq!(term.active.grid.rows[pages.page_starts[5]].cells[0], "F");
-    }
-
-    #[test]
-    fn deccolm_reset_restores_original_width() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.allow_host_resize();
-        term.process(b"\x1b[?40h");
-        term.process(b"\x1b[?3h\x1b[?3h");
-        assert_eq!(term.viewport.cols, 132);
-        term.process(b"\x1b[?3l");
-        assert_eq!(term.viewport.cols, 80);
-        assert_eq!(term.active.cursor.row, 0);
     }
 
     #[test]

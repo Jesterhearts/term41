@@ -4,7 +4,6 @@ use vte_mode41::ConformanceLevel;
 use vtepp::Params;
 
 use crate::Screen;
-use crate::StatusDisplayKind;
 use crate::TerminalModes;
 use crate::Viewport;
 use crate::charset;
@@ -13,14 +12,12 @@ use crate::conformance;
 use crate::cursor::DecCusr;
 use crate::dispatch::PendingApplication;
 use crate::io::keyboard::handle_kitty_keyboard_groups;
-use crate::metadata::TerminalMetadata;
 use crate::mode;
 use crate::parser::BorrowedParams;
 use crate::parser::CursorMove;
 use crate::parser::DsrParameters;
 use crate::parser::MainCsiAction;
 use crate::parser::ParsedCsiAction;
-use crate::parser::ResizeCsiAction;
 use crate::parser::StatusLineCsiAction;
 use crate::parser::TabClearMode;
 use crate::parser::WinManipulationAction;
@@ -30,8 +27,6 @@ use crate::parser::current_row_display_cols;
 use crate::parser::next_tab_stop;
 use crate::parser::prev_tab_stop;
 use crate::parser::row_display_cols;
-use crate::parser::valid_page_lines;
-use crate::parser::valid_screen_lines;
 use crate::parser::write::repeat_main_cell;
 use crate::report::write_color_scheme_report;
 use crate::report::write_visibility_report;
@@ -44,45 +39,14 @@ use crate::screen::scroll::ScrollRegion;
 
 mod private_modes;
 pub(super) mod rect;
+pub(super) mod resize;
 
 use private_modes::PrivateModeOperation;
 use private_modes::apply_private_modes;
 use private_modes::query_ansi_mode_by_id;
 use private_modes::query_private_mode_by_id;
-
-enum PageMemoryResize {
-    Fit,
-    Keep,
-}
-
-fn resize_host_columns(
-    [active, stash]: [&mut Screen; 2],
-    viewport: &mut Viewport,
-    primary_is_active: bool,
-    metadata: &mut TerminalMetadata,
-    cols: u32,
-    page_memory: PageMemoryResize,
-) -> (u32, u32) {
-    let old_cols = viewport.cols;
-    let host_rows = viewport.rows + screen::status_line_rows(active);
-    for (screen, primary) in [(active, primary_is_active), (stash, !primary_is_active)] {
-        let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
-        screen::resize_screen(
-            screen,
-            old_cols,
-            rows,
-            cols,
-            rows,
-            primary.then_some(&mut *metadata),
-        );
-        if matches!(page_memory, PageMemoryResize::Fit) && screen::page_memory_active(screen) {
-            let page_rows = screen::page_rows(screen).unwrap_or(rows);
-            screen::resize_page_memory(screen, &Viewport { rows, cols, top: 0 }, page_rows);
-        }
-    }
-    viewport.cols = cols;
-    (cols, host_rows)
-}
+use resize::ResizeCsiAction;
+use resize::valid_page_lines;
 
 fn cursor_report_position(
     screen: &Screen,
@@ -1238,94 +1202,17 @@ pub(crate) fn csi_apply(
             conformance::write_csi(pending_output, modes.c1_mode, format_args!("{ps};{pm}$y"));
         }
         ParsedCsiAction::Rectangle(action) => rect::apply(screen, viewport, action),
-        ParsedCsiAction::Resize(resize) => match resize {
-            ResizeCsiAction::StatusDisplay(mode) => {
-                let total_rows = viewport.rows + screen::status_line_rows(screen);
-                let status_display = match mode {
-                    1 => StatusDisplayKind::Indicator,
-                    2 => StatusDisplayKind::HostWritable,
-                    _ => StatusDisplayKind::None,
-                };
-                viewport.rows = crate::apply_status_display_mode(
-                    screen,
-                    total_rows,
-                    viewport.cols,
-                    status_display,
-                    palette,
-                );
+        ParsedCsiAction::Resize(action) => {
+            if let Some(size) = resize::apply(
+                action,
+                state.screens,
+                palette,
+                state.metadata,
+                feature_permissions.host_resize,
+            ) {
+                *pending_resize = Some(size);
             }
-            ResizeCsiAction::Columns(cols) => {
-                let Some(cols) = (feature_permissions.host_resize && matches!(cols, 80 | 132))
-                    .then_some(u32::from(cols))
-                    .filter(|&cols| cols != viewport.cols)
-                else {
-                    return PendingApplication::None;
-                };
-                *pending_resize = Some(resize_host_columns(
-                    [screen, stash],
-                    viewport,
-                    !on_alt_screen,
-                    state.metadata,
-                    cols,
-                    PageMemoryResize::Fit,
-                ));
-                screen.right_margin = cols.saturating_sub(1);
-                screen.cursor.col = screen.cursor.col.min(cols.saturating_sub(1));
-            }
-            ResizeCsiAction::ScreenLines(lines) => {
-                if feature_permissions.host_resize
-                    && let Some(rows) = valid_screen_lines(lines)
-                    && rows != viewport.rows
-                {
-                    let page_rows = screen::page_rows(screen).unwrap_or(rows.max(viewport.rows));
-                    let cols = viewport.cols;
-                    let old_total_rows = crate::lifecycle_ops::total_rows(screen, viewport);
-                    // DECSNLS requests main rows. Add space for the status line
-                    // so it can reappear if it was hidden.
-                    let new_total_rows = rows + screen::configured_status_line_rows(screen);
-                    for screen in [&mut *screen, &mut *stash] {
-                        let (old_rows, new_rows) =
-                            screen::fit_resize_rows(screen, old_total_rows, new_total_rows);
-                        screen::resize_page_memory(
-                            screen,
-                            &Viewport {
-                                rows: new_rows,
-                                cols,
-                                top: 0,
-                            },
-                            page_rows,
-                        );
-                        screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
-                    }
-                    viewport.rows = rows;
-                    *pending_resize = Some((cols, new_total_rows));
-                }
-            }
-            ResizeCsiAction::WindowLines(lines) => {
-                if feature_permissions.host_resize
-                    && let Some(rows) = valid_page_lines(lines)
-                {
-                    if screen::page_memory_active(screen) && rows >= viewport.rows {
-                        for buffer in [&mut *screen, &mut *stash] {
-                            screen::resize_page_memory(buffer, viewport, rows);
-                        }
-                    } else if rows != viewport.rows {
-                        let cols = viewport.cols;
-                        let total_rows = rows + screen::configured_status_line_rows(screen);
-                        crate::lifecycle_ops::resize(
-                            screen,
-                            stash,
-                            viewport,
-                            cols,
-                            total_rows,
-                            state.metadata,
-                            on_alt_screen,
-                        );
-                        *pending_resize = Some((cols, total_rows));
-                    }
-                }
-            }
-        },
+        }
         ParsedCsiAction::SetAttrChangeExtent { extent } => {
             screen.attr_change_extent = extent;
         }
@@ -1500,7 +1387,6 @@ mod tests;
 
 #[cfg(test)]
 mod preparation_tests {
-    use crate::screen::rendered_scrollback_len;
     use crate::test_support::TestTerm;
 
     #[test]
@@ -1525,36 +1411,12 @@ mod preparation_tests {
             assert_eq!(term.cursor(), (1, 10));
 
             term.process(sequence);
+            assert_eq!(term.cursor(), (row, col), "{sequence:?}");
             term.process(b"\x1b[b");
             assert_eq!(term.cursor(), (row, col), "{sequence:?}");
             term.process(b"X");
             assert_eq!(term.cell_char(row, col), 'X', "{sequence:?}");
         }
-    }
-
-    #[test]
-    fn host_column_resize_keeps_the_top_line_in_scrollback() {
-        let top_line = |term: &mut TestTerm| {
-            crate::snapshot::snapshot_terminal(&mut term.inner).rows[0]
-                .cells
-                .concat()
-        };
-        let mut term = TestTerm::new(132, 3, 100, 16, 8);
-        term.allow_host_resize();
-        for line in 0..8 {
-            term.process(format!("{line:02}{}\r\n", "x".repeat(98)).as_bytes());
-        }
-        let scrollback = rendered_scrollback_len(&term.active, &term.viewport);
-        term.set_viewport_offset(scrollback - 2);
-        assert_eq!(
-            top_line(&mut term),
-            format!("02{}{}", "x".repeat(98), " ".repeat(32))
-        );
-
-        term.process(b"\x1b[80$|");
-
-        assert_eq!(term.effects.resize_request, Some((80, 3)));
-        assert_eq!(top_line(&mut term), format!("02{}", "x".repeat(78)));
     }
 }
 

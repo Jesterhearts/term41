@@ -64,7 +64,8 @@ pub fn empty_snapshot(
 }
 
 /// Shared test harness that drives the production byte-processing pipeline.
-/// Exposed so integration tests can stop carrying their own terminal wrappers.
+/// Reuse the same fixture across PTY reads to preserve the processor state
+/// for split escape sequences and partial UTF-8.
 pub struct TestTerm {
     pub inner: Terminal,
     pub effects: TerminalEffects,

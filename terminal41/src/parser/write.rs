@@ -1615,8 +1615,8 @@ mod tests {
 
         put_char(&mut screen, &viewport, SmolStr::new_inline("A"), false);
 
-        assert_eq!(row_text(&screen, &viewport, 0).chars().next(), Some('A'));
         let r = screen.grid.active_row_index(&screen.cursor, &viewport);
+        assert_eq!(screen.grid.rows[r].cells[0], "A");
         assert_eq!(screen.grid.rows[r].fg[0], Srgb::new(1, 2, 3));
         assert_eq!(screen.grid.rows[r].bg[0], Srgb::new(4, 5, 6));
         assert_eq!(screen.cursor.col, 1);
@@ -1625,186 +1625,184 @@ mod tests {
 
     #[test]
     fn put_char_soft_wraps_at_right_edge() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"abcdefghij", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"abcdefghij");
 
         // Cursor sits past the right edge; the next char should wrap.
-        assert_eq!(screen.cursor.col, TEST_COLS);
-        feed(b"k", &mut screen, &mut viewport);
+        assert_eq!(term.cursor_col(), TEST_COLS);
+        term.process(b"k");
 
-        assert_eq!(screen.cursor.row, 1);
-        assert_eq!(screen.cursor.col, 1);
-        assert!(
-            screen.grid.rows[screen.grid.active_row_index(&screen.cursor, &viewport) - 1].wrapped
-        );
-        assert_eq!(&row_text(&screen, &viewport, 1)[..1], "k");
+        assert_eq!(term.cursor_row(), 1);
+        assert_eq!(term.cursor_col(), 1);
+        assert!(term.visible_row(0).wrapped);
+        assert_eq!(&term.row_text(1)[..1], "k");
     }
 
     #[test]
     fn color_and_bell_preserve_pending_wrap() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"abcdefghij", &mut screen, &mut viewport);
-        feed(b"\x1b[31m\x07k", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"abcdefghij");
+        term.process(b"\x1b[31m\x07k");
 
-        assert_eq!(screen.cursor.row, 1);
-        assert_eq!(&row_text(&screen, &viewport, 1)[..1], "k");
-        assert_eq!(&row_text(&screen, &viewport, 0)[9..10], "j");
+        assert_eq!(term.cursor_row(), 1);
+        assert_eq!(&term.row_text(1)[..1], "k");
+        assert_eq!(&term.row_text(0)[9..10], "j");
     }
 
     #[test]
     fn put_char_folds_combining_mark_into_previous_cell() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // U+0301 COMBINING ACUTE ACCENT - feeding "e" then the combining mark
         // should store the full grapheme "é" in one cell without advancing.
-        feed("e\u{0301}".as_bytes(), &mut screen, &mut viewport);
+        term.process("e\u{0301}".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "e\u{0301}");
-        assert_eq!(screen.cursor.col, 1);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "e\u{0301}");
+        assert_eq!(term.cursor_col(), 1);
     }
 
     #[test]
     fn put_text_run_writes_narrow_utf8_scalars() {
-        let (mut screen, mut viewport) = setup();
-        feed("éøλ".as_bytes(), &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("éøλ".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "é");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "ø");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "λ");
-        assert_eq!(screen.cursor.col, 3);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "é");
+        assert_eq!(row.cells[1].as_str(), "ø");
+        assert_eq!(row.cells[2].as_str(), "λ");
+        assert_eq!(term.cursor_col(), 3);
     }
 
     // -- wide (2-column) glyph handling ------------------------------------
 
     #[test]
     fn put_char_wide_glyph_occupies_two_cells_and_advances_cursor() {
-        let (mut screen, mut viewport) = setup();
-        feed("好".as_bytes(), &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("好".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "好");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), ""); // continuation
-        assert_eq!(screen.cursor.col, 2);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "好");
+        assert_eq!(row.cells[1].as_str(), ""); // continuation
+        assert_eq!(term.cursor_col(), 2);
     }
 
     #[test]
     fn put_char_wide_glyph_soft_wraps_when_it_would_overhang() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Fill 9 of 10 columns with narrow chars so only 1 column is free.
-        feed(b"abcdefghi", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.col, 9);
+        term.process(b"abcdefghi");
+        assert_eq!(term.cursor_col(), 9);
 
-        feed("好".as_bytes(), &mut screen, &mut viewport);
+        term.process("好".as_bytes());
 
         // The wide glyph didn't fit at col 9, so we soft-wrap and place it
         // on the next row.
-        assert_eq!(screen.cursor.row, 1);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "好");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "");
-        assert_eq!(screen.cursor.col, 2);
-        assert!(screen.grid.rows[r - 1].wrapped);
+        assert_eq!(term.cursor_row(), 1);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "好");
+        assert_eq!(row.cells[1].as_str(), "");
+        assert_eq!(term.cursor_col(), 2);
+        assert!(term.visible_row(0).wrapped);
     }
 
     #[test]
     fn put_char_narrow_overwriting_wide_anchor_blanks_continuation() {
-        let (mut screen, mut viewport) = setup();
-        feed("好b".as_bytes(), &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("好b".as_bytes());
         // Move cursor back to col 0 and stomp on the anchor with a narrow char.
-        feed(b"\x1b[1;1H", &mut screen, &mut viewport);
-        feed(b"x", &mut screen, &mut viewport);
+        term.process(b"\x1b[1;1H");
+        term.process(b"x");
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "x");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "x");
         // The continuation at col 1 is now orphaned - must be blanked.
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), " ");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "b");
+        assert_eq!(row.cells[1].as_str(), " ");
+        assert_eq!(row.cells[2].as_str(), "b");
     }
 
     #[test]
     fn put_char_narrow_overwriting_wide_continuation_blanks_anchor() {
-        let (mut screen, mut viewport) = setup();
-        feed("好b".as_bytes(), &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("好b".as_bytes());
         // Park cursor on the continuation (col 1) and write a narrow char.
-        feed(b"\x1b[1;2H", &mut screen, &mut viewport);
-        feed(b"x", &mut screen, &mut viewport);
+        term.process(b"\x1b[1;2H");
+        term.process(b"x");
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
+        let row = term.visible_row(term.cursor_row());
         // The anchor at col 0 is now orphaned - must be blanked.
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), " ");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "x");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "b");
+        assert_eq!(row.cells[0].as_str(), " ");
+        assert_eq!(row.cells[1].as_str(), "x");
+        assert_eq!(row.cells[2].as_str(), "b");
     }
 
     #[test]
     fn put_char_wide_overwriting_wide_blanks_both_neighbours() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // [好, "", 世, "", a]
-        feed("好世a".as_bytes(), &mut screen, &mut viewport);
+        term.process("好世a".as_bytes());
         // Park on col 1 (好's continuation) and write a new wide glyph that
         // straddles the old layout.
-        feed(b"\x1b[1;2H", &mut screen, &mut viewport);
-        feed("界".as_bytes(), &mut screen, &mut viewport);
+        term.process(b"\x1b[1;2H");
+        term.process("界".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
+        let row = term.visible_row(term.cursor_row());
         // 好's anchor (col 0) is orphaned - blanked.
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), " ");
+        assert_eq!(row.cells[0].as_str(), " ");
         // New wide glyph at cols 1-2.
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "界");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "");
+        assert_eq!(row.cells[1].as_str(), "界");
+        assert_eq!(row.cells[2].as_str(), "");
         // 世's orphaned continuation (at col 3) is blanked.
-        assert_eq!(screen.grid.rows[r].cells[3].as_str(), " ");
-        assert_eq!(screen.grid.rows[r].cells[4].as_str(), "a");
+        assert_eq!(row.cells[3].as_str(), " ");
+        assert_eq!(row.cells[4].as_str(), "a");
     }
 
     #[test]
     fn put_char_zwj_emoji_merges_into_previous_wide_cell() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // 👩‍💻 = 👩 ZWJ 💻. Once the ZWJ has folded into the previous cell,
         // the following emoji should also extend that same grapheme cluster
         // instead of starting a fresh wide glyph cell of its own.
-        feed("👩\u{200D}💻".as_bytes(), &mut screen, &mut viewport);
+        term.process("👩\u{200D}💻".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "👩\u{200D}💻");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), " ");
-        assert_eq!(screen.cursor.col, 2);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "👩\u{200D}💻");
+        assert_eq!(row.cells[1].as_str(), "");
+        assert_eq!(row.cells[2].as_str(), " ");
+        assert_eq!(term.cursor_col(), 2);
     }
 
     #[test]
     fn put_char_zwj_text_default_emoji_merges_into_previous_wide_cell() {
-        let (mut screen, mut viewport) = setup();
-        feed("👩\u{200D}♀\u{FE0F}".as_bytes(), &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("👩\u{200D}♀\u{FE0F}".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "👩\u{200D}♀\u{FE0F}");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "");
-        assert_eq!(screen.cursor.col, 2);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "👩\u{200D}♀\u{FE0F}");
+        assert_eq!(row.cells[1].as_str(), "");
+        assert_eq!(term.cursor_col(), 2);
     }
 
     #[test]
     fn put_char_emoji_modifier_merges_into_previous_wide_cell() {
-        let (mut screen, mut viewport) = setup();
-        feed("👍🏽".as_bytes(), &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("👍🏽".as_bytes());
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "👍🏽");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "");
-        assert_eq!(screen.cursor.col, 2);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "👍🏽");
+        assert_eq!(row.cells[1].as_str(), "");
+        assert_eq!(term.cursor_col(), 2);
     }
 
     #[test]
     fn put_char_write_after_zwj_emoji_preserves_full_cluster() {
-        let (mut screen, mut viewport) = setup();
-        feed("👩\u{200D}💻".as_bytes(), &mut screen, &mut viewport);
-        feed(b"X", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process("👩\u{200D}💻".as_bytes());
+        term.process(b"X");
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "👩\u{200D}💻");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "X");
-        assert_eq!(screen.cursor.col, 3);
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "👩\u{200D}💻");
+        assert_eq!(row.cells[1].as_str(), "");
+        assert_eq!(row.cells[2].as_str(), "X");
+        assert_eq!(term.cursor_col(), 3);
     }
 }

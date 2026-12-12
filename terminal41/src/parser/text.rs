@@ -243,12 +243,10 @@ mod tests {
 
     #[test]
     fn lnm_enabled_lf_implies_cr() {
-        let (mut screen, mut viewport) = setup();
-        set_cursor_col(&mut screen, 5);
-        // Enable LNM and issue LF in one feed call so the modes object
-        // persists across both sequences.
-        feed(b"\x1b[20h\n", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 1);
-        assert_eq!(screen.cursor.col, 0); // CR implied
+        let mut term = setup_term();
+        term.process(b"\x1b[1;6H\x1b[20h");
+        assert_eq!(term.cursor(), (0, 5));
+        term.process(b"\n");
+        assert_eq!(term.cursor(), (1, 0));
     }
 }

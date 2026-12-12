@@ -7,22 +7,8 @@ use terminal41::LineAttr;
 use terminal41::test_support::TestTerm as VtTerm;
 
 // ---------------------------------------------------------------------------
-// 1. Cursor movement
+// 1. Erase with pending wrap
 // ---------------------------------------------------------------------------
-
-#[test]
-fn pending_wrap_cancelled_by_cursor_movement() {
-    let mut t = VtTerm::new_80x24();
-    // Fill row 0 to put cursor in pending wrap (col == 80)
-    t.process(b"\x1b[H");
-    for _ in 0..80 {
-        t.process(b"X");
-    }
-    assert_eq!(t.cursor_col(), 80);
-    // CUB should cancel pending wrap then move back
-    t.process(b"\x1b[D");
-    assert_eq!(t.cursor_col(), 78);
-}
 
 #[test]
 fn pending_wrap_cancelled_by_erase() {
@@ -515,23 +501,17 @@ fn ri_moves_up_preserving_column() {
 }
 
 // ---------------------------------------------------------------------------
-// 17. VT/FF treated as LF
+// 17. LF, VT and FF
 // ---------------------------------------------------------------------------
 
 #[test]
-fn vt_moves_down_like_lf() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[1;1H");
-    t.process(b"\x0b"); // VT
-    assert_eq!(t.cursor_row(), 1);
-}
-
-#[test]
-fn ff_moves_down_like_lf() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[1;1H");
-    t.process(b"\x0c"); // FF
-    assert_eq!(t.cursor_row(), 1);
+fn lf_vt_and_ff_move_down_without_changing_column() {
+    for (name, control) in [("LF", b"\n"), ("VT", b"\x0b"), ("FF", b"\x0c")] {
+        let mut t = VtTerm::new_80x24();
+        t.process(b"\x1b[1;10H");
+        t.process(control);
+        assert_eq!(t.cursor(), (1, 9), "{name}");
+    }
 }
 
 // ---------------------------------------------------------------------------

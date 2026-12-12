@@ -527,13 +527,6 @@ mod tests {
     use super::*;
     use crate::parser::test_support::*;
 
-    fn set_cursor_col(
-        screen: &mut Screen,
-        col: u32,
-    ) {
-        screen.cursor.col = col;
-    }
-
     #[test]
     fn esc_parse_maps_hard_reset_semantically() {
         let modes = TerminalModes::new();
@@ -596,22 +589,22 @@ mod tests {
 
     #[test]
     fn esc_m_at_scroll_top_scrolls_down() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"top\nmid\nbot", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"top\nmid\nbot");
         // Cursor is at scroll_top (row 0) after moving back there.
-        feed(b"\x1b[H", &mut screen, &mut viewport);
-        feed(b"\x1bM", &mut screen, &mut viewport);
+        term.process(b"\x1b[H");
+        term.process(b"\x1bM");
         // After scroll-down, the old top row shifts down one and row 0 blanks.
-        assert_eq!(row_text(&screen, &viewport, 0).trim(), "");
-        assert_eq!(row_text(&screen, &viewport, 1).trim_end(), "top");
+        assert_eq!(term.row_text(0).trim(), "");
+        assert_eq!(term.row_text(1).trim_end(), "top");
     }
 
     #[test]
     fn esc_m_above_scroll_top_moves_cursor_up() {
-        let (mut screen, mut viewport) = setup();
-        screen.cursor.row = 2;
-        feed(b"\x1bM", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 1);
+        let mut term = setup_term();
+        term.active.cursor.row = 2;
+        term.process(b"\x1bM");
+        assert_eq!(term.cursor_row(), 1);
     }
 
     #[test]
@@ -619,306 +612,303 @@ mod tests {
         // scroll_top defaults to 0, so row 0 triggers scroll_down_in_region
         // above. Force a non-zero scroll_top to exercise the cursor.row > 0
         // branch at exactly row 0 of the viewport.
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b[2;4r", &mut screen, &mut viewport); // scroll_top = 1
-        screen.cursor.row = 0;
-        feed(b"\x1bM", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 0);
+        let mut term = setup_term();
+        term.process(b"\x1b[2;4r"); // scroll_top = 1
+        term.active.cursor.row = 0;
+        term.process(b"\x1bM");
+        assert_eq!(term.cursor_row(), 0);
     }
 
     #[test]
     fn esc_scs_designator_is_ignored() {
-        let (mut screen, mut viewport) = setup();
-        screen.cursor.row = 2;
-        set_cursor_col(&mut screen, 3);
+        let mut term = setup_term();
+        term.active.cursor.row = 2;
+        term.active.cursor.col = 3;
         // ESC ( B designates US-ASCII as G0. Parser should no-op without
         // dropping state or panicking on the `B` byte (which would otherwise
         // land in the unknown-byte arm).
-        feed(b"\x1b(B", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 2);
-        assert_eq!(screen.cursor.col, 3);
+        term.process(b"\x1b(B");
+        assert_eq!(term.cursor_row(), 2);
+        assert_eq!(term.cursor_col(), 3);
     }
 
     #[test]
     fn esc_keypad_modes_set_app_keypad() {
-        let (mut screen, mut viewport) = setup();
-        assert!(!screen.app_keypad);
-        feed(b"\x1b=", &mut screen, &mut viewport);
-        assert!(screen.app_keypad);
-        feed(b"\x1b>", &mut screen, &mut viewport);
-        assert!(!screen.app_keypad);
+        let mut term = setup_term();
+        assert!(!term.active.app_keypad);
+        term.process(b"\x1b=");
+        assert!(term.active.app_keypad);
+        term.process(b"\x1b>");
+        assert!(!term.active.app_keypad);
         // Cursor must not be affected.
-        assert_eq!(screen.cursor.row, 0);
-        assert_eq!(screen.cursor.col, 0);
+        assert_eq!(term.cursor_row(), 0);
+        assert_eq!(term.cursor_col(), 0);
     }
 
     #[test]
     fn reverse_index_clamps_to_the_destination_line_width() {
         for line_size in *b"346" {
             for reverse_index in [b"\x1bM".as_slice(), b"\x1b G\x8d", b"\x1b[?2l\x1bI"] {
-                let (mut screen, mut viewport) = setup();
+                let mut term = setup_term();
                 let mut input = b"\x1b[2;3r\x1b[2;1H\x1b#".to_vec();
                 input.push(line_size);
                 input.extend_from_slice(b"\x1b[3;9H");
                 input.extend_from_slice(reverse_index);
-                feed(&input, &mut screen, &mut viewport);
-                assert_eq!((screen.cursor.row, screen.cursor.col), (1, 4));
+                term.process(&input);
+                assert_eq!(term.cursor(), (1, 4));
             }
         }
     }
 
     #[test]
     fn reverse_index_scrolls_double_width_lines_only_inside_the_region() {
-        let (mut screen, mut viewport) = setup();
-        feed(
-            b"A\r\n\x1b#6B\r\nC\r\nD\x1b[2;3r\x1b[2;5H\x1bM",
-            &mut screen,
-            &mut viewport,
+        let mut term = setup_term();
+        term.process(b"A\r\n\x1b#6B\r\nC\r\nD\x1b[2;3r\x1b[2;5H\x1bM");
+        assert_eq!(term.cursor(), (1, 4));
+        assert_eq!(term.row_text(0).trim_end(), "A");
+        assert!(term.row_text(1).trim_end().is_empty());
+        assert_eq!(term.row_text(2).trim_end(), "B");
+        assert_eq!(term.row_text(3).trim_end(), "D");
+        assert_eq!(row_display_cols(&term.active, &term.viewport, 1), TEST_COLS);
+        assert_eq!(
+            row_display_cols(&term.active, &term.viewport, 2),
+            TEST_COLS / 2
         );
-        assert_eq!((screen.cursor.row, screen.cursor.col), (1, 4));
-        assert_eq!(row_text(&screen, &viewport, 0).trim_end(), "A");
-        assert!(row_text(&screen, &viewport, 1).trim_end().is_empty());
-        assert_eq!(row_text(&screen, &viewport, 2).trim_end(), "B");
-        assert_eq!(row_text(&screen, &viewport, 3).trim_end(), "D");
-        assert_eq!(row_display_cols(&screen, &viewport, 1), TEST_COLS);
-        assert_eq!(row_display_cols(&screen, &viewport, 2), TEST_COLS / 2);
     }
 
     #[test]
     fn reverse_index_cancels_pending_wrap_on_normal_width_lines() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b[2;1H0123456789", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.col, TEST_COLS);
-        feed(b"\x1bM", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (0, TEST_COLS - 1));
-        feed(b"X", &mut screen, &mut viewport);
-        assert_eq!(row_text(&screen, &viewport, 0), "         X");
-        assert_eq!(row_text(&screen, &viewport, 1), "0123456789");
+        let mut term = setup_term();
+        term.process(b"\x1b[2;1H0123456789");
+        assert_eq!(term.cursor_col(), TEST_COLS);
+        term.process(b"\x1bM");
+        assert_eq!(term.cursor(), (0, TEST_COLS - 1));
+        term.process(b"X");
+        assert_eq!(term.row_text(0), "         X");
+        assert_eq!(term.row_text(1), "0123456789");
     }
 
     // -- DEC Special Graphics (SCS) ------------------------------------------
 
     #[test]
     fn scs_g0_drawing_translates_box_chars() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // ESC ( 0 designates DEC drawing into G0, then print box-drawing bytes.
         // 0x6C = ┌, 0x71 = ─, 0x6B = ┐
-        feed(b"\x1b(0\x6c\x71\x6b", &mut screen, &mut viewport);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{250C}"); // ┌
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "\u{2500}"); // ─
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "\u{2510}"); // ┐
+        term.process(b"\x1b(0\x6c\x71\x6b");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{250C}"); // ┌
+        assert_eq!(row.cells[1].as_str(), "\u{2500}"); // ─
+        assert_eq!(row.cells[2].as_str(), "\u{2510}"); // ┐
     }
 
     #[test]
     fn scs_g0_ascii_restores_normal() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Enable drawing, write a box char, then switch back to ASCII.
-        feed(b"\x1b(0\x6c\x1b(B\x6c", &mut screen, &mut viewport);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{250C}"); // ┌
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "l"); // plain ASCII
+        term.process(b"\x1b(0\x6c\x1b(B\x6c");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{250C}"); // ┌
+        assert_eq!(row.cells[1].as_str(), "l"); // plain ASCII
     }
 
     #[test]
     fn scs_drawing_does_not_translate_below_0x60() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // In drawing mode, bytes below 0x60 should pass through as ASCII.
-        feed(b"\x1b(0ABC", &mut screen, &mut viewport);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "A");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "B");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "C");
+        term.process(b"\x1b(0ABC");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "A");
+        assert_eq!(row.cells[1].as_str(), "B");
+        assert_eq!(row.cells[2].as_str(), "C");
     }
 
     #[test]
     fn scs_so_si_switch_between_g0_g1() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // G0 = ASCII (default), G1 = drawing.
         // SO (0x0E) invokes G1, SI (0x0F) invokes G0.
-        feed(b"\x1b)0", &mut screen, &mut viewport); // G1 = drawing
-        feed(b"\x0E", &mut screen, &mut viewport); // SO → GL = G1
-        feed(b"\x6c", &mut screen, &mut viewport); // should translate
-        feed(b"\x0F", &mut screen, &mut viewport); // SI → GL = G0
-        feed(b"\x6c", &mut screen, &mut viewport); // should be plain ASCII
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{250C}"); // ┌
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "l"); // plain
+        term.process(b"\x1b)0"); // G1 = drawing
+        term.process(b"\x0E"); // SO → GL = G1
+        term.process(b"\x6c"); // should translate
+        term.process(b"\x0F"); // SI → GL = G0
+        term.process(b"\x6c"); // should be plain ASCII
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{250C}"); // ┌
+        assert_eq!(row.cells[1].as_str(), "l"); // plain
     }
 
     #[test]
     fn scs_decstr_resets_charset_state() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b(0", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"\x1b(0");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
         // DECSTR should reset charset state.
-        feed(b"\x1b[!p", &mut screen, &mut viewport);
+        term.process(b"\x1b[!p");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G1),
+            term.active.charset.designated(GraphicSetSlot::G1),
             CharacterSet::Ascii
         );
-        assert_eq!(screen.charset.gl_slot(), GraphicSetSlot::G0);
+        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G0);
     }
 
     #[test]
     fn scs_ris_resets_charset_state() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b(0\x1b)0\x0E", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"\x1b(0\x1b)0\x0E");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G1),
+            term.active.charset.designated(GraphicSetSlot::G1),
             CharacterSet::DecSpecialGraphics
         );
-        assert_eq!(screen.charset.gl_slot(), GraphicSetSlot::G1);
+        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G1);
         // RIS should reset everything.
-        feed(b"\x1bc", &mut screen, &mut viewport);
+        term.process(b"\x1bc");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G1),
+            term.active.charset.designated(GraphicSetSlot::G1),
             CharacterSet::Ascii
         );
-        assert_eq!(screen.charset.gl_slot(), GraphicSetSlot::G0);
+        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G0);
     }
 
     #[test]
     fn scs_save_restore_cursor_preserves_charset() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Enable drawing in G0, save cursor.
-        feed(b"\x1b(0\x1b7", &mut screen, &mut viewport);
+        term.process(b"\x1b(0\x1b7");
         // Switch back to ASCII.
-        feed(b"\x1b(B", &mut screen, &mut viewport);
+        term.process(b"\x1b(B");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
         // Restore cursor - should bring back DEC drawing.
-        feed(b"\x1b8", &mut screen, &mut viewport);
+        term.process(b"\x1b8");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
     }
 
     #[test]
     fn scs_technical_charset_translates_math_symbols() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b)>", &mut screen, &mut viewport); // G1 = DEC Technical
-        feed(b"\x0Eabc", &mut screen, &mut viewport); // SO -> GL = G1
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{03B1}");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "\u{03B2}");
-        assert_eq!(screen.grid.rows[r].cells[2].as_str(), "\u{03C7}");
+        let mut term = setup_term();
+        term.process(b"\x1b)>"); // G1 = DEC Technical
+        term.process(b"\x0Eabc"); // SO -> GL = G1
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{03B1}");
+        assert_eq!(row.cells[1].as_str(), "\u{03B2}");
+        assert_eq!(row.cells[2].as_str(), "\u{03C7}");
     }
 
     #[test]
     fn scs_ls2_maps_g2_into_gl() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b.A", &mut screen, &mut viewport); // G2 = ISO Latin-1 supplemental
-        feed(b"\x1bn!!", &mut screen, &mut viewport); // LS2 -> GL = G2
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00A1}");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "\u{00A1}");
-        assert_eq!(screen.charset.gl_slot(), GraphicSetSlot::G2);
+        let mut term = setup_term();
+        term.process(b"\x1b.A"); // G2 = ISO Latin-1 supplemental
+        term.process(b"\x1bn!!"); // LS2 -> GL = G2
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{00A1}");
+        assert_eq!(row.cells[1].as_str(), "\u{00A1}");
+        assert_eq!(term.active.charset.gl_slot(), GraphicSetSlot::G2);
     }
 
     #[test]
     fn scs_single_shift_uses_g2_for_one_character() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b.A\x1bN!!", &mut screen, &mut viewport); // G2 = ISO Latin-1 supplemental
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00A1}");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "!");
+        let mut term = setup_term();
+        term.process(b"\x1b.A\x1bN!!"); // G2 = ISO Latin-1 supplemental
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{00A1}");
+        assert_eq!(row.cells[1].as_str(), "!");
     }
 
     #[test]
     fn scs_ls1r_leaves_utf8_text_unchanged() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b)>\x1b~", &mut screen, &mut viewport); // G1 = DEC Technical, GR = G1
-        feed("á".as_bytes(), &mut screen, &mut viewport);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00E1}");
-        assert_eq!(screen.charset.gr_slot(), GraphicSetSlot::G1);
+        let mut term = setup_term();
+        term.process(b"\x1b)>\x1b~"); // G1 = DEC Technical, GR = G1
+        term.process("á".as_bytes());
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{00E1}");
+        assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G1);
     }
 
     #[test]
     fn scs_ls2r_maps_g2_into_gr_for_raw_text() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b.%5\x1b}", &mut screen, &mut viewport); // G2 = DEC Supplemental, GR = G2
-        feed(b"\x1b%@\xa8", &mut screen, &mut viewport); // 0xA8 -> DEC MCS currency sign
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00A4}");
-        assert_eq!(screen.charset.gr_slot(), GraphicSetSlot::G2);
+        let mut term = setup_term();
+        term.process(b"\x1b.%5\x1b}"); // G2 = DEC Supplemental, GR = G2
+        term.process(b"\x1b%@\xa8"); // 0xA8 -> DEC MCS currency sign
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{00A4}");
+        assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G2);
     }
 
     #[test]
     fn docs_8bit_mode_routes_raw_high_bytes_through_gr() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b%@\x1b)>\x1b~\xe1A", &mut screen, &mut viewport); // raw 0xE1 -> 0x61 in GR
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{03B1}");
-        assert_eq!(screen.grid.rows[r].cells[1].as_str(), "A");
+        let mut term = setup_term();
+        term.process(b"\x1b%@\x1b)>\x1b~\xe1A"); // raw 0xE1 -> 0x61 in GR
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{03B1}");
+        assert_eq!(row.cells[1].as_str(), "A");
     }
 
     #[test]
     fn scs_gr_translation_leaves_split_utf8_codepoint_unchanged() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
 
         // Two chunks so the UTF-8 codepoint is split across a PTY read
         // boundary, which is what this is actually testing.
-        feed_chunks(
-            &[b"\x1b)>\x1b~\xc3".as_slice(), b"\xa1".as_slice()],
-            &mut screen,
-            &mut viewport,
-        );
+        term.process(b"\x1b)>\x1b~\xc3");
+        term.process(b"\xa1");
 
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00E1}");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{00E1}");
     }
 
     #[test]
     fn scs_decnrcm_gates_nrc_translation() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b(A#", &mut screen, &mut viewport);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "#");
+        let mut term = setup_term();
+        term.process(b"\x1b(A#");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "#");
 
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b[?42h\x1b(A#", &mut screen, &mut viewport);
-        let r = screen.grid.active_row_index(&screen.cursor, &viewport);
-        assert_eq!(screen.grid.rows[r].cells[0].as_str(), "\u{00A3}");
+        let mut term = setup_term();
+        term.process(b"\x1b[?42h\x1b(A#");
+        let row = term.visible_row(term.cursor_row());
+        assert_eq!(row.cells[0].as_str(), "\u{00A3}");
     }
 
     #[test]
     fn decrqupss_reports_default_upss() {
-        let (mut screen, mut viewport) = setup();
-        let out = feed_with_output(b"\x1b[&u", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"\x1b[&u");
+        let out = term.take_pending_output();
         assert_eq!(out, b"\x1bP0!u%5\x1b\\");
     }
 
     #[test]
     fn scs_full_box_top_bottom() {
         // Simulate a typical box-drawing sequence: ┌──┐ on top, └──┘ on bottom.
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b(0", &mut screen, &mut viewport);
-        feed(b"\x6c\x71\x71\x6b", &mut screen, &mut viewport); // ┌──┐
-        feed(b"\r\n", &mut screen, &mut viewport);
-        feed(b"\x6d\x71\x71\x6a", &mut screen, &mut viewport); // └──┘
-        let top = row_text(&screen, &viewport, 0);
+        let mut term = setup_term();
+        term.process(b"\x1b(0");
+        term.process(b"\x6c\x71\x71\x6b"); // ┌──┐
+        term.process(b"\r\n");
+        term.process(b"\x6d\x71\x71\x6a"); // └──┘
+        let top = term.row_text(0);
         assert!(top.starts_with("\u{250C}\u{2500}\u{2500}\u{2510}"));
-        let bot = row_text(&screen, &viewport, 1);
+        let bot = term.row_text(1);
         assert!(bot.starts_with("\u{2514}\u{2500}\u{2500}\u{2518}"));
     }
 
@@ -926,12 +916,12 @@ mod tests {
 
     #[test]
     fn decaln_fills_screen_with_e() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"hello", &mut screen, &mut viewport);
-        feed(b"\x1b#8", &mut screen, &mut viewport);
-        let text = row_text(&screen, &viewport, 0);
+        let mut term = setup_term();
+        term.process(b"hello");
+        term.process(b"\x1b#8");
+        let text = term.row_text(0);
         assert!(text.chars().all(|c| c == 'E'));
-        let text2 = row_text(&screen, &viewport, TEST_ROWS - 1);
+        let text2 = term.row_text(TEST_ROWS - 1);
         assert!(text2.chars().all(|c| c == 'E'));
     }
 
@@ -939,131 +929,131 @@ mod tests {
 
     #[test]
     fn ind_moves_cursor_down() {
-        let (mut screen, mut viewport) = setup();
-        set_cursor_col(&mut screen, 5);
-        feed(b"\x1bD", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 1);
-        assert_eq!(screen.cursor.col, 5); // col preserved
+        let mut term = setup_term();
+        term.active.cursor.col = 5;
+        term.process(b"\x1bD");
+        assert_eq!(term.cursor_row(), 1);
+        assert_eq!(term.cursor_col(), 5); // col preserved
     }
 
     #[test]
     fn ind_at_scroll_bottom_scrolls_up() {
-        let (mut screen, mut viewport) = setup();
-        screen.cursor.row = screen.scroll_bottom;
-        let rows_before = screen.grid.rows.len();
-        feed(b"\x1bD", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, screen.scroll_bottom);
-        assert!(screen.grid.rows.len() > rows_before);
+        let mut term = setup_term();
+        term.active.cursor.row = term.active.scroll_bottom;
+        let rows_before = term.active.grid.rows.len();
+        term.process(b"\x1bD");
+        assert_eq!(term.cursor_row(), term.active.scroll_bottom);
+        assert!(term.active.grid.rows.len() > rows_before);
     }
 
     #[test]
     fn nel_moves_to_col_0_of_next_line() {
-        let (mut screen, mut viewport) = setup();
-        set_cursor_col(&mut screen, 5);
-        feed(b"\x1bE", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 1);
-        assert_eq!(screen.cursor.col, 0);
+        let mut term = setup_term();
+        term.active.cursor.col = 5;
+        term.process(b"\x1bE");
+        assert_eq!(term.cursor_row(), 1);
+        assert_eq!(term.cursor_col(), 0);
     }
 
     /// Enter VT52 then exit via `ESC <`; DECRQM should see ANSI mode restored.
     #[test]
     fn vt52_enter_and_exit_via_esc_lt() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // `CSI ? 2 l` -> VT52; `ESC <` -> back to ANSI; DECRQM -> set.
-        let out = feed_with_output(b"\x1b[?2l\x1b<\x1b[?2$p", &mut screen, &mut viewport);
+        term.process(b"\x1b[?2l\x1b<\x1b[?2$p");
+        let out = term.take_pending_output();
         assert_eq!(out, b"\x1b[?2;1$y");
     }
 
     /// VT52 ESC A/B/C/D cursor movement.
     #[test]
     fn vt52_cursor_up() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // CUP to row 2, col 3 (1-based: 3;4), then VT52 ESC A.
-        feed(b"\x1b[3;4H\x1b[?2l\x1bA", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (1, 3));
+        term.process(b"\x1b[3;4H\x1b[?2l\x1bA");
+        assert_eq!(term.cursor(), (1, 3));
     }
 
     #[test]
     fn vt52_cursor_down() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // CUP to row 1, col 0, then VT52 ESC B.
-        feed(b"\x1b[2;1H\x1b[?2l\x1bB", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (2, 0));
+        term.process(b"\x1b[2;1H\x1b[?2l\x1bB");
+        assert_eq!(term.cursor(), (2, 0));
     }
 
     #[test]
     fn vt52_cursor_right() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b[1;3H\x1b[?2l\x1bC", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (0, 3));
+        let mut term = setup_term();
+        term.process(b"\x1b[1;3H\x1b[?2l\x1bC");
+        assert_eq!(term.cursor(), (0, 3));
     }
 
     #[test]
     fn vt52_cursor_left() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b[1;5H\x1b[?2l\x1bD", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (0, 3));
+        let mut term = setup_term();
+        term.process(b"\x1b[1;5H\x1b[?2l\x1bD");
+        assert_eq!(term.cursor(), (0, 3));
     }
 
     /// VT52 cursor up at row 0 does not underflow.
     #[test]
     fn vt52_cursor_up_clamps_at_top() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Already at row 0 (home). VT52 mode, ESC A.
-        feed(b"\x1b[?2l\x1bA", &mut screen, &mut viewport);
-        assert_eq!(screen.cursor.row, 0);
+        term.process(b"\x1b[?2l\x1bA");
+        assert_eq!(term.cursor_row(), 0);
     }
 
     /// VT52 ESC H homes the cursor.
     #[test]
     fn vt52_cursor_home() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // CUP to row 3, col 6 (1-based), then VT52 ESC H.
-        feed(b"\x1b[3;6H\x1b[?2l\x1bH", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (0, 0));
+        term.process(b"\x1b[3;6H\x1b[?2l\x1bH");
+        assert_eq!(term.cursor(), (0, 0));
     }
 
     #[test]
     fn vt52_direct_cursor_address_split_then_text() {
-        let (mut screen, mut viewport) = setup();
-        // Row 2 ('"'=0x22) and col 4 ('$'=0x24) arrive in separate reads.
-        feed_chunks(&[b"\x1b[?2l\x1bY\"", b"$A"], &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (2, 5));
-        assert_eq!(row_text(&screen, &viewport, 2).trim_end(), "    A");
+        let mut term = setup_term();
+        term.process(b"\x1b[?2l");
+        // Split ESC from its command byte and the row byte from the column.
+        term.process(b"\x1b");
+        term.process(b"Y\"");
+        term.process(b"$A");
+        assert_eq!(term.cursor(), (2, 5));
+        assert_eq!(term.row_text(2).trim_end(), "    A");
     }
 
     /// VT52 ESC Y where both position bytes arrive in the same PrintAscii run.
     #[test]
     fn vt52_direct_cursor_address_batched() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Row 1 ('!'=0x21), col 3 ('#'=0x23).
-        feed(b"\x1b[?2l\x1bY!#", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (1, 3));
+        term.process(b"\x1b[?2l\x1bY!#");
+        assert_eq!(term.cursor(), (1, 3));
     }
 
     /// Text after ESC Y position bytes is printed normally.
     #[test]
     fn vt52_direct_cursor_address_then_text() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Row 0, col 0 (both 0x20 = space), then 'A'.
-        feed(b"\x1b[?2l\x1bY  A", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (0, 1));
-        assert_eq!(&row_text(&screen, &viewport, 0)[..1], "A");
+        term.process(b"\x1b[?2l\x1bY  A");
+        assert_eq!(term.cursor(), (0, 1));
+        assert_eq!(&term.row_text(0)[..1], "A");
     }
 
     /// VT52 ESC J erases from cursor to end of screen (same as ED 0).
     #[test]
     fn vt52_erase_to_end_of_screen() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Fill row 0 with 'a', row 1 with 'b', then enter VT52 at row 0
         // col 5 (via CUP before VT52 entry) and erase.
-        feed(
-            b"aaaaaaaaaa\r\nbbbbbbbbbb\x1b[1;6H\x1b[?2l\x1bJ",
-            &mut screen,
-            &mut viewport,
-        );
-        let r0 = row_text(&screen, &viewport, 0);
-        let r1 = row_text(&screen, &viewport, 1);
+        term.process(b"aaaaaaaaaa\r\nbbbbbbbbbb\x1b[1;6H\x1b[?2l\x1bJ");
+        let r0 = term.row_text(0);
+        let r1 = term.row_text(1);
         assert_eq!(&r0[..5], "aaaaa", "text before cursor preserved");
         assert_eq!(r0[5..].trim(), "", "text from cursor erased");
         assert_eq!(r1.trim(), "", "row 1 cleared");
@@ -1072,36 +1062,32 @@ mod tests {
     /// VT52 ESC K erases from cursor to end of line (same as EL 0).
     #[test]
     fn vt52_erase_to_end_of_line() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Fill row 0, position at col 3, enter VT52, erase to EOL.
-        feed(
-            b"aaaaaaaaaa\x1b[1;4H\x1b[?2l\x1bK",
-            &mut screen,
-            &mut viewport,
-        );
-        let r0 = row_text(&screen, &viewport, 0);
+        term.process(b"aaaaaaaaaa\x1b[1;4H\x1b[?2l\x1bK");
+        let r0 = term.row_text(0);
         assert_eq!(&r0[..3], "aaa");
         assert_eq!(r0[3..].trim(), "");
     }
 
-    /// VT52 ESC F/G toggle DEC Special Graphics on G0 within one parse pass.
+    /// VT52 ESC F/G toggle DEC Special Graphics on G0.
     #[test]
     fn vt52_graphics_mode_on() {
-        let (mut screen, mut viewport) = setup();
-        feed(b"\x1b[?2l\x1bF", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"\x1b[?2l\x1bF");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
     }
 
     #[test]
     fn vt52_graphics_mode_off() {
-        let (mut screen, mut viewport) = setup();
-        // Enable then disable in the same parse pass.
-        feed(b"\x1b[?2l\x1bF\x1bG", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"\x1b[?2l\x1bF");
+        term.process(b"\x1bG");
         assert_eq!(
-            screen.charset.designated(GraphicSetSlot::G0),
+            term.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::Ascii
         );
     }
@@ -1109,33 +1095,30 @@ mod tests {
     /// VT52 ESC Z identify returns ESC / Z.
     #[test]
     fn vt52_identify() {
-        let (mut screen, mut viewport) = setup();
-        let out = feed_with_output(b"\x1b[?2l\x1bZ", &mut screen, &mut viewport);
+        let mut term = setup_term();
+        term.process(b"\x1b[?2l\x1bZ");
+        let out = term.take_pending_output();
         assert_eq!(out, b"\x1b/Z");
     }
 
     /// CSI sequences are silently dropped in VT52 mode.
     #[test]
     fn vt52_csi_suppressed() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Position cursor at col 5 (1-based col 6), enter VT52, send CSI CUB.
-        feed(b"\x1b[1;6H\x1b[?2l\x1b[3D", &mut screen, &mut viewport);
+        term.process(b"\x1b[1;6H\x1b[?2l\x1b[3D");
         // CSI cursor-back should have been dropped.
-        assert_eq!(screen.cursor.col, 5, "cursor should not move in VT52 mode");
+        assert_eq!(term.cursor_col(), 5, "cursor should not move in VT52 mode");
     }
 
     /// VT52 reverse index (ESC I) scrolls down at the top of the scroll region.
     #[test]
     fn vt52_reverse_index_scrolls() {
-        let (mut screen, mut viewport) = setup();
+        let mut term = setup_term();
         // Fill row 0 with text, CUP to row 0, enter VT52, reverse index.
-        feed(
-            b"line0\r\nline1\r\nline2\x1b[1;1H\x1b[?2l\x1bI",
-            &mut screen,
-            &mut viewport,
-        );
+        term.process(b"line0\r\nline1\r\nline2\x1b[1;1H\x1b[?2l\x1bI");
         // Row 0 should now be blank (scrolled down).
-        let r0 = row_text(&screen, &viewport, 0);
+        let r0 = term.row_text(0);
         assert_eq!(r0.trim(), "");
     }
 }
