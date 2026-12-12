@@ -252,7 +252,7 @@ pub(crate) fn kitty_placement_is_current(
         PlacedImageData::Kitty { generation, .. } => image
             .kitty_image_id
             .is_some_and(|id| store.image_generation(id) == generation),
-        PlacedImageData::Inline(_) => true,
+        PlacedImageData::Inline(_) | PlacedImageData::Iterm { .. } => true,
     }
 }
 
@@ -426,6 +426,8 @@ impl PlacedImage {
                 .clipped_rows
                 .saturating_add(u32::try_from(rows).unwrap_or(u32::MAX));
             geometry.cell_height
+        } else if let PlacedImageData::Iterm { cell_height, .. } = self.image {
+            cell_height
         } else if let Some(cell_height) = self.sixel_cell_height {
             cell_height
         } else {
@@ -439,6 +441,8 @@ impl PlacedImage {
         self.display_height = self.display_height.saturating_sub(clipped);
         if let Some(geometry) = &mut self.kitty_geometry {
             geometry.clipped_pixels = geometry.clipped_pixels.saturating_add(clipped);
+        } else if let PlacedImageData::Iterm { clipped_top_px, .. } = &mut self.image {
+            *clipped_top_px = clipped_top_px.saturating_add(clipped);
         }
         self.row = new_row;
         self.display_height != 0
@@ -450,6 +454,9 @@ impl PlacedImage {
     ) {
         if self.sixel_cell_height.is_some() {
             self.sixel_cell_height = Some(cell_size.1);
+        }
+        if let PlacedImageData::Iterm { cell_height, .. } = &mut self.image {
+            *cell_height = cell_size.1;
         }
         if let Some(geometry) = &mut self.kitty_geometry {
             let Some(layout) = geometry.layout(cell_size) else {
@@ -467,6 +474,15 @@ impl PlacedImage {
         }
     }
 
+    pub(crate) fn clipped_top_px(&self) -> u32 {
+        match self.image {
+            PlacedImageData::Iterm { clipped_top_px, .. } => clipped_top_px,
+            _ => self
+                .kitty_geometry
+                .map_or(0, |geometry| geometry.clipped_pixels),
+        }
+    }
+
     pub(crate) fn rows_from_anchor(
         &self,
         cell_height: u32,
@@ -480,6 +496,11 @@ impl PlacedImage {
 #[derive(Debug, Clone)]
 pub enum PlacedImageData {
     Inline(Arc<InlineImage>),
+    Iterm {
+        image: Arc<InlineImage>,
+        cell_height: u32,
+        clipped_top_px: u32,
+    },
     Kitty {
         /// Store identity prevents a stale placement from binding to a reused
         /// image id.
@@ -505,13 +526,22 @@ impl InlineImageBudget {
         image: DecodedImage,
         limit: usize,
     ) -> Option<PlacedImageData> {
+        self.retain_pixels(image, limit)
+            .map(PlacedImageData::Inline)
+    }
+
+    fn retain_pixels(
+        &self,
+        image: DecodedImage,
+        limit: usize,
+    ) -> Option<Arc<InlineImage>> {
         let bytes = decoded_bytes(&image)?;
         self.reserve_bytes(bytes, limit)?;
-        Some(PlacedImageData::Inline(Arc::new(InlineImage {
+        Some(Arc::new(InlineImage {
             image,
             bytes,
             budget: self.clone(),
-        })))
+        }))
     }
 
     fn reserve_bytes(
@@ -658,10 +688,38 @@ pub(super) fn retain_inline_replacement(
     screen: &mut Screen,
     image: DecodedImage,
     limit: usize,
-    (row, col): (usize, u32),
+    anchor: (usize, u32),
     rows: usize,
     cell_height: u32,
 ) -> Option<PlacedImageData> {
+    retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)
+        .map(PlacedImageData::Inline)
+}
+
+pub(super) fn retain_iterm_replacement(
+    screen: &mut Screen,
+    image: DecodedImage,
+    limit: usize,
+    anchor: (usize, u32),
+    rows: usize,
+    cell_height: u32,
+) -> Option<PlacedImageData> {
+    let image = retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)?;
+    Some(PlacedImageData::Iterm {
+        image,
+        cell_height,
+        clipped_top_px: 0,
+    })
+}
+
+fn retain_inline_replacement_pixels(
+    screen: &mut Screen,
+    image: DecodedImage,
+    limit: usize,
+    (row, col): (usize, u32),
+    rows: usize,
+    cell_height: u32,
+) -> Option<Arc<InlineImage>> {
     let budget = &screen.inline_image_budget;
     let bytes = decoded_bytes(&image)?;
     let used = budget.0.bytes.load(Ordering::Relaxed);
@@ -672,7 +730,8 @@ pub(super) fn retain_inline_replacement(
             .filter_map(|placed| {
                 if !placed.is_kitty
                     && overlaps(placed, row, rows, col, cell_height)
-                    && let PlacedImageData::Inline(image) = &placed.image
+                    && let PlacedImageData::Inline(image) | PlacedImageData::Iterm { image, .. } =
+                        &placed.image
                     && Arc::strong_count(image) == 1
                 {
                     Some(image.bytes)
@@ -686,7 +745,7 @@ pub(super) fn retain_inline_replacement(
         }
     }
     remove_overlapping(&mut screen.images, row, rows, col, cell_height);
-    budget.retain(image, limit)
+    budget.retain_pixels(image, limit)
 }
 
 pub(super) fn retain_inline_kitty(

@@ -460,7 +460,8 @@ fn append_visible_physical_images(
         let col = col.saturating_mul(i64::from(scale));
         let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
             match &img.image {
-                crate::PlacedImageData::Inline(image) => {
+                crate::PlacedImageData::Inline(image)
+                | crate::PlacedImageData::Iterm { image, .. } => {
                     let image = &image.image;
                     let elapsed = now.saturating_duration_since(img.placed_at);
                     let (frame_index, next_frame_in) = image.frame_timing(elapsed);
@@ -530,9 +531,7 @@ fn append_visible_physical_images(
             }),
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
-            clipped_top_px: img
-                .kitty_geometry
-                .map_or(0, |geometry| geometry.clipped_pixels),
+            clipped_top_px: img.clipped_top_px(),
             display_width: img.display_width,
             display_height: img.display_height,
             frame_index,

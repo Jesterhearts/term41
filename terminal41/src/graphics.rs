@@ -2062,7 +2062,7 @@ fn place_iterm_image(
     else {
         return;
     };
-    let Some(image) = crate::image::retain_inline_replacement(
+    let Some(image) = crate::image::retain_iterm_replacement(
         screen,
         image,
         inline_limit,
@@ -3072,6 +3072,54 @@ mod tests {
             assert_eq!(term.cursor(), (2, 0));
             term.process(b"\r\n\r\n\r\n");
             assert!(visible_images(&term).is_empty());
+        }
+    }
+
+    #[test]
+    fn iterm_keeps_its_visible_rows_and_scale_after_the_anchor_is_recycled() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for history in [0, 1] {
+            let mut term = TestTerm::new(10, 4, history, 16, 8);
+            term.process(
+                format!("\x1b]1337;File=inline=1;width=23px;height=47px:{PNG}\x07").as_bytes(),
+            );
+            assert_eq!(term.cursor(), (2, 3));
+            let original = visible_images(&term).pop().unwrap();
+            assert_eq!(original.cell_y_offset, 12);
+            assert_eq!((original.display_width, original.display_height), (23, 23));
+
+            term.process(b"\x1b[4;1H");
+            if history != 0 {
+                term.process(b"\n");
+                let image = visible_images(&term).pop().unwrap();
+                assert_eq!(image.screen_row, -1);
+                assert_eq!(image.clipped_top_px, 0);
+            }
+            for clipped in [4, 20] {
+                term.process(b"\n");
+                if history != 0 {
+                    assert_eq!(visible_images(&term).len(), usize::from(clipped == 4));
+                    term.scroll_viewport_up(1);
+                }
+                let images = visible_images(&term);
+                assert_eq!(images.len(), 1);
+                let image = &images[0];
+                assert_eq!(image.id, original.id);
+                assert_eq!(image.screen_row, 0);
+                assert_eq!(image.cell_y_offset, 0);
+                assert_eq!(image.clipped_top_px, clipped);
+                assert_eq!(image.display_height + clipped, original.display_height);
+                assert_eq!(image.display_width, original.display_width);
+                assert_eq!(image.source_bounds(), original.source_bounds());
+                if history != 0 {
+                    term.scroll_viewport_down(1);
+                }
+            }
+            term.process(b"\n");
+            assert!(term.active.images.is_empty());
         }
     }
 
