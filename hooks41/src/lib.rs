@@ -338,18 +338,24 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   }
 
   __term41_start_prompt_hooks() {
-    # Register after startup files have installed their own ZLE widgets.
+    local __term41_status=$?
+    emulate -L zsh
     if [[ -o zle ]] && zmodload zsh/zle; then
       autoload -Uz add-zle-hook-widget
       add-zle-hook-widget line-init __term41_line_init 2>/dev/null || :
     fi
-    precmd_functions=("${(@)precmd_functions:#__term41_start_prompt_hooks}" __term41_precmd)
+    typeset -ga precmd_functions preexec_functions
+    precmd_functions=("${(@)precmd_functions:#(__term41_start_prompt_hooks|__term41_precmd)}" __term41_precmd)
+    preexec_functions=("${(@)preexec_functions:#__term41_preexec}" __term41_preexec)
     __term41_precmd || :
+    return "$__term41_status"
   }
 
-  typeset -ga precmd_functions preexec_functions
-  precmd_functions+=(__term41_start_prompt_hooks)
-  preexec_functions+=(__term41_preexec)
+  if ! 'builtin' 'zmodload' -F zsh/sched b:sched 2>/dev/null ||
+     ! 'builtin' 'sched' +0 '__term41_start_prompt_hooks && :'; then
+    typeset -ga precmd_functions
+    precmd_functions+=(__term41_start_prompt_hooks)
+  fi
 fi
 "#;
 
@@ -1398,7 +1404,7 @@ set -e
     #[cfg(unix)]
     #[test]
     #[ignore = "requires zsh on PATH or TERM41_TEST_ZSH; run the shell integration tests explicitly"]
-    fn hooked_zsh_restores_startup_directory_before_native_login_files() {
+    fn hooked_zsh_integrates_first_prompt_after_native_login_files() {
         let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
         let detection = ShellDetection::Supported {
             shell: Shell::Zsh,
@@ -1426,16 +1432,44 @@ set -e
         .unwrap();
         fs::write(
             config.join(".zprofile"),
-            "HISTFILE=$ZDOTDIR/history\nTERM41_TEST_ORDER=p\n",
+            "HISTFILE=$ZDOTDIR/history\nSAVEHIST=10\nTERM41_TEST_ORDER=p\n",
         )
         .unwrap();
         fs::write(
             config.join(".zshrc"),
-            "PROMPT='custom prompt> \
-             '\nTERM41_TEST_ORDER+=r\nprecmd_functions+=(user_prompt_hook)\n",
+            r#"TERM41_TEST_ORDER+=r
+precmd_functions=(rc_hook)
+preexec_functions=(rc_hook)
+rc_hook() { print -r -- replaced-rc-hook; }
+"#,
         )
         .unwrap();
-        fs::write(config.join(".zlogin"), "TERM41_TEST_ORDER+=l\n").unwrap();
+        fs::write(
+            config.join(".zlogin"),
+            r#"TERM41_TEST_ORDER+=l
+precmd_functions=(first_prompt_hook second_prompt_hook)
+preexec_functions=(user_preexec)
+precmd() { print -r -- "direct-precmd:$?"; }
+first_prompt_hook() { print -r -- "first-precmd:$?"; }
+second_prompt_hook() {
+  print -r -- "second-precmd:$?"
+  PROMPT='custom prompt> '
+}
+user_preexec() { print -r -- user-preexec; }
+return 42
+"#,
+        )
+        .unwrap();
+        let input = fixtures.join("commands");
+        fs::write(
+            &input,
+            r#"print -r -- "startup:$?" "$TERM41_TEST_ORDER" "$ZDOTDIR" "$HISTFILE"
+false
+print -r -- "precmd: ${precmd_functions[*]}" "preexec: ${preexec_functions[*]}"
+exit 0
+"#,
+        )
+        .unwrap();
 
         for zdotdir in [None, Some(original.as_os_str())] {
             let installed = install_shell_hooks_with_environment(
@@ -1453,19 +1487,10 @@ set -e
             let command = installed.command();
             let output = std::process::Command::new(&command.program)
                 .args(&command.args)
-                .args([
-                    "-i",
-                    "-c",
-                    r#"print -r -- "$TERM41_TEST_ORDER" "$ZDOTDIR" "$HISTFILE"
-__term41_start_prompt_hooks
-print -r -- "${precmd_functions[@]}"
-print -rP -- "$PROMPT"
-__term41_preexec
-false
-__term41_precmd
-[[ $? -eq 1 ]]"#,
-                ])
+                .arg("-i")
+                .stdin(fs::File::open(&input).unwrap())
                 .current_dir(&config)
+                .env("TERM", "dumb")
                 .env("HOME", &home)
                 .env("TERM41_TEST_CONFIG", &config)
                 .env("TERM41_TEST_ORIGINAL", &original)
@@ -1475,21 +1500,41 @@ __term41_precmd
                 .expect("run zsh login hook test");
             assert!(output.status.success(), "{output:?}");
             let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let token = installed.prompt_token().unwrap();
             assert!(stdout.contains(&format!(
-                "prl {} {}/history",
+                "startup:42 prl {} {}/history",
                 config.display(),
                 config.display()
             )));
-            assert!(stdout.contains("user_prompt_hook __term41_precmd"));
-            assert!(stdout.contains(&format!(
-                "custom prompt> \x1b]133;B;term41={}\x07",
-                installed.prompt_token().unwrap()
-            )));
-            assert!(stdout.contains("\x1b]133;A\x07"));
-            assert!(stdout.contains("\x1b]133;C\x07\x1b]133;D;1\x07"));
-            assert!(stdout.split('\x07').any(|part| {
+            assert!(!stdout.contains("replaced-rc-hook"), "{stdout:?}");
+            assert!(stdout.contains(
+                "precmd: first_prompt_hook second_prompt_hook __term41_precmd preexec: \
+                 user_preexec __term41_preexec"
+            ));
+            assert_eq!(stdout.matches("\x1b]133;A\x07").count(), 4, "{stdout:?}");
+            assert_eq!(
+                stderr
+                    .matches(&format!("custom prompt> \x1b]133;B;term41={token}\x07"))
+                    .count(),
+                4,
+                "{stderr:?}"
+            );
+            let (first_prompt, commands) = stdout.split_once("\x1b]133;C\x07").unwrap();
+            assert!(
+                first_prompt.starts_with("direct-precmd:42\nfirst-precmd:42\nsecond-precmd:42\n")
+            );
+            assert!(first_prompt.ends_with("\x1b]133;A\x07user-preexec\n"));
+            assert!(first_prompt.split('\x07').any(|part| {
                 part.contains("\x1b]7;file://localhost") && part.ends_with("/config%20directory")
             }));
+            assert!(
+                first_prompt.contains(&format!("\x1b]133;H;term41={token};zsh;file://localhost"))
+            );
+            assert!(
+                commands
+                    .contains("direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1\x07")
+            );
         }
     }
 
