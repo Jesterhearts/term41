@@ -90,6 +90,7 @@ pub fn initial_synchronized_snapshot(incoming: &TermSnapshot) -> TermSnapshot {
     snap.rows
         .retain(|row| Some(row.screen_row) == snap.status_line_row);
     snap.cursor = None;
+    snap.input_caret = None;
     snap.command_editor_hidden = true;
     snap.reset_cached_rows = true;
     snap

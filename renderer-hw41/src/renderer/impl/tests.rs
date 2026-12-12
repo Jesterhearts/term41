@@ -297,6 +297,7 @@ mod geometry_tests {
             search_active: false,
             search: None,
             cursor: None,
+            input_caret: None,
             cursor_style: CursorStyle::default(),
             screen_reverse: false,
             on_alt_screen: false,

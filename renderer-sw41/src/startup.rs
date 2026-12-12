@@ -2451,7 +2451,7 @@ mod tests {
     #[test]
     fn preedit_and_candidate_anchor_use_the_wide_cursor_column() {
         let mut snap = test_snapshot(8, 1, &[0]);
-        snap.cursor = Some((0, 2));
+        snap.input_caret = Some((0, 2));
         Arc::make_mut(&mut snap.rows[0]).line_attr = terminal41::LineAttr::DoubleWidth;
         let mut fonts = FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 8;
@@ -2469,6 +2469,10 @@ mod tests {
         );
         assert_eq!(anchor, (32.0, 0.0, 16.0, 16.0));
         assert_eq!(
+            renderer41::overlay::ime_anchor(&snap, &layout, None),
+            Some(anchor)
+        );
+        assert_eq!(
             (preedit.labels[0].x, preedit.labels[0].y),
             (anchor.0, anchor.1)
         );
@@ -2477,7 +2481,7 @@ mod tests {
     #[test]
     fn last_column_wide_preedit_is_painted_beside_the_candidate_anchor() {
         let mut snap = test_snapshot(4, 1, &[0]);
-        snap.cursor = Some((0, 3));
+        snap.input_caret = Some((0, 3));
         let mut fonts = FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
@@ -3113,7 +3117,8 @@ mod tests {
         let mut snap = test_snapshot(10, 2, &[0, 1, 2]);
         snap.total_rows = 3;
         snap.status_line_row = Some(2);
-        snap.cursor = Some((1, 0));
+        snap.input_caret = Some((1, 0));
+        snap.cursor = snap.input_caret;
         Arc::make_mut(&mut snap.rows[1]).cells[0] = SmolStr::new_inline("A");
         let mut sticky = snap.rows[0].as_ref().clone();
         sticky.sticky_prompt = true;
@@ -3155,7 +3160,8 @@ mod tests {
         snap.reset_cached_rows = true;
         snap.synchronized_update_active = true;
         snap.screen_reverse = true;
-        snap.cursor = Some((1, 1));
+        snap.cursor = None;
+        snap.input_caret = Some((1, 1));
         let row = Arc::make_mut(&mut snap.rows[1]);
         row.generation += 1;
         row.cells[0] = SmolStr::new_inline("B");
@@ -3179,6 +3185,7 @@ mod tests {
         assert_eq!(frozen.snap.rows[1].cells[0], "A");
         assert_eq!(frozen.snap.rows[2].cells[0], "S");
         assert_eq!(frozen.snap.cursor, Some((1, 0)));
+        assert_eq!(frozen.snap.input_caret, Some((1, 0)));
         assert_eq!(frozen.visible_images[0].id, 7);
         assert_eq!(frozen.blink_off, first.blink_off);
         cache.commit_present(suspended, prepared);
@@ -3196,7 +3203,8 @@ mod tests {
         assert!(resumed.snap.screen_reverse);
         assert_eq!(resumed.snap.rows[0].cells[0], "Q");
         assert_eq!(resumed.snap.rows[1].cells[0], "B");
-        assert_eq!(resumed.snap.cursor, Some((1, 1)));
+        assert_eq!(resumed.snap.cursor, None);
+        assert_eq!(resumed.snap.input_caret, Some((1, 1)));
         assert!(resumed.visible_images.is_empty());
         assert_ne!(resumed.blink_off, first.blink_off);
 
@@ -3205,8 +3213,7 @@ mod tests {
         let layout = FrameLayout::new(&fonts, 0, false, height);
         let positions = [&first, &frozen, &resumed].map(|frame| {
             let snap = &frame.snap;
-            let anchor =
-                renderer41::ime_cursor_rect(&fonts, 0, false, height, snap.cursor.unwrap(), snap);
+            let anchor = renderer41::overlay::ime_anchor(snap, &layout, None).unwrap();
             let preedit = renderer41::overlay::preedit(
                 snap,
                 &renderer41::PreeditState {
@@ -3233,12 +3240,14 @@ mod tests {
         incoming.status_line_row = Some(2);
         incoming.current_title = Some("Shell".to_owned());
         incoming.cursor = Some((1, 0));
+        incoming.input_caret = incoming.cursor;
         incoming.synchronized_update_active = true;
         let first = renderer41::frame_state::initial_synchronized_snapshot(&incoming);
         assert_eq!(first.current_title.as_deref(), Some("Shell"));
         assert_eq!(first.rows.len(), 1);
         assert_eq!(first.rows[0].screen_row, 2);
         assert!(first.cursor.is_none());
+        assert!(first.input_caret.is_none());
         assert!(first.reset_cached_rows);
     }
 
@@ -3268,6 +3277,7 @@ mod tests {
             search_active: false,
             search: None,
             cursor: None,
+            input_caret: None,
             cursor_style: config41::CursorStyle::default(),
             screen_reverse: false,
             on_alt_screen: false,
