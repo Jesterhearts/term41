@@ -1603,9 +1603,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unsafe_navigation_hands_the_live_line_and_following_keys_to_the_shell() {
-        use super::super::test_support::headless_host;
+        use super::super::test_support::echo_editor_pty;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
 
         let timeout = std::time::Duration::from_secs(5);
         for (key, code, modifiers, native_bytes) in [
@@ -1622,15 +1621,8 @@ mod tests {
                 b"\x1bb".as_slice(),
             ),
         ] {
-            let mut term = TestTerm::new_80x24();
-            term.set_shell_prompt_token(Some("keyboard-test"));
-            term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-            let (mut host, _) = headless_host();
             let id = TabId(1);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
-            host.input.endpoints.insert(id, endpoint);
-            host.input.active_tab = Some(id);
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            let (mut host, _, _pty, mut reader) = echo_editor_pty(id);
 
             let press = |host: &mut WindowHost, key: Key, code, text| {
                 handle_key_press(
@@ -1688,9 +1680,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unsupported_multiline_up_keeps_the_draft_and_does_not_write_native_keys() {
-        use super::super::test_support::headless_host;
+        use super::super::test_support::echo_editor_pty;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let timeout = Duration::from_secs(5);
@@ -1701,17 +1692,14 @@ mod tests {
             (Some(hooks41::Shell::Zsh), "one\ntwo", false),
             (None, "one\ntwo", false),
         ] {
-            let (mut host, replies) = headless_host();
-            let mut term = TestTerm::new_80x24();
-            term.set_shell_prompt_token(Some("keyboard-test"));
-            term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-            term.clipboard = clip41::Clipboard::in_memory();
-            term.clipboard.set(ClipboardKind::Clipboard, draft);
-            let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let (mut host, replies, _pty, mut reader) = echo_editor_pty(tab);
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
             endpoint.hooked_shell = shell;
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            endpoint
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, draft);
 
             if deferred {
                 assert!(request_editor_paste(
@@ -1844,24 +1832,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn zsh_history_skips_multiline_and_tab_entries_with_bracketed_paste() {
-        use super::super::test_support::headless_host;
+        use super::super::test_support::echo_editor_pty;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
 
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
-        let (mut host, _) = headless_host();
-        let mut term = TestTerm::new_80x24();
-        term.set_shell_prompt_token(Some("keyboard-test"));
-        term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         endpoint.hooked_shell = Some(hooks41::Shell::Zsh);
         for command in ["older", "tab\tentry", "new", "multi\nline"] {
             endpoint.command_editor.record_submission(command, 20);
         }
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        host.render.input_state.lock().command_editor_config.enabled = true;
         let press = |host: &mut WindowHost, key, code| {
             press_test_key(host, Key::Named(key), code, false);
             handle_key_release(host, PhysicalKey::Code(code));
@@ -1890,12 +1871,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn bash_multiline_up_down_replay_preserves_the_live_buffer_and_exact_cursor() {
+        use super::super::test_support::BASH_PTY_PROMPT;
         use super::super::test_support::headless_host;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::test_pty;
+        use super::super::test_support::ready_bash_pty;
 
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
+        let home = tempfile::tempdir().unwrap();
         for application_cursor in [false, true] {
             let (mut host, _) = headless_host();
             let mut term = TestTerm::new_80x24();
@@ -1904,19 +1887,13 @@ mod tests {
             if application_cursor {
                 term.process(b"\x1b[?1h");
             }
-            let (mut endpoint, _pty, mut reader) = test_pty(
-                tab,
-                term.inner,
-                "export TERM=xterm-256color LC_ALL=C INPUTRC=/dev/null PS1='test-prompt> '; unset \
-                 BASH_ENV ENV HISTFILE PROMPT_COMMAND POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec \
-                 bash --noprofile --norc -i",
-            );
+            let (mut endpoint, _pty, mut reader) =
+                ready_bash_pty(tab, term.inner, home.path(), "C");
             endpoint.hooked_shell = Some(hooks41::Shell::Bash);
-            let ready = b"test-prompt> ";
-            assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
+            let ready = BASH_PTY_PROMPT.as_bytes();
             endpoint
                 .writer
-                .write(b"bind 'set enable-bracketed-paste on'; history -s 'echo native-history'\r")
+                .write(b"history -s 'echo native-history'\r")
                 .unwrap();
             assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
             host.input.endpoints.insert(tab, endpoint);
@@ -1973,9 +1950,9 @@ mod tests {
         } = hooked_bash_pty(
             tab,
             root.path(),
-            "unset HISTFILE\nPS1='test-prompt> '\nbind 'set enable-bracketed-paste on'\nbind -x \
-             '\"\\e[99~\": printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \
-             \"$READLINE_LINE\"; READLINE_LINE=; READLINE_POINT=0'",
+            "PS1='test-prompt> '\nbind 'set enable-bracketed-paste on'\nbind -x '\"\\e[99~\": \
+             printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \"$READLINE_LINE\"; \
+             READLINE_LINE=; READLINE_POINT=0'",
         );
         let ready = format!(
             "test-prompt> \x1b]133;B;term41={}\x07",
@@ -2177,25 +2154,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn escape_cancels_nonportable_default_drafts_without_replaying_them() {
-        use super::super::test_support::headless_host;
+        use super::super::test_support::echo_editor_pty;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
         use super::super::test_support::reserve_remaining_input;
         use crate::app::AppEvent;
 
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         for (draft, deferred) in [("cafe\u{301}", false), ("one\ntwo", true)] {
-            let (mut host, replies) = headless_host();
-            let mut term = TestTerm::new_80x24();
-            term.set_shell_prompt_token(Some("keyboard-test"));
-            term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-            term.clipboard = clip41::Clipboard::in_memory();
-            term.clipboard.set(ClipboardKind::Clipboard, draft);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            host.render.input_state.lock().command_editor_config.enabled = true;
+            let (mut host, replies, _pty, mut reader) = echo_editor_pty(tab);
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, draft);
             let press = |host: &mut WindowHost, key: NamedKey, code| {
                 press_test_key(host, Key::Named(key), code, false);
                 handle_key_release(host, PhysicalKey::Code(code));
@@ -2275,29 +2247,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn escape_clears_bash_drafts_without_running_them() {
+        use super::super::test_support::BASH_PTY_PROMPT;
         use super::super::test_support::headless_host;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::test_pty;
+        use super::super::test_support::ready_bash_pty;
 
+        let home = tempfile::tempdir().unwrap();
+        let history = home.path().join(".bash_history");
+        let original_history = b"echo existing-user-command\n";
+        std::fs::write(&history, original_history).unwrap();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-        let (mut endpoint, _pty, mut reader) = test_pty(
-            tab,
-            term.inner,
-            "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null PS1='test-prompt> '; \
-             unset BASH_ENV ENV HISTFILE POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec bash \
-             --noprofile --norc -i",
-        );
+        let (endpoint, pty, mut reader) = ready_bash_pty(tab, term.inner, home.path(), "C.UTF-8");
         let timeout = Duration::from_secs(5);
-        let ready = b"test-prompt> ";
-        assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
-        endpoint
-            .writer
-            .write(b"bind 'set enable-bracketed-paste on'\r")
-            .unwrap();
-        assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
+        let ready = BASH_PTY_PROMPT.as_bytes();
         let (mut host, _) = headless_host();
         host.input.active_tab = Some(tab);
         host.input.endpoints.insert(tab, endpoint);
@@ -2359,6 +2324,18 @@ mod tests {
                 b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07",
             );
         }
+        // An ordinary exit gives Bash a chance to save its history before
+        // teardown.
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        endpoint.writer.write(b"exit 0\r").unwrap();
+        let output = read_output_until(&mut reader, timeout, |_, _| false);
+        assert_eq!(
+            reader.output_end(),
+            Some(pty_pipe41::PtyOutputEnd::Eof),
+            "{output:?}"
+        );
+        drop((host, reader, pty));
+        assert_eq!(std::fs::read(history).unwrap(), original_history);
     }
 
     #[cfg(unix)]
@@ -2366,24 +2343,17 @@ mod tests {
     fn vim_escape_keeps_normal_mode_when_the_shell_cursor_cannot_move_portably() {
         use commands41::CommandEditorCursorStyle;
 
-        use super::super::test_support::headless_host;
+        use super::super::test_support::echo_editor_pty;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
 
-        let (mut host, _) = headless_host();
         let tab = TabId(1);
-        let mut term = TestTerm::new_80x24();
-        term.set_shell_prompt_token(Some("keyboard-test"));
-        term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
-            state.command_editor_config.vim_mode = true;
-        }
+        host.render
+            .input_state
+            .lock()
+            .command_editor_config
+            .vim_mode = true;
         let press = |host: &mut WindowHost, key: Key, code| {
             press_test_key(host, key, code, false);
         };

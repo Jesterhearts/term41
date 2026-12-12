@@ -183,6 +183,38 @@ pub(super) fn quote_shell_path(path: &std::path::Path) -> String {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) const BASH_PTY_PROMPT: &str = "test-prompt> ";
+
+#[cfg(target_os = "linux")]
+pub(super) fn ready_bash_pty(
+    id: TabId,
+    terminal: Terminal,
+    home: &std::path::Path,
+    locale: &str,
+) -> (InputEndpoint, pty_pipe41::Pty, PtyReader) {
+    // Bash defaults an unset HISTFILE to ~/.bash_history.
+    let script = format!(
+        "export HOME={} HISTFILE= HISTSIZE=100 HISTFILESIZE=100 HISTCONTROL= HISTIGNORE= \
+         TERM=xterm-256color LC_ALL={locale} INPUTRC=/dev/null PS1='{BASH_PTY_PROMPT}'; unset \
+         BASH_ENV ENV PROMPT_COMMAND POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec bash --noprofile \
+         --norc -i",
+        quote_shell_path(home)
+    );
+    let (mut endpoint, pty, mut reader) = test_pty(id, terminal, &script);
+    let prompt = BASH_PTY_PROMPT.as_bytes();
+    let timeout = std::time::Duration::from_secs(5);
+    let output = read_pty_until(&mut reader, prompt, timeout);
+    assert!(output.ends_with(prompt), "{output:?}");
+    endpoint
+        .writer
+        .write(b"bind 'set enable-bracketed-paste on'\r")
+        .unwrap();
+    let output = read_pty_until(&mut reader, prompt, timeout);
+    assert!(output.ends_with(prompt), "{output:?}");
+    (endpoint, pty, reader)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct HookedBashPty {
     pub(super) endpoint: InputEndpoint,
     pub(super) reader: PtyReader,
@@ -222,9 +254,10 @@ pub(super) fn hooked_bash_pty(
     )
     .unwrap();
     let script = format!(
-        "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset BASH_ENV ENV \
-         POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; exec bash \
-         --noprofile --rcfile {} -i",
+        "export HOME={} HISTFILE= TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset \
+         BASH_ENV ENV POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; \
+         exec bash --noprofile --rcfile {} -i",
+        quote_shell_path(root),
         quote_shell_path(&rc),
     );
     let mut term = terminal41::test_support::TestTerm::new_80x24();
@@ -253,6 +286,27 @@ pub(crate) fn ready_echo_pty(
         "raw echo PTY did not become ready"
     );
     (endpoint, pty, reader)
+}
+
+#[cfg(unix)]
+pub(super) fn echo_editor_pty(
+    id: TabId
+) -> (
+    WindowHost,
+    std::sync::mpsc::Receiver<crate::app::AppEvent>,
+    pty_pipe41::Pty,
+    PtyReader,
+) {
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("keyboard-test"));
+    term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+    term.clipboard = clip41::Clipboard::in_memory();
+    let (endpoint, pty, reader) = ready_echo_pty(id, term.inner);
+    let (mut host, events) = headless_host();
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+    host.render.input_state.lock().command_editor_config.enabled = true;
+    (host, events, pty, reader)
 }
 
 #[cfg(unix)]
