@@ -225,17 +225,14 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
         let presented = target.route.presented.lock();
         let mut captured = target.route.captured_selection.lock();
         if let Some(selection) = captured.as_ref() {
-            let Some(scene) = presented
-                .as_ref()
-                .filter(|scene| selection.matches_scene(&scene.snapshot))
+            let Some(scene) = presented.as_ref() else {
+                return false;
+            };
+            let Some((col, _, row)) = super::mouse::captured_selection_cell(host, &scene.snapshot)
             else {
                 return false;
             };
-            let Some((col, row)) = super::mouse::captured_selection_cell(host, &scene.snapshot)
-            else {
-                return false;
-            };
-            let Some(extended) = selection.extend(row, col, false) else {
+            let Some(extended) = selection.extend(scene.snapshot.clone(), row, col, false) else {
                 return false;
             };
             *captured = Some(Arc::new(extended));

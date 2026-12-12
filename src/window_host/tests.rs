@@ -1558,6 +1558,117 @@ fn synchronized_mouse_selection_copies_the_displayed_word() {
 
 #[cfg(unix)]
 #[test]
+fn ordinary_presentation_lag_selects_only_displayed_text() {
+    for (update, keep_highlight) in [
+        (b"\x1b[2;1Hupdated".as_slice(), true),
+        (b"\x1b[1;1Hprivate".as_slice(), false),
+    ] {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(b"visible text\r\nsecond row");
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let scene = crate::session::PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: std::time::Instant::now(),
+        };
+        endpoint.route.commit_presentation(scene.clone());
+        let next_scene = {
+            let mut terminal = endpoint.terminal.lock();
+            terminal41::TerminalProcessor::new().process_bytes(&mut terminal, update);
+            assert!(!super::mouse::terminal_scene_is_frozen(
+                &endpoint, &terminal
+            ));
+            assert!(!terminal.matches_render_snapshot(&scene.snapshot));
+            let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut terminal);
+            crate::session::PresentedTerminalScene {
+                snapshot: snapshot.output_buffer().clone(),
+                ..scene.clone()
+            }
+        };
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.gutter_width = 0;
+            layout.tab_count = 1;
+            layout.last_presented_tab = Some(tab);
+        }
+        host.metrics.window_size = (640, 408);
+        let offset =
+            renderer41::layout::terminal_block_y_offset_rows(&scene.snapshot.rows, &scene.snapshot);
+        host.mouse.pos = (9.0, 25.0 + 16.0 * f64::from(offset));
+
+        host.mouse.position_known = true;
+
+        for _ in 0..2 {
+            handle_mouse_input(&mut host, true, MouseButton::Left, false);
+            assert!(host.mouse.left_drag_active);
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        }
+        assert!(
+            copy_active_selection_to_clipboard(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard,
+                false,
+                false,
+            )
+            .is_some()
+        );
+        let endpoint = &host.input.endpoints[&tab];
+        assert!(endpoint.terminal.lock().selection().is_none());
+        for kind in [ClipboardKind::Primary, ClipboardKind::Clipboard] {
+            assert_eq!(
+                endpoint.terminal.lock().clipboard.get(kind).as_deref(),
+                Some("visible")
+            );
+        }
+
+        let mut painted = (*next_scene.snapshot).clone();
+        let selection = crate::session::captured_selection_for_scene(&endpoint.route, &next_scene);
+        assert_eq!(selection.is_some(), keep_highlight);
+        if let Some(selection) = selection {
+            selection.apply_highlights(&mut painted);
+            assert_eq!(
+                painted.rows[0]
+                    .selected
+                    .iter()
+                    .filter(|&&selected| selected)
+                    .count(),
+                7
+            );
+        }
+        endpoint.route.commit_presentation(next_scene);
+        assert_eq!(
+            endpoint.route.captured_selection.lock().is_some(),
+            keep_highlight
+        );
+        if keep_highlight {
+            host.keyboard.modifiers = winit::keyboard::ModifiersState::SHIFT;
+            host.mouse.pos = (49.0, host.mouse.pos.1 + 16.0);
+            handle_mouse_input(&mut host, true, MouseButton::Left, false);
+            assert!(host.mouse.selection_drag_moved);
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+            assert_eq!(
+                host.input.endpoints[&tab]
+                    .terminal
+                    .lock()
+                    .clipboard
+                    .get(ClipboardKind::Primary)
+                    .as_deref(),
+                Some("visible text\nupdated")
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     use std::time::Duration;
 

@@ -1074,24 +1074,52 @@ pub(super) fn handle_terminal_mouse_input(
                 return;
             };
             let (col, viewport_row) = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
-            if handle_captured_mouse_press(host, tab_id) {
-                return;
-            }
             let Some(target) = host.input.endpoints.get(&tab_id) else {
                 return;
             };
             let mut terminal = target.terminal.lock();
+            let frozen = terminal_scene_is_frozen(target, &terminal);
+            let presented = target.route.presented.lock();
             if let Some(window) = &host.window
-                && !target
-                    .route
-                    .presented
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|scene| terminal.matches_render_snapshot(&scene.snapshot))
+                && (host.render.input_state.lock().last_presented_tab != Some(tab_id)
+                    || presented.is_none())
             {
                 window.request_redraw();
                 return;
             }
+            let shift = host.keyboard.modifiers.shift_key();
+            if frozen
+                || presented
+                    .as_ref()
+                    .is_some_and(|scene| !terminal.matches_render_snapshot(&scene.snapshot))
+                || shift && target.route.captured_selection.lock().is_some()
+            {
+                let Some((cell, click_count, extended)) = presented.as_ref().and_then(|scene| {
+                    capture_mouse_press(host, target, &terminal, &scene.snapshot, shift)
+                }) else {
+                    return;
+                };
+                terminal.clear_selection();
+                drop(presented);
+                drop(terminal);
+                if !extended {
+                    host.mouse.click_count = click_count;
+                    host.mouse.last_click_cell = Some(cell);
+                    host.mouse.last_click_time = Some(Instant::now());
+                }
+                clear_command_editor_selection_for_tab(host, tab_id);
+                host.mouse.left_drag_active = true;
+                host.mouse.selection_drag_moved = extended;
+                super::clear_selection_autoscroll(&mut host.mouse);
+                notify_interaction_changed(
+                    &host.input,
+                    &mut host.render,
+                    &host.startup,
+                    host.window.as_ref(),
+                );
+                return;
+            }
+            drop(presented);
             target.route.captured_selection.lock().take();
             let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
             if host.keyboard.modifiers.control_key() {
@@ -1228,84 +1256,50 @@ pub(super) fn terminal_scene_is_frozen(
             .synchronized_update_active
 }
 
-fn handle_captured_mouse_press(
-    host: &mut WindowHost,
-    tab_id: TabId,
-) -> bool {
+fn capture_mouse_press(
+    host: &WindowHost,
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+    snapshot: &Arc<terminal41::TermSnapshot>,
+    shift: bool,
+) -> Option<((u32, u32), u32, bool)> {
     use terminal41::selection::CapturedSelection;
 
-    let Some(target) = host.input.endpoints.get(&tab_id) else {
-        return false;
-    };
-    let mut terminal = target.terminal.lock();
-    if !terminal_scene_is_frozen(target, &terminal) {
-        return false;
-    }
-    if host.window.is_some() && host.render.input_state.lock().last_presented_tab != Some(tab_id) {
-        return true;
-    }
-    let presented = target.route.presented.lock();
-    let Some(scene) = presented.as_ref() else {
-        return true;
-    };
-    let Some((col, row)) = captured_selection_cell(host, &scene.snapshot) else {
-        return true;
-    };
-    let cell = (col, row);
+    let (col, display_row, row) = captured_selection_cell(host, snapshot)?;
+    let cell = (col, display_row);
     let click_count = next_click_count(&host.mouse, cell);
     let mode = match click_count {
         2 => SelectionMode::Word,
         3 => SelectionMode::Line,
         _ => SelectionMode::Char,
     };
-    let selection = {
-        let mut captured = target.route.captured_selection.lock();
-        let extended = if host.keyboard.modifiers.shift_key() {
-            captured
-                .as_ref()
-                .filter(|selection| selection.matches_scene(&scene.snapshot))
-                .and_then(|selection| selection.extend(row, col, true))
-                .or_else(|| {
-                    CapturedSelection::from_live(scene.snapshot.clone(), &terminal)?
-                        .extend(row, col, true)
-                })
-        } else {
-            None
-        };
-        let moved = extended.is_some();
-        let selection =
-            extended.or_else(|| CapturedSelection::start(scene.snapshot.clone(), row, col, mode));
-        let Some(selection) = selection else {
-            return true;
-        };
-        *captured = Some(Arc::new(selection));
-        moved
+    let mut captured = target.route.captured_selection.lock();
+    let extended = if shift {
+        captured
+            .as_ref()
+            .and_then(|selection| selection.extend(snapshot.clone(), row, col, true))
+            .or_else(|| {
+                CapturedSelection::from_live(snapshot.clone(), terminal)?.extend(
+                    snapshot.clone(),
+                    row,
+                    col,
+                    true,
+                )
+            })
+    } else {
+        None
     };
-    terminal.clear_selection();
-    drop(presented);
-    drop(terminal);
-    if !selection {
-        host.mouse.click_count = click_count;
-        host.mouse.last_click_cell = Some(cell);
-        host.mouse.last_click_time = Some(Instant::now());
-    }
-    clear_command_editor_selection_for_tab(host, tab_id);
-    host.mouse.left_drag_active = true;
-    host.mouse.selection_drag_moved = selection;
-    super::clear_selection_autoscroll(&mut host.mouse);
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
-    true
+    let moved = extended.is_some();
+    let selection =
+        extended.or_else(|| CapturedSelection::start(snapshot.clone(), row, col, mode))?;
+    *captured = Some(Arc::new(selection));
+    Some((cell, click_count, moved))
 }
 
 pub(super) fn captured_selection_cell(
     host: &WindowHost,
     snapshot: &terminal41::TermSnapshot,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, u32, u32)> {
     let (cell_w, cell_h, gutter, tab_count) = layout_snapshot(&host.render);
     let tab_bar = if tab_count > 0 {
         renderer41::layout::tab_bar_height(cell_h)
@@ -1333,7 +1327,7 @@ pub(super) fn captured_selection_cell(
             && renderer41::layout::snapshot_display_row(row.screen_row, snapshot, offset)
                 == display_row
     })?;
-    Some((col, row.screen_row))
+    Some((col, display_row, row.screen_row))
 }
 
 fn sticky_prompt_at_pointer<'a>(

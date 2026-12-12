@@ -91,19 +91,23 @@ impl CapturedSelection {
 
     pub fn extend(
         &self,
+        snapshot: Arc<TermSnapshot>,
         row: u32,
         col: u32,
         restart: bool,
     ) -> Option<Self> {
+        if !self.matches_scene(&snapshot) {
+            return None;
+        }
         let selection = if restart {
             self.selection.restart_at_ordered_start()
         } else {
             self.selection.clone()
         };
-        let (point, row) = hit(&self.snapshot, row, col)?;
-        let origin = document_row(&self.snapshot, selection.origin.row)?;
+        let (point, row) = hit(&snapshot, row, col)?;
+        let origin = document_row(&snapshot, selection.origin.row)?;
         let selection = extend_to_hit(&selection, &origin, (point, &row));
-        Self::new(self.snapshot.clone(), selection)
+        Self::new(snapshot, selection)
     }
 
     fn new(
@@ -156,11 +160,26 @@ impl CapturedSelection {
         if Arc::ptr_eq(&self.snapshot, snapshot) {
             return true;
         }
+        let (first, last) = self.selection.ordered();
+        let selected_rows =
+            first.row.min(self.selection.origin.row)..=last.row.max(self.selection.origin.row);
+        let selected = |row: &RowSnapshot| {
+            row.selection_row.as_ref().is_some_and(|metadata| {
+                selected_rows.contains(&metadata.row)
+                    || row.sized_text.iter().any(|slice| {
+                        metadata
+                            .row
+                            .checked_sub(u64::from(slice.row_offset))
+                            .is_some_and(|anchor| selected_rows.contains(&anchor))
+                    })
+            })
+        };
         self.snapshot.on_alt_screen == snapshot.on_alt_screen
             && self.snapshot.viewport_cols == snapshot.viewport_cols
             && self.snapshot.viewport_rows == snapshot.viewport_rows
             && self.snapshot.viewport_offset == snapshot.viewport_offset
             && self.snapshot.search_active == snapshot.search_active
+            && self.snapshot.status_line_row == snapshot.status_line_row
             && self.snapshot.rows.len() == snapshot.rows.len()
             && self
                 .snapshot
@@ -168,13 +187,15 @@ impl CapturedSelection {
                 .iter()
                 .zip(&snapshot.rows)
                 .all(|(old, new)| {
-                    old.screen_row == new.screen_row
-                        && old.sticky_prompt == new.sticky_prompt
-                        && old.block_separator == new.block_separator
-                        && old.selection_row == new.selection_row
-                        && old.line_attr == new.line_attr
-                        && old.cells == new.cells
-                        && old.sized_text == new.sized_text
+                    Arc::ptr_eq(old, new)
+                        || (!selected(old) && !selected(new))
+                        || old.screen_row == new.screen_row
+                            && old.sticky_prompt == new.sticky_prompt
+                            && old.block_separator == new.block_separator
+                            && old.selection_row == new.selection_row
+                            && old.line_attr == new.line_attr
+                            && old.cells == new.cells
+                            && old.sized_text == new.sized_text
                 })
     }
 
