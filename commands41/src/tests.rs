@@ -1412,6 +1412,37 @@ fn tab_distinguishes_pending_paths_from_completed_scans_without_matches() {
 }
 
 #[test]
+fn expired_background_path_offer_does_not_consume_tab() {
+    let root = unique_test_dir("expired-path-offer");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("file"), []).unwrap();
+    let mut settings = path_settings(root.clone());
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat ./f".into()),
+        &settings,
+    );
+    let request = editor.path_completion_request(&settings).unwrap();
+    let result = request.clone().scan();
+    settings.path_completion = PathCompletionSource::Background(Some(result.into()));
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("ile")
+    );
+
+    let expired = request.scan_until(std::time::Instant::now());
+    assert!(expired.scan_failed());
+    settings.path_completion = PathCompletionSource::Background(Some(expired.into()));
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &settings),
+        EditOutcome::NoCompletion
+    );
+    assert_eq!(editor.view(&settings).text, "cat ./f");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn vim_tab_ignores_normal_mode_and_completes_only_in_insert_mode() {
     let settings = settings(&["shellword"]);
     let mut editor = CommandEditor::new();

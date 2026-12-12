@@ -272,7 +272,6 @@ impl CommandEditor {
         self.displayed_completion = Some(completion::DisplayedCompletion {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
-            current_dir: settings.current_dir.clone(),
             offer,
         });
         view

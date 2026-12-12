@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -434,20 +435,57 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
     assert!(!catalog.names().iter().any(|name| name == "tool-two"));
 }
 
+const MAX_PATH_SCANS: usize = 8;
+const MAX_PATH_SCAN_FAILURES: u8 = 6;
+const PATH_COMPLETION_BUDGET: Duration = Duration::from_millis(150);
+const PATH_COMPLETION_ADMISSION_RETRY: Duration = Duration::from_millis(20);
+const PATH_COMPLETION_REFRESH: Duration = Duration::from_secs(1);
+
+static PATH_SCAN_DIRECTORIES: parking_lot::Mutex<Vec<PathBuf>> =
+    parking_lot::Mutex::new(Vec::new());
+
+struct PathScanSlot<'a> {
+    scans: &'a parking_lot::Mutex<Vec<PathBuf>>,
+    directory: PathBuf,
+}
+
+impl<'a> PathScanSlot<'a> {
+    fn acquire(
+        scans: &'a parking_lot::Mutex<Vec<PathBuf>>,
+        directory: &Path,
+    ) -> Option<Self> {
+        let mut running = scans.lock();
+        if running.len() >= MAX_PATH_SCANS || running.iter().any(|path| path == directory) {
+            return None;
+        }
+        running.push(directory.to_owned());
+        Some(Self {
+            scans,
+            directory: directory.to_owned(),
+        })
+    }
+}
+
+impl Drop for PathScanSlot<'_> {
+    fn drop(&mut self) {
+        let mut running = self.scans.lock();
+        if let Some(index) = running.iter().position(|path| *path == self.directory) {
+            running.swap_remove(index);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PathCompletions {
-    // Keep one scan in flight and only remember the latest request while
-    // it runs. A slow filesystem never creates an input-sized backlog.
     desired: Option<(TabId, PathCompletionRequest)>,
     generation: u64,
-    loading: bool,
+    in_flight: Option<(u64, Instant)>,
+    pending_until: Option<Instant>,
+    unavailable: Option<Arc<PathCompletionResult>>,
     result: Option<Arc<PathCompletionResult>>,
     retries: u8,
     scan_at: Option<Instant>,
 }
-
-const MAX_PATH_SCAN_FAILURES: u8 = 6;
-const PATH_COMPLETION_REFRESH: Duration = Duration::from_secs(1);
 
 impl PathCompletions {
     fn update(
@@ -458,13 +496,21 @@ impl PathCompletions {
         let desired = request.map(|request| (id, request));
         if self.desired != desired {
             self.clear();
+            if let Some((_, request)) = &desired {
+                let now = Instant::now();
+                self.unavailable = Some(Arc::new(request.clone().unavailable()));
+                self.pending_until = Some(now + PATH_COMPLETION_BUDGET);
+                self.scan_at = Some(now);
+            }
             self.desired = desired;
         }
     }
 
     fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
         self.desired = None;
+        self.in_flight = None;
+        self.pending_until = None;
+        self.unavailable = None;
         self.result = None;
         self.retries = 0;
         self.scan_at = None;
@@ -474,18 +520,29 @@ impl PathCompletions {
         &self,
         id: TabId,
     ) -> PathCompletionSource {
-        // A stalled refresh must not keep offering expired paths. The editor
-        // owns any cycle the user already started.
-        PathCompletionSource::Background(
-            self.desired
-                .as_ref()
-                .filter(|(tab, _)| *tab == id)
-                .and(self.result.as_ref())
-                .filter(|result| {
-                    result.scan_failed() || self.scan_at.is_some_and(|at| at > Instant::now())
-                })
-                .cloned(),
-        )
+        self.source_at(id, Instant::now())
+    }
+
+    fn source_at(
+        &self,
+        id: TabId,
+        now: Instant,
+    ) -> PathCompletionSource {
+        if self.desired.as_ref().is_none_or(|(tab, _)| *tab != id) {
+            return PathCompletionSource::Background(None);
+        }
+        let result = self
+            .result
+            .as_ref()
+            .filter(|_| self.scan_at.is_some_and(|at| at > now))
+            .cloned()
+            .or_else(|| {
+                self.unavailable
+                    .as_ref()
+                    .filter(|_| self.pending_until.is_none_or(|until| now >= until))
+                    .cloned()
+            });
+        PathCompletionSource::Background(result)
     }
 
     pub(crate) fn retry_exhausted_request(
@@ -496,30 +553,65 @@ impl PathCompletions {
             && self.retries == MAX_PATH_SCAN_FAILURES
         {
             self.retries = 0;
+            self.scan_at = Some(Instant::now());
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.scan_at
+            .into_iter()
+            .chain(self.in_flight.map(|(_, deadline)| deadline))
+            .min()
+    }
+
+    fn expire(
+        &mut self,
+        now: Instant,
+    ) -> bool {
+        if self.pending_until.is_some_and(|until| now >= until)
+            || self.in_flight.is_some_and(|(_, deadline)| now >= deadline)
+        {
+            self.defer_retry(now);
+            true
+        } else {
+            false
         }
     }
 
     fn start(
         &mut self,
-        scan: impl FnOnce(PathCompletionRequest) -> PathCompletionResult + Send + 'static,
+        now: Instant,
+        scan: impl FnOnce(PathCompletionRequest, Instant) -> PathCompletionResult + Send + 'static,
         deliver: impl FnOnce(TabId, u64, PathCompletionResult) + Send + 'static,
     ) -> std::io::Result<()> {
+        self.expire(now);
         let Some((id, request)) = &self.desired else {
             return Ok(());
         };
-        if self.loading
-            || self.retries == MAX_PATH_SCAN_FAILURES
-            || self.scan_at.is_some_and(|at| at > Instant::now())
-        {
+        if self.scan_at.is_none_or(|at| at > now) {
             return Ok(());
         }
+        self.result = None;
+        let Some(slot) = PathScanSlot::acquire(&PATH_SCAN_DIRECTORIES, request.directory()) else {
+            if let Some(until) = self.pending_until {
+                self.scan_at = Some(until.min(now + PATH_COMPLETION_ADMISSION_RETRY));
+            } else {
+                self.defer_retry(now);
+            }
+            return Ok(());
+        };
+        let deadline = self.pending_until.unwrap_or(now + PATH_COMPLETION_BUDGET);
+        self.generation = self.generation.wrapping_add(1);
         let (id, generation, request) = (*id, self.generation, request.clone());
         thread::Builder::new()
             .name("path-completion".into())
-            .spawn(move || deliver(id, generation, scan(request)))?;
-        self.result = None;
+            .spawn(move || {
+                let result = scan(request, deadline);
+                drop(slot);
+                deliver(id, generation, result);
+            })?;
         self.scan_at = None;
-        self.loading = true;
+        self.in_flight = Some((generation, deadline));
         Ok(())
     }
 
@@ -528,25 +620,38 @@ impl PathCompletions {
         id: TabId,
         generation: u64,
         result: PathCompletionResult,
-    ) {
-        self.loading = false;
-        if self.generation == generation && self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
+        now: Instant,
+    ) -> bool {
+        let Some((current_generation, deadline)) = self.in_flight else {
+            return false;
+        };
+        if current_generation != generation
+            || !self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
         {
-            if result.scan_failed() {
-                self.defer_retry();
-            } else {
-                self.retries = 0;
-                self.scan_at = Some(Instant::now() + PATH_COMPLETION_REFRESH);
-            }
+            return false;
+        }
+        if now >= deadline || result.scan_failed() {
+            self.defer_retry(now);
+        } else {
+            self.in_flight = None;
+            self.pending_until = None;
+            self.retries = 0;
+            self.scan_at = Some(now + PATH_COMPLETION_REFRESH);
             self.result = Some(Arc::new(result));
         }
+        true
     }
 
-    fn defer_retry(&mut self) {
+    fn defer_retry(
+        &mut self,
+        now: Instant,
+    ) {
+        self.in_flight = None;
+        self.pending_until = None;
         self.result = None;
         let delay = Duration::from_millis(100 << self.retries);
         self.retries += 1;
-        self.scan_at = (self.retries < MAX_PATH_SCAN_FAILURES).then(|| Instant::now() + delay);
+        self.scan_at = (self.retries < MAX_PATH_SCAN_FAILURES).then(|| now + delay);
     }
 }
 
@@ -573,11 +678,21 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     let id = TabId(1);
     let mut paths = PathCompletions::default();
     paths.update(id, Some(request.clone()));
-    let generation = paths.generation;
     for _ in 0..MAX_PATH_SCAN_FAILURES {
-        let result = request.clone().scan();
+        let now = paths.scan_at.unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        paths
+            .start(
+                now,
+                PathCompletionRequest::scan_until,
+                move |id, generation, result| {
+                    send.send((id, generation, result)).unwrap();
+                },
+            )
+            .unwrap();
+        let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(result.scan_failed());
-        paths.finish(id, generation, result);
+        assert!(paths.finish(id, generation, result, now));
     }
     assert!(paths.scan_at.is_none());
     let failed_settings = EditorSettings {
@@ -589,9 +704,13 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         commands41::EditOutcome::NoCompletion
     );
     paths
-        .start(|_| panic!("automatic retries are exhausted"), |_, _, _| {})
+        .start(
+            Instant::now(),
+            |_, _| panic!("automatic retries are exhausted"),
+            |_, _, _| {},
+        )
         .unwrap();
-    assert!(!paths.loading);
+    assert!(paths.in_flight.is_none());
 
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(directory.join("file"), b"").unwrap();
@@ -599,7 +718,8 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     let (send, receive) = std::sync::mpsc::channel();
     paths
         .start(
-            PathCompletionRequest::scan,
+            Instant::now(),
+            PathCompletionRequest::scan_until,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();
             },
@@ -607,11 +727,15 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         .unwrap();
     let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!result.scan_failed());
-    paths.finish(id, generation, result);
-    assert!(matches!(
-        paths.source(id),
-        PathCompletionSource::Background(Some(_))
-    ));
+    assert!(paths.finish(id, generation, result, Instant::now()));
+    let recovered_settings = EditorSettings {
+        path_completion: paths.source(id),
+        ..settings
+    };
+    assert_eq!(
+        editor.view(&recovered_settings).completion.as_deref(),
+        Some("ile")
+    );
 }
 
 #[cfg(test)]
@@ -639,7 +763,19 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     let id = TabId(1);
     let request = editor.path_completion_request(&settings).unwrap();
     paths.update(id, Some(request.clone()));
-    paths.finish(id, paths.generation, request.clone().scan());
+    let now = Instant::now();
+    let (send, receive) = std::sync::mpsc::channel();
+    paths
+        .start(
+            now,
+            PathCompletionRequest::scan_until,
+            move |id, generation, result| {
+                send.send((id, generation, result)).unwrap();
+            },
+        )
+        .unwrap();
+    let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(paths.finish(id, generation, result, now));
     assert!(paths.scan_at.is_some_and(|at| at > Instant::now()));
     settings.path_completion = paths.source(id);
     assert_eq!(
@@ -658,14 +794,15 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     let (send, receive) = std::sync::mpsc::channel();
     paths
         .start(
-            PathCompletionRequest::scan,
+            Instant::now(),
+            PathCompletionRequest::scan_until,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();
             },
         )
         .unwrap();
     let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
-    paths.finish(id, generation, result);
+    assert!(paths.finish(id, generation, result, Instant::now()));
     settings.path_completion = paths.source(id);
     assert_eq!(
         editor.displayed_view(&settings).completion.as_deref(),
@@ -680,8 +817,10 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
 
 fn start_path_completion(host: &mut WindowHost) {
     let proxy = host.render.event_proxy.clone();
+    let now = Instant::now();
     if let Err(error) = host.command.path_completions.start(
-        PathCompletionRequest::scan,
+        now,
+        PathCompletionRequest::scan_until,
         move |tab_id, generation, result| {
             proxy.send_event(WindowMessage::PathCompletionLoaded {
                 tab_id,
@@ -691,29 +830,21 @@ fn start_path_completion(host: &mut WindowHost) {
         },
     ) {
         warn!("could not start path completion: {error}");
-        host.command.path_completions.defer_retry();
+        host.command.path_completions.defer_retry(now);
     }
 }
 
 pub(crate) fn tick_path_completion(host: &mut WindowHost) -> Option<Instant> {
-    if host
-        .command
-        .path_completions
-        .scan_at
-        .is_some_and(|at| at <= Instant::now())
-    {
-        let result_expired = host
-            .command
-            .path_completions
-            .result
-            .as_ref()
-            .is_some_and(|result| !result.scan_failed());
+    let now = Instant::now();
+    let paths = &mut host.command.path_completions;
+    if paths.deadline().is_some_and(|at| at <= now) {
+        let refresh = paths.expire(now) || paths.result.is_some();
         start_path_completion(host);
-        if result_expired {
+        if refresh {
             refresh_command_editor_view(host);
         }
     }
-    host.command.path_completions.scan_at
+    host.command.path_completions.deadline()
 }
 
 pub(crate) fn finish_path_completion(
@@ -722,8 +853,13 @@ pub(crate) fn finish_path_completion(
     generation: u64,
     result: PathCompletionResult,
 ) {
-    host.command.path_completions.finish(id, generation, result);
-    refresh_command_editor_view(host);
+    if host
+        .command
+        .path_completions
+        .finish(id, generation, result, Instant::now())
+    {
+        refresh_command_editor_view(host);
+    }
 }
 
 fn command_completion_settings(config: &CommandEditorConfig) -> Vec<commands41::CommandCompletion> {
@@ -858,97 +994,121 @@ mod tests {
     }
 
     #[test]
-    fn slow_directory_scan_does_not_delay_typing_or_replace_another_tabs_offers() {
+    fn a_stalled_scan_times_out_and_does_not_block_another_tabs_directory() {
         let timeout = Duration::from_secs(5);
-        let root =
-            std::env::temp_dir().join(format!("term41-completion-worker-{}", std::process::id()));
-        let first_dir = root.join("one");
-        let second_dir = root.join("two");
-        std::fs::create_dir_all(&first_dir).unwrap();
-        std::fs::create_dir_all(&second_dir).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let first_dir = root.path().join("one");
+        let second_dir = root.path().join("two");
+        std::fs::create_dir(&first_dir).unwrap();
+        std::fs::create_dir(&second_dir).unwrap();
         std::fs::write(first_dir.join("alpha.txt"), []).unwrap();
         std::fs::write(second_dir.join("beta.txt"), []).unwrap();
-        std::fs::write(second_dir.join("bravo.txt"), []).unwrap();
-        let config = CommandEditorConfig::default();
-        let settings = |cwd, source| {
-            command_editor_settings(
-                &config,
-                None,
-                super::super::CommandEditorContext {
-                    filesystem_dir: Some(cwd),
-                    ..Default::default()
-                },
-                None,
-                Default::default(),
-                Vec::new(),
-                source,
-            )
-        };
         let mut paths = PathCompletions::default();
         let mut first = CommandEditor::new();
         let mut second = CommandEditor::new();
         let first_tab = TabId(1);
         let second_tab = TabId(2);
-        let settings_one = settings(first_dir, paths.source(first_tab));
-        let mut settings_two = settings(second_dir, paths.source(second_tab));
+        let mut settings_one = EditorSettings {
+            current_dir: Some(first_dir),
+            path_completion: paths.source(first_tab),
+            ..EditorSettings::default()
+        };
+        let mut settings_two = EditorSettings {
+            current_dir: Some(second_dir),
+            path_completion: paths.source(second_tab),
+            ..EditorSettings::default()
+        };
         editor_key(&mut first, &settings_one, Key::Character("cat ./a".into()));
         paths.update(first_tab, first.path_completion_request(&settings_one));
         let (reading, started) = mpsc::sync_channel(0);
         let (release, waiting) = mpsc::channel();
-        let (send, receive) = mpsc::channel();
-        let old_send = send.clone();
+        let (send_old, receive_old) = mpsc::channel();
+        let now = Instant::now();
         paths
             .start(
-                move |request| {
+                now,
+                move |request, _| {
                     reading.send(()).unwrap();
                     waiting.recv_timeout(timeout).unwrap();
                     request.scan()
                 },
-                move |id, generation, result| old_send.send((id, generation, result)).unwrap(),
+                move |id, generation, result| send_old.send((id, generation, result)).unwrap(),
             )
             .unwrap();
+        let deadline = paths.deadline().unwrap();
+        assert!(deadline > now && deadline <= now + PATH_COMPLETION_BUDGET);
+        settings_one.path_completion = paths.source_at(first_tab, now);
+        assert_eq!(
+            apply_input(&mut first, commands41::EditorInput::Complete, &settings_one),
+            commands41::EditOutcome::CompletionPending
+        );
         started.recv_timeout(timeout).unwrap();
+        settings_one.path_completion = paths.source_at(first_tab, deadline);
+        assert_eq!(
+            apply_input(&mut first, commands41::EditorInput::Complete, &settings_one),
+            commands41::EditOutcome::NoCompletion
+        );
+        assert_eq!(first.view(&settings_one).text, "cat ./a");
+        assert!(paths.expire(deadline));
+        editor_key(&mut first, &settings_one, Key::Character("l".into()));
+        paths.update(first_tab, first.path_completion_request(&settings_one));
+        let now = paths.scan_at.unwrap();
+        paths
+            .start(
+                now,
+                |_, _| panic!("same directory still occupies a slot"),
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert!(paths.in_flight.is_none());
+        assert!(paths.deadline().is_some_and(|at| at > now));
+        settings_one.path_completion = paths.source_at(first_tab, now + PATH_COMPLETION_BUDGET);
+        assert_eq!(
+            apply_input(&mut first, commands41::EditorInput::Complete, &settings_one),
+            commands41::EditOutcome::NoCompletion
+        );
 
         editor_key(&mut second, &settings_two, Key::Character("cat ./b".into()));
         paths.update(second_tab, second.path_completion_request(&settings_two));
         editor_key(&mut second, &settings_two, Key::Character("e".into()));
         paths.update(second_tab, second.path_completion_request(&settings_two));
-        assert_eq!(
-            command_editor_view(&mut second, &settings_two, false)
-                .unwrap()
-                .text,
-            "cat ./be"
-        );
+        assert_eq!(second.view(&settings_two).text, "cat ./be");
+        let (send, receive) = mpsc::channel();
+        let now = Instant::now();
         paths
             .start(
-                |_| panic!("second scan must wait for the first"),
-                |_, _, _| {},
-            )
-            .unwrap();
-        release.send(()).unwrap();
-
-        let (id, generation, result) = receive.recv_timeout(timeout).unwrap();
-        paths.finish(id, generation, result);
-        assert!(matches!(
-            paths.source(second_tab),
-            PathCompletionSource::Background(None)
-        ));
-        paths
-            .start(
-                PathCompletionRequest::scan,
+                now,
+                PathCompletionRequest::scan_until,
                 move |id, generation, result| {
                     send.send((id, generation, result)).unwrap();
                 },
             )
             .unwrap();
-        let (id, generation, result) = receive.recv_timeout(timeout).unwrap();
-        assert_eq!(id, second_tab);
-        paths.finish(id, generation, result);
+        let next = receive.recv_timeout(timeout).unwrap();
+        assert_eq!(next.0, second_tab);
+        release.send(()).unwrap();
+        let (id, generation, result) = receive_old.recv_timeout(timeout).unwrap();
+        assert!(!result.scan_failed());
+        assert!(!paths.finish(id, generation, result, now));
+        assert!(paths.finish(next.0, next.1, next.2, now));
+
         settings_two.path_completion = paths.source(second_tab);
         let view = command_editor_view(&mut second, &settings_two, false).unwrap();
         assert_eq!(view.completion.as_deref(), Some("ta.txt"));
         editor_key(&mut second, &settings_two, Key::Named(NamedKey::ArrowRight));
         assert_eq!(second.view(&settings_two).text, "cat ./beta.txt");
-        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_scan_slots_are_bounded_and_reusable() {
+        let scans = parking_lot::Mutex::new(Vec::new());
+        let mut slots: Vec<_> = (0..MAX_PATH_SCANS)
+            .map(|index| PathScanSlot::acquire(&scans, Path::new(&index.to_string())).unwrap())
+            .collect();
+        let extra = Path::new("extra");
+        assert!(PathScanSlot::acquire(&scans, extra).is_none());
+        drop(slots.pop());
+        assert!(PathScanSlot::acquire(&scans, Path::new("0")).is_none());
+        assert!(PathScanSlot::acquire(&scans, extra).is_some());
     }
 }

@@ -43,18 +43,17 @@ impl CompletionOffer {
 pub(crate) struct DisplayedCompletion {
     pub(crate) buffer: String,
     pub(crate) cursor: usize,
-    pub(crate) current_dir: Option<std::path::PathBuf>,
     pub(crate) offer: Option<CompletionOffer>,
 }
 
-pub(crate) fn discard_paths_for_other_directory(
+pub(crate) fn discard_paths_for_other_request(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) {
     if editor
         .path_cycle
         .as_ref()
-        .is_some_and(|cycle| Some(&cycle.current_dir) != settings.current_dir.as_ref())
+        .is_some_and(|cycle| !cycle.matches_request(editor, settings))
     {
         editor.path_cycle = None;
     }
@@ -226,10 +225,11 @@ fn take_completion_offer(
     if let Some(displayed) = editor.displayed_completion.take()
         && displayed.cursor == editor.cursor
         && displayed.buffer == editor.buffer
-        && (!matches!(displayed.offer, Some(CompletionOffer::Path(_)))
-            || displayed.current_dir == settings.current_dir)
     {
-        return displayed.offer;
+        return displayed.offer.filter(|offer| match offer {
+            CompletionOffer::Path(cycle) => cycle.is_displayed_offer_current(editor, settings),
+            CompletionOffer::Ranked(_) => true,
+        });
     }
     completion_offer(editor, settings)
 }
@@ -561,7 +561,7 @@ pub(crate) fn sync_completion_sources(
             allow_multiline_history: settings.allow_multiline_history,
         };
     }
-    discard_paths_for_other_directory(editor, settings);
+    discard_paths_for_other_request(editor, settings);
 }
 
 fn command_completion_candidates(

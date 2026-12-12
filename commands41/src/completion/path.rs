@@ -3,6 +3,7 @@ use std::collections::BinaryHeap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use super::CompletionDirection;
 use crate::CommandEditor;
@@ -36,13 +37,38 @@ pub struct PathCompletionResult {
 impl PathCompletionRequest {
     /// Resolve a completion off the input thread with bounded work and results.
     pub fn scan(self) -> PathCompletionResult {
+        self.scan_with_deadline(None)
+    }
+
+    pub fn scan_until(
+        self,
+        deadline: Instant,
+    ) -> PathCompletionResult {
+        self.scan_with_deadline(Some(deadline))
+    }
+
+    fn scan_with_deadline(
+        self,
+        deadline: Option<Instant>,
+    ) -> PathCompletionResult {
         const MAX_DIRECTORY_ENTRIES: usize = 100_000;
         const MAX_PATH_CANDIDATES: usize = 256;
         let candidates =
-            path_completion_candidates(&self, MAX_DIRECTORY_ENTRIES, MAX_PATH_CANDIDATES);
+            path_completion_candidates(&self, MAX_DIRECTORY_ENTRIES, MAX_PATH_CANDIDATES, deadline);
         PathCompletionResult {
             request: self,
             candidates,
+        }
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn unavailable(self) -> PathCompletionResult {
+        PathCompletionResult {
+            request: self,
+            candidates: None,
         }
     }
 }
@@ -101,8 +127,7 @@ struct PathCompletionWord {
 pub(crate) struct PathCompletionCycle {
     pub(crate) base: String,
     pub(crate) cursor: usize,
-    pub(crate) current_dir: PathBuf,
-    word: String,
+    request: PathCompletionRequest,
     explicit: bool,
     pub(crate) candidates: Vec<PathCompletionCandidate>,
     pub(crate) index: usize,
@@ -113,9 +138,34 @@ impl PathCompletionCycle {
         self.explicit
     }
 
+    pub(super) fn matches_request(
+        &self,
+        editor: &CommandEditor,
+        settings: &EditorSettings,
+    ) -> bool {
+        editor.path_completion_request(settings).as_ref() == Some(&self.request)
+    }
+
+    pub(super) fn is_displayed_offer_current(
+        &self,
+        editor: &CommandEditor,
+        settings: &EditorSettings,
+    ) -> bool {
+        self.matches_request(editor, settings)
+            && match &settings.path_completion {
+                crate::PathCompletionSource::Inline => true,
+                crate::PathCompletionSource::Background(result) => {
+                    result.as_ref().is_some_and(|result| {
+                        result.request == self.request
+                            && result.candidates.as_ref() == Some(&self.candidates)
+                    })
+                }
+            }
+    }
+
     pub(super) fn current_suffix(&self) -> Option<&str> {
         let candidate = self.candidates.get(self.index)?;
-        Some(&candidate.completed_word[self.word.len()..])
+        Some(&candidate.completed_word[self.request.word.len()..])
     }
 
     pub(super) fn advance(&mut self) -> bool {
@@ -161,23 +211,21 @@ pub(super) fn path_completion_offer(
     let request = editor.path_completion_request(settings)?;
     let candidates = match &settings.path_completion {
         crate::PathCompletionSource::Inline => {
-            path_completion_candidates(&request, usize::MAX, usize::MAX)?
+            path_completion_candidates(&request, usize::MAX, usize::MAX, None)?
         }
         crate::PathCompletionSource::Background(result) => {
             let result = result.as_ref().filter(|result| result.request == request)?;
             result.candidates.clone()?
         }
     };
-    let word = request.word;
     if candidates.is_empty() {
         return None;
     }
     Some(PathCompletionCycle {
         base: editor.buffer.clone(),
         cursor: editor.cursor,
-        current_dir: request.current_dir,
-        explicit: request.quote.is_some() || is_explicit_path(&word),
-        word,
+        explicit: request.quote.is_some() || is_explicit_path(&request.word),
+        request,
         candidates,
         index: 0,
     })
@@ -429,9 +477,19 @@ fn path_completion_candidates(
     request: &PathCompletionRequest,
     max_entries: usize,
     max_candidates: usize,
+    deadline: Option<Instant>,
 ) -> Option<Vec<PathCompletionCandidate>> {
+    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    if expired() {
+        return None;
+    }
+    let mut entries = fs::read_dir(&request.directory).ok()?.take(max_entries);
     let mut candidates = BinaryHeap::new();
-    for entry in fs::read_dir(&request.directory).ok()?.take(max_entries) {
+    loop {
+        if expired() {
+            return None;
+        }
+        let Some(entry) = entries.next() else { break };
         let entry = entry.ok()?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -442,6 +500,9 @@ fn path_completion_candidates(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        if expired() {
+            return None;
+        }
         let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
         let suffix = if is_dir { format!("{name}/") } else { name };
         let Some(remainder) = suffix.strip_prefix(&request.entry_prefix) else {
@@ -469,7 +530,7 @@ fn path_completion_candidates(
             *last = candidate;
         }
     }
-    Some(candidates.into_sorted_vec())
+    (!expired()).then(|| candidates.into_sorted_vec())
 }
 
 fn encode_path_completion_text(
