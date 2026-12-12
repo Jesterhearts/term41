@@ -1278,34 +1278,27 @@ pub(crate) fn csi_apply(
                     && rows != viewport.rows
                 {
                     let page_rows = screen::page_rows(screen).unwrap_or(rows.max(viewport.rows));
-                    for screen in [&mut *screen, &mut *stash] {
-                        screen::resize_page_memory(
-                            screen,
-                            &Viewport {
-                                rows,
-                                cols: viewport.cols,
-                                top: 0,
-                            },
-                            page_rows,
-                        );
-                    }
-                    let old_cols = viewport.cols;
-                    let old_total_rows = viewport.rows + screen::status_line_rows(screen);
+                    let cols = viewport.cols;
+                    let old_total_rows = crate::lifecycle_ops::total_rows(screen, viewport);
                     // DECSNLS requests main rows. Add space for the status line
                     // so it can reappear if it was hidden.
                     let new_total_rows = rows + screen::configured_status_line_rows(screen);
                     for screen in [&mut *screen, &mut *stash] {
-                        let old_rows =
-                            old_total_rows.saturating_sub(screen::status_line_rows(screen));
-                        let new_rows = screen::fit_status_line(screen, new_total_rows);
-                        screen::resize_screen(screen, old_cols, old_rows, old_cols, new_rows, None);
+                        let (old_rows, new_rows) =
+                            screen::fit_resize_rows(screen, old_total_rows, new_total_rows);
+                        screen::resize_page_memory(
+                            screen,
+                            &Viewport {
+                                rows: new_rows,
+                                cols,
+                                top: 0,
+                            },
+                            page_rows,
+                        );
+                        screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
                     }
                     viewport.rows = rows;
-                    *pending_resize =
-                        Some((viewport.cols, rows + screen::status_line_rows(screen)));
-                    screen.scroll_top = 0;
-                    screen.scroll_bottom = rows.saturating_sub(1);
-                    screen.cursor.row = screen.cursor.row.min(rows.saturating_sub(1));
+                    *pending_resize = Some((cols, new_total_rows));
                 }
             }
             ResizeCsiAction::WindowLines(lines) => {

@@ -346,6 +346,17 @@ pub(super) fn fit_status_line(
     total_rows - status_line_rows(screen)
 }
 
+/// Return the old and new main-display heights for a resize of this buffer.
+pub(super) fn fit_resize_rows(
+    screen: &mut Screen,
+    old_total_rows: u32,
+    new_total_rows: u32,
+) -> (u32, u32) {
+    let old_rows = old_total_rows.saturating_sub(status_line_rows(screen));
+    let new_rows = fit_status_line(screen, new_total_rows);
+    (old_rows, new_rows)
+}
+
 pub(super) fn ensure_status_line(
     screen: &mut Screen,
     cols: u32,

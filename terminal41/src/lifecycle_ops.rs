@@ -1463,11 +1463,9 @@ pub(crate) fn resize(
     on_alt_screen: bool,
 ) {
     let old_cols = viewport.cols;
-    let old_active_rows = viewport.rows;
-    let old_total_rows = old_active_rows + screen::status_line_rows(active);
-    let old_stash_rows = old_total_rows.saturating_sub(screen::status_line_rows(stash));
-    let new_active_rows = screen::fit_status_line(active, rows);
-    let new_stash_rows = screen::fit_status_line(stash, rows);
+    let old_total_rows = total_rows(active, viewport);
+    let (old_active_rows, new_active_rows) = screen::fit_resize_rows(active, old_total_rows, rows);
+    let (old_stash_rows, new_stash_rows) = screen::fit_resize_rows(stash, old_total_rows, rows);
 
     let (active_metadata, stash_metadata) = if on_alt_screen {
         (None, Some(metadata))

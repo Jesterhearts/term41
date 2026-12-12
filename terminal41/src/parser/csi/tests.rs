@@ -563,6 +563,33 @@ fn decsnls_resizes_visible_rows_and_activates_page_memory() {
 }
 
 #[test]
+fn decsnls_keeps_alternate_pages_separate_with_primary_status_line() {
+    let mut term = TestTerm::new_80x24();
+    term.allow_host_resize();
+    term.process(b"\x1b[2$~\x1b[1$}status\x1b[0$}\x1b[36*|");
+    assert_eq!(term.viewport.rows, 36);
+    assert_eq!(term.take_pending_host_resize(), Some((80, 37)));
+    let status = crate::view::status_line_row(&term.active).unwrap();
+    assert_eq!(status.cells.concat().trim_end(), "status");
+
+    term.process(b"\x1b[?47h");
+    assert_eq!(term.viewport.rows, 37);
+
+    // Write on both sides of the boundary between alternate pages 1 and 2.
+    term.process(b"\x1b[1UB\x1b[1V\x1b[37;1HA");
+    assert_eq!(term.row_text(36).trim_end(), "A");
+    term.process(b"\x1b[1U");
+    assert_eq!(term.row_text(0).trim_end(), "B");
+    term.process(b"\x1b[1V");
+    assert_eq!(term.row_text(36).trim_end(), "A");
+
+    term.process(b"\x1b[?47l");
+    assert_eq!(term.viewport.rows, 36);
+    let status = crate::view::status_line_row(&term.active).unwrap();
+    assert_eq!(status.cells.concat().trim_end(), "status");
+}
+
+#[test]
 fn window_line_request_does_not_enable_page_memory() {
     let (mut screen, mut viewport) = setup();
     feed(b"\x1b[72t", &mut screen, &mut viewport);
