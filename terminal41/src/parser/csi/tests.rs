@@ -39,6 +39,8 @@ fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
     for (scroll, expected) in [
         (b"\x1b[2 @", ["AGA  ", "LMN  "]),
         (b"\x1b[2 A", ["  AFA", "  JKL"]),
+        (b"\x1b[9 @", ["     ", "     "]),
+        (b"\x1b[9 A", ["     ", "     "]),
     ] {
         let mut term = TestTerm::new(5, 4, 0, 16, 8);
         term.process(b"01234\r\nAFAGA\r\nJKLMN\r\n56789\x1b[2;3r");
@@ -57,8 +59,8 @@ fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
         assert_eq!(term.row_text(1), expected[0]);
         assert_eq!(term.row_text(2), expected[1]);
         assert_eq!(term.row_text(3), "56789");
-        // The selected cell still contains "A", but scrolling invalidates its
-        // row.
+        // Scrolling invalidates the selected row even when the selected cell
+        // still contains "A".
         assert!(!term.has_selection());
     }
 }

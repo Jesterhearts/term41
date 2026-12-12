@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use super::edit::HorizontalDirection;
+use super::edit::shift_rows_horizontally;
 use super::sized;
 use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
 use crate::image::rebase_images_after_front_trim;
 use crate::image::shift_anchored_cells_down;
-use crate::image::shift_anchored_cells_left;
-use crate::image::shift_anchored_cells_right;
 use crate::image::shift_anchored_cells_up;
 use crate::image::shift_in_region;
 use crate::screen::grid::Grid;
@@ -298,7 +298,15 @@ pub(crate) fn scroll_left(
     bottom: u32,
     n: u32,
 ) {
-    scroll_horizontally(grid, viewport, images, top, bottom, n, Direction::Left);
+    scroll_horizontally(
+        grid,
+        viewport,
+        images,
+        top,
+        bottom,
+        n,
+        HorizontalDirection::Left,
+    );
 }
 
 pub(crate) fn scroll_right(
@@ -309,12 +317,15 @@ pub(crate) fn scroll_right(
     bottom: u32,
     n: u32,
 ) {
-    scroll_horizontally(grid, viewport, images, top, bottom, n, Direction::Right);
-}
-
-enum Direction {
-    Left,
-    Right,
+    scroll_horizontally(
+        grid,
+        viewport,
+        images,
+        top,
+        bottom,
+        n,
+        HorizontalDirection::Right,
+    );
 }
 
 fn scroll_horizontally(
@@ -324,7 +335,7 @@ fn scroll_horizontally(
     top: u32,
     bottom: u32,
     n: u32,
-    direction: Direction,
+    direction: HorizontalDirection,
 ) {
     let cols = viewport.cols as usize;
     let count = (n as usize).min(cols);
@@ -334,7 +345,7 @@ fn scroll_horizontally(
     let first_visible = grid.ensure_viewport_rows(viewport);
     let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
     grid.record_scrolled_rows(rows.clone());
-    shift_cells_horizontally(grid, images, rows, 0..cols, count, direction);
+    shift_rows_horizontally(grid, images, rows, 0..cols, count, direction);
 }
 
 pub(crate) fn insert_cols(
@@ -354,7 +365,7 @@ pub(crate) fn insert_cols(
         top,
         bottom,
         n,
-        Direction::Right,
+        HorizontalDirection::Right,
     );
 }
 
@@ -375,7 +386,7 @@ pub(crate) fn delete_cols(
         top,
         bottom,
         n,
-        Direction::Left,
+        HorizontalDirection::Left,
     );
 }
 
@@ -387,7 +398,7 @@ fn shift_columns(
     top: u32,
     bottom: u32,
     n: u32,
-    direction: Direction,
+    direction: HorizontalDirection,
 ) {
     let count = n.min(columns.end.saturating_sub(columns.start)) as usize;
     if count == 0 {
@@ -396,31 +407,5 @@ fn shift_columns(
     let first_visible = grid.ensure_viewport_rows(viewport);
     let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
     let cols = columns.start as usize..columns.end as usize;
-    shift_cells_horizontally(grid, images, rows, cols, count, direction);
-}
-
-fn shift_cells_horizontally(
-    grid: &mut Grid,
-    images: &mut BTreeMap<u64, PlacedImage>,
-    rows: Range<usize>,
-    cols: Range<usize>,
-    count: usize,
-    direction: Direction,
-) {
-    let Range { start, end } = cols;
-    let (source, dest) = match direction {
-        Direction::Left => (start + count..end, start),
-        Direction::Right => (start..end - count, start + count),
-    };
-    for row in rows.clone() {
-        super::edit::shift_row_cells(grid, row, cols.clone(), source.clone(), dest);
-    }
-    match direction {
-        Direction::Left => {
-            shift_anchored_cells_left(images, rows.start, rows.end, start, end, count)
-        }
-        Direction::Right => {
-            shift_anchored_cells_right(images, rows.start, rows.end, start, end, count)
-        }
-    }
+    shift_rows_horizontally(grid, images, rows, cols, count, direction);
 }

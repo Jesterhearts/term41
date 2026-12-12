@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -1414,66 +1415,28 @@ fn clear_anchors_where(
     images.retain(|_, image| image.is_kitty || !contains(image.row, image.col as usize));
 }
 
-/// Move image anchors left inside a rectangular cell range, matching a cell
-/// copy-left operation. Anchors shifted out of the rectangle are removed.
-pub(super) fn shift_anchored_cells_left(
+/// Move image roots with the cells copied from `source` to `dest`. Inside
+/// the edited rectangle, roots outside the copied range are removed.
+pub(super) fn shift_anchored_columns(
     images: &mut BTreeMap<u64, PlacedImage>,
-    top_row: usize,
-    bottom_row: usize,
-    left_col: usize,
-    right_col: usize,
-    count: usize,
+    rows: Range<usize>,
+    columns: Range<usize>,
+    source: Range<usize>,
+    dest: usize,
 ) {
-    if top_row >= bottom_row || left_col >= right_col || count == 0 {
+    if rows.is_empty() {
         return;
     }
 
-    let count = count.min(right_col - left_col);
-    let removed_until = left_col + count;
-    retain_image_roots(images, |img| {
-        if img.row < top_row || img.row >= bottom_row {
+    retain_image_roots(images, |image| {
+        let col = image.col as usize;
+        if !rows.contains(&image.row) || !columns.contains(&col) {
             return true;
         }
-        let col = img.col as usize;
-        if col < left_col || col >= right_col {
-            return true;
-        }
-        if col < removed_until {
+        if !source.contains(&col) {
             return false;
         }
-        img.col = (col - count) as u32;
-        true
-    });
-}
-
-/// Move image anchors right inside a rectangular cell range, matching a cell
-/// copy-right operation. Anchors shifted out of the rectangle are removed.
-pub(super) fn shift_anchored_cells_right(
-    images: &mut BTreeMap<u64, PlacedImage>,
-    top_row: usize,
-    bottom_row: usize,
-    left_col: usize,
-    right_col: usize,
-    count: usize,
-) {
-    if top_row >= bottom_row || left_col >= right_col || count == 0 {
-        return;
-    }
-
-    let count = count.min(right_col - left_col);
-    let kept_until = right_col - count;
-    retain_image_roots(images, |img| {
-        if img.row < top_row || img.row >= bottom_row {
-            return true;
-        }
-        let col = img.col as usize;
-        if col < left_col || col >= right_col {
-            return true;
-        }
-        if col >= kept_until {
-            return false;
-        }
-        img.col = (col + count) as u32;
+        image.col = (dest + (col - source.start)) as u32;
         true
     });
 }
@@ -1803,6 +1766,57 @@ mod tests {
 
         let img = term.active.images.get(&id).expect("image retained");
         assert_eq!(img.col, 3);
+    }
+
+    #[test]
+    fn column_edits_clip_anchors_at_the_rectangle_edges() {
+        for (edit, clipped_col, moved_col, expected) in
+            [(b'}', 4, 4, "AB CDF"), (b'~', 2, 2, "ABDE F")]
+        {
+            let mut term = TestTerm::new(6, 4, 0, 16, 8);
+            term.process(b"123456\r\nABCDEF\r\nabcdef\r\n789012");
+            term.process(b"\x1b[2;3r\x1b[?69h\x1b[2;5s\x1b[2;3H");
+            let outside = [(0, 3), (1, 1), (1, 5), (3, 3)]
+                .map(|(row, col)| (place_test_image(&mut term, row, col, 16), (row, col)));
+            let moved = place_test_image(&mut term, 1, 3, 16);
+            let clipped = place_test_image(&mut term, 2, clipped_col, 16);
+
+            term.process(&[0x1b, b'[', b'\'', edit]);
+
+            assert_eq!(term.row_text(1), expected);
+            assert_eq!(term.active.images[&moved].col, moved_col);
+            assert!(!term.active.images.contains_key(&clipped));
+
+            term.process(&[0x1b, b'[', b'9', b'\'', edit]);
+
+            assert_eq!(term.row_text(1), "AB   F");
+            assert_eq!(term.row_text(2), "ab   f");
+            assert_eq!(term.active.images.len(), outside.len());
+            for (id, anchor) in outside {
+                let image = &term.active.images[&id];
+                assert_eq!((image.row, image.col), anchor);
+            }
+        }
+    }
+
+    #[test]
+    fn character_edits_clip_anchors_at_the_double_width_display_limit() {
+        for edit in [b"\x1b[9@", b"\x1b[9P"] {
+            let mut term = TestTerm::new(8, 2, 0, 16, 8);
+            term.process(b"\x1b#6ABCD\x1b[1;2H");
+            let kept = place_test_image(&mut term, 0, 0, 16);
+            let clipped = place_test_image(&mut term, 0, 3, 16);
+            let hidden = place_test_image(&mut term, 0, 4, 16);
+            let next_row = place_test_image(&mut term, 1, 3, 16);
+
+            term.process(edit);
+
+            assert_eq!(term.row_text(0).trim_end(), "A");
+            assert!(!term.active.images.contains_key(&clipped));
+            assert_eq!(term.active.images[&kept].col, 0);
+            assert_eq!(term.active.images[&hidden].col, 4);
+            assert_eq!(term.active.images[&next_row].col, 3);
+        }
     }
 
     #[test]

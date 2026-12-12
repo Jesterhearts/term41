@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::sized;
 use crate::Viewport;
 use crate::image::PlacedImage;
 use crate::image::clear_anchored_cells;
 use crate::image::clip_inline_images_above_viewport;
-use crate::image::shift_anchored_cells_left;
-use crate::image::shift_anchored_cells_right;
+use crate::image::shift_anchored_columns;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
 
@@ -253,19 +253,15 @@ pub(crate) fn delete_chars(
     n: u16,
     end_col: u32,
 ) {
-    let active = grid.active_row_index(cursor, viewport);
-    let row = &grid.rows[active];
-    let cols = end_col
-        .min(row.line_attr.display_cols(viewport.cols))
-        .min(row.len()) as usize;
-    let col = cursor.col as usize;
-    let count = (n as usize).min(cols.saturating_sub(col));
-    if count == 0 {
-        return;
-    }
-
-    shift_row_cells(grid, active, col..cols, col + count..cols, col);
-    shift_anchored_cells_left(images, active, active + 1, col, cols, count);
+    shift_row_chars(
+        grid,
+        cursor,
+        viewport,
+        images,
+        n,
+        end_col,
+        HorizontalDirection::Left,
+    );
 }
 
 pub(crate) fn shift_chars(
@@ -276,6 +272,26 @@ pub(crate) fn shift_chars(
     n: u16,
     end_col: u32,
 ) {
+    shift_row_chars(
+        grid,
+        cursor,
+        viewport,
+        images,
+        n,
+        end_col,
+        HorizontalDirection::Right,
+    );
+}
+
+fn shift_row_chars(
+    grid: &mut Grid,
+    cursor: &Cursor,
+    viewport: &Viewport,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    n: u16,
+    end_col: u32,
+    direction: HorizontalDirection,
+) {
     let active = grid.active_row_index(cursor, viewport);
     let row = &grid.rows[active];
     let cols = end_col
@@ -287,26 +303,47 @@ pub(crate) fn shift_chars(
         return;
     }
 
-    shift_row_cells(grid, active, col..cols, col..cols - count, col + count);
-    shift_anchored_cells_right(images, active, active + 1, col, cols, count);
+    shift_rows_horizontally(
+        grid,
+        images,
+        active..active + 1,
+        col..cols,
+        count,
+        direction,
+    );
 }
 
-pub(super) fn shift_row_cells(
+pub(super) enum HorizontalDirection {
+    Left,
+    Right,
+}
+
+/// Shift the caller's column range by a count already clamped to its width.
+pub(super) fn shift_rows_horizontally(
     grid: &mut Grid,
-    row: usize,
-    affected: std::ops::Range<usize>,
-    source: std::ops::Range<usize>,
-    dest: usize,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    rows: Range<usize>,
+    columns: Range<usize>,
+    count: usize,
+    direction: HorizontalDirection,
 ) {
-    grid.track_selection_row(row);
-    sized::prepare_column_shift(grid, row, affected.clone(), source.clone(), dest);
-    grid.rows[row].shift_cells(
-        affected,
-        source,
-        dest,
-        (grid.default_fg, grid.default_fg_source),
-        (grid.default_bg, grid.default_bg_source),
-    );
+    let Range { start, end } = columns;
+    let (source, dest) = match direction {
+        HorizontalDirection::Left => (start + count..end, start),
+        HorizontalDirection::Right => (start..end - count, start + count),
+    };
+    for row in rows.clone() {
+        grid.track_selection_row(row);
+        sized::prepare_column_shift(grid, row, columns.clone(), source.clone(), dest);
+        grid.rows[row].shift_cells(
+            columns.clone(),
+            source.clone(),
+            dest,
+            (grid.default_fg, grid.default_fg_source),
+            (grid.default_bg, grid.default_bg_source),
+        );
+    }
+    shift_anchored_columns(images, rows, columns, source, dest);
 }
 
 pub(crate) fn erase_chars(

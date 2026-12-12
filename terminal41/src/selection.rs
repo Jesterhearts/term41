@@ -815,8 +815,8 @@ mod integration_tests {
             term.inner.selection.as_ref(),
             &term.inner.active,
             &term.inner.viewport,
+            0,
             1,
-            0
         ));
         assert!(is_cell_selected(
             term.inner.selection.as_ref(),
