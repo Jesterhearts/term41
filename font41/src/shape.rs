@@ -292,6 +292,12 @@ fn shape_with_font_fallback(
         partial: &mut partial,
     };
     for pass in 0..2 {
+        if pass == 1 {
+            shape_with_system_fonts(font_system, &inputs, &runs, true, &mut apply_state);
+            if all_visible_cells_covered(inputs.cells, apply_state.has_glyph) {
+                return;
+            }
+        }
         let preferred_fonts = (pass == 0)
             .then_some(0..=final_font_index)
             .into_iter()
@@ -317,9 +323,6 @@ fn shape_with_font_fallback(
                 continue;
             }
 
-            if pass == 1 && font_idx == final_font_index {
-                shape_with_system_fonts(font_system, &inputs, &runs, true, &mut apply_state);
-            }
             let Some(font_candidate) =
                 load_font_candidate(font_idx, inputs.fonts, &font_system.final_font)
             else {

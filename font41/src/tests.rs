@@ -505,19 +505,22 @@ fn ambiguous_grapheme_width_measures_the_two_cell_fallback() {
     assert_eq!(widths.columns(&cells[0], attrs[0]), 2);
 }
 
+fn color_fixture_face(
+    name: &str,
+    cp: u16,
+) -> fontdb::FaceInfo {
+    let mut data = include_bytes!("../resources/fonts/colr-clip-test.ttf").to_vec();
+    remap_fixture(&mut data, cp, cp + 1);
+    fontdb::FaceInfo {
+        source: fontdb::Source::Binary(Arc::new(data)),
+        ..face_info(&[name], fontdb::Weight::NORMAL, fontdb::Style::Normal)
+    }
+}
+
 #[test]
 fn installed_color_emoji_takes_precedence_only_for_emoji_presentation() {
     let mut db = fontdb::Database::new();
-    let mut data = include_bytes!("../resources/fonts/colr-clip-test.ttf").to_vec();
-    remap_fixture(&mut data, 0x2600, 0x2601);
-    db.push_face_info(fontdb::FaceInfo {
-        source: fontdb::Source::Binary(Arc::new(data)),
-        ..face_info(
-            &["Installed Color"],
-            fontdb::Weight::NORMAL,
-            fontdb::Style::Normal,
-        )
-    });
+    db.push_face_info(color_fixture_face("Installed Color", 0x2600));
     let mut fonts = fixture_system(db, None);
     for (text, expected) in [("☀\u{fe0e}", 0), ("☀\u{fe0f}", 1)] {
         let glyphs = fonts.shape_row(&[SmolStr::new(text)], &[CellAttrs::empty()]);
@@ -525,5 +528,59 @@ fn installed_color_emoji_takes_precedence_only_for_emoji_presentation() {
         let glyph = &glyphs[0];
         let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
         assert_eq!(raster.is_color, expected == 1);
+    }
+}
+
+#[test]
+fn configured_monochrome_defers_to_installed_color_for_emoji_presentation() {
+    for (cp, emoji, text) in [
+        (0x2600, "☀\u{fe0f}", "☀\u{fe0e}"),
+        (0x231a, "⌚", "⌚\u{fe0e}"),
+    ] {
+        let mut db = fontdb::Database::new();
+        db.push_face_info(fixture_face("Configured Mono", cp, false));
+        db.push_face_info(fixture_face("Installed Mono", cp, false));
+        db.push_face_info(color_fixture_face("Unrelated Color", 0x2615));
+        let shape = |fonts: &mut FontSystem, cluster| {
+            let cells = [SmolStr::new(cluster), SmolStr::default()];
+            let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
+            let glyph = &glyphs[0];
+            assert_eq!((glyph.col, glyph.cells_wide), (0, 2));
+            let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 2);
+            assert!(raster.bitmap.iter().any(|&channel| channel != 0));
+            (glyph.font_index, raster.is_color)
+        };
+        let loaded_faces = |fonts: &FontSystem| {
+            fonts
+                .fonts
+                .system
+                .faces
+                .iter()
+                .map(|face| face.is_loaded())
+                .collect::<Vec<_>>()
+        };
+        let mut fonts = fixture_system(db.clone(), Some("Configured Mono"));
+        assert_eq!(shape(&mut fonts, emoji), (0, false));
+        assert_eq!(loaded_faces(&fonts), [false, false]);
+
+        db.push_face_info(color_fixture_face("Installed Color", cp));
+        db.push_face_info(color_fixture_face("Other Color", cp));
+        let mut fonts = fixture_system(db.clone(), Some("Configured Mono"));
+        let metrics = (fonts.cell_width, fonts.cell_height, fonts.baseline_offset());
+        let generation = fonts.font_generation();
+        assert_eq!(shape(&mut fonts, text), (0, false));
+        assert_eq!(loaded_faces(&fonts), [false, false, false, false]);
+        assert_eq!(shape(&mut fonts, emoji), (4, true));
+        assert_eq!(loaded_faces(&fonts), [false, false, true, false]);
+        assert_eq!(
+            metrics,
+            (fonts.cell_width, fonts.cell_height, fonts.baseline_offset())
+        );
+        assert_eq!(generation, fonts.font_generation());
+
+        let mut fonts = fixture_system(db, Some("Configured Mono, Other Color"));
+        assert_eq!(shape(&mut fonts, emoji), (1, true));
+        assert_eq!(shape(&mut fonts, text), (0, false));
+        assert_eq!(loaded_faces(&fonts), [false, false, false]);
     }
 }
