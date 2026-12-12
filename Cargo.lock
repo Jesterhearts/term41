@@ -685,6 +685,7 @@ dependencies = [
  "shellexpand",
  "smol_str 0.3.7",
  "strum",
+ "tempfile",
  "toml",
  "tracing",
  "utils41",

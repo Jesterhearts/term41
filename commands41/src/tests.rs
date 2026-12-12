@@ -525,69 +525,6 @@ fn history_arrows_restore_draft() {
 }
 
 #[test]
-fn history_arrows_keep_navigating_when_selected_entry_has_completions() {
-    let mut editor = CommandEditor::new();
-    let settings = EditorSettings {
-        history_entries: vec![
-            HistoryEntry::external("cargo check"),
-            HistoryEntry::external("cargo clippy"),
-            HistoryEntry::external("cargo"),
-        ],
-        ..EditorSettings::default()
-    };
-
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo");
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo clippy");
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::HistoryNext, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo");
-}
-
-#[test]
-fn tab_completion_accepts_history_navigation_before_editing() {
-    let mut editor = CommandEditor::new();
-    let settings = EditorSettings {
-        history_entries: vec![
-            HistoryEntry::external("cargo check"),
-            HistoryEntry::external("cargo clippy"),
-            HistoryEntry::external("cargo"),
-        ],
-        ..EditorSettings::default()
-    };
-
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo");
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::Complete, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo clippy");
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo");
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::HistoryNext, &settings),
-        EditOutcome::Updated
-    );
-    assert_eq!(editor.view(&settings).text, "cargo clippy");
-}
-
-#[test]
 fn tab_completion_accepts_one_history_path_element() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings {

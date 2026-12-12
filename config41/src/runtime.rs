@@ -1279,16 +1279,8 @@ mod tests {
 
     #[test]
     fn startup_trims_only_for_an_explicit_valid_persistent_history_limit() {
-        let stamp = std::time::SystemTime::UNIX_EPOCH
-            .elapsed()
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "term41-startup-config-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         let default_limit = Config::default()
             .command_editor
             .max_persistent_history_per_dir;
@@ -1328,7 +1320,6 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             check(limit, trim);
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1972,12 +1963,8 @@ mod tests {
 
         use crate::CommandEditorConfig;
 
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "term41-config-coalesced-opens-{}-{stamp}",
-            std::process::id()
-        ));
-        let path = base.join("config.toml");
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
         let current = Mutex::new(Some(Config {
             opacity: 0.7,
             font_size: 31.0,
@@ -2040,7 +2027,7 @@ mod tests {
                 assert_eq!(config.command_editor.max_persistent_history_per_dir, 90);
             }
 
-            let staged = base.join("staged.toml");
+            let staged = base.path().join("staged.toml");
             std::fs::write(&staged, "scrollback_lines = 12000").unwrap();
             std::fs::rename(staged, &path).unwrap();
             report(EventKind::Modify(ModifyKind::Name(RenameMode::To)));
@@ -2053,7 +2040,6 @@ mod tests {
             );
             assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 12_000);
         });
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2072,12 +2058,8 @@ mod tests {
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
         ] {
             for writer_open in [false, true] {
-                let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-                let base = std::env::temp_dir().join(format!(
-                    "term41-config-queued-save-{}-{stamp}",
-                    std::process::id()
-                ));
-                let path = base.join("config.toml");
+                let base = tempfile::tempdir().unwrap();
+                let path = base.path().join("config.toml");
                 let watcher = SyntheticWatcher::new(&path);
                 std::fs::write(
                     &path,
@@ -2104,9 +2086,10 @@ mod tests {
                         drop(draft);
                         None
                     };
-                    watcher
-                        .input
-                        .report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+                    watcher.input.report(
+                        EventKind::Create(CreateKind::Folder),
+                        &base.path().join("scripts"),
+                    );
                     watcher.input.flush();
                     let (input, changes) = watcher.start(scope, &current);
                     changes.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2134,7 +2117,6 @@ mod tests {
                     assert_eq!(config.command_editor.max_history, 10);
                     assert_eq!(config.command_editor.max_persistent_history_per_dir, 20);
                 });
-                std::fs::remove_dir_all(base).unwrap();
             }
         }
     }
@@ -2150,12 +2132,8 @@ mod tests {
         use notify::event::MetadataKind;
         use notify::event::ModifyKind;
 
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "term41-config-chmod-after-save-{}-{stamp}",
-            std::process::id()
-        ));
-        let path = base.join("config.toml");
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
         let watcher = SyntheticWatcher::new(&path);
         let current = Mutex::new(Some(Config {
             opacity: 0.7,
@@ -2182,9 +2160,10 @@ mod tests {
                 EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
                 &path,
             );
-            watcher
-                .input
-                .report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+            watcher.input.report(
+                EventKind::Create(CreateKind::Folder),
+                &base.path().join("scripts"),
+            );
             watcher.input.flush();
             let (input, changes) = watcher.start(scope, &current);
             assert_eq!(
@@ -2225,7 +2204,6 @@ mod tests {
             assert_eq!(config.reload, ConfigReload::Confirmed);
             assert_eq!(config.scrollback_lines, 1_000);
         });
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2237,12 +2215,8 @@ mod tests {
         use notify::event::AccessMode;
         use notify::event::Flag;
 
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "term41-config-rescan-{}-{stamp}",
-            std::process::id()
-        ));
-        let path = base.join("config.toml");
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
         let current = Mutex::new(Some(Config {
             scrollback_lines: 50_000,
             ..Config::default()
@@ -2275,7 +2249,6 @@ mod tests {
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1_000);
         });
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2558,10 +2531,11 @@ mod tests {
         setup: impl FnOnce(&Path),
         exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>, &Mutex<()>),
     ) {
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("term41-{name}-{}-{stamp}", std::process::id()));
-        let base = root.join("config");
+        let root = tempfile::Builder::new()
+            .prefix(&format!("term41-{name}-"))
+            .tempdir()
+            .unwrap();
+        let base = root.path().join("config");
         let path = base.join("config.toml");
         setup(&path);
         let current = Mutex::new(None);
@@ -2596,7 +2570,6 @@ mod tests {
             });
             exercise(&path, &current, &changes, &delivery);
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -2633,11 +2606,8 @@ mod tests {
         use winit::keyboard::ModifiersState;
 
         let current = Mutex::new(None);
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "term41-keybinding-reload-{}-{stamp}.toml",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         std::fs::write(&path, "").unwrap();
         reload_from(&current, &path).unwrap();
         let key = Key::Character("w".into());
@@ -2659,19 +2629,14 @@ mod tests {
         .unwrap();
         reload_from(&current, &path).unwrap();
         assert_eq!(binding(), None);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn reloads_config_after_an_intermediate_symlink_is_replaced() {
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "term41-config-link-switch-{}-{stamp}",
-            std::process::id()
-        ));
-        let base = root.join("config");
-        let external = root.join("external");
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("config");
+        let external = root.path().join("external");
         let path = base.join("config.toml");
         std::fs::create_dir_all(&base).unwrap();
         for (version, size) in [("old", 12), ("new", 22)] {
@@ -2726,7 +2691,6 @@ mod tests {
                 }
             }
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -2743,13 +2707,9 @@ mod tests {
 
     #[cfg(unix)]
     fn check_dangling_config_link(replace: bool) {
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "term41-dangling-config-{}-{stamp}",
-            std::process::id()
-        ));
-        let base = root.join("config");
-        let external = root.join("external");
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("config");
+        let external = root.path().join("external");
         let path = base.join("config.toml");
         let target = external.join("missing/config.toml");
         std::fs::create_dir_all(&base).unwrap();
@@ -2814,7 +2774,6 @@ mod tests {
                     .unwrap();
             }
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2822,14 +2781,10 @@ mod tests {
         use std::thread;
         use std::time::Duration;
         use std::time::Instant;
-        use std::time::SystemTime;
 
-        let timestamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "term41-config-watch-{}-{timestamp}",
-            std::process::id()
-        ));
-        let dir = root.join("term41");
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("term41");
+        assert!(!dir.exists());
         let path = dir.join("config.toml");
         let current = Mutex::new(Some(Config::default()));
 
@@ -2874,7 +2829,6 @@ mod tests {
                 }
             }
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2929,17 +2883,10 @@ mod tests {
     }
 
     fn check_completion_file_creation(dangling_symlink: bool) {
-        let timestamp = std::time::SystemTime::UNIX_EPOCH
-            .elapsed()
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "term41-completion-watch-{}-{timestamp}",
-            std::process::id()
-        ));
-        let dir = root.join("config");
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("config");
         let path = dir.join("config.toml");
-        let parent = root.join("external");
+        let parent = root.path().join("external");
         let completion = parent.join("missing").join("commands.json");
         std::fs::create_dir_all(&parent).unwrap();
         let current = Mutex::new(None);
@@ -3031,14 +2978,12 @@ mod tests {
                 }
             }
         });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn failed_reload_preserves_config_and_a_later_valid_reload_applies() {
-        let dir = std::env::temp_dir().join(format!("term41-config-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         let current = Mutex::new(Some(Config {
             font_size: 37.0,
             gutter: false,
@@ -3075,13 +3020,13 @@ mod tests {
         reload_from(&current, &path).unwrap();
         assert_eq!(current.lock().as_ref().unwrap().font_size, 19.0);
         assert!(current.lock().as_ref().unwrap().gutter);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn config_fifo_is_rejected_without_a_writer() {
-        let path = std::env::temp_dir().join(format!("term41-config-fifo-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.fifo");
         assert!(
             std::process::Command::new("mkfifo")
                 .arg(&path)
@@ -3090,10 +3035,8 @@ mod tests {
                 .success()
         );
         let (send, receive) = mpsc::channel();
-        let fifo = path.clone();
-        std::thread::spawn(move || send.send(load_from(&fifo)).unwrap());
+        std::thread::spawn(move || send.send(load_from(&path)).unwrap());
         let result = receive.recv_timeout(Duration::from_secs(5));
-        std::fs::remove_file(path).unwrap();
         assert!(matches!(
             result.unwrap(),
             Err(ConfigLoadError::Read { source, .. })

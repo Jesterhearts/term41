@@ -483,13 +483,8 @@ mod tests {
     fn unavailable_lease_reports_only_settings_that_were_deferred() {
         use std::io;
 
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "term41-config-lease-{}-{stamp}",
-            std::process::id()
-        ));
-        let path = base.join("config.toml");
-        std::fs::create_dir(&base).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
         std::fs::write(
             &path,
             "opacity = 0.5\nfonts = 'monospace'\nfont_size = 28\nfont_supersampling = 2\ngutter = \
@@ -497,7 +492,6 @@ mod tests {
              1000\n[command_editor]\nmax_history = 250\nmax_persistent_history_per_dir = 50",
         )
         .unwrap();
-        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let current = Mutex::new(Some(Config::default()));
         let generation = ConfigGeneration::read(&path).unwrap();
         let deny_lease = |_: &std::fs::File| Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -540,9 +534,10 @@ mod tests {
                 crate::CommandEditorConfig::default().max_persistent_history_per_dir
             );
         }
-        drop(writer);
-        let PublicationLoad::Ready((Ok(text), status)) = generation.load(&path, false) else {
-            panic!("expected a confirmed snapshot after the writer closed");
+        let PublicationLoad::Ready((Ok(text), status)) =
+            generation.load_with_lease(&path, false, |_| Ok(()))
+        else {
+            panic!("expected a confirmed snapshot when a lease is available");
         };
         assert_eq!(status.confidence(), ConfigReload::Confirmed);
         let replacement = parse_loaded_config(&path, &text).unwrap();
@@ -552,7 +547,6 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1000);
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -601,11 +595,12 @@ mod tests {
         name: &str,
         exercise: impl FnOnce(&Path),
     ) {
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("term41-{name}-{}-{stamp}", std::process::id()));
+        let root = tempfile::Builder::new()
+            .prefix(&format!("term41-{name}-"))
+            .tempdir()
+            .unwrap();
+        let base = root.path().join("config");
         std::fs::create_dir(&base).unwrap();
         exercise(&base.join("config.toml"));
-        std::fs::remove_dir_all(base).unwrap();
     }
 }

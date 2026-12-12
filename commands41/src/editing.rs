@@ -580,6 +580,65 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HistoryEntry;
+
+    #[test]
+    fn history_arrows_keep_navigating_when_selected_entry_has_completions() {
+        let (mut editor, settings) = editor_at_completable_history_entry();
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo clippy");
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo");
+    }
+
+    #[test]
+    fn tab_completion_accepts_history_navigation_before_editing() {
+        let (mut editor, settings) = editor_at_completable_history_entry();
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Complete, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo clippy");
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo");
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo clippy");
+    }
+
+    fn editor_at_completable_history_entry() -> (CommandEditor, EditorSettings) {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings {
+            history_entries: vec![
+                HistoryEntry::external("cargo check"),
+                HistoryEntry::external("cargo clippy"),
+                HistoryEntry::external("cargo"),
+            ],
+            ..EditorSettings::default()
+        };
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "cargo");
+        assert!(!view.candidates.is_empty());
+        (editor, settings)
+    }
 
     #[test]
     fn backspace_deletes_before_empty_selection() {

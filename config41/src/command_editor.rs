@@ -545,9 +545,8 @@ mod tests {
 
     #[test]
     fn completion_files_load_wrapped_json_commands() {
-        let root = unique_test_dir("completion-wrapped");
-        fs::create_dir_all(&root).expect("create temp dir");
-        let path = root.join("commands.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("commands.json");
         fs::write(
             &path,
             r#"
@@ -582,15 +581,12 @@ mod tests {
                 }],
             }]
         );
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_files_load_map_subcommands_and_merge_duplicates() {
-        let root = unique_test_dir("completion-map");
-        fs::create_dir_all(&root).expect("create temp dir");
-        let path = root.join("commands.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("commands.json");
         fs::write(
             &path,
             r#"
@@ -635,15 +631,5 @@ mod tests {
                 ],
             }]
         );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    fn unique_test_dir(label: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time after epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("config41-{label}-{nonce}"))
     }
 }
