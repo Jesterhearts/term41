@@ -53,23 +53,10 @@ fn the_menu_accepts_input_after_a_resize_during_reprobe() {
     })
     .unwrap();
     writer.write(b"\x1b[?63;4;7c").unwrap();
+    // The status is drawn by the menu after the reprobe returns.
     wait_for_output(&mut reader, b"Reprobed terminal capabilities.");
-
-    // The pending resize event can share a wakeup with the first key.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let exit = loop {
-        if writer.write(b"q").is_err() {
-            break status
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-        }
-        match status.recv_timeout(Duration::from_millis(50)) {
-            Ok(exit) => break exit,
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-            Err(error) => panic!("menu did not exit after the resize: {error}"),
-        }
-    };
-    exit.unwrap();
+    writer.write(b"q").unwrap();
+    wait_for_successful_exit(&status);
 }
 
 #[test]

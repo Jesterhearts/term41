@@ -895,7 +895,9 @@ fn command_view_hides_single_candidate_list() {
         &settings,
     );
 
-    assert!(editor.view(&settings).candidates.is_empty());
+    let view = editor.view(&settings);
+    assert_eq!(view.completion.as_deref(), Some("go"));
+    assert!(view.candidates.is_empty());
 }
 
 #[test]
