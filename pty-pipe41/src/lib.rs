@@ -1179,6 +1179,7 @@ fn shell_command(
             bash_env: launch.get_env("ENV"),
             posixly_correct: launch.get_env("POSIXLY_CORRECT"),
             shellopts: launch.get_env("SHELLOPTS"),
+            bashopts: launch.get_env("BASHOPTS"),
         };
         match hooks41::install_shell_hooks_with_environment(detection, hook_environment) {
             Ok(hooks) => hooks,
@@ -3132,6 +3133,8 @@ mod tests {
         let mut environment = vec![
             ("SHELL".into(), "/bin/bash".into()),
             ("ENV".into(), "forwarded startup".into()),
+            ("SHELLOPTS".into(), "pipefail".into()),
+            ("BASHOPTS".into(), "extglob:inherit_errexit".into()),
         ];
         let (builder, hooks) = shell_command(None, true, Some(&environment), None).unwrap();
         assert!(hooks.is_some());
@@ -3142,6 +3145,18 @@ mod tests {
         assert_eq!(
             command_env(&builder, "__TERM41_BASH_ENV_VALUE"),
             Some(OsStr::new("forwarded startup"))
+        );
+        assert_eq!(
+            command_env(&builder, "SHELLOPTS"),
+            Some(OsStr::new("pipefail"))
+        );
+        assert_eq!(
+            command_env(&builder, "BASHOPTS"),
+            Some(OsStr::new("extglob:inherit_errexit"))
+        );
+        assert_eq!(
+            command_env(&builder, "__TERM41_BASH_INHERIT_ERREXIT"),
+            Some(OsStr::new("1"))
         );
 
         environment.push(("POSIXLY_CORRECT".into(), "".into()));

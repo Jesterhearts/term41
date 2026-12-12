@@ -820,6 +820,7 @@ pub fn install_shell_hooks(
             bash_env: std::env::var_os("ENV").as_deref(),
             posixly_correct: std::env::var_os("POSIXLY_CORRECT").as_deref(),
             shellopts: std::env::var_os("SHELLOPTS").as_deref(),
+            bashopts: std::env::var_os("BASHOPTS").as_deref(),
         },
     )
 }
@@ -830,16 +831,19 @@ pub struct HookEnvironment<'a> {
     pub bash_env: Option<&'a OsStr>,
     pub posixly_correct: Option<&'a OsStr>,
     pub shellopts: Option<&'a OsStr>,
+    pub bashopts: Option<&'a OsStr>,
 }
 
-fn bash_posix_requested(
-    posixly_correct: Option<&OsStr>,
-    shellopts: Option<&OsStr>,
+fn bash_option_requested(
+    options: Option<&OsStr>,
+    option: &[u8],
 ) -> bool {
-    posixly_correct.is_some()
-        || shellopts
-            .and_then(OsStr::to_str)
-            .is_some_and(|options| options.split(':').any(|option| option == "posix"))
+    options.is_some_and(|options| {
+        options
+            .as_encoded_bytes()
+            .split(|&byte| byte == b':')
+            .any(|entry| entry == option)
+    })
 }
 
 pub fn install_shell_hooks_with_environment(
@@ -858,7 +862,8 @@ pub fn install_shell_hooks_with_environment(
         }
     };
     if shell == Shell::Bash
-        && bash_posix_requested(environment.posixly_correct, environment.shellopts)
+        && (environment.posixly_correct.is_some()
+            || bash_option_requested(environment.shellopts, b"posix"))
     {
         // An explicitly POSIX shell already uses ENV as its startup file.
         // Let Bash run that startup natively.
@@ -935,9 +940,18 @@ pub fn install_shell_hooks_with_environment(
         let (present, value) = environment
             .bash_env
             .map_or(("0", OsStr::new("")), |value| ("1", value));
+        let inherit_errexit = if bash_option_requested(environment.bashopts, b"inherit_errexit") {
+            "1"
+        } else {
+            "0"
+        };
         hooks.command.env.extend([
             ("__TERM41_BASH_ENV_SET".into(), present.into()),
             ("__TERM41_BASH_ENV_VALUE".into(), value.to_owned()),
+            (
+                "__TERM41_BASH_INHERIT_ERREXIT".into(),
+                inherit_errexit.into(),
+            ),
         ]);
     }
     hooks.prompt_token = Some(token);
@@ -1113,12 +1127,15 @@ fn install_bash_hooks(
         // Bash ignores --rcfile in login shells, but POSIX startup reads ENV.
         // Switch back before running the normal Bash login profiles.
         r#"set +o posix
+if [ "$__TERM41_BASH_INHERIT_ERREXIT" != 1 ]; then
+  builtin shopt -u inherit_errexit 2>/dev/null || :
+fi
 if [ "$__TERM41_BASH_ENV_SET" = 1 ]; then
   export ENV="$__TERM41_BASH_ENV_VALUE"
 else
   unset ENV
 fi
-unset __TERM41_BASH_INIT __TERM41_BASH_ENV_SET __TERM41_BASH_ENV_VALUE
+unset __TERM41_BASH_INIT __TERM41_BASH_ENV_SET __TERM41_BASH_ENV_VALUE __TERM41_BASH_INHERIT_ERREXIT
 "#
     } else {
         ""
@@ -1443,6 +1460,7 @@ set -e
             .env("HOME", home)
             .env_remove("POSIXLY_CORRECT")
             .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
             .env_remove("TERM41_PROFILE_RAN")
             .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
             .envs(command.env.iter().map(|(key, value)| (key, value)))
@@ -1451,6 +1469,74 @@ set -e
             .expect("run bash login hook test");
         assert!(output.status.success(), "{:?}", output);
         assert!(output.stdout.ends_with(b"1\noriginal $ENV\nfunction\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
+    fn hooked_bash_inherits_errexit_only_when_requested() {
+        for (bashopts, before_rc, rc, after_rc) in [
+            ("extglob", "off", "", "off"),
+            ("extglob", "off", "shopt -s inherit_errexit", "on"),
+            ("extglob:inherit_errexit", "on", "", "on"),
+            (
+                "inherit_errexit:extglob",
+                "on",
+                "shopt -u inherit_errexit",
+                "off",
+            ),
+        ] {
+            let installed = install_shell_hooks_with_environment(
+                detect_shell_path(Some(OsStr::new("bash"))),
+                HookEnvironment {
+                    shellopts: Some(OsStr::new("pipefail")),
+                    bashopts: Some(OsStr::new(bashopts)),
+                    ..HookEnvironment::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let home = installed.temp_dir.as_ref().unwrap();
+            fs::write(
+                home.join(".bash_profile"),
+                r#"if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  exit 77
+fi
+shopt -q login_shell && [[ ! -o posix && -o pipefail ]] && shopt -q extglob || exit 3
+set -e
+term41_test_errexit() {
+  if [[ $- == *e* ]]; then printf 'on'; else printf 'off'; fi
+}
+TERM41_TEST_BEFORE_RC=$(term41_test_errexit)
+. "$HOME/.bashrc"
+"#,
+            )
+            .unwrap();
+            fs::write(home.join(".bashrc"), rc).unwrap();
+            let command = installed.command();
+            let output = std::process::Command::new(&command.program)
+                .args(&command.args)
+                .args([
+                    "-c",
+                    r#"printf '%s\n' "$TERM41_TEST_BEFORE_RC" "$(term41_test_errexit)"
+type -t __term41_prompt_command"#,
+                ])
+                .env("HOME", home)
+                .env_remove("POSIXLY_CORRECT")
+                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+                .env("SHELLOPTS", "pipefail")
+                .env("BASHOPTS", bashopts)
+                .envs(command.env.iter().map(|(key, value)| (key, value)))
+                .output()
+                .unwrap();
+            assert_ne!(output.status.code(), Some(77), "requires Bash 4.4 or newer");
+            assert!(output.status.success(), "{bashopts}, {rc}: {output:?}");
+            let expected = format!("{before_rc}\n{after_rc}\nfunction\n");
+            assert!(
+                output.stdout.ends_with(expected.as_bytes()),
+                "{bashopts}, {rc}: {output:?}"
+            );
+        }
     }
 
     #[test]

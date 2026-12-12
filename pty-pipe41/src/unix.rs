@@ -238,6 +238,7 @@ pub(super) fn shell_command(
                 bash_env: get("ENV"),
                 posixly_correct: get("POSIXLY_CORRECT"),
                 shellopts: get("SHELLOPTS"),
+                bashopts: get("BASHOPTS"),
             };
             match hooks41::install_shell_hooks_with_environment(detection, environment) {
                 Ok(hooks) => hooks,
