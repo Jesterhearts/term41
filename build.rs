@@ -6,6 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 const APP_ICON_RESOURCE_ID: u32 = 1;
+const APP_ICON_FILENAME: &str = "term41.ico";
 
 fn main() -> io::Result<()> {
     let manifest_dir =
@@ -25,11 +26,11 @@ fn main() -> io::Result<()> {
         env::var_os("OUT_DIR")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "OUT_DIR is not set"))?,
     );
-    let icon_ico = out_dir.join("term41.ico");
+    let icon_ico = out_dir.join(APP_ICON_FILENAME);
     let resource_rc = out_dir.join("term41.rc");
 
     write_windows_icon(&icon_png, &icon_ico)?;
-    write_windows_resource(&resource_rc, &icon_ico)?;
+    write_windows_resource(&resource_rc)?;
     compile_windows_resource(&resource_rc)
 }
 
@@ -43,19 +44,11 @@ fn write_windows_icon(
     icon_dir.write(File::create(target_ico)?)
 }
 
-fn write_windows_resource(
-    target_rc: &Path,
-    icon_ico: &Path,
-) -> io::Result<()> {
-    let icon_path = rc_string_path(icon_ico);
+fn write_windows_resource(target_rc: &Path) -> io::Result<()> {
     fs::write(
         target_rc,
-        format!("{APP_ICON_RESOURCE_ID} ICON \"{icon_path}\"\n"),
+        format!("{APP_ICON_RESOURCE_ID} ICON \"{APP_ICON_FILENAME}\"\n"),
     )
-}
-
-fn rc_string_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "\\\\")
 }
 
 fn compile_windows_resource(resource_rc: &Path) -> io::Result<()> {
