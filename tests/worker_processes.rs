@@ -473,5 +473,11 @@ fn clipboard_worker_exits_when_the_system_clipboard_is_unavailable() {
     let output = worker.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(!output.stderr.is_empty(), "expected a backend diagnostic");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("could not initialize the clipboard backend: ")),
+        "expected a clipboard backend initialization diagnostic, got {stderr:?}"
+    );
 }

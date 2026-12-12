@@ -583,6 +583,32 @@ mod tests {
     use crate::HistoryEntry;
 
     #[test]
+    fn submit_preserves_the_shell_buffer() {
+        let settings = EditorSettings::default();
+        let backtick_settings = EditorSettings {
+            escape_character: '`',
+            ..settings.clone()
+        };
+        for (command, settings) in [
+            ("cargo\n test\n\n--workspace  ", &settings),
+            ("cargo \\\ntest \\\n--workspace", &settings),
+            ("cargo `\ntest", &backtick_settings),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                EditorInput::Insert(command.to_owned()),
+                settings,
+            );
+
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::Enter, settings),
+                EditOutcome::Submitted(command.to_owned())
+            );
+        }
+    }
+
+    #[test]
     fn history_arrows_keep_navigating_when_selected_entry_has_completions() {
         let (mut editor, settings) = editor_at_completable_history_entry();
 

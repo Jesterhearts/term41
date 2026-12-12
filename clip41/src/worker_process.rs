@@ -396,7 +396,7 @@ fn run_worker<Backend>(
     let mut clipboard = match open_backend() {
         Ok(clipboard) => clipboard,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("could not initialize the clipboard backend: {error}");
             return ExitCode::FAILURE;
         }
     };

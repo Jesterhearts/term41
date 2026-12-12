@@ -205,38 +205,6 @@ fn inserts_and_submits_command() {
 }
 
 #[test]
-fn submit_preserves_the_shell_buffer() {
-    let mut editor = CommandEditor::new();
-    let settings = EditorSettings::default();
-    apply_input(
-        &mut editor,
-        EditorInput::Insert("cargo\n test\n\n--workspace  ".to_owned()),
-        &settings,
-    );
-
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::Enter, &settings),
-        EditOutcome::Submitted("cargo\n test\n\n--workspace  ".to_owned())
-    );
-}
-
-#[test]
-fn submit_keeps_existing_line_continuations() {
-    let mut editor = CommandEditor::new();
-    let settings = EditorSettings::default();
-    apply_input(
-        &mut editor,
-        EditorInput::Insert("cargo \\\ntest \\\n--workspace".to_owned()),
-        &settings,
-    );
-
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::Enter, &settings),
-        EditOutcome::Submitted("cargo \\\ntest \\\n--workspace".to_owned())
-    );
-}
-
-#[test]
 fn leading_space_submission_is_not_recalled_in_either_editor_mode() {
     let settings = EditorSettings::default();
     for enter in [EditorInput::Enter, EditorInput::Vim(VimKey::Enter)] {
@@ -255,25 +223,6 @@ fn leading_space_submission_is_not_recalled_in_either_editor_mode() {
             EditOutcome::Ignored
         );
     }
-}
-
-#[test]
-fn submit_keeps_existing_configured_line_continuations() {
-    let mut editor = CommandEditor::new();
-    let settings = EditorSettings {
-        escape_character: '`',
-        ..EditorSettings::default()
-    };
-    apply_input(
-        &mut editor,
-        EditorInput::Insert("cargo `\ntest".to_owned()),
-        &settings,
-    );
-
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::Enter, &settings),
-        EditOutcome::Submitted("cargo `\ntest".to_owned())
-    );
 }
 
 #[test]
