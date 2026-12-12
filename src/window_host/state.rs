@@ -769,6 +769,66 @@ pub(crate) fn permission_key_decision(
     }
 }
 
+#[cfg(test)]
+mod permission_key_tests {
+    use super::*;
+
+    #[test]
+    fn permission_keys_accept_y_in_either_case() {
+        assert_eq!(
+            permission_key_decision(&Key::Character("y".into()), ModifiersState::empty()),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            permission_key_decision(&Key::Character("Y".into()), ModifiersState::SHIFT),
+            Some(PermissionDecision::Allow)
+        );
+    }
+
+    #[test]
+    fn permission_keys_ignore_unrelated_letters() {
+        assert_eq!(
+            permission_key_decision(&Key::Character("x".into()), ModifiersState::empty()),
+            None
+        );
+    }
+
+    #[test]
+    fn permission_keys_reject_shortcut_modifiers() {
+        for modifier in [
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+        ] {
+            for letter in ["Y", "N"] {
+                assert_eq!(
+                    permission_key_decision(
+                        &Key::Character(letter.into()),
+                        modifier | ModifiersState::SHIFT
+                    ),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn permission_keys_default_to_no_for_n_enter_and_escape() {
+        assert_eq!(
+            permission_key_decision(&Key::Character("n".into()), ModifiersState::empty()),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            permission_key_decision(&Key::Named(NamedKey::Enter), ModifiersState::empty()),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            permission_key_decision(&Key::Named(NamedKey::Escape), ModifiersState::empty()),
+            Some(PermissionDecision::Deny)
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum WindowButton {
     Minimize = 0,

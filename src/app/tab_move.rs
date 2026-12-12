@@ -620,23 +620,9 @@ mod tests {
             let (mut target, mut target_renderer, target_events) = test_window(2, original);
             let timeout = Duration::from_secs(5);
             let tab = |host: &mut WindowHost, id| {
-                let (endpoint, pty, mut reader) = test_pty(
-                    id,
-                    TestTerm::new_80x24().inner,
-                    "stty raw -echo; printf ready; exec cat",
-                );
+                let (tab, mut reader) =
+                    test_tab(host, id, "stty raw -echo && printf ready && exec cat");
                 assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-                let tab = Tab {
-                    id,
-                    terminal: endpoint.terminal.clone(),
-                    #[cfg(feature = "hardware-accelerated")]
-                    snapshot_output: endpoint.snapshot_output.clone(),
-                    pty,
-                    window_sync_epoch: 0,
-                    terminal_thread: Default::default(),
-                    route: endpoint.route.clone(),
-                };
-                host.input.endpoints.insert(id, endpoint);
                 (tab, reader)
             };
             let (moving, mut moved_reader) = tab(&mut source, moved);
@@ -770,328 +756,464 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cross_window_transfer_moves_the_endpoint_or_recovers_it_if_the_target_closes() {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Startup {
-            Presents,
-            FrameFailures,
-            SurfaceLost,
-            WorkerStops,
-            WorkerStopsBeforeAcknowledgment,
-            WorkerStopsAfterSourceSelection,
-        }
-        use Startup::*;
+    const MOVED: TabId = TabId(1);
+    const NEIGHBOR: TabId = TabId(2);
+    const CLOSING: TabId = TabId(3);
 
-        let (tx, _) = mpsc::channel();
-        let mut app = AppHost::new(WindowEventSender::Headless(tx), None, None, Instant::now());
-        for (close_target, close_neighbor, new_window, startup) in [
-            (false, false, false, None),
-            (true, false, false, None),
-            (false, true, false, None),
-            (false, false, true, Some(Presents)),
-            (false, false, true, Some(FrameFailures)),
-            (false, false, true, Some(SurfaceLost)),
-            (false, false, true, Some(WorkerStops)),
-            (false, false, true, Some(WorkerStopsBeforeAcknowledgment)),
-            (false, false, false, Some(WorkerStops)),
-            (false, false, true, Some(WorkerStopsAfterSourceSelection)),
-        ] {
-            let select_before_restore = startup == Some(WorkerStopsAfterSourceSelection);
-            let id = TabId(1);
-            let original_active = if close_target { TabId(2) } else { id };
-            let (mut source, mut source_renderer, source_events) = test_window(1, original_active);
-            let (mut target, mut target_renderer, target_events) = test_window(2, id);
-            target.startup.launch_presented = startup.is_none();
+    struct TransferFixture {
+        app: AppHost,
+        origin: WindowAddress,
+        destination: WindowAddress,
+        source_renderer: RenderHost,
+        source_events: mpsc::Receiver<AppEvent>,
+        target_events: mpsc::Receiver<AppEvent>,
+        route: Arc<crate::session::SessionRoute>,
+        reader: pty_pipe41::PtyReader,
+    }
+
+    impl TransferFixture {
+        fn new(
+            source_order: &[TabId],
+            source_active: TabId,
+        ) -> (Self, RenderHost) {
+            let (tx, _) = mpsc::channel();
+            let mut app = AppHost::new(WindowEventSender::Headless(tx), None, None, Instant::now());
+            let (mut source, mut source_renderer, source_events) = test_window(1, source_active);
+            let (target, target_renderer, target_events) = test_window(2, MOVED);
             let origin = source.render.event_proxy.address;
             let destination = target.render.event_proxy.address;
-            let (mut endpoint, pty, mut reader) = test_pty(
-                id,
-                TestTerm::new_80x24().inner,
-                "stty raw -echo; printf ready; exec cat",
+            let (moved, mut reader) = test_tab(
+                &mut source,
+                MOVED,
+                "stty raw -echo && printf ready && exec cat",
             );
-            endpoint.launch_umask = Some(0o077);
-            let timeout = Duration::from_secs(5);
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-            let route = endpoint.route.clone();
+            assert_eq!(
+                read_pty_until(&mut reader, b"ready", Duration::from_secs(5)),
+                b"ready"
+            );
+            source.input.endpoints.get_mut(&MOVED).unwrap().launch_umask = Some(0o077);
+            let route = moved.route.clone();
             route.view.lock().renderer = source.render.thread_handle.clone();
-            let moved = Tab {
-                id,
-                terminal: endpoint.terminal.clone(),
-                #[cfg(feature = "hardware-accelerated")]
-                snapshot_output: endpoint.snapshot_output.clone(),
-                pty,
-                window_sync_epoch: 0,
-                terminal_thread: Default::default(),
-                route: route.clone(),
-            };
-            let source_tabs = if close_target || close_neighbor || select_before_restore {
-                let mut neighbor = |id| {
-                    let (endpoint, pty, _reader) =
-                        test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-                    let tab = Tab {
-                        id,
-                        terminal: endpoint.terminal.clone(),
-                        #[cfg(feature = "hardware-accelerated")]
-                        snapshot_output: endpoint.snapshot_output.clone(),
-                        pty,
-                        window_sync_epoch: 0,
-                        terminal_thread: Default::default(),
-                        route: endpoint.route.clone(),
-                    };
-                    source.input.endpoints.insert(id, endpoint);
-                    tab
-                };
-                let mut tabs = vec![neighbor(TabId(2)), moved];
-                if close_target {
-                    tabs.push(neighbor(TabId(3)));
-                }
-                tabs
-            } else {
-                vec![moved]
-            };
+            let moved_index = source_order.iter().position(|&id| id == MOVED).unwrap();
+            let mut source_tabs: Vec<_> = source_order
+                .iter()
+                .copied()
+                .filter(|&id| id != MOVED)
+                .map(|id| test_tab(&mut source, id, "exec cat").0)
+                .collect();
+            source_tabs.insert(moved_index, moved);
             source_renderer.accept_startup_tabs(source_tabs);
-            source.input.endpoints.insert(id, endpoint);
-            source.input.active_tab = Some(original_active);
+            source.input.active_tab = Some(source_active);
             app.windows.insert(origin.id, source);
             app.windows.insert(destination.id, target);
             app.running_renderers.insert(destination);
-
-            #[cfg(target_os = "macos")]
-            let drop_position =
-                WindowPosition::AppKit(objc2_foundation::NSPoint::new(-1280.5, 982.25));
-            #[cfg(not(target_os = "macos"))]
-            let drop_position =
-                WindowPosition::Physical(winit::dpi::PhysicalPosition::new(-1280, 982));
-            let position = (startup == Some(Presents)).then_some(drop_position);
-            if position.is_some() {
-                app.complete_tab_drop(origin, id, None, position);
-            } else {
-                app.begin_tab_move(
+            (
+                Self {
+                    app,
                     origin,
-                    id,
-                    if new_window {
-                        TabDestination::NewWindow(None)
-                    } else {
-                        TabDestination::Existing {
-                            window: destination,
-                            before: None,
-                        }
-                    }
-                    .into(),
-                );
-            }
-            if close_target {
-                // The window thread still sees the moving tab in its order
-                // snapshot, but the renderer will detach it before accepting
-                // these close requests.
-                let source = app.windows.get_mut(&origin.id).unwrap();
-                assert!(run_local_action(source, Action::CloseActiveTab, TabId(3)));
-                request_close_other_tabs(source, original_active);
-                assert!(source.input.closing_tabs.contains(&id));
-            }
-            source_renderer.drain_transfers();
-            let detached = source_events
+                    destination,
+                    source_renderer,
+                    source_events,
+                    target_events,
+                    route,
+                    reader,
+                },
+                target_renderer,
+            )
+        }
+
+        fn present_target(&mut self) {
+            self.app
+                .windows
+                .get_mut(&self.destination.id)
+                .unwrap()
+                .startup
+                .launch_presented = true;
+            self.app.window_presented(self.destination);
+        }
+
+        fn begin_move_to_existing_window(&mut self) {
+            self.app.begin_tab_move(
+                self.origin,
+                MOVED,
+                MoveDestination::Existing {
+                    window: self.destination,
+                    before: None,
+                },
+            );
+        }
+
+        fn queue_existing_window_attachment(&mut self) {
+            let detached = self.take_detached_tab();
+            self.app
+                .attach_detached_tab(self.origin, MOVED, Some(detached), |_, _| {
+                    panic!("an existing-window move must not create a window");
+                });
+        }
+
+        fn move_to_new_window(&mut self) {
+            self.app
+                .begin_tab_move(self.origin, MOVED, TabDestination::NewWindow(None).into());
+            self.queue_new_window_attachment(None);
+        }
+
+        fn queue_new_window_attachment(
+            &mut self,
+            position: Option<WindowPosition>,
+        ) {
+            let detached = self.take_detached_tab();
+            let destination = self.destination;
+            let mut opened = false;
+            // The native window requires an active event loop. Supply its
+            // headless stand-in at the same point in the detach handler.
+            self.app.attach_detached_tab(
+                self.origin,
+                MOVED,
+                Some(detached),
+                |_, actual_position| {
+                    assert_eq!(actual_position, position);
+                    opened = true;
+                    destination
+                },
+            );
+            assert!(opened);
+        }
+
+        fn take_detached_tab(&mut self) -> DetachedTab {
+            self.source_renderer.drain_transfers();
+            let detached = self
+                .source_events
                 .try_iter()
                 .find_map(|event| match event {
                     AppEvent::WindowLifecycle(
                         _,
-                        WindowLifecycleEvent::TabDetached(tab, Some(detached)),
-                    ) if tab == id => Some(detached),
+                        WindowLifecycleEvent::TabDetached(MOVED, Some(detached)),
+                    ) => Some(detached),
                     _ => None,
                 })
                 .expect("detached tab");
-            assert_eq!(source_renderer.pending_departures_for_test(), 1);
-            assert!(app.windows[&origin.id].input.endpoints.contains_key(&id));
-            app.attach_detached_tab(origin, id, Some(detached), |_, actual_position| {
-                assert!(new_window, "unexpected new window");
-                assert_eq!(actual_position, position);
-                destination
-            });
-
-            let mut pending_close = None;
-            if close_target {
-                let source = app.windows.get_mut(&origin.id).unwrap();
-                source_renderer.drain_render_events();
-                for event in source_events.try_iter() {
-                    if let AppEvent::Window(_, message) = event {
-                        match message {
-                            WindowMessage::FinalizeTabRecordings(TabRecordingClose::Tab(tab)) => {
-                                assert_eq!(tab, TabId(3));
-                                assert!(pending_close.replace(message).is_none());
-                            }
-                            WindowMessage::FinalizeTabRecordings(_) => {
-                                panic!("the rejected target must not start recording finalization");
-                            }
-                            WindowMessage::CancelTabClosures(ref rejected) => {
-                                assert_eq!(rejected, &[id]);
-                                source.handle_message(message).unwrap();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                assert!(pending_close.is_some());
-            }
-
-            if close_neighbor {
-                let neighbor = TabId(2);
-                let source = app.windows.get_mut(&origin.id).unwrap();
-                source.input.closing_tabs.insert(neighbor);
-                source
-                    .render
-                    .event_tx
-                    .send(crate::renderer::RenderEvent::CloseTab(neighbor))
-                    .unwrap();
-                source_renderer.drain_render_events();
-                for event in source_events.try_iter() {
-                    if let AppEvent::Window(
-                        _,
-                        message @ (WindowMessage::FinalizeTabRecordings(_)
-                        | WindowMessage::FinalizeRecordingsBeforeClose { .. }),
-                    ) = event
-                    {
-                        source.handle_message(message).unwrap();
-                    }
-                }
-                source_renderer.drain_render_events();
-                for event in source_events.try_iter() {
-                    if let AppEvent::Window(_, WindowMessage::RemoveInputEndpoint(tab)) = event {
-                        source.take_input_endpoint(tab);
-                    }
-                }
-                assert!(!source.input.endpoints.contains_key(&neighbor));
-                assert!(source.input.endpoints.contains_key(&id));
-            }
-
-            let (mut owner, events) = if close_target {
-                app.windows.remove(&destination.id).unwrap();
-                app.recover_transfers_to(destination);
-                app.running_renderers.remove(&destination);
-                target_renderer.drain_transfers();
-                assert!(target_events.try_recv().is_err());
-                source_renderer.drain_transfers();
-                (origin, &source_events)
-            } else {
-                target_renderer.drain_transfers();
-                (destination, &target_events)
-            };
-            let focus = attachment_ack(events, id);
-            if startup != Some(WorkerStopsBeforeAcknowledgment) {
-                app.finish_tab_attach(owner, id, focus);
-            }
-            let startup_failed = startup.is_some_and(|startup| startup != Presents);
-            if startup == Some(Presents) {
-                assert_eq!(source_renderer.pending_departures_for_test(), 1);
-                app.windows
-                    .get_mut(&destination.id)
-                    .unwrap()
-                    .startup
-                    .launch_presented = true;
-                app.window_presented(destination);
-            } else if let Some(startup) = startup {
-                assert_eq!(source_renderer.pending_departures_for_test(), 1);
-                let target = app.windows.get_mut(&destination.id).unwrap();
-                match startup {
-                    SurfaceLost => {
-                        let result = target.handle_message(WindowMessage::UseSoftwareRenderer);
-                        assert!(result.is_err());
-                        app.close_window(destination.id, result);
-                    }
-                    FrameFailures => {
-                        target.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
-                        app.recover_unpresented_moves();
-                    }
-                    WorkerStops
-                    | WorkerStopsBeforeAcknowledgment
-                    | WorkerStopsAfterSourceSelection => {}
-                    Presents => unreachable!(),
-                }
-                if select_before_restore {
-                    let source = app.windows.get_mut(&origin.id).unwrap();
-                    crate::window_host::select_input_tab(source, TabId(2));
-                    source_renderer.drain_render_events();
-                    for event in source_events.try_iter() {
-                        if let AppEvent::Window(
-                            _,
-                            message @ WindowMessage::SetActiveInputTab { .. },
-                        ) = event
-                        {
-                            source.handle_message(message).unwrap();
-                        }
-                    }
-                    assert!(source.input.pending_tab_focus.is_none());
-                }
-                drop(target_renderer);
-                app.renderer_stopped(destination, Err("test renderer stopped"));
-                assert!(!app.windows.contains_key(&destination.id));
-                source_renderer.drain_transfers();
-                let focus = attachment_ack(&source_events, id);
-                owner = origin;
-                app.finish_tab_attach(owner, id, focus);
-            }
-            source_renderer.drain_transfers();
-
-            assert!(app.pending_moves.is_empty());
-            assert_eq!(source_renderer.pending_departures_for_test(), 0);
-            assert_eq!(
-                app.windows[&origin.id].input.endpoints.contains_key(&id),
-                close_target || startup_failed
+            assert_eq!(self.source_renderer.pending_departures_for_test(), 1);
+            assert!(
+                self.app.windows[&self.origin.id]
+                    .input
+                    .endpoints
+                    .contains_key(&MOVED)
             );
-            let expected_active = if select_before_restore {
-                TabId(2)
-            } else {
-                original_active
-            };
-            if owner == origin {
-                assert_eq!(source_renderer.active_tab_for_test(), Some(expected_active));
-            }
-            let owner = app.windows.get_mut(&owner.id).unwrap();
+            detached
+        }
+
+        fn acknowledge_target_attachment(
+            &mut self,
+            target_renderer: &mut RenderHost,
+        ) {
+            target_renderer.drain_transfers();
+            let focus = attachment_ack(&self.target_events, MOVED);
+            self.app.finish_tab_attach(self.destination, MOVED, focus);
+        }
+
+        fn assert_departure_pending(&mut self) {
+            self.source_renderer.drain_transfers();
+            assert_eq!(self.source_renderer.pending_departures_for_test(), 1);
+        }
+
+        fn stop_target_renderer(
+            &mut self,
+            target_renderer: RenderHost,
+        ) {
+            drop(target_renderer);
+            self.app
+                .renderer_stopped(self.destination, Err("test renderer stopped"));
+            assert!(!self.app.windows.contains_key(&self.destination.id));
+        }
+
+        fn finish_restoration(
+            &mut self,
+            expected_active: TabId,
+        ) {
+            self.source_renderer.drain_transfers();
+            let focus = attachment_ack(&self.source_events, MOVED);
+            self.app.finish_tab_attach(self.origin, MOVED, focus);
+            self.assert_completed(self.origin, expected_active);
+            assert_eq!(
+                self.source_renderer.active_tab_for_test(),
+                Some(expected_active)
+            );
+        }
+
+        fn assert_completed(
+            &mut self,
+            owner: WindowAddress,
+            expected_active: TabId,
+        ) {
+            self.source_renderer.drain_transfers();
+            assert!(self.app.pending_moves.is_empty());
+            assert_eq!(self.source_renderer.pending_departures_for_test(), 0);
+            assert_eq!(
+                self.app.windows[&self.origin.id]
+                    .input
+                    .endpoints
+                    .contains_key(&MOVED),
+                owner == self.origin
+            );
+            let owner = self.app.windows.get_mut(&owner.id).unwrap();
             assert_eq!(owner.input.active_tab, Some(expected_active));
-            let launch =
-                crate::window_host::input::launch_from_endpoint(&owner.input.endpoints[&id], None);
-            assert_eq!(launch.prepare().unwrap().umask, Some(0o077));
-            if close_target {
-                assert_eq!(
-                    owner.render.input_state.lock().tab_order,
-                    [TabId(2), id, TabId(3)]
-                );
-            }
             assert!(Arc::ptr_eq(
-                &route.view.lock().renderer,
+                &self.route.view.lock().renderer,
                 &owner.render.thread_handle
             ));
-            owner
-                .input
-                .endpoints
-                .get_mut(&id)
-                .unwrap()
-                .writer
-                .write(b"retained")
-                .unwrap();
+            let endpoint = owner.input.endpoints.get_mut(&MOVED).unwrap();
+            let launch = crate::window_host::input::launch_from_endpoint(endpoint, None);
+            assert_eq!(launch.prepare().unwrap().umask, Some(0o077));
+            endpoint.writer.write(b"retained").unwrap();
             assert_eq!(
-                read_pty_until(&mut reader, b"retained", timeout),
+                read_pty_until(&mut self.reader, b"retained", Duration::from_secs(5)),
                 b"retained"
             );
-            if let Some(close) = pending_close {
-                assert!(owner.input.closing_tabs.contains(&TabId(3)));
-                assert!(run_local_action(owner, Action::NextTab, original_active));
-                assert_eq!(owner.input.active_tab, Some(id));
-                owner.handle_message(close).unwrap();
-                source_renderer.drain_render_events();
-                for event in source_events.try_iter() {
-                    if let AppEvent::Window(_, message) = event {
-                        owner.handle_message(message).unwrap();
-                    }
-                }
-                assert!(!owner.input.endpoints.contains_key(&TabId(3)));
-                assert_eq!(
-                    owner.render.input_state.lock().tab_order,
-                    [original_active, id]
-                );
-            }
-            app.windows.clear();
-            app.running_renderers.clear();
         }
+    }
+
+    fn test_tab(
+        host: &mut WindowHost,
+        id: TabId,
+        script: &str,
+    ) -> (Tab, pty_pipe41::PtyReader) {
+        let (endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, script);
+        let tab = Tab {
+            id,
+            terminal: endpoint.terminal.clone(),
+            #[cfg(feature = "hardware-accelerated")]
+            snapshot_output: endpoint.snapshot_output.clone(),
+            pty,
+            window_sync_epoch: 0,
+            terminal_thread: Default::default(),
+            route: endpoint.route.clone(),
+        };
+        host.input.endpoints.insert(id, endpoint);
+        (tab, reader)
+    }
+
+    #[test]
+    fn transfer_to_a_presented_window_moves_the_live_endpoint() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.present_target();
+        transfer.begin_move_to_existing_window();
+        transfer.queue_existing_window_attachment();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_completed(transfer.destination, MOVED);
+    }
+
+    #[test]
+    fn closing_the_target_before_attachment_restores_the_tab_around_pending_closes() {
+        let (mut transfer, mut target_renderer) =
+            TransferFixture::new(&[NEIGHBOR, MOVED, CLOSING], NEIGHBOR);
+        transfer.present_target();
+        transfer.begin_move_to_existing_window();
+
+        // The window thread still sees the moving tab in its order snapshot.
+        // The renderer detaches it before processing these close requests.
+        let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        assert!(run_local_action(source, Action::CloseActiveTab, CLOSING));
+        request_close_other_tabs(source, NEIGHBOR);
+        assert!(source.input.closing_tabs.contains(&MOVED));
+        transfer.queue_existing_window_attachment();
+
+        let mut pending_close = None;
+        let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        transfer.source_renderer.drain_render_events();
+        for event in transfer.source_events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                match message {
+                    WindowMessage::FinalizeTabRecordings(TabRecordingClose::Tab(tab)) => {
+                        assert_eq!(tab, CLOSING);
+                        assert!(pending_close.replace(message).is_none());
+                    }
+                    WindowMessage::FinalizeTabRecordings(_) => {
+                        panic!("the rejected tab must not start recording finalization");
+                    }
+                    WindowMessage::CancelTabClosures(ref rejected) => {
+                        assert_eq!(rejected, &[MOVED]);
+                        source.handle_message(message).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let close = pending_close.expect("the other tab still needs recording finalization");
+
+        transfer.app.close_window(transfer.destination.id, Ok(()));
+        target_renderer.drain_transfers();
+        assert!(transfer.target_events.try_recv().is_err());
+        transfer.finish_restoration(NEIGHBOR);
+
+        let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        assert_eq!(
+            source.render.input_state.lock().tab_order,
+            [NEIGHBOR, MOVED, CLOSING]
+        );
+        assert!(source.input.closing_tabs.contains(&CLOSING));
+        assert!(run_local_action(source, Action::NextTab, NEIGHBOR));
+        assert_eq!(source.input.active_tab, Some(MOVED));
+        source.handle_message(close).unwrap();
+        transfer.source_renderer.drain_render_events();
+        for event in transfer.source_events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                source.handle_message(message).unwrap();
+            }
+        }
+        assert!(!source.input.endpoints.contains_key(&CLOSING));
+        assert_eq!(
+            source.render.input_state.lock().tab_order,
+            [NEIGHBOR, MOVED]
+        );
+    }
+
+    #[test]
+    fn closing_the_last_source_neighbor_keeps_the_detached_endpoint_until_attachment() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        transfer.present_target();
+        transfer.begin_move_to_existing_window();
+        transfer.queue_existing_window_attachment();
+
+        let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        source.input.closing_tabs.insert(NEIGHBOR);
+        source
+            .render
+            .event_tx
+            .send(crate::renderer::RenderEvent::CloseTab(NEIGHBOR))
+            .unwrap();
+        transfer.source_renderer.drain_render_events();
+        for event in transfer.source_events.try_iter() {
+            if let AppEvent::Window(
+                _,
+                message @ (WindowMessage::FinalizeTabRecordings(_)
+                | WindowMessage::FinalizeRecordingsBeforeClose { .. }),
+            ) = event
+            {
+                source.handle_message(message).unwrap();
+            }
+        }
+        transfer.source_renderer.drain_render_events();
+        for event in transfer.source_events.try_iter() {
+            if let AppEvent::Window(_, WindowMessage::RemoveInputEndpoint(tab)) = event {
+                source.take_input_endpoint(tab);
+            }
+        }
+        assert!(!source.input.endpoints.contains_key(&NEIGHBOR));
+        assert!(source.input.endpoints.contains_key(&MOVED));
+
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_completed(transfer.destination, MOVED);
+    }
+
+    #[test]
+    fn dropping_a_tab_into_a_new_window_waits_for_its_first_frame() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        #[cfg(target_os = "macos")]
+        let position = WindowPosition::AppKit(objc2_foundation::NSPoint::new(-1280.5, 982.25));
+        #[cfg(not(target_os = "macos"))]
+        let position = WindowPosition::Physical(winit::dpi::PhysicalPosition::new(-1280, 982));
+        transfer
+            .app
+            .complete_tab_drop(transfer.origin, MOVED, None, Some(position));
+        transfer.queue_new_window_attachment(Some(position));
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        transfer.present_target();
+        transfer.assert_completed(transfer.destination, MOVED);
+    }
+
+    #[test]
+    fn exhausting_first_frame_retries_restores_the_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        let target = transfer
+            .app
+            .windows
+            .get_mut(&transfer.destination.id)
+            .unwrap();
+        target.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
+        transfer.app.recover_unpresented_moves();
+        assert!(!transfer.app.windows.contains_key(&transfer.destination.id));
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn losing_the_target_surface_before_presentation_restores_the_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        let target = transfer
+            .app
+            .windows
+            .get_mut(&transfer.destination.id)
+            .unwrap();
+        let result = target.handle_message(WindowMessage::UseSoftwareRenderer);
+        assert!(result.is_err());
+        transfer.app.close_window(transfer.destination.id, result);
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn stopping_a_new_window_renderer_before_presentation_restores_the_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn stopping_a_new_window_renderer_before_the_app_handles_attachment_restores_the_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.move_to_new_window();
+        target_renderer.drain_transfers();
+        let _focus = attachment_ack(&transfer.target_events, MOVED);
+        transfer.assert_departure_pending();
+
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn stopping_an_existing_unpresented_window_renderer_restores_the_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.begin_move_to_existing_window();
+        transfer.queue_existing_window_attachment();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn restoring_a_tab_after_target_renderer_stop_respects_new_source_selection() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[NEIGHBOR, MOVED], MOVED);
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        crate::window_host::select_input_tab(source, NEIGHBOR);
+        transfer.source_renderer.drain_render_events();
+        for event in transfer.source_events.try_iter() {
+            if let AppEvent::Window(_, message @ WindowMessage::SetActiveInputTab { .. }) = event {
+                source.handle_message(message).unwrap();
+            }
+        }
+        assert!(source.input.pending_tab_focus.is_none());
+
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(NEIGHBOR);
     }
 }

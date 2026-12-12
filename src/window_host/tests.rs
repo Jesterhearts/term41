@@ -2367,13 +2367,12 @@ mod viewport_reset_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(unix)]
 mod permission_tests {
     use winit::keyboard::ModifiersState;
 
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn ctrl_click_routes_full_osc8_url_to_permission_review() {
         let (mut host, _) = headless_host();
@@ -2404,53 +2403,6 @@ mod permission_tests {
         assert_eq!(
             modal.feature(),
             format!("Tab 1: Open link in browser\n{url}")
-        );
-    }
-
-    #[test]
-    fn permission_keys_accept_y_only() {
-        assert_eq!(
-            permission_key_decision(&Key::Character("y".into()), ModifiersState::empty()),
-            Some(PermissionDecision::Allow)
-        );
-        assert_eq!(
-            permission_key_decision(&Key::Character("Y".into()), ModifiersState::SHIFT),
-            Some(PermissionDecision::Allow)
-        );
-    }
-
-    #[test]
-    fn permission_key_rejects_shortcut_modifiers() {
-        for modifier in [
-            ModifiersState::CONTROL,
-            ModifiersState::ALT,
-            ModifiersState::SUPER,
-        ] {
-            for letter in ["Y", "N"] {
-                assert_eq!(
-                    permission_key_decision(
-                        &Key::Character(letter.into()),
-                        modifier | ModifiersState::SHIFT
-                    ),
-                    None
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn permission_keys_default_to_no_for_n_enter_and_escape() {
-        assert_eq!(
-            permission_key_decision(&Key::Character("n".into()), ModifiersState::empty()),
-            Some(PermissionDecision::Deny)
-        );
-        assert_eq!(
-            permission_key_decision(&Key::Named(NamedKey::Enter), ModifiersState::empty()),
-            Some(PermissionDecision::Deny)
-        );
-        assert_eq!(
-            permission_key_decision(&Key::Named(NamedKey::Escape), ModifiersState::empty()),
-            Some(PermissionDecision::Deny)
         );
     }
 }
