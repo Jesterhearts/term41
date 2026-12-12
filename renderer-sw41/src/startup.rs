@@ -64,6 +64,7 @@ use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
 use renderer41::text::glyph_x;
 use renderer41::text::terminal_glyph_y;
+use renderer41::text::terminal_ink_rows;
 use smol_str::SmolStr;
 use softbuffer::Context;
 use softbuffer::Surface;
@@ -635,7 +636,12 @@ impl StartupPresenter {
                     glyph.layout,
                     baseline - raster.bearing_y as f32 - glyph.y_offset,
                     0.0..raster.height as f32,
-                    raster.ink_rows,
+                    terminal_ink_rows(
+                        raster.ink_rows,
+                        raster.is_color,
+                        layout.cell_h,
+                        self.font_system.cell_height,
+                    ),
                 ) else {
                     continue;
                 };
@@ -1900,7 +1906,7 @@ fn cached_glyph(
         foreground,
         synthetic_bold,
     );
-    let ink_rows = if raster.is_color || font_index == font41::DRCS_FONT_INDEX {
+    let ink_rows = if font_index == font41::DRCS_FONT_INDEX {
         None
     } else {
         raster.ink_rows()

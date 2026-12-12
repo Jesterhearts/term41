@@ -21,6 +21,7 @@ use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::cell_background_spans;
 use renderer41::text::terminal_glyph_y;
+use renderer41::text::terminal_ink_rows;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -942,7 +943,12 @@ pub(super) fn append_row_glyphs(
             glyph.layout,
             glyph_offset,
             sy as f32..(sy + sh) as f32,
-            slot.ink_rows,
+            terminal_ink_rows(
+                slot.ink_rows,
+                slot.is_color,
+                layout.cell_h,
+                font_system.cell_height,
+            ),
         ) else {
             continue;
         };

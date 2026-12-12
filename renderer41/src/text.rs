@@ -158,6 +158,15 @@ pub fn glyph_y(
     terminal_glyph_y(false, row_top, cell_h, layout, offset, texture, None)
 }
 
+pub fn terminal_ink_rows(
+    ink_rows: Option<(u32, u32)>,
+    is_color: bool,
+    cell_h: f32,
+    font_cell_h: u32,
+) -> Option<(u32, u32)> {
+    ink_rows.filter(|_| !is_color || cell_h < font_cell_h as f32)
+}
+
 pub fn terminal_glyph_y(
     fills_cell: bool,
     row_top: f32,
@@ -628,26 +637,79 @@ mod tests {
     }
 
     #[test]
+    fn color_ink_fits_compressed_find_rows_without_changing_uncompressed_placement() {
+        let row_top = 20.25;
+        let offset = -1.0;
+        let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
+        let font_cell_h = 16;
+        let cell_h = crate::layout::terminal_cell_pitch(49, font_cell_h, 3, true);
+        for texture in [0.0..20.0, 64.0..84.0] {
+            let draw = |cell_h| {
+                terminal_glyph_y(
+                    false,
+                    row_top,
+                    cell_h,
+                    layout,
+                    offset,
+                    texture.clone(),
+                    terminal_ink_rows(Some((2, 18)), true, cell_h, font_cell_h),
+                )
+            };
+            let (position, sample) = draw(cell_h).unwrap();
+            assert_eq!(position, row_top..row_top + cell_h);
+            assert!((sample.start - texture.start - 2.0).abs() < 0.0001);
+            assert!((sample.end - texture.start - 18.0).abs() < 0.0001);
+            assert!(
+                glyph_y(row_top, cell_h, layout, offset, texture.clone())
+                    .unwrap()
+                    .1
+                    .end
+                    < sample.end
+            );
+            for cell_h in [16.0, 16.5] {
+                assert_eq!(
+                    draw(cell_h),
+                    glyph_y(row_top, cell_h, layout, offset, texture.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ink_fitting_does_not_change_double_height_texture_slices() {
-        let draw = |attr, row_top| {
-            terminal_glyph_y(
+        for (is_color, cell_h, expected) in [
+            (
                 false,
-                row_top,
                 20.25,
-                GlyphLayout::line(attr),
-                -3.0,
-                64.0..84.0,
-                Some((1, 19)),
-            )
-        };
-        assert_eq!(
-            draw(terminal41::LineAttr::DoubleHeightTop, 0.0),
-            Some((0.0..20.25, 67.0..77.125))
-        );
-        assert_eq!(
-            draw(terminal41::LineAttr::DoubleHeightBottom, 20.25),
-            Some((20.25..34.0, 77.125..84.0))
-        );
+                [(0.0..20.25, 67.0..77.125), (20.25..34.0, 77.125..84.0)],
+            ),
+            (
+                true,
+                12.25,
+                [(0.0..12.25, 67.0..73.125), (12.25..24.5, 73.125..79.25)],
+            ),
+        ] {
+            for ((attr, row_top), expected) in [
+                (terminal41::LineAttr::DoubleHeightTop, 0.0),
+                (terminal41::LineAttr::DoubleHeightBottom, cell_h),
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(
+                    terminal_glyph_y(
+                        false,
+                        row_top,
+                        cell_h,
+                        GlyphLayout::line(attr),
+                        -3.0,
+                        64.0..84.0,
+                        terminal_ink_rows(Some((1, 19)), is_color, cell_h, 16),
+                    ),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]

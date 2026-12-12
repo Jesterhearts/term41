@@ -375,9 +375,8 @@ impl GlyphAtlas {
             );
             slot.page_index = tile.page_index;
             slot.alloc = Some(tile.alloc);
-            if !glyph.is_color
-                && (font_index != font41::DRCS_FONT_INDEX
-                    || context.is_some_and(|context| font41::drcs_fills_cell(context, glyph_id)))
+            if font_index != font41::DRCS_FONT_INDEX
+                || context.is_some_and(|context| font41::drcs_fills_cell(context, glyph_id))
             {
                 slot.ink_rows = glyph.ink_rows();
             }
