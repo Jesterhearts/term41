@@ -80,7 +80,7 @@ impl PermissionModal {
             } else {
                 Vec::new()
             };
-            let buttons = can_deny.then(|| PermissionButton {
+            let buttons = can_deny.then_some(PermissionButton {
                 choice: PermissionChoice::Deny,
                 rect: ((sw - 6.0 * cw) * 0.5, sh - 1.5 * ch, 6.0 * cw, ch),
                 label: "[n]o",
