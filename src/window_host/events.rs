@@ -18,6 +18,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
+use winit::keyboard::PhysicalKey;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
@@ -665,6 +666,30 @@ impl WindowHost {
         );
     }
 
+    fn should_buffer_tab_key(
+        &self,
+        physical_key: PhysicalKey,
+        state: ElementState,
+        repeat: bool,
+        is_synthetic: bool,
+    ) -> bool {
+        if is_synthetic || self.input.new_tab_input.is_none() {
+            return false;
+        }
+        let owned_by_modal = matches!(
+            self.keyboard.local_keys.get(&physical_key),
+            Some(super::LocalKeyOwner::Modal(_))
+        );
+        match state {
+            ElementState::Pressed => {
+                super::modal_input_owner(self).is_none() && !(repeat && owned_by_modal)
+            }
+            ElementState::Released => {
+                !owned_by_modal && !self.keyboard.forwarded_keys.contains_key(&physical_key)
+            }
+        }
+    }
+
     pub(crate) fn handle_window_event(
         &mut self,
         event: WindowEvent,
@@ -707,10 +732,9 @@ impl WindowHost {
             &event,
             WindowEvent::KeyboardInput {
                 event: key,
-                is_synthetic: false,
+                is_synthetic,
                 ..
-            } if key.state == ElementState::Pressed
-                || !self.keyboard.forwarded_keys.contains_key(&key.physical_key)
+            } if self.should_buffer_tab_key(key.physical_key, key.state, key.repeat, *is_synthetic)
         ) && let Some(input) = &mut self.input.new_tab_input
         {
             input.push(NewTabEvent::Input(
@@ -799,7 +823,7 @@ impl WindowHost {
                 ..
             } => {
                 if event.state == ElementState::Released {
-                    handle_key_release(self, event.physical_key, &event.logical_key);
+                    handle_key_release(self, event.physical_key);
                     return;
                 }
                 if is_synthetic {
@@ -922,6 +946,46 @@ impl WindowHost {
             _ => return,
         };
         send(&mut self.render, ev);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recording_close_keys_bypass_pending_tab_input() {
+    use winit::keyboard::KeyCode;
+
+    use crate::window_host::LocalKeyOwner;
+    use crate::window_host::ModalInput;
+    use crate::window_host::RecordingPopupState;
+    use crate::window_host::RecordingPopupView;
+    use crate::window_host::headless_host;
+
+    let (mut host, _messages) = headless_host();
+    queue_input_tab(&mut host, Default::default());
+    assert!(host.input.pending_tab_focus.is_some());
+
+    for code in [KeyCode::Enter, KeyCode::Escape] {
+        let physical = PhysicalKey::Code(code);
+        assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
+
+        host.modals.recording_popup = Some(RecordingPopupState::PendingClose {
+            tabs: vec![TabId(1)],
+        });
+        super::recording::update_recording_popup_view(
+            &mut host,
+            Some(RecordingPopupView::new(vec!["Close recording?".into()])),
+        );
+        assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
+
+        host.keyboard
+            .local_keys
+            .insert(physical, LocalKeyOwner::Modal(ModalInput::Recording));
+        host.modals.recording_popup = None;
+        super::recording::update_recording_popup_view(&mut host, None);
+        assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, true, false));
+        assert!(!host.should_buffer_tab_key(physical, ElementState::Released, false, false));
+        handle_key_release(&mut host, physical);
+        assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
     }
 }
 

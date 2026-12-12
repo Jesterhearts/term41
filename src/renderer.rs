@@ -570,15 +570,20 @@ impl RenderHost {
     }
 
     pub(crate) fn drain_child_exit_notifications(&mut self) {
-        while let Some(tab) = self.tabs.iter().find(|tab| {
-            !self.has_uncommitted_attachment(tab.id)
-                && (self.tabs.len() != 1
-                    || (!self.waiting_for_recordings && self.pending_departures == 0))
-                && tab.route.exited.load(Ordering::Acquire)
-                && (tab.route.output_drained.load(Ordering::Acquire)
-                    || tab.terminal_thread.has_failed())
-                && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
-        }) {
+        let launch_pending = self.tab_launch.is_some() || !self.queued_tab_launches.is_empty();
+        while !self.should_exit
+            && let Some(tab) = self.tabs.iter().find(|tab| {
+                !self.has_uncommitted_attachment(tab.id)
+                    && (self.tabs.len() != 1
+                        || (!self.waiting_for_recordings
+                            && self.pending_departures == 0
+                            && (tab.route.retain_on_exit || !launch_pending)))
+                    && tab.route.exited.load(Ordering::Acquire)
+                    && (tab.route.output_drained.load(Ordering::Acquire)
+                        || tab.terminal_thread.has_failed())
+                    && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
+            })
+        {
             self.handle_child_exited(tab.id);
         }
     }
@@ -2257,6 +2262,117 @@ fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
             read_pty_until(&mut selected_reader, b"fresh", timeout),
             b"fresh"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_pty;
+
+    let make_session = |id| {
+        let (endpoint, pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        session::Session {
+            tab: Tab {
+                id,
+                terminal: endpoint.terminal.clone(),
+                #[cfg(feature = "hardware-accelerated")]
+                snapshot_output: endpoint.snapshot_output.clone(),
+                route: endpoint.route.clone(),
+                pty,
+                window_sync_epoch: 0,
+                terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+            },
+            endpoint,
+            start_terminal: Box::new(|| Ok(())),
+        }
+    };
+    for outcome in [Some(true), Some(false), None] {
+        let (window, messages) = headless_host();
+        let (events, rx) = mpsc::channel();
+        let [original, replacement] = [TabId(1), TabId(2)];
+        let mut renderer = RenderHost::new(
+            rx,
+            mpsc::channel().1,
+            Default::default(),
+            window.render.event_proxy.clone(),
+            FontSystem::new(None, 16.0, 1),
+            Config::default(),
+            window.render.input_state.clone(),
+            Default::default(),
+            original,
+            None,
+        );
+        let session = make_session(original);
+        let route = session.tab.route.clone();
+        route.exited.store(true, Ordering::Release);
+        route.output_drained.store(true, Ordering::Release);
+        renderer.tabs.push(session.tab);
+
+        renderer.handle_render_event(&RenderEvent::SpawnNewTab(Default::default(), 0));
+        renderer.drain_child_exit_notifications();
+        assert!(!route.reported_exit.load(Ordering::Acquire));
+        assert!(messages.try_recv().is_err());
+
+        let (_, focus_request) = renderer.queued_tab_launches.pop_front().unwrap();
+        let (finish, result) = mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        renderer.tab_launch = Some(PendingTabLaunch {
+            focus_request,
+            canceled: canceled.clone(),
+            result,
+        });
+        renderer.drain_child_exit_notifications();
+        assert!(!route.reported_exit.load(Ordering::Acquire));
+        assert!(messages.try_recv().is_err());
+
+        if let Some(succeeded) = outcome {
+            finish
+                .send(if succeeded {
+                    Ok(make_session(replacement))
+                } else {
+                    Err(std::io::Error::other("test launch failure"))
+                })
+                .unwrap();
+            renderer.drain_render_events();
+            renderer.drain_child_exit_notifications();
+            assert!(route.reported_exit.load(Ordering::Acquire));
+            assert!(!renderer.should_exit);
+            if succeeded {
+                assert_eq!(renderer.tabs.len(), 1);
+                assert_eq!(renderer.active_tab_id, replacement);
+                assert!(messages.try_iter().all(|message| !matches!(
+                    message,
+                    AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { .. })
+                )));
+                continue;
+            }
+            assert!(matches!(
+                messages.try_recv(),
+                Ok(AppEvent::Window(_, WindowMessage::NewInputTabFailed { .. }))
+            ));
+        } else {
+            events
+                .send(RenderEvent::Action(Action::CloseWindow))
+                .unwrap();
+            renderer.drain_render_events();
+        }
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { tabs }))
+                if tabs == [original]
+        ));
+        events
+            .send(RenderEvent::CloseWindowAfterRecordings(vec![original]))
+            .unwrap();
+        renderer.drain_render_events();
+        assert!(renderer.should_exit);
+        drop(renderer);
+        assert!(canceled.load(Ordering::Acquire));
     }
 }
 
