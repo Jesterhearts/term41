@@ -258,6 +258,9 @@ fn decode_jpeg_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
+    use image::DynamicImage;
+    use image::RgbaImage;
+    use image::metadata::Orientation;
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -273,7 +276,7 @@ fn decode_jpeg_bounded(
     if expected_len > max_bytes {
         return None;
     }
-    if matches!(
+    let pixels = if matches!(
         decoder.input_colorspace(),
         Some(ColorSpace::RGB | ColorSpace::CMYK | ColorSpace::YCCK)
     ) {
@@ -286,14 +289,27 @@ fn decode_jpeg_bounded(
         for pixel in rgb.as_chunks::<3>().0 {
             pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
         }
-        return Some(DecodedImage::single_frame(width, height, pixels));
-    }
-    let pixels = decoder.decode().ok()?;
+        pixels
+    } else {
+        decoder.decode().ok()?
+    };
     if pixels.len() != expected_len {
         return None;
     }
 
-    Some(DecodedImage::single_frame(width, height, pixels))
+    let orientation = decoder
+        .exif()
+        .and_then(|exif| Orientation::from_exif_chunk(exif))
+        .unwrap_or(Orientation::NoTransforms);
+    drop(decoder);
+    let mut image = DynamicImage::ImageRgba8(RgbaImage::from_raw(width, height, pixels)?);
+    image.apply_orientation(orientation);
+    let rgba = image.into_rgba8();
+    Some(DecodedImage::single_frame(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    ))
 }
 
 #[cfg(test)]
@@ -343,6 +359,131 @@ mod tests {
     }
 
     use super::*;
+
+    fn asymmetric_jpeg() -> Vec<u8> {
+        BASE64
+            .decode(concat!(
+                "/9j/4AAQSkZJRgABAQAAAQABAAD/\
+                 2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJ",
+                "BwYGCAsICQoKCgoKBggLDAsKDAkKCgr/wAALCAACAAMBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACP/\
+                 EAB4QAAEE",
+                "AQUAAAAAAAAAAAAAAAIBAwQIBgAFESIx/9oACAEBAAA/\
+                 AGJU+qdXZddMTky624C64e2ck45h0IiXuXqq1r//2Q==",
+            ))
+            .unwrap()
+    }
+
+    fn insert_exif(
+        jpeg: &[u8],
+        tiff: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend_from_slice(&[0xff, 0xe1]);
+        bytes.extend_from_slice(&u16::try_from(8 + tiff.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(b"Exif\0\0");
+        bytes.extend_from_slice(tiff);
+        bytes.extend_from_slice(&jpeg[2..]);
+        bytes
+    }
+
+    #[test]
+    fn jpeg_exif_orientation_reorders_pixels_within_the_decoded_budget() {
+        let jpeg = asymmetric_jpeg();
+        let source = decode_jpeg(&jpeg).unwrap();
+        let pixels = source.frames[0].pixels.as_chunks::<4>().0;
+        assert_eq!((source.width, source.height), (3, 2));
+        assert!(pixels.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+
+        for (orientation, dimensions, order) in [
+            (1, (3, 2), [0, 1, 2, 3, 4, 5]),
+            (2, (3, 2), [2, 1, 0, 5, 4, 3]),
+            (3, (3, 2), [5, 4, 3, 2, 1, 0]),
+            (4, (3, 2), [3, 4, 5, 0, 1, 2]),
+            (5, (2, 3), [0, 3, 1, 4, 2, 5]),
+            (6, (2, 3), [3, 0, 4, 1, 5, 2]),
+            (7, (2, 3), [5, 2, 4, 1, 3, 0]),
+            (8, (2, 3), [2, 5, 1, 4, 0, 3]),
+        ] {
+            let mut big = *b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0";
+            let mut little = *b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\0\0\0\0\0\0\0\0";
+            big[19] = orientation;
+            little[18] = orientation;
+            let expected = order.map(|index| pixels[index]);
+            let cmd = kitty::KittyCommand {
+                format: 100,
+                ..Default::default()
+            };
+            for tiff in [big, little] {
+                let tagged = insert_exif(&jpeg, &tiff);
+                let payload = BASE64.encode(&tagged);
+                let decode_kitty =
+                    |budget| kitty::decode_payload_bounded(&cmd, payload.as_bytes(), budget);
+                assert!(decode_image_bounded(&tagged, 23).is_none());
+                assert!(decode_kitty(23).is_none());
+                for image in [
+                    decode_image_bounded(&tagged, 24).unwrap(),
+                    decode_kitty(24).unwrap(),
+                ] {
+                    assert_eq!(
+                        (image.width, image.height),
+                        dimensions,
+                        "EXIF {orientation}"
+                    );
+                    assert_eq!(
+                        image.frames[0].pixels.as_chunks::<4>().0,
+                        expected,
+                        "EXIF {orientation}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_ignores_invalid_exif() {
+        let jpeg = asymmetric_jpeg();
+        let source = decode_jpeg(&jpeg).unwrap();
+        let mut tiff = *b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x09\0\0\0\0\0\0";
+        for invalid in [
+            insert_exif(&jpeg, &tiff),
+            insert_exif(&jpeg, &tiff[..19]),
+            {
+                tiff[19] = 6;
+                tiff[18] = 1;
+                insert_exif(&jpeg, &tiff)
+            },
+            {
+                tiff[4..8].fill(255);
+                insert_exif(&jpeg, &tiff)
+            },
+        ] {
+            let image = decode_image(&invalid).unwrap();
+            assert_eq!((image.width, image.height), (3, 2));
+            assert_eq!(image.frames[0].pixels, source.frames[0].pixels);
+        }
+    }
+
+    #[test]
+    fn wallpaper_playback_uses_jpeg_exif_orientation() {
+        let jpeg = asymmetric_jpeg();
+        let source = decode_jpeg(&jpeg).unwrap();
+        let pixels = source.frames[0].pixels.as_chunks::<4>().0;
+        let tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let tagged = insert_exif(&jpeg, tiff);
+        let path =
+            std::env::temp_dir().join(format!("term41-wallpaper-exif-{}.jpg", std::process::id()));
+        std::fs::write(&path, tagged).unwrap();
+        let mut playback = background::BackgroundPlayback::open(&path).unwrap();
+        let frame = playback.first_frame();
+        std::fs::remove_file(path).unwrap();
+
+        let frame = frame.unwrap();
+        assert_eq!((frame.width, frame.height), (2, 3));
+        assert_eq!(
+            frame.pixels.as_chunks::<4>().0,
+            [3, 0, 4, 1, 5, 2].map(|index| pixels[index])
+        );
+    }
 
     #[test]
     fn indexed_png_expands_palette_and_transparency() {

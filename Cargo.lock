@@ -1751,6 +1751,7 @@ dependencies = [
  "atoi",
  "base64 0.23.1",
  "flate2",
+ "image",
  "infer",
  "log",
  "oxideav-core",
