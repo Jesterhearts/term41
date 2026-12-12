@@ -273,11 +273,19 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
         (
             TabId(4),
             "bash-lines=C3",
-            b"\xC31700000000\necho first\n#1700000001\necho second\n".as_slice(),
+            b"echo first\n#1700000001\necho second\n".as_slice(),
             &["echo first", "#1700000001", "echo second"][..],
         ),
+        (
+            TabId(5),
+            "bash-lines=C3",
+            b"echo plain prefix\n\xC31700000000\nprintf 'first\n#1700000001\nsecond'\n\
+              \xC31700000002\ncat <<'EOF'\necho heredoc payload\nEOF\necho plain tail\n"
+                .as_slice(),
+            &["echo plain prefix", "printf 'first\n#1700000001\nsecond'"][..],
+        ),
     ] {
-        let path = root.path().join(format);
+        let path = root.path().join(format!("history-{}", id.0));
         std::fs::write(&path, contents).unwrap();
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("history-test"));
