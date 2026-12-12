@@ -445,6 +445,11 @@ A lower `scrollback_lines` limit applies to existing tabs only when the configur
 confirm a completed save. On macOS and Windows, an in-place save may only update the limit for
 new tabs.
 
+On macOS, the file watcher cannot confirm that an atomic replacement or an in-place save has
+finished writing. If you lower `[command_editor].max_persistent_history_per_dir`, term41 keeps the
+previous limit while running and warns that the change was deferred. Quit and relaunch term41 after
+the save finishes to apply the new limit and trim existing persistent command history.
+
 Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop
 shortcuts as well.

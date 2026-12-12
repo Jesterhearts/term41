@@ -94,7 +94,10 @@ pub struct ConfigChange {
 }
 
 struct InstalledConfig {
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     deferred: Vec<&'static str>,
     change: ConfigChange,
 }
@@ -138,6 +141,7 @@ fn install_config(
                 ConfigReload::Debounced => {
                     replacement.command_editor.max_persistent_history_per_dir =
                         previous.command_editor.max_persistent_history_per_dir;
+                    deferred.push("command_editor.max_persistent_history_per_dir");
                 }
                 ConfigReload::Unconfirmed => {}
             }
@@ -850,7 +854,7 @@ impl ReloadStatus {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn deferred_settings_warning(
         &self,
         path: &Path,
@@ -861,12 +865,20 @@ impl ReloadStatus {
         }
         let settings = deferred.join(", ");
         let path = path.display();
-        let reason = match self {
+        let reason: String = match self {
+            #[cfg(target_os = "macos")]
+            Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
+                "the macOS file watcher cannot distinguish a completed save from an ongoing \
+                 write. Restart term41 after the save finishes to apply these settings."
+                    .into()
+            }
             Self::Confidence(_) => return None,
+            #[cfg(target_os = "linux")]
             Self::LeaseUnavailable(error) => format!(
                 "Linux read lease unavailable ({error}). Restart term41 after saving to apply \
                  these settings."
             ),
+            #[cfg(target_os = "linux")]
             Self::MetadataChanged => {
                 "file metadata changed after saving. Save again to apply these settings.".into()
             }
@@ -1054,15 +1066,15 @@ fn watch_config_events(
                         catalogs.update_editor(&mut replacement.config.command_editor);
                         let installed = install_config(current, replacement, status.confidence());
                         change = installed.change;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         if let Some(warning) =
                             status.deferred_settings_warning(config_path, &installed.deferred)
                         {
                             warn!("{warning}");
-                            let advice = if matches!(status, ReloadStatus::MetadataChanged) {
-                                "save the config again."
-                            } else {
-                                "restart term41 after saving."
+                            let advice = match status {
+                                #[cfg(target_os = "linux")]
+                                ReloadStatus::MetadataChanged => "save the config again.",
+                                _ => "restart term41 after saving.",
                             };
                             tracing::warn!(target: "term41::user_notification", "Config settings deferred; {advice}");
                         }
@@ -1695,8 +1707,6 @@ mod tests {
             let text = format!("[command_editor]\nmax_persistent_history_per_dir = {value}");
             let parsed = parse_loaded_config(Path::new("config.toml"), &text).unwrap();
             install_config(&current, parsed, confidence)
-                .change
-                .persistent_history_trim
         };
         let limit = || {
             current
@@ -1707,19 +1717,65 @@ mod tests {
                 .max_persistent_history_per_dir
         };
 
-        for confidence in [ConfigReload::Unconfirmed, ConfigReload::Debounced] {
-            assert_eq!(reload("5", confidence), None);
+        for confidence in [
+            ConfigReload::Unconfirmed,
+            ConfigReload::Debounced,
+            save_confidence(EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::Any,
+            ))),
+        ] {
+            let installed = reload("5", confidence);
+            assert_eq!(installed.change.persistent_history_trim, None);
+            assert_eq!(
+                installed.deferred,
+                ["command_editor.max_persistent_history_per_dir"]
+            );
             assert_eq!(limit(), previous_limit);
         }
+        let trim = |value| {
+            reload(value, ConfigReload::Confirmed)
+                .change
+                .persistent_history_trim
+        };
         for invalid in ["'5'", "-1", "[5]"] {
-            assert_eq!(reload(invalid, ConfigReload::Confirmed), None);
+            assert_eq!(trim(invalid), None);
             assert_eq!(limit(), previous_limit);
         }
-        assert_eq!(reload("5", ConfigReload::Confirmed), Some(5));
+        assert_eq!(trim("5"), Some(5));
         assert_eq!(limit(), 5);
-        assert_eq!(reload("5", ConfigReload::Confirmed), None);
-        assert_eq!(reload("10", ConfigReload::Confirmed), None);
+        assert_eq!(trim("5"), None);
+        assert_eq!(trim("10"), None);
         assert_eq!(limit(), 10);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ambiguous_rename_reports_deferred_history_reduction() {
+        let path = Path::new("config.toml");
+        let kind = EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        ));
+        let status = ReloadStatus::Confidence(save_confidence(kind));
+        assert_eq!(status.confidence(), ConfigReload::Debounced);
+        let current = Mutex::new(Some(Config::default()));
+        let install = |contents| {
+            let parsed = parse_loaded_config(path, contents).unwrap();
+            install_config(&current, parsed, status.confidence())
+        };
+        let installed = install("[command_editor]\nmax_persistent_history_per_dir = 5");
+        let warning = status
+            .deferred_settings_warning(path, &installed.deferred)
+            .unwrap();
+        assert!(warning.contains("command_editor.max_persistent_history_per_dir"));
+        assert!(warning.contains("Restart term41"));
+        assert_eq!(installed.change.persistent_history_trim, None);
+
+        let installed = install("[command_editor]\nmax_persistent_history_per_dir = 500");
+        assert!(
+            status
+                .deferred_settings_warning(path, &installed.deferred)
+                .is_none()
+        );
     }
 
     #[test]
