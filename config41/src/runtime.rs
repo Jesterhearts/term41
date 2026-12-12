@@ -874,8 +874,8 @@ impl ReloadStatus {
             }
             #[cfg(target_os = "windows")]
             Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
-                "the Windows file watcher cannot distinguish a completed save from an ongoing write. \
-                 Restart term41 after the save finishes to apply these settings."
+                "the Windows file watcher cannot distinguish a completed save from an ongoing \
+                 write. Restart term41 after the save finishes to apply these settings."
                     .into()
             }
             Self::Confidence(_) => return None,

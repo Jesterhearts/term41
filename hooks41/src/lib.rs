@@ -2574,7 +2574,9 @@ bindkey '^Xr' reset_test_prompt
         let root = create_temp_dir().unwrap();
         std::os::unix::fs::symlink("/dev/null", root.join("null-alias")).unwrap();
         let script = format!(
-            "{BASH_HOOK}\nset -o history\nHISTSIZE=100 HISTFILESIZE=100\nfor HISTFILE in /dev/null /dev/../dev/null null-alias ordinary; do __term41_emit_history \"$PWD\"; done\nunset HISTFILE"
+            "{BASH_HOOK}\nset -o history\nHISTSIZE=100 HISTFILESIZE=100\nfor HISTFILE in \
+             /dev/null /dev/../dev/null null-alias ordinary; do __term41_emit_history \"$PWD\"; \
+             done\nunset HISTFILE"
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script])
@@ -2602,7 +2604,8 @@ bindkey '^Xr' reset_test_prompt
     fn bash_native_history_is_encoded_without_evaluating_command_text() {
         let command = "printf '%s' '!! $(printf unsafe) [*] \\ !'\nsecond line\n";
         let script = format!(
-            "{BASH_HOOK}\nset -o history\nhistory -c\nHISTTIMEFORMAT='%s '\nbuiltin history -s -- \"$1\"; __term41_bash_history_start\nunset HISTFILE"
+            "{BASH_HOOK}\nset -o history\nhistory -c\nHISTTIMEFORMAT='%s '\nbuiltin history -s -- \
+             \"$1\"; __term41_bash_history_start\nunset HISTFILE"
         );
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &script, "bash", command])
@@ -2616,7 +2619,8 @@ bindkey '^Xr' reset_test_prompt
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "C;term41=;bash-history=printf%20%27%25s%27%20%27%21%21%20%24%28printf%20unsafe%29%20%5B%2A%5D%20%5C%20%21%27%0Asecond%20line%0A"
+                "C;term41=;bash-history=printf%20%27%25s%27%20%27%21%21%20%24%28printf%20unsafe%\
+                 29%20%5B%2A%5D%20%5C%20%21%27%0Asecond%20line%0A"
             ]
         );
     }

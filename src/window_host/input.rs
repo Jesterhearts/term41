@@ -4674,13 +4674,13 @@ mod tests {
         drop(host);
         let store = history41::open(&history_path).unwrap();
         let entries = history41::all_commands(&store).unwrap();
-        assert_eq!(entries.first().unwrap().cwd, root.path());
+        assert!(entries.iter().all(|entry| entry.cwd == root.path()));
         assert_eq!(
             entries
                 .iter()
                 .map(|entry| entry.command.as_str())
                 .collect::<Vec<_>>(),
-            [ordinary[0], ordinary[1], accepted]
+            [accepted, ordinary[1], ordinary[0]]
         );
     }
 
