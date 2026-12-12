@@ -481,7 +481,7 @@ impl WindowHost {
                 if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
                     self.keyboard.ime_owner = Some(ImeOwner::Canceled);
                 }
-                show_tab_open_error(self, "Could not open tab", error, input);
+                self.handle_tab_launch_failure(error, input);
             }
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
@@ -554,6 +554,25 @@ impl WindowHost {
         self.replay_pending_tab_input(tab_id, input);
     }
 
+    fn handle_tab_launch_failure(
+        &mut self,
+        error: std::io::Error,
+        mut input: Option<super::NewTabInput>,
+    ) {
+        let mut message = format!("Could not open tab: {error}");
+        if let Some(input) = &mut input {
+            let before = input.events.len();
+            input.events.retain(NewTabEvent::opens_tab);
+            if input.overflowed || input.events.len() < before {
+                message.push_str(". Queued actions canceled.");
+            }
+        }
+        show_toast(self, message);
+        if let Some(input) = input {
+            self.replay_pending_tab_events(None, input.events);
+        }
+    }
+
     fn replay_pending_tab_input(
         &mut self,
         tab_id: TabId,
@@ -562,12 +581,19 @@ impl WindowHost {
         let Some(input) = input else { return };
         if input.overflowed {
             show_toast(self, "Input canceled: too many keys while opening the tab");
-            return;
         }
+        self.replay_pending_tab_events(Some(tab_id), input.events);
+    }
+
+    fn replay_pending_tab_events(
+        &mut self,
+        tab_id: Option<TabId>,
+        events: Vec<NewTabEvent>,
+    ) {
         let modifiers = self.keyboard.modifiers;
         let lock_keys = self.keyboard.lock_keys;
         let physical_modifiers = self.keyboard.physical_modifiers;
-        for event in input.events {
+        for event in events {
             match event {
                 NewTabEvent::Input(event, modifiers, lock_keys, physical_modifiers) => {
                     self.keyboard.modifiers = modifiers;
@@ -578,7 +604,7 @@ impl WindowHost {
                 NewTabEvent::ImeCommit(text) => {
                     if let Some(pending) = &mut self.input.new_tab_input {
                         pending.push(NewTabEvent::ImeCommit(text));
-                    } else if self.input.active_tab == Some(tab_id) {
+                    } else if tab_id.is_some() && self.input.active_tab == tab_id {
                         handle_ime_commit(self, &text);
                     }
                 }
@@ -755,21 +781,27 @@ impl WindowHost {
             update_preedit(self, None);
             return;
         }
-        if matches!(
-            &event,
-            WindowEvent::KeyboardInput {
-                event: key,
-                is_synthetic,
-                ..
-            } if self.should_buffer_tab_key(key.physical_key, key.state, key.repeat, *is_synthetic)
-        ) && let Some(input) = &mut self.input.new_tab_input
+        if let WindowEvent::KeyboardInput {
+            event: key,
+            is_synthetic,
+            ..
+        } = &event
+            && self.should_buffer_tab_key(key.physical_key, key.state, key.repeat, *is_synthetic)
         {
-            input.push(NewTabEvent::Input(
-                event,
-                self.keyboard.modifiers,
-                self.keyboard.lock_keys,
-                self.keyboard.physical_modifiers,
-            ));
+            let modifiers = self.keyboard.modifiers;
+            let event = if super::input::is_new_tab_shortcut(self, key, modifiers) {
+                NewTabEvent::OpenFromActiveTab
+            } else {
+                NewTabEvent::Input(
+                    event,
+                    modifiers,
+                    self.keyboard.lock_keys,
+                    self.keyboard.physical_modifiers,
+                )
+            };
+            if let Some(input) = &mut self.input.new_tab_input {
+                input.push(event);
+            }
             return;
         }
         let ev = match event {
@@ -802,9 +834,7 @@ impl WindowHost {
                     }
                     if let Some(input) = &mut self.input.new_tab_input {
                         let before = input.events.len();
-                        input.events.retain(|event| {
-                            matches!(event, NewTabEvent::Open(_) | NewTabEvent::OpenFromActiveTab)
-                        });
+                        input.events.retain(NewTabEvent::opens_tab);
                         if input.events.len() < before {
                             show_toast(self, "Queued input canceled when the window lost focus");
                         }
@@ -1041,6 +1071,77 @@ fn recording_close_keys_bypass_pending_tab_input() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
+    let (mut host, _) = super::headless_host();
+    let (sender, events) = std::sync::mpsc::channel();
+    host.render.event_tx = sender;
+    queue_input_tab(
+        &mut host,
+        crate::session::SessionLaunch {
+            umask: Some(0o027),
+            ..Default::default()
+        },
+    );
+    let RenderEvent::SpawnNewTab(_, stalled) = events.try_recv().unwrap() else {
+        panic!("expected the initial launch");
+    };
+    open_input_tab(&mut host);
+    let input = host.input.new_tab_input.as_mut().unwrap();
+    for _ in 0..128 {
+        input.push(NewTabEvent::ImeCommit("do not replay".into()));
+    }
+    queue_input_tab(
+        &mut host,
+        crate::session::SessionLaunch {
+            umask: Some(0o077),
+            ..Default::default()
+        },
+    );
+    assert!(host.input.new_tab_input.as_ref().unwrap().overflowed);
+    assert!(events.try_recv().is_err());
+
+    let fail = |host: &mut WindowHost, focus_request| {
+        host.handle_message(WindowMessage::NewInputTabFailed {
+            focus_request,
+            tab_id: None,
+            error: std::io::Error::from(std::io::ErrorKind::TimedOut),
+        })
+        .unwrap();
+    };
+    fail(&mut host, stalled);
+    let RenderEvent::SpawnNewTab(first, next) = events.try_recv().unwrap() else {
+        panic!("expected a follow-up launch");
+    };
+    assert_eq!(first.umask, None);
+    assert_ne!(stalled, next);
+    let buffered = &host.input.new_tab_input.as_ref().unwrap().events;
+    assert!(
+        matches!(buffered.as_slice(), [NewTabEvent::Open(launch)] if launch.umask == Some(0o077))
+    );
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Queued actions canceled")
+    );
+    fail(&mut host, stalled);
+    assert_eq!(host.input.pending_tab_focus, Some(next));
+    fail(&mut host, next);
+    let RenderEvent::SpawnNewTab(second, last) = events.try_recv().unwrap() else {
+        panic!("expected the second follow-up launch");
+    };
+    assert_eq!(second.umask, Some(0o077));
+    fail(&mut host, last);
+    assert!(host.input.pending_tab_focus.is_none());
+    assert!(host.input.new_tab_input.is_none());
+}
+
 fn x11_tab_drag_has_pointer_grab(host: &WindowHost) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1227,9 +1328,7 @@ fn show_tab_open_error(
 }
 
 pub(crate) fn open_input_tab(host: &mut WindowHost) {
-    if let Some(input) = &mut host.input.new_tab_input
-        && input.transferring_tab.is_some()
-    {
+    if let Some(input) = &mut host.input.new_tab_input {
         input.push(NewTabEvent::OpenFromActiveTab);
         return;
     }
@@ -1238,12 +1337,6 @@ pub(crate) fn open_input_tab(host: &mut WindowHost) {
         .active_tab
         .and_then(|id| host.input.endpoints.get(&id))
         .map(|endpoint| super::input::launch_from_endpoint(endpoint, None))
-        .or_else(|| {
-            host.input
-                .new_tab_input
-                .as_ref()
-                .map(|input| input.launch.clone())
-        })
         .unwrap_or_else(|| crate::session::SessionLaunch {
             environment: host.input.launch_environment.clone(),
             umask: host.input.launch_umask,
@@ -1270,10 +1363,7 @@ pub(crate) fn queue_input_tab(
     if let Some(input) = &mut host.input.new_tab_input {
         input.push(NewTabEvent::Open(launch));
     } else {
-        host.input.new_tab_input = Some(super::NewTabInput {
-            launch: launch.clone(),
-            ..Default::default()
-        });
+        host.input.new_tab_input = Some(Default::default());
         let focus_request = host.begin_tab_focus();
         activate_input_tab(host, None);
         send(

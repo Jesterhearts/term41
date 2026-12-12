@@ -574,7 +574,6 @@ pub(crate) struct InputRuntime {
 pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
     pub(crate) overflowed: bool,
-    pub(crate) launch: crate::session::SessionLaunch,
     pub(crate) transferring_tab: Option<TabId>,
 }
 
@@ -590,6 +589,12 @@ pub(crate) enum NewTabEvent {
     OpenFromActiveTab,
 }
 
+impl NewTabEvent {
+    pub(crate) fn opens_tab(&self) -> bool {
+        matches!(self, Self::Open(_) | Self::OpenFromActiveTab)
+    }
+}
+
 impl NewTabInput {
     pub(crate) fn has_queued_events(&self) -> bool {
         self.overflowed || !self.events.is_empty()
@@ -601,9 +606,9 @@ impl NewTabInput {
     ) {
         if self.events.len() == 128 {
             self.overflowed = true;
-            self.events.clear();
+            self.events.retain(NewTabEvent::opens_tab);
         }
-        if !self.overflowed {
+        if self.events.len() < 128 && (!self.overflowed || event.opens_tab()) {
             self.events.push(event);
         }
     }

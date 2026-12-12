@@ -28,6 +28,7 @@ use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::ActionOwner;
 use super::CommandPaletteArgument;
@@ -1849,6 +1850,49 @@ pub(crate) fn handle_key_event(
     );
 }
 
+fn lookup_binding(
+    host: &WindowHost,
+    key: &Key,
+    key_without_modifiers: &Key,
+    latin_key: Option<&Key>,
+    modifiers: ModifiersState,
+) -> Option<Action> {
+    let bindings = keybindings(&host.render);
+    bindings.lookup(key, modifiers).or_else(|| {
+        #[cfg(not(target_os = "macos"))]
+        let _ = key_without_modifiers;
+        #[cfg(target_os = "macos")]
+        if modifiers.alt_key() {
+            return bindings.lookup(key_without_modifiers, modifiers);
+        }
+        if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+            && !modifiers.alt_key()
+        {
+            return bindings.lookup(latin_key?, modifiers);
+        }
+        None
+    })
+}
+
+pub(super) fn is_new_tab_shortcut(
+    host: &WindowHost,
+    event: &KeyEvent,
+    modifiers: ModifiersState,
+) -> bool {
+    if event.state != ElementState::Pressed || event.repeat {
+        return false;
+    }
+    let latin_key = latin_shortcut_letter(&event.logical_key, event.physical_key)
+        .map(|ch| Key::Character(ch.to_string().into()));
+    lookup_binding(
+        host,
+        &event.logical_key,
+        &event.key_without_modifiers(),
+        latin_key.as_ref(),
+        modifiers,
+    ) == Some(Action::NewTab)
+}
+
 fn handle_key_press(
     host: &mut WindowHost,
     key: Key,
@@ -1947,19 +1991,13 @@ fn handle_key_press(
     };
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
-    let bindings = keybindings(&host.render);
-    let binding = bindings.lookup(&key, modifiers).or_else(|| {
-        #[cfg(target_os = "macos")]
-        if modifiers.alt_key() {
-            return bindings.lookup(&key_without_modifiers, modifiers);
-        }
-        if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
-            && !modifiers.alt_key()
-        {
-            return bindings.lookup(latin_key.as_ref()?, modifiers);
-        }
-        None
-    });
+    let binding = lookup_binding(
+        host,
+        &key,
+        &key_without_modifiers,
+        latin_key.as_ref(),
+        modifiers,
+    );
     let editor = matches!(owner, Some(super::LocalKeyOwner::Editor(_)));
     let command_tab = match owner {
         Some(super::LocalKeyOwner::Editor(tab) | super::LocalKeyOwner::Terminal(tab)) => Some(tab),
