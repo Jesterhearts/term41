@@ -61,11 +61,11 @@ use renderer41::layout::snapshot_row_y;
 use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
-use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::resolve_painted_cell;
+use renderer41::paint::row_blink_attrs;
 use renderer41::paint::status_line_label_row;
 use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
@@ -931,10 +931,13 @@ fn next_startup_redraw_deadline(
     let elapsed = frame_time.duration_since(started);
     let cursor_deadline =
         startup_frame_has_cursor_blink(frame).then(|| cursor_blink_phase(frame_time, elapsed).1);
-    let mut text_blink = CellAttrs::empty();
-    for attr in [CellAttrs::BLINK, CellAttrs::RAPID_BLINK] {
-        text_blink.set(attr, startup_frame_has_blinking_text(frame, attr));
-    }
+    let text_blink = frame
+        .snap
+        .rows
+        .iter()
+        .fold(CellAttrs::empty(), |attrs, row| {
+            attrs | row_blink_attrs(&frame.snap, row)
+        });
     cursor_deadline
         .into_iter()
         .chain(next_text_blink_deadline(frame_time, elapsed, text_blink))
@@ -950,18 +953,6 @@ fn next_startup_redraw_deadline(
 
 fn startup_frame_has_cursor_blink(frame: &StartupFrame) -> bool {
     frame.snap.cursor.is_some() && frame.snap.cursor_style.blink
-}
-
-fn startup_frame_has_blinking_text(
-    frame: &StartupFrame,
-    blink_attr: CellAttrs,
-) -> bool {
-    frame.snap.rows.iter().any(|row| {
-        row.attrs
-            .iter()
-            .copied()
-            .any(|attrs| attrs.contains(blink_attr) && blink_animation_enabled(&frame.snap, attrs))
-    })
 }
 
 fn paint_gutter_popup(
@@ -2167,6 +2158,42 @@ mod tests {
         let deadline = next_startup_redraw_deadline(&frame, started, sampled).unwrap();
         assert_eq!(deadline, started + Duration::from_millis(500));
         assert!(deadline < presented);
+    }
+
+    #[test]
+    fn software_redraw_deadline_ignores_blinking_cells_hidden_by_double_width() {
+        let mut term = terminal41::test_support::TestTerm::new(4, 2, 10, 16, 8);
+        // A rectangle fill can write past the two visible columns of a
+        // double-width row.
+        term.process(b"\x1b[?25l\x1b#6\x1b[6m\x1b[88;1;3;1;3$x");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let started = Instant::now();
+        let elapsed = Duration::from_millis(240);
+        let sampled = started + elapsed;
+        let deadline = |snap: &TermSnapshot| {
+            let frame = build_startup_frame(snap.clone(), Vec::new(), 0, elapsed);
+            next_startup_redraw_deadline(&frame, started, sampled)
+        };
+
+        let snap = output.read();
+        assert_eq!(snap.rows[0].line_attr, LineAttr::DoubleWidth);
+        assert_eq!(snap.rows[0].cells[2], "X");
+        assert!(snap.rows[0].attrs[2].contains(CellAttrs::RAPID_BLINK));
+        assert_eq!(deadline(snap), None);
+
+        term.process(b"\x1b[25;5m\x1b[88;1;1;1;1$x");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        assert_eq!(
+            deadline(output.read()),
+            Some(started + TEXT_BLINK_HALF_PERIOD)
+        );
+
+        term.process(b"\x1b[25;6m\x1b[88;1;2;1;2$x");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        assert_eq!(
+            deadline(output.read()),
+            Some(started + RAPID_TEXT_BLINK_HALF_PERIOD)
+        );
     }
 
     #[test]

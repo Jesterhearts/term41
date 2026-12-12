@@ -1,5 +1,3 @@
-use terminal41::RowSnapshot;
-
 use super::*;
 
 #[test]
@@ -349,6 +347,7 @@ mod geometry_tests {
     use config41::CursorStyle;
     use font41::attrs::CellAttrs;
     use palette::Srgb;
+    use renderer41::row_cache::blank_row;
     use renderer41::text::GlyphLayout;
     use renderer41::text::glyph_y;
     use terminal41::LineAttr;
@@ -363,7 +362,6 @@ mod geometry_tests {
     use super::PageGeometryUpload;
     use super::RenderGeometry;
     use super::RowGeometry;
-    use super::RowSnapshot;
     use super::TermSnapshot;
     use super::append_gutter_marker;
     use super::clip_image_quad;
@@ -380,31 +378,6 @@ mod geometry_tests {
     use super::row_suspended_by_terminal_area;
     use super::snapshot_row_y;
 
-    fn blank_row(cols: usize) -> RowSnapshot {
-        RowSnapshot {
-            screen_row: 0,
-            generation: 0,
-            cells: vec![smol_str::SmolStr::new_inline(" "); cols],
-            attrs: vec![CellAttrs::default(); cols],
-            fg: vec![Srgb::new(255, 255, 255); cols],
-            bg: vec![Srgb::new(0, 0, 0); cols],
-            fg_source: vec![terminal41::ColorSource::Default; cols],
-            bg_source: vec![terminal41::ColorSource::Default; cols],
-            underline_color: vec![None; cols],
-            has_link: vec![false; cols],
-            line_attr: LineAttr::Normal,
-            sized_text: Vec::new(),
-            selected: vec![false; cols],
-            matched: vec![false; cols],
-            active_match: vec![false; cols],
-            prompt_start: false,
-            exit_status: None,
-            block_separator: false,
-            sticky_prompt: false,
-            selection_row: None,
-        }
-    }
-
     fn snapshot(
         cols: u32,
         rows: u32,
@@ -413,11 +386,7 @@ mod geometry_tests {
         TermSnapshot {
             generation: 0,
             rows: (0..rows)
-                .map(|row| {
-                    let mut snapshot = blank_row(cols as usize);
-                    snapshot.screen_row = row;
-                    Arc::new(snapshot)
-                })
+                .map(|row| Arc::new(blank_row(row, cols, &palette)))
                 .collect(),
             total_rows: rows,
             viewport_rows: rows,
@@ -532,8 +501,7 @@ mod geometry_tests {
         use std::time::Instant;
 
         use renderer41::frame_state::next_text_blink_deadline;
-
-        use crate::renderer::r#impl::row_cache::row_blink_attrs;
+        use renderer41::paint::row_blink_attrs;
 
         let mut snap = snapshot(4, 1);
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
@@ -655,7 +623,7 @@ mod geometry_tests {
 
     #[test]
     fn gutter_marker_geometry_is_row_local() {
-        let mut row = blank_row(4);
+        let mut row = blank_row(0, 4, &ColorPalette::default());
         let mut geometry = RowGeometry::default();
         append_gutter_marker(&row, 12.0, 20.0, 5.0, &mut geometry);
         assert!(geometry.bg.indices.is_empty());
@@ -800,8 +768,7 @@ mod geometry_tests {
     fn suspended_terminal_area_keeps_status_row_paintable() {
         let mut snap = snapshot(80, 24);
         snap.status_line_row = Some(24);
-        let mut status_row = blank_row(80);
-        status_row.screen_row = 24;
+        let status_row = blank_row(24, 80, &snap.palette);
 
         assert!(row_suspended_by_terminal_area(&snap.rows[0], &snap, true));
         assert!(!row_suspended_by_terminal_area(&status_row, &snap, true));

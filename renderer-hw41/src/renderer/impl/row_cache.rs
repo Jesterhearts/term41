@@ -1,7 +1,5 @@
 use config41::CursorShape;
 use font41::attrs::CellAttrs;
-use renderer41::paint::blink_animation_enabled;
-use renderer41::paint::visible_row_cols;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
@@ -94,23 +92,6 @@ pub(super) fn row_suspended_by_terminal_area(
     suspend_terminal_area: bool,
 ) -> bool {
     suspend_terminal_area && snap.status_line_row != Some(snap_row.screen_row)
-}
-
-pub(super) fn row_blink_attrs(
-    snap: &TermSnapshot,
-    snap_row: &RowSnapshot,
-) -> CellAttrs {
-    let blink_mask = CellAttrs::BLINK | CellAttrs::RAPID_BLINK;
-    let mut blink_attrs = CellAttrs::empty();
-    for &attrs in &snap_row.attrs[..visible_row_cols(snap, snap_row) as usize] {
-        if blink_animation_enabled(snap, attrs) {
-            blink_attrs |= attrs & blink_mask;
-            if blink_attrs == blink_mask {
-                break;
-            }
-        }
-    }
-    blink_attrs
 }
 
 pub(super) fn row_blink_key(

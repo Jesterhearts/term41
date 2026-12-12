@@ -82,11 +82,32 @@ pub fn status_line_label_row(
     text: &str,
     palette: &ColorPalette,
 ) -> RowSnapshot {
-    let cells = crate::text::chrome_cells(text, usize::MAX);
+    status_row(crate::text::chrome_cells(text, usize::MAX), 0, 0, palette)
+}
+
+pub fn local_status_line_row(
+    text: &str,
+    cols: u32,
+    screen_row: u32,
+    generation: u64,
+    palette: &ColorPalette,
+) -> RowSnapshot {
+    let cols = cols as usize;
+    let mut cells = crate::text::chrome_cells(text, cols);
+    cells.resize(cols, SmolStr::new_inline(" "));
+    status_row(cells, screen_row, generation, palette)
+}
+
+fn status_row(
+    cells: Vec<SmolStr>,
+    screen_row: u32,
+    generation: u64,
+    palette: &ColorPalette,
+) -> RowSnapshot {
     let len = cells.len();
     RowSnapshot {
-        screen_row: 0,
-        generation: 0,
+        screen_row,
+        generation,
         line_attr: LineAttr::Normal,
         sized_text: Vec::new(),
         fg: vec![palette.status_line_fg; len],
@@ -104,42 +125,6 @@ pub fn status_line_label_row(
         selection_row: None,
         has_link: vec![false; len],
         underline_color: vec![None; len],
-        prompt_start: false,
-    }
-}
-
-pub fn local_status_line_row(
-    text: &str,
-    cols: u32,
-    screen_row: u32,
-    generation: u64,
-    palette: &ColorPalette,
-) -> RowSnapshot {
-    let cols = cols as usize;
-    RowSnapshot {
-        screen_row,
-        generation,
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        fg: vec![palette.status_line_fg; cols],
-        bg: vec![palette.status_line_bg; cols],
-        fg_source: vec![ColorSource::Direct; cols],
-        bg_source: vec![ColorSource::Direct; cols],
-        attrs: vec![CellAttrs::default(); cols],
-        selected: vec![false; cols],
-        matched: vec![false; cols],
-        active_match: vec![false; cols],
-        cells: {
-            let mut cells = crate::text::chrome_cells(text, cols);
-            cells.resize(cols, SmolStr::new_inline(" "));
-            cells
-        },
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-        has_link: vec![false; cols],
-        underline_color: vec![None; cols],
         prompt_start: false,
     }
 }
@@ -166,6 +151,24 @@ pub fn visible_row_cols(
 ) -> u32 {
     let display_cols = row.line_attr.display_cols(snap.viewport_cols);
     display_cols.min(row_paintable_cols(row) as u32)
+}
+
+/// Return the enabled blink attributes present in the row's visible columns.
+pub fn row_blink_attrs(
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+) -> CellAttrs {
+    let blink_mask = CellAttrs::BLINK | CellAttrs::RAPID_BLINK;
+    let mut blink_attrs = CellAttrs::empty();
+    for &attrs in &row.attrs[..visible_row_cols(snap, row) as usize] {
+        if blink_animation_enabled(snap, attrs) {
+            blink_attrs |= attrs & blink_mask;
+            if blink_attrs == blink_mask {
+                break;
+            }
+        }
+    }
+    blink_attrs
 }
 
 /// Fill the right margin when there is not enough room for another column.
