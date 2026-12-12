@@ -72,6 +72,29 @@ check_launchers "$fixture_home/.cargo/bin/term41"
 
 svg=icons/hicolor/scalable/apps/term41.svg
 png=icons/hicolor/128x128/apps/term41.png
+(
+    cd "$scratch"
+    export XDG_DATA_HOME=relative-data
+    fallback="$fixture_home/.local/share"
+
+    install_with_cargo_paths --exec '/bin/true'
+    test ! -e "$XDG_DATA_HOME"
+    for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
+        test -f "$fallback/$file"
+    done
+
+    install_with_cargo_paths --data-home "$XDG_DATA_HOME" --exec '/bin/true'
+    install_with_cargo_paths --uninstall
+    for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
+        test ! -e "$fallback/$file"
+        test -f "$XDG_DATA_HOME/$file"
+    done
+
+    install_with_cargo_paths --data-home "$XDG_DATA_HOME" --uninstall
+    for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
+        test ! -e "$XDG_DATA_HOME/$file"
+    done
+)
 printf 'previous SVG\n' > "$XDG_DATA_HOME/$svg"
 printf 'previous PNG\n' > "$XDG_DATA_HOME/$png"
 for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do

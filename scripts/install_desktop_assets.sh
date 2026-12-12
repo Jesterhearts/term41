@@ -16,7 +16,7 @@ Options:
     --exec-path PATH   Quote a binary path for Exec=. Defaults to an installed
                        term41 binary when found.
     --data-home DIR    XDG data directory to install into.
-                       Defaults to XDG_DATA_HOME or ~/.local/share.
+                       Defaults to XDG_DATA_HOME if absolute, otherwise ~/.local/share.
     --uninstall        Remove the installed desktop file and icon assets.
     -h, --help         Show this help text.
 EOF
@@ -37,10 +37,12 @@ repo_root() {
 }
 
 default_data_home() {
-    if [ "${XDG_DATA_HOME:-}" != "" ]; then
-        printf '%s\n' "$XDG_DATA_HOME"
-        return
-    fi
+    case ${XDG_DATA_HOME:-} in
+        /*)
+            printf '%s\n' "$XDG_DATA_HOME"
+            return
+            ;;
+    esac
 
     if [ "${HOME:-}" = "" ]; then
         die "HOME is not set; pass --data-home explicitly"
