@@ -480,8 +480,11 @@ impl PathCompletions {
             self.desired
                 .as_ref()
                 .filter(|(tab, _)| *tab == id)
-                .filter(|_| self.scan_at.is_some_and(|at| at > Instant::now()))
-                .and(self.result.clone()),
+                .and(self.result.as_ref())
+                .filter(|result| {
+                    result.scan_failed() || self.scan_at.is_some_and(|at| at > Instant::now())
+                })
+                .cloned(),
         )
     }
 
@@ -489,14 +492,10 @@ impl PathCompletions {
         &mut self,
         id: TabId,
     ) {
-        if self.desired.as_ref().is_some_and(|(tab, _)| *tab == id) {
-            if self.retries == MAX_PATH_SCAN_FAILURES {
-                self.retries = 0;
-            }
-            if self.result.as_ref().is_some_and(|result| result.is_empty()) {
-                self.result = None;
-                self.scan_at = None;
-            }
+        if self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
+            && self.retries == MAX_PATH_SCAN_FAILURES
+        {
+            self.retries = 0;
         }
     }
 
@@ -536,10 +535,10 @@ impl PathCompletions {
             if result.scan_failed() {
                 self.defer_retry();
             } else {
-                self.result = Some(Arc::new(result));
                 self.retries = 0;
                 self.scan_at = Some(Instant::now() + PATH_COMPLETION_REFRESH);
             }
+            self.result = Some(Arc::new(result));
         }
     }
 
@@ -581,6 +580,14 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         paths.finish(id, generation, result);
     }
     assert!(paths.scan_at.is_none());
+    let failed_settings = EditorSettings {
+        path_completion: paths.source(id),
+        ..settings.clone()
+    };
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &failed_settings),
+        commands41::EditOutcome::NoCompletion
+    );
     paths
         .start(|_| panic!("automatic retries are exhausted"), |_, _, _| {})
         .unwrap();
@@ -695,7 +702,12 @@ pub(crate) fn tick_path_completion(host: &mut WindowHost) -> Option<Instant> {
         .scan_at
         .is_some_and(|at| at <= Instant::now())
     {
-        let result_expired = host.command.path_completions.result.is_some();
+        let result_expired = host
+            .command
+            .path_completions
+            .result
+            .as_ref()
+            .is_some_and(|result| !result.scan_failed());
         start_path_completion(host);
         if result_expired {
             refresh_command_editor_view(host);
@@ -747,10 +759,24 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
         }
     }
     refresh_command_editor_view(host);
-    show_toast(
-        host,
-        format!("Command editor: {}", if enabled { "on" } else { "off" }),
-    );
+    let message = if !enabled {
+        "Command editor: off"
+    } else if host
+        .input
+        .active_tab
+        .and_then(|id| host.input.endpoints.get(&id))
+        .is_some_and(|target| {
+            target
+                .hooked_shell
+                .is_none_or(|shell| shell == hooks41::Shell::Nushell)
+                && !target.terminal.lock().has_seen_authenticated_shell_prompt()
+        })
+    {
+        "Command editor needs a new tab with shell hooks"
+    } else {
+        "Command editor: on"
+    };
+    show_toast(host, message);
 }
 
 #[cfg(test)]
@@ -764,6 +790,62 @@ mod tests {
     use winit::keyboard::NamedKey;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn enabling_editor_explains_when_the_active_tab_needs_hooks() {
+        use terminal41::test_support::TestTerm;
+
+        let id = TabId(1);
+        for (hooked_shell, token, markers, expect_editor, expect_hooks_warning) in [
+            (None, None, b"".as_slice(), false, true),
+            (None, None, b"\x1b]133;A\x07\x1b]133;B\x07", false, true),
+            (Some(hooks41::Shell::Nushell), None, b"", false, true),
+            (Some(hooks41::Shell::Bash), Some("test"), b"", false, false),
+            (
+                None,
+                Some("test"),
+                b"\x1b]133;A\x07\x1b]133;B;term41=test\x07",
+                true,
+                false,
+            ),
+            (
+                None,
+                Some("test"),
+                b"\x1b]133;A\x07\x1b]133;B;term41=test\x07\x1b]133;C\x07",
+                false,
+                false,
+            ),
+        ] {
+            let (mut host, _events) = super::super::tests::headless_host();
+            let mut terminal = TestTerm::new_80x24();
+            terminal.set_shell_prompt_token(token);
+            terminal.process(markers);
+            let (mut endpoint, _pty, _reader) =
+                super::super::tests::test_pty(id, terminal.inner, "exec cat");
+            endpoint.hooked_shell = hooked_shell;
+            host.input.active_tab = Some(id);
+            host.input.endpoints.insert(id, endpoint);
+            host.render.input_state.lock().command_editor_config.enabled = false;
+
+            toggle_command_editor(&mut host);
+
+            assert!(command_editor_config(&host.render).enabled);
+            assert_eq!(
+                command_editor_is_open_for_tab(&host.render, id),
+                expect_editor
+            );
+            let state = host.render.input_state.lock();
+            assert_eq!(
+                state.toast.as_ref().unwrap().text,
+                if expect_hooks_warning {
+                    "Command editor needs a new tab with shell hooks"
+                } else {
+                    "Command editor: on"
+                },
+            );
+        }
+    }
 
     fn editor_key(
         editor: &mut CommandEditor,
