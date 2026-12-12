@@ -98,6 +98,7 @@ pub(crate) fn erase_in_display(
         0 => {
             if active == first_visible && col == 0 {
                 grid.clear_predecessor_wrap(first_visible);
+                clip_inline_images_above_viewport(images, first_visible, cols);
             }
             let cols = grid.rows[active].cells.len();
             clear_row_range(grid, active, col..cols);

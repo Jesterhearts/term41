@@ -3107,11 +3107,13 @@ mod tests {
         assert!(visible_images(&term).is_empty());
         assert!(term.active.images.is_empty());
 
-        let mut term = TestTerm::new(10, 3, 1, 16, 8);
-        term.process(sixel);
-        term.process(b"\x1b[H\x1b[2J\x1b[3J");
-        assert!(visible_images(&term).is_empty());
-        assert!(term.active.images.is_empty());
+        for erase in [b"\x1b[H\x1b[2J\x1b[3J", b"\x1b[H\x1b[0J\x1b[3J"] {
+            let mut term = TestTerm::new(10, 3, 1, 16, 8);
+            term.process(sixel);
+            term.process(erase);
+            assert!(visible_images(&term).is_empty());
+            assert!(term.active.images.is_empty());
+        }
     }
 
     #[test]
@@ -3235,7 +3237,7 @@ mod tests {
     }
 
     #[test]
-    fn iterm_ed2_clips_inline_images_at_the_scrollback_boundary() {
+    fn iterm_full_erase_clips_inline_images_at_the_scrollback_boundary() {
         const PNG: &str = concat!(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
             "iZk9HQAAAABJRU5ErkJggg==",
@@ -3266,11 +3268,13 @@ mod tests {
             assert!(visible_images(&term).is_empty());
             assert!(term.active.images.is_empty());
 
-            let mut term = TestTerm::new(10, 4, 1, 16, 8);
-            term.process(input.as_bytes());
-            term.process(b"\x1b[H\x1b[2J\x1b[3J");
-            assert!(visible_images(&term).is_empty());
-            assert!(term.active.images.is_empty());
+            for erase in [b"\x1b[H\x1b[2J\x1b[3J", b"\x1b[H\x1b[0J\x1b[3J"] {
+                let mut term = TestTerm::new(10, 4, 1, 16, 8);
+                term.process(input.as_bytes());
+                term.process(erase);
+                assert!(visible_images(&term).is_empty());
+                assert!(term.active.images.is_empty());
+            }
         }
     }
 
