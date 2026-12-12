@@ -35,7 +35,6 @@ use super::chrome::render_tab_tooltip;
 use super::clip_image_quad;
 use super::dirty_rect_clear_geometry;
 use super::geometry::push_page_quad;
-use super::image_render_order;
 use super::image_vertex_z;
 use super::pipelines::BgPipeline;
 use super::push_rect;
@@ -68,20 +67,14 @@ pub(super) fn build_image_geometry(
     queue: &wgpu::Queue,
     image_atlas: &mut ImageAtlas,
     tab_id: TabId,
-    visible_images: &[VisibleImage],
+    ordered_images: &[&VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
-    z_indices: std::ops::RangeInclusive<i32>,
 ) -> ImageGeometry {
     let mut geometry = ImageGeometry::default();
-    let mut ordered_images: Vec<&VisibleImage> = visible_images
-        .iter()
-        .filter(|vis| z_indices.contains(&vis.z_index))
-        .collect();
-    ordered_images.sort_by(|left, right| image_render_order(left, right, layout));
     let draw_count = ordered_images.len();
 
-    for (draw_index, vis) in ordered_images.into_iter().enumerate() {
+    for (draw_index, &vis) in ordered_images.iter().enumerate() {
         let z = image_vertex_z(draw_index, draw_count);
         let clip = content_clip.for_image(vis, layout);
         let (base_x, base_y, display_width, display_height) = layout.image_rect(vis);
@@ -275,7 +268,7 @@ pub(super) fn build_render_geometry(
             visible_images,
             pointer,
             layout,
-            &card_style,
+            &snap.palette,
             surface_size,
             layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
         )

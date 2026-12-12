@@ -60,9 +60,7 @@ use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::frame_state::terminal_cursor;
 use renderer41::frame_state::terminal_cursor_blinks;
 use renderer41::layout::FrameLayout;
-use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
-use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
-use renderer41::layout::image_render_order;
+use renderer41::layout::order_image_layers;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::layout::terminal_block_y_offset_rows;
@@ -493,16 +491,7 @@ fn paint_frame(
         snap,
     );
     layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
-    frame
-        .visible_images
-        .sort_by(|left, right| image_render_order(left, right, &layout));
-    let first_over_background = frame
-        .visible_images
-        .partition_point(|image| IMAGE_Z_BEHIND_BACKGROUND.contains(&image.z_index));
-    let (under_background, above_background) = frame.visible_images.split_at(first_over_background);
-    let first_over_text = above_background
-        .partition_point(|image| IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT.contains(&image.z_index));
-    let (over_background, over_text) = above_background.split_at(first_over_text);
+    let images = order_image_layers(&mut frame.visible_images, &layout);
 
     let width = size.width.max(1) as usize;
     let height = size.height.max(1) as usize;
@@ -513,7 +502,7 @@ fn paint_frame(
     let (has_wallpaper, background_deadline) = background.map_or((false, None), |background| {
         background.paint(buffer, width, height)
     });
-    let has_background = has_wallpaper || !under_background.is_empty();
+    let has_background = has_wallpaper || !images.behind_background.is_empty();
     let tab_sampled_at = Instant::now();
     let tab_tooltip = paint_tab_bar(
         font_system,
@@ -530,7 +519,14 @@ fn paint_frame(
         maximized,
         tab_sampled_at.duration_since(app_started),
     );
-    paint_visible_images(buffer, width, height, under_background, &layout, image_clip);
+    paint_visible_images(
+        buffer,
+        width,
+        height,
+        images.behind_background,
+        &layout,
+        image_clip,
+    );
     let cursor = terminal_cursor(snap, chrome.command_editor, frame.cursor_blink_off)
         .map(|cursor| rows::VisibleCursor::new(snap, cursor));
     let row_paint = RowPaint {
@@ -541,7 +537,14 @@ fn paint_frame(
         has_background_image: has_background,
     };
     rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref());
-    paint_visible_images(buffer, width, height, over_background, &layout, image_clip);
+    paint_visible_images(
+        buffer,
+        width,
+        height,
+        images.between_background_and_text,
+        &layout,
+        image_clip,
+    );
     rows::paint_content(
         buffer,
         &row_paint,
@@ -557,7 +560,14 @@ fn paint_frame(
         paint_gutter_markers(buffer, width, height, &frame.snap, &layout);
     }
     rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
-    paint_visible_images(buffer, width, height, over_text, &layout, image_clip);
+    paint_visible_images(
+        buffer,
+        width,
+        height,
+        images.above_text,
+        &layout,
+        image_clip,
+    );
     let bell_deadline = bell_started.and_then(|started| {
         let sampled_at = Instant::now();
         let alpha = renderer41::frame_state::bell_flash_alpha(sampled_at.duration_since(started))?;
@@ -626,7 +636,7 @@ fn paint_frame(
             &frame.visible_images,
             pointer,
             &layout,
-            &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
+            &snap.palette,
             (width as f32, height as f32),
             image_clip,
         )
@@ -1243,13 +1253,12 @@ mod tests {
             paint_visible_images(&mut pixels, 16, 16, &images, &layout, clip);
             assert_eq!(pixels[0], if pinned { 0 } else { 0xff0000 });
             assert_eq!(pixels[8 * 16], 0xff0000);
-            let style = renderer41::card::CardStyle::new(term.palette(), layout.cell_h);
             let hit = |y| {
                 renderer41::overlay::image_tooltip(
                     &images,
                     (4.0, y),
                     &layout,
-                    &style,
+                    term.palette(),
                     (16.0, 16.0),
                     clip,
                 )
@@ -1534,9 +1543,10 @@ mod tests {
             z_index,
         };
         let images = vec![
-            image(0, 3, 8, [255, 0, 255, 255]),
+            image(1, 3, 8, [255, 0, 255, 128]),
             image(-1_073_741_824, 2, 16, [0, 255, 0, 255]),
             image(-1_073_741_825, 0, 32, [255, 0, 0, 255]),
+            image(0, 3, 8, [0, 255, 0, 255]),
         ];
         let frame = build_startup_frame(snap, images, 0, Duration::ZERO);
         let mut pixels = [0; 32 * 16];
@@ -1560,7 +1570,7 @@ mod tests {
             assert_eq!(row[..8], [0xff0000; 8]);
             assert_eq!(row[8..16], [0x0000ff; 8]);
             middle_cell.extend_from_slice(&row[16..24]);
-            assert_eq!(row[24..], [0xff00ff; 8]);
+            assert_eq!(row[24..], [0x807f80; 8]);
         }
         assert!(middle_cell.contains(&0x00ff00));
         assert!(middle_cell.iter().any(|&pixel| pixel != 0x00ff00));

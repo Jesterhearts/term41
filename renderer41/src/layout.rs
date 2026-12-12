@@ -1,5 +1,5 @@
+use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::ops::RangeInclusive;
 
 use terminal41::ImageCellFit;
 use terminal41::ItermCellFit;
@@ -112,12 +112,29 @@ pub struct ClipRect {
 /// Kitty images below this value are behind explicit cell backgrounds.
 pub const IMAGE_CELL_BACKGROUND_Z: i32 = -1_073_741_824;
 
-/// Draw these images before explicit cell backgrounds.
-pub const IMAGE_Z_BEHIND_BACKGROUND: RangeInclusive<i32> = i32::MIN..=IMAGE_CELL_BACKGROUND_Z - 1;
-/// Draw these images after cell backgrounds and before text.
-pub const IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT: RangeInclusive<i32> = IMAGE_CELL_BACKGROUND_Z..=-1;
-/// Draw these images after text.
-pub const IMAGE_Z_ABOVE_TEXT: RangeInclusive<i32> = 0..=i32::MAX;
+pub struct ImageLayers<'a, T> {
+    pub behind_background: &'a [T],
+    pub between_background_and_text: &'a [T],
+    pub above_text: &'a [T],
+}
+
+/// Sort back to front within each layer, preserving input order for ties.
+pub fn order_image_layers<'a, T: Borrow<VisibleImage>>(
+    images: &'a mut [T],
+    layout: &FrameLayout,
+) -> ImageLayers<'a, T> {
+    images.sort_by(|left, right| image_render_order(left.borrow(), right.borrow(), layout));
+    let first_over_background =
+        images.partition_point(|image| image.borrow().z_index < IMAGE_CELL_BACKGROUND_Z);
+    let (behind_background, above_background) = images.split_at(first_over_background);
+    let first_over_text = above_background.partition_point(|image| image.borrow().z_index < 0);
+    let (between_background_and_text, above_text) = above_background.split_at(first_over_text);
+    ImageLayers {
+        behind_background,
+        between_background_and_text,
+        above_text,
+    }
+}
 
 pub fn image_render_order(
     left: &VisibleImage,
@@ -613,23 +630,30 @@ mod image_tests {
     );
 
     #[test]
-    fn image_z_ranges_assign_boundaries_to_one_layer_each() {
-        let layers = [
-            IMAGE_Z_BEHIND_BACKGROUND,
-            IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT,
-            IMAGE_Z_ABOVE_TEXT,
-        ];
-        for (z_index, expected) in [
-            (i32::MIN, [true, false, false]),
-            (-1_073_741_825, [true, false, false]),
-            (-1_073_741_824, [false, true, false]),
-            (-1, [false, true, false]),
-            (0, [false, false, true]),
-            (i32::MAX, [false, false, true]),
-        ] {
-            let membership = layers.each_ref().map(|layer| layer.contains(&z_index));
-            assert_eq!(membership, expected, "z-index {z_index}");
-        }
+    fn image_layers_sort_and_partition_at_both_z_boundaries() {
+        let mut term = TestTerm::new_80x24();
+        place(&mut term, "width=1;height=1");
+        let original = image(&term);
+        let mut images =
+            [0, -1, -1_073_741_825, i32::MAX, i32::MIN, -1_073_741_824].map(|z_index| {
+                VisibleImage {
+                    z_index,
+                    ..original.clone()
+                }
+            });
+        let layers = order_image_layers(&mut images, &layout(8.0, 16.0));
+        let z_indices = |layer: &[VisibleImage]| -> Vec<_> {
+            layer.iter().map(|image| image.z_index).collect()
+        };
+        assert_eq!(
+            z_indices(layers.behind_background),
+            [i32::MIN, -1_073_741_825]
+        );
+        assert_eq!(
+            z_indices(layers.between_background_and_text),
+            [-1_073_741_824, -1]
+        );
+        assert_eq!(z_indices(layers.above_text), [0, i32::MAX]);
     }
 
     fn place(

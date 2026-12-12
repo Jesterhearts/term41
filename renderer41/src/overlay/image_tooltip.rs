@@ -1,3 +1,4 @@
+use config41::ColorPalette;
 use terminal41::VisibleImage;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -14,7 +15,7 @@ pub fn image_tooltip(
     images: &[VisibleImage],
     pointer: (f32, f32),
     layout: &FrameLayout,
-    style: &CardStyle,
+    palette: &ColorPalette,
     (surface_w, surface_h): (f32, f32),
     content: ClipRect,
 ) -> Option<Overlay> {
@@ -59,8 +60,11 @@ pub fn image_tooltip(
     } else {
         above.max(layout.tab_bar_h)
     };
+    // Match the corners to the same fitted row height used for the tooltip
+    // bounds.
+    let style = CardStyle::new(palette, layout.cell_h);
     let mut overlay = Overlay::default();
-    overlay.card((left, top, width, height), style);
+    overlay.card((left, top, width, height), &style);
     overlay.labels.push(Label {
         cells,
         x: left + padding,
@@ -107,13 +111,12 @@ mod tests {
             block_y_offset: 16.0,
             sticky_prompt_at_top: false,
         };
-        let style = CardStyle::new(term.palette(), layout.cell_h);
         let tooltip = |images: &[VisibleImage], pointer| {
             image_tooltip(
                 images,
                 pointer,
                 &layout,
-                &style,
+                term.palette(),
                 (120.0, 96.0),
                 ClipRect {
                     left: 12.0,

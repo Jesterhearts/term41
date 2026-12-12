@@ -24,10 +24,8 @@ use renderer41::TabId;
 use renderer41::compute_gutter_width;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
-use renderer41::layout::IMAGE_Z_ABOVE_TEXT;
-use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
-use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
 use renderer41::layout::apply_terminal_layout_offsets;
+use renderer41::layout::order_image_layers;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::paint::build_tab_bar_plan;
@@ -91,7 +89,6 @@ use pipelines::FgPipeline;
 use pipelines::ImagePipeline;
 use pipelines::LayerPipeline;
 use pipelines::build_pipeline_for_format;
-use renderer41::layout::image_render_order;
 use row_cache::CachedRowKey;
 use uploads::GeometryUpload;
 use uploads::PageGeometryUpload;
@@ -1043,25 +1040,25 @@ impl Renderer {
             self.surface_config.width as f32,
             self.surface_config.height as f32,
         );
+        let mut ordered_images: Vec<_> = visible_images.iter().collect();
+        let images = order_image_layers(&mut ordered_images, &layout);
         let under_text_image_geometry = frame::build_image_geometry(
             &self.device,
             &self.queue,
             &mut self.image_atlas,
             tab_id,
-            visible_images,
+            images.behind_background,
             &layout,
             image_clip,
-            IMAGE_Z_BEHIND_BACKGROUND,
         );
         let middle_image_geometry = frame::build_image_geometry(
             &self.device,
             &self.queue,
             &mut self.image_atlas,
             tab_id,
-            visible_images,
+            images.between_background_and_text,
             &layout,
             image_clip,
-            IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT,
         );
         if !suspend_terminal_area
             && !middle_image_geometry.batches.is_empty()
@@ -1078,10 +1075,9 @@ impl Renderer {
             &self.queue,
             &mut self.image_atlas,
             tab_id,
-            visible_images,
+            images.above_text,
             &layout,
             image_clip,
-            IMAGE_Z_ABOVE_TEXT,
         );
         self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
         let (geometry, ime_anchor) = frame::build_render_geometry(
