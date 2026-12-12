@@ -1,4 +1,4 @@
-//! Kitty graphics protocol parser and image decoder.
+//! Kitty graphics protocol parser, image decoder, and image store.
 //!
 //! Handles APC payloads of the form `G key=val,...;base64_payload`. Parses the
 //! control keys, decodes the payload (base64 -> optional zlib inflate -> raw
@@ -8,12 +8,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -21,550 +15,26 @@ use parking_lot::RwLock;
 use crate::DecodedImage;
 
 mod animation;
+mod command;
+mod decode;
+
 pub use animation::KittyAnimationError;
 pub use animation::KittyFrameIdentity;
 pub use animation::KittyPresentation;
 use animation::StoredImage;
-
-// ---------------------------------------------------------------------------
-// Parsed command
-// ---------------------------------------------------------------------------
-
-/// All key=value fields from a single kitty graphics APC escape.
-///
-/// Animation actions reuse the layout keys: `s/v` are state/loops for `a=a`,
-/// `r/c` are frame numbers, `z` is the frame gap, and `X/Y/C` select
-/// composition coordinates, background color, or overwrite mode as defined by
-/// the action.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KittyCommand {
-    /// Whether the control block contains metadata beyond action and
-    /// continuation.
-    pub has_command_header: bool,
-    /// Whether the action was explicit in the control block.
-    pub has_explicit_action: bool,
-    /// `a` - action (default `t`).
-    pub action: u8,
-    /// `e` - action whose supported options a feature query asks about.
-    pub feature_query: Option<u8>,
-    /// `f` - pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
-    /// term41 also accepts JPEG bytes as a compatibility extension).
-    pub format: u32,
-    /// `t` - transmission medium: `d` direct, `f` file, `t` temp file.
-    /// The kitty protocol also defines `s` for shared memory; term41 parses
-    /// the value but intentionally rejects it in the terminal layer.
-    pub transmission: u8,
-    /// `o` - compression: 0 none, `z` zlib.
-    pub compression: u8,
-    /// `i` - image id (1-4294967295, 0 = unset).
-    pub image_id: u32,
-    /// `I` - image number (client-assigned, terminal maps to an id).
-    pub image_number: u32,
-    /// `p` - placement id.
-    pub placement_id: u32,
-    /// `s` - source image width in pixels (required for raw formats).
-    pub width: u32,
-    /// `v` - source image height in pixels (required for raw formats).
-    pub height: u32,
-    /// `S` - bytes to read from file payloads (0 = to end).
-    pub data_size: u32,
-    /// `O` - byte offset to read from file payloads.
-    pub data_offset: u32,
-    /// `x` - left edge of the source rectangle (pixels).
-    pub src_x: u32,
-    /// `y` - top edge of the source rectangle (pixels).
-    pub src_y: u32,
-    /// `w` - width of the source rectangle (0 = full width).
-    pub src_w: u32,
-    /// `h` - height of the source rectangle (0 = full height).
-    pub src_h: u32,
-    /// `c` - display columns (0 = auto).
-    pub columns: u32,
-    /// `r` - display rows (0 = auto).
-    pub rows: u32,
-    /// `X` - pixel offset within the cell (horizontal).
-    pub cell_x_offset: u32,
-    /// `Y` - pixel offset within the cell (vertical).
-    pub cell_y_offset: u32,
-    /// `z` - z-index for stacking order.
-    pub z_index: i32,
-    /// `m` - more data: 1 = more chunks follow, 0 = final chunk.
-    pub more: u8,
-    /// `q` - suppress responses: 0 = normal, 1 = suppress OK, 2 = suppress all.
-    pub quiet: u8,
-    /// `C` - cursor movement: 0 = move cursor, 1 = don't move.
-    pub no_move_cursor: bool,
-    /// `U` - create a virtual placement for Unicode placeholders.
-    pub virtual_placement: bool,
-    /// `P` - parent image id for relative placement.
-    pub parent_image_id: u32,
-    /// `Q` - parent placement id for relative placement.
-    pub parent_placement_id: u32,
-    /// `H` - horizontal cell offset from the parent placement.
-    pub relative_col_offset: i32,
-    /// `V` - vertical cell offset from the parent placement.
-    pub relative_row_offset: i32,
-    /// `d` - delete specifier character.
-    pub delete: u8,
-    /// Raw base64 payload (not yet decoded).
-    pub payload: Vec<u8>,
-}
-
-impl Default for KittyCommand {
-    fn default() -> Self {
-        Self {
-            has_command_header: false,
-            has_explicit_action: false,
-            action: b't',
-            feature_query: None,
-            format: 32,
-            transmission: b'd',
-            compression: 0,
-            image_id: 0,
-            image_number: 0,
-            placement_id: 0,
-            width: 0,
-            height: 0,
-            data_size: 0,
-            data_offset: 0,
-            src_x: 0,
-            src_y: 0,
-            src_w: 0,
-            src_h: 0,
-            columns: 0,
-            rows: 0,
-            cell_x_offset: 0,
-            cell_y_offset: 0,
-            z_index: 0,
-            more: 0,
-            quiet: 0,
-            no_move_cursor: false,
-            virtual_placement: false,
-            parent_image_id: 0,
-            parent_placement_id: 0,
-            relative_col_offset: 0,
-            relative_row_offset: 0,
-            delete: 0,
-            payload: Vec::new(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Parsing
-// ---------------------------------------------------------------------------
-
-/// Parse an APC payload into a `KittyCommand`.
-///
-/// Expected format: `G<key>=<val>,<key>=<val>,...;<base64 payload>`
-/// The leading `G` must already have been verified by the caller.
-pub fn parse_command(payload: &[u8]) -> KittyCommand {
-    let mut cmd = KittyCommand::default();
-
-    // Find semicolon separating control data from base64 payload.
-    let (control, data) = match payload.iter().position(|&b| b == b';') {
-        Some(pos) => (&payload[..pos], &payload[pos + 1..]),
-        None => (payload, &[] as &[u8]),
-    };
-
-    cmd.payload = data.to_vec();
-
-    // Parse comma-separated key=value pairs.
-    for kv in control.split(|&b| b == b',') {
-        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
-            let key = &kv[..eq];
-            let val = &kv[eq + 1..];
-            if key.len() == 1 {
-                cmd.has_command_header |= !matches!(key[0], b'a' | b'm' | b'q');
-                cmd.has_explicit_action |= key[0] == b'a';
-                apply_key(&mut cmd, key[0], val);
-            }
-        }
-    }
-
-    cmd
-}
-
-fn parse_u32(val: &[u8]) -> u32 {
-    let mut n: u32 = 0;
-    for &b in val {
-        if b.is_ascii_digit() {
-            n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
-        } else {
-            break;
-        }
-    }
-    n
-}
-
-fn parse_i32(val: &[u8]) -> i32 {
-    if val.first() == Some(&b'-') {
-        -(i64::from(parse_u32(&val[1..])).min(1_i64 << 31)) as i32
-    } else {
-        parse_u32(val).min(i32::MAX as u32) as i32
-    }
-}
-
-fn apply_key(
-    cmd: &mut KittyCommand,
-    key: u8,
-    val: &[u8],
-) {
-    match key {
-        b'a' => {
-            if let Some(&v) = val.first() {
-                cmd.action = v;
-            }
-        }
-        b'e' => cmd.feature_query = val.first().copied(),
-        b'f' => cmd.format = parse_u32(val),
-        b't' => {
-            if let Some(&v) = val.first() {
-                cmd.transmission = v;
-            }
-        }
-        b'o' => {
-            if let Some(&v) = val.first() {
-                cmd.compression = v;
-            }
-        }
-        b'i' => cmd.image_id = parse_u32(val),
-        b'I' => cmd.image_number = parse_u32(val),
-        b'p' => cmd.placement_id = parse_u32(val),
-        b's' => cmd.width = parse_u32(val),
-        b'v' => cmd.height = parse_u32(val),
-        b'S' => cmd.data_size = parse_u32(val),
-        b'O' => cmd.data_offset = parse_u32(val),
-        b'x' => cmd.src_x = parse_u32(val),
-        b'y' => cmd.src_y = parse_u32(val),
-        b'w' => cmd.src_w = parse_u32(val),
-        b'h' => cmd.src_h = parse_u32(val),
-        b'c' => cmd.columns = parse_u32(val),
-        b'r' => cmd.rows = parse_u32(val),
-        b'X' => cmd.cell_x_offset = parse_u32(val),
-        b'Y' => cmd.cell_y_offset = parse_u32(val),
-        b'z' => cmd.z_index = parse_i32(val),
-        b'm' => cmd.more = parse_u32(val) as u8,
-        b'q' => cmd.quiet = parse_u32(val) as u8,
-        b'C' => cmd.no_move_cursor = parse_u32(val) == 1,
-        b'U' => cmd.virtual_placement = parse_u32(val) == 1,
-        b'P' => cmd.parent_image_id = parse_u32(val),
-        b'Q' => cmd.parent_placement_id = parse_u32(val),
-        b'H' => cmd.relative_col_offset = parse_i32(val),
-        b'V' => cmd.relative_row_offset = parse_i32(val),
-        b'd' => {
-            if let Some(&v) = val.first() {
-                cmd.delete = v;
-            }
-        }
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Payload decoding
-// ---------------------------------------------------------------------------
-
-/// Decode a base64 payload, optionally decompress, then interpret as pixels.
-///
-/// Returns `None` on any decoding failure (bad base64, corrupt PNG, wrong
-/// dimensions, etc.).
-pub fn decode_payload(
-    cmd: &KittyCommand,
-    raw_b64: &[u8],
-) -> Option<DecodedImage> {
-    decode_payload_bounded(cmd, raw_b64, usize::MAX)
-}
-
-/// Decode with a bound on inflated data and decoded RGBA bytes.
-pub fn decode_payload_bounded(
-    cmd: &KittyCommand,
-    raw_b64: &[u8],
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    use base64::Engine;
-    let engine = base64::engine::general_purpose::STANDARD;
-
-    let decoded = engine.decode(raw_b64).ok()?;
-
-    decode_data(cmd, decoded, max_bytes, max_bytes)
-}
-
-/// Bound the encoded payload, inflated file data, and retained pixels
-/// independently.
-pub fn decode_payload_with_limits(
-    cmd: &KittyCommand,
-    raw_b64: &[u8],
-    payload_limit: usize,
-    decoded_limit: usize,
-) -> Option<DecodedImage> {
-    use base64::Engine;
-    if raw_b64.len() > payload_limit {
-        return None;
-    }
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(raw_b64)
-        .ok()?;
-    decode_data(cmd, data, payload_limit, decoded_limit)
-}
-
-pub fn file_payload_path(raw_b64: &[u8]) -> Option<PathBuf> {
-    use base64::Engine;
-    let engine = base64::engine::general_purpose::STANDARD;
-
-    // A file request needs only a path, not the full inline payload budget.
-    if raw_b64.len() > 4 * 4096usize.div_ceil(3) {
-        return None;
-    }
-    let path_bytes = engine.decode(raw_b64).ok()?;
-    let path_str = std::str::from_utf8(&path_bytes).ok()?;
-    Some(PathBuf::from(path_str))
-}
-
-/// Resolve the path that will be used and shown in the approval dialog.
-pub fn resolve_file_payload_path(
-    path: &Path,
-    delete: bool,
-) -> Option<PathBuf> {
-    // The temporary-file protocol requires unlinking the opened file. Unix
-    // cannot unlink a name conditionally on it still naming that file.
-    (!delete && path.is_absolute()).then(|| path.to_owned())
-}
-
-pub fn decode_file_payload_from_path(
-    cmd: &KittyCommand,
-    path: &Path,
-    delete: bool,
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    decode_file_payload_with_limits(cmd, path, delete, max_bytes, max_bytes)
-}
-
-pub fn decode_file_payload_with_limits(
-    cmd: &KittyCommand,
-    path: &Path,
-    delete: bool,
-    payload_limit: usize,
-    decoded_limit: usize,
-) -> Option<DecodedImage> {
-    let path = resolve_file_payload_path(path, delete || cmd.transmission == b't')?;
-    let file_limit = if cmd.format == 100 || cmd.compression == b'z' {
-        payload_limit
-    } else {
-        payload_limit.min(decoded_limit)
-    };
-    let file_data = read_file_payload(&path, cmd, file_limit)?;
-
-    decode_data(cmd, file_data, payload_limit, decoded_limit)
-}
-
-#[cfg(unix)]
-fn read_file_payload(
-    path: &Path,
-    cmd: &KittyCommand,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    use rustix::fs::OFlags;
-    use rustix::fs::{
-        self,
-    };
-
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
-    if !path.metadata().ok()?.is_file() {
-        return None;
-    }
-    let file = open_regular_kitty_file(fs::CWD, path, flags)?;
-    read_ranged_file(File::from(file), cmd, max_bytes)
-}
-
-#[cfg(target_os = "linux")]
-fn open_regular_kitty_file(
-    parent: impl rustix::fd::AsFd,
-    path: &Path,
-    flags: rustix::fs::OFlags,
-) -> Option<rustix::fd::OwnedFd> {
-    use rustix::fd::AsRawFd;
-    use rustix::fs::FileType;
-    use rustix::fs::Mode;
-    use rustix::fs::OFlags;
-    use rustix::fs::{
-        self,
-    };
-
-    // O_PATH inspects the inode without opening a potentially special file
-    // for I/O. Reopen that same inode, even if the path changes in between.
-    let flags_for_path = OFlags::PATH | OFlags::CLOEXEC | (flags & OFlags::NOFOLLOW);
-    let metadata = fs::openat(parent, path, flags_for_path, Mode::empty()).ok()?;
-    let stat = fs::fstat(&metadata).ok()?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return None;
-    }
-    fs::open(
-        format!("/proc/self/fd/{}", metadata.as_raw_fd()),
-        flags - OFlags::NOFOLLOW,
-        Mode::empty(),
-    )
-    .ok()
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn open_regular_kitty_file(
-    parent: impl rustix::fd::AsFd,
-    path: &Path,
-    flags: rustix::fs::OFlags,
-) -> Option<rustix::fd::OwnedFd> {
-    use rustix::fs::AtFlags;
-    use rustix::fs::FileType;
-    use rustix::fs::Mode;
-    use rustix::fs::OFlags;
-    use rustix::fs::{
-        self,
-    };
-
-    let stat_flags = if flags.contains(OFlags::NOFOLLOW) {
-        AtFlags::SYMLINK_NOFOLLOW
-    } else {
-        AtFlags::empty()
-    };
-    let before = fs::statat(&parent, path, stat_flags).ok()?;
-    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
-        return None;
-    }
-    let file = fs::openat(parent, path, flags, Mode::empty()).ok()?;
-    let after = fs::fstat(&file).ok()?;
-    (before.st_dev == after.st_dev && before.st_ino == after.st_ino).then_some(file)
-}
-
-#[cfg(not(unix))]
-fn read_file_payload(
-    path: &Path,
-    cmd: &KittyCommand,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    if !path.metadata().ok()?.is_file() {
-        return None;
-    }
-    read_ranged_file(File::open(path).ok()?, cmd, max_bytes)
-}
-
-pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool = false;
-
-fn decode_data(
-    cmd: &KittyCommand,
-    data: Vec<u8>,
-    payload_limit: usize,
-    decoded_limit: usize,
-) -> Option<DecodedImage> {
-    if !matches!(cmd.compression, 0 | b'z') {
-        return None;
-    }
-    let data_limit = if cmd.format == 100 {
-        payload_limit
-    } else {
-        if rgba_bytes(cmd.width, cmd.height)? > decoded_limit {
-            return None;
-        }
-        decoded_limit
-    };
-    let pixels = if cmd.compression == b'z' {
-        let mut inflated = Vec::new();
-        flate2::read::ZlibDecoder::new(&data[..])
-            .take((data_limit as u64).saturating_add(1))
-            .read_to_end(&mut inflated)
-            .ok()?;
-        inflated
-    } else {
-        data
-    };
-
-    if pixels.len() > data_limit && (cmd.format != 100 || cmd.compression == b'z') {
-        return None;
-    }
-
-    match cmd.format {
-        100 => crate::decode_png_or_jpeg_bounded(&pixels, decoded_limit),
-        24 => decode_rgb(&pixels, cmd.width, cmd.height),
-        32 => decode_rgba(&pixels, cmd.width, cmd.height),
-        _ => None,
-    }
-}
-
-fn read_ranged_file(
-    mut file: File,
-    cmd: &KittyCommand,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-
-    let data_len = metadata.len();
-    let start = cmd.data_offset as u64;
-    if start > data_len {
-        return None;
-    }
-
-    let requested_len = if cmd.data_size == 0 {
-        data_len - start
-    } else {
-        u64::from(cmd.data_size).min(data_len - start)
-    };
-    if requested_len > max_bytes as u64 {
-        return None;
-    }
-
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut data = Vec::with_capacity(requested_len as usize);
-    file.take(requested_len).read_to_end(&mut data).ok()?;
-    Some(data)
-}
-
-fn decode_rgb(
-    data: &[u8],
-    width: u32,
-    height: u32,
-) -> Option<DecodedImage> {
-    let rgba_size = rgba_bytes(width, height)?;
-    let expected = rgba_size / 4 * 3;
-    if width == 0 || height == 0 || data.len() < expected {
-        return None;
-    }
-
-    let mut rgba = Vec::with_capacity(rgba_size);
-    for chunk in data[..expected].as_chunks::<3>().0 {
-        rgba.extend_from_slice(chunk);
-        rgba.push(255);
-    }
-
-    Some(DecodedImage::single_frame(width, height, rgba))
-}
-
-fn decode_rgba(
-    data: &[u8],
-    width: u32,
-    height: u32,
-) -> Option<DecodedImage> {
-    let expected = rgba_bytes(width, height)?;
-    if width == 0 || height == 0 || data.len() < expected {
-        return None;
-    }
-
-    Some(DecodedImage::single_frame(
-        width,
-        height,
-        data[..expected].to_vec(),
-    ))
-}
-
-pub(crate) fn rgba_bytes(
-    width: u32,
-    height: u32,
-) -> Option<usize> {
-    (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)
-}
+pub use command::ChunkedTransmission;
+pub use command::ChunkedTransmissionError;
+pub use command::KittyCommand;
+pub use command::parse_command;
+pub use decode::TEMPORARY_FILE_TRANSMISSION_SUPPORTED;
+pub use decode::decode_file_payload_from_path;
+pub use decode::decode_file_payload_with_limits;
+pub use decode::decode_payload;
+pub use decode::decode_payload_bounded;
+pub use decode::decode_payload_with_limits;
+pub use decode::file_payload_path;
+pub use decode::resolve_file_payload_path;
+pub(crate) use decode::rgba_bytes;
 
 /// Apply source-rectangle cropping to a decoded image.
 pub fn crop_source_rect(
@@ -1148,297 +618,9 @@ fn image_storage_bytes(image: &DecodedImage) -> usize {
         .sum::<usize>()
 }
 
-// ---------------------------------------------------------------------------
-// Chunked transmission accumulator
-// ---------------------------------------------------------------------------
-
-/// Accumulates chunks for a multi-part kitty graphics transmission.
-#[derive(Debug, Default)]
-pub struct ChunkedTransmission {
-    /// The command from the first chunk (carries the control keys).
-    pub cmd: Option<KittyCommand>,
-    /// Accumulated base64 payload across chunks.
-    pub payload: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChunkedTransmissionError {
-    PayloadLimitExceeded,
-}
-
-impl ChunkedTransmission {
-    pub fn discard_interrupted_transmission(
-        &mut self,
-        command: &KittyCommand,
-    ) {
-        if self.cmd.as_ref().is_some_and(|pending| {
-            command.has_command_header
-                || (command.has_explicit_action && command.action != pending.action)
-        }) {
-            self.clear();
-        }
-    }
-
-    /// Create an empty chunk accumulator.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Abort any in-progress multi-part upload.
-    pub fn clear(&mut self) {
-        self.cmd = None;
-        self.payload = Vec::new();
-    }
-
-    /// Feed a command. Returns `Some(merged_command)` when the final chunk
-    /// arrives (`m=0`), or `None` while accumulating (`m=1`).
-    pub fn feed(
-        &mut self,
-        cmd: KittyCommand,
-        max_payload_bytes: usize,
-    ) -> Result<Option<KittyCommand>, ChunkedTransmissionError> {
-        self.discard_interrupted_transmission(&cmd);
-        let more = cmd.more;
-        let quiet = cmd.quiet;
-        if self.payload.len().saturating_add(cmd.payload.len()) > max_payload_bytes {
-            self.clear();
-            return Err(ChunkedTransmissionError::PayloadLimitExceeded);
-        }
-        self.payload.extend_from_slice(&cmd.payload);
-
-        if self.cmd.is_none() {
-            self.cmd = Some(cmd);
-        }
-
-        if let Some(ref mut stored) = self.cmd {
-            stored.more = more;
-            if quiet != 0 {
-                stored.quiet = quiet;
-            }
-        }
-
-        if more == 1 {
-            return Ok(None);
-        }
-
-        let mut final_cmd = self.cmd.take().unwrap();
-        final_cmd.payload = std::mem::take(&mut self.payload);
-        final_cmd.more = 0;
-        Ok(Some(final_cmd))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_temporary_file_transfers_and_preserves_the_file() {
-        let timestamp = std::time::SystemTime::UNIX_EPOCH
-            .elapsed()
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("term41-image-{}-{timestamp}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let cmd = parse_command(b"t=t,f=32,s=1,v=1");
-        let marked_dir = dir.join("tty-graphics-protocol-dir");
-        std::fs::create_dir(&marked_dir).unwrap();
-        for path in [
-            dir.join("tty-graphics-protocol-test"),
-            marked_dir.join("pixel"),
-        ] {
-            std::fs::write(&path, [12, 34, 56, 255]).unwrap();
-            assert!(decode_file_payload_from_path(&cmd, &path, true, 4).is_none());
-            assert!(decode_file_payload_from_path(&cmd, &path, false, 4).is_none());
-            let file_cmd = parse_command(b"t=f,f=32,s=1,v=1");
-            let image = decode_file_payload_from_path(&file_cmd, &path, false, 4).unwrap();
-            assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
-            assert_eq!(std::fs::read(&path).unwrap(), [12, 34, 56, 255]);
-            std::fs::remove_file(path).unwrap();
-        }
-        assert!(resolve_file_payload_path(&dir.join("pixel"), true).is_none());
-        std::fs::remove_dir(marked_dir).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn bounded_decode_rejects_expansion_and_dimension_overflow() {
-        use std::io::Write;
-
-        use base64::Engine;
-
-        let mut encoder =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&[0; 1024]).unwrap();
-        let payload = base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap());
-        let compressed = parse_command(b"a=f,f=32,s=1,v=1,o=z");
-        assert!(decode_payload_bounded(&compressed, payload.as_bytes(), 16).is_none());
-
-        let huge = parse_command(b"a=f,f=32,s=4294967295,v=4294967295");
-        assert!(decode_payload_bounded(&huge, b"AAAAAA==", usize::MAX).is_none());
-        let cmd = parse_command(b"a=f,f=32,s=1,v=1");
-        assert!(decode_payload_bounded(&cmd, b"AAAAAA==", 4).is_some());
-        assert!(decode_payload_bounded(&cmd, b"AAAAAA==", 3).is_none());
-    }
-
-    #[test]
-    fn bounded_png_decode_checks_canvas_size_before_pixel_allocation() {
-        use base64::Engine;
-
-        let mut png = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png, 32, 32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(&[0; 4096])
-                .unwrap();
-        }
-        assert!(png.len() < 1024);
-        let payload = base64::engine::general_purpose::STANDARD.encode(png);
-        let cmd = parse_command(b"a=f,f=100");
-        assert!(decode_payload_bounded(&cmd, payload.as_bytes(), 1024).is_none());
-        assert!(decode_payload_bounded(&cmd, payload.as_bytes(), 4096).is_some());
-    }
-
-    #[test]
-    fn a_png_can_use_the_entire_rgba_budget() {
-        use base64::Engine;
-        let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, 1, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&[1, 2, 3, 255])
-            .unwrap();
-        let payload = base64::engine::general_purpose::STANDARD.encode(png);
-        let cmd = parse_command(b"a=t,f=100");
-        assert_eq!(
-            decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 4)
-                .unwrap()
-                .frames[0]
-                .pixels,
-            [1, 2, 3, 255]
-        );
-        assert!(decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 3).is_none());
-        assert!(
-            decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len() - 1, 4).is_none()
-        );
-    }
-
-    #[test]
-    fn animation_gap_accepts_the_full_signed_integer_range() {
-        assert_eq!(parse_command(b"a=f,z=-2147483648").z_index, i32::MIN);
-        assert_eq!(parse_command(b"a=f,z=2147483647").z_index, i32::MAX);
-    }
-
-    #[test]
-    fn parse_transmit_display_png() {
-        let cmd = parse_command(b"a=T,f=100,s=200,v=150,i=42;AAAA");
-        assert_eq!(cmd.action, b'T');
-        assert_eq!(cmd.format, 100);
-        assert_eq!(cmd.width, 200);
-        assert_eq!(cmd.height, 150);
-        assert_eq!(cmd.image_id, 42);
-        assert_eq!(cmd.payload, b"AAAA");
-    }
-
-    #[test]
-    fn parse_defaults() {
-        let cmd = parse_command(b";AAAA");
-        assert_eq!(cmd.action, b't');
-        assert_eq!(cmd.format, 32);
-        assert_eq!(cmd.transmission, b'd');
-        assert_eq!(cmd.payload, b"AAAA");
-    }
-
-    #[test]
-    fn parse_file_range_and_relative_placement_keys() {
-        let cmd = parse_command(b"a=p,i=5,p=9,S=123,O=7,U=1,P=3,Q=4,H=-2,V=6;");
-        assert_eq!(cmd.action, b'p');
-        assert_eq!(cmd.image_id, 5);
-        assert_eq!(cmd.placement_id, 9);
-        assert_eq!(cmd.data_size, 123);
-        assert_eq!(cmd.data_offset, 7);
-        assert!(cmd.virtual_placement);
-        assert_eq!(cmd.parent_image_id, 3);
-        assert_eq!(cmd.parent_placement_id, 4);
-        assert_eq!(cmd.relative_col_offset, -2);
-        assert_eq!(cmd.relative_row_offset, 6);
-    }
-
-    #[test]
-    fn parse_delete_command() {
-        let cmd = parse_command(b"a=d,d=i,i=7");
-        assert_eq!(cmd.action, b'd');
-        assert_eq!(cmd.delete, b'i');
-        assert_eq!(cmd.image_id, 7);
-    }
-
-    #[test]
-    fn parse_negative_z_index() {
-        let cmd = parse_command(b"z=-1,i=1;");
-        assert_eq!(cmd.z_index, -1);
-    }
-
-    #[test]
-    fn chunked_accumulation() {
-        let mut chunked = ChunkedTransmission::new();
-
-        let c1 = KittyCommand {
-            action: b'T',
-            format: 100,
-            image_id: 5,
-            more: 1,
-            payload: b"AAAA".to_vec(),
-            ..Default::default()
-        };
-        assert!(chunked.feed(c1, usize::MAX).unwrap().is_none());
-
-        let c2 = KittyCommand {
-            more: 1,
-            payload: b"BBBB".to_vec(),
-            ..Default::default()
-        };
-        assert!(chunked.feed(c2, usize::MAX).unwrap().is_none());
-
-        let c3 = KittyCommand {
-            more: 0,
-            payload: b"CCCC".to_vec(),
-            ..Default::default()
-        };
-        let final_cmd = chunked.feed(c3, usize::MAX).unwrap().unwrap();
-        assert_eq!(final_cmd.action, b'T');
-        assert_eq!(final_cmd.format, 100);
-        assert_eq!(final_cmd.image_id, 5);
-        assert_eq!(final_cmd.payload, b"AAAABBBBCCCC");
-    }
-
-    #[test]
-    fn chunked_accumulation_enforces_payload_limit() {
-        let mut chunked = ChunkedTransmission::new();
-        let first = KittyCommand {
-            more: 1,
-            payload: b"AAAA".to_vec(),
-            ..Default::default()
-        };
-        assert!(chunked.feed(first, 8).unwrap().is_none());
-
-        let second = KittyCommand {
-            more: 0,
-            payload: b"BBBBB".to_vec(),
-            ..Default::default()
-        };
-        assert!(chunked.feed(second, 8).is_err());
-        assert!(chunked.cmd.is_none());
-        assert!(chunked.payload.is_empty());
-    }
 
     #[test]
     fn image_number_transmissions_allocate_fresh_ids() {
@@ -1499,6 +681,67 @@ mod tests {
     }
 
     #[test]
+    fn admission_evicts_unreferenced_images_first_and_oldest_within_each_group() {
+        let mut store = KittyImageStore::new();
+        let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        let budget = 20;
+        for id in [90, 80, 70, 30, 20] {
+            store.store(id, pixel.clone(), budget).unwrap();
+        }
+        let protected = HashSet::from([90]);
+        let referenced = HashSet::from([80, 30, 10]);
+
+        store
+            .store_with_eviction(10, pixel, budget, &referenced, &protected)
+            .unwrap();
+        assert_eq!(
+            store.image_ids().collect::<HashSet<_>>(),
+            HashSet::from([90, 80, 30, 20, 10])
+        );
+
+        let two_pixels = DecodedImage::single_frame(2, 1, vec![255; 8]);
+        store
+            .store_with_eviction(5, two_pixels, budget, &referenced, &protected)
+            .unwrap();
+        assert_eq!(
+            store.image_ids().collect::<HashSet<_>>(),
+            HashSet::from([90, 30, 10, 5])
+        );
+    }
+
+    #[test]
+    fn failed_admission_preserves_images_aliases_and_placements() {
+        let mut store = KittyImageStore::new();
+        let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        let budget = 12;
+        let numbered = parse_command(b"I=42,p=7");
+        let candidate = store.resolve_transmission_id(&numbered);
+        store.store(candidate, pixel.clone(), budget).unwrap();
+        store.publish_transmission_number(&numbered, candidate);
+        store.store_virtual_placement(candidate, &numbered).unwrap();
+        let placement = store.virtual_placement(candidate, 7).unwrap();
+        store.store(2, pixel.clone(), budget).unwrap();
+        store.store(3, pixel, budget).unwrap();
+        let generation = store.image_generation(3);
+
+        let replacement = DecodedImage::single_frame(3, 1, vec![0; 12]);
+        assert_eq!(
+            store.store_with_eviction(3, replacement, budget, &HashSet::new(), &HashSet::from([2])),
+            Err(KittyStoreError::StorageLimitExceeded)
+        );
+        assert_eq!(
+            store.image_ids().collect::<HashSet<_>>(),
+            HashSet::from([candidate, 2, 3])
+        );
+        assert_eq!(store.resolve_existing_id(&numbered), Some(candidate));
+        let surviving_placement = store.virtual_placement(candidate, 7).unwrap();
+        assert_eq!(surviving_placement.identity, placement.identity);
+        assert_eq!(surviving_placement.generation, placement.generation);
+        assert_eq!(store.image_generation(3), generation);
+        assert_eq!(store.get(3).unwrap().frames[0].pixels, [255; 4]);
+    }
+
+    #[test]
     fn image_store_removes_unreferenced_images() {
         let mut store = KittyImageStore::new();
         let image = DecodedImage::single_frame(2, 1, vec![0; 8]);
@@ -1524,68 +767,6 @@ mod tests {
         assert!(store.get(1).is_some());
         assert!(store.get(2).is_none());
         assert!(store.get(3).is_some());
-    }
-
-    #[test]
-    fn decode_rgba_pixels() {
-        use base64::Engine;
-        let engine = base64::engine::general_purpose::STANDARD;
-
-        let pixels: Vec<u8> = vec![
-            255, 0, 0, 255, // red
-            0, 255, 0, 255, // green
-        ];
-        let b64 = engine.encode(&pixels);
-
-        let cmd = KittyCommand {
-            format: 32,
-            width: 2,
-            height: 1,
-            ..Default::default()
-        };
-        let image = decode_payload(&cmd, b64.as_bytes()).unwrap();
-        assert_eq!(image.width, 2);
-        assert_eq!(image.height, 1);
-        assert_eq!(image.frames[0].pixels, pixels);
-    }
-
-    #[test]
-    fn decode_rgb_pixels() {
-        use base64::Engine;
-        let engine = base64::engine::general_purpose::STANDARD;
-
-        let rgb: Vec<u8> = vec![255, 0, 0, 0, 255, 0];
-        let b64 = engine.encode(&rgb);
-
-        let cmd = KittyCommand {
-            format: 24,
-            width: 2,
-            height: 1,
-            ..Default::default()
-        };
-        let image = decode_payload(&cmd, b64.as_bytes()).unwrap();
-        assert_eq!(image.width, 2);
-        assert_eq!(image.height, 1);
-        assert_eq!(image.frames[0].pixels, vec![255, 0, 0, 255, 0, 255, 0, 255]);
-    }
-
-    #[test]
-    fn decode_png_format_accepts_jpeg_payload() {
-        use base64::Engine;
-        let engine = base64::engine::general_purpose::STANDARD;
-
-        let jpeg = engine
-            .decode(crate::SMALL_JPEG_B64)
-            .expect("valid JPEG fixture");
-        let b64 = engine.encode(jpeg);
-
-        let cmd = KittyCommand {
-            format: 100,
-            ..Default::default()
-        };
-        let image = decode_payload(&cmd, b64.as_bytes()).unwrap();
-        assert_eq!((image.width, image.height), (15, 7));
-        assert_eq!(image.frames[0].pixels.len(), 15 * 7 * 4);
     }
 
     #[test]

@@ -166,7 +166,7 @@ pub(crate) fn handle_kitty_graphics(
             file_requests,
             file_permission,
         ),
-        b'T' => handle_kitty_transmit_display(
+        b't' | b'T' => handle_kitty_transmit(
             &cmd,
             decoded,
             store,
@@ -174,26 +174,13 @@ pub(crate) fn handle_kitty_graphics(
             stash,
             viewport,
             next_image_id,
-            cell_height,
-            cell_width,
+            (cell_width, cell_height),
             c1_mode,
             pending_output,
             limits,
             file_requests,
             file_permission,
             screen_epoch,
-        ),
-        b't' => handle_kitty_transmit(
-            &cmd,
-            decoded,
-            store,
-            screen,
-            stash,
-            c1_mode,
-            pending_output,
-            limits,
-            file_requests,
-            file_permission,
         ),
         b'p' => handle_kitty_place(
             &cmd,
@@ -360,14 +347,15 @@ pub struct PreparedKittyFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KittyFileAction {
     Query,
-    Transmit,
+    Transmit {
+        target: Option<KittyDisplayTarget>,
+    },
     Frame {
         image_id: u32,
         generation: u64,
         target: Option<image41::kitty::KittyFrameIdentity>,
         base: Option<image41::kitty::KittyFrameIdentity>,
     },
-    TransmitDisplay(KittyDisplayTarget),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,31 +631,12 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 pending_output,
             );
         }
-        (KittyFileAction::Transmit, Some(image)) => {
-            let id = store.resolve_transmission_id(&cmd);
-            match store_kitty_image(
-                store,
-                &cmd,
-                id,
-                image,
-                limits,
-                screen,
-                stash,
-                HashSet::new(),
-            ) {
-                Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
-                Err(message) => {
-                    send_kitty_response(&cmd, id, false, message, request.c1_mode, pending_output)
-                }
-            }
-        }
-        (KittyFileAction::Transmit, None) => {
-            let id = store.resolve_transmission_id(&cmd);
-            send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
-        }
-        (KittyFileAction::TransmitDisplay(target), Some(image)) => {
-            if display_target(terminal.images.screen_epoch, &cmd, screen, viewport, store).as_ref()
-                != Ok(&target)
+        (KittyFileAction::Transmit { target }, decoded) => {
+            if decoded.is_some()
+                && let Some(target) = &target
+                && display_target(terminal.images.screen_epoch, &cmd, screen, viewport, store)
+                    .as_ref()
+                    != Ok(target)
             {
                 send_kitty_response(
                     &cmd,
@@ -679,32 +648,20 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 );
                 return;
             }
-            let (row, col, move_cursor) = target.anchor;
-            let id = store.resolve_transmission_id(&cmd);
-            match transmit_kitty_placement(
-                image,
+            finish_kitty_transmission(
                 &cmd,
-                id,
+                decoded,
+                target.map(|target| target.anchor),
                 store,
                 screen,
                 stash,
                 viewport,
                 next_image_id,
                 (cell_width, cell_height),
-                row,
-                col,
-                move_cursor && !cmd.no_move_cursor,
                 limits,
-            ) {
-                Ok(()) => send_kitty_response(&cmd, id, true, "", request.c1_mode, pending_output),
-                Err(message) => {
-                    send_kitty_response(&cmd, id, false, message, request.c1_mode, pending_output)
-                }
-            }
-        }
-        (KittyFileAction::TransmitDisplay(_), None) => {
-            let id = store.resolve_transmission_id(&cmd);
-            send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
+                request.c1_mode,
+                pending_output,
+            );
         }
     }
     screen::restore_reading_position(screen, viewport, reading_position);
@@ -1421,77 +1378,9 @@ fn handle_kitty_transmit(
     store: &mut image41::kitty::KittyImageStore,
     screen: &mut Screen,
     stash: &mut Screen,
-    c1_mode: C1Mode,
-    pending_output: &mut Vec<u8>,
-    limits: TerminalLimits,
-    file_requests: &mut Vec<KittyFileRequest>,
-    file_permission: PermissionPolicy,
-) {
-    if command_has_conflicting_ids(cmd) {
-        send_kitty_response(
-            cmd,
-            response_image_id(cmd),
-            false,
-            "EINVAL",
-            c1_mode,
-            pending_output,
-        );
-        return;
-    }
-    if let Some(message) = unsupported_transmission(cmd) {
-        send_kitty_response(
-            cmd,
-            response_image_id(cmd),
-            false,
-            message,
-            c1_mode,
-            pending_output,
-        );
-        return;
-    }
-    match make_file_request(cmd, KittyFileAction::Transmit, c1_mode, limits) {
-        Ok(Some(request)) => {
-            handle_file_request(request, file_permission, pending_output, file_requests);
-            return;
-        }
-        Ok(None) => {}
-        Err(message) => {
-            send_kitty_response(
-                cmd,
-                response_image_id(cmd),
-                false,
-                message,
-                c1_mode,
-                pending_output,
-            );
-            return;
-        }
-    }
-    let id = store.resolve_transmission_id(cmd);
-    match decoded {
-        Some(image) => {
-            if let Err(message) =
-                store_kitty_image(store, cmd, id, image, limits, screen, stash, HashSet::new())
-            {
-                send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
-                return;
-            }
-            send_kitty_response(cmd, id, true, "", c1_mode, pending_output);
-        }
-        None => send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output),
-    }
-}
-
-fn handle_kitty_transmit_display(
-    cmd: &image41::kitty::KittyCommand,
-    decoded: Option<image41::DecodedImage>,
-    store: &mut image41::kitty::KittyImageStore,
-    screen: &mut Screen,
-    stash: &mut Screen,
     viewport: &Viewport,
     next_image_id: &mut u64,
-    cell_height: u32,
-    cell_width: u32,
+    cell_size: (u32, u32),
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
@@ -1499,17 +1388,6 @@ fn handle_kitty_transmit_display(
     file_permission: PermissionPolicy,
     screen_epoch: u64,
 ) {
-    if command_has_conflicting_ids(cmd) {
-        send_kitty_response(
-            cmd,
-            response_image_id(cmd),
-            false,
-            "EINVAL",
-            c1_mode,
-            pending_output,
-        );
-        return;
-    }
     if let Some(message) = unsupported_transmission(cmd) {
         send_kitty_response(
             cmd,
@@ -1521,23 +1399,19 @@ fn handle_kitty_transmit_display(
         );
         return;
     }
-    let target = display_target(screen_epoch, cmd, screen, viewport, store);
-    match target
-        .as_ref()
-        .map_err(|message| *message)
-        .and_then(|target| {
-            make_file_request(
-                cmd,
-                KittyFileAction::TransmitDisplay(target.clone()),
-                c1_mode,
-                limits,
-            )
-        }) {
-        Ok(Some(request)) => {
+    let target = (cmd.action == b'T')
+        .then(|| display_target(screen_epoch, cmd, screen, viewport, store))
+        .transpose();
+    let anchor = match target.and_then(|target| {
+        let anchor = target.as_ref().map(|target| target.anchor);
+        let action = KittyFileAction::Transmit { target };
+        Ok((make_file_request(cmd, action, c1_mode, limits)?, anchor))
+    }) {
+        Ok((Some(request), _)) => {
             handle_file_request(request, file_permission, pending_output, file_requests);
             return;
         }
-        Ok(None) => {}
+        Ok((None, anchor)) => anchor,
         Err(message) => {
             send_kitty_response(
                 cmd,
@@ -1549,34 +1423,62 @@ fn handle_kitty_transmit_display(
             );
             return;
         }
-    }
+    };
+    finish_kitty_transmission(
+        cmd,
+        decoded,
+        anchor,
+        store,
+        screen,
+        stash,
+        viewport,
+        next_image_id,
+        cell_size,
+        limits,
+        c1_mode,
+        pending_output,
+    );
+}
+
+fn finish_kitty_transmission(
+    cmd: &image41::kitty::KittyCommand,
+    decoded: Option<image41::DecodedImage>,
+    anchor: Option<(usize, u32, bool)>,
+    store: &mut image41::kitty::KittyImageStore,
+    screen: &mut Screen,
+    stash: &mut Screen,
+    viewport: &Viewport,
+    next_image_id: &mut u64,
+    cell_size: (u32, u32),
+    limits: TerminalLimits,
+    c1_mode: C1Mode,
+    pending_output: &mut Vec<u8>,
+) {
     let id = store.resolve_transmission_id(cmd);
-    match decoded {
-        Some(image) => {
-            let (row, col, move_cursor) = target.unwrap().anchor;
-            let placed = transmit_kitty_placement(
-                image,
-                cmd,
-                id,
-                store,
-                screen,
-                stash,
-                viewport,
-                next_image_id,
-                (cell_width, cell_height),
-                row,
-                col,
-                move_cursor && !cmd.no_move_cursor,
-                limits,
-            );
-            match placed {
-                Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
-                Err(message) => {
-                    send_kitty_response(cmd, id, false, message, c1_mode, pending_output)
-                }
-            }
+    let result = match (decoded, anchor) {
+        (Some(image), Some((row, col, move_cursor))) => transmit_kitty_placement(
+            image,
+            cmd,
+            id,
+            store,
+            screen,
+            stash,
+            viewport,
+            next_image_id,
+            cell_size,
+            row,
+            col,
+            move_cursor && !cmd.no_move_cursor,
+            limits,
+        ),
+        (Some(image), None) => {
+            store_kitty_image(store, cmd, id, image, limits, screen, stash, HashSet::new())
         }
-        None => send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output),
+        (None, _) => Err("EINVAL"),
+    };
+    match result {
+        Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
+        Err(message) => send_kitty_response(cmd, id, false, message, c1_mode, pending_output),
     }
 }
 
@@ -2134,6 +2036,28 @@ mod tests {
         format!("\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;{encoded_path}\x1b\\").into_bytes()
     }
 
+    fn submit_kitty_transmission(
+        term: &mut TestTerm,
+        options: &str,
+        pixels: &[u8],
+        file: Option<&std::path::Path>,
+    ) -> Vec<u8> {
+        if let Some(path) = file {
+            let payload = BASE64.encode(path.to_string_lossy().as_bytes());
+            term.process(format!("\x1b_G{options},t=f;{payload}\x1b\\").as_bytes());
+            assert!(term.take_pending_output().is_empty());
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            term.inner
+                .apply_prepared_kitty_file(request.prepare())
+                .host_bytes
+        } else {
+            let payload = BASE64.encode(pixels);
+            term.process(format!("\x1b_G{options};{payload}\x1b\\").as_bytes());
+            assert!(term.effects.kitty_file_requests.is_empty());
+            term.take_pending_output()
+        }
+    }
+
     #[test]
     fn text_after_apc_bell_stays_in_the_string_until_st() {
         let mut term = TestTerm::new_80x24();
@@ -2210,17 +2134,71 @@ mod tests {
     }
 
     #[test]
+    fn direct_and_deferred_kitty_transmissions_store_or_display_and_reply() {
+        let pixels = [0, 255, 0, 255];
+        let path = write_temp_payload("successful-transmission", &pixels);
+        for file in [None, Some(path.as_path())] {
+            for (action, visible_count, cursor_reply) in
+                [('t', 0, &b"\x1b[2;5R"[..]), ('T', 1, &b"\x1b[3;6R"[..])]
+            {
+                let mut term = TestTerm::new_80x24();
+                term.process(b"\x1b[2;5H");
+                let options = format!("a={action},I=9,f=32,s=1,v=1,c=1,r=1,p=7");
+                let response = submit_kitty_transmission(&mut term, &options, &pixels, file);
+                assert_eq!(response, b"\x1b_Gi=1,I=9,p=7;OK\x1b\\");
+                let query = image41::kitty::parse_command(b"I=9");
+                assert_eq!(term.kitty_images().resolve_existing_id(&query), Some(1));
+                assert_eq!(term.kitty_images().get(1).unwrap().frames[0].pixels, pixels);
+                let images = visible_images(&term);
+                assert_eq!(images.len(), visible_count);
+                if let Some(image) = images.first() {
+                    assert_eq!(image.kitty_image_id, Some(1));
+                }
+                term.process(b"\x1b[6n");
+                assert_eq!(term.take_pending_output(), cursor_reply);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn direct_and_deferred_kitty_transmissions_reject_undecodable_pixels() {
+        let short_pixels = [255, 0, 0];
+        let path = write_temp_payload("short-transmission", &short_pixels);
+        for file in [None, Some(path.as_path())] {
+            for action in ['t', 'T'] {
+                let mut term = TestTerm::new_80x24();
+                let options = format!("a={action},i=47,f=32,s=1,v=1,c=1,r=1,p=7");
+                let response = submit_kitty_transmission(&mut term, &options, &short_pixels, file);
+                assert_eq!(response, b"\x1b_Gi=47,p=7;EINVAL\x1b\\");
+                assert!(term.kitty_images().get(47).is_none());
+                assert!(visible_images(&term).is_empty());
+                term.process(b"\x1b[6n");
+                assert_eq!(term.take_pending_output(), b"\x1b[1;1R");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rejected_numbered_kitty_upload_preserves_placements_and_the_previous_alias() {
-        let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.kitty_graphics_storage_bytes = 8;
-        term.process(b"\x1b_Ga=T,i=47,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
-        term.process(b"\x1b_Ga=t,I=9,f=32,s=1,v=1;/wAA/w==\x1b\\");
-        term.take_pending_output();
-        term.process(b"\x1b_Ga=t,I=9,f=32,s=2,v=1;/wAA//8AAP8=\x1b\\");
-        assert!(term.take_pending_output().ends_with(b";ENOSPC\x1b\\"));
-        assert_eq!(visible_images(&term)[0].kitty_image_id, Some(47));
-        term.process(b"\x1b_Ga=p,I=9,C=1\x1b\\");
-        assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+        let pixels = [255, 0, 0, 255, 255, 0, 0, 255];
+        let path = write_temp_payload("failed-admission", &pixels);
+        for file in [None, Some(path.as_path())] {
+            let mut term = TestTerm::new_80x24();
+            term.inner.protocol.limits.kitty_graphics_storage_bytes = 8;
+            term.process(b"\x1b_Ga=T,i=47,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+            term.process(b"\x1b_Ga=t,I=9,f=32,s=1,v=1;/wAA/w==\x1b\\");
+            term.take_pending_output();
+            let response =
+                submit_kitty_transmission(&mut term, "a=t,I=9,f=32,s=2,v=1", &pixels, file);
+            assert_eq!(response, b"\x1b_Gi=2,I=9;ENOSPC\x1b\\");
+            assert_eq!(visible_images(&term)[0].kitty_image_id, Some(47));
+            let query = image41::kitty::parse_command(b"I=9");
+            assert_eq!(term.kitty_images().resolve_existing_id(&query), Some(1));
+            assert!(term.kitty_images().get(2).is_none());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -1,0 +1,415 @@
+/// All key=value fields from a single kitty graphics APC escape.
+///
+/// Animation actions reuse the layout keys: `s/v` are state/loops for `a=a`,
+/// `r/c` are frame numbers, `z` is the frame gap, and `X/Y/C` select
+/// composition coordinates, background color, or overwrite mode as defined by
+/// the action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyCommand {
+    /// Whether the control block contains metadata beyond action and
+    /// continuation.
+    pub has_command_header: bool,
+    /// Whether the action was explicit in the control block.
+    pub has_explicit_action: bool,
+    /// `a` - action (default `t`).
+    pub action: u8,
+    /// `e` - action whose supported options a feature query asks about.
+    pub feature_query: Option<u8>,
+    /// `f` - pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
+    /// term41 also accepts JPEG bytes as a compatibility extension).
+    pub format: u32,
+    /// `t` - transmission medium: `d` direct, `f` file, `t` temp file.
+    /// The kitty protocol also defines `s` for shared memory; term41 parses
+    /// the value but intentionally rejects it in the terminal layer.
+    pub transmission: u8,
+    /// `o` - compression: 0 none, `z` zlib.
+    pub compression: u8,
+    /// `i` - image id (1-4294967295, 0 = unset).
+    pub image_id: u32,
+    /// `I` - image number (client-assigned, terminal maps to an id).
+    pub image_number: u32,
+    /// `p` - placement id.
+    pub placement_id: u32,
+    /// `s` - source image width in pixels (required for raw formats).
+    pub width: u32,
+    /// `v` - source image height in pixels (required for raw formats).
+    pub height: u32,
+    /// `S` - bytes to read from file payloads (0 = to end).
+    pub data_size: u32,
+    /// `O` - byte offset to read from file payloads.
+    pub data_offset: u32,
+    /// `x` - left edge of the source rectangle (pixels).
+    pub src_x: u32,
+    /// `y` - top edge of the source rectangle (pixels).
+    pub src_y: u32,
+    /// `w` - width of the source rectangle (0 = full width).
+    pub src_w: u32,
+    /// `h` - height of the source rectangle (0 = full height).
+    pub src_h: u32,
+    /// `c` - display columns (0 = auto).
+    pub columns: u32,
+    /// `r` - display rows (0 = auto).
+    pub rows: u32,
+    /// `X` - pixel offset within the cell (horizontal).
+    pub cell_x_offset: u32,
+    /// `Y` - pixel offset within the cell (vertical).
+    pub cell_y_offset: u32,
+    /// `z` - z-index for stacking order.
+    pub z_index: i32,
+    /// `m` - more data: 1 = more chunks follow, 0 = final chunk.
+    pub more: u8,
+    /// `q` - suppress responses: 0 = normal, 1 = suppress OK, 2 = suppress all.
+    pub quiet: u8,
+    /// `C` - cursor movement: 0 = move cursor, 1 = don't move.
+    pub no_move_cursor: bool,
+    /// `U` - create a virtual placement for Unicode placeholders.
+    pub virtual_placement: bool,
+    /// `P` - parent image id for relative placement.
+    pub parent_image_id: u32,
+    /// `Q` - parent placement id for relative placement.
+    pub parent_placement_id: u32,
+    /// `H` - horizontal cell offset from the parent placement.
+    pub relative_col_offset: i32,
+    /// `V` - vertical cell offset from the parent placement.
+    pub relative_row_offset: i32,
+    /// `d` - delete specifier character.
+    pub delete: u8,
+    /// Raw base64 payload (not yet decoded).
+    pub payload: Vec<u8>,
+}
+
+impl Default for KittyCommand {
+    fn default() -> Self {
+        Self {
+            has_command_header: false,
+            has_explicit_action: false,
+            action: b't',
+            feature_query: None,
+            format: 32,
+            transmission: b'd',
+            compression: 0,
+            image_id: 0,
+            image_number: 0,
+            placement_id: 0,
+            width: 0,
+            height: 0,
+            data_size: 0,
+            data_offset: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            columns: 0,
+            rows: 0,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            z_index: 0,
+            more: 0,
+            quiet: 0,
+            no_move_cursor: false,
+            virtual_placement: false,
+            parent_image_id: 0,
+            parent_placement_id: 0,
+            relative_col_offset: 0,
+            relative_row_offset: 0,
+            delete: 0,
+            payload: Vec::new(),
+        }
+    }
+}
+
+/// Parse an APC payload into a `KittyCommand`.
+///
+/// Expected format: `G<key>=<val>,<key>=<val>,...;<base64 payload>`
+/// The leading `G` must already have been verified by the caller.
+pub fn parse_command(payload: &[u8]) -> KittyCommand {
+    let mut cmd = KittyCommand::default();
+
+    // Find semicolon separating control data from base64 payload.
+    let (control, data) = match payload.iter().position(|&b| b == b';') {
+        Some(pos) => (&payload[..pos], &payload[pos + 1..]),
+        None => (payload, &[] as &[u8]),
+    };
+
+    cmd.payload = data.to_vec();
+
+    // Parse comma-separated key=value pairs.
+    for kv in control.split(|&b| b == b',') {
+        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
+            let key = &kv[..eq];
+            let val = &kv[eq + 1..];
+            if key.len() == 1 {
+                cmd.has_command_header |= !matches!(key[0], b'a' | b'm' | b'q');
+                cmd.has_explicit_action |= key[0] == b'a';
+                apply_key(&mut cmd, key[0], val);
+            }
+        }
+    }
+
+    cmd
+}
+
+fn parse_u32(val: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    for &b in val {
+        if b.is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add((b - b'0') as u32);
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+fn parse_i32(val: &[u8]) -> i32 {
+    if val.first() == Some(&b'-') {
+        -(i64::from(parse_u32(&val[1..])).min(1_i64 << 31)) as i32
+    } else {
+        parse_u32(val).min(i32::MAX as u32) as i32
+    }
+}
+
+fn apply_key(
+    cmd: &mut KittyCommand,
+    key: u8,
+    val: &[u8],
+) {
+    match key {
+        b'a' => {
+            if let Some(&v) = val.first() {
+                cmd.action = v;
+            }
+        }
+        b'e' => cmd.feature_query = val.first().copied(),
+        b'f' => cmd.format = parse_u32(val),
+        b't' => {
+            if let Some(&v) = val.first() {
+                cmd.transmission = v;
+            }
+        }
+        b'o' => {
+            if let Some(&v) = val.first() {
+                cmd.compression = v;
+            }
+        }
+        b'i' => cmd.image_id = parse_u32(val),
+        b'I' => cmd.image_number = parse_u32(val),
+        b'p' => cmd.placement_id = parse_u32(val),
+        b's' => cmd.width = parse_u32(val),
+        b'v' => cmd.height = parse_u32(val),
+        b'S' => cmd.data_size = parse_u32(val),
+        b'O' => cmd.data_offset = parse_u32(val),
+        b'x' => cmd.src_x = parse_u32(val),
+        b'y' => cmd.src_y = parse_u32(val),
+        b'w' => cmd.src_w = parse_u32(val),
+        b'h' => cmd.src_h = parse_u32(val),
+        b'c' => cmd.columns = parse_u32(val),
+        b'r' => cmd.rows = parse_u32(val),
+        b'X' => cmd.cell_x_offset = parse_u32(val),
+        b'Y' => cmd.cell_y_offset = parse_u32(val),
+        b'z' => cmd.z_index = parse_i32(val),
+        b'm' => cmd.more = parse_u32(val) as u8,
+        b'q' => cmd.quiet = parse_u32(val) as u8,
+        b'C' => cmd.no_move_cursor = parse_u32(val) == 1,
+        b'U' => cmd.virtual_placement = parse_u32(val) == 1,
+        b'P' => cmd.parent_image_id = parse_u32(val),
+        b'Q' => cmd.parent_placement_id = parse_u32(val),
+        b'H' => cmd.relative_col_offset = parse_i32(val),
+        b'V' => cmd.relative_row_offset = parse_i32(val),
+        b'd' => {
+            if let Some(&v) = val.first() {
+                cmd.delete = v;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Accumulates chunks for a multi-part kitty graphics transmission.
+#[derive(Debug, Default)]
+pub struct ChunkedTransmission {
+    /// The command from the first chunk (carries the control keys).
+    pub cmd: Option<KittyCommand>,
+    /// Accumulated base64 payload across chunks.
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkedTransmissionError {
+    PayloadLimitExceeded,
+}
+
+impl ChunkedTransmission {
+    pub fn discard_interrupted_transmission(
+        &mut self,
+        command: &KittyCommand,
+    ) {
+        if self.cmd.as_ref().is_some_and(|pending| {
+            command.has_command_header
+                || (command.has_explicit_action && command.action != pending.action)
+        }) {
+            self.clear();
+        }
+    }
+
+    /// Create an empty chunk accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Abort any in-progress multi-part upload.
+    pub fn clear(&mut self) {
+        self.cmd = None;
+        self.payload = Vec::new();
+    }
+
+    /// Feed a command. Returns `Some(merged_command)` when the final chunk
+    /// arrives (`m=0`), or `None` while accumulating (`m=1`).
+    pub fn feed(
+        &mut self,
+        cmd: KittyCommand,
+        max_payload_bytes: usize,
+    ) -> Result<Option<KittyCommand>, ChunkedTransmissionError> {
+        self.discard_interrupted_transmission(&cmd);
+        let more = cmd.more;
+        let quiet = cmd.quiet;
+        if self.payload.len().saturating_add(cmd.payload.len()) > max_payload_bytes {
+            self.clear();
+            return Err(ChunkedTransmissionError::PayloadLimitExceeded);
+        }
+        self.payload.extend_from_slice(&cmd.payload);
+
+        if self.cmd.is_none() {
+            self.cmd = Some(cmd);
+        }
+
+        if let Some(ref mut stored) = self.cmd {
+            stored.more = more;
+            if quiet != 0 {
+                stored.quiet = quiet;
+            }
+        }
+
+        if more == 1 {
+            return Ok(None);
+        }
+
+        let mut final_cmd = self.cmd.take().unwrap();
+        final_cmd.payload = std::mem::take(&mut self.payload);
+        final_cmd.more = 0;
+        Ok(Some(final_cmd))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animation_gap_accepts_the_full_signed_integer_range() {
+        assert_eq!(parse_command(b"a=f,z=-2147483648").z_index, i32::MIN);
+        assert_eq!(parse_command(b"a=f,z=2147483647").z_index, i32::MAX);
+    }
+
+    #[test]
+    fn parse_transmit_display_png() {
+        let cmd = parse_command(b"a=T,f=100,s=200,v=150,i=42;AAAA");
+        assert_eq!(cmd.action, b'T');
+        assert_eq!(cmd.format, 100);
+        assert_eq!(cmd.width, 200);
+        assert_eq!(cmd.height, 150);
+        assert_eq!(cmd.image_id, 42);
+        assert_eq!(cmd.payload, b"AAAA");
+    }
+
+    #[test]
+    fn parse_defaults() {
+        let cmd = parse_command(b";AAAA");
+        assert_eq!(cmd.action, b't');
+        assert_eq!(cmd.format, 32);
+        assert_eq!(cmd.transmission, b'd');
+        assert_eq!(cmd.payload, b"AAAA");
+    }
+
+    #[test]
+    fn parse_file_range_and_relative_placement_keys() {
+        let cmd = parse_command(b"a=p,i=5,p=9,S=123,O=7,U=1,P=3,Q=4,H=-2,V=6;");
+        assert_eq!(cmd.action, b'p');
+        assert_eq!(cmd.image_id, 5);
+        assert_eq!(cmd.placement_id, 9);
+        assert_eq!(cmd.data_size, 123);
+        assert_eq!(cmd.data_offset, 7);
+        assert!(cmd.virtual_placement);
+        assert_eq!(cmd.parent_image_id, 3);
+        assert_eq!(cmd.parent_placement_id, 4);
+        assert_eq!(cmd.relative_col_offset, -2);
+        assert_eq!(cmd.relative_row_offset, 6);
+    }
+
+    #[test]
+    fn parse_delete_command() {
+        let cmd = parse_command(b"a=d,d=i,i=7");
+        assert_eq!(cmd.action, b'd');
+        assert_eq!(cmd.delete, b'i');
+        assert_eq!(cmd.image_id, 7);
+    }
+
+    #[test]
+    fn parse_negative_z_index() {
+        let cmd = parse_command(b"z=-1,i=1;");
+        assert_eq!(cmd.z_index, -1);
+    }
+
+    #[test]
+    fn chunked_accumulation() {
+        let mut chunked = ChunkedTransmission::new();
+
+        let c1 = KittyCommand {
+            action: b'T',
+            format: 100,
+            image_id: 5,
+            more: 1,
+            payload: b"AAAA".to_vec(),
+            ..Default::default()
+        };
+        assert!(chunked.feed(c1, usize::MAX).unwrap().is_none());
+
+        let c2 = KittyCommand {
+            more: 1,
+            payload: b"BBBB".to_vec(),
+            ..Default::default()
+        };
+        assert!(chunked.feed(c2, usize::MAX).unwrap().is_none());
+
+        let c3 = KittyCommand {
+            more: 0,
+            payload: b"CCCC".to_vec(),
+            ..Default::default()
+        };
+        let final_cmd = chunked.feed(c3, usize::MAX).unwrap().unwrap();
+        assert_eq!(final_cmd.action, b'T');
+        assert_eq!(final_cmd.format, 100);
+        assert_eq!(final_cmd.image_id, 5);
+        assert_eq!(final_cmd.payload, b"AAAABBBBCCCC");
+    }
+
+    #[test]
+    fn chunked_accumulation_enforces_payload_limit() {
+        let mut chunked = ChunkedTransmission::new();
+        let first = KittyCommand {
+            more: 1,
+            payload: b"AAAA".to_vec(),
+            ..Default::default()
+        };
+        assert!(chunked.feed(first, 8).unwrap().is_none());
+
+        let second = KittyCommand {
+            more: 0,
+            payload: b"BBBBB".to_vec(),
+            ..Default::default()
+        };
+        assert!(chunked.feed(second, 8).is_err());
+        assert!(chunked.cmd.is_none());
+        assert!(chunked.payload.is_empty());
+    }
+}
