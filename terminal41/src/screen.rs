@@ -1346,6 +1346,7 @@ mod integration_tests {
     use crate::selection::extend_selection;
     use crate::selection::start_selection;
     use crate::test_support::TestTerm;
+    use crate::test_support::place_test_image;
     use crate::view;
 
     fn visible_text(term: &Terminal) -> String {
@@ -1559,6 +1560,38 @@ mod integration_tests {
         term.process(b"\r\nnew line");
         assert!(viewport_top(&term) > live_top);
         assert_eq!(term.active.offset, 0);
+    }
+
+    #[test]
+    fn erase_to_start_resets_full_rows_and_keeps_the_cursor_row_double_width() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b#6old\x1b[2;1H\x1b#6abcd\x1b[3;1Hkeep");
+        term.process(b"\x1b[2;2H\x1b[1J");
+
+        assert_eq!(term.row_text(0), "        ");
+        assert_eq!(term.row_text(1), "  cd    ");
+        assert_eq!(
+            term.visible_row(1).line_attr,
+            super::row::LineAttr::DoubleWidth
+        );
+        assert_eq!(term.row_text(2), "keep    ");
+
+        term.process(b"\x1b[1;1Habcdef");
+        assert_eq!(term.row_text(0), "abcdef  ");
+        assert_eq!(term.visible_row(0).line_attr, super::row::LineAttr::Normal);
+        assert_eq!(term.row_text(1), "  cd    ");
+    }
+
+    #[test]
+    fn selective_erase_to_start_keeps_protected_text_and_double_width() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b#6\x1b[1\"qP\x1b[0\"qold\x1b[2;1H\x1b[?1J");
+
+        assert_eq!(term.row_text(0), "P       ");
+        assert_eq!(
+            term.visible_row(0).line_attr,
+            super::row::LineAttr::DoubleWidth
+        );
     }
 
     #[test]
@@ -2940,40 +2973,7 @@ mod integration_tests {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
         term.process(b"\x1b[?1049h");
         assert!(term.on_alt_screen);
-        let id = term.images.next_image_id;
-        term.images.next_image_id += 1;
-        let image = term
-            .active
-            .inline_image_budget
-            .retain(
-                image41::DecodedImage::single_frame(1, 16, vec![]),
-                usize::MAX,
-            )
-            .unwrap();
-        term.active.images.insert(
-            id,
-            crate::PlacedImage {
-                image,
-                placement_charge: None,
-                kitty_geometry: None,
-                sixel_geometry: None,
-                iterm_geometry: None,
-                name: None,
-                id,
-                kitty_image_id: None,
-                is_kitty: false,
-                kitty_placement_id: None,
-                relative_to: None,
-                row: 3,
-                col: 0,
-                display_width: 1,
-                display_height: 16,
-                cell_x_offset: 0,
-                cell_y_offset: 0,
-                z_index: 0,
-                placed_at: std::time::Instant::now(),
-            },
-        );
+        let id = place_test_image(&mut term, 3, 0, 16);
 
         term.process(b"\x1b[?1049l");
         assert!(!term.on_alt_screen);

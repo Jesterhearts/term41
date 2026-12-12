@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use super::sized;
-use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
 use crate::image::clear_anchored_cells;
@@ -10,13 +9,6 @@ use crate::image::shift_anchored_cells_left;
 use crate::image::shift_anchored_cells_right;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
-use crate::screen::row::LineAttr;
-
-fn reset_row_after_full_clear(row: &mut Row) {
-    row.wrapped = false;
-    row.wrap_end = None;
-    row.line_attr = LineAttr::Normal;
-}
 
 fn clear_row(
     grid: &mut Grid,
@@ -30,6 +22,16 @@ fn clear_row(
         grid.default_bg,
         grid.default_bg_source,
     );
+}
+
+fn clear_display_rows(
+    grid: &mut Grid,
+    rows: std::ops::Range<usize>,
+) {
+    for row in rows {
+        clear_row(grid, row);
+        grid.rows[row].reset_line_layout();
+    }
 }
 
 fn clear_row_range(
@@ -104,29 +106,19 @@ pub(crate) fn erase_in_display(
             clear_row_range(grid, active, col..cols);
             grid.rows[active].wrapped = false;
             grid.rows[active].wrap_end = None;
-            for r in (active + 1)..visible_end {
-                clear_row(grid, r);
-                reset_row_after_full_clear(&mut grid.rows[r]);
-            }
+            clear_display_rows(grid, (active + 1)..visible_end);
             clear_anchored_cells(images, active, active + 1, col, cols);
             clear_anchored_cells(images, active + 1, visible_end, 0, cols);
         }
         1 => {
-            for r in first_visible..active {
-                clear_row(grid, r);
-                grid.rows[r].wrapped = false;
-                grid.rows[r].wrap_end = None;
-            }
+            clear_display_rows(grid, first_visible..active);
             clear_row_range(grid, active, 0..col + 1);
             clear_anchored_cells(images, first_visible, active, 0, cols);
             clear_anchored_cells(images, active, active + 1, 0, col + 1);
         }
         2 => {
             grid.clear_predecessor_wrap(first_visible);
-            for r in first_visible..visible_end {
-                clear_row(grid, r);
-                reset_row_after_full_clear(&mut grid.rows[r]);
-            }
+            clear_display_rows(grid, first_visible..visible_end);
             clear_anchored_cells(images, first_visible, visible_end, 0, cols);
             clip_inline_images_above_viewport(images, first_visible, cols);
         }

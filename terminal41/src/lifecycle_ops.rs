@@ -1539,6 +1539,7 @@ mod tests {
     use super::*;
     use crate::test_support::TestTerm;
     use crate::test_support::emit_prompt;
+    use crate::test_support::place_test_image;
 
     fn previous_prompt_row(
         term: &TestTerm,
@@ -1590,47 +1591,6 @@ mod tests {
             next_frame_in: None,
             z_index,
         }
-    }
-
-    fn placed_test_image(
-        term: &mut TestTerm,
-        row: usize,
-    ) -> u64 {
-        let id = term.images.next_image_id;
-        term.images.next_image_id += 1;
-        let image = term
-            .active
-            .inline_image_budget
-            .retain(
-                image41::DecodedImage::single_frame(1, 16, vec![0, 0, 0, 255]),
-                usize::MAX,
-            )
-            .unwrap();
-        term.active.images.insert(
-            id,
-            PlacedImage {
-                image,
-                placement_charge: None,
-                kitty_geometry: None,
-                sixel_geometry: None,
-                iterm_geometry: None,
-                name: None,
-                id,
-                kitty_image_id: None,
-                is_kitty: false,
-                kitty_placement_id: None,
-                relative_to: None,
-                row,
-                col: 0,
-                display_width: 1,
-                display_height: 16,
-                cell_x_offset: 0,
-                cell_y_offset: 0,
-                z_index: 0,
-                placed_at: Instant::now(),
-            },
-        );
-        id
     }
 
     fn term_visible_images(term: &TestTerm) -> Vec<VisibleImage> {
@@ -1722,7 +1682,7 @@ mod tests {
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
 
         term.process(b"old");
-        let image_id = placed_test_image(&mut term, 0);
+        let image_id = place_test_image(&mut term, 0, 0, 16);
         term.process(b"\x1b]133;A\x07new");
 
         assert!(!term.active.images.contains_key(&image_id));
@@ -1782,8 +1742,8 @@ mod tests {
 
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"old\r\nrow\r\nlast");
-        let animated = placed_test_image(&mut term, 0);
-        placed_test_image(&mut term, 0);
+        let animated = place_test_image(&mut term, 0, 0, 16);
+        place_test_image(&mut term, 0, 0, 16);
         let frame_delay = Duration::from_millis(100);
         let now = Instant::now();
         let animated_placement = term.active.images.get_mut(&animated).unwrap();

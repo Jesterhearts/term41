@@ -1588,6 +1588,7 @@ pub(super) fn restore_image_positions(
 mod tests {
     use super::*;
     use crate::test_support::TestTerm;
+    use crate::test_support::place_test_image;
 
     #[test]
     fn physical_images_follow_their_text_cells_when_rewrapped() {
@@ -1597,8 +1598,8 @@ mod tests {
                 term.process(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07");
             }
             term.process(b"abcdefgh");
-            let left = place_image(&mut term, 0, 1, 16);
-            let right = place_image(&mut term, 0, 5, 16);
+            let left = place_test_image(&mut term, 0, 1, 16);
+            let right = place_test_image(&mut term, 0, 5, 16);
             if archive {
                 term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07");
             }
@@ -1649,50 +1650,10 @@ mod tests {
         assert_eq!(term.active.images.len(), 2);
     }
 
-    fn place_image(
-        term: &mut TestTerm,
-        row: usize,
-        col: u32,
-        height_px: u32,
-    ) -> u64 {
-        let id = term.images.next_image_id;
-        term.images.next_image_id += 1;
-        let image = term
-            .active
-            .inline_image_budget
-            .retain(DecodedImage::single_frame(1, height_px, vec![]), usize::MAX)
-            .unwrap();
-        term.active.images.insert(
-            id,
-            PlacedImage {
-                image,
-                placement_charge: None,
-                kitty_geometry: None,
-                sixel_geometry: None,
-                iterm_geometry: None,
-                name: None,
-                id,
-                kitty_image_id: None,
-                is_kitty: false,
-                kitty_placement_id: None,
-                relative_to: None,
-                row,
-                col,
-                display_width: 1,
-                display_height: height_px,
-                cell_x_offset: 0,
-                cell_y_offset: 0,
-                z_index: 0,
-                placed_at: Instant::now(),
-            },
-        );
-        id
-    }
-
     #[test]
     fn sixel_redraw_at_same_position_replaces_previous() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        let id_a = place_image(&mut term, 5, 0, 32);
+        let id_a = place_test_image(&mut term, 5, 0, 32);
 
         remove_overlapping(&mut term.active.images, 5, 2, 0, 16);
 
@@ -1702,8 +1663,8 @@ mod tests {
     #[test]
     fn sixel_different_columns_coexist() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        let id_a = place_image(&mut term, 5, 0, 32);
-        let id_b = place_image(&mut term, 5, 10, 32);
+        let id_a = place_test_image(&mut term, 5, 0, 32);
+        let id_b = place_test_image(&mut term, 5, 10, 32);
 
         remove_overlapping(&mut term.active.images, 5, 2, 0, 16);
 
@@ -1715,7 +1676,7 @@ mod tests {
     fn scroll_region_shifts_images_up() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
         term.process(b"\x1b[1;8r");
-        let id = place_image(&mut term, 5, 0, 16);
+        let id = place_test_image(&mut term, 5, 0, 16);
         term.process(b"\x1b[H");
         term.process(b"\x1b[2M");
 
@@ -1727,7 +1688,7 @@ mod tests {
     fn scroll_region_drops_image_pushed_out_of_top() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
         term.process(b"\x1b[1;8r");
-        let id = place_image(&mut term, 2, 0, 16);
+        let id = place_test_image(&mut term, 2, 0, 16);
         term.process(b"\x1b[H");
         term.process(b"\x1b[5M");
 
@@ -1741,7 +1702,7 @@ mod tests {
     fn scroll_region_preserves_images_outside_region() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
         term.process(b"\x1b[2;5r");
-        let id = place_image(&mut term, 8, 0, 16);
+        let id = place_test_image(&mut term, 8, 0, 16);
         term.process(b"\x1b[2H");
         term.process(b"\x1b[2M");
 
@@ -1752,7 +1713,7 @@ mod tests {
     #[test]
     fn ed_2_removes_visible_images() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 3, 0, 16);
+        let id = place_test_image(&mut term, 3, 0, 16);
         term.process(b"\x1b[2J");
 
         assert!(
@@ -1764,7 +1725,7 @@ mod tests {
     #[test]
     fn el_removes_image_when_anchor_cell_is_cleared() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 3, 32);
+        let id = place_test_image(&mut term, 5, 3, 32);
 
         term.process(b"\x1b[6;4H\x1b[K");
 
@@ -1777,7 +1738,7 @@ mod tests {
     #[test]
     fn printing_removes_image_when_anchor_cell_is_overwritten() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 3, 32);
+        let id = place_test_image(&mut term, 5, 3, 32);
 
         term.process(b"\x1b[6;4Ha");
 
@@ -1790,7 +1751,7 @@ mod tests {
     #[test]
     fn insert_chars_moves_image_anchor_right() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 3, 16);
+        let id = place_test_image(&mut term, 5, 3, 16);
 
         term.process(b"\x1b[6;4H\x1b[2@");
 
@@ -1801,7 +1762,7 @@ mod tests {
     #[test]
     fn delete_chars_moves_image_anchor_left() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 5, 16);
+        let id = place_test_image(&mut term, 5, 5, 16);
 
         term.process(b"\x1b[6;4H\x1b[2P");
 
@@ -1812,7 +1773,7 @@ mod tests {
     #[test]
     fn insert_chars_drops_image_anchor_pushed_past_right_edge() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 9, 16);
+        let id = place_test_image(&mut term, 5, 9, 16);
 
         term.process(b"\x1b[6;9H\x1b[2@");
 
@@ -1825,7 +1786,7 @@ mod tests {
     #[test]
     fn insert_columns_moves_image_anchor_right() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 3, 16);
+        let id = place_test_image(&mut term, 5, 3, 16);
 
         term.process(b"\x1b[6;4H\x1b[2'}");
 
@@ -1836,7 +1797,7 @@ mod tests {
     #[test]
     fn delete_columns_moves_image_anchor_left() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 5, 16);
+        let id = place_test_image(&mut term, 5, 5, 16);
 
         term.process(b"\x1b[6;4H\x1b[2'~");
 
@@ -1847,7 +1808,7 @@ mod tests {
     #[test]
     fn el_keeps_image_when_only_covered_cells_are_cleared() {
         let mut term = TestTerm::new(10, 10, 0, 16, 8);
-        let id = place_image(&mut term, 5, 3, 32);
+        let id = place_test_image(&mut term, 5, 3, 32);
 
         term.process(b"\x1b[7;1H\x1b[2K");
 

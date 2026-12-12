@@ -72,6 +72,51 @@ pub struct TestTerm {
 }
 
 #[cfg(test)]
+pub(crate) fn place_test_image(
+    term: &mut TestTerm,
+    row: usize,
+    col: u32,
+    height_px: u32,
+) -> u64 {
+    let id = term.images.next_image_id;
+    term.images.next_image_id += 1;
+    let pixels = [0, 0, 0, 255].repeat(height_px as usize);
+    let image = term
+        .active
+        .inline_image_budget
+        .retain(
+            image41::DecodedImage::single_frame(1, height_px, pixels),
+            usize::MAX,
+        )
+        .unwrap();
+    term.active.images.insert(
+        id,
+        crate::PlacedImage {
+            image,
+            placement_charge: None,
+            kitty_geometry: None,
+            sixel_geometry: None,
+            iterm_geometry: None,
+            name: None,
+            id,
+            kitty_image_id: None,
+            is_kitty: false,
+            kitty_placement_id: None,
+            relative_to: None,
+            row,
+            col,
+            display_width: 1,
+            display_height: height_px,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            z_index: 0,
+            placed_at: std::time::Instant::now(),
+        },
+    );
+    id
+}
+
+#[cfg(test)]
 pub(crate) fn emit_prompt(
     term: &mut TestTerm,
     label: &str,

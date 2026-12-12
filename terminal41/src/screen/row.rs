@@ -545,9 +545,13 @@ impl Row {
             self.resize_styled(cols, fg, fg_source, bg, bg_source);
         }
         self.clear_styled(fg, fg_source, bg, bg_source);
+        self.reset_line_layout();
+    }
+
+    pub(crate) fn reset_line_layout(&mut self) {
         self.wrapped = false;
+        self.wrap_end = None;
         self.line_attr = LineAttr::Normal;
-        self.has_wide_cells = false;
     }
 
     #[cfg(test)]
