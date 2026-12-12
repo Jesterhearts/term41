@@ -588,7 +588,7 @@ pub(super) fn trim_scrollback_blocks(
     viewport: &Viewport,
 ) {
     let max_rows = viewport.rows as usize + screen.grid.scrollback_limit as usize;
-    let mut retained = retained_storage_rows(screen);
+    let mut retained = retained_budget_rows(screen, viewport);
     let mut evicted_blocks = 0;
     let mut evicted_rows = 0_u64;
     for block in &screen.scrollback_blocks {
@@ -612,10 +612,15 @@ pub(super) fn trim_scrollback_blocks(
     }
 }
 
-/// Rows the screen is holding on to: every completed block's rows and
-/// separator, plus the active grid's storage.
-fn retained_storage_rows(screen: &Screen) -> usize {
-    screen.completed_block_rows + screen.grid.rows.len()
+fn retained_budget_rows(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> usize {
+    let grid_rows = match &screen.page_memory {
+        Some(page) => page.page_starts.first().copied().unwrap_or_default() + viewport.rows as usize,
+        None => screen.grid.rows.len(),
+    };
+    screen.completed_block_rows + grid_rows
 }
 
 fn active_block_is_unfinished_prompt_or_command(screen: &Screen) -> bool {
@@ -2145,7 +2150,7 @@ mod integration_tests {
     }
 
     fn retained_rows(term: &TestTerm) -> usize {
-        super::retained_storage_rows(&term.active)
+        super::retained_budget_rows(&term.active, &term.viewport)
     }
 
     /// Rows the oldest retained block would take with it, which is how far
@@ -2221,6 +2226,39 @@ mod integration_tests {
             super::rendered_scrollback_len(&term.inner.active, &viewport) > 0,
             "the long command's output should still be reachable by scrolling"
         );
+    }
+
+    #[test]
+    fn dec_page_transitions_do_not_charge_page_storage_to_scrollback() {
+        let mut term = TestTerm::new(20, 4, 12, 16, 8);
+        term.allow_host_resize();
+        for command in 0..5 {
+            run_command_block(&mut term, &format!("$cmd{command}"), 3);
+        }
+        term.process(
+            b"\x1b]133;A\x07$next\x1b]133;B\x07\r\n\x1b]133;C\x07next\r\nmore\r\nlast\r\n",
+        );
+        let history = term.active.scrollback_blocks.len();
+        let base = term.active.rendered_row_base;
+        let rows = retained_rows(&term);
+        let live_rows = term.active.grid.rows.len();
+        let budget = term.viewport.rows as usize + 12;
+        assert!(history > 0);
+        assert!(live_rows > term.viewport.rows as usize);
+
+        for sequence in [b"\x1b[1U".as_slice(), b"\x1b[25t", b"\x1b[1V", b"\x1b[1U"] {
+            term.process(sequence);
+            assert!(term.active.grid.rows.len() > budget);
+            assert_eq!(term.active.scrollback_blocks.len(), history);
+            assert_eq!(term.active.rendered_row_base, base);
+            assert_eq!(retained_rows(&term), rows);
+        }
+
+        term.process(b"\x1b[!p");
+        assert!(term.active.page_memory.is_none());
+        assert_eq!(term.active.grid.rows.len(), live_rows);
+        assert_eq!(term.active.scrollback_blocks.len(), history);
+        assert_eq!(retained_rows(&term), rows);
     }
 
     #[test]
