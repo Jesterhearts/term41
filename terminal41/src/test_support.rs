@@ -278,7 +278,7 @@ impl TestTerm {
     }
 
     pub fn open_search(&mut self) {
-        selection::open_search(&mut self.inner.search)
+        self.inner.update_search(view::SearchAction::Open);
     }
 
     pub fn search_active(&self) -> bool {

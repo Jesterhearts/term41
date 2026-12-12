@@ -337,6 +337,9 @@ pub fn search_state(search: &SearchState) -> Option<&SearchState> {
 
 #[must_use]
 /// Append text to the search query and return the next viewport offset.
+///
+/// This scans synchronously. For incremental scanning on a terminal, use
+/// [`crate::Terminal::update_search`].
 pub fn search_append(
     search: &mut SearchState,
     screen: &Screen,
@@ -353,6 +356,9 @@ pub fn search_append(
 #[must_use]
 /// Remove one character from the search query and return the next viewport
 /// offset.
+///
+/// This scans synchronously. For incremental scanning on a terminal, use
+/// [`crate::Terminal::update_search`].
 pub fn search_backspace(
     search: &mut SearchState,
     screen: &Screen,
@@ -854,6 +860,73 @@ mod tests {
     use crate::view::SearchAction;
 
     #[test]
+    fn search_finds_exact_case_sensitive_matches() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"abc foo xyz FOO bar");
+        term.open_search();
+        assert!(term.search_active());
+        term.update_search(SearchAction::Append("foo"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+        let matched = term.search.matches[0];
+        assert_eq!((matched.start_col, matched.end_col), (4, 6));
+        for col in 0..term.viewport().cols {
+            assert_eq!(
+                is_cell_match(&term.search, term.active(), term.viewport(), 0, col),
+                (4..=6).contains(&col),
+                "column {col}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_close_clears_state() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"hello");
+        term.open_search();
+        term.update_search(SearchAction::Append("hello"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+        term.update_search(SearchAction::Close);
+        assert!(!term.search_active());
+        assert!(term.search.matches.is_empty());
+        assert!(term.search.query.is_empty());
+    }
+
+    #[test]
+    fn search_navigation_wraps_around_in_both_directions() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"foo\r\nfoo\r\nfoo");
+        term.open_search();
+        term.update_search(SearchAction::Append("foo"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 3);
+        assert_eq!(term.search.matches[term.search.active_idx].row, 0);
+        for row in [1, 2, 0] {
+            term.update_search(SearchAction::Next);
+            assert_eq!(term.search.matches[term.search.active_idx].row, row);
+        }
+        for row in [2, 1, 0] {
+            term.update_search(SearchAction::Previous);
+            assert_eq!(term.search.matches[term.search.active_idx].row, row);
+        }
+    }
+
+    #[test]
+    fn search_backspace_trims_query_and_rescans() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"fox foxy fo");
+        term.open_search();
+        term.update_search(SearchAction::Append("foxy"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+        term.update_search(SearchAction::Backspace);
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.query, "fox");
+        assert_eq!(term.search.matches.len(), 2);
+    }
+
+    #[test]
     fn find_matches_printed_spaces_but_not_trailing_padding() {
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
         term.process(b"word\r\nword \r\n\x1b[44mword\x1b[K\x1b[0m");
@@ -977,8 +1050,9 @@ mod tests {
         let mut term = TestTerm::new(2, 8, 100, 16, 8);
         term.process(b"aaaaaaaaaa");
         term.inner.update_search(SearchAction::Open);
-        edit_query(&mut term.inner.search, |query| query.push_str("aaaaa"));
-        for _ in 0..4 {
+        term.update_search_with_deadline(SearchAction::Append("aaaaa"), Instant::now());
+        assert!(term.search.results_pending());
+        for _ in 0..3 {
             term.inner.refresh_search_matches(Some(Instant::now()));
             assert!(term.search.results_pending());
         }
@@ -1046,8 +1120,7 @@ mod tests {
         let mut term = TestTerm::new(2, 3, 0, 16, 8);
         term.process(b"aaaaaa");
         term.inner.update_search(SearchAction::Open);
-        edit_query(&mut term.inner.search, |query| query.push_str("aaa"));
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.update_search_with_deadline(SearchAction::Append("aaa"), Instant::now());
         let scan = term.search.scan.as_ref().unwrap();
         assert_eq!(scan.next, 1);
         assert_eq!(scan.matcher.matched.len(), 2);
@@ -1141,8 +1214,7 @@ mod tests {
         let mut term = TestTerm::new(16, 4, 24, 16, 8);
         term.process("hit old\r\n".repeat(32).as_bytes());
         term.inner.update_search(SearchAction::Open);
-        edit_query(&mut term.inner.search, |query| query.push_str("hit"));
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.update_search_with_deadline(SearchAction::Append("hit"), Instant::now());
         let mut previous_next = term.search.scan.as_ref().unwrap().next;
         let mut completed_while_recycling = false;
         for batch in 0..40 {
@@ -1204,11 +1276,14 @@ mod tests {
         let mut term = TestTerm::new(24, 4, 128, 16, 8);
         term.process("hit one hit two\r\n".repeat(60).as_bytes());
         term.inner.update_search(SearchAction::Open);
-        edit_query(&mut term.inner.search, |query| query.push_str("hit"));
-        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.update_search_with_deadline(SearchAction::Append("hit"), Instant::now());
         assert!(term.search.results_pending());
+        assert_eq!(term.search.matches.len(), 2);
 
-        term.inner.update_search(SearchAction::Append(" two"));
+        term.update_search_with_deadline(SearchAction::Append(" two"), Instant::now());
+        assert!(term.search.results_pending());
+        assert_eq!(term.search.matches.len(), 1);
+        assert_eq!(term.search.matches[0].start_col, 8);
         term.inner.refresh_search_matches(None);
         assert!(!term.search.results_pending());
         assert_eq!(term.search.matches.len(), 60);
@@ -1218,26 +1293,28 @@ mod tests {
     #[test]
     fn partial_scan_hides_highlights_and_defers_navigation_from_the_focused_match() {
         let mut term = TestTerm::new(24, 4, 128, 16, 8);
-        term.process("hit first\r\n".repeat(60).as_bytes());
+        term.process("hit first\r\n".repeat(6).as_bytes());
+        term.scroll_viewport_up(u32::MAX);
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
-        term.inner.search.active_idx = 47;
-        let next_match = term.search.matches[48];
+        term.inner.refresh_search_matches(None);
+        term.inner.update_search(SearchAction::Previous);
+        term.inner.update_search(SearchAction::Previous);
+        assert_eq!(term.search.matches[term.search.active_idx].row, 4);
         term.inner.search.invalidate();
         term.inner.refresh_search_matches(Some(Instant::now()));
         assert!(term.search.results_pending());
         assert!(!is_absolute_cell_match(&term.search, 0, 0));
         assert!(!is_absolute_cell_active_match(&term.search, 0, 0));
-        let offset = search_step_next(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-        );
-        assert_eq!(offset, term.inner.active.offset);
+        let offset = term.active.offset;
+        term.update_search_with_deadline(SearchAction::Next, Instant::now());
+        assert!(term.search.results_pending());
+        assert_eq!(term.active.offset, offset);
         term.inner.refresh_search_matches(None);
         assert!(!term.search.results_pending());
-        assert_eq!(term.search.matches.len(), 60);
-        assert_eq!(term.search.matches[term.search.active_idx], next_match);
+        assert_eq!(term.search.matches.len(), 6);
+        assert_eq!(term.search.matches[term.search.active_idx].row, 5);
+        assert!(term.active.offset < offset);
     }
 
     #[test]
@@ -1246,7 +1323,9 @@ mod tests {
         term.process(b"hit remaining\r\nhit focus");
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("hit"));
-        term.inner.search.active_idx = 1;
+        term.inner.refresh_search_matches(None);
+        term.inner.update_search(SearchAction::Next);
+        assert_eq!(term.search.matches[term.search.active_idx].row, 1);
         term.process(b"\rnot");
         // A previous edit in the same batch can leave the first refresh
         // with more than the edited cursor row to scan.

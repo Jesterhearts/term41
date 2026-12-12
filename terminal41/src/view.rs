@@ -106,8 +106,16 @@ impl crate::Terminal {
         &mut self,
         action: SearchAction<'_>,
     ) {
+        self.update_search_with_deadline(action, selection::search::scan_deadline());
+    }
+
+    pub(crate) fn update_search_with_deadline(
+        &mut self,
+        action: SearchAction<'_>,
+        deadline: Instant,
+    ) {
         if !matches!(action, SearchAction::Append(_) | SearchAction::Backspace) {
-            self.refresh_search_matches(Some(selection::search::scan_deadline()));
+            self.refresh_search_matches(Some(deadline));
         }
         let offset = match action {
             SearchAction::Open => {
@@ -136,14 +144,14 @@ impl crate::Terminal {
             }
             SearchAction::Append(text) => {
                 selection::search::edit_query(&mut self.search, |query| query.push_str(text));
-                self.refresh_search_matches(Some(selection::search::scan_deadline()));
+                self.refresh_search_matches(Some(deadline));
                 self.active.offset
             }
             SearchAction::Backspace => {
                 selection::search::edit_query(&mut self.search, |query| {
                     query.pop();
                 });
-                self.refresh_search_matches(Some(selection::search::scan_deadline()));
+                self.refresh_search_matches(Some(deadline));
                 self.active.offset
             }
             SearchAction::Previous => {

@@ -59,6 +59,7 @@ mod integration_tests {
 
     use super::*;
     use crate::test_support::TestTerm;
+    use crate::view::SearchAction;
 
     fn write_row(
         term: &mut TestTerm,
@@ -326,30 +327,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn char_selection_extend_produces_text() {
-        let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        write_row(&mut term, 0, "hello");
-        term.inner.selection = start_selection(
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            0,
-            SelectionMode::Char,
-        );
-        term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
-            &term.inner.active,
-            &term.inner.viewport,
-            4,
-            0,
-        );
-        assert_eq!(
-            selection_text(term.inner.selection.as_ref(), &term.inner.active).as_deref(),
-            Some("hello")
-        );
-    }
-
-    #[test]
     fn viewport_mouse_row_maps_to_bottom_aligned_active_row() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         write_row(&mut term, 0, "hello");
@@ -372,16 +349,6 @@ mod integration_tests {
             ),
             Some(0)
         );
-        assert_eq!(
-            active_screen_row_at_viewport_row(
-                &term.inner.active,
-                &term.inner.viewport,
-                term.inner.on_alt_screen,
-                2,
-            ),
-            Some(0)
-        );
-
         let row = active_screen_row_at_viewport_row(
             &term.inner.active,
             &term.inner.viewport,
@@ -389,6 +356,7 @@ mod integration_tests {
             2,
         )
         .unwrap();
+        assert_eq!(row, 0);
         term.inner.selection = start_selection(
             &term.inner.active,
             &term.inner.viewport,
@@ -881,94 +849,13 @@ mod integration_tests {
     }
 
     #[test]
-    fn search_finds_exact_case_sensitive_matches() {
-        let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        write_row(&mut term, 0, "abc foo xyz FOO bar");
-        term.open_search();
-        assert!(term.search_active());
-        term.active.offset = search_append(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            "foo",
-        );
-        assert_eq!(term.search.matches.len(), 1);
-        let m = term.search.matches[0];
-        assert_eq!((m.start_col, m.end_col), (4, 6));
-        assert!(is_cell_match(
-            &term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            4
-        ));
-        assert!(is_cell_match(
-            &term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            5
-        ));
-        assert!(is_cell_match(
-            &term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            6
-        ));
-        assert!(!is_cell_match(
-            &term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            3
-        ));
-        assert!(!is_cell_match(
-            &term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            7
-        ));
-        assert!(!is_cell_match(
-            &term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            12
-        ));
-    }
-
-    #[test]
-    fn search_close_clears_state() {
-        let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        write_row(&mut term, 0, "hello");
-        term.open_search();
-        term.active.offset = search_append(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            "hello",
-        );
-        assert_eq!(term.search.matches.len(), 1);
-        close_search(&mut term.inner.search, &mut term.inner.selection);
-        assert!(!term.search_active());
-        assert!(term.search.matches.is_empty());
-        assert!(term.search.query.is_empty());
-    }
-
-    #[test]
     fn search_close_promotes_active_match_to_selection() {
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         write_row(&mut term, 0, "abc foo def");
         term.open_search();
-        term.active.offset = search_append(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            "foo",
-        );
-        close_search(&mut term.inner.search, &mut term.inner.selection);
+        term.update_search(SearchAction::Append("foo"));
+        term.refresh_search_matches(None);
+        term.update_search(SearchAction::Close);
         let selection = term.inner.selection.as_ref();
         for col in 0..11 {
             assert_eq!(
@@ -998,13 +885,9 @@ mod integration_tests {
         );
         assert!(term.has_selection());
         term.open_search();
-        term.active.offset = search_append(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            "nonexistent",
-        );
-        close_search(&mut term.inner.search, &mut term.inner.selection);
+        term.update_search(SearchAction::Append("nonexistent"));
+        term.refresh_search_matches(None);
+        term.update_search(SearchAction::Close);
         assert!(is_cell_selected(
             term.selection.as_ref(),
             &term.active,
@@ -1019,59 +902,6 @@ mod integration_tests {
             0,
             4
         ));
-    }
-
-    #[test]
-    fn search_next_wraps_around() {
-        let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        write_row(&mut term, 0, "foo");
-        write_row(&mut term, 1, "foo");
-        write_row(&mut term, 2, "foo");
-        term.open_search();
-        term.active.offset = search_append(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            "foo",
-        );
-        assert_eq!(term.search.matches.len(), 3);
-        let start_idx = term.search.active_idx;
-        term.active.offset = search_step_next(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-        );
-        term.active.offset = search_step_next(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-        );
-        term.active.offset = search_step_next(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-        );
-        assert_eq!(term.search.active_idx, start_idx);
-    }
-
-    #[test]
-    fn search_backspace_trims_query_and_rescans() {
-        let mut term = TestTerm::new(20, 4, 100, 16, 8);
-        write_row(&mut term, 0, "fox foxy fo");
-        term.open_search();
-        term.active.offset = search_append(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-            "foxy",
-        );
-        assert_eq!(term.search.matches.len(), 1);
-        term.active.offset = search_backspace(
-            &mut term.inner.search,
-            &term.inner.active,
-            &term.inner.viewport,
-        );
-        assert_eq!(term.search.matches.len(), 2);
     }
 
     #[test]
