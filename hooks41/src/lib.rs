@@ -212,13 +212,13 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
 
   __term41_install_debug() {
     if [ -z "$1" ]; then
-      builtin trap '__term41_preexec' DEBUG
+      builtin trap '__term41_preexec "${FUNCNAME[0]-}" "$_"' DEBUG
       return
     fi
     # Decode Bash's quoted trap listing as arguments, without running its body.
     builtin eval "set -- ${1#trap -- }"
     # Run the user's code first so it sees the original status and PIPESTATUS.
-    builtin trap "$1"$'\n''__term41_after_user_debug "$?"' DEBUG
+    builtin trap "$1"$'\n''__term41_after_user_debug "$?" "$_"' DEBUG
   }
 
   __term41_bash_history_start() {
@@ -2046,6 +2046,40 @@ bindkey '^Xr' reset_test_prompt
         )
         .unwrap();
         bash.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_debug_trap_preserves_last_argument() {
+        let user_trap = r#"trap 'case $BASH_COMMAND in "printf "*"<%s>"*) printf "user saw <%s>\n" "$_"; : user-last;; esac' DEBUG"#;
+        for promptvars in ["-s", "-u"] {
+            for (trap, expected) in [("", "<example.txt>\n"), (user_trap, "<user-last>\n")] {
+                let output = run_interactive_bash(
+                    &format!("PS0=\nunset HISTIGNORE\nshopt {promptvars} promptvars\n{trap}"),
+                    "printf '%s' example.txt\nprintf '<%s>\\n' \"$_\"\nexit 0\n",
+                );
+                assert!(output.status.success(), "{output:?}");
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert!(
+                    stdout.contains(expected),
+                    "{promptvars}, {trap}: {stdout:?}"
+                );
+                assert_eq!(
+                    stdout.contains("user saw <example.txt>\n"),
+                    !trap.is_empty()
+                );
+                if promptvars == "-u" {
+                    assert_eq!(
+                        stdout
+                            .matches("\x1b]133;C;term41=;bash-history-unknown\x07")
+                            .count(),
+                        3
+                    );
+                }
+                assert_eq!(stdout.matches("\x1b]133;D;0\x07").count(), 2);
+            }
+        }
     }
 
     #[cfg(unix)]
