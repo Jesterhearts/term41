@@ -610,9 +610,7 @@ impl RenderHost {
 
             self.sync_loaded_font_metrics();
 
-            self.drain_session_events();
-            self.reload_config_if_requested();
-            if self.should_exit {
+            if !self.session_tick() {
                 break;
             }
             if self
@@ -714,12 +712,10 @@ impl RenderHost {
     }
 
     fn software_tick(&mut self) -> bool {
-        self.drain_session_events();
-        if self.should_exit {
+        if !self.session_tick() {
             return false;
         }
 
-        self.reload_config_if_requested();
         self.sync_loaded_font_metrics();
         if let Some(active_idx) = self
             .tabs
@@ -745,10 +741,18 @@ impl RenderHost {
         true
     }
 
-    fn drain_session_events(&mut self) {
+    fn session_tick(&mut self) -> bool {
         self.drain_render_events();
         self.drain_transfers();
         self.drain_child_exit_notifications();
+        if self.should_exit {
+            return false;
+        }
+
+        if self.config_reload.swap(false, Ordering::Acquire) {
+            self.reload_config();
+        }
+        true
     }
 
     pub(crate) fn drain_render_events(&mut self) {
@@ -914,12 +918,6 @@ impl RenderHost {
     #[cfg(all(test, unix))]
     pub(crate) fn is_stopping_for_test(&self) -> bool {
         self.should_exit
-    }
-
-    fn reload_config_if_requested(&mut self) {
-        if self.config_reload.swap(false, Ordering::Acquire) {
-            self.reload_config();
-        }
     }
 
     fn sync_loaded_font_metrics(&mut self) {
@@ -2346,6 +2344,19 @@ pub(crate) mod test_support {
 
 #[cfg(all(test, unix))]
 #[test]
+fn session_tick_skips_config_reload_after_event_channel_disconnects() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    renderer.config_reload.store(true, Ordering::Release);
+    drop(window);
+
+    assert!(!renderer.session_tick());
+    assert!(renderer.should_exit);
+    assert!(renderer.config_reload.load(Ordering::Acquire));
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn reloading_after_script_removal_restores_the_default_window_title() {
     use self::test_support::connect_renderer;
     use self::test_support::test_tab_pty;
@@ -2946,8 +2957,10 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     let result = completed.recv_timeout(timeout).unwrap();
     assert!(matches!(result.end, RecordingEnd::Complete));
     crate::window_host::settle_close_recording(&mut window, &result);
-    renderer.drain_render_events();
+    renderer.config_reload.store(true, Ordering::Release);
+    assert!(!renderer.session_tick());
     assert!(renderer.should_exit);
+    assert!(renderer.config_reload.load(Ordering::Acquire));
     assert_eq!(
         std::fs::read(path).unwrap(),
         b"accepted before close with a queued tail"
