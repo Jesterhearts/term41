@@ -22,12 +22,12 @@ pub(crate) use self::edit::erase_in_display_selective;
 pub(crate) use self::edit::erase_in_line;
 pub(crate) use self::edit::erase_in_line_selective;
 pub(crate) use self::edit::shift_chars;
-pub(crate) use self::rect::change_attrs_rect;
+pub(crate) use self::rect::AttrEdit;
 pub(crate) use self::rect::copy_rect;
+pub(crate) use self::rect::edit_attrs_rect;
 pub(crate) use self::rect::erase_rect;
 pub(crate) use self::rect::erase_rect_selective;
 pub(crate) use self::rect::fill_rect;
-pub(crate) use self::rect::reverse_attrs_rect;
 pub(crate) use self::reflow::Position as ReflowPosition;
 #[cfg(test)]
 pub(crate) use self::reflow::reflow;

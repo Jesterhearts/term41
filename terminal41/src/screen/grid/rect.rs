@@ -278,48 +278,12 @@ pub(super) fn erase_wide_at_rect_edges(
     }
 }
 
-pub(crate) fn change_attrs_rect(
-    grid: &mut Grid,
-    viewport: &Viewport,
-    top: u32,
-    left: u32,
-    bottom: u32,
-    right: u32,
-    sgr_params: &[u16],
-    extent: AttrChangeExtent,
-) {
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    match extent {
-        AttrChangeExtent::Rectangle => {
-            let left = left as usize;
-            let right_excl = (right as usize + 1).min(viewport.cols as usize);
-            for r in top..=bottom {
-                let abs = first_visible + r as usize;
-                grid.rows[abs].apply_attrs_in_range(left, right_excl, sgr_params);
-            }
-        }
-        AttrChangeExtent::Stream => {
-            let cols = viewport.cols as usize;
-            for r in top..=bottom {
-                let abs = first_visible + r as usize;
-                let row = &mut grid.rows[abs];
-                let start = if r == top { left as usize } else { 0 };
-                let end_excl = if r == bottom {
-                    (right as usize + 1).min(cols)
-                } else {
-                    cols
-                };
-                row.apply_attrs_in_range(
-                    start,
-                    end_excl.min(row.content_len() as usize),
-                    sgr_params,
-                );
-            }
-        }
-    }
+pub(crate) enum AttrEdit {
+    Apply,
+    Toggle,
 }
 
-pub(crate) fn reverse_attrs_rect(
+pub(crate) fn edit_attrs_rect(
     grid: &mut Grid,
     viewport: &Viewport,
     top: u32,
@@ -328,34 +292,33 @@ pub(crate) fn reverse_attrs_rect(
     right: u32,
     sgr_params: &[u16],
     extent: AttrChangeExtent,
+    edit: AttrEdit,
 ) {
+    let stream = extent == AttrChangeExtent::Stream;
+    if top > bottom || (left > right && (!stream || top == bottom)) {
+        return;
+    }
+
     let first_visible = grid.ensure_viewport_rows(viewport);
-    match extent {
-        AttrChangeExtent::Rectangle => {
-            let left = left as usize;
-            let right_excl = (right as usize + 1).min(viewport.cols as usize);
-            for r in top..=bottom {
-                let abs = first_visible + r as usize;
-                grid.rows[abs].toggle_attrs_in_range(left, right_excl, sgr_params);
-            }
-        }
-        AttrChangeExtent::Stream => {
-            let cols = viewport.cols as usize;
-            for r in top..=bottom {
-                let abs = first_visible + r as usize;
-                let row = &mut grid.rows[abs];
-                let start = if r == top { left as usize } else { 0 };
-                let end_excl = if r == bottom {
-                    (right as usize + 1).min(cols)
-                } else {
-                    cols
-                };
-                row.toggle_attrs_in_range(
-                    start,
-                    end_excl.min(row.content_len() as usize),
-                    sgr_params,
-                );
-            }
+    let cols = viewport.cols as usize;
+    let left = left as usize;
+    let right_excl = (right as usize + 1).min(cols);
+    for r in top..=bottom {
+        let row = &mut grid.rows[first_visible + r as usize];
+        let start = if !stream || r == top { left } else { 0 };
+        let end = if !stream || r == bottom {
+            right_excl
+        } else {
+            cols
+        };
+        let end = if stream {
+            end.min(row.content_len() as usize)
+        } else {
+            end
+        };
+        match edit {
+            AttrEdit::Apply => row.apply_attrs_in_range(start, end, sgr_params),
+            AttrEdit::Toggle => row.toggle_attrs_in_range(start, end, sgr_params),
         }
     }
 }

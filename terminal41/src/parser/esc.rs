@@ -1022,13 +1022,13 @@ mod tests {
         assert_eq!((screen.cursor.row, screen.cursor.col), (0, 0));
     }
 
-    /// VT52 ESC Y <row+0x20> <col+0x20> direct cursor address - bytes split.
     #[test]
-    fn vt52_direct_cursor_address() {
+    fn vt52_direct_cursor_address_split_then_text() {
         let (mut screen, mut viewport) = setup();
-        // Enter VT52 then ESC Y: row 2 ('"'=0x22), col 4 ('$'=0x24).
-        feed(b"\x1b[?2l\x1bY\"$", &mut screen, &mut viewport);
-        assert_eq!((screen.cursor.row, screen.cursor.col), (2, 4));
+        // Row 2 ('"'=0x22) and col 4 ('$'=0x24) arrive in separate reads.
+        feed_chunks(&[b"\x1b[?2l\x1bY\"", b"$A"], &mut screen, &mut viewport);
+        assert_eq!((screen.cursor.row, screen.cursor.col), (2, 5));
+        assert_eq!(row_text(&screen, &viewport, 2).trim_end(), "    A");
     }
 
     /// VT52 ESC Y where both position bytes arrive in the same PrintAscii run.

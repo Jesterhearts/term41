@@ -3236,7 +3236,34 @@ mod integration_tests {
 
             assert!(!term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
             assert!(!term.visible_row(4).attrs[0].contains(CellAttrs::BOLD));
+            term.process(b"\x1b[1;1;5;2;1$t");
+            assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
+            assert_eq!(
+                term.visible_row(4).attrs[0].contains(CellAttrs::BOLD),
+                extent == 2
+            );
             assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
+        }
+    }
+
+    #[test]
+    fn csi_stream_attribute_edits_allow_decreasing_columns_and_skip_trailing_blanks() {
+        for operation in ['r', 't'] {
+            let mut term = TestTerm::new(6, 4, 10, 16, 8);
+            term.process(b"ABCD\r\nEF\r\nGHI");
+            term.process(format!("\x1b[1;3;3;1;1${operation}").as_bytes());
+
+            let bold_columns = |row| {
+                term.visible_row(row)
+                    .attrs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(col, attrs)| attrs.contains(CellAttrs::BOLD).then_some(col))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bold_columns(0), [2, 3], "{operation}: first row");
+            assert_eq!(bold_columns(1), [0, 1], "{operation}: middle row");
+            assert_eq!(bold_columns(2), [0], "{operation}: last row");
         }
     }
 

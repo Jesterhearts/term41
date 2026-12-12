@@ -591,9 +591,9 @@ mod tests {
 
     #[test]
     fn sgr_39_restores_default_foreground() {
-        let (fg, bg) = apply(b"\x1b[39m");
+        let (fg, bg) = apply(b"\x1b[31;42;39m");
         assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
+        assert_eq!(bg, ColorPalette::default().ansi[2]);
     }
 
     #[test]
@@ -606,8 +606,8 @@ mod tests {
 
     #[test]
     fn sgr_49_restores_default_background() {
-        let (fg, bg) = apply(b"\x1b[49m");
-        assert_eq!(fg, default_fg());
+        let (fg, bg) = apply(b"\x1b[31;42;49m");
+        assert_eq!(fg, ColorPalette::default().ansi[1]);
         assert_eq!(bg, default_bg());
     }
 

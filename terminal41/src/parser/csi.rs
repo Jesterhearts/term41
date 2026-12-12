@@ -1274,45 +1274,6 @@ pub(crate) fn csi_apply(
             let last_row = |value| coordinate(value, rows, row_origin, rows);
             let last_col = |value| coordinate(value, cols, col_origin, cols);
 
-            if matches!(
-                action,
-                ParsedCsiAction::ChangeRectAttrs { .. } | ParsedCsiAction::ReverseRectAttrs { .. }
-            ) && screen.attr_change_extent == grid::AttrChangeExtent::Stream
-            {
-                let start_row = first_row(p.first());
-                let start_col = first_col(p.get(1));
-                let end_row = last_row(p.get(2));
-                let end_col = last_col(p.get(3));
-                if start_row > end_row || (start_row == end_row && start_col > end_col) {
-                    return;
-                }
-                let sgr: Vec<u16> = p.get(4..).unwrap_or(&[]).to_vec();
-                match action {
-                    ParsedCsiAction::ChangeRectAttrs { .. } => grid::change_attrs_rect(
-                        &mut screen.grid,
-                        &view,
-                        start_row,
-                        start_col,
-                        end_row,
-                        end_col,
-                        &sgr,
-                        screen.attr_change_extent,
-                    ),
-                    ParsedCsiAction::ReverseRectAttrs { .. } => grid::reverse_attrs_rect(
-                        &mut screen.grid,
-                        &view,
-                        start_row,
-                        start_col,
-                        end_row,
-                        end_col,
-                        &sgr,
-                        screen.attr_change_extent,
-                    ),
-                    _ => {}
-                }
-                return;
-            }
-
             let (fill, coords) = if matches!(action, ParsedCsiAction::FillRect { .. }) {
                 (
                     p.first().copied().unwrap_or(0x20),
@@ -1325,6 +1286,26 @@ pub(crate) fn csi_apply(
             let rect_left = first_col(coords.get(1));
             let rect_bottom = last_row(coords.get(2));
             let rect_right = last_col(coords.get(3));
+
+            let attr_edit = match action {
+                ParsedCsiAction::ChangeRectAttrs { .. } => Some(grid::AttrEdit::Apply),
+                ParsedCsiAction::ReverseRectAttrs { .. } => Some(grid::AttrEdit::Toggle),
+                _ => None,
+            };
+            if let Some(edit) = attr_edit {
+                grid::edit_attrs_rect(
+                    &mut screen.grid,
+                    &view,
+                    rect_top,
+                    rect_left,
+                    rect_bottom,
+                    rect_right,
+                    coords.get(4..).unwrap_or_default(),
+                    screen.attr_change_extent,
+                    edit,
+                );
+                return;
+            }
 
             if rect_top > rect_bottom || rect_left > rect_right {
                 return;
@@ -1397,32 +1378,6 @@ pub(crate) fn csi_apply(
                         dst_top,
                         dst_left,
                         &dst_view,
-                    );
-                }
-                ParsedCsiAction::ChangeRectAttrs { .. } => {
-                    let sgr: Vec<u16> = p.get(4..).unwrap_or(&[]).to_vec();
-                    grid::change_attrs_rect(
-                        &mut screen.grid,
-                        &view,
-                        rect_top,
-                        rect_left,
-                        rect_bottom,
-                        rect_right,
-                        &sgr,
-                        screen.attr_change_extent,
-                    );
-                }
-                ParsedCsiAction::ReverseRectAttrs { .. } => {
-                    let sgr: Vec<u16> = p.get(4..).unwrap_or(&[]).to_vec();
-                    grid::reverse_attrs_rect(
-                        &mut screen.grid,
-                        &view,
-                        rect_top,
-                        rect_left,
-                        rect_bottom,
-                        rect_right,
-                        &sgr,
-                        screen.attr_change_extent,
                     );
                 }
                 _ => {}
