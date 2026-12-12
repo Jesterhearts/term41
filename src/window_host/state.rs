@@ -133,7 +133,13 @@ pub(crate) enum WindowMessage {
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
     #[cfg(any(target_os = "macos", test))]
-    WindowCloseCanceled,
+    QuitWindowCanceled,
+    #[cfg(any(target_os = "macos", test))]
+    QuitWindowApproved,
+    #[cfg(any(target_os = "macos", test))]
+    ReviewQuitRecordings(Vec<TabId>),
+    #[cfg(any(target_os = "macos", test))]
+    FinalizeQuitRecordings(Vec<TabId>),
     FinalizeRecordingsBeforeClose {
         tabs: Vec<TabId>,
     },
@@ -742,6 +748,8 @@ pub(crate) struct ModalRuntime {
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) recording_close_tabs: Option<TabRecordingClose>,
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) quit_recording_review: bool,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) toast_deadline: Option<Instant>,
 }

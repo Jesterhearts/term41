@@ -490,7 +490,15 @@ impl WindowHost {
                 super::downloads::finish_save(self, &approval, result);
             }
             #[cfg(any(target_os = "macos", test))]
-            WindowMessage::WindowCloseCanceled => {}
+            WindowMessage::QuitWindowCanceled | WindowMessage::QuitWindowApproved => {}
+            #[cfg(any(target_os = "macos", test))]
+            WindowMessage::ReviewQuitRecordings(tabs) => {
+                super::recording::review_quit_recordings(self, tabs);
+            }
+            #[cfg(any(target_os = "macos", test))]
+            WindowMessage::FinalizeQuitRecordings(tabs) => {
+                super::recording::finalize_quit_recordings(self, tabs);
+            }
             WindowMessage::ShowCloseWindowConfirmation(tabs) => {
                 super::open_close_window_confirmation(self, tabs);
             }

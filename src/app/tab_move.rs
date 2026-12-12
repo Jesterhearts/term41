@@ -76,6 +76,10 @@ impl AppHost {
         id: TabId,
         destination: TabDestination,
     ) {
+        #[cfg(target_os = "macos")]
+        if self.quit.is_some() {
+            return;
+        }
         if let TabDestination::Existing { window, .. } = destination
             && (window == source || self.live_window(window).is_none())
         {

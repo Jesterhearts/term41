@@ -142,6 +142,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             confirmation: None,
             pending_close_confirmation: None,
             recording_close_tabs: None,
+            quit_recording_review: false,
             queued_permission_requests: Default::default(),
             toast_deadline: None,
         },

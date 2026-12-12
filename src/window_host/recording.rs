@@ -45,6 +45,10 @@ pub(crate) fn show_recording_start_popup(
     tab_id: TabId,
     path: PathBuf,
 ) {
+    #[cfg(any(target_os = "macos", test))]
+    if host.modals.quit_recording_review {
+        return;
+    }
     let lines = vec![
         "Record terminal output?".to_string(),
         format!("Recording to {}.", path.display()),
@@ -60,6 +64,10 @@ pub(crate) fn prepare_recording_start(
     id: TabId,
     path: PathBuf,
 ) {
+    #[cfg(any(target_os = "macos", test))]
+    if host.modals.quit_recording_review {
+        return;
+    }
     dismiss_recording_popup(
         &mut host.modals,
         &host.input,
@@ -212,14 +220,7 @@ fn request_recording_close(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
 ) {
-    let would_stop_recording = tabs.iter().any(|id| {
-        host.input.endpoints.get(id).is_some_and(|endpoint| {
-            endpoint.recorder.is_capturing()
-                || (endpoint.recording_start == RecordingStart::Preparing
-                    && !recording_output_has_ended(endpoint))
-        })
-    });
-    if !would_stop_recording {
+    if !would_stop_recording(host, &tabs) {
         finalize_recordings(host, tabs);
         return;
     }
@@ -228,19 +229,80 @@ fn request_recording_close(
         Some(TabRecordingClose::OtherTabs { .. }) => "Stop recordings and close the other tabs?",
         None => "Stop recordings and close this window?",
     };
+    show_recording_close(host, tabs, title, "Enter: stop and close");
+}
+
+fn would_stop_recording(
+    host: &WindowHost,
+    tabs: &[TabId],
+) -> bool {
+    tabs.iter().any(|id| {
+        host.input.endpoints.get(id).is_some_and(|endpoint| {
+            endpoint.recorder.is_capturing()
+                || (endpoint.recording_start == RecordingStart::Preparing
+                    && !recording_output_has_ended(endpoint))
+        })
+    })
+}
+
+fn show_recording_close(
+    host: &mut WindowHost,
+    tabs: Vec<TabId>,
+    title: &str,
+    confirm: &str,
+) {
     host.modals.recording_popup = Some(RecordingPopupState::PendingClose { tabs });
     update_recording_popup_view(
         host,
         Some(RecordingPopupView::new(vec![
             title.into(),
-            "Enter: stop and close".into(),
+            confirm.into(),
             "Esc: keep recording".into(),
         ])),
     );
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn review_quit_recordings(
+    host: &mut WindowHost,
+    tabs: Vec<TabId>,
+) {
+    host.modals.quit_recording_review = true;
+    if would_stop_recording(host, &tabs) {
+        show_recording_close(
+            host,
+            tabs,
+            "Stop recordings and close this window?",
+            "Enter: approve for Quit",
+        );
+    } else {
+        super::send(&mut host.render, RenderEvent::QuitRecordingsApproved);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn finalize_quit_recordings(
+    host: &mut WindowHost,
+    tabs: Vec<TabId>,
+) {
+    finalize_recordings(host, tabs);
+}
+
 pub(crate) fn confirm_recording_close(host: &mut WindowHost) {
     if let Some(RecordingPopupState::PendingClose { tabs }) = &host.modals.recording_popup {
+        #[cfg(any(target_os = "macos", test))]
+        if host.modals.quit_recording_review {
+            dismiss_recording_popup(
+                &mut host.modals,
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+            );
+            super::send(&mut host.render, RenderEvent::QuitRecordingsApproved);
+            super::permissions::show_next_permission(host);
+            return;
+        }
         finalize_recordings(host, tabs.clone());
     }
 }
@@ -315,7 +377,14 @@ pub(crate) fn cancel_recording_close(host: &mut WindowHost) {
         }
     }
     // The renderer reaffirms the active tab when it cancels the close.
-    super::send(&mut host.render, RenderEvent::CancelWindowClose);
+    let event = RenderEvent::CancelWindowClose;
+    #[cfg(any(target_os = "macos", test))]
+    let event = if host.modals.quit_recording_review {
+        RenderEvent::QuitRecordingsCanceled
+    } else {
+        event
+    };
+    super::send(&mut host.render, event);
     dismiss_recording_popup(
         &mut host.modals,
         &host.input,
@@ -376,6 +445,41 @@ pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
             format!("Recording I/O failed: {error}. Partial recording: {path}.")
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn quit_recording_review_keeps_preparation_pending_until_commit() {
+    use terminal41::test_support::TestTerm;
+
+    let (mut host, _) = super::tests::headless_host();
+    let (send, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = send;
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) =
+        super::tests::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    endpoint.recording_start = RecordingStart::Preparing;
+    host.input.endpoints.insert(id, endpoint);
+
+    review_quit_recordings(&mut host, vec![id]);
+    assert!(matches!(
+        host.modals.recording_popup,
+        Some(RecordingPopupState::PendingClose { .. })
+    ));
+    confirm_recording_close(&mut host);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(RenderEvent::QuitRecordingsApproved)
+    ));
+    assert!(host.input.endpoints[&id].recording_start == RecordingStart::Preparing);
+    assert!(host.modals.recording_popup.is_none());
+    assert!(actions.try_recv().is_err());
+
+    finalize_quit_recordings(&mut host, vec![id]);
+    assert!(host.input.endpoints[&id].recording_start == RecordingStart::Canceled);
+    assert!(
+        matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
+    );
 }
 
 #[cfg(all(test, unix))]
