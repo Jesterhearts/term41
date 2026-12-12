@@ -36,6 +36,7 @@ mod color_query;
 mod directory;
 mod hyperlink;
 mod iterm;
+pub(crate) mod kitty_transfer;
 pub(crate) mod shell_integration;
 pub(crate) use shell_integration::ShellPromptTrust;
 mod title;
@@ -62,6 +63,7 @@ pub enum OscCommand {
     ShellIntegration = 133,
     VscodeShellIntegration = 633,
     Iterm2 = 1337,
+    KittyTransfer = 5113,
     ProgramStatus = 7501,
 }
 
@@ -80,6 +82,7 @@ enum ParsedOscAction<'a> {
         value: Option<String>,
     },
     ItermQuery(ItermQuery),
+    KittyTransfer(&'a [u8]),
     Progress(ProgressReport),
     Program(ProgramReport),
 }
@@ -107,6 +110,7 @@ impl TryFrom<u16> for OscCommand {
             133 => Ok(Self::ShellIntegration),
             633 => Ok(Self::VscodeShellIntegration),
             1337 => Ok(Self::Iterm2),
+            5113 => Ok(Self::KittyTransfer),
             7501 => Ok(Self::ProgramStatus),
             _ => Err(()),
         }
@@ -219,6 +223,7 @@ fn parse_osc_with_permissions<'a>(
             .map(ParsedOscAction::VscodeShellIntegration)
             .unwrap_or(ParsedOscAction::Unsupported),
         OscCommand::Iterm2 => iterm::parse(rest),
+        OscCommand::KittyTransfer => ParsedOscAction::KittyTransfer(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)
             .unwrap_or(ParsedOscAction::Unsupported),
@@ -334,6 +339,12 @@ fn apply_parsed_osc(
             permissions,
             terminal.cell_width,
             terminal.cell_height,
+        ),
+        KittyTransfer(payload) => terminal.protocol.kitty_transfers.apply(
+            payload,
+            terminal.protocol.limits.inline_graphics_payload_bytes,
+            c1_mode,
+            effects,
         ),
         Progress(report) => terminal.activity.apply_progress(report),
         Program(ProgramReport::Query) => {

@@ -4,7 +4,6 @@ use crate::io::clipboard::ClipboardRequest;
 /// Maximum queued requests of each permission kind in a terminal batch.
 pub const MAX_PERMISSION_REQUESTS: usize = 4;
 
-/// A completed OSC 1337 transfer awaiting a user-selected destination.
 #[derive(Debug)]
 pub struct ItermDownload {
     pub suggested_name: Option<String>,
@@ -48,6 +47,18 @@ pub struct TerminalEffects {
 }
 
 impl TerminalEffects {
+    pub(crate) fn offer_download(
+        &mut self,
+        download: ItermDownload,
+    ) -> bool {
+        if self.iterm_downloads.len() >= MAX_PERMISSION_REQUESTS {
+            self.dropped_iterm_downloads = self.dropped_iterm_downloads.saturating_add(1);
+            return false;
+        }
+        self.iterm_downloads.push(download);
+        true
+    }
+
     /// Return whether this batch produced no host-visible side effects.
     pub fn is_empty(&self) -> bool {
         self.host_bytes.is_empty()

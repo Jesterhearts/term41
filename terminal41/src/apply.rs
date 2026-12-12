@@ -109,6 +109,7 @@ pub(crate) fn apply(
         // A discarded OSC could have been a FilePart. Never offer a partial
         // download.
         terminal.images.iterm_chunked.cancel();
+        terminal.protocol.kitty_transfers = Default::default();
         return dispatch::PendingApplication::None;
     }
     let trusted_prompt_before = terminal.trusted_shell_prompt();

@@ -34,11 +34,16 @@ that improve real terminal applications while preserving `term41`'s trust bounda
 alternate screen sends Up/Down keys to apps without mouse tracking. Mouse reporting, Shift-local
 scrolling, and terminal UI controls take precedence. The primary screen still scrolls normally.
 
-### iTerm2 Downloads
+### iTerm2 and Kitty Downloads
 
 `term41` receives [iTerm2 OSC 1337 downloads][iterm-files] from tools such as `it2dl`. It accepts
 both `File` and multipart transfers. Downloads use the configured `inline_graphics_payload_bytes`
 limit, including the sum of all encoded parts.
+
+Kitty OSC 5113 `send` sessions accept regular files, optionally compressed with zlib. The same
+limit applies to both encoded chunks in aggregate and decompressed bytes. Status replies acknowledge
+receipt in memory, not a save to disk. Paths are filename suggestions only. Passwords cannot bypass
+approval, and the terminal never applies remote permissions or timestamps.
 
 Each completed transfer from the active tab needs approval. The permission popup shows a suggested
 filename and the decoded byte count. Approving opens the system save dialog, where the user chooses
@@ -223,7 +228,7 @@ Status:
 
 Includes:
 
-- kitty file transfer over the TTY
+- Kitty uploads, directory and link creation, and silent file placement
 - iTerm2 `RequestUpload`
 - silent file placement from iTerm2 escape sequences
 - local file reads from image or graphics protocols without a permission policy

@@ -103,7 +103,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
 | Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
 | Kitty graphics shared memory (`t=s`)           | Unplanned   | Rejected as a local cross-process attack surface.                                                                            |
-| Kitty file transfer                            | Unplanned   | Local file brokerage from untrusted PTY output is outside scope.                                                             |
+| Kitty file transfer (OSC 5113)                 | Partial     | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.    |
 | Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
 | Kitty mouse pointer shapes                     | Watching    | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color protocol additions                 | Watching    | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |

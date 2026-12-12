@@ -24,6 +24,7 @@ pub struct TerminalProtocolState {
     /// Host-configured permission gates for optional terminal features.
     pub feature_permissions: FeaturePermissions,
     pub(crate) kitty_file_policy_generation: u64,
+    pub(crate) kitty_transfers: crate::osc::kitty_transfer::Transfers,
     /// Host-configured resource limits for protocol-owned state.
     pub limits: TerminalLimits,
     /// VT420 macro definitions accumulated from DECDMAC / related controls.

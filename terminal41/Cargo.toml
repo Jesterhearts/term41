@@ -9,6 +9,7 @@ bitflags.workspace       = true
 bon                      = { version = "3.10.3", default-features = false, features = ["std"] }
 clip41.workspace         = true
 config41.workspace       = true
+flate2.workspace         = true
 font41.workspace         = true
 icu_properties.workspace = true
 image41.workspace        = true
@@ -28,8 +29,7 @@ vte-mode41.workspace     = true
 vtepp.workspace          = true
 
 [dev-dependencies]
-flate2.workspace = true
-png.workspace    = true
+png.workspace = true
 
 [lints]
 workspace = true

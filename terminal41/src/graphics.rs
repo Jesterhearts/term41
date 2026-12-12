@@ -1995,14 +1995,10 @@ pub(crate) fn handle_iterm_graphics(
         return;
     };
     if !cmd.inline {
-        if effects.iterm_downloads.len() < crate::MAX_PERMISSION_REQUESTS {
-            effects.iterm_downloads.push(crate::ItermDownload {
-                suggested_name: cmd.name,
-                bytes: cmd.payload,
-            });
-        } else {
-            effects.dropped_iterm_downloads = effects.dropped_iterm_downloads.saturating_add(1);
-        }
+        effects.offer_download(crate::ItermDownload {
+            suggested_name: cmd.name,
+            bytes: cmd.payload,
+        });
         return;
     }
     if let Some(image) = access.without_lock(|| {
