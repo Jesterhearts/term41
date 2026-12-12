@@ -16,7 +16,7 @@ use crate::drcs::DrcsStore;
 /// (`CSI ? 2026 h`) but never sends ESU (because it crashed, was killed,
 /// forgot the terminator, etc.) rendering resumes after this window so the
 /// UI doesn't appear frozen.
-pub(crate) const SYNCHRONIZED_UPDATE_TIMEOUT: Duration = Duration::from_millis(16);
+pub(crate) const SYNCHRONIZED_UPDATE_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Security-sensitive protocol state and VT extension storage.
 #[derive(Debug, Default)]

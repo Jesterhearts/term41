@@ -162,14 +162,12 @@ pub(crate) fn run_terminal_thread(
         let mut host_effects = TerminalEffects::default();
         let (wake_deadline, search_pending) = {
             let mut terminal = terminal.lock();
-            let synchronize_start = terminal
-                .modes
-                .synchronized_update_since
-                .filter(|start| start.elapsed() < SYNCHRONIZED_UPDATE_TIMEOUT);
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
             // Host changes can wake the thread without any new PTY output.
             drain_host_reports(&mut terminal, &mut host_effects);
-            let deadline = synchronize_start
+            let deadline = terminal
+                .modes
+                .synchronized_update_since
                 .map(|start| start + SYNCHRONIZED_UPDATE_TIMEOUT)
                 .into_iter()
                 .chain(terminal.pending_clipboard_read.deadline())
@@ -345,6 +343,68 @@ mod tests {
             std::io::ErrorKind::BrokenPipe
         );
         drop(pty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronized_update_watchdog_publishes_without_more_pty_output() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let worker = crate::TerminalThread::new();
+        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(
+                ["/bin/sh", "-c", "printf '\\033[?2026hA'; exec cat"]
+                    .map(Into::into)
+                    .into(),
+            ),
+            None,
+            false,
+            None,
+            worker.thread_handle.clone(),
+            |_, _| {},
+        )
+        .unwrap();
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let output = Mutex::new(output);
+        let (ready, snapshots) = mpsc::channel();
+        worker
+            .spawn_with_shutdown(
+                "synchronized-watchdog-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(move || {
+                    let mut output = output.lock();
+                    let _ = ready.send(output.read().clone());
+                }),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_pending = false;
+        loop {
+            let snapshot = snapshots
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if snapshot.synchronized_update_active {
+                saw_pending = true;
+            } else if saw_pending {
+                assert_eq!(snapshot.rows[0].cells[0], "A");
+                break;
+            }
+        }
     }
 
     #[cfg(unix)]

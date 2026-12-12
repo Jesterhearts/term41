@@ -974,6 +974,66 @@ mod tests {
     use crate::TerminalProcessor;
 
     #[test]
+    fn synchronized_update_hides_partial_output_across_slower_pty_reads() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.process(b"old\r\x1b[?2026hN");
+        term.modes.synchronized_update_since = Some(Instant::now() - Duration::from_millis(50));
+
+        let pending = snapshot_terminal(&mut term.inner);
+        assert!(pending.synchronized_update_active);
+        let committed = pending.synchronized_scene.unwrap();
+        assert_eq!(&committed.snapshot.rows[0].cells[..3], ["o", "l", "d"]);
+
+        term.process(b"EW\x1b[?2026l");
+        let completed = snapshot_terminal(&mut term.inner);
+        assert!(!completed.synchronized_update_active);
+        assert!(completed.synchronized_scene.is_none());
+        assert_eq!(&completed.rows[0].cells[..3], ["N", "E", "W"]);
+    }
+
+    #[test]
+    fn a_late_synchronized_update_end_leaves_the_watchdog_frame_visible() {
+        use std::time::Instant;
+
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[?2026hA");
+        let expired = Instant::now() - crate::SYNCHRONIZED_UPDATE_TIMEOUT;
+        term.modes.synchronized_update_since = Some(expired);
+
+        let recovered = snapshot_terminal(&mut term.inner);
+        assert!(!recovered.synchronized_update_active);
+        assert!(recovered.synchronized_scene.is_none());
+        assert!(term.modes.synchronized_update_since.is_none());
+        assert_eq!(&recovered.rows[0].cells[..2], ["A", " "]);
+
+        term.process(b"B\x1b[?2026l\x1b[?2026l");
+        let ended = snapshot_terminal(&mut term.inner);
+        assert!(!ended.synchronized_update_active);
+        assert_eq!(&ended.rows[0].cells[..2], ["A", "B"]);
+        assert!(term.modes.synchronized_update_since.is_none());
+    }
+
+    #[test]
+    fn synchronized_update_can_begin_again_after_watchdog_expiry() {
+        use std::time::Instant;
+
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[?2026hA");
+        let expired = Instant::now() - crate::SYNCHRONIZED_UPDATE_TIMEOUT;
+        term.modes.synchronized_update_since = Some(expired);
+
+        term.process(b"B\x1b[?2026hC");
+        let pending = snapshot_terminal(&mut term.inner);
+        assert!(pending.synchronized_update_active);
+        assert!(term.modes.synchronized_update_since.unwrap() > expired);
+        let committed = pending.synchronized_scene.unwrap();
+        assert_eq!(&committed.snapshot.rows[0].cells[..3], ["A", "B", " "]);
+    }
+
+    #[test]
     fn a_second_synchronized_update_keeps_the_latest_completed_frame() {
         for next in *b"hr" {
             let mut terminal = crate::test_support::TestTerm::new_80x24().inner;
