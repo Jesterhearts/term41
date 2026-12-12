@@ -689,10 +689,10 @@ fn watch_config_events(
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
     let mut publication = ConfigPublication::default();
-    let mut pending_rescan = false;
     let mut catalog_events = CatalogEvents::default();
-    let mut pending_scripts = false;
-    let mut deadline: Option<Instant> = None;
+    let mut catalog_rescan = false;
+    let mut catalog_deadline = None;
+    let mut scripts_deadline = None;
     loop {
         let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
         if watches_updated {
@@ -705,7 +705,10 @@ fn watch_config_events(
             on_change(ConfigChange::default());
         }
         loads.start_pending(read_catalog);
-        let due = deadline.into_iter().chain(publication.retry_at()).min();
+        let due = [publication.deadline(), catalog_deadline, scripts_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         let wait_until = if loads.running != 0 {
             let check_results = Instant::now() + Duration::from_millis(25);
             Some(due.map_or(check_results, |at| at.min(check_results)))
@@ -721,38 +724,31 @@ fn watch_config_events(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(WatchMessage::Flush(queued_at)) => {
-                let flush = deadline.is_some_and(|at| at <= queued_at);
-                let retry = publication.retry_at().is_some_and(|at| at <= queued_at);
-                if !flush && !retry {
-                    continue;
-                }
-                let from_rescan = flush && std::mem::take(&mut pending_rescan);
-                let change = publication.flush(config_path, retry, from_rescan).and_then(
-                    |(replacement, status)| {
-                        publish_config(current, config_path, &mut catalogs, replacement, status)
-                    },
-                );
-                if change.is_some() {
+                let change =
+                    publication
+                        .flush(config_path, queued_at)
+                        .and_then(|(replacement, status)| {
+                            publish_config(current, config_path, &mut catalogs, replacement, status)
+                        });
+                let config_changed = change.is_some();
+                let catalog_due = catalog_deadline.take_if(|at| *at <= queued_at).is_some();
+                let scripts_changed = scripts_deadline.take_if(|at| *at <= queued_at).is_some();
+                if config_changed || scripts_changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
-                catalog_events.flush(
-                    &mut loads,
-                    current
-                        .lock()
-                        .as_ref()
-                        .map(|config| config.command_editor.completion_files.as_slice()),
-                    flush,
-                    from_rescan,
-                );
-                let scripts_changed = flush && std::mem::take(&mut pending_scripts);
-                if scripts_changed && change.is_none() {
-                    refresh_watches(&mut paths, &mut watcher, config_path, current);
+                if config_changed || catalog_due {
+                    catalog_events.flush(
+                        &mut loads,
+                        current
+                            .lock()
+                            .as_ref()
+                            .map(|config| config.command_editor.completion_files.as_slice()),
+                        catalog_due,
+                        catalog_due && std::mem::take(&mut catalog_rescan),
+                    );
                 }
-                if scripts_changed || change.is_some() {
+                if config_changed || scripts_changed {
                     on_change(change.unwrap_or_default());
-                }
-                if flush {
-                    deadline = None;
                 }
                 continue;
             }
@@ -760,14 +756,15 @@ fn watch_config_events(
         if event.need_rescan() {
             // Missed events may include a new write. Earlier events can no
             // longer confirm the contents we will read after the rescan.
-            publication.cancel();
             catalog_events.reset();
             discard_external_watches(&mut paths, &mut watcher, |_| true);
             restore_config_dir_watch(&mut watcher, base);
             refresh_watches(&mut paths, &mut watcher, config_path, current);
-            pending_rescan = true;
-            pending_scripts = true;
-            deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+            let deadline = Instant::now() + WATCH_DEBOUNCE;
+            publication.rescan(deadline);
+            catalog_rescan = true;
+            catalog_deadline = Some(deadline);
+            scripts_deadline = Some(deadline);
             continue;
         }
         let path_tree_changed = matches!(
@@ -803,16 +800,17 @@ fn watch_config_events(
             impact.removed,
             impact.activity,
         );
-        if catalog_change.debounce {
-            deadline = Some(Instant::now() + WATCH_DEBOUNCE);
-        }
         if impact.refresh_paths || catalog_change.paths_changed {
             refresh_watches(&mut paths, &mut watcher, config_path, current);
+        }
+        let deadline = Instant::now() + WATCH_DEBOUNCE;
+        if catalog_change.debounce {
+            catalog_deadline = Some(deadline);
         }
         if impact.touches_config {
             record_config_publication(
                 &mut publication,
-                &mut deadline,
+                deadline,
                 &event,
                 event_generation,
                 &impact,
@@ -821,8 +819,7 @@ fn watch_config_events(
             );
         }
         if impact.scripts_changed {
-            pending_scripts = true;
-            deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+            scripts_deadline = Some(deadline);
         }
     }
 }
@@ -933,7 +930,7 @@ fn is_symlink(path: &Path) -> bool {
 
 fn record_config_publication(
     publication: &mut ConfigPublication,
-    deadline: &mut Option<Instant>,
+    deadline: Instant,
     event: &Event,
     event_generation: Option<ConfigGeneration>,
     impact: &WatchEventImpact,
@@ -972,13 +969,11 @@ fn record_config_publication(
         } else {
             None
         };
-        publication.created(generation);
-        *deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+        publication.created(generation, deadline);
     } else if impact.write_complete || impact.config_directory_created {
         // A new directory may already contain a saved config. Create and write
         // events on the refreshed watch can still postpone reload until close.
-        publication.saved(save_confidence(event.kind), event_generation);
-        *deadline = Some(Instant::now() + WATCH_DEBOUNCE);
+        publication.saved(save_confidence(event.kind), event_generation, deadline);
     } else if impact.activity == LinuxFileEvent::Open && event.paths.iter().any(is_config_file) {
         publication.opened(|| {
             event
@@ -1904,6 +1899,46 @@ mod tests {
             });
             (input, changes)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_publishes_before_continuous_script_changes_settle() {
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
+        let script = base.path().join("scripts").join("command.lua");
+        let current = Mutex::new(Some(Config::default()));
+        let watcher = SyntheticWatcher::new(&path);
+        let saved = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        std::fs::write(
+            &path,
+            "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 1",
+        )
+        .unwrap();
+        watcher.input.report(saved, &path);
+        watcher.input.report(saved, &script);
+
+        std::thread::scope(|scope| {
+            let (input, changes) = watcher.start(scope, &current);
+            let wait_until = Instant::now() + Duration::from_secs(2);
+            let config_change = loop {
+                input.report(saved, &script);
+                match changes.recv_timeout(WATCH_DEBOUNCE / 10) {
+                    Ok(change) => break change,
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < wait_until => {}
+                    Err(error) => panic!("config did not publish during script changes: {error}"),
+                }
+            };
+            assert_eq!(config_change.persistent_history_trim, Some(1));
+            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.5);
+            assert_eq!(
+                changes.recv_timeout(Duration::from_secs(5)).unwrap(),
+                ConfigChange::default()
+            );
+        });
     }
 
     #[cfg(target_os = "linux")]

@@ -307,23 +307,40 @@ struct PendingConfigCreate {
 #[derive(Default)]
 pub(super) struct ConfigPublication {
     pending: Option<PendingConfig>,
-    retry_at: Option<Instant>,
+    deadline: Option<Instant>,
+    from_rescan: bool,
 }
 
 impl ConfigPublication {
-    pub(super) fn retry_at(&self) -> Option<Instant> {
-        self.retry_at
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 
     pub(super) fn cancel(&mut self) {
-        *self = Self::default();
+        self.pending = None;
+        // An intervening write invalidates the save, but not the rescan.
+        if !self.from_rescan {
+            self.deadline = None;
+        }
+    }
+
+    pub(super) fn rescan(
+        &mut self,
+        deadline: Instant,
+    ) {
+        *self = Self {
+            pending: None,
+            deadline: Some(deadline),
+            from_rescan: true,
+        };
     }
 
     pub(super) fn created(
         &mut self,
         generation: Option<ConfigGeneration>,
+        deadline: Instant,
     ) {
-        self.retry_at = None;
+        self.deadline = Some(deadline);
         self.pending = Some(PendingConfig::Create(PendingConfigCreate {
             access: PendingCreate::default(),
             generation,
@@ -335,8 +352,9 @@ impl ConfigPublication {
         &mut self,
         reload: ConfigReload,
         generation: Option<ConfigGeneration>,
+        deadline: Instant,
     ) {
-        self.retry_at = None;
+        self.deadline = Some(deadline);
         self.pending = Some(
             if cfg!(target_os = "linux") && reload == ConfigReload::Confirmed {
                 PendingConfig::Confirmed(generation)
@@ -357,17 +375,12 @@ impl ConfigPublication {
 
     pub(super) fn closed_read(
         &mut self,
-        deadline: &mut Option<Instant>,
+        deadline: Instant,
     ) {
         if let Some(PendingConfig::Create(create)) = &mut self.pending
             && create.access.closed_read()
         {
-            let due = Some(Instant::now() + WATCH_DEBOUNCE);
-            if create.read_tentatively {
-                self.retry_at = due;
-            } else {
-                *deadline = due;
-            }
+            self.deadline = Some(deadline);
         }
     }
 
@@ -377,28 +390,21 @@ impl ConfigPublication {
         pending: PendingConfig,
     ) {
         self.pending = Some(pending);
-        self.retry_at = Some(Instant::now() + WATCH_DEBOUNCE);
+        self.deadline = Some(Instant::now() + WATCH_DEBOUNCE);
     }
 
     pub(super) fn flush(
         &mut self,
         path: &Path,
-        retry_due: bool,
-        from_rescan: bool,
+        queued_at: Instant,
     ) -> Option<ConfigReplacement> {
-        // An unrelated batch flush must not advance the retry after a tentative
-        // read.
+        // Events ahead of the flush marker may have postponed publication.
+        self.deadline.take_if(|at| *at <= queued_at)?;
+        let from_rescan = std::mem::take(&mut self.from_rescan);
         let pending = self.pending.take_if(|pending| match pending {
-            PendingConfig::Create(create) => {
-                create.access.ready() && (retry_due || !create.read_tentatively)
-            }
+            PendingConfig::Create(create) => create.access.ready(),
             _ => true,
         });
-        // A batch flush can consume a pending retry before its deadline.
-        // Keep the timer only while that publication is still pending.
-        if retry_due || pending.is_some() {
-            self.retry_at = None;
-        }
         let pending =
             pending.or(from_rescan.then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)))?;
         let (generation, read_busy) = match &pending {
@@ -574,20 +580,34 @@ mod tests {
     }
 
     #[test]
-    fn batch_flush_consumes_an_early_save_retry() {
-        with_config_path("early-save-retry", |path| {
+    fn flush_waits_for_the_save_and_retry_deadlines() {
+        with_config_path("save-retry-deadline", |path| {
             std::fs::write(path, "opacity = 0.5").unwrap();
             let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
             let mut publication = ConfigPublication::default();
-            publication.saved(ConfigReload::Confirmed, ConfigGeneration::read(path));
-            assert!(publication.flush(path, false, false).is_none());
-            assert!(publication.retry_at().is_some());
+            let later_save_at = Instant::now();
+            let first_save_at = later_save_at - WATCH_DEBOUNCE / 2;
+            publication.saved(
+                ConfigReload::Confirmed,
+                ConfigGeneration::read(path),
+                first_save_at,
+            );
+            publication.saved(
+                ConfigReload::Confirmed,
+                ConfigGeneration::read(path),
+                later_save_at,
+            );
+            assert!(publication.flush(path, first_save_at).is_none());
+            assert_eq!(publication.deadline(), Some(later_save_at));
+            assert!(publication.flush(path, later_save_at).is_none());
+            let retry_at = publication.deadline().unwrap();
 
             drop(writer);
-            let (replacement, status) = publication.flush(path, false, false).unwrap();
+            assert!(publication.flush(path, later_save_at).is_none());
+            let (replacement, status) = publication.flush(path, retry_at).unwrap();
             assert_eq!(replacement.unwrap().config.opacity, 0.5);
             assert_eq!(status.confidence(), ConfigReload::Confirmed);
-            assert!(publication.retry_at().is_none());
+            assert!(publication.deadline().is_none());
         });
     }
 
