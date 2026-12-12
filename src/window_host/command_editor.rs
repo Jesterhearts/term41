@@ -282,7 +282,7 @@ pub(crate) fn ignored_command_editor_input_falls_through(
     mods: ModifiersState,
     editor_was_empty: bool,
 ) -> bool {
-    *input == EditorInput::Cancel
+    (*input == EditorInput::Cancel && plain_control_character_key(key, mods, "c"))
         || (editor_was_empty
             && *input == EditorInput::Delete
             && plain_control_character_key(key, mods, "d"))

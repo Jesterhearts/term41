@@ -2962,6 +2962,25 @@ mod command_editor_input_tests {
     }
 
     #[test]
+    fn escape_in_empty_non_vim_editor_does_not_fall_through_to_pty() {
+        let key = Key::Named(NamedKey::Escape);
+        let mods = ModifiersState::empty();
+        let input = command_editor_input(&key, mods, false).expect("editor input");
+        let mut editor = CommandEditor::new();
+        let editor_was_empty = editor.is_empty();
+        assert!(matches!(
+            commands41::apply_input(&mut editor, input.clone(), &EditorSettings::default()),
+            commands41::EditOutcome::Ignored
+        ));
+        assert!(!ignored_command_editor_input_falls_through(
+            &input,
+            &key,
+            mods,
+            editor_was_empty,
+        ));
+    }
+
+    #[test]
     fn plain_control_character_excludes_shift_alt_and_super() {
         let key = Key::Character("c".into());
         assert!(plain_control_character_key(
