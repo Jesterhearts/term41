@@ -98,7 +98,7 @@ pub(super) fn spawn() -> Result<ClipboardWorker, String> {
     let after_write = worker.after_write.clone();
     thread::Builder::new()
         .name("clipboard".into())
-        .spawn(move || run(requests, idle, &after_write))
+        .spawn(move || run(requests, idle, &after_write, WorkerBackend::default()))
         .map_err(|error| format!("could not start clipboard worker: {error}"))?;
     Ok(worker)
 }
@@ -309,8 +309,8 @@ fn run(
     requests: Receiver<Request>,
     idle: SyncSender<()>,
     after_write: &Mutex<AfterWrite>,
+    mut backend: WorkerBackend,
 ) {
-    let mut backend = WorkerBackend::default();
     let mut next = None;
     loop {
         let (request, ordered_after_copy) = match next.take() {
@@ -1205,21 +1205,25 @@ printf '\001\000\000\000\005'
     fn backend_failure_leaves_worker_available() {
         let (worker, requests, idle) = worker_channels();
         idle.send(()).unwrap();
+        let after_write = worker.after_write.clone();
         let server = thread::spawn(move || {
-            let Request::GetImage(reply) = requests.recv().unwrap() else {
-                panic!("expected image request");
+            let mut backend = WorkerBackend {
+                retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
+                ..Default::default()
             };
-            complete(&idle, reply, Err(arboard::Error::ContentNotAvailable));
-            let Request::GetText(_, reply, _, _) = requests.recv().unwrap() else {
-                panic!("expected text request");
-            };
-            complete(&idle, reply, Ok("text only".into()));
+            backend.fallback[selection_index(ClipboardKind::Clipboard)] =
+                FallbackText::Local("text only".into());
+            run(requests, idle, &after_write, backend);
         });
-        assert!(get_image(&worker).is_err());
+        assert_eq!(
+            get_image(&worker).err().unwrap(),
+            arboard::Error::ContentNotAvailable.to_string()
+        );
         assert_eq!(
             get_text(&worker, ClipboardKind::Clipboard).unwrap(),
             "text only"
         );
+        drop(worker);
         server.join().unwrap();
     }
 

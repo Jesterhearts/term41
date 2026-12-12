@@ -2413,25 +2413,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            let wait_for = |command| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    changes
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .unwrap();
-                    if current
-                        .lock()
-                        .as_ref()
-                        .unwrap()
-                        .command_editor
-                        .command_completions
-                        .iter()
-                        .any(|entry| entry.command == command)
-                    {
-                        break;
-                    }
-                }
-            };
+            let wait_for = |command| wait_for_catalog_command(current, changes, command);
             wait_for("old");
             std::fs::write(staged.join("commands.json"), r#"{"command":"replaced"}"#).unwrap();
             std::fs::rename(&directory, directory.with_file_name("retired")).unwrap();
@@ -2568,12 +2550,21 @@ mod tests {
         name: &str,
         exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>, &Mutex<()>),
     ) {
+        with_watched_config_setup(name, |_| {}, exercise);
+    }
+
+    fn with_watched_config_setup(
+        name: &str,
+        setup: impl FnOnce(&Path),
+        exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>, &Mutex<()>),
+    ) {
         let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let root =
             std::env::temp_dir().join(format!("term41-{name}-{}-{stamp}", std::process::id()));
         let base = root.join("config");
         let path = base.join("config.toml");
-        let current = Mutex::new(Some(Config::default()));
+        setup(&path);
+        let current = Mutex::new(None);
         let delivery = std::sync::Arc::new(Mutex::new(()));
         std::thread::scope(|scope| {
             let (sender, events) = watch_event_channel();
@@ -2586,6 +2577,7 @@ mod tests {
                 }
             })
             .unwrap();
+            *current.lock() = Some(load_startup_config(&path).0);
             let (changed, changes) = mpsc::channel();
             let watched_path = &path;
             let shared_config = &current;
@@ -2605,6 +2597,34 @@ mod tests {
             exercise(&path, &current, &changes, &delivery);
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wait_for_catalog_command(
+        current: &Mutex<Option<Config>>,
+        changes: &mpsc::Receiver<()>,
+        command: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timed out waiting for catalog command {command:?}"));
+            changes
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("waiting for catalog command {command:?}: {error}"));
+            if current
+                .lock()
+                .as_ref()
+                .unwrap()
+                .command_editor
+                .command_completions
+                .iter()
+                .any(|entry| entry.command == command)
+            {
+                return;
+            }
+        }
     }
 
     #[test]
@@ -2871,79 +2891,41 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reloads_completions_when_an_external_parent_link_is_replaced() {
-        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "term41-completion-link-{}-{stamp}",
-            std::process::id()
-        ));
-        let base = root.join("config");
-        let external = root.join("external");
-        let path = base.join("config.toml");
-        let link = external.join("current");
-        std::fs::create_dir_all(&base).unwrap();
-        for name in ["alpha", "beta"] {
-            let dir = external.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("commands.json"),
-                format!(r#"[{{"command":"{name}","subcommands":{{"run":["--fast"]}}}}]"#),
-            )
-            .unwrap();
-        }
-        std::os::unix::fs::symlink("alpha", &link).unwrap();
-        std::fs::write(
-            &path,
-            format!(
-                "[command_editor]\ncompletion_files = ['{}']\n",
-                link.join("commands.json").display()
-            ),
-        )
-        .unwrap();
-        let current = Mutex::new(None);
-        reload_from(&current, &path).unwrap();
-        let command = || {
-            current
-                .lock()
-                .as_ref()
-                .unwrap()
-                .command_editor
-                .command_completions[0]
-                .command
-                .clone()
-        };
-        assert_eq!(command(), "alpha");
-        std::thread::scope(|scope| {
-            let (sender, events) = watch_event_channel();
-            let weak = std::sync::Arc::downgrade(&sender);
-            let mut watcher = watch_config_dir(&path, move |message| {
-                if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(message);
+        with_watched_config_setup(
+            "completion-link",
+            |path| {
+                let base = path.parent().unwrap();
+                let external = base.with_file_name("external");
+                std::fs::create_dir_all(base).unwrap();
+                for command in ["alpha", "beta"] {
+                    let dir = external.join(command);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(
+                        dir.join("commands.json"),
+                        format!(r#"{{"command":"{command}"}}"#),
+                    )
+                    .unwrap();
                 }
-            })
-            .unwrap();
-            let mut paths = WatchPaths::default();
-            paths.refresh(&mut watcher, &path, current.lock().as_ref());
-            let (changed, changes) = mpsc::channel();
-            scope.spawn(|| {
-                watch_config_events(
-                    watcher,
-                    events,
-                    &path,
-                    &current,
-                    paths,
-                    CompletionCatalogs::default(),
-                    move |_| {
-                        let _ = changed.send(());
-                    },
+                let link = external.join("current");
+                std::os::unix::fs::symlink("alpha", &link).unwrap();
+                std::fs::write(
+                    path,
+                    format!(
+                        "[command_editor]\ncompletion_files = ['{}']\n",
+                        link.join("commands.json").display()
+                    ),
                 )
-            });
-            let replacement = external.join("next");
-            std::os::unix::fs::symlink("beta", &replacement).unwrap();
-            std::fs::rename(replacement, link).unwrap();
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(command(), "beta");
-        });
-        std::fs::remove_dir_all(root).unwrap();
+                .unwrap();
+            },
+            |path, current, changes, _| {
+                let external = path.parent().unwrap().with_file_name("external");
+                wait_for_catalog_command(current, changes, "alpha");
+                let replacement = external.join("next");
+                std::os::unix::fs::symlink("beta", &replacement).unwrap();
+                std::fs::rename(replacement, external.join("current")).unwrap();
+                wait_for_catalog_command(current, changes, "beta");
+            },
+        );
     }
 
     fn check_completion_file_creation(dangling_symlink: bool) {
