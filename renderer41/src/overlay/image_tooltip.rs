@@ -121,6 +121,7 @@ mod tests {
             gutter_px: 12.0,
             tab_bar_h: 24.0,
             block_y_offset: 16.0,
+            sticky_prompt_at_top: false,
         };
         let style = CardStyle::new(term.palette(), layout.cell_h);
         let tooltip = |images: &[VisibleImage], pointer| {

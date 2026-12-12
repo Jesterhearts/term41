@@ -746,6 +746,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let mut clip = layout.terminal_image_clip(snap, 7.0, 1.0);
         clip.right = 6.0;

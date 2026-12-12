@@ -14,7 +14,6 @@ use terminal41::TermSnapshot;
 use super::GlyphCache;
 use super::blit_glyph;
 use super::blit_glyph_region;
-use super::cached_glyph;
 use super::paint_card_spans;
 
 pub(super) struct OverlayPainter<'a> {
@@ -65,16 +64,12 @@ impl OverlayPainter<'_> {
             let attrs = vec![CellAttrs::default(); label.cells.len()];
             let glyphs = self.font_system.shape_row(&label.cells, &attrs);
             for glyph in glyphs {
-                let raster = cached_glyph(
-                    self.glyph_cache,
+                let raster = self.glyph_cache.get_or_rasterize(
                     self.font_system,
-                    glyph.font_index,
-                    glyph.glyph_id,
-                    glyph.cells_wide,
-                    false,
-                    None,
-                    [label.color.red, label.color.green, label.color.blue],
-                    glyph.x_scale,
+                    font41::GlyphRasterRequest::unscaled(
+                        &glyph,
+                        [label.color.red, label.color.green, label.color.blue],
+                    ),
                 );
                 let x = label.x
                     + glyph.col as f32 * layout.cell_w
@@ -137,6 +132,7 @@ fn software_toast_paints_the_truncated_wide_path() {
         gutter_px: 0.0,
         tab_bar_h: 24.0,
         block_y_offset: 0.0,
+        sticky_prompt_at_top: false,
     };
     let mut paint = |text| {
         let mut buffer = vec![0; width * height];

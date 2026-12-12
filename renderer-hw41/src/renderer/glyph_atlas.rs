@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use evictor::Lru;
 use font41::FontSystem;
+use font41::GlyphCacheKey;
+use font41::GlyphRasterRequest;
 use font41::RasterizedGlyph;
 
 use crate::renderer::shelf::Allocation;
@@ -27,24 +29,6 @@ const CACHE_CAPACITY: usize = 16384;
 const PADDING: u32 = 4;
 const X_OFFSET: u32 = PADDING / 2;
 const Y_OFFSET: u32 = PADDING / 2;
-
-/// `(font_index, glyph_id, cells_wide, synthetic_bold, drcs_geometry)`. Cluster
-/// span is part of the key because colour rasterisers size their output to the
-/// cluster's visual footprint - the same `glyph_id` rendered at width 1
-/// versus width 2 yields different bitmaps. The trailing bool distinguishes
-/// the synthetic-bold variant of a colour glyph (dilated coverage) from
-/// the unmodified raster. The foreground is part of the key for COLR
-/// fonts, where a glyph paint can use the resolved text color.
-pub type GlyphKey = (
-    usize,
-    u16,
-    u8,
-    bool,
-    Option<font41::DrcsGeometryClass>,
-    Option<[u8; 3]>,
-    u32,
-    [u32; 2],
-);
 
 /// A cached glyph: its atlas region plus the font metrics needed to position
 /// the quad. Empty glyphs (zero-size whitespace) carry no allocation.
@@ -94,9 +78,9 @@ pub struct GlyphAtlas {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pages: Vec<Option<GlyphAtlasPage>>,
-    cache: Lru<GlyphKey, GlyphSlot>,
-    frame_pins: HashSet<GlyphKey>,
-    eviction_candidates: Option<Vec<GlyphKey>>,
+    cache: Lru<GlyphCacheKey, GlyphSlot>,
+    frame_pins: HashSet<GlyphCacheKey>,
+    eviction_candidates: Option<Vec<GlyphCacheKey>>,
     font_generation: u64,
     drcs_glyphs: Option<font41::DrcsGlyphMap>,
     device_texture_limit: u32,
@@ -214,7 +198,7 @@ impl GlyphAtlas {
             let outdated: Vec<_> = self
                 .cache
                 .keys()
-                .filter(|key| key.0 == font41::DRCS_FONT_INDEX)
+                .filter(|key| key.is_drcs())
                 .copied()
                 .collect();
             for key in outdated {
@@ -288,62 +272,14 @@ impl GlyphAtlas {
     /// `None` if the glyph is too large or the frame's pinned working set has
     /// exhausted the entry or texture capacity. Existing frame slots stay
     /// valid.
-    ///
-    /// Set `synthetic_bold` to thicken the raster when the caller needs bold
-    /// text and shaping could not select a bold face.
     pub fn ensure_cached(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         font_system: &FontSystem,
-        font_index: usize,
-        glyph_id: u16,
-        cells_wide: u8,
-        synthetic_bold: bool,
-        drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
-        foreground: [u8; 3],
-        x_scale: f32,
+        request: GlyphRasterRequest<'_>,
     ) -> Option<GlyphSlot> {
-        self.ensure_cached_with_scale(
-            device,
-            queue,
-            font_system,
-            font_index,
-            glyph_id,
-            cells_wide,
-            synthetic_bold,
-            drcs,
-            foreground,
-            x_scale,
-            [1.0, 1.0],
-        )
-    }
-
-    pub fn ensure_cached_with_scale(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        font_system: &FontSystem,
-        font_index: usize,
-        glyph_id: u16,
-        cells_wide: u8,
-        synthetic_bold: bool,
-        drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
-        foreground: [u8; 3],
-        x_scale: f32,
-        raster_scale: [f32; 2],
-    ) -> Option<GlyphSlot> {
-        let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
-        let key = (
-            font_index,
-            glyph_id,
-            cells_wide,
-            synthetic_bold,
-            drcs.as_ref().map(|(g, _)| *g),
-            font_system.colr_foreground(font_index, foreground),
-            x_scale.to_bits(),
-            raster_scale.map(f32::to_bits),
-        );
+        let key = request.cache_key(font_system);
 
         if let Some(slot) = self.cache.get(&key).copied() {
             self.frame_pins.insert(key);
@@ -355,20 +291,7 @@ impl GlyphAtlas {
             return None;
         }
 
-        let context = drcs.as_ref().map(|(geometry, glyphs)| font41::DrcsContext {
-            geometry: *geometry,
-            glyphs,
-        });
-        let glyph = font_system.rasterize_styled_glyph_with_scale(
-            font_index,
-            glyph_id,
-            cells_wide as u32,
-            context,
-            foreground,
-            synthetic_bold,
-            x_scale,
-            raster_scale,
-        );
+        let glyph = request.rasterize(font_system);
 
         let dimensions = if glyph.width == 0 || glyph.height == 0 {
             None
@@ -377,8 +300,8 @@ impl GlyphAtlas {
                 GlyphDimensions::new(glyph.width, glyph.height, self.device_texture_limit)
             else {
                 warn!(
-                    "glyph {glyph_id} too large for atlas page ({}x{})",
-                    glyph.width, glyph.height
+                    "glyph {} too large for atlas page ({}x{})",
+                    request.glyph_id, glyph.width, glyph.height
                 );
                 return None;
             };
@@ -411,8 +334,10 @@ impl GlyphAtlas {
             );
             slot.page_index = tile.page_index;
             slot.alloc = Some(tile.alloc);
-            if font_index != font41::DRCS_FONT_INDEX
-                || context.is_some_and(|context| font41::drcs_fills_cell(context, glyph_id))
+            if !key.is_drcs()
+                || request
+                    .drcs_context()
+                    .is_some_and(|context| font41::drcs_fills_cell(context, request.glyph_id))
             {
                 slot.ink_rows = glyph.ink_rows();
             }
@@ -711,13 +636,11 @@ mod tests {
             device,
             queue,
             fonts,
-            glyph.font_index,
-            glyph.glyph_id,
-            1,
-            false,
-            Some((geometry, glyphs.clone())),
-            [0; 3],
-            glyph.x_scale,
+            GlyphRasterRequest {
+                cells_wide: 1,
+                drcs: Some(font41::DrcsContext { geometry, glyphs }),
+                ..GlyphRasterRequest::unscaled(glyph, [0; 3])
+            },
         )
     }
 
@@ -760,13 +683,7 @@ mod tests {
                 &device,
                 &queue,
                 &fonts,
-                glyph.font_index,
-                glyph.glyph_id,
-                glyph.cells_wide,
-                false,
-                None,
-                [0; 3],
-                glyph.x_scale,
+                GlyphRasterRequest::unscaled(glyph, [0; 3]),
             )
         };
         atlas.begin_frame(fonts.font_generation(), &glyphs);
@@ -829,19 +746,7 @@ mod tests {
             )
             .remove(0);
             atlas
-                .ensure_cached_with_scale(
-                    &device,
-                    &queue,
-                    &fonts,
-                    glyph.font_index,
-                    glyph.glyph_id,
-                    glyph.cells_wide,
-                    glyph.synth_bold,
-                    None,
-                    [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
-                    glyph.x_scale,
-                    glyph.raster_scale(),
-                )
+                .ensure_cached(&device, &queue, &fonts, glyph.raster_request(None))
                 .unwrap()
         });
         let location = |slot: GlyphSlot| (slot.page_index, slot.x(), slot.y());
@@ -871,13 +776,11 @@ mod tests {
                     &device,
                     &queue,
                     &fonts,
-                    glyph.font_index,
-                    glyph.glyph_id,
-                    1,
-                    bold,
-                    None,
-                    [0; 3],
-                    glyph.x_scale,
+                    GlyphRasterRequest {
+                        cells_wide: 1,
+                        synthetic_bold: bold,
+                        ..GlyphRasterRequest::unscaled(&glyph, [0; 3])
+                    },
                 )
                 .unwrap()
         };

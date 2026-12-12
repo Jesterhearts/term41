@@ -726,6 +726,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             assert_eq!(

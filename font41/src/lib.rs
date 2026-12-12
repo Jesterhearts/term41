@@ -23,6 +23,7 @@ mod color_tables;
 mod colr;
 mod drcs;
 mod families;
+mod glyph_request;
 mod legacy;
 pub fn is_cell_graphic(font_index: usize) -> bool {
     font_index == legacy::FONT_INDEX
@@ -81,6 +82,8 @@ pub use self::drcs::GlyphDef as DrcsGlyphDef;
 pub use self::drcs::GlyphMap as DrcsGlyphMap;
 pub use self::drcs::encode_char as encode_drcs_char;
 pub use self::drcs::fills_cell as drcs_fills_cell;
+pub use self::glyph_request::GlyphCacheKey;
+pub use self::glyph_request::GlyphRasterRequest;
 
 /// A shaped glyph with its position info, ready for rendering.
 pub struct ShapedGlyph {

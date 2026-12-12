@@ -662,6 +662,7 @@ mod tests {
             gutter_px: 12.0,
             tab_bar_h: 24.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         let size = (64.0, 300.0);
@@ -743,6 +744,7 @@ mod tests {
             gutter_px: 12.0,
             tab_bar_h: 24.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let text = "\u{754c}z";
         let draw = |cursor| {
@@ -782,6 +784,7 @@ mod tests {
             gutter_px: 12.0,
             tab_bar_h: 24.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let right = terminal_right(snap, &layout);
         let text = "界\u{301}";
@@ -821,6 +824,7 @@ mod tests {
             gutter_px: 12.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let text = "界界e\u{301}";
         let mut state = crate::PreeditState {
@@ -865,6 +869,7 @@ mod tests {
             gutter_px: 12.0,
             tab_bar_h: 24.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         let path = format!("/{}.rec", "\u{754c}\u{1f600}".repeat(30));

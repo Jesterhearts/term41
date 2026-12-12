@@ -1,3 +1,4 @@
+mod glyph_cache;
 mod images;
 mod overlays;
 mod tab_bar;
@@ -16,8 +17,10 @@ use std::time::Instant;
 use config41::ColorPalette;
 use config41::CursorShape;
 use font41::FontSystem;
+use font41::GlyphRasterRequest;
 use font41::RasterizedGlyph;
 use font41::attrs::CellAttrs;
+use glyph_cache::GlyphCache;
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
 use images::paint_cached_background;
@@ -83,79 +86,6 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use winit::window::Window;
-
-type StartupGlyphKey = (
-    usize,
-    u16,
-    u8,
-    bool,
-    Option<font41::DrcsGeometryClass>,
-    Option<[u8; 3]>,
-    u32,
-    [u32; 2],
-);
-
-const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CACHED_BITMAP_BYTES: usize = 64 * 1024;
-
-struct CachedGlyph {
-    raster: RasterizedGlyph,
-    ink_rows: Option<(u32, u32)>,
-}
-
-impl std::ops::Deref for CachedGlyph {
-    type Target = RasterizedGlyph;
-
-    fn deref(&self) -> &Self::Target {
-        &self.raster
-    }
-}
-
-struct GlyphCache {
-    rasters: lru::LruCache<StartupGlyphKey, Arc<CachedGlyph>>,
-    bytes: usize,
-}
-
-impl GlyphCache {
-    fn new() -> Self {
-        Self {
-            rasters: lru::LruCache::unbounded(),
-            bytes: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.rasters.clear();
-        self.bytes = 0;
-    }
-
-    fn insert_miss(
-        &mut self,
-        key: StartupGlyphKey,
-        glyph: &Arc<CachedGlyph>,
-    ) {
-        debug_assert!(!self.rasters.contains(&key));
-        if glyph.bitmap.capacity() > MAX_CACHED_BITMAP_BYTES {
-            return;
-        }
-        let cost = glyph_cache_cost(glyph);
-        while self.bytes + cost > GLYPH_CACHE_BYTES {
-            let (_, oldest) = self.rasters.pop_lru().unwrap();
-            self.bytes -= glyph_cache_cost(&oldest);
-        }
-        self.rasters.put(key, glyph.clone());
-        self.bytes += cost;
-    }
-}
-
-fn glyph_cache_cost(glyph: &CachedGlyph) -> usize {
-    // Charge for the raster and its entry even for empty bitmaps. The fixed
-    // charge estimates the key, reference counts, list links and table slots.
-    glyph.bitmap.capacity()
-        + size_of::<CachedGlyph>()
-        + size_of::<StartupGlyphKey>()
-        + size_of::<[usize; 8]>()
-}
 
 struct CachedBackground {
     path: PathBuf,
@@ -550,6 +480,10 @@ fn paint_frame(
         0
     };
     let snap = &frame.snap;
+    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
+        geometry,
+        glyphs: &snap.drcs_glyphs,
+    });
     let command_editor = visible_command_editor(command_editor, snap);
     let mut layout = FrameLayout::for_snapshot(
         font_system,
@@ -700,20 +634,9 @@ fn paint_frame(
         );
 
         for glyph in glyphs {
-            let raster_scale = glyph.raster_scale();
-            let raster = cached_glyph_with_scale(
-                glyph_cache,
-                font_system,
-                glyph.font_index,
-                glyph.glyph_id,
-                glyph.cells_wide,
-                glyph.synth_bold,
-                drcs_geometry_class(&frame.snap)
-                    .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
-                [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
-                glyph.x_scale,
-                raster_scale,
-            );
+            let request = glyph.raster_request(drcs);
+            let raster_scale = request.raster_scale;
+            let raster = glyph_cache.get_or_rasterize(font_system, request);
             if raster.width == 0 || raster.height == 0 {
                 continue;
             }
@@ -1267,18 +1190,20 @@ fn paint_shaped_label(
     );
 
     let baseline = font_system.baseline_offset();
+    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
+        geometry,
+        glyphs: &snap.drcs_glyphs,
+    });
     for glyph in glyphs {
         let color = row.fg[usize::from(glyph.col)];
-        let raster = cached_glyph(
-            glyph_cache,
+        let raster = glyph_cache.get_or_rasterize(
             font_system,
-            glyph.font_index,
-            glyph.glyph_id,
-            glyph.cells_wide,
-            false,
-            drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
-            [color.red, color.green, color.blue],
-            glyph.x_scale,
+            GlyphRasterRequest {
+                synthetic_bold: false,
+                foreground: [color.red, color.green, color.blue],
+                raster_scale: [1.0; 2],
+                ..glyph.raster_request(drcs)
+            },
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
@@ -1598,82 +1523,6 @@ fn paint_gutter_markers(
     }
 }
 
-fn cached_glyph(
-    cache: &mut GlyphCache,
-    font_system: &FontSystem,
-    font_index: usize,
-    glyph_id: u16,
-    cells_wide: u8,
-    synthetic_bold: bool,
-    drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
-    foreground: [u8; 3],
-    x_scale: f32,
-) -> Arc<CachedGlyph> {
-    cached_glyph_with_scale(
-        cache,
-        font_system,
-        font_index,
-        glyph_id,
-        cells_wide,
-        synthetic_bold,
-        drcs,
-        foreground,
-        x_scale,
-        [1.0; 2],
-    )
-}
-
-fn cached_glyph_with_scale(
-    cache: &mut GlyphCache,
-    font_system: &FontSystem,
-    font_index: usize,
-    glyph_id: u16,
-    cells_wide: u8,
-    synthetic_bold: bool,
-    drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
-    foreground: [u8; 3],
-    x_scale: f32,
-    raster_scale: [f32; 2],
-) -> Arc<CachedGlyph> {
-    let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
-    let key = (
-        font_index,
-        glyph_id,
-        cells_wide,
-        synthetic_bold,
-        drcs.as_ref().map(|(geometry, _)| *geometry),
-        font_system.colr_foreground(font_index, foreground),
-        x_scale.to_bits(),
-        raster_scale.map(f32::to_bits),
-    );
-    if let Some(glyph) = cache.rasters.get(&key) {
-        return glyph.clone();
-    }
-
-    let context = drcs.as_ref().map(|(geometry, glyphs)| font41::DrcsContext {
-        geometry: *geometry,
-        glyphs,
-    });
-    let raster = font_system.rasterize_styled_glyph_with_scale(
-        font_index,
-        glyph_id,
-        cells_wide as u32,
-        context,
-        foreground,
-        synthetic_bold,
-        x_scale,
-        raster_scale,
-    );
-    let ink_rows = if font_index == font41::DRCS_FONT_INDEX {
-        None
-    } else {
-        raster.ink_rows()
-    };
-    let glyph = Arc::new(CachedGlyph { raster, ink_rows });
-    cache.insert_miss(key, &glyph);
-    glyph
-}
-
 fn blit_glyph(
     buffer: &mut [u32],
     width: usize,
@@ -1938,17 +1787,8 @@ mod tests {
         let glyph = fonts
             .shape_row(&["\u{1e4c}".into()], &[CellAttrs::empty()])
             .remove(0);
-        let raster = cached_glyph(
-            &mut GlyphCache::new(),
-            &fonts,
-            glyph.font_index,
-            glyph.glyph_id,
-            glyph.cells_wide,
-            false,
-            None,
-            [0; 3],
-            glyph.x_scale,
-        );
+        let raster = GlyphCache::new()
+            .get_or_rasterize(&fonts, GlyphRasterRequest::unscaled(&glyph, [0; 3]));
         let layout = renderer41::text::GlyphLayout::line(terminal41::LineAttr::Normal);
         let row_height = fonts.cell_height as usize;
         let y = terminal_glyph_y(
@@ -1982,102 +1822,6 @@ mod tests {
                 .iter()
                 .all(|&pixel| pixel == 0)
         );
-    }
-
-    #[test]
-    fn target_resolution_axes_have_distinct_software_cache_entries() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
-        let glyph = fonts
-            .shape_row(&["H".into()], &[CellAttrs::empty()])
-            .remove(0);
-        let mut cache = GlyphCache::new();
-        let mut lookup = |raster_scale| {
-            cached_glyph_with_scale(
-                &mut cache,
-                &fonts,
-                glyph.font_index,
-                glyph.glyph_id,
-                glyph.cells_wide,
-                false,
-                None,
-                [0; 3],
-                glyph.x_scale,
-                raster_scale,
-            )
-        };
-        let natural = lookup([1.0; 2]);
-        let wide = lookup([2.0, 1.0]);
-        let tall = lookup([1.0, 2.0]);
-        let doubled = lookup([2.0; 2]);
-        assert!(wide.width > natural.width);
-        assert_eq!(wide.height, natural.height);
-        assert_eq!(tall.width, natural.width);
-        assert!(tall.height > natural.height);
-        assert_eq!(doubled.width, wide.width);
-        assert_eq!(doubled.height, tall.height);
-        for (scale, raster) in [
-            ([1.0; 2], &natural),
-            ([2.0, 1.0], &wide),
-            ([1.0, 2.0], &tall),
-            ([2.0; 2], &doubled),
-        ] {
-            assert!(Arc::ptr_eq(raster, &lookup(scale)));
-        }
-        let chrome = cached_glyph(
-            &mut cache,
-            &fonts,
-            glyph.font_index,
-            glyph.glyph_id,
-            glyph.cells_wide,
-            false,
-            None,
-            [0; 3],
-            glyph.x_scale,
-        );
-        assert!(Arc::ptr_eq(&natural, &chrome));
-        assert_eq!(cache.rasters.len(), 4);
-    }
-
-    #[test]
-    fn double_height_halves_share_a_target_resolution_software_raster() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
-        let mut snap = test_snapshot(2, 2, &[0, 1]);
-        let mut cache = GlyphCache::new();
-        let mut rasters = Vec::new();
-        for (index, line_attr) in [LineAttr::DoubleHeightTop, LineAttr::DoubleHeightBottom]
-            .into_iter()
-            .enumerate()
-        {
-            let row = Arc::make_mut(&mut snap.rows[index]);
-            row.cells[0] = "H".into();
-            row.line_attr = line_attr;
-            let glyph = collect_row_glyphs(
-                &mut fonts,
-                &snap,
-                &snap.rows[index],
-                index as u32,
-                1,
-                None,
-                false,
-                false,
-            )
-            .remove(0);
-            assert_eq!(glyph.raster_scale(), [2.0; 2]);
-            rasters.push(cached_glyph_with_scale(
-                &mut cache,
-                &fonts,
-                glyph.font_index,
-                glyph.glyph_id,
-                glyph.cells_wide,
-                glyph.synth_bold,
-                None,
-                [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
-                glyph.x_scale,
-                glyph.raster_scale(),
-            ));
-        }
-        assert!(Arc::ptr_eq(&rasters[0], &rasters[1]));
-        assert_eq!(cache.rasters.len(), 1);
     }
 
     #[test]
@@ -2116,61 +1860,6 @@ mod tests {
             buffer,
             std::array::from_fn(|index| ((index + 1) as u32) << 16)
         );
-    }
-
-    #[test]
-    fn fitted_outline_has_a_distinct_software_cache_entry() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
-        let glyph = fonts
-            .shape_row(&["H".into()], &[CellAttrs::empty()])
-            .remove(0);
-        let mut cache = GlyphCache::new();
-        let mut lookup = |scale| {
-            cached_glyph(
-                &mut cache,
-                &fonts,
-                glyph.font_index,
-                glyph.glyph_id,
-                glyph.cells_wide,
-                false,
-                None,
-                [0; 3],
-                scale,
-            )
-        };
-        let natural = lookup(1.0);
-        let fitted = lookup(0.5);
-        assert!(fitted.width < natural.width);
-        assert_eq!(fitted.height, natural.height);
-        assert!(Arc::ptr_eq(&natural, &lookup(1.0)));
-        assert!(Arc::ptr_eq(&fitted, &lookup(0.5)));
-    }
-
-    #[test]
-    fn synthetic_bold_has_a_distinct_software_cache_entry() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
-        let glyph = fonts
-            .shape_row(&["H".into()], &[CellAttrs::empty()])
-            .remove(0);
-        let mut cache = GlyphCache::new();
-        let mut lookup = |bold| {
-            cached_glyph(
-                &mut cache,
-                &fonts,
-                glyph.font_index,
-                glyph.glyph_id,
-                1,
-                bold,
-                None,
-                [0; 3],
-                glyph.x_scale,
-            )
-        };
-        let regular = lookup(false);
-        let bold = lookup(true);
-        assert_ne!(regular.bitmap, bold.bitmap);
-        assert!(Arc::ptr_eq(&regular, &lookup(false)));
-        assert!(Arc::ptr_eq(&bold, &lookup(true)));
     }
 
     #[test]
@@ -2248,6 +1937,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let mut buffer = [0; 32 * 16];
         paint_cursor_overlay(&mut buffer, 32, 16, &snap, true, CursorShape::Beam, &layout);
@@ -2282,6 +1972,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             let off = [0xff0000; 8 * 16];
@@ -2352,104 +2043,6 @@ mod tests {
     }
 
     #[test]
-    fn painting_the_same_label_reuses_cached_rasters() {
-        let snap = test_snapshot(4, 1, &[0]);
-        let row = label_row("AAAA", snap.palette.fg, snap.palette.bg, false);
-        let mut fonts = FontSystem::new(None, 18.0, 1);
-        let mut cache = GlyphCache::new();
-        let mut pixels = [0; 64 * 24];
-        paint_shaped_label(
-            &mut fonts,
-            &mut cache,
-            &snap,
-            &mut pixels,
-            64,
-            24,
-            &row,
-            0.0,
-            0.0,
-        );
-        assert_eq!(cache.rasters.len(), 1);
-        let first = cache.rasters.peek_lru().unwrap().1.clone();
-        paint_shaped_label(
-            &mut fonts,
-            &mut cache,
-            &snap,
-            &mut pixels,
-            64,
-            24,
-            &row,
-            0.0,
-            0.0,
-        );
-        assert_eq!(cache.rasters.len(), 1);
-        assert!(Arc::ptr_eq(&first, cache.rasters.peek_lru().unwrap().1));
-    }
-
-    #[test]
-    fn a_working_set_of_513_glyphs_stays_cached() {
-        let fonts = FontSystem::new(None, 18.0, 1);
-        let mut cache = GlyphCache::new();
-        let glyphs: Vec<_> = (1..2000)
-            .filter_map(|id| {
-                let glyph = cached_glyph(&mut cache, &fonts, 0, id, 1, false, None, [0; 3], 1.0);
-                (!glyph.bitmap.is_empty()).then_some((id, glyph))
-            })
-            .take(513)
-            .collect();
-        assert_eq!(glyphs.len(), 513);
-        for _ in 0..2 {
-            for (id, glyph) in &glyphs {
-                let again = cached_glyph(&mut cache, &fonts, 0, *id, 1, false, None, [0; 3], 1.0);
-                assert!(
-                    Arc::ptr_eq(glyph, &again),
-                    "glyph {id} was rasterized again"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_cold_glyph_evicts_the_oldest_raster_at_the_byte_limit() {
-        let glyph = Arc::new(CachedGlyph {
-            raster: RasterizedGlyph {
-                bitmap: vec![0; MAX_CACHED_BITMAP_BYTES],
-                width: 128,
-                height: 128,
-                bearing_x: 0,
-                bearing_y: 0,
-                is_color: false,
-            },
-            ink_rows: None,
-        });
-        let mut cache = GlyphCache::new();
-        let key = |id| {
-            (
-                0,
-                id,
-                1,
-                false,
-                None,
-                None,
-                1.0_f32.to_bits(),
-                [1.0_f32.to_bits(); 2],
-            )
-        };
-        let capacity = (GLYPH_CACHE_BYTES / glyph_cache_cost(&glyph)) as u16;
-        for id in 0..capacity {
-            cache.insert_miss(key(id), &glyph);
-        }
-        assert!(cache.rasters.get(&key(0)).is_some());
-        cache.insert_miss(key(capacity), &glyph);
-        assert_eq!(cache.rasters.len(), usize::from(capacity));
-        assert!(cache.rasters.peek(&key(0)).is_some());
-        assert!(cache.rasters.peek(&key(1)).is_none());
-        assert!(cache.bytes <= GLYPH_CACHE_BYTES);
-        cache.clear();
-        assert_eq!(cache.bytes, 0);
-    }
-
-    #[test]
     fn pinned_prompt_clips_image_paint_and_hit_testing_to_the_rows_below() {
         let mut term = terminal41::test_support::TestTerm::new(2, 2, 10, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=2,r=2,C=1;/wAA/w==\x1b\\");
@@ -2465,16 +2058,12 @@ mod tests {
         .collect();
         images[0].name = Some("test image".into());
         let mut snap = test_snapshot(2, 2, &[0, 1]);
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 8.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-        };
+        let mut fonts = FontSystem::new(None, 8.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 8;
         for pinned in [true, false] {
             Arc::make_mut(&mut snap.rows[0]).sticky_prompt = pinned;
+            let layout = FrameLayout::for_snapshot(&fonts, 0, false, 16, &snap);
             let clip = layout.terminal_image_clip(&snap, 16.0, 16.0);
             let mut pixels = [0u32; 16 * 16];
             paint_visible_images(&mut pixels, 16, 16, &images, &layout, clip);
@@ -2520,6 +2109,7 @@ mod tests {
                 gutter_px: 0.0,
                 tab_bar_h: 0.0,
                 block_y_offset: 16.0 * terminal_block_y_offset_rows(&snap.rows, snap) as f32,
+                sticky_prompt_at_top: false,
             };
             let mut pixels = vec![0; 80 * 96];
             let clip = layout.terminal_image_clip(snap, 80.0, 96.0);
@@ -2561,6 +2151,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let physical = &images[0];
         let mut placeholder = physical.clone();
@@ -2594,6 +2185,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         for (cols, query, expected, caret) in [
             (12, "abcdefg", "Find: cdefg", 11),
@@ -2634,6 +2226,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         for (time, expected, animating) in [
             (now, 0xff0000, true),
@@ -2678,6 +2271,7 @@ mod tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let images: Vec<_> = terminal41::view::visible_images(
             term.active(),

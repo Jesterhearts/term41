@@ -26,13 +26,11 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             &renderer.device,
             &renderer.queue,
             font_system,
-            sg.font_index,
-            sg.glyph_id,
-            sg.cells_wide,
-            attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(sg.font_index),
-            None,
-            [red, green, blue],
-            sg.x_scale,
+            font41::GlyphRasterRequest {
+                synthetic_bold: attrs.contains(CellAttrs::BOLD)
+                    && !font_system.font_is_bold(sg.font_index),
+                ..font41::GlyphRasterRequest::unscaled(sg, [red, green, blue])
+            },
         ) {
             Some(e) => e,
             None => continue,

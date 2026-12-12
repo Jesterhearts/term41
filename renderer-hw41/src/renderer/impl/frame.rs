@@ -787,20 +787,18 @@ pub(super) fn append_row_glyphs(
         blink_off,
         rapid_blink_off,
     );
+    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
+        geometry,
+        glyphs: &snap.drcs_glyphs,
+    });
     for glyph in glyphs {
-        let raster_scale = glyph.raster_scale();
-        let slot = match renderer.glyph_atlas.ensure_cached_with_scale(
+        let request = glyph.raster_request(drcs);
+        let raster_scale = request.raster_scale;
+        let slot = match renderer.glyph_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
             font_system,
-            glyph.font_index,
-            glyph.glyph_id,
-            glyph.cells_wide,
-            glyph.synth_bold,
-            drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
-            [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
-            glyph.x_scale,
-            raster_scale,
+            request,
         ) {
             Some(e) => e,
             None => {

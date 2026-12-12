@@ -116,13 +116,7 @@ fn render_label_cells(
             device,
             queue,
             font_system,
-            sg.font_index,
-            sg.glyph_id,
-            sg.cells_wide,
-            false,
-            None,
-            [red, green, blue],
-            sg.x_scale,
+            font41::GlyphRasterRequest::unscaled(sg, [red, green, blue]),
         ) {
             Some(e) => e,
             None => continue,
@@ -178,6 +172,7 @@ fn gpu_toast_shapes_the_truncated_wide_path() {
         gutter_px: 0.0,
         tab_bar_h: 24.0,
         block_y_offset: 0.0,
+        sticky_prompt_at_top: false,
     };
     let style = CardStyle::new(&ColorPalette::default(), layout.cell_h);
     let mut shape = |text| {

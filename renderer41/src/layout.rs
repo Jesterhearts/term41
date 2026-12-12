@@ -66,6 +66,8 @@ pub struct FrameLayout {
     pub gutter_px: f32,
     pub tab_bar_h: f32,
     pub block_y_offset: f32,
+    /// Whether this frame's snapshot reserves row zero for a sticky prompt.
+    pub sticky_prompt_at_top: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -154,7 +156,7 @@ impl FrameLayout {
         height: f32,
     ) -> ClipRect {
         let rows = snap.viewport_rows;
-        let top = if sticky_prompt_row_at_top(0, snap) {
+        let top = if self.sticky_prompt_at_top {
             self.tab_bar_h + self.cell_h
         } else {
             self.tab_bar_h
@@ -289,6 +291,7 @@ impl FrameLayout {
         let mut layout = Self::new(fonts, gutter, tab_bar_visible, window_height);
         layout.cell_h =
             Self::snapshot_row_pitch(fonts.cell_height, tab_bar_visible, window_height, snap);
+        layout.sticky_prompt_at_top = has_sticky_prompt_at_top(snap);
         layout
     }
 
@@ -310,6 +313,7 @@ impl FrameLayout {
             gutter_px: gutter as f32,
             tab_bar_h: tab_bar as f32,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         }
     }
 }
@@ -371,7 +375,7 @@ pub fn snapshot_row_y(
     snap: &TermSnapshot,
     layout: &FrameLayout,
 ) -> f32 {
-    let terminal_offset = if snapshot_row_is_fixed(row, snap) {
+    let terminal_offset = if row_is_fixed(row, snap.status_line_row, layout.sticky_prompt_at_top) {
         0.0
     } else {
         layout.block_y_offset
@@ -386,29 +390,35 @@ pub fn snapshot_display_row(
     snap: &TermSnapshot,
     block_offset: u32,
 ) -> u32 {
-    if snapshot_row_is_fixed(row, snap) {
+    let sticky_prompt = row == 0 && has_sticky_prompt_at_top(snap);
+    display_row(row, snap.status_line_row, sticky_prompt, block_offset)
+}
+
+fn display_row(
+    row: u32,
+    status_line_row: Option<u32>,
+    sticky_prompt_at_top: bool,
+    block_offset: u32,
+) -> u32 {
+    if row_is_fixed(row, status_line_row, sticky_prompt_at_top) {
         row
     } else {
         row.saturating_add(block_offset)
     }
 }
 
-fn snapshot_row_is_fixed(
+fn row_is_fixed(
     row: u32,
-    snap: &TermSnapshot,
+    status_line_row: Option<u32>,
+    sticky_prompt_at_top: bool,
 ) -> bool {
-    snap.status_line_row == Some(row) || sticky_prompt_row_at_top(row, snap)
+    status_line_row == Some(row) || row == 0 && sticky_prompt_at_top
 }
 
-fn sticky_prompt_row_at_top(
-    row: u32,
-    snap: &TermSnapshot,
-) -> bool {
-    row == 0
-        && snap
-            .rows
-            .iter()
-            .any(|snap_row| snap_row.screen_row == 0 && snap_row.sticky_prompt)
+fn has_sticky_prompt_at_top(snap: &TermSnapshot) -> bool {
+    snap.rows
+        .iter()
+        .any(|row| row.screen_row == 0 && row.sticky_prompt)
 }
 
 pub fn row_hidden_by_sticky_prompt(
@@ -419,7 +429,7 @@ pub fn row_hidden_by_sticky_prompt(
     if snap_row.sticky_prompt || snap.status_line_row == Some(snap_row.screen_row) {
         return false;
     }
-    if !sticky_prompt_row_at_top(0, snap) {
+    if !layout.sticky_prompt_at_top {
         return false;
     }
 
@@ -478,7 +488,12 @@ pub fn command_completion_layout(
     Some(CommandCompletionLayout {
         x,
         y,
-        cursor_row: snapshot_display_row(cursor_row, snap, block_offset_rows),
+        cursor_row: display_row(
+            cursor_row,
+            snap.status_line_row,
+            layout.sticky_prompt_at_top,
+            block_offset_rows,
+        ),
         cols: snap
             .viewport_cols
             .saturating_sub(((x - layout.gutter_px) / layout.cell_w).round() as u32)
@@ -601,6 +616,7 @@ mod image_tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         }
     }
 
@@ -1007,5 +1023,166 @@ mod image_tests {
             layout(12.0, 10.0).image_rect(&zoomed),
             (5.0, -9.0, 30.0, 30.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use std::sync::Arc;
+
+    use terminal41::test_support::TestTerm;
+
+    use super::*;
+
+    fn snapshot(
+        cols: u32,
+        rows: u32,
+    ) -> TermSnapshot {
+        let mut term = TestTerm::new(cols, rows, 0, 20, 10);
+        for _ in 1..rows {
+            term.process(b"x\r\n");
+        }
+        term.process(b"x");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        output.output_buffer().as_ref().clone()
+    }
+
+    fn prompt_layout(
+        snap: &TermSnapshot,
+        block_y_offset: f32,
+    ) -> FrameLayout {
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 10;
+        fonts.cell_height = 20;
+        let mut layout = FrameLayout::for_snapshot(&fonts, 0, true, 510, snap);
+        layout.block_y_offset = block_y_offset;
+        layout
+    }
+
+    #[test]
+    fn terminal_blocks_bottom_align_when_shorter_than_viewport() {
+        let mut snap = snapshot(4, 5);
+        snap.rows.truncate(2);
+        assert_eq!(terminal_block_y_offset_rows(&snap.rows, &snap), 3);
+    }
+
+    #[test]
+    fn full_height_terminal_blocks_do_not_bottom_align_to_content() {
+        let snap = snapshot(4, 5);
+        assert_eq!(terminal_block_y_offset_rows(&snap.rows, &snap), 0);
+    }
+
+    #[test]
+    fn terminal_row_y_includes_block_offset_for_chrome_alignment() {
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            baseline: 14.0,
+            gutter_px: 0.0,
+            tab_bar_h: 20.0,
+            block_y_offset: 60.0,
+            sticky_prompt_at_top: false,
+        };
+
+        assert_eq!(terminal_row_y(5, &layout), 180.0);
+    }
+
+    #[test]
+    fn command_completion_starts_at_shell_cursor_without_reserved_rows() {
+        let mut snap = snapshot(80, 24);
+        snap.cursor = Some((23, 7));
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            baseline: 14.0,
+            gutter_px: 8.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+
+        let completion = command_completion_layout(&snap, &layout).expect("layout");
+        assert_eq!(completion.x, 78.0);
+        assert_eq!(completion.y, 460.0);
+        assert_eq!(completion.cols, 73);
+    }
+
+    #[test]
+    fn status_row_y_ignores_block_offset() {
+        let mut snap = snapshot(80, 24);
+        snap.status_line_row = Some(24);
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            baseline: 14.0,
+            gutter_px: 0.0,
+            tab_bar_h: 20.0,
+            block_y_offset: 60.0,
+            sticky_prompt_at_top: false,
+        };
+
+        assert_eq!(snapshot_row_y(23, &snap, &layout), 540.0);
+        assert_eq!(snapshot_row_y(24, &snap, &layout), 500.0);
+    }
+
+    #[test]
+    fn sticky_prompt_row_ignores_block_offset() {
+        let mut snap = snapshot(80, 24);
+        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
+        Arc::make_mut(&mut snap.rows[0]).sticky_prompt = true;
+        let layout = prompt_layout(&snap, 60.0);
+
+        assert_eq!(snapshot_row_y(0, &snap, &layout), layout.tab_bar_h);
+        assert_eq!(snapshot_row_y(1, &snap, &layout), layout.tab_bar_h + 80.0);
+    }
+
+    #[test]
+    fn natural_prompt_row_uses_block_offset() {
+        let mut snap = snapshot(80, 24);
+        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
+        let layout = prompt_layout(&snap, 60.0);
+
+        assert_eq!(snapshot_row_y(0, &snap, &layout), layout.tab_bar_h + 60.0);
+    }
+
+    #[test]
+    fn sticky_prompt_only_hides_a_row_that_overlaps_it() {
+        let mut snap = snapshot(80, 24);
+        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
+        Arc::make_mut(&mut snap.rows[0]).sticky_prompt = true;
+        let layout = prompt_layout(&snap, 0.0);
+
+        let mut covered_row = snap.rows[0].as_ref().clone();
+        covered_row.sticky_prompt = false;
+        assert!(row_hidden_by_sticky_prompt(&covered_row, &snap, &layout));
+        assert!(!row_hidden_by_sticky_prompt(&snap.rows[0], &snap, &layout));
+        assert!(!row_hidden_by_sticky_prompt(&snap.rows[1], &snap, &layout));
+
+        snap.status_line_row = Some(0);
+        assert!(!row_hidden_by_sticky_prompt(&covered_row, &snap, &layout));
+    }
+
+    #[test]
+    fn command_editor_is_hidden_while_scrolled_back() {
+        let mut snap = snapshot(80, 24);
+        let view = commands41::CommandLineView {
+            text: String::new(),
+            cursor: 0,
+            cursor_style: commands41::CommandEditorCursorStyle::Beam,
+            spans: Vec::new(),
+            selection: None,
+            completion: None,
+            candidates: Vec::new(),
+            candidate_index: 0,
+        };
+
+        assert!(visible_command_editor(Some(&view), &snap).is_some());
+
+        snap.viewport_offset = 1;
+        assert!(visible_command_editor(Some(&view), &snap).is_none());
+
+        snap.viewport_offset = 0;
+        snap.command_editor_hidden = true;
+        assert!(visible_command_editor(Some(&view), &snap).is_none());
     }
 }

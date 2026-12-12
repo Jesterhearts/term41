@@ -382,6 +382,7 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
         gutter_px: 0.0,
         tab_bar_h: 24.0,
         block_y_offset: 0.0,
+        sticky_prompt_at_top: false,
     };
     let style = CardStyle::consent(layout.cell_h);
     let mut view = HistoryDeletionView::new(
@@ -426,6 +427,7 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
         gutter_px: 0.0,
         tab_bar_h: 24.0,
         block_y_offset: 0.0,
+        sticky_prompt_at_top: false,
     };
     let style = CardStyle::consent(layout.cell_h);
     let geometry = ConsentGeometry {

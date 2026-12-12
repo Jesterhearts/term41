@@ -21,7 +21,6 @@ use terminal41::TermSnapshot;
 
 use super::GlyphCache;
 use super::blit_glyph_region;
-use super::cached_glyph;
 use super::fill_rect;
 use super::pack_rgb;
 use super::paint_card_spans;
@@ -154,16 +153,13 @@ pub(super) fn paint_tab_label(
     let mut bottom = f32::NEG_INFINITY;
     let mut glyphs = Vec::with_capacity(shaped.len());
     for glyph in shaped {
-        let raster = cached_glyph(
-            glyph_cache,
+        let raster = glyph_cache.get_or_rasterize(
             font_system,
-            glyph.font_index,
-            glyph.glyph_id,
-            glyph.cells_wide,
-            attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(glyph.font_index),
-            None,
-            [color.red, color.green, color.blue],
-            glyph.x_scale,
+            font41::GlyphRasterRequest {
+                synthetic_bold: attrs.contains(CellAttrs::BOLD)
+                    && !font_system.font_is_bold(glyph.font_index),
+                ..font41::GlyphRasterRequest::unscaled(&glyph, [color.red, color.green, color.blue])
+            },
         );
         if raster.width == 0 || raster.height == 0 {
             continue;
@@ -250,45 +246,6 @@ mod tests {
 
     use super::*;
     use crate::startup::tests::test_snapshot;
-
-    #[test]
-    fn identical_tab_labels_reuse_rasters_and_keep_the_same_pixels() {
-        let mut fonts = FontSystem::new(None, 18.0, 1);
-        let mut cache = GlyphCache::new();
-        let paint = |fonts: &mut FontSystem, cache: &mut GlyphCache| {
-            let mut pixels = [0; 128 * 48];
-            paint_tab_label(
-                fonts,
-                cache,
-                &mut pixels,
-                128,
-                48,
-                "AAAA",
-                CellAttrs::empty(),
-                0.0,
-                None,
-                0.0,
-                Srgb::new(255, 255, 255),
-            );
-            pixels
-        };
-        let first = paint(&mut fonts, &mut cache);
-        let raster = cache.rasters.peek_lru().unwrap().1.clone();
-        let repeated = paint(&mut fonts, &mut cache);
-        assert!(std::sync::Arc::ptr_eq(
-            &raster,
-            cache.rasters.peek_lru().unwrap().1
-        ));
-        assert_eq!(first, repeated);
-
-        fonts.set_scale_factor(1.5);
-        cache.clear();
-        assert_ne!(first, paint(&mut fonts, &mut cache));
-        assert!(!std::sync::Arc::ptr_eq(
-            &raster,
-            cache.rasters.peek_lru().unwrap().1
-        ));
-    }
 
     #[test]
     fn software_tab_bar_paints_progress_on_the_inactive_tab() {

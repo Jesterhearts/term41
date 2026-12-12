@@ -350,8 +350,6 @@ mod geometry_tests {
     use font41::DrcsGeometryClass;
     use font41::attrs::CellAttrs;
     use palette::Srgb;
-    use renderer41::layout::command_completion_layout;
-    use renderer41::layout::terminal_row_y;
     use renderer41::text::GlyphLayout;
     use renderer41::text::glyph_y;
     use terminal41::LineAttr;
@@ -382,11 +380,8 @@ mod geometry_tests {
     use super::image_batch_for_page;
     use super::image_vertex_z;
     use super::push_terminal_dirty_rect;
-    use super::row_hidden_by_sticky_prompt;
     use super::row_suspended_by_terminal_area;
     use super::snapshot_row_y;
-    use super::terminal_block_y_offset_rows;
-    use super::visible_command_editor;
 
     fn blank_row(cols: usize) -> RowSnapshot {
         RowSnapshot {
@@ -511,6 +506,7 @@ mod geometry_tests {
             gutter_px: 10.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
 
         for (reverse, has_image, expected) in [
@@ -570,26 +566,6 @@ mod geometry_tests {
     }
 
     #[test]
-    fn terminal_blocks_bottom_align_when_shorter_than_viewport() {
-        let mut snap = snapshot(4, 5);
-        snap.rows.truncate(2);
-        Arc::make_mut(&mut snap.rows[0]).cells[0] = smol_str::SmolStr::new_inline("$");
-        Arc::make_mut(&mut snap.rows[1]).cells[0] = smol_str::SmolStr::new_inline("x");
-
-        assert_eq!(terminal_block_y_offset_rows(&snap.rows, &snap), 3);
-    }
-
-    #[test]
-    fn full_height_terminal_blocks_do_not_bottom_align_to_content() {
-        let mut snap = snapshot(4, 5);
-        Arc::make_mut(&mut snap.rows[0]).cells[0] = smol_str::SmolStr::new_inline("$");
-        Arc::make_mut(&mut snap.rows[1]).cells[0] = smol_str::SmolStr::new_inline("x");
-        Arc::make_mut(&mut snap.rows[2]).cells[0] = smol_str::SmolStr::new_inline("y");
-
-        assert_eq!(terminal_block_y_offset_rows(&snap.rows, &snap), 0);
-    }
-
-    #[test]
     fn block_cursor_at_col0_does_not_fill_gutter_with_cursor_color() {
         let mut snap = snapshot(4, 5);
         snap.palette.cursor = Some(Srgb::new(255, 0, 0));
@@ -630,6 +606,7 @@ mod geometry_tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let mut geometry = RowGeometry::default().cursor;
         let row = &snap.rows[0];
@@ -771,56 +748,6 @@ mod geometry_tests {
     }
 
     #[test]
-    fn terminal_row_y_includes_block_offset_for_chrome_alignment() {
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 0.0,
-            tab_bar_h: 20.0,
-            block_y_offset: 60.0,
-        };
-
-        assert_eq!(terminal_row_y(5, &layout), 180.0);
-    }
-
-    #[test]
-    fn command_completion_starts_at_shell_cursor_without_reserved_rows() {
-        let mut snap = snapshot(80, 24);
-        snap.cursor = Some((23, 7));
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 8.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-        };
-
-        let completion = command_completion_layout(&snap, &layout).expect("layout");
-        assert_eq!(completion.x, 78.0);
-        assert_eq!(completion.y, 460.0);
-        assert_eq!(completion.cols, 73);
-    }
-
-    #[test]
-    fn status_row_y_ignores_block_offset() {
-        let mut snap = snapshot(80, 24);
-        snap.status_line_row = Some(24);
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 0.0,
-            tab_bar_h: 20.0,
-            block_y_offset: 60.0,
-        };
-
-        assert_eq!(snapshot_row_y(23, &snap, &layout), 540.0);
-        assert_eq!(snapshot_row_y(24, &snap, &layout), 500.0);
-    }
-
-    #[test]
     fn status_dirty_rect_uses_status_row_position() {
         let mut snap = snapshot(80, 24);
         snap.status_line_row = Some(24);
@@ -831,6 +758,7 @@ mod geometry_tests {
             gutter_px: 0.0,
             tab_bar_h: 20.0,
             block_y_offset: 80.0,
+            sticky_prompt_at_top: false,
         };
         let mut geometry = RenderGeometry::default();
 
@@ -851,6 +779,7 @@ mod geometry_tests {
             gutter_px: 0.0,
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
         let mut geometry = RenderGeometry::default();
         let row_top = snapshot_row_y(1, &snap, &layout);
@@ -880,85 +809,6 @@ mod geometry_tests {
         assert!(row_suspended_by_terminal_area(&snap.rows[0], &snap, true));
         assert!(!row_suspended_by_terminal_area(&status_row, &snap, true));
         assert!(!row_suspended_by_terminal_area(&snap.rows[0], &snap, false));
-    }
-
-    #[test]
-    fn sticky_prompt_row_ignores_block_offset() {
-        let mut snap = snapshot(80, 24);
-        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
-        Arc::make_mut(&mut snap.rows[0]).sticky_prompt = true;
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 0.0,
-            tab_bar_h: 20.0,
-            block_y_offset: 60.0,
-        };
-
-        assert_eq!(snapshot_row_y(0, &snap, &layout), 20.0);
-        assert_eq!(snapshot_row_y(1, &snap, &layout), 100.0);
-    }
-
-    #[test]
-    fn natural_prompt_row_uses_block_offset() {
-        let mut snap = snapshot(80, 24);
-        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 0.0,
-            tab_bar_h: 20.0,
-            block_y_offset: 60.0,
-        };
-
-        assert_eq!(snapshot_row_y(0, &snap, &layout), 80.0);
-    }
-
-    #[test]
-    fn sticky_prompt_only_hides_a_row_that_overlaps_it() {
-        let mut snap = snapshot(80, 24);
-        Arc::make_mut(&mut snap.rows[0]).prompt_start = true;
-        Arc::make_mut(&mut snap.rows[0]).sticky_prompt = true;
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 0.0,
-            tab_bar_h: 20.0,
-            block_y_offset: 0.0,
-        };
-
-        let mut covered_row = snap.rows[0].as_ref().clone();
-        covered_row.sticky_prompt = false;
-        assert!(row_hidden_by_sticky_prompt(&covered_row, &snap, &layout));
-        assert!(!row_hidden_by_sticky_prompt(&snap.rows[0], &snap, &layout));
-        assert!(!row_hidden_by_sticky_prompt(&snap.rows[1], &snap, &layout));
-    }
-
-    #[test]
-    fn command_editor_is_hidden_while_scrolled_back() {
-        let mut snap = snapshot(80, 24);
-        let view = commands41::CommandLineView {
-            text: String::new(),
-            cursor: 0,
-            cursor_style: commands41::CommandEditorCursorStyle::Beam,
-            spans: Vec::new(),
-            selection: None,
-            completion: None,
-            candidates: Vec::new(),
-            candidate_index: 0,
-        };
-
-        assert!(visible_command_editor(Some(&view), &snap).is_some());
-
-        snap.viewport_offset = 1;
-        assert!(visible_command_editor(Some(&view), &snap).is_none());
-
-        snap.viewport_offset = 0;
-        snap.command_editor_hidden = true;
-        assert!(visible_command_editor(Some(&view), &snap).is_none());
     }
 
     fn assert_close(

@@ -77,6 +77,22 @@ pub struct CollectedGlyph {
 }
 
 impl CollectedGlyph {
+    pub fn raster_request<'a>(
+        &self,
+        drcs: Option<font41::DrcsContext<'a>>,
+    ) -> font41::GlyphRasterRequest<'a> {
+        font41::GlyphRasterRequest {
+            font_index: self.font_index,
+            glyph_id: self.glyph_id,
+            cells_wide: self.cells_wide,
+            synthetic_bold: self.synth_bold,
+            drcs,
+            foreground: [self.fg.red, self.fg.green, self.fg.blue],
+            x_scale: self.x_scale,
+            raster_scale: self.raster_scale(),
+        }
+    }
+
     pub fn raster_scale(&self) -> [f32; 2] {
         if self.font_index == font41::DRCS_FONT_INDEX {
             return [1.0; 2];
