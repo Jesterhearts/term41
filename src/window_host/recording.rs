@@ -155,11 +155,13 @@ pub(crate) fn settle_close_recording(
             *failed = true;
             update_recording_popup_view(
                 host,
-                Some(RecordingPopupView::new(vec![
-                    "Output recording did not finish".into(),
-                    recording_result_message(result),
-                    "Press Enter to close with partial recordings.".into(),
-                ])),
+                Some(
+                    RecordingPopupView::new(vec![
+                        "Recording incomplete".into(),
+                        "Enter: close anyway".into(),
+                    ])
+                    .with_detail(recording_result_message(result)),
+                ),
             );
         } else if recordings.is_empty() && !*failed {
             let tabs = tabs.clone();
@@ -215,8 +217,8 @@ fn request_recording_close(
         host,
         Some(RecordingPopupView::new(vec![
             title.into(),
-            "Enter stops recording and closes.".into(),
-            "Escape cancels and keeps recording.".into(),
+            "Enter: stop and close".into(),
+            "Esc: keep recording".into(),
         ])),
     );
 }
@@ -262,11 +264,13 @@ fn finalize_recordings(
     });
     update_recording_popup_view(
         host,
-        Some(RecordingPopupView::new(vec![
-            "Finishing output recordings".into(),
-            close_message.into(),
-            "Press Enter to close now with partial files.".into(),
-        ])),
+        Some(
+            RecordingPopupView::new(vec![
+                "Finishing recordings".into(),
+                "Enter: close now with partial files".into(),
+            ])
+            .with_detail(close_message.into()),
+        ),
     );
 }
 

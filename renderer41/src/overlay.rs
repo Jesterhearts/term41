@@ -554,7 +554,7 @@ mod tests {
         };
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         let path = format!("/{}.rec", "\u{754c}\u{1f600}".repeat(30));
-        let size = (100.0, 180.0);
+        let size = (100.0, 300.0);
         let overlays = [
             toast(&crate::Toast { text: path.clone() }, &layout, &style, size),
             recording_popup(

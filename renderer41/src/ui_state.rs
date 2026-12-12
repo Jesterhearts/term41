@@ -1,6 +1,7 @@
 #[derive(Clone)]
 pub struct RecordingPopup {
     pub lines: Vec<String>,
+    pub(crate) detail: Option<String>,
     presented: crate::card::ConsentPresentation,
 }
 
@@ -8,8 +9,17 @@ impl RecordingPopup {
     pub fn new(lines: Vec<String>) -> Self {
         Self {
             lines,
+            detail: None,
             presented: Default::default(),
         }
+    }
+
+    pub fn with_detail(
+        mut self,
+        detail: String,
+    ) -> Self {
+        self.detail = Some(detail);
+        self
     }
 
     pub fn acknowledge_if_readable(

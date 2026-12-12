@@ -6,14 +6,20 @@ use crate::layout::FrameLayout;
 use crate::permissions::permission_lines;
 use crate::text::chrome_cells;
 
-fn available_cells(
+fn text_area(
     geometry: ConsentGeometry,
     gutter: f32,
-) -> usize {
-    (((geometry.surface.0 - gutter) / geometry.cell.0) as usize).saturating_sub(2)
+) -> Option<(usize, usize)> {
+    let (cell_w, cell_h) = geometry.cell;
+    if cell_w <= 0.0 || cell_h <= 0.0 {
+        return None;
+    }
+    let columns = (((geometry.surface.0 - gutter) / cell_w) as usize).saturating_sub(2);
+    let rows = (((geometry.surface.1 - geometry.tab_bar_h) / cell_h) as usize).saturating_sub(1);
+    (columns >= 8 && rows > 0).then_some((columns, rows))
 }
 
-fn wrapped_lines(
+fn required_lines(
     popup: &RecordingPopup,
     width: usize,
 ) -> impl Iterator<Item = String> + '_ {
@@ -28,13 +34,12 @@ pub fn recording_popup_fits(
     geometry: ConsentGeometry,
     gutter: f32,
 ) -> bool {
-    let max_cells = available_cells(geometry, gutter);
-    geometry.cell.0 > 0.0
-        && geometry.cell.1 > 0.0
-        && max_cells >= 8
-        && !popup.lines.is_empty()
-        && (wrapped_lines(popup, max_cells).count() + 1) as f32 * geometry.cell.1
-            <= geometry.surface.1 - geometry.tab_bar_h
+    text_area(geometry, gutter).is_some_and(|(columns, rows)| {
+        let required_rows = required_lines(popup, columns)
+            .take(rows.saturating_add(1))
+            .count();
+        required_rows > 0 && required_rows <= rows
+    })
 }
 
 pub fn recording_popup(
@@ -44,10 +49,6 @@ pub fn recording_popup(
     (surface_w, surface_h): (f32, f32),
 ) -> Overlay {
     let mut overlay = Overlay::default();
-    if popup.lines.is_empty() {
-        return overlay;
-    }
-
     let margin_x = layout.cell_w;
     let margin_y = layout.cell_h * 0.5;
     let geometry = ConsentGeometry {
@@ -55,13 +56,43 @@ pub fn recording_popup(
         surface: (surface_w, surface_h),
         tab_bar_h: layout.tab_bar_h,
     };
-    let max_cells = available_cells(geometry, layout.gutter_px);
-    if max_cells == 0 {
+    let Some((columns, rows)) = text_area(geometry, layout.gutter_px) else {
+        return overlay;
+    };
+    let mut lines: Vec<_> = required_lines(popup, columns)
+        .take(rows.saturating_add(1))
+        .map(|line| chrome_cells(&line, columns))
+        .collect();
+    if lines.is_empty() {
         return overlay;
     }
-    let lines: Vec<_> = wrapped_lines(popup, max_cells)
-        .map(|line| chrome_cells(&line, max_cells))
-        .collect();
+    if lines.len() > rows {
+        lines = permission_lines("Resize to see recording prompt", columns)
+            .into_iter()
+            .take(rows)
+            .map(|line| chrome_cells(&line, columns))
+            .collect();
+    } else if let Some(detail) = &popup.detail
+        && let detail_rows = rows - lines.len()
+        && detail_rows > 0
+    {
+        let detail = permission_lines(detail, columns);
+        lines.extend(
+            detail
+                .iter()
+                .take(detail_rows)
+                .enumerate()
+                .map(|(i, line)| {
+                    if i + 1 == detail_rows && detail.len() > detail_rows {
+                        let mut cells = chrome_cells(line, columns - 1);
+                        cells.push("…".into());
+                        cells
+                    } else {
+                        chrome_cells(line, columns)
+                    }
+                }),
+        );
+    }
     let width_cells = lines.iter().map(Vec::len).max().unwrap_or(1);
     let popup_w = (width_cells as f32 + 2.0) * layout.cell_w;
     let popup_h = lines.len() as f32 * layout.cell_h + margin_y * 2.0;
@@ -81,4 +112,65 @@ pub fn recording_popup(
         });
     }
     overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn required_prompt_precedes_elided_details() {
+        let popup = RecordingPopup::new(vec![
+            "Recording incomplete".into(),
+            "Enter: close with partial files".into(),
+        ])
+        .with_detail("界e\u{301}".repeat(40));
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+        };
+        let style = CardStyle::consent(layout.cell_h);
+        let labels = |height| {
+            recording_popup(&popup, &layout, &style, (284.0, height))
+                .labels
+                .iter()
+                .map(|label| {
+                    assert!(label.x >= layout.gutter_px);
+                    assert!(label.x + label.cells.len() as f32 * layout.cell_w <= 284.0);
+                    assert!(label.y >= layout.tab_bar_h);
+                    assert!(label.y + layout.cell_h <= height);
+                    label.cells.concat()
+                })
+                .collect::<Vec<_>>()
+        };
+        let compact = labels(72.0);
+        assert_eq!(
+            compact,
+            ["Recording incomplete", "Enter: close with partial files"]
+        );
+        let with_detail = labels(88.0);
+        assert_eq!(&with_detail[..2], compact);
+        assert_eq!(with_detail[2], format!("{}…", "界e\u{301}".repeat(10)));
+        assert_eq!(labels(152.0)[2..].concat(), "界e\u{301}".repeat(40));
+
+        let mut geometry = ConsentGeometry {
+            cell: (layout.cell_w, layout.cell_h),
+            surface: (284.0, 72.0),
+            tab_bar_h: layout.tab_bar_h,
+        };
+        assert!(!popup.was_presented_at(geometry, layout.gutter_px));
+        popup.acknowledge_if_readable(geometry, layout.gutter_px, Instant::now());
+        assert!(popup.was_presented_at(geometry, layout.gutter_px));
+        geometry.surface.0 -= 16.0;
+        assert!(!popup.was_presented_at(geometry, layout.gutter_px));
+        popup.acknowledge_if_readable(geometry, layout.gutter_px, Instant::now());
+        assert!(!popup.was_presented_at(geometry, layout.gutter_px));
+        assert!(labels(56.0).iter().all(|line| !line.contains("Enter")));
+    }
 }

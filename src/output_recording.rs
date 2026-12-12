@@ -960,11 +960,11 @@ mod tests {
     }
 
     #[test]
-    fn flush_failure_reports_partial_recording() {
+    fn flush_failure_can_be_acknowledged_in_a_small_window() {
         use winit::keyboard::Key;
         use winit::keyboard::NamedKey;
 
-        struct FailingFlush;
+        struct FailingFlush(String);
         impl Write for FailingFlush {
             fn write(
                 &mut self,
@@ -974,10 +974,11 @@ mod tests {
             }
 
             fn flush(&mut self) -> io::Result<()> {
-                Err(io::Error::other("test flush failure"))
+                Err(io::Error::other(self.0.clone()))
             }
         }
-        let (recorder, completed) = recording_with_writer(FailingFlush);
+        let error = "test flush failure ".repeat(100);
+        let (recorder, completed) = recording_with_writer(FailingFlush(error.clone()));
         recorder.write_chunk(b"recorded");
         let closing = recorder.begin_finish().unwrap();
         closing.finish(RecordingEnd::Complete);
@@ -992,25 +993,32 @@ mod tests {
             });
         let result = completed.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(
-            &result.end, RecordingEnd::Io(error) if error.to_string() == "test flush failure"
+            &result.end, RecordingEnd::Io(actual) if actual.to_string() == error
         ));
-        crate::window_host::settle_close_recording(&mut host, &result);
-        assert!(render_events.try_recv().is_err());
+        host.metrics.window_size = (176, 48);
+        let geometry = renderer41::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (176.0, 48.0),
+            tab_bar_h: 0.0,
+        };
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
+            let finishing = renderer41::RecordingPopup::new(vec!["Finishing recordings".into()]);
+            finishing.acknowledge_if_readable(geometry, 0.0, Instant::now());
+            state.recording_popup = Some(finishing);
+        }
+        crate::window_host::settle_close_recording(&mut host, &result);
+        let enter = Key::Named(NamedKey::Enter);
+        assert!(crate::window_host::input::handle_recording_popup_key(
+            &mut host, &enter,
+        ));
+        assert!(render_events.try_recv().is_err());
+        {
+            let state = host.render.input_state.lock();
             let view = state.recording_popup.as_ref().unwrap();
-            assert!(view.lines[1].contains("test flush failure"));
-            view.acknowledge_if_readable(
-                renderer41::card::ConsentGeometry {
-                    cell: (8.0, 16.0),
-                    surface: (640.0, 384.0),
-                    tab_bar_h: 0.0,
-                },
-                0.0,
-                Instant::now(),
-            );
+            view.acknowledge_if_readable(geometry, 0.0, Instant::now());
         }
         assert!(crate::window_host::input::handle_recording_popup_key(
             &mut host,
@@ -1018,8 +1026,7 @@ mod tests {
         ));
         assert!(render_events.try_recv().is_err());
         assert!(crate::window_host::input::handle_recording_popup_key(
-            &mut host,
-            &Key::Named(NamedKey::Enter),
+            &mut host, &enter,
         ));
         assert!(matches!(
             render_events.try_recv(),
