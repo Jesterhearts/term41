@@ -22,6 +22,7 @@ mod windows {
     use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
     use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
     use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
 
@@ -34,22 +35,33 @@ mod windows {
             && unsafe { GetFileType(stderr) } != FILE_TYPE_UNKNOWN
     }
 
+    fn is_non_window_invocation(first_arg: Option<&OsStr>) -> bool {
+        matches!(
+            first_arg.and_then(OsStr::to_str),
+            Some(
+                "--help"
+                    | "-h"
+                    | "--version"
+                    | "-V"
+                    | "--internal-lua-worker"
+                    | "--internal-clipboard-worker"
+            )
+        )
+    }
+
     fn should_show_dialog(
         has_output: bool,
         first_arg: Option<&OsStr>,
     ) -> bool {
-        !has_output
-            && !matches!(
-                first_arg.and_then(OsStr::to_str),
-                Some(
-                    "--help"
-                        | "-h"
-                        | "--version"
-                        | "-V"
-                        | "--internal-lua-worker"
-                        | "--internal-clipboard-worker"
-                )
-            )
+        !has_output && !is_non_window_invocation(first_arg)
+    }
+
+    fn child_creation_flags(first_arg: Option<&OsStr>) -> u32 {
+        if is_non_window_invocation(first_arg) || first_arg == Some(OsStr::new("--cmd")) {
+            CREATE_NO_WINDOW
+        } else {
+            DETACHED_PROCESS
+        }
     }
 
     fn available_bytes(pipe: &PipeReader) -> usize {
@@ -150,10 +162,12 @@ mod windows {
     pub(super) fn run() -> i32 {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let has_output = has_stderr_destination() || unsafe { GetConsoleCP() } != 0;
-        let dialog = should_show_dialog(has_output, args.first().map(|arg| arg.as_os_str()));
+        let first_arg = args.first().map(|arg| arg.as_os_str());
+        let dialog = should_show_dialog(has_output, first_arg);
+        let flags = child_creation_flags(first_arg);
         let result = std::env::current_exe().and_then(|launcher| {
             let mut command = Command::new(launcher.with_file_name("term41.exe"));
-            command.args(args).creation_flags(CREATE_NO_WINDOW);
+            command.args(args).creation_flags(flags);
             if dialog {
                 run_desktop(command)
             } else {
@@ -194,6 +208,7 @@ mod windows {
                 Some(OsStr::new("powershell.exe"))
             ));
             assert!(!should_show_dialog(true, None));
+            assert!(should_show_dialog(false, Some(OsStr::new("--cmd"))));
             for arg in [
                 "--help",
                 "-h",
@@ -203,6 +218,29 @@ mod windows {
                 "--internal-clipboard-worker",
             ] {
                 assert!(!should_show_dialog(false, Some(OsStr::new(arg))));
+            }
+        }
+
+        #[test]
+        fn only_broker_eligible_window_launches_are_detached() {
+            assert_eq!(child_creation_flags(None), DETACHED_PROCESS);
+            assert_eq!(
+                child_creation_flags(Some(OsStr::new("--"))),
+                DETACHED_PROCESS
+            );
+            for arg in [
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+                "--internal-lua-worker",
+                "--internal-clipboard-worker",
+                "--cmd",
+            ] {
+                assert_eq!(
+                    child_creation_flags(Some(OsStr::new(arg))),
+                    CREATE_NO_WINDOW
+                );
             }
         }
 

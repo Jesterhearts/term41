@@ -241,7 +241,8 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
         return Ok(Election::Independent);
     };
     #[cfg(windows)]
-    let Some(scope) = windows_forwarding_scope(windows::can_forward_launch, windows::launch_scope)
+    let Some(scope) =
+        windows_forwarding_scope(windows::can_forward_launch, windows::broker_dir_name)
     else {
         return Ok(Election::Independent);
     };
@@ -256,12 +257,12 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
         |root| root.join(format!("term41-instance-{scope}")),
     );
     #[cfg(windows)]
-    let dir = {
-        let Some(root) = dirs::runtime_dir().or_else(dirs::cache_dir) else {
-            warn!("Starting without launch forwarding: no term41 runtime directory");
-            return Ok(Election::Independent);
-        };
-        root.join(format!("term41-instance-v2-{scope}"))
+    let Some(dir) = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .map(|root| root.join(scope))
+    else {
+        warn!("Starting without launch forwarding: no term41 runtime directory");
+        return Ok(Election::Independent);
     };
     elect_in(&dir, launch)
 }
@@ -810,7 +811,7 @@ mod tests {
         }
     }
 
-    fn launch(id: usize) -> Launch {
+    pub(super) fn launch(id: usize) -> Launch {
         Launch {
             cwd: Some(OsString::from(format!("directory {id}"))),
             command: Some(vec![format!("command {id}").into(), OsString::new()]),

@@ -12,6 +12,7 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -58,6 +59,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::System::Console::GetConsoleProcessList;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_ACE_TYPE;
@@ -68,12 +70,26 @@ use windows_sys::Win32::System::Threading::OpenProcessToken;
 
 pub(super) type PrivateDir = File;
 
-pub(super) fn launch_scope() -> io::Result<String> {
+pub(super) fn broker_dir_name() -> io::Result<String> {
+    let namespace = if has_console()? { "" } else { "desktop-" };
     let session = graphical_session_id()?;
     let sid = String::from_utf16(&logon_sid_string()?).map_err(io::Error::other)?;
     // Separate election locks as well as proofs for distinct logons in the
     // same desktop session. Neither logon can use the other's broker.
-    Ok(format!("{session}-{sid}"))
+    Ok(format!("term41-instance-{namespace}v2-{session}-{sid}"))
+}
+
+fn has_console() -> io::Result<bool> {
+    let mut pid = 0;
+    if unsafe { GetConsoleProcessList(&mut pid, 1) } != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
 }
 
 fn graphical_session_id() -> io::Result<u32> {
@@ -429,6 +445,9 @@ fn is_private(
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::process::Stdio;
 
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::DuplicateTokenEx;
@@ -443,9 +462,113 @@ mod tests {
     use windows_sys::Win32::Security::TOKEN_IMPERSONATE;
     use windows_sys::Win32::Security::TokenImpersonation;
     use windows_sys::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 
     use super::*;
     use crate::instance::tests::TestDir;
+
+    const BROKER_TEST: &str = "TERM41_WINDOWS_BROKER_TEST";
+
+    #[test]
+    fn detached_launches_elect_separately_and_forward_to_each_other() {
+        use std::io::BufRead;
+        use std::io::BufReader;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TestDir::new();
+        let probe = |case, flags| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "instance::windows::tests::broker_probe",
+                "--nocapture",
+            ])
+            .env(BROKER_TEST, case)
+            .env("TERM41_WINDOWS_BROKER_ROOT", &dir.0)
+            .creation_flags(flags);
+            cmd
+        };
+        let mut console = probe("console", CREATE_NEW_CONSOLE)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (seen, ready) = mpsc::channel();
+        let stdout = console.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.ends_with("console owns its broker") {
+                    let _ = seen.send(());
+                }
+            }
+        });
+        let console_ready = ready.recv_timeout(Duration::from_secs(10));
+        if console_ready.is_err() {
+            let _ = console.kill();
+        }
+        let desktop = console_ready
+            .is_ok()
+            .then(|| probe("desktop", DETACHED_PROCESS).output());
+        drop(console.stdin.take());
+        let status = console.wait().unwrap();
+        reader.join().unwrap();
+        console_ready.unwrap();
+        assert!(status.success());
+        let desktop = desktop.unwrap().unwrap();
+        assert!(desktop.status.success(), "{desktop:?}");
+    }
+
+    #[test]
+    fn broker_probe() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::instance::Election;
+        use crate::instance::LaunchReply;
+        use crate::instance::elect_in;
+        use crate::instance::tests::launch;
+
+        let Ok(case) = std::env::var(BROKER_TEST) else {
+            return;
+        };
+        let root = std::env::var_os("TERM41_WINDOWS_BROKER_ROOT").unwrap();
+        let broker = broker_dir_name().unwrap();
+        let prefix = match case.as_str() {
+            "console" => "term41-instance-v2-",
+            "desktop" => "term41-instance-desktop-v2-",
+            _ => panic!("unexpected probe case: {case}"),
+        };
+        assert!(broker.starts_with(prefix), "{broker}");
+        let dir = Path::new(&root).join(broker);
+        let Election::Master(master) = elect_in(&dir, &launch(0)).unwrap() else {
+            panic!("expected a dedicated {case} master");
+        };
+        if case == "console" {
+            let server = master.listen_or_release(|_, _| panic!("unexpected forwarding"));
+            assert!(server.is_some());
+            println!("console owns its broker");
+            let mut byte = [0];
+            std::io::stdin().read(&mut byte).unwrap();
+            return;
+        }
+        let (send, received) = mpsc::channel();
+        let server = master
+            .listen_or_release(move |id, launch| send.send((id, launch)).is_ok())
+            .unwrap();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| elect_in(&dir, &launch(1)));
+            let (id, forwarded) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(forwarded.command, launch(1).command);
+            server.complete(id, LaunchReply::Opened);
+            assert!(matches!(
+                client.join().unwrap().unwrap(),
+                Election::Forwarded
+            ));
+        });
+    }
 
     #[test]
     fn rejects_an_existing_directory_that_grants_everyone_access() {

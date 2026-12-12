@@ -8,6 +8,7 @@ use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
 
+use windows_sys::Win32::System::Console::GetConsoleProcessList;
 use windows_sys::Win32::System::Console::GetConsoleWindow;
 
 const CLI: &str = env!("CARGO_BIN_EXE_term41");
@@ -129,6 +130,8 @@ fn desktop_probe() {
         return;
     }
     assert!(unsafe { GetConsoleWindow() }.is_null());
+    let mut pid = 0;
+    assert_eq!(unsafe { GetConsoleProcessList(&mut pid, 1) }, 0);
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     assert_eq!(
         args[4..],
