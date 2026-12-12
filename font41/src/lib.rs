@@ -275,7 +275,7 @@ impl FontSystem {
             return None;
         }
         let candidate =
-            loader::load_font_candidate(glyph.font_index, &self.fonts.faces, &self.final_font)?;
+            loader::load_font_candidate(glyph.font_index, &self.fonts, &self.final_font)?;
         let loaded = candidate.as_loaded();
         if loaded.is_color {
             return None;
@@ -393,8 +393,7 @@ impl FontSystem {
             return false;
         }
         self.fonts
-            .faces
-            .get(font_index)
+            .face(font_index)
             .map(|font| font.is_bold)
             .unwrap_or(self.final_font.is_bold)
     }
@@ -413,8 +412,7 @@ impl FontSystem {
             return false;
         }
         self.fonts
-            .faces
-            .get(font_index)
+            .face(font_index)
             .map(|font| font.is_italic)
             .unwrap_or(self.final_font.is_italic)
     }
@@ -431,8 +429,7 @@ impl FontSystem {
             return false;
         }
         self.fonts
-            .faces
-            .get(font_index)
+            .face(font_index)
             .map(|font| font.is_color())
             .unwrap_or(self.final_font.is_color)
     }
@@ -458,7 +455,7 @@ impl FontSystem {
         if font_index == drcs::FONT_INDEX || !self.font_is_color(font_index) {
             return None;
         }
-        let font = loader::load_font_candidate(font_index, &self.fonts.faces, &self.final_font)?;
+        let font = loader::load_font_candidate(font_index, &self.fonts, &self.final_font)?;
         font.as_loaded().foreground_color.then_some(rgb)
     }
 

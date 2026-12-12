@@ -62,8 +62,8 @@ pub(crate) fn rasterize_glyph(
         );
     }
 
-    let font_faces = &font_system.fonts.faces;
-    let Some(font_candidate) = load_font_candidate(font_index, font_faces, &font_system.final_font)
+    let Some(font_candidate) =
+        load_font_candidate(font_index, &font_system.fonts, &font_system.final_font)
     else {
         return empty_glyph();
     };

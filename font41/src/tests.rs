@@ -116,6 +116,7 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
             italic: None,
             bold_italic: None,
         }],
+        ..Default::default()
     });
     assert!(pending.fonts.set(fonts).is_ok());
 
@@ -334,4 +335,177 @@ fn nerd_symbol_family_priority_prefers_mono_symbol_face() {
     assert_eq!(nerd_symbol_family_priority(&plain), Some(1));
     assert_eq!(nerd_symbol_family_priority(&mono), Some(2));
     assert_eq!(nerd_symbol_family_priority(&patched), Some(1));
+}
+
+fn remap_fixture(
+    data: &mut [u8],
+    start: u16,
+    end: u16,
+) {
+    use read_fonts::TableProvider;
+    use read_fonts::tables::cmap::CmapSubtable;
+
+    let font = read_fonts::FontRef::from_index(data, 0).unwrap();
+    let (_, _, CmapSubtable::Format4(cmap)) = font.cmap().unwrap().best_subtable().unwrap() else {
+        panic!("expected format 4 fixture cmap");
+    };
+    let offset = cmap.offset_data().as_bytes().as_ptr() as usize - data.as_ptr() as usize;
+    let fields = [
+        (cmap.start_code_byte_range().start, start),
+        (cmap.end_code_byte_range().start, end),
+        (cmap.id_delta_byte_range().start, 1_u16.wrapping_sub(start)),
+    ];
+    for (pos, value) in fields {
+        data[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn fixture_face(
+    name: &str,
+    cp: u16,
+    wide: bool,
+) -> fontdb::FaceInfo {
+    use read_fonts::TableProvider;
+
+    let mut data = include_bytes!("../resources/fonts/fallback-ligature-test.ttc").to_vec();
+    remap_fixture(&mut data, cp, cp);
+    if wide {
+        let font = read_fonts::FontRef::from_index(&data, 0).unwrap();
+        let glyph = font.glyf().unwrap().offset_data().as_bytes();
+        let glyph_offset = glyph.as_ptr() as usize - data.as_ptr() as usize;
+        let head = font.head().unwrap();
+        let head_offset = head.offset_data().as_bytes().as_ptr() as usize - data.as_ptr() as usize;
+        let units = head.units_per_em_byte_range();
+        data[head_offset + units.start..head_offset + units.end]
+            .copy_from_slice(&400_u16.to_be_bytes());
+        data[glyph_offset + 6..glyph_offset + 8].copy_from_slice(&300_i16.to_be_bytes());
+        data[glyph_offset + 19] = 250;
+    }
+    fontdb::FaceInfo {
+        source: fontdb::Source::Binary(Arc::new(data)),
+        ..face_info(&[name], fontdb::Weight::NORMAL, fontdb::Style::Normal)
+    }
+}
+
+fn fixture_system(
+    db: fontdb::Database,
+    configured: Option<&str>,
+) -> FontSystem {
+    let mut fonts = FontSystem::new(None, 18.0, 1);
+    let pending = Arc::new(loader::FontLoad::default());
+    assert!(
+        pending
+            .fonts
+            .set(Arc::new(loader::load_fonts_from_database(
+                Arc::new(db),
+                configured
+            )))
+            .is_ok()
+    );
+    fonts.pending_fonts = Some(pending);
+    assert!(fonts.sync_loaded_fonts());
+    fonts
+}
+
+#[test]
+fn installed_unicode_fallback_loads_only_covering_faces_and_keeps_grid_metrics() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Irrelevant", 0x0917, false));
+    db.push_face_info(fixture_face("Installed", 0x0915, false));
+    db.push_face_info(fixture_face("Later", 0x0915, false));
+    let mut fonts = fixture_system(db, None);
+    let metrics = (fonts.cell_width, fonts.cell_height, fonts.baseline_offset());
+    let generation = fonts.font_generation();
+    let loaded = |fonts: &FontSystem| {
+        fonts
+            .fonts
+            .system
+            .faces
+            .iter()
+            .map(|face| face.is_loaded())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(loaded(&fonts), [false, false, false]);
+    let cells = ["A", "█", "क", "\u{0378}"].map(SmolStr::new);
+    let attrs = [CellAttrs::empty(); 4];
+    let glyphs = fonts.shape_row(&cells, &attrs);
+    let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
+    assert_eq!(at(0).font_index, 0);
+    assert_eq!(at(1).font_index, legacy::FONT_INDEX);
+    assert_eq!(at(2).font_index, 2);
+    assert_eq!(at(3).font_index, rasterize::MISSING_FONT_INDEX);
+    assert_eq!(loaded(&fonts), [false, true, false]);
+    let raster = fonts.rasterize_glyph(at(2).font_index, at(2).glyph_id, 1);
+    assert!(raster.bitmap.iter().any(|&channel| channel != 0));
+    let mut fork = fonts.fork();
+    let reshaped = fork.shape_row(&cells, &attrs);
+    assert_eq!(
+        reshaped
+            .iter()
+            .find(|glyph| glyph.col == 2)
+            .unwrap()
+            .font_index,
+        at(2).font_index
+    );
+    assert_eq!(
+        metrics,
+        (fonts.cell_width, fonts.cell_height, fonts.baseline_offset())
+    );
+    assert_eq!(generation, fonts.font_generation());
+}
+
+#[test]
+fn installed_fallback_respects_configured_and_nerd_symbol_priority() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Installed", 0x0915, false));
+    db.push_face_info(fixture_face("Configured", 0x0915, false));
+    db.push_face_info(fixture_face("Symbols Nerd Font Mono", 0xe0b0, false));
+    let mut fonts = fixture_system(db, Some("Configured"));
+    let cells = ["क", "\u{e0b0}", "A"].map(SmolStr::new);
+    let mut glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+    glyphs.sort_by_key(|glyph| glyph.col);
+    assert_eq!(
+        glyphs
+            .iter()
+            .map(|glyph| glyph.font_index)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(!fonts.fonts.system.faces[0].is_loaded());
+}
+
+#[test]
+fn installed_fallback_uses_the_available_cell_span() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Wide", 0x4e01, true));
+    db.push_face_info(fixture_face("Narrow", 0x4e01, false));
+    let mut fonts = fixture_system(db, None);
+    let cells = [SmolStr::new("丁"), SmolStr::default()];
+    let narrow = fonts.shape_row(&cells[..1], &[CellAttrs::empty()]);
+    assert_eq!((narrow[0].font_index, narrow[0].cells_wide), (2, 1));
+    let wide = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
+    assert_eq!((wide[0].font_index, wide[0].cells_wide), (1, 2));
+}
+
+#[test]
+fn installed_color_emoji_takes_precedence_only_for_emoji_presentation() {
+    let mut db = fontdb::Database::new();
+    let mut data = include_bytes!("../resources/fonts/colr-clip-test.ttf").to_vec();
+    remap_fixture(&mut data, 0x2600, 0x2601);
+    db.push_face_info(fontdb::FaceInfo {
+        source: fontdb::Source::Binary(Arc::new(data)),
+        ..face_info(
+            &["Installed Color"],
+            fontdb::Weight::NORMAL,
+            fontdb::Style::Normal,
+        )
+    });
+    let mut fonts = fixture_system(db, None);
+    for (text, expected) in [("☀\u{fe0e}", 0), ("☀\u{fe0f}", 1)] {
+        let glyphs = fonts.shape_row(&[SmolStr::new(text)], &[CellAttrs::empty()]);
+        assert_eq!(glyphs[0].font_index, expected);
+        let glyph = &glyphs[0];
+        let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
+        assert_eq!(raster.is_color, expected == 1);
+    }
 }

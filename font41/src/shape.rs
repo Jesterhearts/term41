@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 use harfrust::Buffer;
 use harfrust::Direction;
@@ -9,6 +8,7 @@ use harfrust::Script;
 use harfrust::ShapeOptions;
 use harfrust::ShaperFont;
 use icu_properties::props::BinaryProperty;
+use icu_properties::props::DefaultIgnorableCodePoint;
 use icu_properties::props::EmojiComponent;
 use icu_properties::props::EnumeratedProperty;
 use icu_properties::props::GeneralCategory;
@@ -16,6 +16,7 @@ use icu_properties::props::Script as UnicodeScript;
 use icu_properties::props::UnifiedIdeograph;
 use log::trace;
 use log::warn;
+use read_fonts::collections::IntSet;
 use smol_str::SmolStr;
 
 use crate::FontSystem;
@@ -25,7 +26,7 @@ use crate::drcs;
 use crate::families;
 use crate::families::FamilyVariants;
 use crate::legacy;
-use crate::loader::LazyFontFace;
+use crate::loader::FontSet;
 use crate::loader::LoadedFont;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
@@ -53,7 +54,7 @@ pub(crate) fn shape_row(
     let fonts = font_system.fonts.clone();
     let font_faces = &fonts.faces;
     let family_variants = &fonts.families;
-    let final_font_index = font_faces.len();
+    let final_font_index = fonts.final_font_index();
 
     trace!(
         "shaping row: cells={:?}",
@@ -98,7 +99,7 @@ pub(crate) fn shape_row(
             cells,
             row_text: &row_text,
             col_map: &col_map,
-            font_faces,
+            fonts: &fonts,
             family_variants,
             preferred: &preferred,
             wants_color: &wants_color,
@@ -136,7 +137,7 @@ struct ShapeFallbackInputs<'a> {
     cells: &'a [SmolStr],
     row_text: &'a str,
     col_map: &'a [u16],
-    font_faces: &'a [Arc<LazyFontFace>],
+    fonts: &'a FontSet,
     family_variants: &'a [FamilyVariants],
     preferred: &'a [Option<usize>],
     wants_color: &'a [bool],
@@ -159,7 +160,15 @@ struct ApplyShapedInputs<'a> {
     output: &'a Buffer,
     preferred: &'a [Option<usize>],
     wants_nerd_symbol: &'a [bool],
-    pass: usize,
+    mode: ApplyMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    Preferred,
+    Fallback,
+    SystemColor,
+    SystemText,
 }
 
 struct ApplyShapedState<'a> {
@@ -268,7 +277,7 @@ fn shape_with_font_fallback(
     inputs: ShapeFallbackInputs<'_>,
     state: ShapeFallbackState<'_>,
 ) {
-    let final_font_index = inputs.font_faces.len();
+    let final_font_index = inputs.fonts.final_font_index();
     let runs = script_runs(
         inputs.row_text,
         inputs.col_map,
@@ -277,6 +286,11 @@ fn shape_with_font_fallback(
     );
     let mut preferred_shapes = HashMap::new();
     let mut partial = BTreeMap::new();
+    let mut apply_state = ApplyShapedState {
+        has_glyph: state.has_glyph,
+        result: state.result,
+        partial: &mut partial,
+    };
     for pass in 0..2 {
         let preferred_fonts = (pass == 0)
             .then_some(0..=final_font_index)
@@ -292,19 +306,22 @@ fn shape_with_font_fallback(
             if pass == 0
                 && !font_is_useful_for_preferred_pass(
                     font_idx,
-                    inputs.font_faces,
+                    inputs.fonts,
                     &font_system.final_font,
                     inputs.preferred,
                     inputs.wants_color,
-                    state.has_glyph,
+                    apply_state.has_glyph,
                     inputs.cells,
                 )
             {
                 continue;
             }
 
+            if pass == 1 && font_idx == final_font_index {
+                shape_with_system_fonts(font_system, &inputs, &runs, true, &mut apply_state);
+            }
             let Some(font_candidate) =
-                load_font_candidate(font_idx, inputs.font_faces, &font_system.final_font)
+                load_font_candidate(font_idx, inputs.fonts, &font_system.final_font)
             else {
                 continue;
             };
@@ -335,7 +352,7 @@ fn shape_with_font_fallback(
                 }
                 if !(usize::from(first)..=usize::from(last)).any(|col| {
                     let cell = &inputs.cells[col];
-                    !state.has_glyph[col]
+                    !apply_state.has_glyph[col]
                         && !cell.is_empty()
                         && cell != " "
                         && (pass != 0
@@ -373,12 +390,11 @@ fn shape_with_font_fallback(
                     output: &buffer,
                     preferred: inputs.preferred,
                     wants_nerd_symbol: inputs.wants_nerd_symbol,
-                    pass,
-                };
-                let mut apply_state = ApplyShapedState {
-                    has_glyph: state.has_glyph,
-                    result: state.result,
-                    partial: &mut partial,
+                    mode: if pass == 0 {
+                        ApplyMode::Preferred
+                    } else {
+                        ApplyMode::Fallback
+                    },
                 };
                 if apply_shaped_output(font_system, &shaped, &mut apply_state) {
                     let mut start = 0;
@@ -420,11 +436,12 @@ fn shape_with_font_fallback(
                 }
             }
 
-            if all_visible_cells_covered(inputs.cells, state.has_glyph) {
+            if all_visible_cells_covered(inputs.cells, apply_state.has_glyph) {
                 return;
             }
         }
     }
+    shape_with_system_fonts(font_system, &inputs, &runs, false, &mut apply_state);
     for (col, cluster) in partial {
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(cluster.last_col)];
         if !covered.contains(&true) {
@@ -432,6 +449,153 @@ fn shape_with_font_fallback(
             covered.fill(true);
         }
     }
+}
+
+fn shape_with_system_fonts(
+    font_system: &mut FontSystem,
+    inputs: &ShapeFallbackInputs<'_>,
+    runs: &[Range<usize>],
+    color_only: bool,
+    state: &mut ApplyShapedState<'_>,
+) {
+    if inputs.fonts.system.faces.is_empty() {
+        return;
+    }
+    for run in runs {
+        let col_map = &inputs.col_map[run.clone()];
+        let Some(&first) = col_map.first() else {
+            continue;
+        };
+        let Some(&last) = col_map.last() else {
+            continue;
+        };
+        let cols = usize::from(first)..=usize::from(last);
+        let eligible = |col: usize| {
+            (!color_only || inputs.wants_color[col]) && system_visible(&inputs.cells[col])
+        };
+        let unresolved =
+            |has_glyph: &[bool]| cols.clone().any(|col| !has_glyph[col] && eligible(col));
+        if !unresolved(state.has_glyph) {
+            continue;
+        }
+        let mut segment = Buffer::new();
+        segment.push_str(&inputs.row_text[run.clone()]);
+        segment.guess_segment_properties();
+        for (index, face) in inputs.fonts.system.faces.iter().enumerate() {
+            let Some(coverage) = face.coverage(&inputs.fonts.system) else {
+                continue;
+            };
+            if color_only && !coverage.is_color {
+                continue;
+            }
+            let can_supply = |col: usize| {
+                eligible(col) && cluster_covered(&coverage.codepoints, &inputs.cells[col])
+            };
+            if !cols
+                .clone()
+                .any(|col| !state.has_glyph[col] && can_supply(col))
+            {
+                continue;
+            }
+            let Some(loaded) = face.font.load() else {
+                continue;
+            };
+            let Ok(font_ref) = loaded_font_ref(&loaded) else {
+                continue;
+            };
+            let shaper = ShaperFont::new(&loaded.shaping_font);
+            let font_idx = inputs.fonts.system_font_index(index);
+            let eligible_bytes = col_map
+                .chunk_by(|a, b| a == b)
+                .map(|bytes| {
+                    let col = usize::from(bytes[0]);
+                    let eligible = !state.has_glyph[col] && can_supply(col);
+                    (bytes.len(), eligible)
+                })
+                .collect::<Vec<_>>();
+            let mut offset = 0;
+            for spans in eligible_bytes.chunk_by(|a, b| a.1 == b.1) {
+                let start = offset;
+                offset += spans.iter().map(|span| span.0).sum::<usize>();
+                if !spans[0].1 {
+                    continue;
+                }
+                let span = start..offset;
+                let Some(buffer) = shape_range(
+                    inputs.row_text,
+                    run.start + span.start..run.start + span.end,
+                    font_idx,
+                    &shaper,
+                    &mut font_system.plan_cache,
+                    Some(&segment),
+                ) else {
+                    continue;
+                };
+                apply_shaped_output(
+                    font_system,
+                    &ApplyShapedInputs {
+                        cells: inputs.cells,
+                        col_map: &col_map[span],
+                        font_idx,
+                        loaded: &loaded,
+                        font_ref: &font_ref,
+                        output: &buffer,
+                        preferred: inputs.preferred,
+                        wants_nerd_symbol: inputs.wants_nerd_symbol,
+                        mode: if color_only {
+                            ApplyMode::SystemColor
+                        } else {
+                            ApplyMode::SystemText
+                        },
+                    },
+                    state,
+                );
+            }
+            if !unresolved(state.has_glyph) {
+                break;
+            }
+        }
+    }
+}
+
+fn system_visible(cell: &str) -> bool {
+    cell.chars().any(|ch| {
+        !ch.is_whitespace() && !ch.is_control() && !DefaultIgnorableCodePoint::for_char(ch)
+    })
+}
+
+fn cluster_covered(
+    coverage: &IntSet<u32>,
+    cell: &str,
+) -> bool {
+    use harfrust::unicode::Decomposed;
+    fn covered(
+        coverage: &IntSet<u32>,
+        cp: u32,
+    ) -> bool {
+        coverage.contains(cp)
+            || match harfrust::unicode::decompose(cp) {
+                Some(Decomposed::Singleton(a)) => covered(coverage, a),
+                Some(Decomposed::Pair(a, b)) => covered(coverage, a) && covered(coverage, b),
+                None => false,
+            }
+    }
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if DefaultIgnorableCodePoint::for_char(ch) || ch.is_control() {
+            continue;
+        }
+        if let Some(composed) = chars
+            .peek()
+            .and_then(|&next| harfrust::unicode::compose(ch.into(), next.into()))
+            && coverage.contains(composed)
+        {
+            chars.next();
+        } else if !covered(coverage, ch.into()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn shape_range(
@@ -595,11 +759,11 @@ fn apply_shaped_output(
         let max_col = inputs.col_map[end - 1];
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(max_col)];
         if covered.contains(&true) {
-            overlaps_uncovered |= inputs.pass == 1 && covered.contains(&false);
+            overlaps_uncovered |= inputs.mode == ApplyMode::Fallback && covered.contains(&false);
             continue;
         }
 
-        if inputs.pass == 0 {
+        if inputs.mode == ApplyMode::Preferred {
             match inputs.preferred[col as usize] {
                 Some(pref_idx) => {
                     if inputs.font_idx != pref_idx {
@@ -617,7 +781,12 @@ fn apply_shaped_output(
         let output_before = state.result.len();
         let mut pen_x = 0.0;
         let mut missing_glyph = false;
-        let needs_color = inputs.pass == 0 && inputs.preferred[col as usize].is_none();
+        let needs_color = inputs.mode == ApplyMode::SystemColor
+            || (inputs.mode == ApplyMode::Preferred && inputs.preferred[col as usize].is_none());
+        let fits_cell = matches!(inputs.mode, ApplyMode::SystemText | ApplyMode::SystemColor);
+        let cells_wide = glyph_cells_wide(inputs.cells, col, max_col);
+        let mut ink_left = f32::INFINITY;
+        let mut ink_right = f32::NEG_INFINITY;
         let mut has_color_glyph = false;
         for (info, pos) in group.iter().zip(&positions[first..next]) {
             let glyph_id = info.glyph_id as u16;
@@ -628,17 +797,25 @@ fn apply_shaped_output(
                 missing_glyph = true;
                 continue;
             }
-            if needs_color {
-                has_color_glyph |=
-                    crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id);
-            }
+            let color_glyph = inputs.loaded.is_color
+                && (needs_color || fits_cell || !inputs.loaded.has_truetype_outlines)
+                && crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id);
+            has_color_glyph |= color_glyph;
             if !inputs.loaded.has_truetype_outlines
                 && inputs.cells[col as usize].as_str() != " "
-                && !crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id)
+                && !color_glyph
                 && u32::from(glyph_id) != crate::charmap::charmap_lookup(inputs.font_ref, ' ')
             {
                 missing_glyph = true;
                 continue;
+            }
+            if fits_cell
+                && !color_glyph
+                && let Some([left, _, right, _]) =
+                    outline_glyph_bounds(inputs.font_ref, glyph_id, scale)
+            {
+                ink_left = ink_left.min(x_offset + left);
+                ink_right = ink_right.max(x_offset + right);
             }
             let y_offset = pos.y_offset as f32 * scale
                 + symbol_cell_y_offset(
@@ -654,13 +831,15 @@ fn apply_shaped_output(
                 glyph_id,
                 font_index: inputs.font_idx,
                 col,
-                cells_wide: glyph_cells_wide(inputs.cells, col, max_col),
+                cells_wide,
                 x_offset,
                 x_advance,
                 y_offset,
             });
         }
-        if needs_color && !has_color_glyph {
+        let capacity = font_system.cell_width as f32 * f32::from(cells_wide);
+        if (needs_color && !has_color_glyph) || (fits_cell && ink_right - ink_left > capacity + 1.0)
+        {
             state.result.truncate(output_before);
         } else if missing_glyph && state.result.len() != output_before {
             let glyphs = state.result.split_off(output_before);
@@ -669,6 +848,14 @@ fn apply_shaped_output(
                 glyphs,
             });
         } else if state.result.len() != output_before {
+            if fits_cell && !has_color_glyph && ink_left.is_finite() && ink_right.is_finite() {
+                let shift = (-ink_left)
+                    .max(0.0)
+                    .min((capacity - ink_right).max(-ink_left));
+                for glyph in &mut state.result[output_before..] {
+                    glyph.x_offset += shift;
+                }
+            }
             covered.fill(true);
         }
     }
@@ -687,7 +874,7 @@ fn all_visible_cells_covered(
 
 fn font_is_useful_for_preferred_pass(
     font_idx: usize,
-    font_faces: &[Arc<LazyFontFace>],
+    fonts: &FontSet,
     final_font: &LoadedFont,
     preferred: &[Option<usize>],
     wants_color: &[bool],
@@ -701,7 +888,7 @@ fn font_is_useful_for_preferred_pass(
 
         match preferred {
             Some(preferred_idx) => *preferred_idx == font_idx,
-            None if wants_color[col] => font_is_color_candidate(font_idx, font_faces, final_font),
+            None if wants_color[col] => font_is_color_candidate(font_idx, fonts, final_font),
             None => false,
         }
     })
@@ -709,10 +896,11 @@ fn font_is_useful_for_preferred_pass(
 
 fn font_is_color_candidate(
     font_idx: usize,
-    font_faces: &[Arc<LazyFontFace>],
+    fonts: &FontSet,
     final_font: &LoadedFont,
 ) -> bool {
-    font_faces
+    fonts
+        .faces
         .get(font_idx)
         .map(|font| font.is_color_hint)
         .unwrap_or(final_font.is_color)
@@ -770,7 +958,10 @@ pub(crate) fn cell_centering_y_offset(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::loader::LazyFontFace;
 
     #[test]
     fn shaping_runs_split_at_a_script_change_between_cells() {
@@ -834,6 +1025,7 @@ mod tests {
                 italic: None,
                 bold_italic: None,
             }],
+            ..Default::default()
         });
         let cells = ["A", " ", "S"].map(SmolStr::new);
         let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
@@ -896,6 +1088,7 @@ mod tests {
                 italic: None,
                 bold_italic: None,
             }],
+            ..Default::default()
         });
         let cells = ["f", "i", "i"].map(SmolStr::new);
         let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
@@ -968,7 +1161,10 @@ mod tests {
                 cells: &cells,
                 row_text: "A",
                 col_map: &[0],
-                font_faces: &[absent, regular, bold],
+                fonts: &FontSet {
+                    faces: vec![absent, regular, bold],
+                    ..Default::default()
+                },
                 family_variants: &[family(0, None), family(1, Some(2))],
                 preferred: &[Some(0)],
                 wants_color: &[false],
@@ -1003,7 +1199,7 @@ mod tests {
                     cells: &cells,
                     row_text: &row_text,
                     col_map: &col_map,
-                    font_faces: &[],
+                    fonts: &FontSet::default(),
                     preferred: &preferred,
                     wants_color: &[false; 3],
                     wants_nerd_symbol: &[false; 3],

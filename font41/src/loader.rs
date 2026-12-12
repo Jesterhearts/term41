@@ -8,6 +8,8 @@ use log::info;
 use log::warn;
 use read_fonts::FontRef;
 use read_fonts::TableProvider;
+use read_fonts::collections::IntSet;
+use read_fonts::tables::cmap::CmapIterLimits;
 
 use crate::color_tables::color_tables;
 use crate::families;
@@ -123,6 +125,88 @@ impl LazyFontFace {
 pub(crate) struct FontSet {
     pub(crate) faces: Vec<Arc<LazyFontFace>>,
     pub(crate) families: Vec<FamilyVariants>,
+    pub(crate) system: SystemFonts,
+}
+
+impl FontSet {
+    pub(crate) fn final_font_index(&self) -> usize {
+        self.faces.len()
+    }
+
+    pub(crate) fn system_font_index(
+        &self,
+        index: usize,
+    ) -> usize {
+        self.final_font_index() + 1 + index
+    }
+
+    pub(crate) fn face(
+        &self,
+        index: usize,
+    ) -> Option<&LazyFontFace> {
+        if let Some(face) = self.faces.get(index) {
+            return Some(face);
+        }
+        let system_index = index.checked_sub(self.system_font_index(0))?;
+        self.system
+            .faces
+            .get(system_index)
+            .map(|face| face.font.as_ref())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SystemFonts {
+    database: Option<Arc<fontdb::Database>>,
+    pub(crate) faces: Vec<SystemFace>,
+}
+
+pub(crate) struct SystemFace {
+    id: fontdb::ID,
+    pub(crate) font: Arc<LazyFontFace>,
+    coverage: OnceLock<Option<SystemCoverage>>,
+}
+
+pub(crate) struct SystemCoverage {
+    pub(crate) is_color: bool,
+    pub(crate) codepoints: IntSet<u32>,
+}
+
+impl SystemFace {
+    pub(crate) fn coverage<'a>(
+        &'a self,
+        system: &SystemFonts,
+    ) -> Option<&'a SystemCoverage> {
+        self.coverage
+            .get_or_init(|| {
+                system
+                    .database
+                    .as_ref()?
+                    .with_face_data(self.id, |data, index| {
+                        let font = FontRef::from_index(data, index).ok()?;
+                        let is_color = color_tables(&font).any();
+                        if !(is_color || font.glyf().is_ok() && font.loca(None).is_ok()) {
+                            return None;
+                        }
+                        let (_, _, cmap) = font.cmap().ok()?.best_subtable()?;
+                        let limits = CmapIterLimits::default_for_font(&font);
+                        let codepoints = cmap
+                            .iter_with_limits(limits)
+                            .filter_map(|(cp, glyph)| (glyph.to_u32() != 0).then_some(cp))
+                            .collect::<IntSet<_>>();
+                        (!codepoints.is_empty()).then_some(SystemCoverage {
+                            is_color,
+                            codepoints,
+                        })
+                    })?
+            })
+            .as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.font.loaded.get().and_then(Option::as_ref).is_some()
+    }
 }
 
 #[derive(Default)]
@@ -176,17 +260,17 @@ fn load_fonts(
             })
             .clone()
     };
-    let (faces, families) = load_fonts_from_database(&db, fonts_config.as_deref());
-    for face in &faces {
+    let fonts = load_fonts_from_database(db, fonts_config.as_deref());
+    for face in &fonts.faces {
         face.load();
     }
-    Arc::new(FontSet { faces, families })
+    Arc::new(fonts)
 }
 
-fn load_fonts_from_database(
-    db: &fontdb::Database,
+pub(crate) fn load_fonts_from_database(
+    db: Arc<fontdb::Database>,
     fonts_config: Option<&str>,
-) -> (Vec<Arc<LazyFontFace>>, Vec<FamilyVariants>) {
+) -> FontSet {
     let mut fonts: Vec<Arc<LazyFontFace>> = Vec::new();
     let mut family_variants: Vec<FamilyVariants> = Vec::new();
     let mut loaded_face_ids: HashSet<fontdb::ID> = HashSet::new();
@@ -205,7 +289,7 @@ fn load_fonts_from_database(
             };
 
             let Some(regular) = families::load_family_variant(
-                db,
+                &db,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -220,7 +304,7 @@ fn load_fonts_from_database(
                 continue;
             };
             let bold = families::load_family_variant(
-                db,
+                &db,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -232,7 +316,7 @@ fn load_fonts_from_database(
                 },
             );
             let italic = families::load_family_variant(
-                db,
+                &db,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -244,7 +328,7 @@ fn load_fonts_from_database(
                 },
             );
             let bold_italic = families::load_family_variant(
-                db,
+                &db,
                 &mut fonts,
                 &mut loaded_face_ids,
                 &family,
@@ -270,9 +354,47 @@ fn load_fonts_from_database(
         }
     }
 
-    families::append_nerd_symbol_fallback(db, &mut fonts, &mut loaded_face_ids);
+    families::append_nerd_symbol_fallback(&db, &mut fonts, &mut loaded_face_ids);
 
-    (fonts, family_variants)
+    let mut candidates: Vec<_> = db
+        .faces()
+        .filter(|face| !loaded_face_ids.contains(&face.id))
+        .collect();
+    candidates.sort_by_key(|face| {
+        (
+            face.style != fontdb::Style::Normal,
+            face.stretch != fontdb::Stretch::Normal,
+            face.weight.0.abs_diff(fontdb::Weight::NORMAL.0),
+            !face.monospaced,
+        )
+    });
+    let system_faces = candidates
+        .into_iter()
+        .filter_map(|face| {
+            let id = face.id;
+            let font = lazy_font_face(
+                &db,
+                id,
+                false,
+                false,
+                face.weight.0 >= 600,
+                face.style != fontdb::Style::Normal,
+            )?;
+            Some(SystemFace {
+                id,
+                font,
+                coverage: OnceLock::new(),
+            })
+        })
+        .collect();
+    FontSet {
+        faces: fonts,
+        families: family_variants,
+        system: SystemFonts {
+            database: Some(db),
+            faces: system_faces,
+        },
+    }
 }
 
 pub(crate) fn start_background_font_load(
@@ -309,14 +431,13 @@ impl<'a> LoadedFontCandidate<'a> {
 
 pub(crate) fn load_font_candidate<'a>(
     font_idx: usize,
-    font_faces: &[Arc<LazyFontFace>],
+    fonts: &FontSet,
     final_font: &'a LoadedFont,
 ) -> Option<LoadedFontCandidate<'a>> {
-    if let Some(font_face) = font_faces.get(font_idx) {
-        return font_face.load().map(LoadedFontCandidate::Lazy);
+    if font_idx == fonts.final_font_index() {
+        return Some(LoadedFontCandidate::Final(final_font));
     }
-
-    Some(LoadedFontCandidate::Final(final_font))
+    fonts.face(font_idx)?.load().map(LoadedFontCandidate::Lazy)
 }
 
 pub(crate) fn load_font(
