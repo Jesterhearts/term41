@@ -527,6 +527,23 @@ fn global_retention_limit(max_entries_per_cwd: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn wait_for_history_worker(
+        writer: &HistoryWriter,
+        timeout: Duration,
+    ) {
+        let (ready, worker_ready) = mpsc::channel();
+        assert!(
+            writer.submit(move |store| {
+                let _ = ready.send(store.map(|_| ()).map_err(ToString::to_string));
+            }),
+            "history worker rejected the readiness check"
+        );
+        worker_ready
+            .recv_timeout(timeout)
+            .expect("history worker did not report readiness")
+            .expect("history worker could not open the database");
+    }
+
     #[test]
     fn shutdown_reopens_history_before_draining_accepted_writes() {
         let dir = tempfile::tempdir().unwrap();
@@ -603,14 +620,7 @@ mod tests {
         .unwrap();
 
         // The worker records the database version before it runs its first job.
-        let (ready, ready_rx) = mpsc::channel();
-        assert!(writer.submit(move |store| {
-            let _ = ready.send(store.map(|_| ()).map_err(ToString::to_string));
-        }));
-        ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("history worker did not report readiness")
-            .expect("history worker could not open the database");
+        wait_for_history_worker(&writer, Duration::from_secs(5));
 
         history41::store_command(
             &external_store,
@@ -632,9 +642,7 @@ mod tests {
         let path = dir.path().join("history.sqlite3");
         drop(history41::open(&path).unwrap());
         let mut writer = spawn_history_writer(path.clone(), || {}).unwrap();
-        let (ready, worker_ready) = mpsc::channel();
-        assert!(writer.submit(move |store| ready.send(store.is_ok()).unwrap()));
-        assert!(worker_ready.recv_timeout(Duration::from_secs(15)).unwrap());
+        wait_for_history_worker(&writer, Duration::from_secs(15));
 
         let lock = rusqlite::Connection::open(&path).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -675,10 +683,14 @@ mod tests {
     fn contended_history_jobs_share_one_shutdown_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
-        drop(history41::open(&path).unwrap());
+        let mut writer = spawn_history_writer(path.clone(), || {}).unwrap();
+        // Opening the store takes a SQLite write lock during schema
+        // initialization.
+        wait_for_history_worker(&writer, HISTORY_TEST_TIMEOUT);
+
+        let key = history41::DirectoryKey::resolve(dir.path());
         let lock = rusqlite::Connection::open(&path).unwrap();
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let mut writer = spawn_history_writer(path, || {}).unwrap();
         let (failed, failures) = mpsc::channel();
         for index in 0..8 {
             let failed = failed.clone();
@@ -688,21 +700,31 @@ mod tests {
                     dir.path().into(),
                     &CommandEditorConfig::default()
                 ),
-                None,
+                Some(key.clone()),
                 move |error| failed.send(error).unwrap(),
             ));
         }
         drop(failed);
         let (done, stopped) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(8);
         let owner = thread::spawn(move || {
             drop(writer);
             let _ = done.send(());
         });
-        let shutdown = stopped.recv_timeout(Duration::from_secs(8));
+        let shutdown = stopped.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        // Drop can stop waiting while the worker is still draining. Keep the
+        // lock held until the callbacks arrive, within the same test deadline.
+        let mut failure_count = 0;
+        while failures
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {
+            failure_count += 1;
+        }
         lock.execute_batch("ROLLBACK").unwrap();
         owner.join().unwrap();
         shutdown.unwrap();
-        assert_eq!(failures.try_iter().count(), 8);
+        assert_eq!(failure_count, 8);
     }
 
     #[test]
