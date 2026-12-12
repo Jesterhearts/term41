@@ -5,7 +5,6 @@ use crate::DecColorState;
 use crate::Screen;
 use crate::color::ColorSource;
 use crate::dec::color::DEFAULT_TEXT_BG_INDEX;
-use crate::dec::color::erase_background_color;
 use crate::dec::color::table_color;
 use crate::screen::grid::Grid;
 
@@ -97,6 +96,18 @@ impl<'a> PaletteColorRemap<'a> {
     }
 }
 
+pub(crate) fn apply_palette_to_screens(
+    active: &mut Screen,
+    stash: &mut Screen,
+    palette: &ColorPalette,
+    dec_color: &DecColorState,
+) {
+    for screen in [active, stash] {
+        apply_screen_palette(screen, palette, dec_color);
+        sync_screen_erase_defaults(screen, dec_color);
+    }
+}
+
 pub(crate) fn apply_screen_palette(
     screen: &mut Screen,
     new_palette: &ColorPalette,
@@ -148,12 +159,16 @@ pub(crate) fn sync_screen_erase_defaults(
     screen: &mut Screen,
     dec_color: &DecColorState,
 ) {
-    screen.grid.default_bg = erase_background_color(dec_color, screen.bg);
-    screen.grid.default_bg_source = if dec_color.erase_to_screen {
-        ColorSource::Dec(DEFAULT_TEXT_BG_INDEX)
+    let (background, source) = if dec_color.erase_to_screen {
+        (
+            table_color(dec_color, DEFAULT_TEXT_BG_INDEX),
+            ColorSource::Dec(DEFAULT_TEXT_BG_INDEX),
+        )
     } else {
-        screen.bg_index
+        (screen.bg, screen.bg_index)
     };
+    screen.grid.default_bg = background;
+    screen.grid.default_bg_source = source;
 }
 
 fn remap_screen_palette_colors(

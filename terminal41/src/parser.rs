@@ -15,7 +15,6 @@ use crate::charset::CharacterSet;
 use crate::charset::GraphicSetSlot;
 use crate::dec::color::DecColorState;
 use crate::dec::color::effective_palette;
-use crate::dec::color::erase_background_color;
 use crate::dec::r#macro::MacroStore;
 use crate::dec::udk::UdkState;
 use crate::dec_color_state_from_palette;
@@ -28,6 +27,8 @@ use crate::screen::Screen;
 use crate::screen::StatusDisplayKind;
 use crate::screen::grid;
 use crate::screen::grid::Viewport;
+use crate::screen::palette_sync::apply_screen_palette;
+use crate::screen::palette_sync::sync_screen_erase_defaults;
 use crate::screen::row::LineAttr;
 
 mod csi;
@@ -514,18 +515,6 @@ fn can_negotiate_c1(modes: &TerminalModes) -> bool {
     !modes.vt52_mode && modes.conformance_level.supports_c1_negotiation()
 }
 
-fn sync_screen_erase_defaults(
-    screen: &mut Screen,
-    dec_color: &DecColorState,
-) {
-    screen.grid.default_bg = erase_background_color(dec_color, screen.bg);
-    screen.grid.default_bg_source = if dec_color.erase_to_screen {
-        crate::color::ColorSource::Dec(crate::dec::color::DEFAULT_TEXT_BG_INDEX)
-    } else {
-        screen.bg_index
-    };
-}
-
 #[bon::builder]
 pub(crate) fn apply_hard_reset_state(
     screen: &mut Screen,
@@ -564,11 +553,7 @@ pub(crate) fn apply_hard_reset_state(
         *on_alt_screen = false;
     }
     for s in [&mut *screen, &mut *stash] {
-        crate::screen::palette_sync::apply_screen_palette(s, palette, dec_color);
-        s.grid.default_fg = palette.fg;
-        s.grid.default_fg_source = crate::color::ColorSource::Default;
-        s.grid.default_bg = palette.bg;
-        s.grid.default_bg_source = crate::color::ColorSource::Default;
+        apply_screen_palette(s, palette, dec_color);
         screen::deactivate_page_memory(s, viewport);
         s.active_command_block_started = false;
         s.cursor = grid::Cursor::default();

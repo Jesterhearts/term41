@@ -43,8 +43,7 @@ use crate::report_color_table;
 use crate::screen;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
-use crate::screen::palette_sync::apply_screen_palette;
-use crate::screen::palette_sync::sync_screen_erase_defaults;
+use crate::screen::palette_sync::apply_palette_to_screens;
 
 #[derive(Debug)]
 pub(super) enum SpecialCsi {
@@ -702,10 +701,7 @@ fn apply_dec_color_defaults(
     runtime_colors: &RuntimeColorOverrides,
 ) {
     *palette = effective_runtime_palette(base_palette, runtime_colors, dec_color);
-    for screen in [active, stash] {
-        apply_screen_palette(screen, palette, dec_color);
-        sync_screen_erase_defaults(screen, dec_color);
-    }
+    apply_palette_to_screens(active, stash, palette, dec_color);
 }
 
 fn first_param(params: &Params) -> u16 {

@@ -30,7 +30,6 @@ use crate::parser::current_row_display_cols;
 use crate::parser::next_tab_stop;
 use crate::parser::prev_tab_stop;
 use crate::parser::row_display_cols;
-use crate::parser::sync_screen_erase_defaults;
 use crate::parser::valid_page_lines;
 use crate::parser::valid_screen_lines;
 use crate::parser::write::repeat_main_cell;
@@ -39,6 +38,7 @@ use crate::report::write_visibility_report;
 use crate::screen;
 use crate::screen::ActiveDisplay;
 use crate::screen::grid;
+use crate::screen::palette_sync::sync_screen_erase_defaults;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 

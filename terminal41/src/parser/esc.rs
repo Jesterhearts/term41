@@ -18,6 +18,7 @@ use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::row_display_cols;
 use crate::screen;
 use crate::screen::grid;
+use crate::screen::palette_sync::sync_screen_erase_defaults;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 
@@ -404,7 +405,7 @@ pub(crate) fn esc_apply(
         ParsedEscAction::RestoreCursor => {
             let screen_view = screen::screen_viewport(screen, viewport);
             screen::restore_cursor_slot(screen, &screen_view, palette);
-            crate::parser::sync_screen_erase_defaults(screen, dec_color);
+            sync_screen_erase_defaults(screen, dec_color);
         }
         ParsedEscAction::Index => {
             clamp_cursor_to_row_width(screen, viewport);

@@ -7,8 +7,7 @@ use crate::dec::color::effective_palette;
 use crate::dec::color::rebase_all_indexed_entries;
 use crate::dec::color::rebase_default_entries;
 use crate::dec::color::rebase_indexed_entry;
-use crate::screen::palette_sync::apply_screen_palette;
-use crate::screen::palette_sync::sync_screen_erase_defaults;
+use crate::screen::palette_sync::apply_palette_to_screens;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeColorOverrides {
@@ -102,10 +101,7 @@ pub(crate) fn apply_mutations(
     rebase_default_entries(dec_color, &old_runtime_palette, &new_runtime_palette);
 
     *palette = effective_palette(&new_runtime_palette, dec_color);
-    for screen in [active, stash] {
-        apply_screen_palette(screen, palette, dec_color);
-        sync_screen_erase_defaults(screen, dec_color);
-    }
+    apply_palette_to_screens(active, stash, palette, dec_color);
 }
 
 pub(crate) fn runtime_palette(

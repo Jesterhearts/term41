@@ -37,32 +37,15 @@ pub(crate) fn scroll_up_in_region(
     bottom: u32,
     n: u32,
 ) {
-    if n == 0 {
-        return;
-    }
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    let abs_top = first_visible + top as usize;
-    let abs_bottom = first_visible + bottom as usize;
-    let n = (n as usize).min(abs_bottom - abs_top + 1);
-    grid.record_scrolled_rows(abs_top..abs_bottom + 1);
-    sized::erase_split_at(grid, abs_top);
-    sized::erase_split_at(grid, abs_top + n);
-    sized::erase_split_at(grid, abs_bottom + 1);
-    grid.clear_predecessor_wrap(abs_top);
-    for _ in 0..n {
-        grid.rows.remove(abs_top);
-        grid.rows.insert(
-            abs_bottom,
-            Row::new_styled(
-                viewport.cols,
-                grid.default_fg,
-                grid.default_fg_source,
-                grid.default_bg,
-                grid.default_bg_source,
-            ),
-        );
-    }
-    shift_in_region(images, abs_top, abs_bottom, -(n as i64));
+    scroll_full_width(
+        grid,
+        viewport,
+        images,
+        top,
+        bottom,
+        n,
+        VerticalDirection::Up,
+    );
 }
 
 pub(crate) fn scroll_up_in_region_with_scrollback_policy(
@@ -91,16 +74,7 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
     grid.record_scrolled_rows(insert_at..grid.rows.len());
     sized::erase_split_at(grid, insert_at);
     for _ in 0..n {
-        grid.rows.insert(
-            insert_at,
-            Row::new_styled(
-                viewport.cols,
-                grid.default_fg,
-                grid.default_fg_source,
-                grid.default_bg,
-                grid.default_bg_source,
-            ),
-        );
+        grid.rows.insert(insert_at, blank_row(grid, viewport.cols));
     }
     shift_images_after_insert(images, insert_at, n);
     let popped_before = grid.total_popped;
@@ -116,33 +90,75 @@ pub(crate) fn scroll_down_in_region(
     bottom: u32,
     n: u32,
 ) {
+    scroll_full_width(
+        grid,
+        viewport,
+        images,
+        top,
+        bottom,
+        n,
+        VerticalDirection::Down,
+    );
+}
+
+enum VerticalDirection {
+    Up,
+    Down,
+}
+
+fn scroll_full_width(
+    grid: &mut Grid,
+    viewport: &Viewport,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    top: u32,
+    bottom: u32,
+    n: u32,
+    direction: VerticalDirection,
+) {
     if n == 0 {
         return;
     }
+
     let first_visible = grid.ensure_viewport_rows(viewport);
-    let abs_top = first_visible + top as usize;
-    let abs_bottom = first_visible + bottom as usize;
-    let n = (n as usize).min(abs_bottom - abs_top + 1);
-    grid.record_scrolled_rows(abs_top..abs_bottom + 1);
-    sized::erase_split_at(grid, abs_top);
-    sized::erase_split_at(grid, abs_bottom + 1 - n);
-    sized::erase_split_at(grid, abs_bottom + 1);
-    grid.clear_predecessor_wrap(abs_top);
-    grid.clear_predecessor_wrap(abs_bottom + 1 - n);
-    for _ in 0..n {
-        grid.rows.remove(abs_bottom);
-        grid.rows.insert(
-            abs_top,
-            Row::new_styled(
-                viewport.cols,
-                grid.default_fg,
-                grid.default_fg_source,
-                grid.default_bg,
-                grid.default_bg_source,
-            ),
-        );
+    let top = first_visible + top as usize;
+    let bottom = first_visible + bottom as usize;
+    let count = (n as usize).min(bottom - top + 1);
+    let split = match direction {
+        VerticalDirection::Up => top + count,
+        VerticalDirection::Down => bottom + 1 - count,
+    };
+    grid.record_scrolled_rows(top..bottom + 1);
+    sized::erase_split_at(grid, top);
+    sized::erase_split_at(grid, split);
+    sized::erase_split_at(grid, bottom + 1);
+    grid.clear_predecessor_wrap(top);
+
+    let (remove_at, insert_at, delta) = match direction {
+        VerticalDirection::Up => (top, bottom, -(count as i64)),
+        VerticalDirection::Down => {
+            // Break a wrap from retained text into the rows being removed.
+            grid.clear_predecessor_wrap(split);
+            (bottom, top, count as i64)
+        }
+    };
+    for _ in 0..count {
+        grid.rows.remove(remove_at);
+        grid.rows.insert(insert_at, blank_row(grid, viewport.cols));
     }
-    shift_in_region(images, abs_top, abs_bottom, n as i64);
+    shift_in_region(images, top, bottom, delta);
+}
+
+fn blank_row(
+    grid: &Grid,
+    cols: u32,
+) -> Row {
+    Row::new_styled(
+        cols,
+        grid.default_fg,
+        grid.default_fg_source,
+        grid.default_bg,
+        grid.default_bg_source,
+    )
 }
 
 fn shift_images_after_insert(

@@ -317,17 +317,6 @@ pub fn table_color(
     state.table[index as usize]
 }
 
-pub fn erase_background_color(
-    state: &DecColorState,
-    current_bg: Srgb<u8>,
-) -> Srgb<u8> {
-    if state.erase_to_screen {
-        table_color(state, DEFAULT_TEXT_BG_INDEX)
-    } else {
-        current_bg
-    }
-}
-
 /// Resolve alternate text-color assignment for the given cell style.
 pub fn alternate_assignment_for_style(
     state: &DecColorState,

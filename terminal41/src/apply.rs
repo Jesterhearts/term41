@@ -16,8 +16,7 @@ use crate::graphics;
 use crate::parser::CsiPreparation;
 use crate::parser::csi_preparation;
 use crate::screen;
-use crate::screen::palette_sync::apply_screen_palette;
-use crate::screen::palette_sync::sync_screen_erase_defaults;
+use crate::screen::palette_sync::apply_palette_to_screens;
 use crate::snapshot_dirty;
 use crate::snapshot_dirty::SearchDirtyScope;
 use crate::snapshot_dirty::SnapshotDirtyScope;
@@ -41,10 +40,12 @@ fn apply_dec_color_defaults(terminal: &mut Terminal) {
         &terminal.runtime_colors,
         &terminal.dec_color,
     );
-    for screen in [&mut terminal.active, &mut terminal.stash] {
-        apply_screen_palette(screen, &terminal.palette, &terminal.dec_color);
-        sync_screen_erase_defaults(screen, &terminal.dec_color);
-    }
+    apply_palette_to_screens(
+        &mut terminal.active,
+        &mut terminal.stash,
+        &terminal.palette,
+        &terminal.dec_color,
+    );
 }
 
 pub(crate) fn define_macro(
