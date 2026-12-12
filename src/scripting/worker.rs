@@ -107,6 +107,24 @@ pub fn supervise(
             });
         })?;
 
+    supervise_channels(
+        updates,
+        &input_tx,
+        &output_rx,
+        report,
+        input_consumed,
+        Instant::now,
+    )
+}
+
+fn supervise_channels(
+    updates: &mpsc::Receiver<ScriptInput>,
+    input_tx: &mpsc::SyncSender<ScriptInput>,
+    output_rx: &mpsc::Receiver<(Instant, Option<ScriptOutput>)>,
+    report: &impl Fn(ScriptOutput),
+    input_consumed: &impl Fn(),
+    mut now: impl FnMut() -> Instant,
+) -> io::Result<()> {
     let mut next = None;
     let mut deadline = None;
     loop {
@@ -127,15 +145,15 @@ pub fn supervise(
         if let Some(input) = next.take() {
             match input_tx.try_send(input) {
                 Ok(()) => {
-                    deadline.get_or_insert_with(|| Instant::now() + WORKER_DEADLINE);
+                    deadline.get_or_insert_with(|| now() + WORKER_DEADLINE);
                 }
                 Err(mpsc::TrySendError::Full(input)) => next = Some(input),
                 Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
         }
-        match receive_worker_output(&output_rx, deadline)? {
+        match receive_worker_output(output_rx, deadline, now())? {
             WorkerReply::Update(output) => {
-                deadline = Some(Instant::now() + WORKER_DEADLINE);
+                deadline = Some(now() + WORKER_DEADLINE);
                 report(output);
             }
             WorkerReply::Finished => return Ok(()),
@@ -154,10 +172,9 @@ enum WorkerReply {
 fn receive_worker_output(
     output: &mpsc::Receiver<(Instant, Option<ScriptOutput>)>,
     deadline: Option<Instant>,
+    now: Instant,
 ) -> io::Result<WorkerReply> {
-    let remaining = deadline.map_or(CHECK_INTERVAL, |at| {
-        at.saturating_duration_since(Instant::now())
-    });
+    let remaining = deadline.map_or(CHECK_INTERVAL, |at| at.saturating_duration_since(now));
     // A zero-duration receive still checks for replies that arrived while
     // the supervisor was not scheduled.
     match output.recv_timeout(remaining.min(CHECK_INTERVAL)) {
@@ -184,6 +201,45 @@ fn worker_timeout() -> io::Error {
 
 #[cfg(test)]
 #[test]
+fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
+    let startup = Instant::now();
+    let snapshot = startup + WORKER_DEADLINE * 2;
+    let deadline = snapshot + WORKER_DEADLINE;
+    for received_at in [deadline, deadline + Duration::from_nanos(1)] {
+        let (send_update, updates) = mpsc::channel();
+        let (input_tx, worker_inputs) = mpsc::sync_channel(1);
+        let (send_reply, replies) = mpsc::sync_channel(1);
+        let mut timestamps = [startup, snapshot, received_at].into_iter();
+        let result = supervise_channels(
+            &updates,
+            &input_tx,
+            &replies,
+            &|_| panic!("unexpected script output"),
+            &|| {},
+            || {
+                let now = timestamps.next().expect("worker should have finished");
+                if now == startup {
+                    // The first poll starts idle. The snapshot arrives during
+                    // that poll.
+                    send_update.send(ScriptInput::default()).unwrap();
+                }
+                if now == received_at {
+                    worker_inputs.try_recv().unwrap();
+                    send_reply.send((received_at, None)).unwrap();
+                }
+                now
+            },
+        );
+        if received_at == deadline {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
     let (send, replies) = mpsc::sync_channel(1);
     let now = Instant::now();
@@ -191,18 +247,18 @@ fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
     send.send((deadline, Some(ScriptOutput::default())))
         .unwrap();
     assert!(matches!(
-        receive_worker_output(&replies, Some(deadline)),
+        receive_worker_output(&replies, Some(deadline), now),
         Ok(WorkerReply::Update(_))
     ));
     send.send((now, Some(ScriptOutput::default()))).unwrap();
     assert_eq!(
-        receive_worker_output(&replies, Some(deadline))
+        receive_worker_output(&replies, Some(deadline), now)
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
     );
     assert_eq!(
-        receive_worker_output(&replies, Some(deadline))
+        receive_worker_output(&replies, Some(deadline), now)
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
