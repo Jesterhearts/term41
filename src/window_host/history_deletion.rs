@@ -18,6 +18,7 @@ pub(crate) struct HistoryDeletionEntry {
     pub(crate) command: String,
     pub(crate) cwd: String,
     logical_cwd: std::path::PathBuf,
+    row: Arc<renderer41::HistoryDeletionRow>,
     pub(crate) key: history41::HistoryEntryKey,
 }
 
@@ -54,6 +55,14 @@ impl HistoryDeletionView {
         self.load == HistoryDeletionLoad::Ready && self.render.was_presented_at(geometry)
     }
 
+    pub(crate) fn pan_text(
+        &mut self,
+        geometry: renderer41::card::ConsentGeometry,
+        pan: renderer41::HistoryDeletionPan,
+    ) -> bool {
+        self.render.pan_text(geometry, pan)
+    }
+
     pub(crate) fn invalidate_presentation(&mut self) {
         self.render.invalidate_presentation();
     }
@@ -66,7 +75,9 @@ pub(crate) fn history_deletion_view(
         .into_iter()
         .map(|entry| {
             let cwd = entry.directory_label();
+            let row = Arc::new(renderer41::HistoryDeletionRow::new(&entry.command, &cwd));
             HistoryDeletionEntry {
+                row,
                 command: entry.command,
                 cwd,
                 logical_cwd: entry.cwd,
@@ -92,13 +103,7 @@ pub(crate) fn set_history_deletion_query(
     let rows = view
         .displayed
         .iter()
-        .map(|&idx| {
-            let entry = &view.entries[idx];
-            renderer41::HistoryDeletionRow {
-                command: entry.command.clone(),
-                cwd: entry.cwd.clone(),
-            }
-        })
+        .map(|&idx| Arc::clone(&view.entries[idx].row))
         .collect();
     view.render = renderer41::HistoryDeletionView::new(query, rows);
 }
@@ -239,6 +244,11 @@ mod tests {
         assert!(Arc::ptr_eq(&scrolled.rows, &first.rows));
         assert_eq!(scrolled.rows.len(), 10_000);
         assert_eq!(view.displayed.len(), 10_000);
+        set_history_deletion_query(&mut view, "build".into());
+        let filtered = view.render_view();
+        let idx = view.displayed[0];
+        assert!(Arc::ptr_eq(&filtered.rows[0], &view.entries[idx].row));
+        assert_eq!(filtered.scroll, 0);
     }
 
     #[cfg(unix)]

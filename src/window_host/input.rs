@@ -247,6 +247,21 @@ fn handle_history_deletion_key(
         Key::Named(NamedKey::ArrowDown) => {
             scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(1))
         }
+        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+            let forward = *key == Key::Named(NamedKey::ArrowRight);
+            let pan = if modifiers.shift_key() {
+                renderer41::HistoryDeletionPan::Page { forward }
+            } else {
+                renderer41::HistoryDeletionPan::Columns(if forward { 1 } else { -1 })
+            };
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Text(pan));
+        }
+        Key::Named(NamedKey::Home | NamedKey::End) => scroll_host_history_deletion(
+            host,
+            HistoryDeletionScroll::Text(renderer41::HistoryDeletionPan::Edge {
+                forward: *key == Key::Named(NamedKey::End),
+            }),
+        ),
         Key::Named(NamedKey::PageUp) => {
             scroll_host_history_deletion(host, HistoryDeletionScroll::Page { forward: false })
         }
@@ -3248,7 +3263,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
         let store = history41::open(&path).unwrap();
-        for command in ["cargo test", "cargo build"] {
+        let long_command = format!("cargo test {}\nTAIL", "a".repeat(160));
+        for command in [long_command.as_str(), "cargo build"] {
             history41::store_command(
                 &store,
                 history_runtime::store_request(
@@ -3346,6 +3362,16 @@ mod tests {
         press(&mut host);
         assert!(host.modals.confirmation.is_none());
 
+        assert!(handle_history_deletion_key(
+            &mut host,
+            &Key::Named(NamedKey::End),
+            ModifiersState::empty(),
+        ));
+        let mut panned = snapshot(&host);
+        assert!(!panned.pan_text(geometry(&host), renderer41::HistoryDeletionPan::Columns(1)));
+        assert!(panned.pan_text(geometry(&host), renderer41::HistoryDeletionPan::Columns(-1)));
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
         acknowledge(&host);
         enter(&mut host, false);
         assert!(host.modals.confirmation.is_some());

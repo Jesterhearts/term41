@@ -42,6 +42,7 @@ pub use tab_ui::TabMenuAction;
 pub use tab_ui::TabMenuItem;
 pub use ui_state::CommandPaletteView;
 pub use ui_state::HistoryConfirmationModal;
+pub use ui_state::HistoryDeletionPan;
 pub use ui_state::HistoryDeletionRow;
 pub use ui_state::HistoryDeletionView;
 pub use ui_state::Overlays;

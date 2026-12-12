@@ -15,6 +15,7 @@ pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_row_at;
 pub use history_confirmation::history_confirmation_fits;
 pub use history_confirmation::history_confirmation_modal;
+pub(crate) use history_deletion::HistoryReviewText;
 pub use history_deletion::history_deletion;
 pub use history_deletion::history_deletion_visible_rows;
 pub use image_tooltip::image_tooltip;

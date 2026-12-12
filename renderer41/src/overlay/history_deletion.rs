@@ -1,5 +1,10 @@
+use smol_str::SmolStr;
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::Label;
 use super::Overlay;
 use super::QueryLine;
+use crate::HistoryDeletionPan;
 use crate::HistoryDeletionView;
 use crate::PreeditField;
 use crate::PreeditState;
@@ -9,6 +14,79 @@ use crate::layout::FrameLayout;
 use crate::layout::truncate_command_label;
 
 const HEADER_ROWS: usize = 5;
+const TEXT_CHECKPOINT_COLUMNS: usize = 32;
+const MAX_GRAPHEME_BYTES: usize = 64;
+
+pub(crate) struct HistoryReviewText {
+    escaped: String,
+    checkpoints: Vec<(usize, usize)>,
+    width: usize,
+}
+
+impl HistoryReviewText {
+    pub(crate) fn new(
+        text: &str,
+        escape_backslash: bool,
+    ) -> Self {
+        let mut escaped = String::with_capacity(text.len());
+        for grapheme in text.graphemes(true) {
+            for ch in grapheme.chars() {
+                if grapheme.len() > MAX_GRAPHEME_BYTES && !ch.is_ascii() {
+                    escaped.extend(ch.escape_unicode());
+                } else if matches!(ch, '\'' | '"') || (ch == '\\' && !escape_backslash) {
+                    escaped.push(ch);
+                } else {
+                    escaped.extend(ch.escape_debug());
+                }
+            }
+        }
+        let mut checkpoints = vec![(0, 0)];
+        let mut width = 0;
+        for (byte, grapheme) in escaped.grapheme_indices(true) {
+            if width - checkpoints.last().unwrap().0 >= TEXT_CHECKPOINT_COLUMNS {
+                checkpoints.push((width, byte));
+            }
+            width += crate::text::chrome_grapheme_width(grapheme);
+        }
+        Self {
+            escaped,
+            checkpoints,
+            width,
+        }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    fn cells(
+        &self,
+        start: usize,
+        columns: usize,
+    ) -> Vec<SmolStr> {
+        let start = start.min(self.width.saturating_sub(columns));
+        let checkpoint = self.checkpoints.partition_point(|&(col, _)| col <= start) - 1;
+        let (mut col, byte) = self.checkpoints[checkpoint];
+        let end = start.saturating_add(columns);
+        let mut cells = Vec::new();
+        for grapheme in self.escaped[byte..].graphemes(true) {
+            let next = col + crate::text::chrome_grapheme_width(grapheme);
+            if next > end {
+                break;
+            }
+            if next > start {
+                if col < start {
+                    cells.resize(next - start, SmolStr::default());
+                } else {
+                    cells.push(SmolStr::new(grapheme));
+                    cells.resize(next - start, SmolStr::default());
+                }
+            }
+            col = next;
+        }
+        cells
+    }
+}
 
 struct HistoryPanel {
     width: usize,
@@ -46,6 +124,62 @@ fn history_panel(geometry: ConsentGeometry) -> HistoryPanel {
         top: geometry.tab_bar_h + margin as f32 * cell_h,
         header_rows,
         result_rows,
+    }
+}
+
+fn text_columns(panel_width: usize) -> (usize, usize) {
+    let available = panel_width.saturating_sub(5);
+    let command = (available * 2 / 3).min(available.saturating_sub(2));
+    (command, available - command)
+}
+
+impl HistoryDeletionView {
+    fn max_text_scroll(
+        &self,
+        panel_width: usize,
+    ) -> usize {
+        let (command_columns, cwd_columns) = text_columns(panel_width);
+        let (command, cwd) = self.max_columns;
+        command
+            .saturating_sub(command_columns)
+            .max(cwd.saturating_sub(cwd_columns))
+    }
+
+    pub fn pan_text(
+        &mut self,
+        geometry: ConsentGeometry,
+        pan: HistoryDeletionPan,
+    ) -> bool {
+        let panel = history_panel(geometry);
+        if panel.result_rows == 0 {
+            return false;
+        }
+        let max_scroll = self.max_text_scroll(panel.width);
+        let start = self.text_scroll.min(max_scroll);
+        let next = match pan {
+            HistoryDeletionPan::Columns(delta) => {
+                start.saturating_add_signed(delta).min(max_scroll)
+            }
+            HistoryDeletionPan::Page { forward } => {
+                let (command, cwd) = text_columns(panel.width);
+                let step = command.min(cwd).saturating_sub(1).max(1);
+                if forward {
+                    start.saturating_add(step).min(max_scroll)
+                } else {
+                    start.saturating_sub(step)
+                }
+            }
+            HistoryDeletionPan::Edge { forward } => {
+                if forward {
+                    max_scroll
+                } else {
+                    0
+                }
+            }
+        };
+        let changed = next != self.text_scroll;
+        self.text_scroll = next;
+        changed
     }
 }
 
@@ -121,16 +255,30 @@ pub fn history_deletion(
         );
     }
     let count = history_view.rows.len();
+    let max_text_scroll = history_view.max_text_scroll(panel.width);
+    let text_scroll = history_view.text_scroll.min(max_text_scroll);
+    let pan_hint = if max_text_scroll > 0 {
+        "←/→ pan. "
+    } else {
+        ""
+    };
     if panel.header_rows == HEADER_ROWS {
         let instructions = if resize {
-            "Resize to review results. Escape cancels."
+            "Resize to review results. Escape cancels.".to_owned()
         } else if history_view.ready {
-            "Type to filter. Enter reviews deletion. Escape cancels."
+            format!("{pan_hint}Enter reviews deletion. Escape cancels.")
         } else {
-            "History changed. Escape cancels."
+            "History changed. Escape cancels.".to_owned()
         };
-        label(&mut overlay, instructions, 2);
-        label(&mut overlay, &format!("{count} matches"), 3);
+        label(&mut overlay, &instructions, 2);
+        let status = if max_text_scroll > 0 {
+            format!(
+                "{count} matches · Pan {text_scroll}/{max_text_scroll} · Shift: page · Home/End"
+            )
+        } else {
+            format!("{count} matches")
+        };
+        label(&mut overlay, &status, 3);
         overlay.rect(
             (
                 panel_x + 1.0,
@@ -144,13 +292,14 @@ pub fn history_deletion(
         let instructions = if resize {
             "Resize to see results. Esc cancels.".to_owned()
         } else if history_view.ready {
-            format!("{count} matches. Enter reviews. Esc cancels.")
+            format!("{pan_hint}{count} matches. Enter reviews. Esc cancels.")
         } else {
             "History changed. Esc cancels.".to_owned()
         };
         label(&mut overlay, &instructions, 2);
     }
 
+    let (command_cells, cwd_cells) = text_columns(panel.width);
     for (visible_idx, entry) in history_view
         .rows
         .iter()
@@ -164,17 +313,22 @@ pub fn history_deletion(
             style,
             style.control,
         );
-        let command_cells = text_cells.saturating_mul(2) / 3;
-        let cwd_cells = text_cells.saturating_sub(command_cells + 1);
-        let command = truncate_command_label(&entry.command, command_cells);
-        let cwd = truncate_command_label(&entry.cwd, cwd_cells);
-        overlay.label(&command, panel_x + layout.cell_w, row_y, text_fg);
-        overlay.label(
-            &cwd,
-            panel_x + (command_cells + 2) as f32 * layout.cell_w,
-            row_y,
-            hint_fg,
-        );
+        overlay.labels.extend([
+            Label {
+                cells: entry.command.cells(text_scroll, command_cells),
+                x: label_x,
+                y: row_y,
+                color: text_fg,
+                round_y_up: false,
+            },
+            Label {
+                cells: entry.cwd.cells(text_scroll, cwd_cells),
+                x: panel_x + (command_cells + 2) as f32 * layout.cell_w,
+                y: row_y,
+                color: hint_fg,
+                round_y_up: false,
+            },
+        ]);
     }
 
     render_history_deletion_scrollbar(
@@ -233,10 +387,7 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
     let mut view = HistoryDeletionView::new(
         "cargo".into(),
         ["cargo test", "cargo build"]
-            .map(|command| crate::HistoryDeletionRow {
-                command: command.into(),
-                cwd: "/tmp".into(),
-            })
+            .map(|command| crate::HistoryDeletionRow::new(command, "/tmp").into())
             .into(),
     );
     let mut result_labels = |size, scroll| {
@@ -264,4 +415,77 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
     assert_eq!(result_labels((640.0, 88.0), 1), ["cargo build", "/tmp"]);
     assert!(result_labels((640.0, 87.0), 0).is_empty());
     assert!(result_labels((79.0, 88.0), 0).is_empty());
+}
+
+#[test]
+fn panning_reaches_both_escaped_tails_in_a_compact_review() {
+    let layout = FrameLayout {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        baseline: 12.0,
+        gutter_px: 0.0,
+        tab_bar_h: 24.0,
+        block_y_offset: 0.0,
+    };
+    let style = CardStyle::consent(layout.cell_h);
+    let geometry = ConsentGeometry {
+        cell: (8.0, 16.0),
+        surface: (104.0, 88.0),
+        tab_bar_h: 24.0,
+    };
+    let mut view = HistoryDeletionView::new(
+        "echo".into(),
+        [crate::HistoryDeletionRow::new("echo \r\n\t\x1b\\🍋", "/tmp/\\x80\nDIR").into()].into(),
+    );
+    let labels = |view: &HistoryDeletionView| {
+        let overlay = history_deletion(view, &layout, &style, geometry.surface, None);
+        let labels: Vec<_> = overlay
+            .labels
+            .iter()
+            .filter(|label| label.y == 72.0)
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels[0].cells.len() <= 5);
+        assert!(labels[1].cells.len() <= 3);
+        (labels[0].cells.concat(), labels[1].cells.concat())
+    };
+    assert_eq!(labels(&view), ("echo ".into(), "/tm".into()));
+    assert!(!view.was_presented_at(geometry));
+    view.acknowledge_if_reviewable(geometry, std::time::Instant::now());
+    let mut command = String::new();
+    let mut cwd = String::new();
+    loop {
+        let (command_window, cwd_window) = labels(&view);
+        command.extend(command_window.chars().take(1));
+        cwd.extend(cwd_window.chars().take(1));
+        if !view.pan_text(geometry, HistoryDeletionPan::Columns(1)) {
+            assert_eq!(command_window, r"}\\🍋");
+            assert_eq!(cwd_window, "DIR");
+            break;
+        }
+    }
+    assert!(command.starts_with(r"echo \r\n\t\u{1b}"));
+    assert!(cwd.starts_with(r"/tmp/\x80\n"));
+    assert!(view.was_presented_at(geometry));
+    assert!(view.pan_text(geometry, HistoryDeletionPan::Edge { forward: false }));
+    assert_eq!(labels(&view), ("echo ".into(), "/tm".into()));
+    assert!(view.pan_text(geometry, HistoryDeletionPan::Page { forward: true }));
+    assert_eq!(view.text_scroll, 2);
+}
+
+#[test]
+fn long_text_windows_use_checkpoints_and_keep_wide_glyphs_whole() {
+    let prefix = "🇺🇦界".repeat(20_000);
+    let text = HistoryReviewText::new(&format!("{prefix}END"), true);
+    let cells = crate::text::chrome_cells(&prefix, usize::MAX);
+    let boundary = cells.len();
+    assert_eq!(text.width(), boundary + 3);
+    assert!(text.checkpoints.last().unwrap().0 > boundary - TEXT_CHECKPOINT_COLUMNS);
+    assert_eq!(text.cells(boundary, 3).concat(), "END");
+    let split = text.cells(boundary - 1, 3);
+    assert_eq!(split, ["", "E", "N"]);
+    let oversized_cluster = "\u{903}".repeat(128);
+    let text = HistoryReviewText::new(&format!("{oversized_cluster}END"), true);
+    assert!(!text.escaped.contains('\u{903}'));
+    assert_eq!(text.cells(usize::MAX, 3).concat(), "END");
 }

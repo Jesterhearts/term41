@@ -19,6 +19,7 @@ use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::history_deletion::HistoryDeletionLoad;
+use super::history_deletion::HistoryDeletionView;
 use super::history_deletion_view;
 use super::notify_interaction_changed;
 use super::scroll_history_deletion_view;
@@ -367,6 +368,7 @@ pub(crate) fn update_history_deletion_query(
 pub(crate) enum HistoryDeletionScroll {
     Lines(isize),
     Page { forward: bool },
+    Text(renderer41::HistoryDeletionPan),
 }
 
 pub(crate) fn scroll_host_history_deletion(
@@ -375,16 +377,24 @@ pub(crate) fn scroll_host_history_deletion(
 ) {
     let mut state = host.render.input_state.lock();
     let geometry = super::consent_geometry(&state, host.metrics.window_size);
-    let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
-    let delta = match scroll {
-        HistoryDeletionScroll::Lines(lines) => lines,
-        HistoryDeletionScroll::Page { forward: true } => visible_rows as isize,
-        HistoryDeletionScroll::Page { forward: false } => -(visible_rows as isize),
-    };
     let Some(view) = state.history_deletion.as_mut() else {
         return;
     };
-    scroll_history_deletion_view(view, delta, visible_rows);
+    let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
+    match scroll {
+        HistoryDeletionScroll::Text(pan) => {
+            if !view.pan_text(geometry, pan) {
+                return;
+            }
+        }
+        HistoryDeletionScroll::Lines(delta) => {
+            scroll_history_deletion_view(view, delta, visible_rows)
+        }
+        HistoryDeletionScroll::Page { forward } => {
+            let rows = visible_rows as isize;
+            scroll_history_deletion_view(view, if forward { rows } else { -rows }, visible_rows);
+        }
+    }
     drop(state);
     notify_interaction_changed(
         &host.input,
@@ -755,7 +765,10 @@ fn queue_history_deletion_load(
                         "Could not load persistent history".to_owned()
                     })
                 });
-            proxy.send_event(WindowMessage::AllHistoryLoaded(generation, entries));
+            proxy.send_event(WindowMessage::AllHistoryLoaded(
+                generation,
+                entries.map(history_deletion_view),
+            ));
         })
     })
 }
@@ -793,17 +806,18 @@ pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
 pub(crate) fn show_history_deletion(
     host: &mut WindowHost,
     generation: u64,
-    entries: Result<Vec<history41::StoredHistoryEntry>, String>,
+    loaded: Result<HistoryDeletionView, String>,
 ) {
     let mut state = host.render.input_state.lock();
     if let Some(view) = state.history_deletion.as_mut() {
         if view.load != HistoryDeletionLoad::Pending(generation) {
             return;
         }
-        match entries {
-            Ok(entries) => {
-                let mut refreshed = history_deletion_view(entries);
-                set_history_deletion_query(&mut refreshed, view.query().to_owned());
+        match loaded {
+            Ok(mut refreshed) => {
+                if !view.query().is_empty() {
+                    set_history_deletion_query(&mut refreshed, view.query().to_owned());
+                }
                 *view = refreshed;
                 drop(state);
                 notify_interaction_changed(
@@ -830,11 +844,11 @@ pub(crate) fn show_history_deletion(
     if super::modal_input_owner(host).is_some() {
         return;
     }
-    match entries {
-        Ok(entries) if entries.is_empty() => show_toast(host, "Persistent history is empty"),
-        Ok(entries) => {
+    match loaded {
+        Ok(view) if view.entries.is_empty() => show_toast(host, "Persistent history is empty"),
+        Ok(view) => {
             super::stop_selection_drag(&mut host.mouse);
-            host.render.input_state.lock().history_deletion = Some(history_deletion_view(entries));
+            host.render.input_state.lock().history_deletion = Some(view);
             notify_interaction_changed(
                 &host.input,
                 &mut host.render,

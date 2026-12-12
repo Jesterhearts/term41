@@ -130,9 +130,27 @@ pub struct CommandPaletteView {
     pub show_cursor: bool,
 }
 
+pub enum HistoryDeletionPan {
+    Columns(isize),
+    Page { forward: bool },
+    Edge { forward: bool },
+}
+
 pub struct HistoryDeletionRow {
-    pub command: String,
-    pub cwd: String,
+    pub(crate) command: crate::overlay::HistoryReviewText,
+    pub(crate) cwd: crate::overlay::HistoryReviewText,
+}
+
+impl HistoryDeletionRow {
+    pub fn new(
+        command: &str,
+        directory_label: &str,
+    ) -> Self {
+        Self {
+            command: crate::overlay::HistoryReviewText::new(command, true),
+            cwd: crate::overlay::HistoryReviewText::new(directory_label, false),
+        }
+    }
 }
 
 /// History deletion results in display order, shared between redraws.
@@ -140,21 +158,28 @@ pub struct HistoryDeletionRow {
 pub struct HistoryDeletionView {
     pub ready: bool,
     pub query: String,
-    pub rows: std::sync::Arc<[HistoryDeletionRow]>,
+    pub rows: std::sync::Arc<[std::sync::Arc<HistoryDeletionRow>]>,
     pub scroll: usize,
+    pub(crate) text_scroll: usize,
+    pub(crate) max_columns: (usize, usize),
     presented: crate::card::ConsentPresentation,
 }
 
 impl HistoryDeletionView {
     pub fn new(
         query: String,
-        rows: std::sync::Arc<[HistoryDeletionRow]>,
+        rows: std::sync::Arc<[std::sync::Arc<HistoryDeletionRow>]>,
     ) -> Self {
+        let max_columns = rows.iter().fold((0, 0), |(command, cwd), row| {
+            (command.max(row.command.width()), cwd.max(row.cwd.width()))
+        });
         Self {
             ready: true,
             query,
             rows,
             scroll: 0,
+            text_scroll: 0,
+            max_columns,
             presented: Default::default(),
         }
     }
