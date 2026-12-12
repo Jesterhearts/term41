@@ -92,6 +92,27 @@ pub(super) fn shell_edit_bytes(
     Ok(ShellEdit { bytes, insertion })
 }
 
+pub(super) fn bash_multiline_cursor_edit(
+    text: &str,
+    from: usize,
+    to: usize,
+    app_cursor: bool,
+) -> Option<ShellEdit> {
+    if !text.contains('\n')
+        || !text.bytes().all(|byte| matches!(byte, b'\n' | b' '..=b'~'))
+        || from > text.len()
+        || to > text.len()
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    move_cursor(&mut bytes, from, to, app_cursor);
+    Some(ShellEdit {
+        bytes,
+        insertion: 0..0,
+    })
+}
+
 fn insert_text(
     bytes: &mut Vec<u8>,
     text: &str,

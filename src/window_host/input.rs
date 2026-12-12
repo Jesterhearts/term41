@@ -823,11 +823,21 @@ fn handle_command_editor_input(
     if !super::shell_editing_active(target) {
         return Ok(false);
     }
+    let multiline_arrow = matches!(
+        input,
+        EditorInput::HistoryPrevious
+            | EditorInput::HistoryNext
+            | EditorInput::Vim(commands41::VimKey::ArrowUp | commands41::VimKey::ArrowDown)
+    ) && super::shell_editing::has_multiline_draft(target);
     let command_words = super::editor_command_words(host, tab_id, &config);
     let (context, prompt) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
-            return Ok(false);
+            return if multiline_arrow {
+                Err("The shell prompt is not ready for Up/Down movement")
+            } else {
+                Ok(false)
+            };
         };
         (context, terminal.shell_prompt_id())
     };
@@ -931,12 +941,14 @@ fn handle_command_editor_input(
     if handled {
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
-        let allow_handoff = can_forward_key && shell_handoff_key(key, modifiers);
+        let allow_handoff =
+            !multiline_arrow && can_forward_key && shell_handoff_key(key, modifiers);
         let policy = match input {
             EditorInput::Vim(commands41::VimKey::Escape) => {
                 super::shell_editing::ShellEditPolicy::KeepVimMode
             }
             EditorInput::Cancel if !control_c => super::shell_editing::ShellEditPolicy::ClearDraft,
+            _ if multiline_arrow => super::shell_editing::ShellEditPolicy::MultilineArrow,
             _ if allow_handoff => super::shell_editing::ShellEditPolicy::Handoff,
             _ => super::shell_editing::ShellEditPolicy::Local,
         };
@@ -3646,6 +3658,168 @@ mod tests {
             let inserted = format!("\x1b[200~{line}\x1b[201~");
             let expected = [inserted.as_bytes(), native_bytes, b"\x7f"].concat();
             assert_eq!(read_pty_until(&mut reader, b"\x7f", timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_multiline_up_keeps_the_draft_and_does_not_write_native_keys() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for (shell, draft, deferred) in [
+            (Some(hooks41::Shell::Bash), "one\ncafe\u{301}", false),
+            (Some(hooks41::Shell::Bash), "one\ntwo\tthree", true),
+            (Some(hooks41::Shell::Zsh), "one\ntwo", false),
+            (None, "one\ntwo", false),
+        ] {
+            let (mut host, replies) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.clipboard.set(ClipboardKind::Clipboard, draft);
+            let (mut endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            endpoint.hooked_shell = shell;
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+
+            if deferred {
+                assert!(request_editor_paste(
+                    &mut host,
+                    tab,
+                    ClipboardKind::Clipboard
+                ));
+            } else {
+                handle_ime_commit(&mut host, draft);
+            }
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::ArrowUp),
+                KeyCode::ArrowUp,
+                false,
+            );
+            if deferred {
+                paste_test_key(
+                    &mut host,
+                    Key::Named(NamedKey::Enter),
+                    KeyCode::Enter,
+                    false,
+                );
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+                loop {
+                    if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                        replies.recv_timeout(timeout).unwrap()
+                    {
+                        host.handle_tab_message(id, reply);
+                        break;
+                    }
+                }
+            }
+            assert!(super::super::shell_editing_active(
+                &host.input.endpoints[&tab]
+            ));
+            {
+                let state = host.render.input_state.lock();
+                let view = &state.command_editor_views[&tab];
+                assert_eq!(view.text, draft);
+                assert_eq!(view.cursor, draft.len());
+                assert_eq!(
+                    state.toast.as_ref().unwrap().text,
+                    if deferred {
+                        "Up/Down movement is limited for this multiline draft; input unchanged; \
+                         queued input canceled"
+                    } else {
+                        "Up/Down movement is limited for this multiline draft; input unchanged"
+                    }
+                );
+            }
+            handle_ime_commit(&mut host, " appended");
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            let expected = format!("\x1b[200~{draft}\x1b[201~\x1b[200~ appended\x1b[201~\r");
+            assert_eq!(
+                read_pty_until(&mut reader, b"\r", timeout),
+                expected.as_bytes()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_multiline_up_down_replay_preserves_the_live_buffer_and_exact_cursor() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for application_cursor in [false, true] {
+            let (mut host, _) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(b"\x1b[?2004h\x1b]133;A;term41=keyboard-test;bash=1\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            if application_cursor {
+                term.process(b"\x1b[?1h");
+            }
+            let (mut endpoint, _pty, mut reader) = test_pty(
+                tab,
+                term.inner,
+                "export TERM=xterm-256color LC_ALL=C INPUTRC=/dev/null PS1='test-prompt> '; unset \
+                 BASH_ENV ENV HISTFILE PROMPT_COMMAND POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec \
+                 bash --noprofile --norc -i",
+            );
+            endpoint.hooked_shell = Some(hooks41::Shell::Bash);
+            let ready = b"test-prompt> ";
+            assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
+            endpoint
+                .writer
+                .write(b"bind 'set enable-bracketed-paste on'; history -s 'echo native-history'\r")
+                .unwrap();
+            assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+            let press = |host: &mut WindowHost, key, code| {
+                paste_test_key(host, Key::Named(key), code, false);
+                handle_key_release(host, PhysicalKey::Code(code));
+            };
+            let cursor = |host: &WindowHost| {
+                host.render.input_state.lock().command_editor_views[&tab].cursor
+            };
+
+            handle_ime_commit(&mut host, "echo first-long\necho second");
+            press(&mut host, NamedKey::ArrowUp, KeyCode::ArrowUp);
+            assert_eq!(cursor(&host), "echo first-".len());
+            handle_ime_commit(&mut host, "up-");
+            press(&mut host, NamedKey::ArrowDown, KeyCode::ArrowDown);
+            assert_eq!(cursor(&host), "echo first-up-long\necho second".len());
+            handle_ime_commit(&mut host, "-down");
+            assert_eq!(
+                host.render.input_state.lock().command_editor_views[&tab].text,
+                "echo first-up-long\necho second-down"
+            );
+            press(&mut host, NamedKey::Enter, KeyCode::Enter);
+
+            let output = read_pty_until(&mut reader, ready, timeout);
+            assert!(output.ends_with(ready), "{output:?}");
+            assert!(
+                output
+                    .windows(b"first-up-long\r\nsecond-down\r\n".len())
+                    .any(|part| { part == b"first-up-long\r\nsecond-down\r\n" }),
+                "{output:?}"
+            );
         }
     }
 

@@ -119,6 +119,7 @@ pub(crate) enum ShellEditPolicy {
     Local,
     Paste,
     Handoff,
+    MultilineArrow,
     ClearDraft,
     KeepVimMode,
 }
@@ -186,6 +187,14 @@ pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
     !terminal_paste_pending(target)
         && !target.shell_editing.suspended
         && target.shell_editing.sent.is_some()
+}
+
+pub(super) fn has_multiline_draft(target: &InputEndpoint) -> bool {
+    target
+        .shell_editing
+        .sent
+        .as_ref()
+        .is_some_and(|(text, _)| text.contains('\n'))
 }
 
 pub(super) fn owns_empty_fish_prompt(
@@ -285,10 +294,15 @@ pub(crate) fn sync_shell_input(
     if terminal.shell_prompt_id() != target.shell_editing.prompt {
         drop(terminal);
         restore_shell_editor(target);
-        if matches!(policy, ShellEditPolicy::ClearDraft) {
-            return Err("The shell prompt changed before Escape could clear it");
-        }
-        return Ok(false);
+        return match policy {
+            ShellEditPolicy::ClearDraft => {
+                Err("The shell prompt changed before Escape could clear it")
+            }
+            ShellEditPolicy::MultilineArrow => {
+                Err("The shell prompt changed before Up/Down movement")
+            }
+            _ => Ok(false),
+        };
     }
     if command_editor_input_context(&terminal).is_none() {
         return Ok(false);
@@ -304,7 +318,25 @@ pub(crate) fn sync_shell_input(
         view.cursor,
         bracketed_paste,
         app_cursor,
-    );
+    )
+    .or_else(|error| {
+        if error == ShellEditError::RequiresShell
+            && matches!(policy, ShellEditPolicy::MultilineArrow)
+            && target.hooked_shell == Some(hooks41::Shell::Bash)
+            && bracketed_paste
+            && *text == view.text
+            && let Some(edit) = super::shell_edit::bash_multiline_cursor_edit(
+                text,
+                *cursor,
+                view.cursor,
+                app_cursor,
+            )
+        {
+            Ok(edit)
+        } else {
+            Err(error)
+        }
+    });
     match edit {
         Ok(edit) => {
             let mut terminal = target.terminal.lock();
@@ -368,6 +400,10 @@ pub(crate) fn sync_shell_input(
             restore_shell_editor(target);
             suspend_shell_editing(target);
             Ok(false)
+        }
+        Err(ShellEditError::RequiresShell) if matches!(policy, ShellEditPolicy::MultilineArrow) => {
+            restore_shell_editor(target);
+            Err("Up/Down movement is limited for this multiline draft; input unchanged")
         }
         Err(ShellEditError::RequiresShell) => {
             restore_shell_editor(target);
