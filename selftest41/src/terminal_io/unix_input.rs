@@ -15,13 +15,15 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use signal_hook::SigId;
 
+#[cfg(test)]
+use super::CLIPBOARD_HEADER;
 use super::DCS_REPLY_PREFIXES;
 use super::PasteEnd;
 use super::Reply;
 use super::ReplyTail;
 use super::StringEnd;
 use super::StringReplyKind;
-use super::incomplete_reply_recovery;
+use super::clipboard_header_prefix;
 use super::read_terminal_reply_from_fd;
 use super::string_reply_header;
 use crate::reply_bytes::Utf8Boundary;
@@ -31,8 +33,6 @@ use crate::termination::poll_until;
 const ESCAPE_DELAY: Duration = Duration::from_millis(25);
 const MAX_CSI_BYTES: usize = 1024;
 const PASTE_START: &[u8] = b"\x1b[200~";
-
-const CLIPBOARD_HEADER: &[u8] = b"\x1b]52;";
 
 pub(super) struct Input {
     tty: OwnedFd,
@@ -199,13 +199,8 @@ impl EventDecoder {
         &self,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        let Some(header_deadline) = self.clipboard_prefix_deadline else {
-            return self.reply_tail.wait_until(deadline);
-        };
-        if Instant::now() >= header_deadline {
-            return Err(incomplete_reply_recovery(StringReplyKind::Clipboard));
-        }
-        self.reply_tail.wait_until(deadline.min(header_deadline))
+        self.reply_tail
+            .wait_until_with_clipboard_header(deadline, self.clipboard_prefix_deadline)
     }
 
     fn finish_escape(&mut self) -> Option<Event> {
@@ -313,7 +308,7 @@ impl EventDecoder {
                 self.prefix.clear();
                 continue;
             }
-            if CLIPBOARD_HEADER.starts_with(&self.prefix) {
+            if clipboard_header_prefix(&self.prefix) {
                 self.hold_clipboard_prefix(*clipboard_expected_until);
                 continue;
             }
@@ -372,7 +367,7 @@ impl EventDecoder {
     ) {
         // Even a bare ESC might start a late reply. Only hold it past the
         // normal key timeout while the cancelled query can produce a reply.
-        if self.clipboard_prefix_deadline.is_none() && CLIPBOARD_HEADER.starts_with(&self.prefix) {
+        if self.clipboard_prefix_deadline.is_none() && clipboard_header_prefix(&self.prefix) {
             self.clipboard_prefix_deadline = expected_until.filter(|&until| Instant::now() < until);
         }
     }

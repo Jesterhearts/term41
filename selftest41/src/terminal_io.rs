@@ -61,11 +61,12 @@ impl Input {
         &mut self,
         timeout: Duration,
     ) -> io::Result<Option<Event>> {
-        self.reply_tail.wait_until(Instant::now())?;
-        if let Some(event) = self.pending.pop_front() {
-            return Ok(Some(event));
-        }
-        next_console_event(&mut self.reply_tail, Instant::now() + timeout, poll_console)
+        next_console_event(
+            &mut self.reply_tail,
+            &mut self.pending,
+            Instant::now() + timeout,
+            poll_console,
+        )
     }
 
     fn read_reply(
@@ -95,18 +96,22 @@ fn poll_console(timeout: Duration) -> io::Result<Option<Event>> {
 #[cfg(any(not(unix), test))]
 fn next_console_event(
     reply_tail: &mut ReplyTail,
+    pending: &mut VecDeque<Event>,
     deadline: Instant,
     mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
 ) -> io::Result<Option<Event>> {
     loop {
-        let until = reply_tail.wait_until(deadline)?;
+        let until = reply_tail.console_wait_until(deadline)?;
+        if let Some(event) = pending.pop_front() {
+            return Ok(Some(event));
+        }
         let event = next_event(until.saturating_duration_since(Instant::now()))?;
-        match event {
-            Some(event) if discard_reply_event(reply_tail, &event)? => {}
-            event => {
-                reply_tail.wait_until(deadline)?;
-                return Ok(event);
-            }
+        reply_tail.console_wait_until(deadline)?;
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        if !discard_reply_event(reply_tail, &event)? {
+            reply_tail.retain_console_event(event, pending);
         }
     }
 }
@@ -360,6 +365,8 @@ enum Reply {
 
 const CLIPBOARD_REPLY_LIMIT: usize = 64 * 1024;
 const REPLY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIPBOARD_HEADER: &[u8] = b"\x1b]52;";
+const CLIPBOARD_REPLY_HEADERS: &[&[u8]] = &[CLIPBOARD_HEADER, b"\x9d52;"];
 const DCS_REPLY_PREFIXES: &[&[u8]] = &[b"0$r", b"1$r", b"1$u", b"2$u", b"1$s", b"2$s"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,16 +410,32 @@ impl StringEnd {
 #[derive(Default)]
 struct ReplyTail {
     pending: Option<(StringReplyKind, StringEnd, Instant)>,
-    #[cfg(unix)]
     clipboard_expected_until: Option<Instant>,
+    #[cfg(any(not(unix), test))]
+    console_clipboard_prefix: Vec<Event>,
 }
 
 impl ReplyTail {
+    fn cancel_clipboard(
+        &mut self,
+        frame: Option<StringReplyFrame>,
+    ) {
+        // The reply may resume after cancellation returns to the UI.
+        if let Some(frame) = frame {
+            self.start(frame.kind, frame.end);
+        } else {
+            self.clipboard_expected_until = Some(Instant::now() + REPLY_RECOVERY_TIMEOUT);
+        }
+    }
+
     fn start(
         &mut self,
         kind: StringReplyKind,
         end: StringEnd,
     ) {
+        if kind == StringReplyKind::Clipboard {
+            self.clipboard_expected_until = None;
+        }
         self.pending = Some((kind, end, Instant::now() + REPLY_RECOVERY_TIMEOUT));
     }
 
@@ -433,6 +456,20 @@ impl ReplyTail {
         Ok(deadline.min(tail_deadline))
     }
 
+    fn wait_until_with_clipboard_header(
+        &self,
+        deadline: Instant,
+        header_deadline: Option<Instant>,
+    ) -> io::Result<Instant> {
+        let Some(header_deadline) = header_deadline else {
+            return self.wait_until(deadline);
+        };
+        if Instant::now() >= header_deadline {
+            return Err(incomplete_reply_recovery(StringReplyKind::Clipboard));
+        }
+        self.wait_until(deadline.min(header_deadline))
+    }
+
     fn discard<'a>(
         &mut self,
         bytes: &'a [u8],
@@ -448,6 +485,65 @@ impl ReplyTail {
             Ok(&[])
         }
     }
+
+    #[cfg(any(not(unix), test))]
+    fn console_wait_until(
+        &self,
+        deadline: Instant,
+    ) -> io::Result<Instant> {
+        let header_deadline = self
+            .clipboard_expected_until
+            .filter(|_| !self.console_clipboard_prefix.is_empty());
+        self.wait_until_with_clipboard_header(deadline, header_deadline)
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn retain_console_event(
+        &mut self,
+        event: Event,
+        pending: &mut VecDeque<Event>,
+    ) {
+        if !self.clipboard_expected_until.is_some_and(|until| {
+            Instant::now() < until || !self.console_clipboard_prefix.is_empty()
+        }) {
+            pending.push_back(event);
+            return;
+        }
+
+        let mut bytes = Vec::new();
+        for event in &self.console_clipboard_prefix {
+            collect_reply_bytes(&mut bytes, event);
+        }
+        let prefix_len = bytes.len();
+        collect_reply_bytes(&mut bytes, &event);
+        if bytes.len() == prefix_len {
+            // Resize events and key releases do not interrupt the reply.
+            pending.push_back(event);
+            return;
+        }
+        if CLIPBOARD_REPLY_HEADERS.contains(&bytes.as_slice()) {
+            self.console_clipboard_prefix.clear();
+            self.start(StringReplyKind::Clipboard, StringEnd::default());
+        } else if clipboard_header_prefix(&bytes) {
+            self.console_clipboard_prefix.push(event);
+        } else {
+            // A nonmatching prefix was ordinary input. The last event can
+            // still start a new prefix, as with two consecutive Esc events.
+            pending.extend(self.console_clipboard_prefix.drain(..));
+            if clipboard_header_prefix(&bytes[prefix_len..]) {
+                self.console_clipboard_prefix.push(event);
+            } else {
+                pending.push_back(event);
+            }
+        }
+    }
+}
+
+fn clipboard_header_prefix(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && CLIPBOARD_REPLY_HEADERS
+            .iter()
+            .any(|header| header.starts_with(bytes))
 }
 
 fn incomplete_reply_recovery(kind: StringReplyKind) -> io::Error {
@@ -468,7 +564,7 @@ fn string_reply_header(
     bytes: &[u8],
     utf8: Utf8Boundary,
 ) -> Option<(StringReplyKind, usize)> {
-    for header in [b"\x1b]52;".as_slice(), b"\x9d52;"] {
+    for &header in CLIPBOARD_REPLY_HEADERS {
         if bytes.ends_with(header)
             && (header[0] == 0x1b || !utf8.continuation_at(bytes, bytes.len() - header.len()))
         {
@@ -723,12 +819,7 @@ fn read_terminal_reply_from_fd(
             continue;
         }
         if matches!(reply, Reply::Osc52) && byte[0] == 3 {
-            // The reply may resume after the cancellation returns to the UI.
-            if let Some(frame) = frame {
-                reply_tail.start(frame.kind, frame.end);
-            } else {
-                reply_tail.clipboard_expected_until = Some(Instant::now() + REPLY_RECOVERY_TIMEOUT);
-            }
+            reply_tail.cancel_clipboard(frame);
             unread.extend(bytes);
             return Ok(Vec::new());
         }
@@ -955,9 +1046,14 @@ fn read_terminal_reply_from_events(
     let mut input = Vec::new();
     let mut range = None;
     let mut frame = None::<StringReplyFrame>;
+    let mut buffered = std::mem::take(&mut reply_tail.console_clipboard_prefix).into_iter();
     while Instant::now() < deadline && input.len() < 4096 {
         let until = reply_tail.wait_until(deadline)?;
-        let Some(event) = next_event(until.saturating_duration_since(Instant::now()))? else {
+        let event = match buffered.next() {
+            Some(event) => Some(event),
+            None => next_event(until.saturating_duration_since(Instant::now()))?,
+        };
+        let Some(event) = event else {
             break;
         };
         if discard_reply_event(reply_tail, &event)? {
@@ -969,10 +1065,11 @@ fn read_terminal_reply_from_events(
                     && key.kind != event::KeyEventKind::Release
                     && key.modifiers.contains(event::KeyModifiers::CONTROL))
         {
-            if let Some(frame) = frame.take() {
-                reply_tail.start(frame.kind, frame.end);
+            reply_tail.cancel_clipboard(frame);
+            for (_, event) in input {
+                reply_tail.retain_console_event(event, pending);
             }
-            break;
+            return Ok(Vec::new());
         }
         if let Some(current) = &mut frame {
             bytes.clear();
@@ -994,6 +1091,9 @@ fn read_terminal_reply_from_events(
             }));
             let header = bytes.split_off(header_start);
             bytes.clear();
+            if kind == StringReplyKind::Clipboard {
+                reply_tail.clipboard_expected_until = None;
+            }
             if reply.expects_string(kind, &header) {
                 frame = Some(StringReplyFrame::new(kind, header));
             } else {
@@ -1098,11 +1198,79 @@ fn clipboard_event_cancellation_retains_only_events_outside_the_frame() {
     ]
     .into_iter()
     .map(|key| Event::Key(key.into()));
-    let event = next_console_event(&mut tail, Instant::now() + Duration::from_secs(1), |_| {
-        Ok(late.next())
-    })
+    let event = next_console_event(
+        &mut tail,
+        &mut VecDeque::new(),
+        Instant::now() + Duration::from_secs(1),
+        |_| Ok(late.next()),
+    )
     .unwrap();
     assert_eq!(event, Some(Event::Key(KeyCode::Char('q').into())));
+}
+
+#[test]
+fn clipboard_event_cancellation_before_header_discards_delayed_reply() {
+    let cancel = Event::Key(event::KeyEvent::new(
+        KeyCode::Char('c'),
+        event::KeyModifiers::CONTROL,
+    ));
+    let mut cancel = Some(cancel);
+    let mut pending = VecDeque::new();
+    let mut tail = ReplyTail::default();
+    let reply = read_terminal_reply_from_events(
+        &Reply::Osc52,
+        Instant::now() + Duration::from_secs(1),
+        &mut pending,
+        &mut tail,
+        |_| Ok(cancel.take()),
+    )
+    .unwrap();
+    assert!(reply.is_empty());
+    assert!(pending.is_empty());
+
+    let mut late = [KeyCode::Esc]
+        .into_iter()
+        .chain("]52;c;dGVzdA==".chars().map(KeyCode::Char))
+        .chain([KeyCode::Esc, KeyCode::Char('\\'), KeyCode::Char('q')])
+        .map(|key| Event::Key(key.into()));
+    let event = next_console_event(
+        &mut tail,
+        &mut pending,
+        Instant::now() + Duration::from_secs(1),
+        |_| Ok(late.next()),
+    )
+    .unwrap();
+    assert_eq!(event, Some(Event::Key(KeyCode::Char('q').into())));
+    assert!(late.next().is_none());
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn console_clipboard_recovery_replays_a_nonmatching_prefix() {
+    let mut tail = ReplyTail::default();
+    tail.cancel_clipboard(None);
+    let mut pending = VecDeque::new();
+    let mut prefix = [Event::Key(KeyCode::Esc.into()), Event::Resize(80, 24)].into_iter();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| Ok(prefix.next())).unwrap(),
+        Some(Event::Resize(80, 24))
+    );
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| Ok(prefix.next())).unwrap(),
+        None
+    );
+
+    let key = Event::Key(KeyCode::Char('q').into());
+    let mut typed = Some(key.clone());
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| Ok(typed.take())).unwrap(),
+        Some(Event::Key(KeyCode::Esc.into()))
+    );
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| Ok(None)).unwrap(),
+        Some(key)
+    );
 }
 
 #[test]
@@ -1118,6 +1286,7 @@ fn console_clipboard_tail_expires_even_when_no_further_events_arrive() {
     };
     let error = next_console_event(
         &mut tail,
+        &mut VecDeque::new(),
         Instant::now() + Duration::from_secs(10),
         |remaining| {
             assert!(remaining <= window);
@@ -1152,9 +1321,12 @@ fn console_dcs_timeout_keeps_the_unfinished_reply_out_of_later_events() {
     let mut late = [KeyCode::Char('\\'), KeyCode::Char('q')]
         .into_iter()
         .map(|key| Event::Key(key.into()));
-    let event = next_console_event(&mut tail, Instant::now() + Duration::from_secs(1), |_| {
-        Ok(late.next())
-    })
+    let event = next_console_event(
+        &mut tail,
+        &mut VecDeque::new(),
+        Instant::now() + Duration::from_secs(1),
+        |_| Ok(late.next()),
+    )
     .unwrap();
     assert_eq!(event, Some(Event::Key(KeyCode::Char('q').into())));
 }
