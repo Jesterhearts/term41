@@ -3625,7 +3625,17 @@ dependencies = [
  "log",
  "parking_lot 0.13.0",
  "portable-pty",
+ "pty-process",
  "tempfile",
+]
+
+[[package]]
+name = "pty-process"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f0cff49b5194f464ce14bfaef7d6dba180889934e9bfa37ca5f2528ea515c0b"
+dependencies = [
+ "rustix 1.1.6",
 ]
 
 [[package]]

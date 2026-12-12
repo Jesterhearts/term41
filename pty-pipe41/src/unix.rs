@@ -1,0 +1,398 @@
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::ffi::CString;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+
+use pty_process::blocking::Pts;
+use pty_process::blocking::Pty;
+
+use crate::LaunchCommand;
+use crate::PtySize;
+
+#[derive(Debug, Clone)]
+pub struct ExitStatus {
+    code: u32,
+    signal: Option<String>,
+}
+
+impl ExitStatus {
+    pub fn with_exit_code(code: u32) -> Self {
+        Self { code, signal: None }
+    }
+
+    pub fn with_signal(signal: &str) -> Self {
+        Self {
+            code: 1,
+            signal: Some(signal.to_owned()),
+        }
+    }
+
+    pub fn success(&self) -> bool {
+        self.code == 0 && self.signal.is_none()
+    }
+
+    pub fn exit_code(&self) -> u32 {
+        self.code
+    }
+
+    pub fn signal(&self) -> Option<&str> {
+        self.signal.as_deref()
+    }
+}
+
+impl From<std::process::ExitStatus> for ExitStatus {
+    fn from(status: std::process::ExitStatus) -> Self {
+        if let Some(signal) = status.signal() {
+            return match signal_description(signal) {
+                Some(name) => Self::with_signal(name),
+                None => Self::with_signal(&format!("Signal {signal}")),
+            };
+        }
+        Self::with_exit_code(status.code().map_or(1, |code| code as u32))
+    }
+}
+
+fn signal_description(signal: libc::c_int) -> Option<&'static str> {
+    Some(match signal {
+        libc::SIGHUP => "Hangup",
+        libc::SIGINT => "Interrupt",
+        libc::SIGQUIT => "Quit",
+        libc::SIGILL => "Illegal instruction",
+        libc::SIGTRAP => "Trace/breakpoint trap",
+        libc::SIGABRT => "Aborted",
+        libc::SIGBUS => "Bus error",
+        libc::SIGFPE => "Floating point exception",
+        libc::SIGKILL => "Killed",
+        libc::SIGUSR1 => "User defined signal 1",
+        libc::SIGSEGV => "Segmentation fault",
+        libc::SIGUSR2 => "User defined signal 2",
+        libc::SIGPIPE => "Broken pipe",
+        libc::SIGALRM => "Alarm clock",
+        libc::SIGTERM => "Terminated",
+        libc::SIGCHLD => "Child exited",
+        libc::SIGCONT => "Continued",
+        libc::SIGSTOP => "Stopped (signal)",
+        libc::SIGTSTP => "Stopped",
+        libc::SIGTTIN => "Stopped (tty input)",
+        libc::SIGTTOU => "Stopped (tty output)",
+        libc::SIGURG => "Urgent I/O condition",
+        libc::SIGXCPU => "CPU time limit exceeded",
+        libc::SIGXFSZ => "File size limit exceeded",
+        libc::SIGVTALRM => "Virtual timer expired",
+        libc::SIGPROF => "Profiling timer expired",
+        libc::SIGWINCH => "Window changed",
+        libc::SIGIO => "I/O possible",
+        libc::SIGSYS => "Bad system call",
+        _ => return None,
+    })
+}
+
+impl std::fmt::Display for ExitStatus {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        if self.success() {
+            f.write_str("Success")
+        } else if let Some(signal) = &self.signal {
+            write!(f, "Terminated by {signal}")
+        } else {
+            write!(f, "Exited with code {}", self.code)
+        }
+    }
+}
+
+pub(super) fn open(size: PtySize) -> io::Result<(Pty, Pts)> {
+    let (master, slave) = pty_process::blocking::open().map_err(pty_error)?;
+    resize(&master, size)?;
+    Ok((master, slave))
+}
+
+pub(super) fn resize(
+    master: &Pty,
+    size: PtySize,
+) -> io::Result<()> {
+    master
+        .resize(pty_process::Size::new_with_pixel(
+            size.rows,
+            size.cols,
+            size.pixel_width,
+            size.pixel_height,
+        ))
+        .map_err(pty_error)
+}
+
+pub(super) fn process_group_leader(master: &Pty) -> Option<u32> {
+    u32::try_from(unsafe { libc::tcgetpgrp(master.as_raw_fd()) })
+        .ok()
+        .filter(|&pid| pid != 0)
+}
+
+fn pty_error(error: pty_process::Error) -> io::Error {
+    match error {
+        pty_process::Error::Io(error) => error,
+        pty_process::Error::Rustix(error) => error.into(),
+    }
+}
+
+pub(super) fn spawn(
+    mut command: Command,
+    slave: Pts,
+    umask: Option<u16>,
+) -> io::Result<Child> {
+    let highest_open = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+        .max()
+        .unwrap_or(2);
+    let fd_limit = unsafe { libc::getdtablesize() }.max(highest_open.saturating_add(1));
+
+    unsafe {
+        command.pre_exec(move || {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            mark_inherited_fds_close_on_exec(fd_limit)?;
+            if let Some(mask) = umask {
+                libc::umask(libc::mode_t::from(mask & 0o777));
+            }
+            Ok(())
+        });
+    }
+    pty_process::blocking::Command::from(command)
+        .spawn(slave)
+        .map_err(pty_error)
+}
+
+fn mark_inherited_fds_close_on_exec(limit: RawFd) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3_u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    for fd in 3..limit {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        } else if flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn shell_command(
+    command: Option<LaunchCommand>,
+    shell_hooks: bool,
+    environment: Option<&[(OsString, OsString)]>,
+    cwd: Option<&Path>,
+) -> io::Result<(Command, Option<hooks41::InstalledHooks>)> {
+    let mut env: BTreeMap<_, _> = match environment {
+        Some(environment) => environment.iter().cloned().collect(),
+        None => std::env::vars_os().collect(),
+    };
+    let account = std::cell::OnceCell::new();
+    let account = || account.get_or_init(account_paths).as_ref();
+    let dir = cwd
+        .map(Path::to_owned)
+        .or_else(|| match environment {
+            None => std::env::current_dir().ok(),
+            Some(_) => None,
+        })
+        .or_else(|| env.get(OsStr::new("HOME")).map(PathBuf::from))
+        .or_else(|| account().map(|(_, dir)| dir.clone()))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let dir = std::path::absolute(dir)?;
+    let path = env.get(OsStr::new("PATH")).map(OsString::as_os_str);
+    let account_shell = || {
+        account()
+            .map(|(shell, _)| shell)
+            .filter(|shell| shell.is_absolute() && shell.is_file() && executable(shell).is_ok())
+            .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::clone)
+    };
+
+    let argv = match command {
+        Some(LaunchCommand::Argv(argv)) if !argv.is_empty() => Some(argv),
+        _ => None,
+    };
+    let (mut command, hooks) = if let Some(argv) = argv {
+        let mut command = Command::new(resolve_executable(&argv[0], &dir, path)?);
+        command.arg0(&argv[0]).args(&argv[1..]);
+        env.entry("SHELL".into())
+            .or_insert_with(|| account_shell().into_os_string());
+        (command, None)
+    } else {
+        let shell = env
+            .get(OsStr::new("SHELL"))
+            .filter(|shell| !shell.is_empty())
+            .and_then(|shell| match resolve_executable(shell, &dir, path) {
+                Ok(path) if path.is_file() => Some(path),
+                Ok(path) => {
+                    warn!(
+                        "$SHELL={path:?} is not a regular file, falling back to password db lookup"
+                    );
+                    None
+                }
+                Err(error) => {
+                    warn!("Invalid $SHELL={shell:?}: {error}; falling back to password db lookup");
+                    None
+                }
+            })
+            .unwrap_or_else(account_shell);
+        let hooks = if shell_hooks {
+            let detection = hooks41::detect_shell_path(Some(shell.as_os_str()));
+            let get = |key| env.get(OsStr::new(key)).map(OsString::as_os_str);
+            let environment = hooks41::HookEnvironment {
+                zdotdir: get("ZDOTDIR"),
+                bash_env: get("ENV"),
+                posixly_correct: get("POSIXLY_CORRECT"),
+                shellopts: get("SHELLOPTS"),
+            };
+            match hooks41::install_shell_hooks_with_environment(detection, environment) {
+                Ok(hooks) => hooks,
+                Err(error) => {
+                    warn!("{error}; starting the shell without hooks");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let command = if let Some(hooks) = &hooks {
+            let launch = hooks.command();
+            let mut command = Command::new(&launch.program);
+            command.args(&launch.args);
+            env.insert("SHELL".into(), launch.program.clone());
+            env.extend(launch.env.iter().cloned());
+            command
+        } else {
+            let mut command = Command::new(&shell);
+            let mut argv0 = OsString::from("-");
+            argv0.push(shell.file_name().unwrap_or(shell.as_os_str()));
+            command.arg0(argv0);
+            env.insert("SHELL".into(), shell.into_os_string());
+            command
+        };
+        (command, hooks)
+    };
+    command.current_dir(dir).env_clear().envs(env);
+    Ok((command, hooks))
+}
+
+fn resolve_executable(
+    exe: &OsStr,
+    dir: &Path,
+    path: Option<&OsStr>,
+) -> io::Result<PathBuf> {
+    if !exe.is_empty() && exe.as_bytes().contains(&b'/') {
+        let candidate = dir.join(exe);
+        executable(&candidate).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Unable to spawn {}: {error}", candidate.display()),
+            )
+        })?;
+        return Ok(candidate);
+    }
+    let mut failure = io::ErrorKind::NotFound;
+    if !exe.is_empty()
+        && let Some(path) = path
+    {
+        for entry in std::env::split_paths(path) {
+            let candidate = dir.join(entry).join(exe);
+            match executable(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => failure = error.kind(),
+            }
+        }
+    }
+    Err(io::Error::new(
+        failure,
+        format!("Unable to spawn {exe:?}: no executable found in PATH {path:?}"),
+    ))
+}
+
+fn executable(path: &Path) -> io::Result<()> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    if path.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    if unsafe { libc::access(name.as_ptr(), libc::X_OK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn account_paths() -> Option<(PathBuf, PathBuf)> {
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        match status {
+            0 if !result.is_null() => {
+                let entry = unsafe { entry.assume_init() };
+                let read_path = |path: *const libc::c_char| {
+                    if path.is_null() {
+                        PathBuf::new()
+                    } else {
+                        PathBuf::from(OsString::from_vec(
+                            unsafe { CStr::from_ptr(path) }.to_bytes().to_vec(),
+                        ))
+                    }
+                };
+                return Some((read_path(entry.pw_shell), read_path(entry.pw_dir)));
+            }
+            libc::ERANGE if buffer.len() < 1024 * 1024 => buffer.resize(buffer.len() * 2, 0),
+            _ => return None,
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 //! PTY process plumbing for `term41`.
 //!
-//! Spawns a child process under `portable-pty`, splits the master side into
+//! Spawns a child process in a PTY, splits the master side into
 //! read/write/control handles, and pumps output into a bounded ring buffer so
 //! huge bursts of PTY output cannot grow memory without limit.
 
@@ -23,10 +23,15 @@ use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(windows)]
 use portable_pty::Child;
+#[cfg(windows)]
 use portable_pty::CommandBuilder;
+#[cfg(windows)]
 use portable_pty::MasterPty;
+#[cfg(windows)]
 use portable_pty::PtySize;
+#[cfg(windows)]
 use portable_pty::native_pty_system;
 #[cfg(windows)]
 use portable_pty::win::conpty::CancelInputWrite;
@@ -35,6 +40,37 @@ use portable_pty::win::conpty::ConPtyMasterPty;
 
 #[macro_use]
 extern crate log;
+
+#[cfg(unix)]
+mod unix;
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::process::Child as PlatformChild;
+
+#[cfg(windows)]
+pub use portable_pty::ExitStatus;
+#[cfg(unix)]
+pub use unix::ExitStatus;
+#[cfg(unix)]
+use unix::shell_command;
+
+#[cfg(unix)]
+type PlatformMaster = pty_process::blocking::Pty;
+#[cfg(windows)]
+type PlatformMaster = Box<dyn MasterPty + Send>;
+#[cfg(windows)]
+type PlatformChild = Box<dyn Child + Send + Sync>;
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtySize {
+    rows: u16,
+    cols: u16,
+    pixel_width: u16,
+    pixel_height: u16,
+}
 
 /// Maximum number of bytes read from the PTY in one pump iteration.
 pub const MAX_READ_CHUNK: usize = 64 * 1024;
@@ -332,7 +368,7 @@ impl Drop for PtyReader {
 
 /// PTY resize and child lifetime control, owned by the render thread.
 pub struct Pty {
-    master: Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>,
+    master: Arc<parking_lot::Mutex<PlatformMaster>>,
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
     stop_child: Arc<AtomicBool>,
     child_watcher: Thread,
@@ -344,7 +380,7 @@ pub struct Pty {
 #[derive(Clone)]
 pub struct PtyForeground {
     #[cfg(unix)]
-    master: Arc<parking_lot::Mutex<Box<dyn MasterPty + Send>>>,
+    master: Arc<parking_lot::Mutex<PlatformMaster>>,
 }
 
 impl std::fmt::Debug for PtyForeground {
@@ -363,11 +399,7 @@ impl PtyForeground {
     pub fn process_group(&self) -> Option<u32> {
         #[cfg(unix)]
         {
-            self.master
-                .lock()
-                .process_group_leader()
-                .and_then(|pid| u32::try_from(pid).ok())
-                .filter(|&pid| pid != 0)
+            unix::process_group_leader(&self.master.lock())
         }
         #[cfg(not(unix))]
         {
@@ -498,7 +530,7 @@ impl Pty {
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         data_thread: Arc<OnceLock<Thread>>,
-        child_exited: impl FnOnce(TabId, Option<portable_pty::ExitStatus>) + Send + 'static,
+        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
         TabId: Send + 'static + Into<u64>,
@@ -535,7 +567,7 @@ impl Pty {
         cwd: Option<std::path::PathBuf>,
         umask: Option<u16>,
         data_thread: Arc<OnceLock<Thread>>,
-        child_exited: impl FnOnce(TabId, Option<portable_pty::ExitStatus>) + Send + 'static,
+        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
         TabId: Send + 'static + Into<u64>,
@@ -570,7 +602,7 @@ impl Pty {
         cwd: Option<std::path::PathBuf>,
         umask: Option<u16>,
         data_thread: Arc<OnceLock<Thread>>,
-        child_exited: impl FnOnce(TabId, Option<portable_pty::ExitStatus>) + Send + 'static,
+        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
         TabId: Send + 'static + Into<u64>,
@@ -595,13 +627,18 @@ impl Pty {
             }
         }
 
-        let pty_system = native_pty_system();
         let size = pty_size(cols, rows, cell_width, cell_height);
-        let pair = pty_system.openpty(size).map_err(io::Error::other)?;
-
-        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment, cwd.as_deref())?;
         #[cfg(unix)]
-        cmd.umask(umask.map(|mask| libc::mode_t::from(mask & 0o777)));
+        let (master, slave) = unix::open(size)?;
+        #[cfg(windows)]
+        let pair = native_pty_system()
+            .openpty(size)
+            .map_err(io::Error::other)?;
+
+        let launch = shell_command(command, shell_hooks, environment, cwd.as_deref());
+        #[cfg(unix)]
+        let launch = launch.map_err(|error| unix_spawn_error(cwd.as_deref(), error));
+        let (mut cmd, hooks) = launch?;
         #[cfg(not(unix))]
         let _ = umask;
         cmd.env("TERM", "xterm-256color");
@@ -617,7 +654,7 @@ impl Pty {
             cmd.env("TERM_FEATURES", features);
         }
         #[cfg(unix)]
-        let (reader, writer, cancel_reader_poll) = unix_master_io(pair.master.as_ref())?;
+        let (reader, writer, cancel_reader_poll) = unix_master_io(&master)?;
         #[cfg(windows)]
         let console = (pair.master.as_ref() as &dyn MasterPty)
             .downcast_ref::<ConPtyMasterPty>()
@@ -627,6 +664,10 @@ impl Pty {
         let pty_writer = PtyWriter::spawn(writer)?;
 
         let child = ChildGuard {
+            #[cfg(unix)]
+            child: unix::spawn(cmd, slave, umask)
+                .map_err(|error| unix_spawn_error(cwd.as_deref(), error))?,
+            #[cfg(windows)]
             child: pair.slave.spawn_command(cmd).map_err(|error| match cwd {
                 Some(dir) => io::Error::other(format!(
                     "Could not start session in {}: {error:#}",
@@ -658,13 +699,17 @@ impl Pty {
         // Drop our handle on the slave so the child is the only side keeping
         // it open; that way closing the master at shutdown delivers SIGHUP
         // (or the ConPTY equivalent) cleanly.
-        drop(pair.slave);
+        #[cfg(windows)]
+        let master = {
+            drop(pair.slave);
+            pair.master
+        };
 
         #[cfg(unix)]
         debug!(
-            "Spawned child with PID {:?}, PTY master fd {:?}.",
-            child.child.process_id(),
-            pair.master.as_raw_fd(),
+            "Spawned child with PID {}, PTY master fd {}.",
+            child.child.id(),
+            master.as_raw_fd(),
         );
         #[cfg(not(unix))]
         debug!("Spawned child with PID {:?}.", child.child.process_id());
@@ -757,7 +802,7 @@ impl Pty {
 
         Ok((
             Self {
-                master: Arc::new(parking_lot::Mutex::new(pair.master)),
+                master: Arc::new(parking_lot::Mutex::new(master)),
                 sent_size: Arc::new(parking_lot::Mutex::new(size)),
                 stop_child,
                 child_watcher,
@@ -854,13 +899,15 @@ fn child_started_error(error: io::Error) -> io::Error {
 }
 
 fn resize_master(
-    master: &parking_lot::Mutex<Box<dyn MasterPty + Send>>,
+    master: &parking_lot::Mutex<PlatformMaster>,
     sent_size: &parking_lot::Mutex<PtySize>,
     size: PtySize,
 ) -> io::Result<()> {
-    send_pty_size(&mut sent_size.lock(), size, |size| {
-        master.lock().resize(size).map_err(io::Error::other)
-    })
+    #[cfg(unix)]
+    let resize = |size| unix::resize(&master.lock(), size);
+    #[cfg(windows)]
+    let resize = |size| master.lock().resize(size).map_err(io::Error::other);
+    send_pty_size(&mut sent_size.lock(), size, resize)
 }
 
 fn send_pty_size(
@@ -892,6 +939,21 @@ fn pty_size(
     }
 }
 
+#[cfg(unix)]
+fn unix_spawn_error(
+    cwd: Option<&std::path::Path>,
+    error: io::Error,
+) -> io::Error {
+    match cwd {
+        Some(dir) => io::Error::new(
+            error.kind(),
+            format!("Could not start session in {}: {error}", dir.display()),
+        ),
+        None => error,
+    }
+}
+
+#[cfg(windows)]
 fn shell_command(
     command: Option<LaunchCommand>,
     shell_hooks: bool,
@@ -948,8 +1010,6 @@ fn shell_command(
     };
     if let Some(hooks) = &hooks {
         let command = hooks.command();
-        #[cfg(unix)]
-        builder.env("SHELL", &command.program);
         let argv = builder.get_argv_mut();
         argv.push(command.program.clone());
         argv.extend(command.args.iter().cloned());
@@ -960,6 +1020,7 @@ fn shell_command(
     Ok((builder, hooks))
 }
 
+#[cfg(windows)]
 fn command_builder(argv: Vec<OsString>) -> CommandBuilder {
     let mut iter = argv.into_iter();
     let program = iter.next().expect("argv non-empty");
@@ -978,14 +1039,16 @@ impl Drop for Pty {
 }
 
 struct ChildGuard {
-    child: Box<dyn Child + Send + Sync>,
+    child: PlatformChild,
     reaped: bool,
 }
 
 impl ChildGuard {
-    fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
         self.reaped = status.is_some();
+        #[cfg(unix)]
+        let status = status.map(ExitStatus::from);
         Ok(status)
     }
 
@@ -994,15 +1057,13 @@ impl ChildGuard {
         &self,
         signal: i32,
     ) {
-        let Some(pid) = self
-            .child
-            .process_id()
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|&id| id > 1)
-        else {
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
             return;
         };
-        // SAFETY: portable-pty starts the child as a session leader. This
+        if pid <= 1 {
+            return;
+        };
+        // SAFETY: pty-process starts the child as a session leader. This
         // guard still owns the right to wait, so the PID cannot be reused.
         // If the original group does not exist, signal the leader directly.
         unsafe {
@@ -1033,7 +1094,7 @@ fn watch_child(
         std::os::fd::OwnedFd,
         std::os::unix::net::UnixStream,
     )>,
-) -> Option<portable_pty::ExitStatus> {
+) -> Option<ExitStatus> {
     let poll_interval = Duration::from_millis(50);
     loop {
         match child.try_wait() {
@@ -1090,7 +1151,7 @@ fn child_exit_poll(
     use std::os::fd::FromRawFd;
     use std::os::unix::net::UnixStream;
 
-    let pid = libc::pid_t::try_from(child.child.process_id()?).ok()?;
+    let pid = libc::pid_t::try_from(child.child.id()).ok()?;
     // SAFETY: pidfd_open takes a PID and flags. The unreaped child prevents
     // PID reuse before the syscall.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
@@ -1406,14 +1467,13 @@ fn fail_writer(
 
 #[cfg(unix)]
 fn unix_master_io(
-    master: &dyn MasterPty
+    master: &PlatformMaster
 ) -> io::Result<(PolledReader, std::fs::File, std::os::unix::net::UnixStream)> {
-    use std::os::fd::BorrowedFd;
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
 
-    let fd = master.as_raw_fd().ok_or(io::ErrorKind::Unsupported)?;
-    // SAFETY: master owns the descriptor for the duration of this borrow.
-    let reader = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+    let fd = master.as_raw_fd();
+    let reader = std::fs::File::from(master.as_fd().try_clone_to_owned()?);
     let writer = reader.try_clone()?;
     // SAFETY: fd is a live descriptor and both fcntl commands take integer
     // arguments.
@@ -1793,14 +1853,15 @@ mod tests {
         let cwd =
             std::env::temp_dir().join(format!("term41-native-pty-cwd-{}", std::process::id()));
         std::fs::create_dir(&cwd).unwrap();
-        let pty_system = native_pty_system();
-        let pair = pty_system.openpty(pty_size(80, 24, 8, 16)).unwrap();
-        let mut builder = CommandBuilder::new("/bin/pwd");
-        builder.cwd(&cwd);
-        builder.env("HOME", std::env::temp_dir());
+        let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+        let mut command = std::process::Command::new("/bin/pwd");
+        command.current_dir(&cwd).env("HOME", std::env::temp_dir());
         assert!(cwd.is_dir());
         std::fs::remove_dir(&cwd).unwrap();
-        assert!(pair.slave.spawn_command(builder).is_err());
+        assert_eq!(
+            unix::spawn(command, slave, None).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[cfg(unix)]
@@ -1811,13 +1872,14 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     barrier.wait();
-                    let system = native_pty_system();
-                    let pair = system.openpty(PtySize::default()).unwrap();
-                    let mut builder = CommandBuilder::new("/bin/sh");
-                    builder.args(["-c", "test -n \"$SHELL\" && test -d ."]);
-                    builder.env_remove("SHELL");
-                    builder.env_remove("HOME");
-                    let mut child = pair.slave.spawn_command(builder).unwrap();
+                    let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+                    let argv = ["/bin/sh", "-c", "test -n \"$SHELL\" && test -d ."]
+                        .map(OsString::from)
+                        .to_vec();
+                    let (command, _) =
+                        shell_command(Some(LaunchCommand::Argv(argv)), false, Some(&[]), None)
+                            .unwrap();
+                    let mut child = unix::spawn(command, slave, None).unwrap();
                     assert!(child.wait().unwrap().success());
                 });
             }
@@ -1853,6 +1915,7 @@ mod tests {
         let Err(error) = result else {
             panic!("spawn succeeded despite a missing interpreter");
         };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.downcast::<ChildStartedError>().is_err());
     }
 
@@ -1867,17 +1930,20 @@ mod tests {
         symlink("/bin/true", cwd.join("tools/check")).unwrap();
         symlink("/bin/false", cwd.join("lookup/tools/check")).unwrap();
         symlink("/bin/false", cwd.join("lookup/check")).unwrap();
-        let pty_system = native_pty_system();
         for (command, success) in [
             ("tools/check", true),
             ("./tools/check", true),
             ("check", false),
         ] {
-            let pair = pty_system.openpty(pty_size(80, 24, 8, 16)).unwrap();
-            let mut builder = CommandBuilder::new(command);
-            builder.cwd(&cwd);
-            builder.env("PATH", "lookup");
-            let mut child = pair.slave.spawn_command(builder).unwrap();
+            let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+            let (command, _) = shell_command(
+                Some(LaunchCommand::Argv(vec![command.into()])),
+                false,
+                Some(&[("PATH".into(), "lookup".into())]),
+                Some(&cwd),
+            )
+            .unwrap();
+            let mut child = unix::spawn(command, slave, None).unwrap();
             assert_eq!(child.wait().unwrap().success(), success);
         }
         std::fs::remove_dir_all(cwd).unwrap();
@@ -2223,6 +2289,7 @@ mod tests {
         writer.cancel_deferred_write();
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_shell_without_hooks_uses_portable_default_program() {
         let (builder, hooks) = shell_command(None, false, None, None).unwrap();
@@ -2320,22 +2387,22 @@ mod tests {
             return;
         }
 
-        let mut account = CommandBuilder::new_default_prog();
-        account.env_remove("SHELL");
-        let expected = account.default_shell_path().unwrap();
+        let (account, _) =
+            shell_command(None, false, Some(&[]), Some(std::path::Path::new("/"))).unwrap();
+        let expected = account.get_program();
         let (plain, _) = shell_command(None, false, None, None).unwrap();
-        assert_eq!(plain.default_shell_path().unwrap(), expected);
+        assert_eq!(plain.get_program(), expected);
         let (hooked, hooks) = shell_command(None, true, None, None).unwrap();
-        match hooks41::detect_shell_path(Some(&expected)) {
+        match hooks41::detect_shell_path(Some(expected)) {
             hooks41::ShellDetection::Supported { .. } => {
                 assert_eq!(hooks.unwrap().command().program, expected);
-                assert_eq!(hooked.get_argv().first(), Some(&expected));
-                assert_eq!(hooked.get_env("SHELL"), Some(expected.as_os_str()));
+                assert_eq!(hooked.get_program(), expected);
+                assert_eq!(command_env(&hooked, "SHELL"), Some(expected));
             }
             _ => {
                 assert!(hooks.is_none());
-                assert!(hooked.is_default_prog());
-                assert_eq!(hooked.default_shell_path().unwrap(), expected);
+                assert_eq!(hooked.get_program(), expected);
+                assert_eq!(hooked.get_args().len(), 0);
             }
         }
         let result = Pty::spawn(
@@ -2373,11 +2440,22 @@ mod tests {
             let (plain, _) = shell_command(None, false, Some(&environment), Some(&cwd)).unwrap();
             let (hooked, hooks) =
                 shell_command(None, true, Some(&environment), Some(&cwd)).unwrap();
-            let resolved = plain.default_shell_path().unwrap();
-            assert_eq!(std::path::Path::new(&resolved), bash);
+            let resolved = plain.get_program();
+            assert_eq!(std::path::Path::new(resolved), bash);
             assert_eq!(hooks.unwrap().command().program, resolved);
-            assert_eq!(hooked.get_env("SHELL"), Some(resolved.as_os_str()));
+            assert_eq!(command_env(&hooked, "SHELL"), Some(resolved));
         }
+    }
+
+    #[cfg(unix)]
+    fn command_env<'a>(
+        command: &'a std::process::Command,
+        name: &str,
+    ) -> Option<&'a OsStr> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value)
     }
 
     #[cfg(unix)]
@@ -2390,24 +2468,25 @@ mod tests {
         let (builder, hooks) = shell_command(None, true, Some(&environment), None).unwrap();
         assert!(hooks.is_some());
         assert_eq!(
-            builder.get_env("ENV"),
+            command_env(&builder, "ENV"),
             Some(OsStr::new("${__TERM41_BASH_INIT}"))
         );
         assert_eq!(
-            builder.get_env("__TERM41_BASH_ENV_VALUE"),
+            command_env(&builder, "__TERM41_BASH_ENV_VALUE"),
             Some(OsStr::new("forwarded startup"))
         );
 
         environment.push(("POSIXLY_CORRECT".into(), "".into()));
         let (builder, hooks) = shell_command(None, true, Some(&environment), None).unwrap();
         assert!(hooks.is_none());
-        assert!(builder.is_default_prog());
+        assert_eq!(builder.get_args().len(), 0);
         assert_eq!(
-            builder.get_env("ENV"),
+            command_env(&builder, "ENV"),
             Some(OsStr::new("forwarded startup"))
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn explicit_command_ignores_shell_hooks_flag() {
         let environment = [("SHELL".into(), "/missing/bash".into())];
@@ -2427,6 +2506,170 @@ mod tests {
             &[OsStr::new("/missing/bash"), OsStr::new("-i")]
         );
         assert_eq!(builder.get_env("SHELL"), Some(OsStr::new("/missing/bash")));
+        assert!(hooks.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_launch_keeps_standard_io_but_does_not_inherit_host_fds() {
+        use std::os::fd::FromRawFd;
+        use std::os::fd::OwnedFd;
+
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let fd = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, 64) };
+        assert!(fd >= 64, "{}", io::Error::last_os_error());
+        let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert_eq!(
+            unsafe { libc::fcntl(inherited.as_raw_fd(), libc::F_GETFD) },
+            0
+        );
+
+        let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!("test -t 0 && test -t 1 && test -t 2 && ! test -e /dev/fd/{fd}"),
+        ]);
+        let mut child = unix::spawn(command, slave, None).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            unsafe { libc::fcntl(inherited.as_raw_fd(), libc::F_GETFD) },
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_signal_exit_reports_a_signal_instead_of_an_exit_code() {
+        let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "kill -TERM $$"]);
+        let mut child = unix::spawn(command, slave, None).unwrap();
+        let status = ExitStatus::from(child.wait().unwrap());
+        assert!(!status.success());
+        assert_eq!(status.exit_code(), 1);
+        assert_eq!(status.signal(), Some("Terminated"));
+        assert_eq!(status.to_string(), "Terminated by Terminated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_shell_without_hooks_is_a_login_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".bash_profile");
+        std::fs::write(path, "printf '%s' \"$0\" > login-argv0; exit\n").unwrap();
+        let environment = [
+            ("SHELL".into(), "/bin/bash".into()),
+            ("HOME".into(), dir.path().as_os_str().to_owned()),
+        ];
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (_pty, _writer, _reader) = Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            None,
+            Some(&environment),
+            false,
+            Some(dir.path().to_owned()),
+            Arc::default(),
+            move |_, status| exit_tx.send(status).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            exit_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("login-argv0")).unwrap(),
+            b"-bash"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_launch_preserves_forwarded_bytes_cwd_and_child_umask() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let home = dir.path().join(OsString::from_vec(b"home-\xff".to_vec()));
+        #[cfg(not(target_os = "linux"))]
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let output = home.join("result");
+        let environment = [
+            ("HOME".into(), home.as_os_str().to_owned()),
+            ("PATH".into(), "/bin".into()),
+            ("FORWARDED".into(), OsString::from_vec(b"env-\xfe".to_vec())),
+        ];
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "printf '%s|%s|%s' \"$1\" \"$FORWARDED\" \"${TERM_FEATURES-unset}\" > result".into(),
+            "fixture".into(),
+            OsString::from_vec(b"arg-\xff".to_vec()),
+        ];
+        let parent_file = |name| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.metadata().unwrap().permissions().mode() & 0o777
+        };
+        let parent_mode = parent_file("before");
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (_pty, _writer, _reader) = Pty::spawn_with_umask(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            Some(argv),
+            Some(&environment),
+            false,
+            None,
+            Some(0o177),
+            Arc::default(),
+            move |_, status| exit_tx.send(status).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            exit_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"arg-\xff|env-\xfe|unset");
+        assert_eq!(
+            std::fs::metadata(output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(parent_file("after"), parent_mode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_command_ignores_shell_hooks_flag() {
+        let environment = [("SHELL".into(), "/missing/bash".into())];
+        let (command, hooks) = shell_command(
+            Some(LaunchCommand::Argv(vec!["/bin/sh".into(), "-i".into()])),
+            true,
+            Some(&environment),
+            None,
+        )
+        .unwrap();
+        assert_eq!(command.get_program(), "/bin/sh");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["-i"]);
+        assert_eq!(
+            command_env(&command, "SHELL"),
+            Some(OsStr::new("/missing/bash"))
+        );
         assert!(hooks.is_none());
     }
 
@@ -2550,6 +2793,13 @@ mod tests {
             }
         };
         read_until(&mut reader, b"term41-ready");
+        #[cfg(target_os = "linux")]
+        assert!(_pty.foreground().process_group().is_some());
+        #[cfg(unix)]
+        {
+            let flags = unsafe { libc::fcntl(_pty.master.lock().as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+        }
         writer.write(input).unwrap();
         read_until(&mut reader, b"term41-reply");
         assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), Some(status));
@@ -3006,8 +3256,11 @@ mod tests {
     #[test]
     fn native_size_reports_text_area_pixels_on_spawn_and_resize() {
         fn native_size(pty: &Pty) -> (u16, u16, u16, u16) {
-            let size = pty.master.lock().get_size().unwrap();
-            (size.cols, size.rows, size.pixel_width, size.pixel_height)
+            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+            let status =
+                unsafe { libc::ioctl(pty.master.lock().as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+            assert_eq!(status, 0, "{}", io::Error::last_os_error());
+            (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel)
         }
 
         let (pty, _writer, _reader) = Pty::spawn(
