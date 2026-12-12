@@ -14,7 +14,6 @@ use arboard::Clipboard as ArboardClipboard;
 
 use super::ClipboardImage;
 use super::ClipboardKind;
-use super::Selections;
 use super::get_real;
 use super::set_real;
 use super::worker_process::ProcessClipboard;
@@ -90,9 +89,21 @@ pub(super) fn spawn() -> Result<ClipboardWorker, String> {
 #[derive(Default)]
 struct WorkerBackend {
     clipboard: Option<PlatformClipboard>,
-    fallback: Selections,
+    fallback: [FallbackText; 2],
     retry_at: Option<Instant>,
     write_failed: [bool; 2],
+}
+
+#[derive(Default)]
+enum FallbackText {
+    #[default]
+    Empty,
+    Local(String),
+    System,
+}
+
+fn selection_index(kind: ClipboardKind) -> usize {
+    usize::from(kind == ClipboardKind::Primary)
 }
 
 enum PlatformClipboard {
@@ -116,7 +127,18 @@ impl WorkerBackend {
         kind: ClipboardKind,
         failed: bool,
     ) {
-        self.write_failed[usize::from(kind == ClipboardKind::Primary)] = failed;
+        self.write_failed[selection_index(kind)] = failed;
+    }
+
+    fn fallback_text(
+        &self,
+        kind: ClipboardKind,
+    ) -> Result<String, arboard::Error> {
+        match &self.fallback[selection_index(kind)] {
+            FallbackText::Empty => Ok(String::new()),
+            FallbackText::Local(text) => Ok(text.clone()),
+            FallbackText::System => Err(arboard::Error::ContentNotAvailable),
+        }
     }
 
     fn reconnect(
@@ -154,23 +176,23 @@ impl WorkerBackend {
         deadline: Instant,
     ) -> Result<String, arboard::Error> {
         check_read_deadline(deadline)?;
-        if ordered_after_copy && self.write_failed[usize::from(kind == ClipboardKind::Primary)] {
+        if ordered_after_copy && self.write_failed[selection_index(kind)] {
             return Err(arboard::Error::ContentNotAvailable);
         }
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
-            return Ok(self.fallback.slot(kind).clone());
+            return self.fallback_text(kind);
         }
         self.reconnect(deadline);
         check_read_deadline(deadline)?;
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind, deadline),
-            None => Ok(self.fallback.slot(kind).clone()),
+            None => self.fallback_text(kind),
         };
         self.release_failed_worker();
         check_read_deadline(deadline)?;
         match result {
-            Err(arboard::Error::ClipboardNotSupported) => Ok(self.fallback.slot(kind).clone()),
+            Err(arboard::Error::ClipboardNotSupported) => self.fallback_text(kind),
             result => result,
         }
     }
@@ -189,7 +211,7 @@ impl WorkerBackend {
             });
         }
         if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary {
-            self.fallback.set(kind, text);
+            self.fallback[selection_index(kind)] = FallbackText::Local(text.into());
             self.set_write_result(kind, false);
             return Ok(WriteOutcome::LocalOnly);
         }
@@ -213,8 +235,14 @@ impl WorkerBackend {
             Err(arboard::Error::ClipboardNotSupported) => Ok(WriteOutcome::LocalOnly),
             result => result,
         };
-        if result.is_ok() {
-            self.fallback.set(kind, text);
+        match result {
+            Ok(WriteOutcome::LocalOnly) => {
+                self.fallback[selection_index(kind)] = FallbackText::Local(text.into());
+            }
+            Ok(WriteOutcome::System) => {
+                self.fallback[selection_index(kind)] = FallbackText::System;
+            }
+            _ => {}
         }
         self.set_write_result(kind, result.is_err());
         self.release_failed_worker();
@@ -615,6 +643,77 @@ printf '\011\000\000\000\000external'
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn losing_the_system_backend_does_not_turn_a_system_copy_into_a_local_copy() {
+        use arboard::Error;
+
+        use super::super::WriteOutcome;
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(
+                super::super::worker_process::open_test_worker(
+                    r"
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=13 of=/dev/null
+printf '\001\000\000\000\006'
+dd bs=1 count=11 of=/dev/null
+printf '\001\000\000\000\006'
+dd bs=1 count=12 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=6 of=/dev/null
+printf '\001\000\000\000\006'
+dd bs=1 count=6 of=/dev/null
+printf '\005\000\000\000\002lost'
+",
+                ),
+            )),
+            ..Default::default()
+        };
+        let primary = ClipboardKind::Primary;
+        let clipboard = ClipboardKind::Clipboard;
+        assert_eq!(
+            backend
+                .set(primary, "primary", Instant::now() + REQUEST_TIMEOUT)
+                .unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(
+            backend
+                .set(clipboard, "older", Instant::now() + REQUEST_TIMEOUT)
+                .unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(
+            backend
+                .set(clipboard, "copied", Instant::now() + REQUEST_TIMEOUT)
+                .unwrap(),
+            WriteOutcome::System
+        );
+        assert!(matches!(
+            backend.get(clipboard, true),
+            Err(Error::ContentNotAvailable)
+        ));
+        assert!(backend.clipboard.is_some());
+        assert!(matches!(
+            backend.get(clipboard, false),
+            Err(Error::Unknown { description }) if description == "lost"
+        ));
+        assert!(backend.clipboard.is_none());
+        assert!(matches!(
+            backend.get(clipboard, false),
+            Err(Error::ContentNotAvailable)
+        ));
+        assert_eq!(backend.get(primary, false).unwrap(), "primary");
+        assert_eq!(
+            backend
+                .set(clipboard, "local", Instant::now() + REQUEST_TIMEOUT)
+                .unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(backend.get(clipboard, true).unwrap(), "local");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn supported_selection_errors_do_not_read_or_overwrite_the_local_buffer() {
         use arboard::Error;
         let mut backend = WorkerBackend {
@@ -635,7 +734,7 @@ printf '\001\000\000\000\005'
             ..Default::default()
         };
         let kind = ClipboardKind::Primary;
-        backend.fallback.set(kind, "previous selection");
+        backend.fallback[selection_index(kind)] = FallbackText::Local("previous selection".into());
         assert!(matches!(
             backend.get(kind, false),
             Err(Error::ContentNotAvailable)
@@ -652,7 +751,7 @@ printf '\001\000\000\000\005'
             backend.get(kind, false),
             Err(Error::ConversionFailure)
         ));
-        assert_eq!(backend.fallback.slot(kind), "previous selection");
+        assert_eq!(backend.fallback_text(kind).unwrap(), "previous selection");
     }
 
     #[test]
@@ -782,7 +881,7 @@ printf '\001\000\000\000\005'
             (ClipboardKind::Primary, ClipboardKind::Clipboard),
             (ClipboardKind::Clipboard, ClipboardKind::Primary),
         ] {
-            backend.fallback.set(kind, "fresh");
+            backend.fallback[selection_index(kind)] = FallbackText::Local("fresh".into());
             backend.set_write_result(kind, true);
             assert!(backend.get(kind, true).is_err());
             assert!(backend.get(other, true).is_ok());
@@ -798,7 +897,7 @@ printf '\001\000\000\000\005'
             ..Default::default()
         };
         let kind = ClipboardKind::Primary;
-        backend.fallback.set(kind, "external selection");
+        backend.fallback[selection_index(kind)] = FallbackText::Local("external selection".into());
         backend.set_primary_before("stale mouse selection", Instant::now());
 
         assert!(backend.get(kind, true).is_err());
