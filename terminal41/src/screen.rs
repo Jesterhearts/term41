@@ -1507,7 +1507,12 @@ pub(super) fn set_private_mode(
             active.cursor.row = if enable { active.scroll_top } else { 0 };
             active.cursor.col = if enable { active.left_margin } else { 0 };
         }
-        mode::PrivateMode::Decawm => active.autowrap = enable,
+        mode::PrivateMode::Decawm => {
+            if enable && !active.autowrap {
+                active.cursor.col = crate::parser::visible_cursor_column(active, viewport);
+            }
+            active.autowrap = enable;
+        }
         mode::PrivateMode::Decnkm => active.app_keypad = enable,
         mode::PrivateMode::Dectcem => active.cursor_visible = enable,
         // DECLRMM does not need action here - the `declrmm` bool lives
@@ -1547,10 +1552,8 @@ pub(super) fn set_private_mode(
                 active.grid.default_bg_source = ColorSource::Default;
                 clear_visible(active, viewport);
                 reset_alt_entry_state(active);
-            } else {
-                if *on_alt {
-                    clear_visible(active, viewport);
-                }
+            } else if *on_alt {
+                clear_visible(active, viewport);
                 switch_screen(false, active, stash, viewport, on_alt);
                 restore_cursor_slot(active, viewport, palette);
             }
@@ -2149,6 +2152,26 @@ mod integration_tests {
     }
 
     #[test]
+    fn autowrap_reenable_overwrites_the_rightmost_cell() {
+        let mut term = TestTerm::new(10, 3, 10, 16, 8);
+        term.process(b"\x1b[?7labcdefghijX\x1b[?7hY");
+        assert_eq!(term.row_text(0), "abcdefghiY");
+        assert_eq!(term.cursor(), (0, 10));
+        assert!(!term.visible_row(0).wrapped);
+    }
+
+    #[test]
+    fn autowrap_modes_preserve_combining_and_normal_pending_wrap() {
+        let mut term = TestTerm::new(10, 3, 10, 16, 8);
+        term.process("\x1b[?7labcdefghijX\u{0301}".as_bytes());
+        assert_eq!(term.visible_row(0).cells[9], "X\u{0301}");
+        term.process("\x1b[?7hY\x1b[?7h\u{0301}Z".as_bytes());
+        assert_eq!(term.visible_row(0).cells[9], "Y\u{0301}");
+        assert!(term.visible_row(0).wrapped);
+        assert_eq!(term.cell_char(1, 0), 'Z');
+    }
+
+    #[test]
     fn cursor_restore_and_rectangle_fill_obey_the_active_modes() {
         let mut term = TestTerm::new(4, 4, 10, 16, 8);
         term.process(b"\x1b7\x1b[?7l\x1b8ABCDE");
@@ -2513,6 +2536,14 @@ mod integration_tests {
         assert!(visible_text(&term).contains("hello"));
         assert_eq!(term.active.cursor.col, 5);
         assert_eq!(term.active.cursor.row, 0);
+    }
+
+    #[test]
+    fn alt_screen_1049_reset_on_primary_keeps_current_cursor() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"before\x1b[?1049hALT\x1b[?1049l-after\x1b[?1049l!");
+        assert!(!term.on_alt_screen);
+        assert_eq!(term.row_text(0).trim_end(), "before-after!");
     }
 
     #[test]
