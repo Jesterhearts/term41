@@ -2440,8 +2440,7 @@ fn forward_recorded_repeat(
             }
             let encoded = if vt52_mode {
                 None
-            } else if (*native_option || native_key.is_some())
-                && flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
+            } else if flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
                 && let Some((identity, _)) = &forwarded.release
             {
                 let modifiers = if *native_option {
@@ -4763,7 +4762,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kitty_releases_a_modified_reset_key_with_current_modifiers() {
+    fn kitty_repeats_a_modified_key_with_current_modifiers() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        for (query, disable_events, expected) in [
+            (
+                b"\x1b[>3u".as_slice(),
+                false,
+                b"\x1b[97;5:1u\x1b[97;2:2u\x1b[97;1:2u\x1b[97;1:3u|".as_slice(),
+            ),
+            (b"\x1b[>3u", true, b"\x1b[97;5:1uAa|"),
+            (b"\x1b[>1u", false, b"\x1b[97;5uAa|"),
+            (b"", false, b"\x01Aa|"),
+            (
+                b"\x1b[>31u",
+                false,
+                b"\x1b[97;5:1u\x1b[97;2:2;65u\x1b[97;1:2;97u\x1b[97;1:3u|",
+            ),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(query);
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+
+            let physical = PhysicalKey::Code(KeyCode::KeyA);
+            for (mods, repeat, key, text) in [
+                (ModifiersState::CONTROL, false, "a", "\x01"),
+                (ModifiersState::SHIFT, true, "A", "A"),
+                (ModifiersState::empty(), true, "a", "a"),
+            ] {
+                handle_modifiers_changed(&mut host, mods);
+                handle_key_press(
+                    &mut host,
+                    Key::Character(key.into()),
+                    KeyLocation::Standard,
+                    physical,
+                    repeat,
+                    Key::Character("a".into()),
+                    Some(text.into()),
+                );
+                if !repeat && disable_events {
+                    terminal41::TerminalProcessor::new()
+                        .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[<u");
+                }
+            }
+            handle_key_release(&mut host, physical);
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_repeats_and_releases_a_modified_reset_key_with_current_modifiers() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
         use super::super::tests::test_pty;
@@ -4792,6 +4857,15 @@ mod tests {
                 None,
             );
             handle_modifiers_changed(&mut host, ModifiersState::empty());
+            handle_key_press(
+                &mut host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                true,
+                key.clone(),
+                None,
+            );
             handle_key_release(&mut host, physical);
         }
         host.input
@@ -4803,7 +4877,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_pty_until(&mut reader, b"|", timeout),
-            b"\x1b[127;5:1u\x1b[127;1:3u\x7f|"
+            b"\x1b[127;5:1u\x1b[127;1:2u\x1b[127;1:3u\x7f\x7f|"
         );
     }
 
