@@ -193,7 +193,12 @@ pub(crate) fn handle_cursor_moved(
     #[cfg(not(target_os = "macos"))]
     update_resize_cursor(host);
 
-    if host.mouse.left_drag_active && extend_selection_to_mouse(host) {
+    let over_status = matches!(hit, PointerHit::Status);
+    if over_status {
+        refresh_selection_autoscroll_direction(host);
+    }
+
+    if !over_status && host.mouse.left_drag_active && extend_selection_to_mouse(host) {
         host.mouse.selection_drag_moved = true;
         refresh_selection_autoscroll_direction(host);
         notify_interaction_changed(
@@ -205,9 +210,9 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    if matches!(hit, PointerHit::Find(_)) {
+    if over_status || matches!(hit, PointerHit::Find(_)) {
         host.mouse.last_motion_position = None;
-        if menu_hover_changed {
+        if menu_hover_changed || over_status && pointer_moved {
             notify_interaction_changed(
                 &host.input,
                 &mut host.render,
@@ -478,6 +483,7 @@ pub(crate) fn handle_mouse_input(
     let hit = pointer_hit_at(host);
     if handle_popup_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
         || handle_search_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
+        || matches!(hit, PointerHit::Status) && pressed
         || handle_editor_mouse_input(host, pressed, button) == MouseHandling::Handled
     {
         return;
@@ -1068,6 +1074,9 @@ pub(super) fn handle_terminal_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) {
+    if pressed && status_line_at_pointer(host, host.mouse.pos.1) {
+        return;
+    }
     match (button, pressed) {
         (MouseButton::Left, true) => {
             let Some(tab_id) = host.input.active_tab else {
@@ -1314,7 +1323,9 @@ pub(super) fn captured_selection_cell(
     );
     let (x, y) = host.mouse.pos;
     let terminal_bottom = f64::from(tab_bar) + f64::from(pitch) * f64::from(snapshot.viewport_rows);
-    if !host.mouse.left_drag_active && y >= terminal_bottom {
+    if status_line_contains_y(snapshot.status_line_row, tab_bar, pitch, y)
+        || !host.mouse.left_drag_active && y >= terminal_bottom
+    {
         return None;
     }
     let col = (x.max(0.0) as u32).saturating_sub(gutter) / cell_w.max(1);
@@ -1335,7 +1346,7 @@ fn sticky_prompt_at_pointer<'a>(
     terminal: &'a terminal41::Terminal,
     viewport_row: u32,
 ) -> Option<view::StickyPrompt<'a>> {
-    if viewport_row != 0 || terminal.on_alt_screen() {
+    if viewport_row != 0 || terminal.on_alt_screen() || terminal.viewport().rows <= 1 {
         return None;
     }
     let snapshot = target.snapshot_output.lock();
@@ -1477,7 +1488,7 @@ pub(crate) fn handle_mouse_wheel(
         || is_in_tab_bar(&host.mouse, &host.render)
         || matches!(
             pointer_hit_at(host),
-            PointerHit::Find(_) | PointerHit::Popup(_)
+            PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status
         )
     {
         return;
@@ -1931,6 +1942,9 @@ pub(crate) fn app_mouse_report_position_at(
     x: f64,
     y: f64,
 ) -> Option<MouseReportPosition> {
+    if status_line_at_pointer(host, y) {
+        return None;
+    }
     let layout = layout_snapshot(&host.render);
     let window_height = host.metrics.window_size.1;
     let target = active_input_target(&mut host.input)?;
@@ -2240,6 +2254,7 @@ fn update_resize_cursor(host: &WindowHost) {
 enum PointerHit {
     Popup(PopupHit),
     Find(TabId),
+    Status,
     Gutter,
     Other,
 }
@@ -2255,6 +2270,8 @@ fn pointer_hit_at(host: &WindowHost) -> PointerHit {
     };
     if let Some(tab_id) = search_bar_tab_at_pointer(host) {
         PointerHit::Find(tab_id)
+    } else if status_line_at_pointer(host, pos.1) {
+        PointerHit::Status
     } else if (0.0..f64::from(gutter_width.min(host.metrics.window_size.0))).contains(&pos.0)
         && (0.0..f64::from(host.metrics.window_size.1)).contains(&pos.1)
     {
@@ -2262,6 +2279,57 @@ fn pointer_hit_at(host: &WindowHost) -> PointerHit {
     } else {
         PointerHit::Other
     }
+}
+
+pub(super) fn status_line_at_pointer(
+    host: &WindowHost,
+    y: f64,
+) -> bool {
+    let Some(target) = host
+        .input
+        .active_tab
+        .and_then(|tab| host.input.endpoints.get(&tab))
+    else {
+        return false;
+    };
+    let (_, cell_h, _, tab_count) = layout_snapshot(&host.render);
+    let tab_bar = if tab_count > 0 {
+        renderer41::layout::tab_bar_height(cell_h)
+    } else {
+        0
+    };
+    let window_height = host.metrics.window_size.1;
+    if let Some(scene) = target.route.presented.lock().as_ref() {
+        let snapshot = &scene.snapshot;
+        let pitch = renderer41::layout::FrameLayout::snapshot_row_pitch(
+            cell_h,
+            tab_count > 0,
+            window_height,
+            snapshot,
+        );
+        return status_line_contains_y(snapshot.status_line_row, tab_bar, pitch, y);
+    }
+    let terminal = target.terminal.lock();
+    let row = view::status_line_visible(terminal.active()).then_some(terminal.viewport().rows);
+    let pitch = renderer41::layout::terminal_cell_pitch(
+        window_height.saturating_sub(tab_bar),
+        cell_h,
+        view::total_rows(terminal.active(), terminal.viewport()),
+        terminal41::selection::search_active(&terminal.search),
+    );
+    status_line_contains_y(row, tab_bar, pitch, y)
+}
+
+fn status_line_contains_y(
+    row: Option<u32>,
+    tab_bar: u32,
+    pitch: f32,
+    y: f64,
+) -> bool {
+    row.is_some_and(|row| {
+        let top = f64::from(tab_bar as f32 + pitch * row as f32);
+        (top..top + f64::from(pitch)).contains(&y)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2483,6 +2551,162 @@ mod tests {
         handle_cursor_moved(&mut host, 32.0, find_top, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(!host.mouse.left_drag_active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_content_row_hits_output_instead_of_the_pinned_prompt() {
+        use crate::window_host::tests::headless_host;
+        use crate::window_host::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(16, 2, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(b"\x1b[1$~\x1b]133;A\x07$ prompt\r\noutput");
+        assert_eq!(term.viewport().rows, 1);
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let terminal = endpoint.terminal.clone();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 12;
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (140, tab_bar + 32);
+        let text_y = f64::from(tab_bar + 8);
+        assert!(app_mouse_report_position_at(&mut host, 16.0, text_y).is_some());
+        handle_cursor_moved(&mut host, 16.0, text_y, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 56.0, text_y, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("output")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_row_does_not_forward_mouse_input_to_the_terminal() {
+        use std::time::Duration;
+
+        use crate::window_host::tests::headless_host;
+        use crate::window_host::tests::read_pty_until;
+        use crate::window_host::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(b"\x1b[1$~one\r\ntwo\r\nthree\r\n\x1b]8;;https://example.com\x07last row\x1b]8;;\x07\x1b[?1000;1006h");
+        assert_eq!(term.viewport().rows, 3);
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        let terminal = endpoint.terminal.clone();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 12;
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (172, tab_bar + 67);
+        let status_top = f64::from(tab_bar) + 3.0 * 16.75;
+        let status_y = status_top + 3.0;
+        let text_y = status_top - 3.0;
+        assert!(!status_line_at_pointer(&host, status_top - 0.01));
+        assert!(status_line_at_pointer(&host, status_top));
+        assert!(!status_line_at_pointer(&host, status_top + 16.75));
+
+        let click = |host: &mut WindowHost| {
+            handle_mouse_input(host, true, MouseButton::Left, false);
+            handle_mouse_input(host, false, MouseButton::Left, false);
+        };
+        handle_cursor_moved(&mut host, 20.0, status_y, false);
+        let snapshot = host.input.endpoints[&tab]
+            .snapshot_output
+            .lock()
+            .output_buffer()
+            .clone();
+        host.mouse.left_drag_active = true;
+        assert!(captured_selection_cell(&host, &snapshot).is_none());
+        host.mouse.left_drag_active = false;
+        assert!(app_mouse_report_position_at(&mut host, 20.0, status_y).is_none());
+        click(&mut host);
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        assert_eq!(view::viewport_offset(terminal.lock().active()), 0);
+        assert!(terminal.lock().selection().is_none());
+        assert!(!host.mouse.left_drag_active);
+
+        handle_cursor_moved(&mut host, 20.0, text_y, false);
+        click(&mut host);
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<64;2;3M|"
+        );
+
+        terminal41::TerminalProcessor::new().process_bytes(&mut terminal.lock(), b"\x1b[?1000l");
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        handle_cursor_moved(&mut host, 20.0, status_y, false);
+        click(&mut host);
+        assert_eq!(host.mouse.click_count, 0);
+        assert!(super::super::modal_input_owner(&host).is_none());
+        assert!(terminal.lock().selection().is_none());
+        host.keyboard.modifiers = ModifiersState::empty();
+
+        handle_cursor_moved(&mut host, 20.0, text_y, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 36.0, text_y, false);
+        assert!(host.mouse.selection_drag_moved);
+        let selection = terminal.lock().selection().cloned().unwrap();
+        handle_cursor_moved(&mut host, 68.0, status_y, false);
+        assert_eq!(terminal.lock().selection(), Some(&selection));
+        assert_eq!(host.mouse.selection_autoscroll_direction, None);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(!host.mouse.left_drag_active);
+
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        handle_cursor_moved(&mut host, 20.0, text_y, false);
+        click(&mut host);
+        assert!(matches!(
+            super::super::modal_input_owner(&host),
+            Some(ModalInput::Permission)
+        ));
+
+        host.input.endpoints[&tab].route.commit_presentation(
+            crate::session::PresentedTerminalScene {
+                snapshot,
+                images: Arc::from([]),
+                blink_sampled_at: Instant::now(),
+            },
+        );
+        terminal41::TerminalProcessor::new().process_bytes(&mut terminal.lock(), b"\x1b[0$~");
+        assert!(!view::status_line_visible(terminal.lock().active()));
+        assert!(status_line_at_pointer(&host, status_y));
     }
 
     fn report_position(

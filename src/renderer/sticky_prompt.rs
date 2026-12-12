@@ -87,6 +87,34 @@ mod tests {
     }
 
     #[test]
+    fn one_content_row_never_gets_replaced_by_the_pinned_prompt() {
+        for status in [false, true] {
+            let mut terminal = terminal_with_completed_block();
+            let max_top = (view::rendered_rows_len(terminal.active(), terminal.viewport()) as u32)
+                .saturating_sub(terminal.viewport().rows);
+            terminal.set_viewport_offset(max_top.saturating_sub(4));
+            let snap = terminal_snapshot(&mut terminal);
+            let sticky = row_snapshot(&terminal, &snap).expect("prompt above output");
+            if status {
+                let mut processor = terminal41::TerminalProcessor::new();
+                processor.process_bytes(&mut terminal, b"\x1b[1$~");
+            }
+            terminal.resize(8, 1 + u32::from(status));
+            let max_top = (view::rendered_rows_len(terminal.active(), terminal.viewport()) as u32)
+                .saturating_sub(1);
+            terminal.set_viewport_offset(max_top.saturating_sub(4));
+            let mut snap = terminal_snapshot(&mut terminal);
+            assert_eq!(snap.viewport_rows, 1);
+            assert_eq!(snap.status_line_row, status.then_some(1));
+            assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
+            assert!(row_snapshot(&terminal, &snap).is_none());
+            apply_to_snapshot(&mut snap, Some(sticky));
+            assert!(!snap.rows[0].sticky_prompt);
+            assert_eq!(snapshot_row_text(&snap.rows[0]), "out4    ");
+        }
+    }
+
+    #[test]
     fn sticky_prompt_does_not_cover_search_results() {
         let mut terminal = terminal_with_completed_block();
         open_search_and_finish_scan(&mut terminal, "out");

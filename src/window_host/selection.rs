@@ -219,6 +219,9 @@ pub(crate) fn finish_copy_selection(
 }
 
 pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
+    if super::mouse::status_line_at_pointer(host, host.mouse.pos.1) {
+        return false;
+    }
     if let Some(tab) = host.input.active_tab
         && let Some(target) = host.input.endpoints.get(&tab)
     {
@@ -265,6 +268,7 @@ pub(crate) fn current_selection_autoscroll_direction(
     if !host.mouse.left_drag_active
         || !host.mouse.selection_drag_moved
         || super::modal_input_owner(host).is_some()
+        || super::mouse::status_line_at_pointer(host, host.mouse.pos.1)
     {
         return None;
     }

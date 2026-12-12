@@ -237,6 +237,9 @@ pub(crate) fn sticky_prompt_above_view<'a>(
     viewport: &Viewport,
     viewport_rows: u32,
 ) -> Option<StickyPrompt<'a>> {
+    if viewport_rows <= 1 {
+        return None;
+    }
     let mut idx = rendered_view_top(screen, viewport, viewport_rows);
     let mut block_start = screen.rendered_row_base;
 

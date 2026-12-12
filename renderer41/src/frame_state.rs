@@ -104,7 +104,7 @@ pub fn apply_sticky_prompt(
     let Some(mut row) = row else {
         return;
     };
-    if snap.on_alt_screen || snap.viewport_rows == 0 {
+    if snap.on_alt_screen || snap.viewport_rows <= 1 {
         return;
     }
     // The pinned prompt must not cover visible search results.

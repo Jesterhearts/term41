@@ -172,7 +172,7 @@ pub fn sticky_prompt_for_snapshot(
     terminal: &Terminal,
     snap: &TermSnapshot,
 ) -> Option<RowSnapshot> {
-    if terminal.on_alt_screen() || snap.on_alt_screen || snap.viewport_rows == 0 {
+    if terminal.on_alt_screen() || snap.on_alt_screen {
         return None;
     }
     let prompt =
