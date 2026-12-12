@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -509,6 +510,21 @@ impl WriterQueue {
         first
     }
 
+    fn push_paste(
+        &mut self,
+        bytes: Vec<u8>,
+        paste: WriterPaste,
+    ) {
+        if !bytes.is_empty() {
+            self.bytes += bytes.len();
+            self.chunks.push_back(WriterChunk {
+                bytes,
+                permitted: None,
+                paste: Some(paste),
+            });
+        }
+    }
+
     fn push(
         &mut self,
         bytes: &[u8],
@@ -542,14 +558,17 @@ struct WriterChunk {
 }
 
 struct WriterPaste {
+    span: Range<usize>,
     frame_len: usize,
 }
 
 impl WriterPaste {
     fn new(
         data: &[u8],
+        span: Range<usize>,
         bracketed: bool,
     ) -> io::Result<Self> {
+        let data = data.get(span.clone()).ok_or(io::ErrorKind::InvalidInput)?;
         let frame_len = if !bracketed {
             0
         } else if data
@@ -565,7 +584,7 @@ impl WriterPaste {
         } else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        Ok(Self { frame_len })
+        Ok(Self { span, frame_len })
     }
 }
 
@@ -1416,6 +1435,31 @@ impl PtyWriter {
             .is_some_and(|data| !data.is_empty())
     }
 
+    pub fn write_edit_paste(
+        &mut self,
+        data: Vec<u8>,
+        span: Range<usize>,
+        bracketed: bool,
+    ) -> io::Result<()> {
+        let paste = WriterPaste::new(&data, span, bracketed)?;
+        let mut queue = self.queue.lock();
+        if queue.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if queue.deferred.is_some() || data.len() > queue.available(self.capacity) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        queue.push_paste(data, paste);
+        drop(queue);
+        self.pump.unpark();
+        Ok(())
+    }
+
+    pub fn has_pending_paste(&self) -> bool {
+        let queue = self.queue.lock();
+        queue.active_paste == Some(false) || queue.chunks.iter().any(|chunk| chunk.paste.is_some())
+    }
+
     /// Send the paste followed by held user input, or discard both if
     /// the transaction no longer fits.
     pub fn finish_deferred_paste(
@@ -1428,18 +1472,11 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let deferred = queue.deferred.take().unwrap_or_default();
-        let paste = WriterPaste::new(data, bracketed)?;
+        let paste = WriterPaste::new(data, 0..data.len(), bracketed)?;
         if data.len() + deferred.len() > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if !data.is_empty() {
-            queue.bytes += data.len();
-            queue.chunks.push_back(WriterChunk {
-                bytes: data.to_vec(),
-                permitted: None,
-                paste: Some(paste),
-            });
-        }
+        queue.push_paste(data.to_vec(), paste);
         if !deferred.is_empty() {
             queue.bytes += deferred.len();
             queue.chunks.push_back(WriterChunk {
@@ -1543,24 +1580,45 @@ fn pump_writer(
             let mut limit = MAX_READ_CHUNK;
             if let Some(paste) = &chunk.paste {
                 limit = MAX_PASTE_WRITE;
-                if canceled {
-                    if offset == 0 || paste.frame_len == 0 {
-                        break;
-                    }
-                    let close = end - paste.frame_len;
-                    if offset < close {
-                        let prefix_end = *canceled_at.get_or_insert_with(|| {
-                            let mut boundary = offset.max(paste.frame_len);
-                            while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
-                                boundary += 1;
-                            }
-                            boundary
-                        });
-                        if offset < prefix_end {
-                            end = prefix_end;
-                        } else {
-                            offset = close;
+                if offset < paste.span.start {
+                    end = paste.span.start;
+                    if canceled {
+                        end = end.min(paste_edit_key_end(&chunk.bytes[..offset], offset));
+                        if end == offset {
+                            break;
                         }
+                    }
+                } else if offset < paste.span.end {
+                    end = paste.span.end;
+                    if canceled {
+                        if offset == paste.span.start {
+                            break;
+                        }
+                        let close = end - paste.frame_len;
+                        if offset < close {
+                            let prefix_end = *canceled_at.get_or_insert_with(|| {
+                                let mut boundary = offset.max(paste.span.start + paste.frame_len);
+                                while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
+                                    boundary += 1;
+                                }
+                                boundary
+                            });
+                            if offset < prefix_end {
+                                end = prefix_end;
+                            } else if paste.frame_len == 0 {
+                                break;
+                            } else {
+                                offset = close;
+                            }
+                        }
+                    }
+                } else if canceled {
+                    end = end.min(paste_edit_key_end(
+                        &chunk.bytes[paste.span.end..offset],
+                        offset,
+                    ));
+                    if end == offset {
+                        break;
                     }
                 }
             }
@@ -1584,6 +1642,19 @@ fn pump_writer(
         let len = chunk.bytes.len();
         drop(chunk);
         reader.0.lock().finish_chunk(len);
+    }
+}
+
+fn paste_edit_key_end(
+    bytes: &[u8],
+    offset: usize,
+) -> usize {
+    if bytes.ends_with(b"\x1b[") || bytes.ends_with(b"\x1bO") {
+        offset + 1
+    } else if bytes.ends_with(b"\x1b") {
+        offset + 2
+    } else {
+        offset
     }
 }
 
@@ -2330,6 +2401,57 @@ mod tests {
                 assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x03");
                 respond.send(Ok(1)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn editor_paste_is_queued_as_one_interruptible_edit() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        writer.write(b"before").unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"before");
+        let edit = b"\x1b[C\x7f\x1b[200~paste\x1b[201~\x1b[D";
+        writer
+            .write_edit_paste(edit.to_vec(), 4..edit.len() - 3, true)
+            .unwrap();
+        writer.write(b"after").unwrap();
+        assert!(writer.has_pending_paste());
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        assert!(!writer.has_pending_paste());
+        respond.send(Ok(6)).unwrap();
+        for expected in [b"\x03".as_slice(), b"after"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupt_finishes_a_partial_editor_cursor_key() {
+        let edit = b"\x1bOC\x7f\x1b[200~paste\x1b[201~\x1b[D";
+        let frame_end = edit.len() - 3;
+        for interrupt_suffix in [false, true] {
+            let (mut writer, attempted, respond) = stepped_writer(8192);
+            writer
+                .write_edit_paste(edit.to_vec(), 4..frame_end, true)
+                .unwrap();
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), &edit[..4]);
+            let (partial, cleanup) = if interrupt_suffix {
+                respond.send(Ok(4)).unwrap();
+                assert_eq!(
+                    attempted.recv_timeout(TEST_TIMEOUT).unwrap(),
+                    &edit[4..frame_end]
+                );
+                respond.send(Ok(frame_end - 4)).unwrap();
+                assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x1b[D");
+                (2, b"D".as_slice())
+            } else {
+                (1, b"OC".as_slice())
+            };
+            writer.write_interrupt(b"\x03", 0).unwrap();
+            respond.send(Ok(partial)).unwrap();
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), cleanup);
+            respond.send(Ok(cleanup.len())).unwrap();
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x03");
+            respond.send(Ok(1)).unwrap();
         }
     }
 

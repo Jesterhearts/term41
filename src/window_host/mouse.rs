@@ -352,7 +352,7 @@ pub(crate) fn insert_command_editor_text(
         host,
         tab_id,
         view,
-        super::shell_editing::ShellEditPolicy::Local,
+        super::shell_editing::ShellEditPolicy::Paste,
     )
 }
 

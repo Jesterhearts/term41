@@ -1152,6 +1152,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
         let state = host.render.input_state.lock();
         assert!(state.tab_context_menu.is_none());
         assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, Some(1));
+        assert_eq!(state.overlays().image_hover_pointer, None);
     }
     click(&mut host, 32.0, 74.0, MouseButton::Left);
     let terminal = host.input.endpoints[&tab].terminal.clone();
@@ -1181,8 +1182,17 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
             state.tab_context_menu.as_ref().unwrap().hovered_item,
             Some(3)
         );
+        assert_eq!(state.overlays().image_hover_pointer, None);
     }
     click(&mut host, 32.0, 74.0, MouseButton::Left);
+    assert_eq!(
+        host.render
+            .input_state
+            .lock()
+            .overlays()
+            .image_hover_pointer,
+        Some((32.0, 74.0))
+    );
     assert!(matches!(
         actions.try_recv(),
         Ok(AppEvent::Window(_, WindowMessage::MoveTab(id, TabDestination::NewWindow(None))))

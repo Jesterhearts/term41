@@ -102,6 +102,7 @@ pub(super) fn invalidate_shell_submission(target: &mut InputEndpoint) {
 
 pub(crate) enum ShellEditPolicy {
     Local,
+    Paste,
     Handoff,
     KeepVimMode,
 }
@@ -234,7 +235,7 @@ pub(crate) fn sync_shell_input(
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
     let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
-    let bytes = super::shell_edit::shell_edit_bytes(
+    let edit = super::shell_edit::shell_edit_bytes(
         text,
         *cursor,
         &view.text,
@@ -242,9 +243,22 @@ pub(crate) fn sync_shell_input(
         bracketed_paste,
         app_cursor,
     );
-    match bytes {
-        Ok(bytes) => {
-            if !write_host_bytes(target, bytes, true) {
+    match edit {
+        Ok(edit) => {
+            let written = if matches!(policy, ShellEditPolicy::Paste) && !edit.insertion.is_empty()
+            {
+                let written = target
+                    .writer
+                    .write_edit_paste(edit.bytes, edit.insertion, bracketed_paste)
+                    .is_ok();
+                if written {
+                    crate::unpark_thread_if_started(&target.terminal_thread);
+                }
+                written
+            } else {
+                write_host_bytes(target, edit.bytes, true)
+            };
+            if !written {
                 restore_shell_editor(target);
                 return Err("terminal input queue is full or closed");
             }
