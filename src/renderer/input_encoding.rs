@@ -759,24 +759,27 @@ pub(crate) fn legacy_encode_named(
         return Some(bytes);
     }
 
-    // Arrow-style keys: CSI [1;mod] X
-    // In DECCKM (app cursor keys) mode, unmodified arrows/Home/End send
-    // SS3 form (ESC O X) instead of CSI form (ESC [ X).
-    let arrow_final = match key {
-        NamedKey::ArrowUp => Some('A'),
-        NamedKey::ArrowDown => Some('B'),
-        NamedKey::ArrowRight => Some('C'),
-        NamedKey::ArrowLeft => Some('D'),
-        NamedKey::Home => Some('H'),
-        NamedKey::End => Some('F'),
+    // Unmodified F1-F4 always use SS3 in ANSI mode. Cursor keys use SS3 only in
+    // DECCKM.
+    let letter = match key {
+        NamedKey::ArrowUp => Some(('A', app_cursor_keys)),
+        NamedKey::ArrowDown => Some(('B', app_cursor_keys)),
+        NamedKey::ArrowRight => Some(('C', app_cursor_keys)),
+        NamedKey::ArrowLeft => Some(('D', app_cursor_keys)),
+        NamedKey::Home => Some(('H', app_cursor_keys)),
+        NamedKey::End => Some(('F', app_cursor_keys)),
+        NamedKey::F1 => Some(('P', true)),
+        NamedKey::F2 => Some(('Q', true)),
+        NamedKey::F3 => Some(('R', true)),
+        NamedKey::F4 => Some(('S', true)),
         _ => None,
     };
-    if let Some(ch) = arrow_final {
+    if let Some((ch, use_ss3)) = letter {
         return if vt52_mode {
             Some(vec![0x1b, ch as u8])
         } else if mod_param > 0 {
             Some(encode_csi_bytes(format_args!("1;{mod_param}{ch}"), c1_mode))
-        } else if app_cursor_keys {
+        } else if use_ss3 {
             Some(encode_ss3_bytes(ch, c1_mode))
         } else {
             Some(encode_csi_bytes(format_args!("{ch}"), c1_mode))
@@ -790,53 +793,16 @@ pub(crate) fn legacy_encode_named(
         NamedKey::PageUp => Some(5),
         NamedKey::PageDown => Some(6),
         NamedKey::ContextMenu => Some(29),
-        _ => None,
+        NamedKey::F5 => Some(15),
+        _ => function_key_tilde_code(key),
     };
-    if let Some(code) = tilde_code {
-        return if mod_param > 0 {
-            Some(encode_csi_bytes(
-                format_args!("{code};{mod_param}~"),
-                c1_mode,
-            ))
+    tilde_code.map(|code| {
+        if mod_param > 0 {
+            encode_csi_bytes(format_args!("{code};{mod_param}~"), c1_mode)
         } else {
-            Some(encode_csi_bytes(format_args!("{code}~"), c1_mode))
-        };
-    }
-
-    let f1_4_final = match key {
-        NamedKey::F1 => Some('P'),
-        NamedKey::F2 => Some('Q'),
-        NamedKey::F3 => Some('R'),
-        NamedKey::F4 => Some('S'),
-        _ => None,
-    };
-    if let Some(ch) = f1_4_final {
-        return if vt52_mode {
-            Some(vec![0x1b, ch as u8])
-        } else if mod_param > 0 {
-            Some(encode_csi_bytes(format_args!("1;{mod_param}{ch}"), c1_mode))
-        } else {
-            Some(encode_ss3_bytes(ch, c1_mode))
-        };
-    }
-
-    let fkey_code = if key == NamedKey::F5 {
-        Some(15)
-    } else {
-        function_key_tilde_code(key)
-    };
-    if let Some(code) = fkey_code {
-        return if mod_param > 0 {
-            Some(encode_csi_bytes(
-                format_args!("{code};{mod_param}~"),
-                c1_mode,
-            ))
-        } else {
-            Some(encode_csi_bytes(format_args!("{code}~"), c1_mode))
-        };
-    }
-
-    None
+            encode_csi_bytes(format_args!("{code}~"), c1_mode)
+        }
+    })
 }
 
 /// Return the F6-F20 tilde codes, which also serve as DEC UDK selectors.
@@ -1645,6 +1611,28 @@ mod kitty_encode_tests {
         )
         .expect("encoded");
         assert_eq!(bytes, b"\x8fA");
+    }
+
+    #[test]
+    fn legacy_modified_navigation_keys_use_csi_in_both_cursor_modes() {
+        for app_cursor_keys in [false, true] {
+            for (key, expected) in [
+                (NamedKey::ArrowUp, b"\x9b1;5A".as_slice()),
+                (NamedKey::PageUp, b"\x9b5;5~"),
+            ] {
+                assert_eq!(
+                    legacy_encode_named(
+                        key,
+                        ModifiersState::CONTROL,
+                        app_cursor_keys,
+                        C1Mode::EightBit,
+                        false,
+                    )
+                    .as_deref(),
+                    Some(expected),
+                );
+            }
+        }
     }
 
     #[test]
