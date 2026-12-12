@@ -177,6 +177,32 @@ mod integration_tests {
     }
 
     #[test]
+    fn scrolling_down_discards_the_wrap_into_the_removed_row() {
+        for command in [b"\x1b[L", b"\x1b[T"] {
+            let mut term = TestTerm::new(4, 4, 100, 16, 8);
+            term.process(b"ABCDE\r\nXYZ\x1b[1;2r");
+            term.process(command);
+
+            assert_copied_text(&mut term, 2, 2, "\nABCD\nXYZ");
+            term.resize(8, 4);
+            assert_copied_text(&mut term, 2, 2, "\nABCD\nXYZ");
+        }
+    }
+
+    #[test]
+    fn scrolling_down_preserves_wraps_between_rows_that_move_together() {
+        for command in [b"\x1b[L", b"\x1b[T"] {
+            let mut term = TestTerm::new(4, 4, 100, 16, 8);
+            term.process(b"ABCDEFGHI\r\nXYZ\x1b[1;3r");
+            term.process(command);
+
+            assert_copied_text(&mut term, 3, 2, "\nABCDEFGH\nXYZ");
+            term.resize(8, 4);
+            assert_copied_text(&mut term, 2, 2, "\nABCDEFGH\nXYZ");
+        }
+    }
+
+    #[test]
     fn clearing_part_of_the_viewport_keeps_the_wrap_into_the_edited_row() {
         let mut term = TestTerm::new(4, 2, 100, 16, 8);
         term.process(b"ABCDE\r\nX\x1b[1;2H\x1b[JNEW");

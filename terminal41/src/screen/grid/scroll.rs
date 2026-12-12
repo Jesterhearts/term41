@@ -127,6 +127,7 @@ pub(crate) fn scroll_down_in_region(
     sized::erase_split_at(grid, abs_bottom + 1 - n);
     sized::erase_split_at(grid, abs_bottom + 1);
     grid.clear_predecessor_wrap(abs_top);
+    grid.clear_predecessor_wrap(abs_bottom + 1 - n);
     for _ in 0..n {
         grid.rows.remove(abs_bottom);
         grid.rows.insert(
