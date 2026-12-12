@@ -2953,6 +2953,31 @@ mod integration_tests {
     }
 
     #[test]
+    fn line_feed_preserves_the_visible_column_at_and_outside_the_right_margin() {
+        for (start, col, expected) in [
+            (b"\x1b[1;6HX".as_slice(), 5, "     Y    "),
+            (b"\x1b[1;7H", 6, "      Y   "),
+            (b"\x1b[1;2H", 1, " Y        "),
+        ] {
+            let mut term = TestTerm::new(10, 5, 10, 16, 8);
+            term.process(b"\x1b[?69h\x1b[3;6s");
+            term.process(start);
+            term.process(b"\n");
+            assert_eq!(term.cursor(), (1, col));
+            term.process(b"Y");
+            assert_eq!(visible_row_text(&term, 1), expected);
+        }
+    }
+
+    #[test]
+    fn line_feed_scrolls_from_pending_wrap_at_the_bottom_right_margin() {
+        let mut term = TestTerm::new(10, 5, 10, 16, 8);
+        term.process(b"\x1b[2;3r\x1b[?69h\x1b[3;6s\x1b[3;6HX\nY");
+        assert_eq!(visible_row_text(&term, 1), "     X    ");
+        assert_eq!(visible_row_text(&term, 2), "     Y    ");
+    }
+
+    #[test]
     fn line_feed_and_index_scroll_only_between_horizontal_margins() {
         for control in [b"\n".as_slice(), b"\x1bD", b"\x1bE"] {
             let mut term = TestTerm::new(10, 5, 10, 16, 8);

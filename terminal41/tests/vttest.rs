@@ -291,6 +291,15 @@ fn dch_deletes_characters() {
 }
 
 #[test]
+fn dch_does_not_pull_hidden_cells_into_a_double_width_row() {
+    let mut t = VtTerm::new(9, 3, 0, 16, 8);
+    t.process(b"\x1b#6ABCD\x1b[88;1;5;1;5$x");
+    assert_eq!(t.cell_char(0, 4), 'X');
+    t.process(b"\x1b[2G\x1b[P");
+    assert!(t.row_text(0).starts_with("ACD "));
+}
+
+#[test]
 fn il_inserts_blank_lines() {
     let mut t = VtTerm::new_80x24();
     t.process(b"\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3");
@@ -298,6 +307,18 @@ fn il_inserts_blank_lines() {
     assert!(t.row_text(0).starts_with("row1"));
     assert!(t.row_text(1).starts_with("    ")); // blank inserted line
     assert!(t.row_text(2).starts_with("row2"));
+}
+
+#[test]
+fn ich_drops_characters_pushed_past_the_logical_line_width() {
+    for line_size in [b'3', b'4', b'6'] {
+        let mut t = VtTerm::new(9, 3, 0, 16, 8);
+        t.process(&[0x1b, b'#', line_size]);
+        t.process(b"ABCD\x1b[2G\x1b[@");
+        assert_eq!(t.row_text(0), "A BC     ");
+        t.process(b"\x1b#5");
+        assert_eq!(t.row_text(0), "A BC     ");
+    }
 }
 
 #[test]

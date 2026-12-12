@@ -372,9 +372,14 @@ impl Row {
     pub(crate) fn append_text(
         &self,
         output: &mut String,
-        columns: std::ops::Range<usize>,
+        mut columns: std::ops::Range<usize>,
         trim: bool,
     ) {
+        let cols = self.line_attr.display_cols(self.len()).min(self.len()) as usize;
+        columns.end = columns.end.min(cols);
+        if columns.start >= columns.end {
+            return;
+        }
         let mut end = columns.end;
         if trim {
             // An explicit space is an anchored character, not row padding.

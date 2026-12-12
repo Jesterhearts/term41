@@ -66,6 +66,42 @@ mod integration_tests {
     }
 
     #[test]
+    fn copy_excludes_inaccessible_backing_cells_on_double_width_rows() {
+        let mut term = TestTerm::new(9, 3, 100, 16, 8);
+        term.process(b"\x1b#6ABCD\r\nE\x1b[88;1;5;1;5$x");
+        assert_eq!(term.cell_char(0, 4), 'X');
+        let screen = &term.inner.active;
+        let first = SelectionPoint { row: 0, col: 0 };
+        for rendered in [false, true] {
+            for (mode, head, expected) in [
+                (SelectionMode::Line, first, "ABCD"),
+                (
+                    SelectionMode::Exact,
+                    SelectionPoint { row: 0, col: 4 },
+                    "ABCD",
+                ),
+                (
+                    SelectionMode::Char,
+                    SelectionPoint { row: 1, col: 0 },
+                    "ABCD\nE",
+                ),
+            ] {
+                let selection = Selection {
+                    anchor: first,
+                    head,
+                    mode,
+                    rendered,
+                    origin: first,
+                };
+                assert_eq!(
+                    selection_text(Some(&selection), screen).as_deref(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn repeated_width_changes_preserve_the_full_logical_line() {
         let mut term = TestTerm::new(8, 9, 100, 16, 8);
         let text = "abcdefghijklmnopqrstu";

@@ -35,7 +35,8 @@ pub(crate) fn execute_with_scrollback_policy(
         AsciiControlBytes::LineFeed
         | AsciiControlBytes::VerticalTab
         | AsciiControlBytes::FormFeed => {
-            clamp_cursor_to_row_width(screen, viewport);
+            screen::ensure_cursor_row_exists(screen, viewport);
+            screen.cursor.col = super::visible_cursor_column(screen, viewport);
             if newline_mode {
                 screen.cursor.col = carriage_return_column(screen);
             }

@@ -251,7 +251,10 @@ pub(crate) fn delete_chars(
     end_col: u32,
 ) {
     let active = grid.active_row_index(cursor, viewport);
-    let cols = (end_col as usize).min(grid.rows[active].cells.len());
+    let row = &grid.rows[active];
+    let cols = end_col
+        .min(row.line_attr.display_cols(viewport.cols))
+        .min(row.len()) as usize;
     let col = cursor.col as usize;
     let count = (n as usize).min(cols.saturating_sub(col));
     if count == 0 {
@@ -271,7 +274,10 @@ pub(crate) fn shift_chars(
     end_col: u32,
 ) {
     let active = grid.active_row_index(cursor, viewport);
-    let cols = (end_col as usize).min(grid.rows[active].cells.len());
+    let row = &grid.rows[active];
+    let cols = end_col
+        .min(row.line_attr.display_cols(viewport.cols))
+        .min(row.len()) as usize;
     let col = cursor.col as usize;
     let count = (n as usize).min(cols.saturating_sub(col));
     if count == 0 {
