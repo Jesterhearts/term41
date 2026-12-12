@@ -71,8 +71,31 @@ fn signal_description(signal: libc::c_int) -> Option<&'static str> {
 
 pub(super) fn open(size: PtySize) -> io::Result<(Pty, Pts)> {
     let (master, slave) = pty_process::blocking::open().map_err(pty_error)?;
+    #[cfg(target_os = "linux")]
+    enable_utf8_input(slave.as_raw_fd())?;
     resize(&master, size)?;
     Ok((master, slave))
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_attributes(fd: RawFd) -> io::Result<libc::termios> {
+    let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(fd, attributes.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { attributes.assume_init() })
+}
+
+#[cfg(target_os = "linux")]
+fn enable_utf8_input(fd: RawFd) -> io::Result<()> {
+    let mut attributes = terminal_attributes(fd)?;
+    if attributes.c_iflag & libc::IUTF8 == 0 {
+        attributes.c_iflag |= libc::IUTF8;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &attributes) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn resize(
@@ -367,6 +390,39 @@ fn account_paths() -> Option<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_erase_removes_a_whole_utf8_character() {
+        use std::io::Read;
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        let (mut master, slave) = open(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+        let attributes = terminal_attributes(slave.as_raw_fd()).unwrap();
+        assert_ne!(attributes.c_lflag & libc::ICANON, 0);
+        let erase = attributes.c_cc[libc::VERASE];
+        master.write_all("aé".as_bytes()).unwrap();
+        master.write_all(&[erase, b'\n']).unwrap();
+
+        let mut ready = libc::pollfd {
+            fd: slave.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 2000) }, 1);
+        assert_ne!(ready.revents & libc::POLLIN, 0);
+        let mut slave = std::fs::File::from(slave.as_fd().try_clone_to_owned().unwrap());
+        let mut line = [0; 16];
+        let len = slave.read(&mut line).unwrap();
+        assert_eq!(&line[..len], b"a\n");
+    }
 
     #[test]
     fn absent_path_finds_system_command_without_setting_child_path() {
