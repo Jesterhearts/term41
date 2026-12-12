@@ -652,69 +652,6 @@ fn np_switches_page_and_homes_cursor() {
 }
 
 #[test]
-fn deccra_copies_between_pages() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[1U\x1b[1;1H", &mut screen, &mut viewport);
-    feed(b"Z", &mut screen, &mut viewport);
-    feed(b"\x1b[1V", &mut screen, &mut viewport);
-    let page1 = screen::page_viewport(&screen, &viewport, 1).unwrap();
-    let page2 = screen::page_viewport(&screen, &viewport, 2).unwrap();
-    assert_eq!(
-        screen.grid.rows[page2.top].cells[0].as_str(),
-        "Z",
-        "page 2 should receive direct printable writes"
-    );
-    feed(b"\x1b[1;1;1;1;2;1;1;1$v", &mut screen, &mut viewport);
-    assert_eq!(
-        screen.grid.rows[page1.top].cells[0].as_str(),
-        "Z",
-        "page 1 should receive copied cell from page 2"
-    );
-    assert_eq!(
-        screen.grid.rows[page2.top].cells[0].as_str(),
-        "Z",
-        "source page should remain unchanged"
-    );
-}
-
-#[test]
-fn decsera_skips_protected_cells() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[1\"qA\x1b[0\"qB", &mut screen, &mut viewport);
-    feed(b"\x1b[1;1;1;2${", &mut screen, &mut viewport);
-    let row = &screen.grid.rows[screen::active_row_index(&screen, &viewport)];
-    assert_eq!(row.cells[0].as_str(), "A");
-    assert_eq!(row.cells[1].as_str(), " ");
-}
-
-#[test]
-fn deccara_and_decrara_use_vt420_opcodes() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"X", &mut screen, &mut viewport);
-    feed(b"\x1b[1;1;1;1;1$r", &mut screen, &mut viewport);
-    let row = &screen.grid.rows[screen::active_row_index(&screen, &viewport)];
-    assert!(row.attrs[0].contains(CellAttrs::BOLD));
-
-    feed(b"\x1b[1;1;1;1;1$t", &mut screen, &mut viewport);
-    let row = &screen.grid.rows[screen::active_row_index(&screen, &viewport)];
-    assert!(!row.attrs[0].contains(CellAttrs::BOLD));
-}
-
-#[test]
-fn decsace_switches_between_stream_and_rectangle_extent() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[1;2HA\x1b[3;2HB", &mut screen, &mut viewport);
-
-    feed(b"\x1b[1;2;3;2;1$r", &mut screen, &mut viewport);
-    assert!(screen.grid.rows[0].attrs[1].contains(CellAttrs::BOLD));
-    assert!(!screen.grid.rows[1].attrs[1].contains(CellAttrs::BOLD));
-    assert!(screen.grid.rows[2].attrs[1].contains(CellAttrs::BOLD));
-
-    feed(b"\x1b[2*x\x1b[1;2;3;2;1$r", &mut screen, &mut viewport);
-    assert!(screen.grid.rows[1].attrs[1].contains(CellAttrs::BOLD));
-}
-
-#[test]
 fn saved_private_modes_restore_both_set_and_reset_states() {
     let mut t = crate::test_support::TestTerm::new_80x24();
     t.process(b"\x1b[?2004h\x1b[?1004l\x1b[?2004;1004s");

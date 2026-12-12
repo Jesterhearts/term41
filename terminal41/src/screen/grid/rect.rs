@@ -278,6 +278,7 @@ pub(super) fn erase_wide_at_rect_edges(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum AttrEdit {
     Apply,
     Toggle,

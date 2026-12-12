@@ -184,24 +184,7 @@ pub(super) enum ParsedCsiAction<'a> {
     ResizeColumns {
         cols: u16,
     },
-    EraseRect {
-        params: BorrowedParams<'a>,
-    },
-    SelectiveEraseRect {
-        params: BorrowedParams<'a>,
-    },
-    FillRect {
-        params: BorrowedParams<'a>,
-    },
-    CopyRect {
-        params: BorrowedParams<'a>,
-    },
-    ChangeRectAttrs {
-        params: BorrowedParams<'a>,
-    },
-    ReverseRectAttrs {
-        params: BorrowedParams<'a>,
-    },
+    Rectangle(csi::rect::RectAction),
     SetScreenLines {
         lines: u16,
     },

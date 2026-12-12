@@ -414,18 +414,17 @@ mod tests {
     }
 
     #[test]
-    fn osc_10_requires_ascii_hex() {
-        assert!(parse_dynamic("#１２３".as_bytes(), DynamicColorTarget::Foreground).is_none());
-    }
-
-    #[test]
-    fn osc_11_requires_ascii_hex() {
-        assert!(parse_dynamic("#１２３".as_bytes(), DynamicColorTarget::Background).is_none());
-    }
-
-    #[test]
-    fn osc_12_requires_ascii_hex() {
-        assert!(parse_dynamic("#１２３".as_bytes(), DynamicColorTarget::Cursor).is_none());
+    fn dynamic_colors_require_ascii_hex() {
+        for target in [
+            DynamicColorTarget::Foreground,
+            DynamicColorTarget::Background,
+            DynamicColorTarget::Cursor,
+        ] {
+            assert!(
+                parse_dynamic("#\u{ff11}\u{ff12}\u{ff13}".as_bytes(), target).is_none(),
+                "accepted non-ASCII hex for {target:?}"
+            );
+        }
     }
 
     #[test]

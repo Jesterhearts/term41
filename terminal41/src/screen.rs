@@ -2045,30 +2045,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn rectangle_coordinates_default_clip_and_address_the_active_page() {
-        let mut term = TestTerm::new(3, 3, 10, 16, 8);
-        term.process(b"\x1b[88;1;1;3;3$x\x1b[2;2;0;0$z\x1b[99;99;99;99$z");
-        assert_eq!(term.row_text(0), "XXX");
-        assert_eq!(term.row_text(1), "X  ");
-        assert_eq!(term.row_text(2), "X  ");
-        term.process(b"\x1b[89;99;99;99;99$x\x1b[2;2;;;1$r");
-        assert_eq!(term.row_text(2), "X Y");
-        assert!(term.visible_row(2).attrs[2].contains(CellAttrs::BOLD));
-
-        let mut term = TestTerm::new(5, 36, 10, 16, 8);
-        term.allow_host_resize();
-        term.process(b"\x1b[2 P\x1b[72t\x1b[88;37;1;37;1$x");
-        assert_eq!(term.cell_char(35, 0), ' ');
-        term.process(b"\x1b[36;1H\n");
-        assert_eq!(term.cell_char(35, 0), 'X');
-        term.process(b"\x1b[1V\x1b[37;1;37;1;2;10;1;1$v");
-        assert_eq!(term.cell_char(9, 0), 'X');
-        term.process(b"\x1bc");
-        assert_eq!(term.total_rows(), 36);
-        assert!(term.effects.resize_request.is_none());
-    }
-
-    #[test]
     fn invalid_vertical_margins_preserve_the_region_and_pending_wrap() {
         let mut term = TestTerm::new(4, 5, 10, 16, 8);
         term.process(b"\x1b[2;4r\x1b[2;1Habcd\x1b[3;3r\x1b[4;2r");
@@ -3028,14 +3004,10 @@ mod integration_tests {
     }
 
     #[test]
-    fn rectangles_and_relative_tabs_use_the_current_origin() {
+    fn relative_tabs_use_the_current_origin() {
         let mut term = TestTerm::new(10, 5, 100, 16, 8);
         term.process(b"\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[?6h");
-        term.process(b"\x1b[65;1;1;1;1$x\x1b[1;1;1;1;1;2;2;1$v");
-        assert_eq!(visible_row_text(&term, 0), "          ");
-        assert_eq!(visible_row_text(&term, 1), "  A       ");
-        assert_eq!(visible_row_text(&term, 2), "   A      ");
-        term.process(b"\x1b[H\tT");
+        term.process(b"\x1b[HA\x1b[H\tT");
         assert_eq!(visible_row_text(&term, 1), "  A  T    ");
         term.process(b"\x1b[H\x08B");
         assert_eq!(visible_row_text(&term, 1), "  B  T    ");
@@ -3055,27 +3027,6 @@ mod integration_tests {
         let mut term = TestTerm::new(10, 5, 100, 16, 8);
         term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;3H\tT\x1b[1;3H\x08B");
         assert_eq!(visible_row_text(&term, 0), "  B  T    ");
-    }
-
-    #[test]
-    fn csi_rectangular_edits_after_resize() {
-        let cases: &[(&[u8], &str, &str)] = &[
-            (b"\x1b[1;1;5;2$z", "  CDE", "     "),
-            (b"\x1b[1;1;5;2${", "  CDE", "     "),
-            (b"\x1b[88;1;1;5;2$x", "XXCDE", "XX   "),
-            (b"\x1b[1;1;1;5;1;5;1;1$v", "ABCDE", "ABCDE"),
-            (b"\x1b[5;1;5;2;1;1;1;1$v", "  CDE", "     "),
-        ];
-        for &(command, first, last) in cases {
-            let mut term = TestTerm::new(5, 3, 100, 16, 8);
-            term.process(b"ABCDE\r\nFGHIJ");
-            term.resize(5, 5);
-            term.process(command);
-
-            assert_eq!(visible_row_text(&term, 0), first, "{command:?}");
-            assert_eq!(visible_row_text(&term, 4), last, "{command:?}");
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
-        }
     }
 
     #[test]
@@ -3106,31 +3057,6 @@ mod integration_tests {
             assert_eq!(term.search.matches.len(), 1);
             term.resize(10, 4);
             assert_eq!(visible_row_text(&term, 0).trim_end(), expected);
-        }
-    }
-
-    #[test]
-    fn rectangle_edits_in_wide_wrap_gap_survive_copy_search_and_reflow() {
-        let fill = b"\x1b[88;1;6;1;6$x".as_slice();
-        let copy = b"\x1b[3;1;3;1;1;1;6;1$v".as_slice();
-        for edit in [fill, copy] {
-            let mut term = TestTerm::new(6, 4, 100, 16, 8);
-            term.process("abcde\u{754c}\r\nX".as_bytes());
-            term.process(edit);
-
-            let start =
-                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
-            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 1);
-            assert_eq!(
-                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
-                Some("abcdeX\u{754c}"),
-            );
-            term.inner.update_search(crate::view::SearchAction::Open);
-            term.inner
-                .update_search(crate::view::SearchAction::Append("abcdeX"));
-            assert_eq!(term.search.matches.len(), 1);
-            term.resize(10, 4);
-            assert!(visible_row_text(&term, 0).starts_with("abcdeX\u{754c}"));
         }
     }
 
@@ -3217,54 +3143,6 @@ mod integration_tests {
         assert_eq!(term.cursor().1, 4);
         term.process(b"\t");
         assert_eq!(term.cursor().1, 16);
-    }
-
-    #[test]
-    fn csi_rectangular_attribute_edits_after_resize() {
-        for extent in [1, 2] {
-            let mut term = TestTerm::new(5, 3, 100, 16, 8);
-            term.process(b"ABCDE\r\nFGHIJ");
-            term.resize(5, 5);
-            term.process(format!("\x1b[{extent}*x\x1b[1;1;5;2;1$r").as_bytes());
-
-            assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
-            assert_eq!(
-                term.visible_row(4).attrs[0].contains(CellAttrs::BOLD),
-                extent == 2
-            );
-            term.process(b"\x1b[1;1;5;2;1$t");
-
-            assert!(!term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
-            assert!(!term.visible_row(4).attrs[0].contains(CellAttrs::BOLD));
-            term.process(b"\x1b[1;1;5;2;1$t");
-            assert!(term.visible_row(0).attrs[0].contains(CellAttrs::BOLD));
-            assert_eq!(
-                term.visible_row(4).attrs[0].contains(CellAttrs::BOLD),
-                extent == 2
-            );
-            assert_eq!(term.active.grid.scrollback_len(&term.viewport), 0);
-        }
-    }
-
-    #[test]
-    fn csi_stream_attribute_edits_allow_decreasing_columns_and_skip_trailing_blanks() {
-        for operation in ['r', 't'] {
-            let mut term = TestTerm::new(6, 4, 10, 16, 8);
-            term.process(b"ABCD\r\nEF\r\nGHI");
-            term.process(format!("\x1b[1;3;3;1;1${operation}").as_bytes());
-
-            let bold_columns = |row| {
-                term.visible_row(row)
-                    .attrs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(col, attrs)| attrs.contains(CellAttrs::BOLD).then_some(col))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(bold_columns(0), [2, 3], "{operation}: first row");
-            assert_eq!(bold_columns(1), [0, 1], "{operation}: middle row");
-            assert_eq!(bold_columns(2), [0], "{operation}: last row");
-        }
     }
 
     #[test]

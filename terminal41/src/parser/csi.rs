@@ -1,5 +1,4 @@
 use font41::attrs::CellAttrs;
-use smol_str::SmolStr;
 use vte_mode41::C1Mode;
 use vte_mode41::ConformanceLevel;
 use vtepp::Params;
@@ -40,6 +39,7 @@ use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 
 mod private_modes;
+pub(super) mod rect;
 
 use private_modes::PrivateModeOperation;
 use private_modes::apply_private_modes;
@@ -347,13 +347,8 @@ pub(crate) fn csi_parse<'a>(
             '|' => ParsedCsiAction::ResizeColumns {
                 cols: first_group_param(&params, 80),
             },
-            'z' => ParsedCsiAction::EraseRect { params },
-            '{' => ParsedCsiAction::SelectiveEraseRect { params },
-            'x' => ParsedCsiAction::FillRect { params },
-            'v' => ParsedCsiAction::CopyRect { params },
-            'r' => ParsedCsiAction::ChangeRectAttrs { params },
-            't' => ParsedCsiAction::ReverseRectAttrs { params },
-            _ => ParsedCsiAction::Unsupported,
+            _ => rect::parse(action, params)
+                .map_or(ParsedCsiAction::Unsupported, ParsedCsiAction::Rectangle),
         },
         b"*" => match action {
             '|' => ParsedCsiAction::SetScreenLines {
@@ -1230,158 +1225,8 @@ pub(crate) fn csi_apply(
             screen.right_margin = cols.saturating_sub(1);
             screen.cursor.col = screen.cursor.col.min(cols.saturating_sub(1));
         }
-        ParsedCsiAction::EraseRect { ref params }
-        | ParsedCsiAction::SelectiveEraseRect { ref params }
-        | ParsedCsiAction::FillRect { ref params }
-        | ParsedCsiAction::CopyRect { ref params }
-        | ParsedCsiAction::ChangeRectAttrs { ref params }
-        | ParsedCsiAction::ReverseRectAttrs { ref params } => {
-            let p: Vec<u16> = params
-                .iter()
-                .map(|group| group.first().copied().unwrap_or(0))
-                .collect();
-            let copy_destination = if matches!(action, ParsedCsiAction::CopyRect { .. }) {
-                let source_page = p.get(4).copied().unwrap_or(1);
-                let destination_page = p.get(7).copied().unwrap_or(1);
-                if source_page > 1 || destination_page > 1 {
-                    screen::ensure_page_memory(screen, viewport);
-                }
-                Some((source_page, destination_page))
-            } else {
-                None
-            };
-            let active_page = screen
-                .page_memory
-                .as_ref()
-                .map_or(1, |page| page.active_page as u16 + 1);
-            let source_page = copy_destination.map_or(active_page, |(source, _)| source);
-            let Some(view) = screen::page_viewport(screen, viewport, source_page) else {
-                return;
-            };
-            let rows = view.rows;
-            let cols = view.cols;
-            let (row_origin, col_origin) = if screen.origin_mode {
-                (screen.scroll_top, screen.left_margin)
-            } else {
-                (0, 0)
-            };
-            let coordinate = |value: Option<&u16>, default: u32, origin: u32, limit: u32| {
-                let value = value.copied().filter(|&value| value != 0).map(u32::from);
-                (value.unwrap_or(default) - 1 + origin).min(limit - 1)
-            };
-            let first_row = |value| coordinate(value, 1, row_origin, rows);
-            let first_col = |value| coordinate(value, 1, col_origin, cols);
-            let last_row = |value| coordinate(value, rows, row_origin, rows);
-            let last_col = |value| coordinate(value, cols, col_origin, cols);
-
-            let (fill, coords) = if matches!(action, ParsedCsiAction::FillRect { .. }) {
-                (
-                    p.first().copied().unwrap_or(0x20),
-                    p.get(1..).unwrap_or_default(),
-                )
-            } else {
-                (0, p.as_slice())
-            };
-            let rect_top = first_row(coords.first());
-            let rect_left = first_col(coords.get(1));
-            let rect_bottom = last_row(coords.get(2));
-            let rect_right = last_col(coords.get(3));
-
-            let attr_edit = match action {
-                ParsedCsiAction::ChangeRectAttrs { .. } => Some(grid::AttrEdit::Apply),
-                ParsedCsiAction::ReverseRectAttrs { .. } => Some(grid::AttrEdit::Toggle),
-                _ => None,
-            };
-            if let Some(edit) = attr_edit {
-                grid::edit_attrs_rect(
-                    &mut screen.grid,
-                    &view,
-                    rect_top,
-                    rect_left,
-                    rect_bottom,
-                    rect_right,
-                    coords.get(4..).unwrap_or_default(),
-                    screen.attr_change_extent,
-                    edit,
-                );
-                return;
-            }
-
-            if rect_top > rect_bottom || rect_left > rect_right {
-                return;
-            }
-
-            match action {
-                ParsedCsiAction::EraseRect { .. } => {
-                    grid::erase_rect(
-                        &mut screen.grid,
-                        &view,
-                        &mut screen.images,
-                        rect_top,
-                        rect_left,
-                        rect_bottom,
-                        rect_right,
-                    );
-                }
-                ParsedCsiAction::SelectiveEraseRect { .. } => {
-                    grid::erase_rect_selective(
-                        &mut screen.grid,
-                        &view,
-                        &mut screen.images,
-                        rect_top,
-                        rect_left,
-                        rect_bottom,
-                        rect_right,
-                    );
-                }
-                ParsedCsiAction::FillRect { .. } => {
-                    let ch_code = u32::from(fill);
-                    let valid = (32..=126).contains(&ch_code) || (160..=255).contains(&ch_code);
-                    if valid && let Some(ch) = char::from_u32(ch_code) {
-                        let mut buf = [0u8; 4];
-                        let s = super::write::translated_fill_codepoint(screen, ch)
-                            .unwrap_or_else(|| SmolStr::new(ch.encode_utf8(&mut buf) as &str));
-                        grid::fill_rect(
-                            &mut screen.grid,
-                            &view,
-                            &mut screen.images,
-                            rect_top,
-                            rect_left,
-                            rect_bottom,
-                            rect_right,
-                            s,
-                            screen.fg,
-                            screen.fg_index,
-                            screen.bg,
-                            screen.bg_index,
-                            screen.attrs,
-                            screen.underline_color,
-                            screen.underline_index,
-                        );
-                    }
-                }
-                ParsedCsiAction::CopyRect { .. } => {
-                    let (_, dst_page) = copy_destination.expect("copy specifies page operands");
-                    let Some(dst_view) = screen::page_viewport(screen, viewport, dst_page) else {
-                        return;
-                    };
-                    let dst_top = coordinate(p.get(5), 1, row_origin, dst_view.rows);
-                    let dst_left = coordinate(p.get(6), 1, col_origin, dst_view.cols);
-                    grid::copy_rect(
-                        &mut screen.grid,
-                        &view,
-                        &mut screen.images,
-                        rect_top,
-                        rect_left,
-                        rect_bottom,
-                        rect_right,
-                        dst_top,
-                        dst_left,
-                        &dst_view,
-                    );
-                }
-                _ => {}
-            }
+        ParsedCsiAction::Rectangle(action) => {
+            rect::apply(screen, viewport, action);
         }
         ParsedCsiAction::SetScreenLines { lines } => {
             if feature_permissions.host_resize
