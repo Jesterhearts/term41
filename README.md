@@ -281,21 +281,26 @@ RUST_LOG=info cargo run --release
 
 ## Command Line
 
-`term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the
-specified arguments. Use `--` to stop term41 from interpreting the first argument as an option.
+`term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the specified
+arguments. Use `--` to stop term41 from interpreting the first argument as an option.
 
-On Windows, `term41 --cmd COMMAND_STRING` runs one command string using the system `cmd.exe`
-with `/D /S /C`. Supply the whole string as one nonempty CLI argument, preserving the quotes
-cmd should see. For example, from PowerShell 7.3 or later in its default argument-passing mode:
+On Windows, direct launches with a bare program name (such as `tool.exe`) search only `PATH`. The
+current directory is not searched implicitly. To run an executable from the directory you invoked
+term41 from, use an explicit relative path: `term41 .\tool.exe`. This also works when the launch is
+forwarded to an existing term41 instance.
+
+On Windows, `term41 --cmd COMMAND_STRING` runs one command string using the system `cmd.exe` with
+`/D /S /C`. Supply the whole string as one nonempty CLI argument, preserving the quotes cmd should
+see. For example, from PowerShell 7.3 or later in its default argument-passing mode:
 
 ```powershell
 term41 --cmd 'type "source file.txt" > "copied file.txt"'
 ```
 
-`--cmd` always opens its initial window in a dedicated term41 process instead of forwarding to
-an existing instance. It intentionally enables cmd shell syntax; pass only command strings you
-trust. Ordinary arguments are not converted into a shell command string, and `.bat` and `.cmd`
-files cannot be launched directly. Use `--cmd` with an explicit command string to run a batch file.
+`--cmd` always opens its initial window in a dedicated term41 process instead of forwarding to an
+existing instance. It intentionally enables cmd shell syntax; pass only command strings you trust.
+Ordinary arguments are not converted into a shell command string, and `.bat` and `.cmd` files cannot
+be launched directly. Use `--cmd` with an explicit command string to run a batch file.
 
 ## Security Model
 
