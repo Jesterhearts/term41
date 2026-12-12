@@ -93,7 +93,8 @@ fn get_shell() -> String {
             Ok(shell) => {
                 if !Path::new(&shell).is_absolute() || !Path::new(&shell).is_file() {
                     log::warn!(
-                        "passwd database shell={shell:?} is not an absolute file, falling back to /bin/sh"
+                        "passwd database shell={shell:?} is not an absolute file, falling back to \
+                         /bin/sh"
                     );
                 } else if let Err(err) = access(Path::new(&shell), AccessFlags::X_OK) {
                     log::warn!(
