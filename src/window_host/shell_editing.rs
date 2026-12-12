@@ -5,6 +5,7 @@ use terminal41::ShellIntegrationPhase;
 
 use super::InputEndpoint;
 use super::command_editor_input_context;
+use super::shell_edit::InsertionMode;
 use super::shell_edit::ShellEditError;
 
 #[derive(Default)]
@@ -308,7 +309,13 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     };
     let bracketed_paste = context.bracketed_paste;
-    let bracket_edits = bracketed_paste && target.hooked_shell != Some(hooks41::Shell::Fish);
+    let insertion_mode = match (bracketed_paste, target.hooked_shell, &policy) {
+        (true, Some(hooks41::Shell::Fish), ShellEditPolicy::Local) => {
+            InsertionMode::BracketedNewline
+        }
+        (true, Some(hooks41::Shell::Fish), _) | (false, _, _) => InsertionMode::Plain,
+        (true, _, _) => InsertionMode::Bracketed,
+    };
     let bash_replay = context.can_replay_multiline(target.hooked_shell);
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
@@ -325,7 +332,7 @@ pub(crate) fn sync_shell_input(
             *cursor,
             &view.text,
             view.cursor,
-            bracket_edits,
+            insertion_mode,
             app_cursor,
         )
         .map(|edit| (edit, 0..0))
@@ -343,26 +350,31 @@ pub(crate) fn sync_shell_input(
                 return Err("The shell input state changed before the edit could be sent");
             }
             let has_bytes = !edit.bytes.is_empty();
-            let written = if (replace || matches!(policy, ShellEditPolicy::Paste)) && has_bytes {
-                let bracketed = bracket_edits && (!edit.insertion.is_empty() || !suffix.is_empty());
-                let spans = [edit.insertion, suffix]
-                    .into_iter()
-                    .filter(|span| !span.is_empty());
-                match target.writer.write_edit_with_pastes(
-                    edit.bytes,
-                    spans,
-                    bracketed,
-                    target.shell_editing.paste.as_ref(),
-                ) {
-                    Ok(delivery) => {
-                        target.shell_editing.paste = Some(delivery);
-                        true
+            let tracked_newline = matches!(insertion_mode, InsertionMode::BracketedNewline)
+                && edit.bracketed_insertion;
+            let written =
+                if (replace || tracked_newline || matches!(policy, ShellEditPolicy::Paste))
+                    && has_bytes
+                {
+                    let bracketed = edit.bracketed_insertion || !suffix.is_empty();
+                    let spans = [edit.insertion, suffix]
+                        .into_iter()
+                        .filter(|span| !span.is_empty());
+                    match target.writer.write_edit_with_pastes(
+                        edit.bytes,
+                        spans,
+                        bracketed,
+                        target.shell_editing.paste.as_ref(),
+                    ) {
+                        Ok(delivery) => {
+                            target.shell_editing.paste = Some(delivery);
+                            true
+                        }
+                        Err(_) => false,
                     }
-                    Err(_) => false,
-                }
-            } else {
-                write_shell_edit(&mut target.writer, &target.shell_editing, &edit.bytes)
-            };
+                } else {
+                    write_shell_edit(&mut target.writer, &target.shell_editing, &edit.bytes)
+                };
             if !written {
                 drop(terminal);
                 restore_shell_editor(target);
@@ -620,7 +632,7 @@ mod tests {
                 Ok(true)
             );
         }
-        for text in ["\tother", "\nother"] {
+        for text in ["\n", "\tother", "\nother"] {
             apply_input(
                 &mut endpoint.command_editor,
                 EditorInput::Insert(text.into()),

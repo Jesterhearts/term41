@@ -6792,6 +6792,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn hooked_fish_shift_enter_inserts_a_newline_only_with_bracketed_paste() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for (bracketed, draft, expected) in [
+            (true, "'\n'", b"'\x1b[200~\n\x1b[201~'\r".as_slice()),
+            (false, "''", b"''\r".as_slice()),
+        ] {
+            let (mut host, _) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("test-token"));
+            term.process(
+                b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07",
+            );
+            if bracketed {
+                term.process(b"\x1b[?2004h");
+            }
+            let (mut endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+
+            let quote = |host: &mut WindowHost| {
+                paste_test_key(host, Key::Character("'".into()), KeyCode::Quote, false);
+                handle_key_release(host, PhysicalKey::Code(KeyCode::Quote));
+            };
+            let enter = |host: &mut WindowHost| {
+                paste_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+                handle_key_release(host, PhysicalKey::Code(KeyCode::Enter));
+            };
+            quote(&mut host);
+            host.keyboard.modifiers = ModifiersState::SHIFT;
+            enter(&mut host);
+            host.keyboard.modifiers = ModifiersState::empty();
+            quote(&mut host);
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(super::super::shell_editing_active(endpoint));
+            assert_eq!(
+                endpoint.command_editor.view(&Default::default()).text,
+                draft
+            );
+            enter(&mut host);
+            assert_eq!(read_pty_until(&mut reader, b"\r", timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn empty_fish_prompt_keeps_editor_ownership_after_ctrl_c() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;

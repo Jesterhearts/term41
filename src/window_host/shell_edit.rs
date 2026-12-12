@@ -12,6 +12,27 @@ pub(super) enum ShellEditError {
 pub(super) struct ShellEdit {
     pub(super) bytes: Vec<u8>,
     pub(super) insertion: Range<usize>,
+    pub(super) bracketed_insertion: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InsertionMode {
+    Plain,
+    Bracketed,
+    BracketedNewline,
+}
+
+impl InsertionMode {
+    fn brackets(
+        self,
+        text: &str,
+    ) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Bracketed => !text.is_empty(),
+            Self::BracketedNewline => text == "\n",
+        }
+    }
 }
 
 /// Translate a buffer transform into the shell's ordinary editing keys.
@@ -20,7 +41,7 @@ pub(super) fn shell_edit_bytes(
     before_cursor: usize,
     after: &str,
     after_cursor: usize,
-    bracketed_paste: bool,
+    insertion_mode: InsertionMode,
     app_cursor: bool,
 ) -> Result<ShellEdit, ShellEditError> {
     if !before.is_char_boundary(before_cursor) || !after.is_char_boundary(after_cursor) {
@@ -43,6 +64,7 @@ pub(super) fn shell_edit_bytes(
         return Ok(ShellEdit {
             bytes,
             insertion: 0..0,
+            bracketed_insertion: false,
         });
     }
     if after_cursor >= before_cursor
@@ -50,12 +72,14 @@ pub(super) fn shell_edit_bytes(
         && after[after_cursor..] == before[before_cursor..]
     {
         let mut bytes = Vec::new();
-        let insertion = insert_text(
-            &mut bytes,
-            &after[before_cursor..after_cursor],
-            bracketed_paste,
-        )?;
-        return Ok(ShellEdit { bytes, insertion });
+        let inserted = &after[before_cursor..after_cursor];
+        let bracketed_insertion = insertion_mode.brackets(inserted);
+        let insertion = insert_text(&mut bytes, inserted, bracketed_insertion)?;
+        return Ok(ShellEdit {
+            bytes,
+            insertion,
+            bracketed_insertion,
+        });
     }
     let prefix = before
         .graphemes(true)
@@ -87,9 +111,14 @@ pub(super) fn shell_edit_bytes(
     // Backspace is available in standard Emacs keymaps, including Zsh
     // installations that do not bind the terminal's forward Delete key.
     bytes.resize(bytes.len() + removed.len(), b'\x7f');
-    let insertion = insert_text(&mut bytes, inserted, bracketed_paste)?;
+    let bracketed_insertion = insertion_mode.brackets(inserted);
+    let insertion = insert_text(&mut bytes, inserted, bracketed_insertion)?;
     move_cursor(&mut bytes, inserted_end, after_cursor, app_cursor);
-    Ok(ShellEdit { bytes, insertion })
+    Ok(ShellEdit {
+        bytes,
+        insertion,
+        bracketed_insertion,
+    })
 }
 
 pub(super) fn bash_replace_buffer(
@@ -110,10 +139,18 @@ pub(super) fn bash_replace_buffer(
     let mut bytes = b"\x01\x0b".to_vec();
     let insertion = insert_text(&mut bytes, &text[..cursor], true)?;
     let suffix = insert_text(&mut bytes, &text[cursor..], true)?;
+    let bracketed_insertion = !insertion.is_empty();
     if cursor != text.len() {
         bytes.extend_from_slice(b"\x18\x18");
     }
-    Ok((ShellEdit { bytes, insertion }, suffix))
+    Ok((
+        ShellEdit {
+            bytes,
+            insertion,
+            bracketed_insertion,
+        },
+        suffix,
+    ))
 }
 
 fn insert_text(
@@ -168,25 +205,26 @@ mod tests {
     use commands41::EditorSettings;
     use commands41::apply_input;
 
+    use super::InsertionMode::*;
     use super::*;
     use crate::window_host::command_editor::editor_paste_input;
 
     #[test]
     fn motion_deletion_and_paste_use_shell_keys() {
         assert_eq!(
-            shell_edit_bytes("abc", 3, "abc", 1, true, false)
+            shell_edit_bytes("abc", 3, "abc", 1, Bracketed, false)
                 .unwrap()
                 .bytes,
             b"\x1b[D\x1b[D"
         );
         assert_eq!(
-            shell_edit_bytes("echo old", 8, "echo new", 8, true, false)
+            shell_edit_bytes("echo old", 8, "echo new", 8, Bracketed, false)
                 .unwrap()
                 .bytes,
             b"\x7f\x7f\x7f\x1b[200~new\x1b[201~"
         );
         assert_eq!(
-            shell_edit_bytes("abc", 1, "ac", 1, true, true)
+            shell_edit_bytes("abc", 1, "ac", 1, Bracketed, true)
                 .unwrap()
                 .bytes,
             b"\x1bOC\x7f"
@@ -195,7 +233,7 @@ mod tests {
 
     #[test]
     fn replacement_identifies_only_the_insertion_as_paste() {
-        let edit = shell_edit_bytes("abcde", 1, "aXYe", 2, true, true).unwrap();
+        let edit = shell_edit_bytes("abcde", 1, "aXYe", 2, Bracketed, true).unwrap();
         assert_eq!(
             &edit.bytes[..edit.insertion.start],
             b"\x1bOC\x1bOC\x1bOC\x7f\x7f\x7f"
@@ -211,7 +249,7 @@ mod tests {
             let before = format!("a{suffix}");
             let after = format!("a{accent}{suffix}");
             assert_eq!(
-                shell_edit_bytes(&before, 1, &after, 1 + accent.len(), true, false)
+                shell_edit_bytes(&before, 1, &after, 1 + accent.len(), Bracketed, false)
                     .unwrap()
                     .bytes,
                 format!("\x1b[200~{accent}\x1b[201~").as_bytes()
@@ -223,11 +261,11 @@ mod tests {
     fn shell_dependent_motion_and_deletion_are_not_replayed() {
         for text in ["a\u{301}", "\u{1f469}\u{200d}\u{1f4bb}", "a\nb"] {
             assert_eq!(
-                shell_edit_bytes(text, text.len(), text, 0, true, false),
+                shell_edit_bytes(text, text.len(), text, 0, Bracketed, false),
                 Err(ShellEditError::RequiresShell)
             );
             assert_eq!(
-                shell_edit_bytes(text, text.len(), "", 0, true, false),
+                shell_edit_bytes(text, text.len(), "", 0, Bracketed, false),
                 Err(ShellEditError::RequiresShell)
             );
         }
@@ -237,13 +275,13 @@ mod tests {
     fn multiline_edits_require_bracketed_paste() {
         let text = "echo one\n\techo two\n";
         assert_eq!(
-            shell_edit_bytes("", 0, text, text.len(), true, false)
+            shell_edit_bytes("", 0, text, text.len(), Bracketed, false)
                 .unwrap()
                 .bytes,
             b"\x1b[200~echo one\n\techo two\n\x1b[201~"
         );
         for text in ["a\nb", "a\tb"] {
-            assert!(shell_edit_bytes("", 0, text, text.len(), false, false).is_err());
+            assert!(shell_edit_bytes("", 0, text, text.len(), Plain, false).is_err());
         }
     }
 
@@ -256,7 +294,7 @@ mod tests {
         let view = editor.view(&settings);
 
         assert_eq!(
-            shell_edit_bytes("", 0, &view.text, view.cursor, true, false)
+            shell_edit_bytes("", 0, &view.text, view.cursor, Bracketed, false)
                 .unwrap()
                 .bytes,
             b"\x1b[200~echo one\necho two\n\x1b[201~"
@@ -266,7 +304,7 @@ mod tests {
     #[test]
     fn controls_cannot_break_out_of_bracketed_paste() {
         for text in ["\x1b[201~\n", "\u{009b}201~\n", "a\rb"] {
-            assert!(shell_edit_bytes("", 0, text, text.len(), true, false).is_err());
+            assert!(shell_edit_bytes("", 0, text, text.len(), Bracketed, false).is_err());
             assert!(bash_replace_buffer(text, text.len()).is_err());
         }
     }
