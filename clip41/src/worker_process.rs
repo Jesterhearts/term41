@@ -532,15 +532,22 @@ fn image_frame_limit_includes_the_status_and_dimensions() {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+pub(super) fn open_test_worker(script: &str) -> ProcessClipboard {
+    ProcessClipboard::open_command(
+        Command::new("/bin/sh").args(["-c", script]),
+        Instant::now() + crate::worker::REQUEST_TIMEOUT,
+    )
+    .unwrap()
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    fn open_test_worker(script: &str) -> ProcessClipboard {
-        ProcessClipboard::open_command(
-            Command::new("/bin/sh").args(["-c", script]),
-            Instant::now() + crate::worker::REQUEST_TIMEOUT,
-        )
-        .unwrap()
+    #[test]
+    fn unsupported_and_missing_selections_have_distinct_worker_replies() {
+        assert_eq!(error_reply(Error::ClipboardNotSupported), vec![6]);
+        assert_eq!(error_reply(Error::ContentNotAvailable), vec![1]);
     }
 
     #[test]

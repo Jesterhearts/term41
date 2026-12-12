@@ -169,7 +169,10 @@ impl WorkerBackend {
         };
         self.release_failed_worker();
         check_read_deadline(deadline)?;
-        result
+        match result {
+            Err(arboard::Error::ClipboardNotSupported) => Ok(self.fallback.slot(kind).clone()),
+            result => result,
+        }
     }
 
     fn set(
@@ -204,12 +207,13 @@ impl WorkerBackend {
             Some(PlatformClipboard::Process(clipboard)) => clipboard
                 .set(kind, text, deadline)
                 .map(|()| WriteOutcome::System),
-            None => {
-                self.fallback.set(kind, text);
-                Ok(WriteOutcome::LocalOnly)
-            }
+            None => Ok(WriteOutcome::LocalOnly),
         };
-        if matches!(result, Ok(WriteOutcome::System)) {
+        let result = match result {
+            Err(arboard::Error::ClipboardNotSupported) => Ok(WriteOutcome::LocalOnly),
+            result => result,
+        };
+        if result.is_ok() {
             self.fallback.set(kind, text);
         }
         self.set_write_result(kind, result.is_err());
@@ -566,6 +570,89 @@ mod tests {
             WriteOutcome::System.combine(WriteOutcome::Failed),
             WriteOutcome::Failed
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unsupported_primary_selection_falls_back_without_affecting_the_system_clipboard() {
+        use super::super::WriteOutcome;
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(
+                super::super::worker_process::open_test_worker(
+                    r"
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=13 of=/dev/null
+printf '\001\000\000\000\006'
+dd bs=1 count=12 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=6 of=/dev/null
+printf '\001\000\000\000\006'
+dd bs=1 count=6 of=/dev/null
+printf '\011\000\000\000\000external'
+",
+                ),
+            )),
+            ..Default::default()
+        };
+        let primary = ClipboardKind::Primary;
+        let clipboard = ClipboardKind::Clipboard;
+        assert_eq!(
+            backend
+                .set(primary, "primary", Instant::now() + REQUEST_TIMEOUT)
+                .unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(
+            backend
+                .set(clipboard, "copied", Instant::now() + REQUEST_TIMEOUT)
+                .unwrap(),
+            WriteOutcome::System
+        );
+        assert_eq!(backend.get(primary, true).unwrap(), "primary");
+        assert_eq!(backend.get(clipboard, false).unwrap(), "external");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supported_selection_errors_do_not_read_or_overwrite_the_local_buffer() {
+        use arboard::Error;
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(
+                super::super::worker_process::open_test_worker(
+                    r"
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=6 of=/dev/null
+printf '\001\000\000\000\001'
+dd bs=1 count=13 of=/dev/null
+printf '\001\000\000\000\004'
+dd bs=1 count=6 of=/dev/null
+printf '\001\000\000\000\005'
+",
+                ),
+            )),
+            ..Default::default()
+        };
+        let kind = ClipboardKind::Primary;
+        backend.fallback.set(kind, "previous selection");
+        assert!(matches!(
+            backend.get(kind, false),
+            Err(Error::ContentNotAvailable)
+        ));
+        assert!(matches!(
+            backend.set(kind, "blocked", Instant::now() + REQUEST_TIMEOUT),
+            Err(Error::ClipboardOccupied)
+        ));
+        assert!(matches!(
+            backend.get(kind, true),
+            Err(Error::ContentNotAvailable)
+        ));
+        assert!(matches!(
+            backend.get(kind, false),
+            Err(Error::ConversionFailure)
+        ));
+        assert_eq!(backend.fallback.slot(kind), "previous selection");
     }
 
     #[test]
