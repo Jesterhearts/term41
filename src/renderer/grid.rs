@@ -146,7 +146,7 @@ fn only_confirmed_reload_trims_existing_scrollback() {
     for i in 0..50 {
         term.process(format!("line {i}\r\n").as_bytes());
     }
-    let rows = |term: &TestTerm| rendered_rows_len(term.active(), &term.viewport());
+    let rows = |term: &TestTerm| rendered_rows_len(term.active(), term.viewport());
     let initial_rows = rows(&term);
     assert!(initial_rows > 7);
     let mut config = Config {

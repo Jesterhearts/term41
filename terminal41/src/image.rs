@@ -818,9 +818,7 @@ pub(super) fn retain_sixel_patch(
         let PlacedImageData::Inline(old) = &placed.image else {
             return None;
         };
-        if placed.sixel_cell_height.is_none() {
-            return None;
-        }
+        placed.sixel_cell_height?;
         let [old_frame] = &*old.image.frames else {
             return None;
         };
