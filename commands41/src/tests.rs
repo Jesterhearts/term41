@@ -592,6 +592,43 @@ fn vim_i_a_and_escape_switch_between_normal_and_insert() {
 }
 
 #[test]
+fn vim_insert_escape_steps_left_within_the_current_line() {
+    let settings = EditorSettings::default();
+    for (before_cursor, enter_insert, inserted, expected_before_cursor) in [
+        ("one\n", "i", "", "one\n"),
+        ("one\nt", "i", "", "one\n"),
+        ("one\nt", "i", "e\u{301}", "one\nt"),
+        ("one\nt", "a", "", "one\nt"),
+        ("one\nt", "A", "", "one\ntw"),
+        ("one\ntwo\n", "i", "", "one\ntwo\n"),
+    ] {
+        let mut editor = CommandEditor::new();
+        let text = "one\ntwo\n\nthree";
+        apply_input(&mut editor, EditorInput::Insert(text.to_owned()), &settings);
+        set_cursor(&mut editor, before_cursor.len());
+
+        assert_eq!(vim_text(&mut editor, enter_insert), EditOutcome::Updated);
+        assert!(editor.is_vim_insert_mode());
+        if !inserted.is_empty() {
+            assert_eq!(vim_text(&mut editor, inserted), EditOutcome::Updated);
+        }
+        let text_before_escape = editor.view(&settings).text;
+
+        assert_eq!(vim_escape(&mut editor), EditOutcome::Updated);
+        assert!(!editor.is_vim_insert_mode());
+        let view = editor.view(&settings);
+        assert_eq!(view.text, text_before_escape);
+        assert_eq!(
+            view.cursor,
+            expected_before_cursor.len(),
+            "{before_cursor:?} {enter_insert} {inserted:?}"
+        );
+        assert_eq!(vim_escape(&mut editor), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, expected_before_cursor.len());
+    }
+}
+
+#[test]
 fn vim_a_appends_at_line_end_and_enters_insert() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();

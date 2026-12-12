@@ -73,8 +73,12 @@ fn apply_vim_insert_key(
     match key {
         VimKey::Text(text) => apply_input(editor, EditorInput::Insert(text), settings),
         VimKey::Escape => {
+            let (line_start, _) = current_line_range(&editor.buffer, editor.cursor);
+            if editor.cursor > line_start {
+                editor.cursor =
+                    previous_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(line_start);
+            }
             editor.vim_mode = VimMode::Normal;
-            normalize_vim_normal_cursor(editor);
             EditOutcome::Updated
         }
         VimKey::Enter => apply_input(editor, EditorInput::Enter, settings),
