@@ -71,6 +71,7 @@ use super::dec_udk_selector;
 use super::delete_displayed_history_entries;
 use super::dismiss_recording_popup;
 use super::enqueue_persistent_command_history;
+use super::history_actions::HistoryDeletionScroll;
 use super::history_deletion_is_open;
 use super::ignored_command_editor_input_falls_through;
 use super::keybindings;
@@ -240,34 +241,18 @@ fn handle_history_deletion_key(
     match key {
         Key::Named(NamedKey::Escape) => close_history_deletion(host),
         Key::Named(NamedKey::Enter) => delete_displayed_history_entries(host),
-        Key::Named(NamedKey::ArrowUp) => scroll_host_history_deletion(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-            -1,
-        ),
-        Key::Named(NamedKey::ArrowDown) => scroll_host_history_deletion(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-            1,
-        ),
-        Key::Named(NamedKey::PageUp) => scroll_host_history_deletion(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-            -12,
-        ),
-        Key::Named(NamedKey::PageDown) => scroll_host_history_deletion(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-            12,
-        ),
+        Key::Named(NamedKey::ArrowUp) => {
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(-1))
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(1))
+        }
+        Key::Named(NamedKey::PageUp) => {
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Page { forward: false })
+        }
+        Key::Named(NamedKey::PageDown) => {
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Page { forward: true })
+        }
         Key::Named(NamedKey::Backspace) => update_history_deletion_query(
             &host.input,
             &mut host.render,
@@ -2041,6 +2026,8 @@ fn handle_key_press(
                 press_owner == Some(super::LocalKeyOwner::TabNavigation(action))
             });
         if owner.is_none()
+            || (modal == Some(super::ModalInput::HistoryDeletion)
+                && key == Key::Named(NamedKey::Enter))
             || (press_owner != owner && !owns_navigation)
             || (matches!(
                 owner,
@@ -3224,7 +3211,7 @@ mod tests {
         {
             let state = host.render.input_state.lock();
             let view = state.history_deletion.as_ref().unwrap();
-            assert_eq!(view.query, "caf\u{e9}");
+            assert_eq!(view.query(), "caf\u{e9}");
             let [index] = view.displayed.as_slice() else {
                 panic!("expected one accented match")
             };
@@ -3239,6 +3226,153 @@ mod tests {
         ));
         load(&mut host);
         assert!(!history_deletion_is_open(&host.render));
+    }
+
+    #[test]
+    fn history_deletion_requires_fresh_results_and_separate_consent() {
+        use super::super::tests::headless_host;
+        use crate::app::AppEvent;
+        use crate::history_runtime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let store = history41::open(&path).unwrap();
+        for command in ["cargo test", "cargo build"] {
+            history41::store_command(
+                &store,
+                history_runtime::store_request(
+                    command.into(),
+                    dir.path().to_owned(),
+                    &config41::CommandEditorConfig::default(),
+                ),
+            )
+            .unwrap();
+        }
+        let (mut host, events) = headless_host();
+        *host.command.history_writer.borrow_mut() =
+            history_runtime::spawn_history_writer(path, || {});
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+            state.history_deletion = Some(super::super::history_deletion_view(
+                history41::all_commands(&store).unwrap(),
+            ));
+        }
+        let enter = |host: &mut WindowHost, repeat| {
+            let key = Key::Named(NamedKey::Enter);
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::Enter),
+                repeat,
+                key,
+                None,
+            );
+        };
+        let release =
+            |host: &mut WindowHost| handle_key_release(host, PhysicalKey::Code(KeyCode::Enter));
+        let press = |host: &mut WindowHost| {
+            enter(host, false);
+            release(host);
+        };
+        let snapshot = |host: &WindowHost| {
+            host.render
+                .input_state
+                .lock()
+                .overlays()
+                .history_deletion
+                .unwrap()
+        };
+        let geometry = |host: &WindowHost| {
+            super::super::consent_geometry(
+                &host.render.input_state.lock(),
+                host.metrics.window_size,
+            )
+        };
+        let acknowledge = |host: &WindowHost| {
+            snapshot(host).acknowledge_if_reviewable(geometry(host), Instant::now())
+        };
+        let resize = |host: &mut WindowHost, height| {
+            host.handle_resize(winit::dpi::PhysicalSize::new(640, height))
+        };
+
+        handle_ime_commit(&mut host, "build");
+        resize(&mut host, 72);
+        acknowledge(&host);
+        press(&mut host);
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
+        assert_eq!(history41::all_commands(&store).unwrap().len(), 2);
+
+        resize(&mut host, 104);
+        enter(&mut host, false);
+        assert!(host.modals.confirmation.is_none());
+        acknowledge(&host);
+        enter(&mut host, true);
+        assert!(host.modals.confirmation.is_none());
+        release(&mut host);
+        let old_results = snapshot(&host);
+        resize(&mut host, 72);
+        resize(&mut host, 104);
+        old_results.acknowledge_if_reviewable(geometry(&host), Instant::now());
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
+
+        acknowledge(&host);
+        let old_filter = snapshot(&host);
+        for _ in 0..5 {
+            handle_history_deletion_key(
+                &mut host,
+                &Key::Named(NamedKey::Backspace),
+                ModifiersState::empty(),
+            );
+        }
+        handle_ime_commit(&mut host, "test");
+        old_filter.acknowledge_if_reviewable(geometry(&host), Instant::now());
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
+
+        acknowledge(&host);
+        enter(&mut host, false);
+        assert!(host.modals.confirmation.is_some());
+        release(&mut host);
+        press(&mut host);
+        assert!(host.modals.confirmation.is_some());
+        enter(&mut host, false);
+        assert!(host.modals.confirmation.is_some());
+        {
+            let state = host.render.input_state.lock();
+            state
+                .history_confirmation
+                .as_ref()
+                .unwrap()
+                .acknowledge_if_readable(
+                    super::super::consent_geometry(&state, host.metrics.window_size),
+                    Instant::now(),
+                );
+        }
+        enter(&mut host, true);
+        assert!(host.modals.confirmation.is_some());
+        assert_eq!(history41::all_commands(&store).unwrap().len(), 2);
+        release(&mut host);
+        press(&mut host);
+        assert!(host.modals.confirmation.is_none());
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AppEvent::HistoryChanged => {}
+                AppEvent::Window(_, WindowMessage::HistoryMutationFinished(result)) => {
+                    assert!(result.is_ok());
+                    break;
+                }
+                _ => panic!("unexpected event"),
+            }
+        }
+        let entries = history41::all_commands(&store).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "cargo build");
     }
 
     #[cfg(unix)]
@@ -3266,6 +3400,12 @@ mod tests {
         };
         store("cargo build");
         let (mut host, events) = headless_host();
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
         let proxy = host.render.event_proxy.clone();
         *host.command.history_writer.borrow_mut() =
             history_runtime::spawn_history_writer(path, move || proxy.history_changed());
@@ -3327,10 +3467,18 @@ mod tests {
             let state = host.render.input_state.lock();
             let view = state.history_deletion.as_ref().unwrap();
             assert!(view.load == super::super::history_deletion::HistoryDeletionLoad::Ready);
-            assert_eq!(view.query, "cargo test");
+            assert_eq!(view.query(), "cargo test");
             assert_eq!(view.displayed.len(), 1);
             assert_eq!(view.entries[view.displayed[0]].command, "cargo test");
         }
+        press(&mut host, NamedKey::Enter, KeyCode::Enter);
+        assert!(host.modals.confirmation.is_none());
+        let (reviewed, geometry) = {
+            let state = host.render.input_state.lock();
+            let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
+            (state.overlays().history_deletion.unwrap(), geometry)
+        };
+        reviewed.acknowledge_if_reviewable(geometry, Instant::now());
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_some());
         super::super::open_close_window_confirmation(&mut host, vec![id]);
@@ -3354,6 +3502,9 @@ mod tests {
                 .len(),
             2,
         );
+        reviewed.acknowledge_if_reviewable(geometry, Instant::now());
+        press(&mut host, NamedKey::Enter, KeyCode::Enter);
+        assert!(host.modals.confirmation.is_none());
         handle_ime_commit(&mut host, " something that matches nothing");
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_none());
@@ -4171,7 +4322,7 @@ mod tests {
             history = state.history_deletion.take().unwrap();
             assert_eq!(palette.query, "copy");
             assert_eq!(palette.render_view().labels, labels);
-            assert_eq!(history.query, "copy");
+            assert_eq!(history.query(), "copy");
             assert_eq!(history.displayed, history_matches);
         }
     }

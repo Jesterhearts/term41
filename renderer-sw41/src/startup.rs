@@ -830,6 +830,10 @@ impl StartupPresenter {
             );
         } else if let Some(modal) = &overlays.history_confirmation {
             modal.acknowledge_if_readable(consent_geometry, Instant::now());
+        } else if overlays.command_palette.is_none()
+            && let Some(view) = &overlays.history_deletion
+        {
+            view.acknowledge_if_reviewable(consent_geometry, Instant::now());
         }
 
         let ime_anchor = dialog_anchor.unwrap_or(terminal_anchor);

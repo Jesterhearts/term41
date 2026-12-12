@@ -1161,6 +1161,11 @@ impl Renderer {
             modal.acknowledge_if_readable(consent_geometry, layout.gutter_px, Instant::now());
         } else if let Some(modal) = history_confirmation {
             modal.acknowledge_if_readable(consent_geometry, Instant::now());
+        } else if command_palette.is_none()
+            && !self.lost_device_or_surface()
+            && let Some(view) = history_deletion
+        {
+            view.acknowledge_if_reviewable(consent_geometry, Instant::now());
         }
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();

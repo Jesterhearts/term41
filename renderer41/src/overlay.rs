@@ -671,12 +671,7 @@ mod tests {
             selected: 0,
             show_cursor: true,
         };
-        let history = crate::HistoryDeletionView {
-            ready: true,
-            query: query.into(),
-            rows: Default::default(),
-            scroll: 0,
-        };
+        let history = crate::HistoryDeletionView::new(query.into(), Default::default());
         for (kind, palette, history) in [
             (PreeditField::CommandPalette, Some(&palette), None),
             (PreeditField::HistoryFilter, None, Some(&history)),

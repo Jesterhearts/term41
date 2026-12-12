@@ -136,11 +136,53 @@ pub struct HistoryDeletionRow {
 }
 
 /// History deletion results in display order, shared between redraws.
+#[derive(Clone)]
 pub struct HistoryDeletionView {
     pub ready: bool,
     pub query: String,
     pub rows: std::sync::Arc<[HistoryDeletionRow]>,
     pub scroll: usize,
+    presented: crate::card::ConsentPresentation,
+}
+
+impl HistoryDeletionView {
+    pub fn new(
+        query: String,
+        rows: std::sync::Arc<[HistoryDeletionRow]>,
+    ) -> Self {
+        Self {
+            ready: true,
+            query,
+            rows,
+            scroll: 0,
+            presented: Default::default(),
+        }
+    }
+
+    pub fn acknowledge_if_reviewable(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+        now: std::time::Instant,
+    ) {
+        let visible = self.ready
+            && !self.query.trim().is_empty()
+            && !self.rows.is_empty()
+            && crate::overlay::history_deletion_visible_rows(geometry) > 0;
+        self.presented.acknowledge(geometry, visible, now);
+    }
+
+    pub fn was_presented_at(
+        &self,
+        geometry: crate::card::ConsentGeometry,
+    ) -> bool {
+        self.presented
+            .visible_for(geometry, std::time::Instant::now())
+            .is_some()
+    }
+
+    pub fn invalidate_presentation(&mut self) {
+        self.presented = Default::default();
+    }
 }
 
 #[derive(Default)]

@@ -2066,12 +2066,16 @@ impl RenderHost {
         {
             input_state.hovered_tab_bar_button = None;
         }
-        if (input_state.cell_width != self.font_system.cell_width
+        if input_state.cell_width != self.font_system.cell_width
             || input_state.cell_height != self.font_system.cell_height
-            || (self.startup_complete && (input_state.tab_count == 0) != self.tabs.is_empty()))
-            && let Some(modal) = input_state.permission_modal.as_mut()
+            || (self.startup_complete && (input_state.tab_count == 0) != self.tabs.is_empty())
         {
-            modal.invalidate_presentation();
+            if let Some(modal) = input_state.permission_modal.as_mut() {
+                modal.invalidate_presentation();
+            }
+            if let Some(view) = input_state.history_deletion.as_mut() {
+                view.invalidate_presentation();
+            }
         }
         if self.startup_complete {
             input_state.tab_count = self.tabs.len();

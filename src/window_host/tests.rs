@@ -396,7 +396,7 @@ fn ime_commits_only_to_the_active_modal_query() {
             .history_deletion
             .as_ref()
             .unwrap()
-            .query
+            .query()
             .is_empty()
     );
     host.handle_window_event(preedit(), false);

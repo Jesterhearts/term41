@@ -354,35 +354,44 @@ pub(crate) fn update_history_deletion_query(
     let Some(view) = state.history_deletion.as_mut() else {
         return;
     };
-    let mut query = view.query.clone();
+    let mut query = view.query().to_owned();
     update(&mut query);
+    if query == view.query() {
+        return;
+    }
     set_history_deletion_query(view, query);
     drop(state);
     notify_interaction_changed(input, render, startup, window);
 }
 
+pub(crate) enum HistoryDeletionScroll {
+    Lines(isize),
+    Page { forward: bool },
+}
+
 pub(crate) fn scroll_host_history_deletion(
-    input: &InputRuntime,
-    render: &mut RenderRuntime,
-    startup: &StartupState,
-    window: Option<&Arc<Window>>,
-    delta: isize,
+    host: &mut WindowHost,
+    scroll: HistoryDeletionScroll,
 ) {
-    let mut state = render.input_state.lock();
-    let cell_h = state.cell_height.max(1);
-    let visible_rows = window.map_or(1, |window| {
-        renderer41::overlay::history_deletion_visible_rows(
-            window.inner_size().height as f32,
-            renderer41::layout::tab_bar_height(cell_h) as f32,
-            cell_h as f32,
-        )
-    });
+    let mut state = host.render.input_state.lock();
+    let geometry = super::consent_geometry(&state, host.metrics.window_size);
+    let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
+    let delta = match scroll {
+        HistoryDeletionScroll::Lines(lines) => lines,
+        HistoryDeletionScroll::Page { forward: true } => visible_rows as isize,
+        HistoryDeletionScroll::Page { forward: false } => -(visible_rows as isize),
+    };
     let Some(view) = state.history_deletion.as_mut() else {
         return;
     };
     scroll_history_deletion_view(view, delta, visible_rows);
     drop(state);
-    notify_interaction_changed(input, render, startup, window);
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
 }
 
 pub(crate) fn command_editor_history_entries(
@@ -762,6 +771,7 @@ pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
         return;
     };
     let queued = queue_history_deletion_load(host, generation);
+    view.invalidate_presentation();
     view.load = if queued {
         HistoryDeletionLoad::Pending(generation)
     } else {
@@ -793,7 +803,7 @@ pub(crate) fn show_history_deletion(
         match entries {
             Ok(entries) => {
                 let mut refreshed = history_deletion_view(entries);
-                set_history_deletion_query(&mut refreshed, std::mem::take(&mut view.query));
+                set_history_deletion_query(&mut refreshed, view.query().to_owned());
                 *view = refreshed;
                 drop(state);
                 notify_interaction_changed(
@@ -920,22 +930,33 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
             return;
         }
     }
-    if view.query.trim().is_empty() {
+    if view.query().trim().is_empty() {
         drop(state);
         show_toast(host, "Type a filter before reviewing history deletion");
+        return;
+    }
+    if view.displayed.is_empty() {
+        drop(state);
+        show_toast(host, "No matching history entries");
+        return;
+    }
+    let geometry = super::consent_geometry(&state, host.metrics.window_size);
+    if !view.was_presented_at(geometry) {
+        drop(state);
+        let message = if renderer41::overlay::history_deletion_visible_rows(geometry) == 0 {
+            "Resize the window to review matching history entries"
+        } else {
+            "Review the matching history entries before pressing Enter"
+        };
+        show_toast(host, message);
         return;
     }
     let keys: Vec<_> = view
         .displayed
         .iter()
-        .filter_map(|idx| view.entries.get(*idx))
-        .map(|entry| entry.key.clone())
+        .map(|&idx| view.entries[idx].key.clone())
         .collect();
     drop(state);
-    if keys.is_empty() {
-        show_toast(host, "No matching history entries");
-        return;
-    }
     let count = keys.len();
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::DeleteEntries(
         keys,

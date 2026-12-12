@@ -214,12 +214,7 @@ mod tests {
                     }
                 }),
                 history_deletion: (field == PreeditField::HistoryFilter).then(|| {
-                    renderer41::HistoryDeletionView {
-                        ready: true,
-                        query: "query".into(),
-                        rows: Default::default(),
-                        scroll: 0,
-                    }
+                    renderer41::HistoryDeletionView::new("query".into(), Default::default())
                 }),
                 preedit: Some(PreeditState {
                     text: "界".into(),
@@ -273,16 +268,14 @@ mod tests {
         };
         let confirmation = paint(&overlays);
         assert!(confirmation.iter().any(|&pixel| pixel != 0));
-        overlays.history_deletion = Some(renderer41::HistoryDeletionView {
-            ready: true,
-            query: String::new(),
-            rows: [renderer41::HistoryDeletionRow {
+        overlays.history_deletion = Some(renderer41::HistoryDeletionView::new(
+            String::new(),
+            [renderer41::HistoryDeletionRow {
                 command: "echo a command".into(),
                 cwd: "/tmp".into(),
             }]
             .into(),
-            scroll: 0,
-        });
+        ));
         assert_eq!(paint(&overlays), confirmation);
     }
 

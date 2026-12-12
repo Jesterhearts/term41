@@ -24,11 +24,9 @@ pub(crate) struct HistoryDeletionEntry {
 #[derive(Clone)]
 pub(crate) struct HistoryDeletionView {
     pub(crate) load: HistoryDeletionLoad,
-    pub(crate) query: String,
     pub(crate) entries: Vec<HistoryDeletionEntry>,
     pub(crate) displayed: Vec<usize>,
-    render_rows: Arc<[renderer41::HistoryDeletionRow]>,
-    pub(crate) scroll: usize,
+    render: renderer41::HistoryDeletionView,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,12 +38,24 @@ pub(crate) enum HistoryDeletionLoad {
 
 impl HistoryDeletionView {
     pub(crate) fn render_view(&self) -> renderer41::HistoryDeletionView {
-        renderer41::HistoryDeletionView {
-            ready: self.load == HistoryDeletionLoad::Ready,
-            query: self.query.clone(),
-            rows: self.render_rows.clone(),
-            scroll: self.scroll,
-        }
+        let mut render = self.render.clone();
+        render.ready = self.load == HistoryDeletionLoad::Ready;
+        render
+    }
+
+    pub(crate) fn query(&self) -> &str {
+        &self.render.query
+    }
+
+    pub(crate) fn was_presented_at(
+        &self,
+        geometry: renderer41::card::ConsentGeometry,
+    ) -> bool {
+        self.load == HistoryDeletionLoad::Ready && self.render.was_presented_at(geometry)
+    }
+
+    pub(crate) fn invalidate_presentation(&mut self) {
+        self.render.invalidate_presentation();
     }
 }
 
@@ -66,11 +76,9 @@ pub(crate) fn history_deletion_view(
         .collect();
     let mut view = HistoryDeletionView {
         load: HistoryDeletionLoad::Ready,
-        query: String::new(),
         entries,
         displayed: Vec::new(),
-        render_rows: Arc::default(),
-        scroll: 0,
+        render: renderer41::HistoryDeletionView::new(String::new(), Arc::default()),
     };
     set_history_deletion_query(&mut view, String::new());
     view
@@ -80,9 +88,8 @@ pub(crate) fn set_history_deletion_query(
     view: &mut HistoryDeletionView,
     query: String,
 ) {
-    view.query = query;
-    view.displayed = history_deletion_displayed_entries(&view.query, &view.entries);
-    view.render_rows = view
+    view.displayed = history_deletion_displayed_entries(&query, &view.entries);
+    let rows = view
         .displayed
         .iter()
         .map(|&idx| {
@@ -93,7 +100,7 @@ pub(crate) fn set_history_deletion_query(
             }
         })
         .collect();
-    view.scroll = 0;
+    view.render = renderer41::HistoryDeletionView::new(query, rows);
 }
 
 fn history_deletion_displayed_entries(
@@ -169,11 +176,15 @@ pub(crate) fn scroll_history_deletion_view(
         return;
     }
     let max_scroll = view.displayed.len().saturating_sub(visible_rows);
-    view.scroll = view.scroll.min(max_scroll);
+    view.render.scroll = view.render.scroll.min(max_scroll);
     if delta < 0 {
-        view.scroll = view.scroll.saturating_sub(delta.unsigned_abs());
+        view.render.scroll = view.render.scroll.saturating_sub(delta.unsigned_abs());
     } else {
-        view.scroll = view.scroll.saturating_add(delta as usize).min(max_scroll);
+        view.render.scroll = view
+            .render
+            .scroll
+            .saturating_add(delta as usize)
+            .min(max_scroll);
     }
 }
 
@@ -187,7 +198,7 @@ mod tests {
     fn history_deletion_empty_query_displays_entries_without_deleting_by_selection() {
         let view = history_deletion_test_view();
 
-        assert!(view.query.is_empty());
+        assert!(view.query().is_empty());
         assert_eq!(view.displayed.len(), 2);
     }
 
@@ -210,9 +221,9 @@ mod tests {
         let mut view = history_deletion_test_view();
 
         scroll_history_deletion_view(&mut view, 100, 1);
-        assert_eq!(view.scroll, 1);
+        assert_eq!(view.render.scroll, 1);
         scroll_history_deletion_view(&mut view, -100, 1);
-        assert_eq!(view.scroll, 0);
+        assert_eq!(view.render.scroll, 0);
     }
 
     #[test]

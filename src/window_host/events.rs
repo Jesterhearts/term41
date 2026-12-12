@@ -701,6 +701,9 @@ impl WindowHost {
             if let Some(modal) = state.permission_modal.as_mut() {
                 modal.invalidate_presentation();
             }
+            if let Some(view) = state.history_deletion.as_mut() {
+                view.invalidate_presentation();
+            }
             if let Some(modal) = state.history_confirmation.as_mut() {
                 modal.invalidate_presentation();
             }

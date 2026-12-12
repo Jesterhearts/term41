@@ -67,6 +67,7 @@ use super::command_editor_view_open_for_input_tab;
 use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
 use super::extend_selection_to_mouse;
+use super::history_actions::HistoryDeletionScroll;
 use super::layout_snapshot;
 use super::notify_interaction_changed;
 use super::refresh_selection_autoscroll_direction;
@@ -1452,13 +1453,7 @@ pub(crate) fn handle_mouse_wheel(
             pixels,
         );
         if y_lines != 0 {
-            scroll_host_history_deletion(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                y_lines as isize,
-            );
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(y_lines as isize));
         }
         return;
     }
