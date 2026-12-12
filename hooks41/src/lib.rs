@@ -1905,7 +1905,8 @@ exit 0
             (
                 "bash",
                 BASH_HOOK,
-                "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT histchars",
+                "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT \
+                 histchars",
                 "bash-lines",
             ),
             (
@@ -1923,7 +1924,8 @@ exit 0
             (
                 "bash",
                 BASH_HOOK,
-                "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT; histchars='!^é'",
+                "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT; \
+                 histchars='!^é'",
                 "bash-lines=C3",
             ),
             ("zsh", ZSH_HOOK, "SAVEHIST=10", "zsh"),
