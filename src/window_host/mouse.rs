@@ -1018,9 +1018,8 @@ fn send_reported_mouse_button(
         };
         result.ok().map(|_| delivery.clone())
     } else {
-        super::shell_editing::invalidate_shell_submission(target);
-        super::suspend_shell_editing(target);
-        target.writer.write_tracked(&bytes).ok()
+        super::shell_editing::write_shell_handoff(target, |writer| writer.write_tracked(&bytes))
+            .ok()
     };
     if sent.is_some() {
         crate::unpark_thread_if_started(&target.terminal_thread);
@@ -2448,6 +2447,107 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn rejected_mouse_press_preserves_pending_shell_history() {
+        use crate::window_host::shell_editing::tests::assert_submitted_command_recalled;
+        use crate::window_host::shell_editing::tests::endpoint_with_pending_submission;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::reserve_remaining_input;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1000h\x1b[?1006h");
+        let (mut endpoint, _pty) = endpoint_with_pending_submission(tab, term);
+        let reservations = reserve_remaining_input(&mut endpoint.writer);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let position = MouseReportPosition {
+            col: 1,
+            row: 1,
+            pixel_x: 8,
+            pixel_y: 16,
+        };
+        assert!(
+            send_reported_mouse_button(
+                &mut host,
+                tab,
+                TermMouseButton::Left,
+                MouseEventKind::Press,
+                position,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        drop(reservations);
+        assert_submitted_command_recalled(host.input.endpoints.get_mut(&tab).unwrap());
+    }
+
+    #[test]
+    fn app_mouse_position_maps_rendered_blocks_to_active_rows() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"one");
+        term.process(b"\x1b]133;A\x07two");
+        term.process(b"\x1b]133;A\x07three");
+
+        assert_eq!(
+            app_mouse_report_position_for_terminal(
+                &term.inner,
+                MouseReportPosition {
+                    col: 3,
+                    row: 4,
+                    pixel_x: 30,
+                    pixel_y: 87,
+                },
+                20,
+            ),
+            Some(MouseReportPosition {
+                col: 3,
+                row: 0,
+                pixel_x: 30,
+                pixel_y: 7,
+            })
+        );
+        assert_eq!(
+            app_mouse_report_position_for_terminal(
+                &term.inner,
+                MouseReportPosition {
+                    col: 3,
+                    row: 2,
+                    pixel_x: 30,
+                    pixel_y: 47,
+                },
+                20,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mouse_modifiers_include_keyboard_event_state_when_modifier_event_lags() {
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+        use winit::keyboard::NamedKey;
+        use winit::keyboard::PhysicalKey;
+
+        use super::super::input::sync_modifier_key_from_keyboard_event;
+
+        let mut keyboard = KeyboardRuntime::default();
+
+        sync_modifier_key_from_keyboard_event(
+            &mut keyboard,
+            PhysicalKey::Code(KeyCode::ShiftLeft),
+            &Key::Named(NamedKey::Shift),
+            ElementState::Pressed,
+        );
+
+        assert!(effective_mouse_modifiers(&keyboard).shift_key());
+        assert!(mouse_modifiers(&keyboard).shift);
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn edge_press_is_handled_only_if_custom_resize_starts() {
@@ -2488,7 +2588,7 @@ mod tests {
 
     #[test]
     fn client_close_button_receives_click_at_top_edge() {
-        let (mut host, _) = crate::window_host::tests::headless_host();
+        let (mut host, _) = crate::window_host::test_support::headless_host();
         let (tx, rx) = std::sync::mpsc::channel();
         host.render.event_tx = tx;
         {
@@ -2511,8 +2611,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn find_band_is_not_a_gutter_target_and_still_dismisses_the_menu() {
-        use crate::window_host::tests::headless_host;
-        use crate::window_host::tests::test_pty;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2615,8 +2715,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn single_content_row_hits_output_instead_of_the_pinned_prompt() {
-        use crate::window_host::tests::headless_host;
-        use crate::window_host::tests::test_pty;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2659,9 +2759,9 @@ mod tests {
     fn status_row_does_not_forward_mouse_input_to_the_terminal() {
         use std::time::Duration;
 
-        use crate::window_host::tests::headless_host;
-        use crate::window_host::tests::read_pty_until;
-        use crate::window_host::tests::ready_echo_pty;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::read_pty_until;
+        use crate::window_host::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2860,9 +2960,9 @@ mod tests {
     fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
         use std::time::Duration;
 
-        use crate::window_host::tests::headless_host;
-        use crate::window_host::tests::read_pty_until;
-        use crate::window_host::tests::ready_echo_pty;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::read_pty_until;
+        use crate::window_host::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2936,9 +3036,9 @@ mod tests {
     fn pty_mouse_reports_skip_history_and_encode_live_clicks_and_horizontal_wheels() {
         use std::time::Duration;
 
-        use crate::window_host::tests::headless_host;
-        use crate::window_host::tests::read_pty_until;
-        use crate::window_host::tests::ready_echo_pty;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::read_pty_until;
+        use crate::window_host::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);

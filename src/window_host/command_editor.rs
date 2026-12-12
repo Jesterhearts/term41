@@ -351,7 +351,7 @@ mod command_editor_input_tests {
 
     #[test]
     fn command_editor_view_requires_enabled_editor_for_the_selected_tab() {
-        let (host, _events) = crate::window_host::tests::headless_host();
+        let (host, _events) = crate::window_host::test_support::headless_host();
         let mut state = host.render.input_state.lock();
         let first_tab = TabId(7);
         let second_tab = TabId(8);
@@ -641,5 +641,118 @@ mod command_editor_input_tests {
         assert_eq!(view.completion.as_deref(), Some("go"));
         commands41::apply_input(&mut editor, EditorInput::MoveRight, &after);
         assert_eq!(editor.view(&after).text, "cargo");
+    }
+}
+
+#[cfg(test)]
+mod command_editor_context_tests {
+    use terminal41::ShellIntegrationPhase;
+    use terminal41::host;
+    use terminal41::test_support::TestTerm;
+    use terminal41::view;
+
+    use super::*;
+
+    #[test]
+    fn command_editor_context_requires_command_phase() {
+        let mut term = TestTerm::new_80x24();
+
+        assert_eq!(command_editor_view_context(&term), None);
+        assert_eq!(command_editor_input_context(&term), None);
+
+        term.process(b"\x1b]133;B\x07");
+
+        assert_eq!(
+            command_editor_view_context(&term),
+            Some(CommandEditorContext::default())
+        );
+        assert_eq!(command_editor_input_context(&term), None);
+    }
+
+    #[test]
+    fn command_editor_context_hides_while_command_is_running() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]133;B\x07");
+        term.process(b"\x1b]133;C\x07");
+
+        assert_eq!(
+            term.metadata.shell_integration_phase,
+            ShellIntegrationPhase::Output
+        );
+        assert_eq!(command_editor_view_context(&term), None);
+        assert_eq!(command_editor_input_context(&term), None);
+    }
+
+    #[test]
+    fn command_editor_view_context_returns_after_command_phase_resumes() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1000h");
+
+        assert!(host::mouse_tracking_enabled(term.modes.mouse_tracking));
+        assert_eq!(command_editor_view_context(&term), None);
+        assert_eq!(command_editor_input_context(&term), None);
+
+        term.process(b"\x1b[?1000l\x1b]133;C\x07");
+
+        assert_eq!(
+            term.metadata.shell_integration_phase,
+            ShellIntegrationPhase::Output
+        );
+        assert_eq!(command_editor_view_context(&term), None);
+
+        term.process(b"\x1b]133;B\x07");
+
+        assert_eq!(
+            term.metadata.shell_integration_phase,
+            ShellIntegrationPhase::Command
+        );
+        assert_eq!(
+            command_editor_view_context(&term),
+            Some(CommandEditorContext::default())
+        );
+    }
+
+    #[test]
+    fn command_editor_view_context_keeps_prompt_editor_despite_prompt_keypad_modes() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07\x1b]133;B;term41=test-token\x07");
+
+        assert_eq!(
+            term.metadata.shell_integration_phase,
+            ShellIntegrationPhase::Command
+        );
+        assert_eq!(
+            command_editor_view_context(&term),
+            Some(CommandEditorContext::default())
+        );
+
+        term.process(b"\x1b[?1h\x1b=");
+
+        assert!(view::app_cursor_keys(term.active()));
+        assert!(view::app_keypad(term.active()));
+        assert_eq!(
+            command_editor_view_context(&term),
+            Some(CommandEditorContext::default())
+        );
+        assert_eq!(
+            command_editor_input_context(&term),
+            Some(CommandEditorContext::default())
+        );
+    }
+
+    #[test]
+    fn command_editor_contexts_are_disabled_on_alt_screen() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]133;B\x07");
+        term.process(b"\x1b[?1049h");
+
+        assert_eq!(
+            term.metadata.shell_integration_phase,
+            ShellIntegrationPhase::Command
+        );
+        assert!(term.on_alt_screen());
+        assert_eq!(command_editor_view_context(&term), None);
+        assert_eq!(command_editor_input_context(&term), None);
     }
 }

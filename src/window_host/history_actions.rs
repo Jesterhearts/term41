@@ -47,13 +47,13 @@ fn clearing_directory_history_requires_a_verified_local_report() {
         ),
     )
     .unwrap();
-    let (mut host, _) = super::tests::headless_host();
+    let (mut host, _) = super::test_support::headless_host();
     let id = TabId(1);
     let mut term = TestTerm::new_80x24();
     term.inner.set_shell_prompt_token(Some("test-token"));
     term.process(format!("\x1b]7;file://remote{}\x07", cwd.display()).as_bytes());
     term.process(b"\x1b]133;A\x07\x1b]133;B;term41=test-token\x07");
-    let (endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+    let (endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
     let terminal = endpoint.terminal.clone();
     host.input.endpoints.insert(id, endpoint);
     open_clear_directory_history_confirmation(&mut host, id);
@@ -119,7 +119,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
             format!("#1700000000\n{command}\n#1700000001\n"),
         )
         .unwrap();
-        let (mut host, events) = super::tests::headless_host();
+        let (mut host, events) = super::test_support::headless_host();
         host.render.input_state.lock().command_editor_config = config.command_editor.clone();
         let tab_id = TabId(index);
         let session = session::spawn_session(
@@ -186,7 +186,7 @@ fn reported_history_path_takes_priority_over_launch_defaults() {
     let effective = root.path().join("effective.history");
     std::fs::write(&fallback, "echo fallback\n").unwrap();
     std::fs::write(&effective, "echo effective\n").unwrap();
-    let (mut host, events) = super::tests::headless_host();
+    let (mut host, events) = super::test_support::headless_host();
     let config = CommandEditorConfig {
         deep_history_integration: true,
         ..Default::default()
@@ -202,7 +202,7 @@ fn reported_history_path_takes_priority_over_launch_defaults() {
         .as_bytes(),
     );
     let id = TabId(1);
-    let (mut endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+    let (mut endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
     endpoint.hooked_shell = Some(hooks41::Shell::PowerShell);
     endpoint.shell_history.environment = Some(
         vec![
@@ -239,7 +239,7 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
         ("HISTFILE".into(), inherited.into_os_string()),
     ]
     .into();
-    let (mut host, events) = super::tests::headless_host();
+    let (mut host, events) = super::test_support::headless_host();
     let config = CommandEditorConfig {
         deep_history_integration: true,
         ..Default::default()
@@ -311,7 +311,8 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
             )
             .as_bytes(),
         );
-        let (mut endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+        let (mut endpoint, _pty, _reader) =
+            super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.shell_history.environment = Some(environment.clone());
         host.input.endpoints.insert(id, endpoint);
         assert!(shell_history_entries(&mut host, id, &config).is_empty());

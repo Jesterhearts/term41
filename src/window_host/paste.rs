@@ -678,7 +678,6 @@ fn finish_terminal_paste(
     text: &str,
     consent_foreground: Option<Option<u32>>,
 ) -> Result<(), &'static str> {
-    super::shell_editing::invalidate_shell_submission(endpoint);
     let mut terminal = endpoint.terminal.lock();
     if PasteTerminalState::capture(&terminal) != target
         || consent_foreground.is_some_and(|group| {
@@ -703,6 +702,7 @@ fn finish_terminal_paste(
         .writer
         .finish_deferred_paste(&bytes, target.bracketed)
         .map_err(|_| "Could not paste: terminal input is full or closed; queued input canceled")?;
+    super::shell_editing::invalidate_shell_submission(&mut endpoint.shell_editing, &terminal);
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     super::shell_editing::suspend_shell_editing_at(endpoint, target.prompt);
@@ -837,16 +837,48 @@ mod tests {
     #[cfg(unix)]
     use super::super::settle_permission_modal;
     #[cfg(unix)]
-    use super::super::tests::PTY_MARKER;
+    use super::super::test_support::PTY_MARKER;
     #[cfg(unix)]
-    use super::super::tests::capture_pty_input;
+    use super::super::test_support::capture_pty_input;
     #[cfg(unix)]
-    use super::super::tests::paste_test_key;
+    use super::super::test_support::paste_test_key;
     #[cfg(unix)]
-    use super::super::tests::press_ctrl_c;
+    use super::super::test_support::press_ctrl_c;
     #[cfg(unix)]
-    use super::super::tests::write_pty_marker;
+    use super::super::test_support::write_pty_marker;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_terminal_paste_preserves_pending_shell_history() {
+        use super::super::shell_editing::tests::assert_submitted_command_recalled;
+        use super::super::shell_editing::tests::endpoint_with_pending_submission;
+        use super::super::test_support::reserve_remaining_input;
+
+        let (mut endpoint, _pty) =
+            endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
+        let target = PasteTerminalState::capture(&endpoint.terminal.lock());
+        let stale = PasteTerminalState {
+            bracketed: !target.bracketed,
+            ..target
+        };
+        assert_eq!(
+            finish_terminal_paste(&mut endpoint, stale, "later", None),
+            Err("Paste canceled because the terminal state changed")
+        );
+        assert_eq!(
+            finish_terminal_paste(&mut endpoint, target, "", None),
+            Err("Clipboard paste contained no usable text")
+        );
+        endpoint.writer.begin_deferred_write().unwrap();
+        let reservations = reserve_remaining_input(&mut endpoint.writer);
+        assert_eq!(
+            finish_terminal_paste(&mut endpoint, target, "later", None),
+            Err("Could not paste: terminal input is full or closed; queued input canceled")
+        );
+        drop(reservations);
+        assert_submitted_command_recalled(&mut endpoint);
+    }
 
     #[test]
     fn raw_paste_review_cannot_extend_at_expiry_or_beyond_the_lifetime() {
@@ -870,9 +902,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raw_paste_commits_before_enter_or_cancels_the_enter() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -952,13 +984,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raw_multiline_paste_requires_review_and_defaults_to_deny() {
-        use super::super::tests::read_pty_until;
+        use super::super::test_support::read_pty_until;
 
-        let (mut host, replies) = super::super::tests::headless_host();
+        let (mut host, replies) = super::super::test_support::headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
-        let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
+        let (endpoint, _pty, mut reader) =
+            super::super::test_support::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -1047,14 +1080,16 @@ mod tests {
     fn raw_paste_review_grants_more_time_only_for_new_pages() {
         use super::super::permissions::navigate_permission_modal_at;
 
-        let (mut host, replies) = super::super::tests::headless_host();
+        let (mut host, replies) = super::super::test_support::headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
-        let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
+        let (endpoint, _pty, mut reader) =
+            super::super::test_support::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        let read =
-            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
+        let read = |reader: &mut _, suffix| {
+            super::super::test_support::read_pty_until(reader, suffix, timeout)
+        };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         host.input.window_focused = true;
@@ -1167,13 +1202,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raw_multiline_paste_does_not_survive_target_change_or_expiry() {
-        let (mut host, replies) = super::super::tests::headless_host();
+        let (mut host, replies) = super::super::test_support::headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
-        let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
+        let (endpoint, _pty, mut reader) =
+            super::super::test_support::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -1281,9 +1317,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_rejected_second_paste_cannot_submit_the_first_paste() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -1348,9 +1384,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_empty_paste_reply_blocks_only_an_immediate_uninterrupted_submit() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -1458,9 +1494,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hooked_fish_clipboard_paste_uses_native_brackets_when_enabled() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let timeout = Duration::from_secs(5);
@@ -1527,9 +1563,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hooked_fish_shift_enter_inserts_a_newline_only_with_bracketed_paste() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
@@ -1579,9 +1615,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ctrl_c_cancels_raw_paste_and_preserves_terminal_key_encoding() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         for (kitty, clipboard, interrupt) in [
@@ -1652,9 +1688,9 @@ mod tests {
     fn ctrl_c_cuts_off_an_accepted_clipboard_paste() {
         use winit::event::MouseButton;
 
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::test_pty;
         use crate::app::AppEvent;
 
         let gate = tempfile::tempdir().unwrap();
@@ -1786,9 +1822,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ctrl_c_cancels_editor_paste_and_the_live_command() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -1853,9 +1889,9 @@ mod tests {
 
     #[cfg(unix)]
     fn check_interrupt_editor_paste(replay: bool) {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::test_pty;
         use crate::app::AppEvent;
 
         let gate = tempfile::tempdir().unwrap();
@@ -1949,10 +1985,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editor_paste_rejected_by_a_full_queue_restores_the_draft() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
-        use super::super::tests::reserve_remaining_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+        use super::super::test_support::reserve_remaining_input;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1988,8 +2024,8 @@ mod tests {
 
     #[cfg(unix)]
     fn check_editor_paste_ordering(disable_editor: bool) {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let mut term = TestTerm::new_80x24();
@@ -2198,8 +2234,8 @@ mod tests {
     fn find_paste_never_reaches_the_child() {
         use winit::event::MouseButton;
 
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();

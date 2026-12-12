@@ -178,11 +178,9 @@ pub(in crate::window_host) fn handle_command_editor_input(
                 }
             }
             EditOutcome::Canceled if control_c => {
-                shell_editing::invalidate_shell_submission(target);
-                let result = target.writer.write_interrupt(b"\x03", 0);
+                let result = shell_editing::interrupt_shell_editor(target, prompt);
                 discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
                 if result.is_ok() {
-                    shell_editing::interrupt_shell_editor_at(target, prompt);
                     unpark_thread_if_started(&target.terminal_thread);
                     None
                 } else {
@@ -303,6 +301,56 @@ fn shell_handoff_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_editor_interrupt_restores_the_draft() {
+        use std::time::Duration;
+
+        use terminal41::test_support::TestTerm;
+
+        use crate::window_host::insert_command_editor_text;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::read_pty_until;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        let timeout = Duration::from_secs(5);
+        assert!(insert_command_editor_text(&mut host, tab, "draft".into()).unwrap());
+        assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
+        host.input.endpoints[&tab].writer.input_shutdown()();
+        assert_eq!(
+            handle_command_editor_input(
+                &mut host,
+                tab,
+                &Key::Character("c".into()),
+                ModifiersState::CONTROL,
+                None,
+                EditorInputOrigin::Keyboard,
+            ),
+            Err("Could not cancel: terminal input is full or closed")
+        );
+        assert!(shell_editing::shell_editing_active(
+            &host.input.endpoints[&tab]
+        ));
+        let settings = commands41::EditorSettings::default();
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .command_editor
+                .view(&settings)
+                .text,
+            "draft"
+        );
+    }
 
     #[test]
     fn replay_preserves_the_difference_between_keyboard_and_ime_text_in_vim() {

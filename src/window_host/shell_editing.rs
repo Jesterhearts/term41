@@ -106,12 +106,7 @@ pub(super) fn confirm_shell_submission(
     None
 }
 
-pub(super) fn invalidate_shell_submission(target: &mut InputEndpoint) {
-    let terminal = target.terminal.lock();
-    invalidate_shell_submission_at(&mut target.shell_editing, &terminal);
-}
-
-fn invalidate_shell_submission_at(
+pub(super) fn invalidate_shell_submission(
     editing: &mut ShellEditing,
     terminal: &Terminal,
 ) {
@@ -246,6 +241,18 @@ pub(super) fn interrupt_shell_editor_at(
     target.shell_editing.paste = None;
 }
 
+pub(super) fn interrupt_shell_editor(
+    target: &mut InputEndpoint,
+    prompt: Option<u64>,
+) -> std::io::Result<()> {
+    let terminal = target.terminal.lock();
+    target.writer.write_interrupt(b"\x03", 0)?;
+    invalidate_shell_submission(&mut target.shell_editing, &terminal);
+    drop(terminal);
+    interrupt_shell_editor_at(target, prompt);
+    Ok(())
+}
+
 pub(super) fn discard_interrupted_editor_paste(target: &mut InputEndpoint) {
     if target
         .shell_editing
@@ -293,7 +300,7 @@ pub(super) fn write_shell_handoff<T>(
     // Hold the terminal lock until the accepted write updates the submission.
     let terminal = target.terminal.lock();
     let result = write(&mut target.writer)?;
-    invalidate_shell_submission_at(&mut target.shell_editing, &terminal);
+    invalidate_shell_submission(&mut target.shell_editing, &terminal);
     target.shell_editing.suspended = true;
     target.shell_editing.prompt = terminal.shell_prompt_id();
     Ok(result)
@@ -479,7 +486,7 @@ pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use commands41::CommandEditor;
     use commands41::EditorInput;
     use commands41::EditorSettings;
@@ -487,6 +494,70 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(unix)]
+    pub(in crate::window_host) fn endpoint_with_pending_submission(
+        tab: crate::window_host::TabId,
+        mut term: TestTerm,
+    ) -> (InputEndpoint, pty_pipe41::Pty) {
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let prompt = term.shell_prompt_id();
+        let (mut endpoint, pty, mut reader) = ready_echo_pty(tab, term.inner);
+        adopt_shell_input(&mut endpoint);
+        assert!(submit_shell_input(
+            &mut endpoint,
+            prompt,
+            "echo submitted".into(),
+            &config41::CommandEditorConfig::default(),
+        ));
+        assert_eq!(
+            read_pty_until(&mut reader, b"\r", std::time::Duration::from_secs(5)),
+            b"\r"
+        );
+        (endpoint, pty)
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    pub(in crate::window_host) fn assert_submitted_command_recalled(endpoint: &mut InputEndpoint) {
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut endpoint.terminal.lock(),
+            b"\x1b]133;C;term41=test-token\x07",
+        );
+        let _ = confirm_shell_submission(endpoint);
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::HistoryPrevious,
+            &settings,
+        );
+        assert_eq!(
+            endpoint.command_editor.view(&settings).text,
+            "echo submitted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_editor_interrupt_preserves_pending_shell_history() {
+        use super::super::TabId;
+
+        let (mut endpoint, _pty) =
+            endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
+        let prompt = endpoint.terminal.lock().shell_prompt_id();
+        endpoint.writer.input_shutdown()();
+        assert_eq!(
+            interrupt_shell_editor(&mut endpoint, prompt)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_submitted_command_recalled(&mut endpoint);
+    }
 
     #[test]
     fn acquire_only_an_empty_marked_prompt_and_release_for_output() {
@@ -598,7 +669,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let tab = crate::window_host::TabId(1);
         let (mut endpoint, _pty, _reader) =
-            super::super::tests::test_pty(tab, term.inner, "exec cat");
+            super::super::test_support::test_pty(tab, term.inner, "exec cat");
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));
         let submitted = endpoint.terminal.lock().shell_prompt_id();
@@ -618,8 +689,8 @@ mod tests {
         use std::time::Duration;
 
         use super::super::TabId;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
@@ -688,9 +759,9 @@ mod tests {
         use super::super::TabId;
         use super::super::input::apply_terminal_effects;
         use super::super::insert_command_editor_text;
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -744,9 +815,9 @@ mod tests {
         use super::super::TabId;
         use super::super::input::apply_terminal_effects;
         use super::super::input::handle_ime_commit;
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("term41-history.sqlite3");
@@ -971,9 +1042,9 @@ mod tests {
 
         use super::super::TabId;
         use super::super::input::handle_ime_commit;
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));

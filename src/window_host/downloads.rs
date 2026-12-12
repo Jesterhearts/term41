@@ -486,7 +486,8 @@ mod tests {
         let id = TabId(1);
         host.input.active_tab = Some(id);
         let terminal = terminal41::test_support::TestTerm::new_80x24().inner;
-        let (endpoint, _pty, _reader) = super::super::tests::test_pty(id, terminal, "exec cat");
+        let (endpoint, _pty, _reader) =
+            super::super::test_support::test_pty(id, terminal, "exec cat");
         endpoint.route.exited.store(true, Ordering::Release);
         host.input.endpoints.insert(id, endpoint);
 
@@ -557,9 +558,9 @@ mod tests {
         let new = TabId(2);
         let terminal = || terminal41::test_support::TestTerm::new_80x24().inner;
         let (old_endpoint, _old_pty, _old_reader) =
-            super::super::tests::test_pty(old, terminal(), "exec cat");
+            super::super::test_support::test_pty(old, terminal(), "exec cat");
         let (new_endpoint, _new_pty, _new_reader) =
-            super::super::tests::test_pty(new, terminal(), "exec cat");
+            super::super::test_support::test_pty(new, terminal(), "exec cat");
         host.input.endpoints.insert(old, old_endpoint);
         host.input.endpoints.insert(new, new_endpoint);
         host.input.active_tab = Some(old);

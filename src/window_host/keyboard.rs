@@ -602,9 +602,9 @@ mod tests {
     #[cfg(unix)]
     use super::super::input::handle_modifiers_changed;
     #[cfg(unix)]
-    use super::super::tests::capture_pty_input;
+    use super::super::test_support::capture_pty_input;
     #[cfg(unix)]
-    use super::super::tests::reserve_remaining_input;
+    use super::super::test_support::reserve_remaining_input;
     use super::*;
 
     const LEGACY_MODES: KeyboardModes = KeyboardModes {
@@ -696,8 +696,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_option_text_reaches_the_pty_and_keeps_kitty_key_identity() {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         for (query, expected) in [
             (b"\x1b[>3u".as_slice(), "ååa|".as_bytes()),
@@ -741,8 +741,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kitty_repeats_a_modified_key_with_current_modifiers() {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         for (query, disable_events, expected) in [
             (
@@ -798,8 +798,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kitty_repeats_and_releases_a_modified_reset_key_with_current_modifiers() {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -846,8 +846,8 @@ mod tests {
     fn owed_kitty_release_preserves_local_scrollback() {
         use config41::keybindings::Keybindings;
 
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         host.render.input_state.lock().keybindings = Keybindings::defaults();
@@ -899,8 +899,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn application_keypad_uses_physical_keys_for_presses_and_repeats() {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -980,8 +980,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vt52_key_presses_and_repeats_use_legacy_sequences() {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1050,8 +1050,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn detaching_a_tab_releases_its_held_kitty_key() {
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1097,8 +1097,8 @@ mod tests {
         use winit::event::Ime;
         use winit::event::WindowEvent;
 
-        use super::super::tests::headless_host;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1180,9 +1180,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_delayed_paste_cannot_put_a_kitty_repeat_after_its_release() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         for committed in [false, true] {
             let (mut host, _) = headless_host();
@@ -1268,9 +1268,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_forwarded_key_stops_repeating_when_find_takes_input() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1305,9 +1305,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn legacy_return_and_repeat_follow_ansi_newline_mode() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);

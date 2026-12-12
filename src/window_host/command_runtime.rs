@@ -400,9 +400,9 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
     std::fs::remove_file(&logical).unwrap();
     symlink(&second, &logical).unwrap();
 
-    let (mut host, events) = super::tests::headless_host();
+    let (mut host, events) = super::test_support::headless_host();
     let id = TabId(1);
-    let (mut endpoint, _pty, _reader) = super::tests::test_pty(id, term.inner, "exec cat");
+    let (mut endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
     endpoint.shell_history.environment = Some(vec![("PATH".into(), "bin".into())].into());
     commands41::apply_input(
         &mut endpoint.command_editor,
@@ -954,12 +954,12 @@ mod tests {
                 false,
             ),
         ] {
-            let (mut host, _events) = super::super::tests::headless_host();
+            let (mut host, _events) = super::super::test_support::headless_host();
             let mut terminal = TestTerm::new_80x24();
             terminal.set_shell_prompt_token(token);
             terminal.process(markers);
             let (mut endpoint, _pty, _reader) =
-                super::super::tests::test_pty(id, terminal.inner, "exec cat");
+                super::super::test_support::test_pty(id, terminal.inner, "exec cat");
             endpoint.hooked_shell = hooked_shell;
             host.input.active_tab = Some(id);
             host.input.endpoints.insert(id, endpoint);

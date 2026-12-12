@@ -60,18 +60,20 @@ pub(crate) use tab_preview::*;
 pub(crate) use window_picker::*;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]
 pub(crate) use events::request_close_other_tabs;
 #[cfg(all(test, unix))]
 pub(crate) use events::select_input_tab;
 #[cfg(test)]
-pub(crate) use tests::headless_host;
+pub(crate) use test_support::headless_host;
 #[cfg(all(test, unix))]
-pub(crate) use tests::read_pty_until;
+pub(crate) use test_support::read_pty_until;
 #[cfg(all(test, unix))]
-pub(crate) use tests::test_pty;
+pub(crate) use test_support::test_pty;
 #[cfg(all(test, unix))]
-pub(crate) use tests::test_pty_with_wakeup;
+pub(crate) use test_support::test_pty_with_wakeup;
 #[cfg(all(test, unix))]
-pub(crate) use tests::test_running_pty;
+pub(crate) use test_support::test_running_pty;

@@ -156,7 +156,7 @@ fn refresh(host: &mut WindowHost) {
 #[cfg(test)]
 #[test]
 fn enter_only_moves_the_tab_when_a_destination_is_visible() {
-    let (mut host, events) = super::tests::headless_host();
+    let (mut host, events) = super::test_support::headless_host();
     host.render.input_state.lock().cell_width = 8;
     host.render.input_state.lock().cell_height = 16;
     let window = host.render.event_proxy.address();

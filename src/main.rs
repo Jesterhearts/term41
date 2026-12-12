@@ -529,3 +529,201 @@ fn resolve_command_palette_working_directory(
     };
     Some(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use config41::StatusLineMode;
+    use terminal41::view;
+
+    use super::*;
+
+    #[test]
+    fn selection_autoscroll_detects_terminal_edges() {
+        assert_eq!(
+            selection_autoscroll_direction(25.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Up)
+        );
+        assert_eq!(
+            selection_autoscroll_direction(49.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Up)
+        );
+        assert_eq!(selection_autoscroll_direction(50.0, 20, 5, 20.0), None);
+        assert_eq!(
+            selection_autoscroll_direction(110.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Down)
+        );
+        assert_eq!(
+            selection_autoscroll_direction(135.0, 20, 5, 20.0),
+            Some(SelectionAutoscroll::Down)
+        );
+    }
+
+    #[test]
+    fn selection_autoscroll_ignores_empty_viewports() {
+        assert_eq!(selection_autoscroll_direction(0.0, 0, 5, 22.5), None);
+        assert_eq!(selection_autoscroll_direction(0.0, 20, 0, 22.5), None);
+    }
+
+    #[test]
+    fn extra_pixels_preserve_columns_and_adjust_rows() {
+        // After the gutter and tab bar, 43 x 65 pixels hold 4 x 3 cells.
+        let hit = |x, y| mouse_report_position_from_pixels(x, y, 10, 20, 8, 4, 3, 0, 65.0 / 3.0);
+        assert_eq!((hit(17, 51).col, hit(17, 51).row), (0, 0));
+        assert_eq!((hit(18, 52).col, hit(18, 52).row), (1, 1));
+        assert_eq!((hit(50, 94).col, hit(50, 94).row), (3, 2));
+    }
+
+    #[test]
+    fn mouse_position_adds_visible_terminal_row_offset() {
+        assert_eq!(
+            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 0, 20.0),
+            MouseReportPosition {
+                col: 2,
+                row: 0,
+                pixel_x: 20,
+                pixel_y: 0,
+            }
+        );
+        assert_eq!(
+            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 3, 20.0),
+            MouseReportPosition {
+                col: 2,
+                row: 3,
+                pixel_x: 20,
+                pixel_y: 60,
+            }
+        );
+    }
+
+    #[test]
+    fn copy_source_prefers_terminal_selection_over_editor_selection() {
+        assert_eq!(
+            selection_copy_source(true, true, true),
+            Some(SelectionCopySource::Terminal)
+        );
+        assert_eq!(
+            selection_copy_source(false, true, true),
+            Some(SelectionCopySource::Editor)
+        );
+        assert_eq!(selection_copy_source(false, true, false), None);
+        assert_eq!(selection_copy_source(false, false, true), None);
+    }
+
+    #[test]
+    fn reset_viewport_and_invalidate_marks_visible_rows_dirty() {
+        let mut terminal = Terminal::new(
+            4,
+            3,
+            10,
+            StatusLineMode::Off,
+            config41::FeaturePermissions::default(),
+            config41::TerminalLimits::default(),
+            16,
+            8,
+            config41::ColorPalette::default(),
+        );
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(&mut terminal, b"1\r\n2\r\n3\r\n4\r\n");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.update();
+        let first = output.read().clone();
+        let first_generations: Vec<u64> = first.rows.iter().map(|row| row.generation).collect();
+
+        terminal.scroll_viewport_up(1);
+        reset_viewport_and_invalidate(&mut terminal);
+        terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
+        output.update();
+        let snap = output.read().clone();
+
+        assert_eq!(view::viewport_offset(terminal.active()), 0);
+        assert!(!snap.reset_cached_rows);
+        assert!(
+            snap.rows
+                .iter()
+                .zip(first_generations)
+                .all(|(row, generation)| row.generation > generation)
+        );
+    }
+
+    #[test]
+    fn popup_rerun_text_trims_observed_command_without_enter() {
+        let text = popup_rerun_command_text(CommandBlockCommand {
+            text: " cargo test \r".into(),
+            source: CommandTextSource::Observed,
+        });
+        assert_eq!(text, "cargo test");
+    }
+
+    #[test]
+    fn popup_rerun_text_keeps_untrusted_metadata_for_bracketed_paste_review() {
+        let text = popup_rerun_command_text(CommandBlockCommand {
+            text: "cargo test\ncargo publish".into(),
+            source: CommandTextSource::UntrustedMetadata,
+        });
+        assert_eq!(text, "cargo test\ncargo publish");
+    }
+
+    #[test]
+    fn popup_rerun_pastes_single_line_raw_without_bracketed_mode() {
+        let paste = popup_rerun_paste(
+            CommandBlockCommand {
+                text: " cargo test \r".into(),
+                source: CommandTextSource::Observed,
+            },
+            false,
+            false,
+        );
+        assert!(matches!(
+            paste,
+            Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Terminal)))
+                if text == "cargo test"
+        ));
+    }
+
+    #[test]
+    fn popup_rerun_pastes_to_editor_when_available() {
+        let paste = popup_rerun_paste(
+            CommandBlockCommand {
+                text: "cargo test\ncargo publish".into(),
+                source: CommandTextSource::UntrustedMetadata,
+            },
+            true,
+            true,
+        );
+        assert!(matches!(
+            paste,
+            Some((text, PopupRerunPasteTarget::Editor))
+                if text == "cargo test\ncargo publish"
+        ));
+    }
+
+    #[test]
+    fn popup_rerun_pastes_bracketed_when_mode_is_enabled() {
+        let paste = popup_rerun_paste(
+            CommandBlockCommand {
+                text: "cargo test".into(),
+                source: CommandTextSource::Observed,
+            },
+            false,
+            true,
+        );
+        assert!(matches!(
+            paste,
+            Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Bracketed)))
+                if text == "cargo test"
+        ));
+    }
+
+    #[test]
+    fn popup_rerun_rejects_multiline_without_bracketed_mode() {
+        let paste = popup_rerun_paste(
+            CommandBlockCommand {
+                text: "cargo test\ncargo publish".into(),
+                source: CommandTextSource::UntrustedMetadata,
+            },
+            false,
+            false,
+        );
+        assert!(paste.is_none());
+    }
+}

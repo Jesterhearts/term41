@@ -558,9 +558,9 @@ mod tests {
     #[cfg(unix)]
     use terminal41::test_support::TestTerm;
 
-    use super::super::tests::headless_host;
+    use super::super::test_support::headless_host;
     #[cfg(unix)]
-    use super::super::tests::test_pty;
+    use super::super::test_support::test_pty;
     use super::*;
 
     #[test]
@@ -593,8 +593,8 @@ mod tests {
     fn kitty_file_reply_is_only_written_for_a_live_child() {
         use std::time::Duration;
 
-        use super::super::tests::read_pty_until;
-        use super::super::tests::ready_echo_pty;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         for (id, exited, expected) in [

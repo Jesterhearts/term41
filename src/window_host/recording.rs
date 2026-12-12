@@ -452,12 +452,12 @@ pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
 fn quit_recording_review_keeps_preparation_pending_until_commit() {
     use terminal41::test_support::TestTerm;
 
-    let (mut host, _) = super::tests::headless_host();
+    let (mut host, _) = super::test_support::headless_host();
     let (send, actions) = std::sync::mpsc::channel();
     host.render.event_tx = send;
     let id = TabId(1);
     let (mut endpoint, _pty, _reader) =
-        super::tests::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
     endpoint.recording_start = RecordingStart::Preparing;
     host.input.endpoints.insert(id, endpoint);
 
@@ -490,12 +490,12 @@ fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
     use crate::app::AppEvent;
 
     for ready_first in [false, true] {
-        let (mut host, events) = super::tests::headless_host();
+        let (mut host, events) = super::test_support::headless_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.rec");
         let id = TabId(1);
         let (mut endpoint, _pty, _worker) =
-            super::tests::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
+            super::test_support::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
         host.input.endpoints.insert(id, endpoint);
         let prepared = PreparedRecording::with_test_writer(path, Vec::new());
@@ -535,11 +535,11 @@ fn canceling_window_close_preserves_pending_recording_preparation() {
     use winit::keyboard::Key;
     use winit::keyboard::NamedKey;
 
-    let (mut host, _) = super::tests::headless_host();
+    let (mut host, _) = super::test_support::headless_host();
     let dir = tempfile::tempdir().unwrap();
     let active = TabId(1);
     let pending = TabId(2);
-    let spawn = |id| super::tests::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    let spawn = |id| super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
     let (active_endpoint, _active_pty, _active_reader) = spawn(active);
     let (pending_endpoint, _pending_pty, _pending_reader) = spawn(pending);
     host.input.endpoints.insert(active, active_endpoint);
@@ -572,12 +572,12 @@ fn escape_preserves_the_same_recording_for_tab_and_window_close() {
     use winit::keyboard::NamedKey;
 
     for close_tab in [false, true] {
-        let (mut host, _) = super::tests::headless_host();
+        let (mut host, _) = super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
         let id = TabId(1);
         let (endpoint, _pty, _worker) =
-            super::tests::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
+            super::test_support::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.rec");
         let (finish, finished) = mpsc::channel();
@@ -705,7 +705,7 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
     };
 
     for abandon in [false, true] {
-        let (mut host, _) = super::tests::headless_host();
+        let (mut host, _) = super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
         host.metrics.window_size = (176, 48);

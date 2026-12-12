@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn shortcut_forwards_close_window_to_the_renderer_once() {
-        let (mut host, _) = super::super::tests::headless_host();
+        let (mut host, _) = super::super::test_support::headless_host();
         let (sender, actions) = mpsc::channel();
         host.render.event_tx = sender;
         host.input.active_tab = Some(TabId(1));
@@ -371,9 +371,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn relative_window_and_tab_launches_use_the_same_local_base() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::test_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -457,8 +457,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn held_tab_navigation_follows_the_window_across_tab_changes() {
-        use super::super::tests::headless_host;
-        use super::super::tests::test_pty;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::test_pty;
 
         let (mut host, _) = headless_host();
         let (sender, actions) = mpsc::channel();
@@ -504,18 +504,19 @@ mod tests {
         use config41::keybindings::KeybindingConfig;
         use config41::keybindings::Keybindings;
 
-        let (mut host, _) = super::super::tests::headless_host();
+        let (mut host, _) = super::super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(SearchAction::Open);
-        let (endpoint, _pty, _reader) = super::super::tests::test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _pty, _reader) =
+            super::super::test_support::test_pty(tab, term.inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let other = TabId(2);
         let (endpoint, _other_pty, _other_reader) =
-            super::super::tests::test_pty(other, TestTerm::new_80x24().inner, "exec cat");
+            super::super::test_support::test_pty(other, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(other, endpoint);
         {
             let mut state = host.render.input_state.lock();
