@@ -13,6 +13,7 @@ use oxideav_core::Demuxer;
 use oxideav_core::Error;
 use oxideav_core::MediaType;
 use oxideav_core::OutputParamsWatch;
+use oxideav_core::PixelFormat;
 use oxideav_core::RuntimeContext;
 use oxideav_core::StreamInfo;
 use oxideav_core::TimeBase;
@@ -38,6 +39,7 @@ pub struct FrameReader {
     demuxer: Box<dyn Demuxer>,
     decoder: Box<dyn Decoder>,
     stream: StreamInfo,
+    rotation: Rotation,
     params_watch: OutputParamsWatch,
     timing: VecDeque<FrameTiming>,
     lookahead: Option<Picture>,
@@ -64,6 +66,105 @@ struct Picture {
     timing: FrameTiming,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Rotation {
+    #[default]
+    None,
+    Clockwise,
+    Half,
+    Counterclockwise,
+}
+
+impl Rotation {
+    fn from_matrix(matrix: [i32; 9]) -> Self {
+        const ONE: i32 = 1 << 16;
+        const NEG_ONE: i32 = -ONE;
+        const W: i32 = 1 << 30;
+        match matrix {
+            [0, ONE, 0, NEG_ONE, 0, 0, _, _, W] => Self::Clockwise,
+            [NEG_ONE, 0, 0, 0, NEG_ONE, 0, _, _, W] => Self::Half,
+            [0, NEG_ONE, 0, ONE, 0, 0, _, _, W] => Self::Counterclockwise,
+            _ => Self::None,
+        }
+    }
+
+    fn dimensions(
+        self,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32) {
+        match self {
+            Self::Clockwise | Self::Counterclockwise => (height, width),
+            _ => (width, height),
+        }
+    }
+
+    fn pack_rgba(
+        self,
+        image: Image,
+        bytes: usize,
+    ) -> oxideav_image::Result<Vec<u8>> {
+        match self {
+            Self::None => image.to_rgba8(),
+            Self::Half => {
+                let mut pixels = image.to_rgba8()?;
+                pixels.as_chunks_mut::<4>().0.reverse();
+                Ok(pixels)
+            }
+            Self::Clockwise | Self::Counterclockwise => {
+                let image = if image.format() == PixelFormat::Rgba {
+                    image
+                } else {
+                    image.to_format(PixelFormat::Rgba)?
+                };
+                let plane = &image.frame().image_planes()[0];
+                let (width, height) = (image.width() as usize, image.height() as usize);
+                let mut pixels = Vec::with_capacity(bytes);
+                for y in 0..width {
+                    for x in 0..height {
+                        let (sx, sy) = if matches!(self, Self::Clockwise) {
+                            (y, height - 1 - x)
+                        } else {
+                            (width - 1 - y, x)
+                        };
+                        let offset = sy * plane.stride + sx * 4;
+                        pixels.extend_from_slice(&plane.data[offset..offset + 4]);
+                    }
+                }
+                Ok(pixels)
+            }
+        }
+    }
+}
+
+fn select_decoder(
+    demuxer: &dyn Demuxer,
+    limit: usize,
+) -> oxideav_core::Result<(StreamInfo, Box<dyn Decoder>)> {
+    demuxer
+        .streams()
+        .iter()
+        .filter(|s| s.params.media_type == MediaType::Video)
+        .find_map(|s| {
+            let mut stream = s.clone();
+            if let Some((w, h)) = stream.params.width.zip(stream.params.height)
+                && crate::kitty::rgba_bytes(w, h)? > limit
+            {
+                return None;
+            }
+            let limits = DecoderLimits::default()
+                .with_max_pixels_per_frame((limit / 4) as u64)
+                .with_max_alloc_bytes_per_frame(limit as u64);
+            stream.params = stream.params.with_limits(limits);
+            CONTEXT
+                .codecs
+                .first_decoder(&stream.params)
+                .ok()
+                .map(|d| (stream, d))
+        })
+        .ok_or_else(|| Error::unsupported("no decodable video stream"))
+}
+
 impl FrameReader {
     pub fn open(data: Vec<u8>) -> Option<Self> {
         Self::open_shared(data.into())
@@ -81,35 +182,38 @@ impl FrameReader {
     ) -> oxideav_core::Result<Self> {
         let mut cursor = Cursor::new(source.clone());
         let format = CONTEXT.containers.probe_input(&mut cursor, None)?;
-        let demuxer =
-            CONTEXT
-                .containers
-                .open_demuxer(&format, Box::new(cursor), &CONTEXT.codecs)?;
-        let (mut stream, decoder) = demuxer
-            .streams()
-            .iter()
-            .filter(|s| s.params.media_type == MediaType::Video)
-            .find_map(|s| {
-                let mut stream = s.clone();
-                let limit = budget
-                    .as_ref()
-                    .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
-                if let Some((w, h)) = stream.params.width.zip(stream.params.height)
-                    && crate::kitty::rgba_bytes(w, h)? > limit
-                {
-                    return None;
-                }
-                let limits = DecoderLimits::default()
-                    .with_max_pixels_per_frame((limit / 4) as u64)
-                    .with_max_alloc_bytes_per_frame(limit as u64);
-                stream.params = stream.params.with_limits(limits);
-                CONTEXT
-                    .codecs
-                    .first_decoder(&stream.params)
-                    .ok()
-                    .map(|d| (stream, d))
-            })
-            .ok_or_else(|| Error::unsupported("no decodable video stream"))?;
+        let limit = budget
+            .as_ref()
+            .map_or(MAX_FRAME_BYTES, |budget| budget.bytes_left);
+        let input = Box::new(cursor);
+        let (demuxer, (mut stream, decoder), rotation) = match format.as_str() {
+            "mp4" => {
+                let demuxer = oxideav_mp4::demux::open_typed(input, &CONTEXT.codecs)?;
+                let selected = select_decoder(&demuxer, limit)?;
+                let rotation = demuxer
+                    .track_header(selected.0.index)
+                    .map(|header| Rotation::from_matrix(header.matrix))
+                    .unwrap_or_default();
+                (Box::new(demuxer) as Box<dyn Demuxer>, selected, rotation)
+            }
+            "mov" => {
+                let demuxer = oxideav_mov::demuxer::MovDemuxer::open_with(input, &CONTEXT.codecs)?;
+                let selected = select_decoder(&demuxer, limit)?;
+                let rotation = demuxer
+                    .tracks
+                    .get(selected.0.index as usize)
+                    .map(|track| Rotation::from_matrix(track.tkhd.matrix))
+                    .unwrap_or_default();
+                (Box::new(demuxer) as Box<dyn Demuxer>, selected, rotation)
+            }
+            _ => {
+                let demuxer = CONTEXT
+                    .containers
+                    .open_demuxer(&format, input, &CONTEXT.codecs)?;
+                let selected = select_decoder(&*demuxer, limit)?;
+                (demuxer, selected, Rotation::None)
+            }
+        };
         let params_watch = OutputParamsWatch::new();
         params_watch.prime(&*decoder, &mut stream.params);
         let mut reader = Self {
@@ -119,6 +223,7 @@ impl FrameReader {
             demuxer,
             decoder,
             stream,
+            rotation,
             params_watch,
             timing: VecDeque::new(),
             lookahead: None,
@@ -174,16 +279,17 @@ impl FrameReader {
         timing.pts = frame.pts.or(timing.pts);
         let image = Image::from_video_frame(frame, &self.stream.params)
             .map_err(|e| Error::invalid(e.to_string()))?;
+        let dimensions = self.rotation.dimensions(image.width(), image.height());
         if self.width == 0 {
-            self.width = image.width();
-            self.height = image.height();
-        } else if (image.width(), image.height()) != (self.width, self.height) {
+            (self.width, self.height) = dimensions;
+        } else if dimensions != (self.width, self.height) {
             return Err(Error::unsupported(
                 "video dimensions changed during playback",
             ));
         }
-        let pixels = image
-            .to_rgba8()
+        let pixels = self
+            .rotation
+            .pack_rgba(image, bytes)
             .map_err(|e| Error::invalid(e.to_string()))?;
         Ok(Picture { pixels, timing })
     }
@@ -391,8 +497,7 @@ mod tests {
     }
 
     /// Two 2x1 frames with different colors and delays.
-    const TWO_FRAME_GIF_B64: &str =
-        "R0lGODlhAgABAIEAAP8AAAAAAAAAAAAAACH/\
+    const TWO_FRAME_GIF_B64: &str = "R0lGODlhAgABAIEAAP8AAAAAAAAAAAAAACH/\
          C05FVFNDQVBFMi4wAwEAAAAh+QQAAwAAACwAAAAAAgABAAAIBQABAAgIACH5BAEHAAEALAAAAAACAAEAgQAA/\
          wAAAAAAAAAAAAgFAAEACAgAOw==";
 
@@ -465,6 +570,143 @@ mod tests {
             assert_eq!(frame.delay, Duration::from_millis(40));
             assert_eq!(frame.pixels.len(), 32 * 32 * 4);
         }
+    }
+
+    #[test]
+    fn rotation_packs_padded_non_square_rgba_without_changing_byte_count() {
+        let one = 1 << 16;
+        let w = 1 << 30;
+        for (matrix, dimensions, order) in [
+            ([one, 0, 0, 0, one, 0, 0, 0, w], (3, 2), [0, 1, 2, 3, 4, 5]),
+            ([0, one, 0, -one, 0, 0, 9, 8, w], (2, 3), [3, 0, 4, 1, 5, 2]),
+            (
+                [-one, 0, 0, 0, -one, 0, 0, 0, w],
+                (3, 2),
+                [5, 4, 3, 2, 1, 0],
+            ),
+            ([0, -one, 0, one, 0, 0, 0, 0, w], (2, 3), [2, 5, 1, 4, 0, 3]),
+            ([0, one, 0, -one, 0, 1, 0, 0, w], (3, 2), [0, 1, 2, 3, 4, 5]),
+            ([0, one, 0, -one, 0, 0, 0, 0, 0], (3, 2), [0, 1, 2, 3, 4, 5]),
+            (
+                [0, one * 2, 0, -one, 0, 0, 0, 0, w],
+                (3, 2),
+                [0, 1, 2, 3, 4, 5],
+            ),
+        ] {
+            let pixels = [
+                [0, 10, 20, 30],
+                [1, 11, 21, 31],
+                [2, 12, 22, 32],
+                [3, 13, 23, 33],
+                [4, 14, 24, 34],
+                [5, 15, 25, 35],
+            ];
+            let mut data = pixels[..3].as_flattened().to_vec();
+            data.extend_from_slice(&[255; 4]);
+            data.extend_from_slice(pixels[3..].as_flattened());
+            let frame = VideoFrame {
+                pts: None,
+                planes: vec![oxideav_core::VideoPlane { stride: 16, data }],
+            };
+            let mut params =
+                oxideav_core::CodecParameters::video(oxideav_core::CodecId::new("rawvideo"));
+            params.width = Some(3);
+            params.height = Some(2);
+            params.pixel_format = Some(PixelFormat::Rgba);
+            let image = Image::from_video_frame(frame, &params).unwrap();
+            let rotation = Rotation::from_matrix(matrix);
+            assert_eq!(rotation.dimensions(3, 2), dimensions);
+            let result = rotation.pack_rgba(image, 24).unwrap();
+            assert_eq!(result.len(), 24);
+            assert_eq!(result.as_chunks::<4>().0, order.map(|index| pixels[index]));
+        }
+    }
+
+    #[test]
+    fn mp4_display_rotations_preserve_frame_timing_and_budget() {
+        let bytes = include_bytes!("../tests/fixtures/display-matrix.mp4");
+        let source = crate::decode_image(bytes).unwrap();
+        let (width, height) = (source.width as usize, source.height as usize);
+        assert_eq!((width, height), (32, 16));
+        assert_eq!(source.frames.len(), 2);
+        assert_ne!(source.frames[0].pixels, source.frames[1].pixels);
+        let frame_bytes = width * height * 4;
+        let matrix_offset = bytes.windows(4).rposition(|word| word == b"tkhd").unwrap() + 44;
+        let one = 1i32 << 16;
+        let w = 1i32 << 30;
+        for (matrix, dimensions, source_pixel) in [
+            ([0, one, 0, -one, 0, 0, 16 * one, 0, w], (height, width), 1),
+            ([-one, 0, 0, 0, -one, 0, 0, 0, w], (width, height), 2),
+            ([0, -one, 0, one, 0, 0, 0, 0, w], (height, width), 3),
+            ([0, one, 1, -one, 0, 0, 0, 0, w], (width, height), 0),
+            ([-one, 0, 0, 0, one, 0, 0, 0, w], (width, height), 0),
+        ] {
+            let mut tagged = bytes.to_vec();
+            tagged[matrix_offset..matrix_offset + 36]
+                .copy_from_slice(matrix.map(i32::to_be_bytes).as_flattened());
+            assert!(crate::decode_image_bounded(&tagged, frame_bytes * 2 - 1).is_none());
+            let image = crate::decode_image_bounded(&tagged, frame_bytes * 2).unwrap();
+            assert_eq!((image.width as usize, image.height as usize), dimensions);
+            assert_eq!(image.frames.len(), source.frames.len());
+            for (frame, original) in image.frames.iter().zip(source.frames.iter()) {
+                assert_eq!(frame.delay, original.delay);
+                for (index, pixel) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let (x, y) = (index % dimensions.0, index / dimensions.0);
+                    let (sx, sy) = match source_pixel {
+                        1 => (y, height - 1 - x),
+                        2 => (width - 1 - x, height - 1 - y),
+                        3 => (width - 1 - y, x),
+                        _ => (x, y),
+                    };
+                    assert_eq!(*pixel, original.pixels.as_chunks::<4>().0[sy * width + sx]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mov_display_rotation_reaches_wallpaper_and_looping_reader() {
+        let bytes = include_bytes!("../tests/fixtures/display-matrix.mov");
+        let format = CONTEXT
+            .containers
+            .probe_input(&mut Cursor::new(bytes), None)
+            .unwrap();
+        assert_eq!(format, "mov");
+        let source =
+            crate::decode_image(include_bytes!("../tests/fixtures/display-matrix.mp4")).unwrap();
+        let image = crate::decode_image(bytes).unwrap();
+        assert_eq!((image.width, image.height), (16, 32));
+        assert_eq!(image.frames.len(), 2);
+        let mut reader = FrameReader::open(bytes.to_vec()).unwrap();
+        assert_eq!(reader.stream.index, 1);
+        assert_eq!((reader.width, reader.height), (16, 32));
+        assert!(crate::decode_image_bounded(bytes, 4095).is_none());
+        assert_eq!(
+            crate::decode_image_bounded(bytes, 4096)
+                .unwrap()
+                .frames
+                .len(),
+            2
+        );
+        for i in [0, 1, 0] {
+            let (pixels, delay) = reader.next_frame_looping().unwrap();
+            assert_eq!(pixels, image.frames[i].pixels);
+            assert_eq!(delay, image.frames[i].delay);
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (index % 16, index / 16);
+                assert_eq!(
+                    *pixel,
+                    source.frames[i].pixels.as_chunks::<4>().0[32 * x + 31 - y]
+                );
+            }
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/display-matrix.mov");
+        let mut playback = crate::background::BackgroundPlayback::open(&path).unwrap();
+        let frame = playback.first_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (16, 32));
+        assert_eq!(frame.pixels, image.frames[0].pixels);
     }
 
     #[test]

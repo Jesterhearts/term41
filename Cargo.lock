@@ -1752,6 +1752,8 @@ dependencies = [
  "oxideav-core",
  "oxideav-image",
  "oxideav-meta",
+ "oxideav-mov",
+ "oxideav-mp4",
  "palette",
  "parking_lot 0.13.0",
  "png",
