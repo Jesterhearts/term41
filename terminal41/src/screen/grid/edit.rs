@@ -96,6 +96,9 @@ pub(crate) fn erase_in_display(
 
     match mode {
         0 => {
+            if active == first_visible && col == 0 {
+                grid.clear_predecessor_wrap(first_visible);
+            }
             let cols = grid.rows[active].cells.len();
             clear_row_range(grid, active, col..cols);
             grid.rows[active].wrapped = false;
@@ -118,6 +121,7 @@ pub(crate) fn erase_in_display(
             clear_anchored_cells(images, active, active + 1, 0, col + 1);
         }
         2 => {
+            grid.clear_predecessor_wrap(first_visible);
             for r in first_visible..visible_end {
                 clear_row(grid, r);
                 reset_row_after_full_clear(&mut grid.rows[r]);

@@ -47,13 +47,7 @@ pub(crate) fn scroll_up_in_region(
     sized::erase_split_at(grid, abs_top);
     sized::erase_split_at(grid, abs_top + n);
     sized::erase_split_at(grid, abs_bottom + 1);
-    if let Some(prev) = abs_top.checked_sub(1)
-        && grid.rows[prev].wrapped
-    {
-        grid.track_selection_row(prev);
-        grid.rows[prev].wrapped = false;
-        grid.rows[prev].wrap_end = None;
-    }
+    grid.clear_predecessor_wrap(abs_top);
     for _ in 0..n {
         grid.rows.remove(abs_top);
         grid.rows.insert(
@@ -132,6 +126,7 @@ pub(crate) fn scroll_down_in_region(
     sized::erase_split_at(grid, abs_top);
     sized::erase_split_at(grid, abs_bottom + 1 - n);
     sized::erase_split_at(grid, abs_bottom + 1);
+    grid.clear_predecessor_wrap(abs_top);
     for _ in 0..n {
         grid.rows.remove(abs_bottom);
         grid.rows.insert(

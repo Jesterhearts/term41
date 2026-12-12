@@ -130,6 +130,19 @@ impl Grid {
                 });
     }
 
+    fn clear_predecessor_wrap(
+        &mut self,
+        row: usize,
+    ) {
+        if let Some(prev) = row.checked_sub(1)
+            && self.rows[prev].wrapped
+        {
+            self.track_selection_row(prev);
+            self.rows[prev].wrapped = false;
+            self.rows[prev].wrap_end = None;
+        }
+    }
+
     pub(crate) fn track_selection_row(
         &mut self,
         local: usize,

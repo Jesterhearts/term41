@@ -155,6 +155,65 @@ mod integration_tests {
     }
 
     #[test]
+    fn clearing_the_viewport_keeps_scrollback_separate_from_new_text() {
+        for erase in ["\x1b[2J", "\x1b[0J"] {
+            let mut term = TestTerm::new(4, 2, 100, 16, 8);
+            term.process(format!("ABCDE\r\nX\x1b[H{erase}NEW").as_bytes());
+
+            assert_copied_text(&mut term, 1, 2, "ABCD\nNEW");
+            term.resize(8, 2);
+            assert_copied_text(&mut term, 1, 2, "ABCD\nNEW");
+        }
+    }
+
+    #[test]
+    fn inserting_a_line_keeps_it_separate_from_the_wrapped_line_above() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"ABCDE\x1b[2;1H\x1b[LXYZ");
+
+        assert_copied_text(&mut term, 2, 0, "ABCD\nXYZ\nE");
+        term.resize(8, 4);
+        assert_copied_text(&mut term, 2, 0, "ABCD\nXYZ\nE");
+    }
+
+    #[test]
+    fn clearing_part_of_the_viewport_keeps_the_wrap_into_the_edited_row() {
+        let mut term = TestTerm::new(4, 2, 100, 16, 8);
+        term.process(b"ABCDE\r\nX\x1b[1;2H\x1b[JNEW");
+
+        assert_copied_text(&mut term, 1, 3, "ABCDENEW");
+        term.resize(8, 2);
+        assert_copied_text(&mut term, 0, 7, "ABCDENEW");
+    }
+
+    fn assert_copied_text(
+        term: &mut TestTerm,
+        end_row: u64,
+        end_col: u32,
+        expected: &str,
+    ) {
+        let anchor = SelectionPoint { row: 0, col: 0 };
+        term.clipboard = Clipboard::in_memory();
+        term.set_selection(Some(Selection {
+            anchor,
+            head: SelectionPoint {
+                row: end_row,
+                col: end_col,
+            },
+            mode: SelectionMode::Char,
+            rendered: false,
+            origin: anchor,
+        }));
+        term.copy_selection(ClipboardKind::Clipboard);
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some(expected),
+            "width {}",
+            term.viewport.cols
+        );
+    }
+
+    #[test]
     fn copying_a_wrapped_wide_glyph_skips_padding_but_keeps_printed_spaces() {
         for prefix in ["abc", "ab ", "abc "] {
             let text = format!("{prefix}\u{754c}x");
