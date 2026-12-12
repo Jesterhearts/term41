@@ -688,16 +688,19 @@ impl CommandBuilder {
         &self,
         candidate: &Path,
     ) -> Option<OsString> {
-        if candidate.extension().is_some() {
-            return candidate
-                .is_file()
-                .then(|| candidate.as_os_str().to_owned());
+        if candidate.is_file() {
+            return Some(candidate.as_os_str().to_owned());
         }
         let extensions = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
         std::env::split_paths(extensions).find_map(|extension| {
-            let extension = extension.to_str()?.strip_prefix('.')?;
-            let path = candidate.with_extension(extension);
-            path.is_file().then(|| path.into_os_string())
+            let extension = extension.as_os_str();
+            let suffix = extension.as_encoded_bytes().strip_prefix(b".")?;
+            if suffix.is_empty() || suffix.iter().any(|b| matches!(b, b'/' | b'\\')) {
+                return None;
+            }
+            let mut path = candidate.as_os_str().to_owned();
+            path.push(extension);
+            Path::new(&path).is_file().then_some(path)
         })
     }
 
@@ -705,11 +708,16 @@ impl CommandBuilder {
         &self,
         exe: &OsStr,
     ) -> anyhow::Result<OsString> {
+        let path = Path::new(exe);
+        if path.is_absolute() {
+            return Ok(self
+                .executable_candidate(path)
+                .unwrap_or_else(|| exe.to_owned()));
+        }
         let cwd = match self.launch_directory() {
             Some(dir) => std::path::absolute(dir)?,
             None => std::env::current_dir()?,
         };
-        let path = Path::new(exe);
         if path.components().count() != 1
             || exe
                 .as_encoded_bytes()
@@ -721,9 +729,6 @@ impl CommandBuilder {
                 candidate.is_absolute(),
                 "Ambiguous executable path: {exe:?}"
             );
-            if candidate.is_file() {
-                return Ok(candidate.into_os_string());
-            }
             return Ok(self
                 .executable_candidate(&candidate)
                 .unwrap_or_else(|| candidate.into_os_string()));
@@ -798,11 +803,8 @@ impl CommandBuilder {
             .unwrap_or_else(|_| "%ComSpec%".to_owned())
     }
 
-    fn default_shell_path(&self) -> anyhow::Result<OsString> {
+    pub fn default_shell_path(&self) -> anyhow::Result<OsString> {
         if let Some(shell) = self.get_env("ComSpec").filter(|shell| !shell.is_empty()) {
-            if Path::new(shell).is_absolute() {
-                return Ok(shell.to_owned());
-            }
             match self.search_path(shell) {
                 Ok(executable) => return Ok(executable),
                 Err(_)
@@ -988,28 +990,78 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn direct_windows_batch_launches_require_explicit_shell() {
+    fn windows_test_directory() -> WindowsTestDirectory {
         use std::fs;
         use std::time::SystemTime;
         use std::time::UNIX_EPOCH;
 
-        struct TempDir(std::path::PathBuf);
-
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "portable-pty-batch-{}-{}",
+            "portable-pty-{}-{}",
             std::process::id(),
             stamp.as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
-        let dir = TempDir(dir);
+        WindowsTestDirectory(dir)
+    }
+
+    #[cfg(windows)]
+    struct WindowsTestDirectory(std::path::PathBuf);
+
+    #[cfg(windows)]
+    impl Drop for WindowsTestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lookup_checks_exact_names_before_appending_pathext() {
+        let dir = windows_test_directory();
+        let dotted = dir.0.join("tool.v2");
+        let executable = dir.0.join("tool.v2.exe");
+        let alternate = dir.0.join("tool.v2.com");
+        let replaced = dir.0.join("tool.exe");
+        let extensionless = dir.0.join("other-tool");
+        for file in [&executable, &alternate, &replaced, &extensionless] {
+            std::fs::File::create(file).unwrap();
+        }
+        let mut builder = CommandBuilder::new("tool.v2");
+        builder.env_clear();
+        builder.cwd(&dir.0);
+        builder.env("PATH", &dir.0);
+        builder.env("PATHEXT", ".exe;.com");
+        for name in [
+            OsStr::new("tool.v2"),
+            OsStr::new(r".\tool.v2"),
+            dotted.as_os_str(),
+        ] {
+            let resolved = builder.search_path(name).unwrap();
+            assert_eq!(Path::new(&resolved), executable);
+        }
+        assert_eq!(
+            builder.search_path(OsStr::new("other-tool")).unwrap(),
+            extensionless.as_os_str()
+        );
+        builder.env("PATHEXT", ".com;.exe");
+        assert_eq!(
+            builder.search_path(OsStr::new("tool.v2")).unwrap(),
+            alternate.as_os_str()
+        );
+        std::fs::File::create(&dotted).unwrap();
+        assert_eq!(
+            builder.search_path(OsStr::new("tool.v2")).unwrap(),
+            dotted.as_os_str()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_windows_batch_launches_require_explicit_shell() {
+        use std::fs;
+
+        let dir = windows_test_directory();
         let bat = dir.0.join("sample.BaT");
         let cmd = dir.0.join("sample.CmD");
         fs::write(&bat, "@echo off\r\n").unwrap();

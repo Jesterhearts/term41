@@ -875,20 +875,8 @@ fn shell_command(
         builder.cwd(dir);
     }
     let hooks = if use_hooks {
-        #[cfg(unix)]
-        let detection = {
-            let shell = builder.default_shell_path().map_err(io::Error::other)?;
-            hooks41::detect_shell_path(Some(&shell))
-        };
-        #[cfg(windows)]
-        let detection = match environment {
-            Some(_) => hooks41::detect_shell_path(
-                builder
-                    .get_env("SHELL")
-                    .or_else(|| builder.get_env("ComSpec")),
-            ),
-            None => hooks41::detect_current_shell(),
-        };
+        let shell = builder.default_shell_path().map_err(io::Error::other)?;
+        let detection = hooks41::detect_shell_path(Some(&shell));
         let hook_environment = hooks41::HookEnvironment {
             zdotdir: builder.get_env("ZDOTDIR"),
             bash_env: builder.get_env("ENV"),
@@ -2197,6 +2185,67 @@ mod tests {
 
         assert!(builder.is_default_prog());
         assert!(hooks.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_default_ignores_shell_when_selecting_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pwsh = dir.path().join("pwsh.exe");
+        std::fs::File::create(&pwsh).unwrap();
+        let mut environment = vec![
+            ("SHELL".into(), pwsh.into_os_string()),
+            ("PATH".into(), dir.path().into()),
+        ];
+        let (plain, _) = shell_command(None, false, Some(&environment), Some(dir.path())).unwrap();
+        let system_cmd = plain.default_shell_path().unwrap();
+        assert_eq!(
+            std::path::Path::new(&system_cmd).file_name(),
+            Some(OsStr::new("cmd.exe"))
+        );
+
+        for comspec in [None, Some("cmd"), Some("cmd.exe")] {
+            environment.truncate(2);
+            environment.extend(comspec.map(|value| ("ComSpec".into(), value.into())));
+            let (builder, hooks) =
+                shell_command(None, true, Some(&environment), Some(dir.path())).unwrap();
+            assert!(builder.is_default_prog());
+            assert!(hooks.is_none());
+            assert_eq!(builder.default_shell_path().unwrap(), system_cmd);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_hooks_use_resolved_comspec() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let pwsh = tools.join("pwsh.exe");
+        std::fs::File::create(&pwsh).unwrap();
+        let absolute = tools.join("pwsh");
+
+        for comspec in [
+            OsStr::new("pwsh"),
+            OsStr::new(r".\tools\pwsh"),
+            absolute.as_os_str(),
+        ] {
+            let environment = [
+                ("SHELL".into(), "cmd.exe".into()),
+                ("CoMsPeC".into(), comspec.into()),
+                ("PATH".into(), "tools".into()),
+                ("PATHEXT".into(), ".exe".into()),
+            ];
+            let (plain, _) =
+                shell_command(None, false, Some(&environment), Some(dir.path())).unwrap();
+            let (hooked, hooks) =
+                shell_command(None, true, Some(&environment), Some(dir.path())).unwrap();
+            let resolved = plain.default_shell_path().unwrap();
+            assert_eq!(std::path::Path::new(&resolved), pwsh);
+            assert_eq!(hooks.unwrap().command().program, resolved);
+            assert_eq!(hooked.get_argv().first(), Some(&resolved));
+            assert!(hooked.get_env("TERM41_POWERSHELL_HOOK").is_some());
+        }
     }
 
     #[cfg(unix)]
