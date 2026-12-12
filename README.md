@@ -663,9 +663,13 @@ Notes:
   Linux. User-supplied `binary_dirs` are merged into that list by default; set
   `merge_extra_dirs = false` to make `binary_dirs` replace the default list. Set
   `deep_history_integration = true` to let `shellhist41` attempt read-only discovery of the active
-  shell history and merge those entries into editor history navigation and completion. It currently
-  supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and Atuin-backed history when Atuin is
-  active. Bash, Zsh, and PowerShell hooks report their current history file and whether native
+  shell history and merge those entries into editor history navigation and completion. For Up/Down
+  recall, term41 reserves up to half of `max_history` (rounded down) for the most recent eligible
+  commands found only in shell history. In-session commands still come first, followed by persistent
+  history for the current directory, persistent global fallback, and then shell-only commands.
+  Duplicate commands appear once, and either source can fill slots the other leaves unused.
+  Shell history discovery supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and active Atuin
+  sessions. Bash, Zsh, and PowerShell hooks report their current history file and whether native
   history is disabled. Discovered commands are offered only where a shell command can start, so they
   do not pollute normal argument completion. For history completions, Tab accepts the next
   whitespace-delimited token or path element, while Right accepts the full visible history item.

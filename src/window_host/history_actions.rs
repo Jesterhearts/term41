@@ -124,7 +124,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
                 rows: 24,
                 scrollback_lines: 100,
                 cwd: Some(cwd.clone()),
-                command: Some(vec!["/bin/cat".into()]),
+                command: Some(pty_pipe41::LaunchCommand::Argv(vec!["/bin/cat".into()])),
                 environment: Some(
                     vec![
                         ("SHELL".into(), "/bin/bash".into()),
@@ -216,13 +216,7 @@ fn reported_history_path_takes_priority_over_launch_defaults() {
     };
     host.handle_tab_message(tab, reply);
     let offers = command_editor_history_entries(&mut host, id, &config, None);
-    assert_eq!(
-        offers
-            .iter()
-            .map(|entry| entry.command.as_str())
-            .collect::<Vec<_>>(),
-        ["echo effective"]
-    );
+    assert_eq!(offers, [HistoryEntry::shell("echo effective")]);
 }
 
 #[cfg(all(test, unix))]
@@ -510,7 +504,7 @@ fn shell_history_entries(
                 .map(|entries| {
                     entries
                         .into_iter()
-                        .map(|entry| HistoryEntry::external(entry.command))
+                        .map(|entry| HistoryEntry::shell(entry.command))
                         .collect()
                 })
                 .inspect_err(|error| debug!("command editor deep history unavailable: {error}"))

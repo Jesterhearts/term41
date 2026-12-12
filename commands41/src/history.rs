@@ -4,6 +4,7 @@ use crate::undo::UndoHistory;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistorySource {
     External,
+    Shell,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,13 @@ impl HistoryEntry {
         Self {
             command: command.into(),
             source: HistorySource::External,
+        }
+    }
+
+    pub fn shell(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            source: HistorySource::Shell,
         }
     }
 }
@@ -44,7 +52,13 @@ pub(super) enum HistoryNavigation {
 #[derive(Debug, Clone)]
 struct CachedHistory {
     external: Vec<HistoryEntry>,
-    entries: std::sync::Arc<[String]>,
+    entries: std::sync::Arc<[Candidate]>,
+}
+
+#[derive(Debug)]
+struct Candidate {
+    command: String,
+    shell_only: bool,
 }
 
 pub(super) fn clear(history: &mut EditorHistory) {
@@ -62,30 +76,22 @@ pub(super) fn previous(
     limit: usize,
     allow_multiline: bool,
 ) -> Option<HistoryNavigation> {
-    let commands = commands(history, external);
-    let commands = &commands[commands.len().saturating_sub(limit)..];
-    if is_navigating(history) {
-        return match commands
+    let candidates = commands(history, external);
+    let commands = recall_commands(&candidates, limit, allow_multiline);
+    let index = if is_navigating(history) {
+        match commands
             .iter()
-            .position(|command| command == current_buffer)
+            .position(|command| *command == current_buffer)
         {
-            Some(pos) => pos
-                .checked_sub(1)
-                .and_then(|end| {
-                    commands[..=end]
-                        .iter()
-                        .rfind(|command| allow_multiline || !command.contains(['\n', '\t']))
-                })
-                .cloned()
-                .map(HistoryNavigation::Command),
-            None => history.draft.take().map(HistoryNavigation::Draft),
-        };
-    }
+            Some(pos) => pos + 1,
+            None => return history.draft.take().map(HistoryNavigation::Draft),
+        }
+    } else {
+        0
+    };
     commands
-        .iter()
-        .rfind(|command| allow_multiline || !command.contains(['\n', '\t']))
-        .cloned()
-        .map(HistoryNavigation::Command)
+        .get(index)
+        .map(|command| HistoryNavigation::Command((*command).to_owned()))
 }
 
 pub(super) fn next(
@@ -96,19 +102,33 @@ pub(super) fn next(
     allow_multiline: bool,
 ) -> Option<HistoryNavigation> {
     history.draft.as_ref()?;
-    let commands = commands(history, external);
-    let commands = &commands[commands.len().saturating_sub(limit)..];
+    let candidates = commands(history, external);
+    let commands = recall_commands(&candidates, limit, allow_multiline);
     commands
         .iter()
-        .position(|command| command == current_buffer)
-        .and_then(|pos| {
-            commands[pos + 1..]
-                .iter()
-                .find(|command| allow_multiline || !command.contains(['\n', '\t']))
-        })
-        .cloned()
-        .map(HistoryNavigation::Command)
+        .position(|command| *command == current_buffer)
+        .and_then(|pos| pos.checked_sub(1))
+        .map(|pos| HistoryNavigation::Command(commands[pos].to_owned()))
         .or_else(|| history.draft.take().map(HistoryNavigation::Draft))
+}
+
+fn recall_commands(
+    candidates: &[Candidate],
+    limit: usize,
+    allow_multiline: bool,
+) -> Vec<&str> {
+    let eligible = candidates
+        .iter()
+        .filter(|entry| allow_multiline || !entry.command.contains(['\n', '\t']));
+    let shell = eligible.clone().filter(|entry| entry.shell_only);
+    let shell_reservation = shell.clone().take(limit / 2).count();
+    eligible
+        .filter(|entry| !entry.shell_only)
+        .take(limit - shell_reservation)
+        .chain(shell)
+        .take(limit)
+        .map(|entry| entry.command.as_str())
+        .collect()
 }
 
 pub(super) fn push(
@@ -133,7 +153,10 @@ pub(super) fn command_candidates(
     history: &EditorHistory,
     external: &[HistoryEntry],
 ) -> Vec<String> {
-    commands(history, external).iter().rev().cloned().collect()
+    commands(history, external)
+        .iter()
+        .map(|entry| entry.command.clone())
+        .collect()
 }
 
 pub(super) fn command_word_candidates(
@@ -145,8 +168,7 @@ pub(super) fn command_word_candidates(
     let mut seen = std::collections::HashSet::new();
     entries
         .iter()
-        .rev()
-        .filter_map(|command| crate::shell_words::first_shell_word(command, escape_character))
+        .filter_map(|entry| crate::shell_words::first_shell_word(&entry.command, escape_character))
         .filter(|word| seen.insert(*word))
         .map(str::to_owned)
         .collect()
@@ -155,7 +177,7 @@ pub(super) fn command_word_candidates(
 fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
-) -> std::sync::Arc<[String]> {
+) -> std::sync::Arc<[Candidate]> {
     ensure_candidates(history, external);
     history
         .candidates
@@ -178,15 +200,23 @@ fn ensure_candidates(
         return;
     }
     let mut seen = std::collections::HashSet::new();
-    let mut entries: Vec<_> = history
+    let entries: Vec<_> = history
         .local
         .iter()
         .rev()
-        .chain(external.iter().rev().map(|entry| &entry.command))
-        .filter(|command| !command.trim().is_empty() && seen.insert(command.as_str()))
-        .cloned()
+        .map(|command| (command, false))
+        .chain(
+            external
+                .iter()
+                .rev()
+                .map(|entry| (&entry.command, entry.source == HistorySource::Shell)),
+        )
+        .filter(|(command, _)| !command.trim().is_empty() && seen.insert(command.as_str()))
+        .map(|(command, shell_only)| Candidate {
+            command: command.clone(),
+            shell_only,
+        })
         .collect();
-    entries.reverse();
     *cache = Some(CachedHistory {
         external: external.to_vec(),
         entries: entries.into(),
@@ -231,6 +261,78 @@ mod tests {
             navigate(&mut editor, input, &external);
             assert_eq!(editor.buffer, expected);
         }
+    }
+
+    #[test]
+    fn full_persistent_history_leaves_room_to_recall_unique_shell_commands() {
+        let settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::shell("old shell"),
+                HistoryEntry::shell("recent shell"),
+                HistoryEntry::shell("shell-only"),
+                HistoryEntry::shell("unsafe\ncommand"),
+                HistoryEntry::shell("shared"),
+                HistoryEntry::external("global fallback"),
+                HistoryEntry::external("older directory entry"),
+                HistoryEntry::external("newer directory entry"),
+                HistoryEntry::external("shared"),
+            ]
+            .into(),
+            max_history: 4,
+            allow_multiline_history: false,
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("draft".into()), &settings);
+        for (input, expected) in [
+            (EditorInput::HistoryPrevious, "shared"),
+            (EditorInput::HistoryPrevious, "newer directory entry"),
+            (EditorInput::HistoryPrevious, "shell-only"),
+            (EditorInput::HistoryPrevious, "recent shell"),
+            (EditorInput::HistoryPrevious, "recent shell"),
+            (EditorInput::HistoryNext, "shell-only"),
+            (EditorInput::HistoryNext, "newer directory entry"),
+            (EditorInput::HistoryNext, "shared"),
+            (EditorInput::HistoryNext, "draft"),
+        ] {
+            apply_input(&mut editor, input, &settings);
+            assert_eq!(editor.buffer, expected);
+        }
+    }
+
+    #[test]
+    fn recall_backfills_unused_reservations_and_prefers_local_at_limit_one() {
+        let external = [
+            HistoryEntry::shell("shell-only"),
+            HistoryEntry::external("older directory entry"),
+            HistoryEntry::external("newer directory entry"),
+        ];
+        let mut history = EditorHistory::default();
+        push(&mut history, "local", 4);
+        let candidates = commands(&history, &external);
+        assert_eq!(recall_commands(&candidates, 1, true), ["local"]);
+        assert_eq!(
+            recall_commands(&candidates, 4, true),
+            [
+                "local",
+                "newer directory entry",
+                "older directory entry",
+                "shell-only"
+            ]
+        );
+
+        let candidates = commands(
+            &EditorHistory::default(),
+            &[
+                HistoryEntry::shell("older shell"),
+                HistoryEntry::shell("newer shell"),
+            ],
+        );
+        assert_eq!(recall_commands(&candidates, 1, true), ["newer shell"]);
+        assert_eq!(
+            recall_commands(&candidates, 2, true),
+            ["newer shell", "older shell"]
+        );
     }
 
     #[test]
