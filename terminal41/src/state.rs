@@ -351,11 +351,22 @@ impl Terminal {
     }
 
     pub fn last_executed_shell_prompt(&self) -> Option<u64> {
-        self.shell_prompt_trust.executed_prompt
+        self.shell_prompt_trust
+            .executed_prompt
+            .map(|(prompt, _)| prompt)
+    }
+
+    pub fn shell_prompt_allows_history(
+        &self,
+        prompt: u64,
+    ) -> bool {
+        self.shell_prompt_trust.executed_prompt == Some((prompt, true))
     }
 
     pub fn shell_prompt_awaiting_execution(&self) -> Option<u64> {
-        self.shell_prompt_trust.execution_prompt
+        self.shell_prompt_trust
+            .execution_prompt
+            .map(|(prompt, _)| prompt)
     }
 
     /// The local file URI reported at an authenticated shell prompt.

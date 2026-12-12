@@ -75,6 +75,9 @@ pub(super) fn confirm_shell_submission(
     let terminal = target.terminal.lock();
     if terminal.last_executed_shell_prompt() == Some(submitted.prompt) {
         let submitted = target.shell_editing.submission.take().unwrap();
+        if !terminal.shell_prompt_allows_history(submitted.prompt) {
+            return None;
+        }
         target
             .command_editor
             .record_submission(&submitted.command, submitted.max_history);

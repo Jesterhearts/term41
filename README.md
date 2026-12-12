@@ -669,6 +669,12 @@ Notes:
   history entry after handing off a line. Running commands and alternate-screen applications receive
   normal terminal input.
 
+  When Bash has a nonempty `HISTIGNORE`, term41 skips all new editor history entries, both in
+  memory and on disk, even if Bash saves some of those commands. Term41 also skips recording when
+  Bash cannot report this setting at execution time (for example, with `promptvars` disabled).
+  This does not change Bash's own history or optional read-only history discovery, and does not
+  remove previously recorded entries.
+
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands
   discovered from the window's launch `PATH` plus `[command_editor]` `binary_dirs`, JSON command

@@ -3630,7 +3630,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bash_continuations_do_not_enter_editor_history() {
+    fn bash_editor_history_excludes_continuations_and_filtered_submissions() {
         use super::super::tests::headless_host;
         use super::super::tests::test_pty;
 
@@ -3659,7 +3659,7 @@ mod tests {
             &rc_path,
             format!(
                 "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED ATUIN_SESSION \
-                 ATUIN_HISTORY_ID\nPS0= PS1='primary> ' PS2='secondary> '\nHISTFILE={} \
+                 ATUIN_HISTORY_ID HISTIGNORE\nPS0= PS1='primary> ' PS2='secondary> '\nHISTFILE={} \
                  HISTSIZE=100 HISTFILESIZE=100 HISTCONTROL=ignorespace\nset -o history\n. {}\n",
                 quote(root.path()),
                 quote(&root.path().join("bash.history")),
@@ -3759,6 +3759,29 @@ mod tests {
         pump(&mut host, ready.as_bytes());
         press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
         assert!(host.input.endpoints[&id].command_editor.is_empty());
+
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(b"HISTIGNORE='echo private*'\r")
+            .unwrap();
+        pump(&mut host, ready.as_bytes());
+        for command in [
+            "echo private sample",
+            "echo ordinary sample",
+            "unset HISTIGNORE",
+        ] {
+            handle_ime_commit(&mut host, command);
+            enter(&mut host);
+            pump(&mut host, ready.as_bytes());
+            press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
+            assert!(
+                host.input.endpoints[&id].command_editor.is_empty(),
+                "{command:?} was recalled"
+            );
+        }
 
         std::fs::create_dir(root.path().join("changed")).unwrap();
         let accepted = "cd changed";

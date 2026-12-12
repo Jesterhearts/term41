@@ -59,8 +59,8 @@ pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
-    pub(crate) executed_prompt: Option<u64>,
-    pub(crate) execution_prompt: Option<u64>,
+    pub(crate) executed_prompt: Option<(u64, bool)>,
+    pub(crate) execution_prompt: Option<(u64, bool)>,
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
     redrawing_prompt: bool,
@@ -145,8 +145,9 @@ impl ShellPromptTrust {
                     if phase == ShellIntegrationPhase::Prompt && !self.redrawing_prompt {
                         self.prompt_id = self.prompt_id.wrapping_add(1);
                     }
+                    let bash = matches!(self.prompt_serial, Some((PromptShell::Bash, _)));
+                    self.execution_prompt = Some((self.prompt_id, bash));
                     self.redrawing_prompt = false;
-                    self.execution_prompt = Some(self.prompt_id);
                     if let Some(directory) = self.pending_directory.take() {
                         self.directory = Some(directory);
                     }
@@ -184,9 +185,15 @@ impl ShellPromptTrust {
             Some(ShellIntegrationAction::OutputStart) => {
                 let execution_prompt = self.execution_prompt;
                 self.reset_prompt();
-                if protocol == b"133" && self.matches_token(args) {
-                    if let Some(prompt) = execution_prompt {
-                        self.executed_prompt = Some(prompt);
+                let (token, history) = split_osc(args);
+                if protocol == b"133" && self.matches_token(token) {
+                    if let Some((prompt, bash)) = execution_prompt {
+                        let record_history = if bash {
+                            history == b"bash-history"
+                        } else {
+                            history.is_empty()
+                        };
+                        self.executed_prompt = Some((prompt, record_history));
                     }
                 } else {
                     self.execution_prompt = execution_prompt;
@@ -262,6 +269,36 @@ fn execution_requires_an_authenticated_marker_for_the_submitted_prompt() {
     term.process(b"\x1b]133;D;130\x07\x1b]133;C;term41=local\x07");
     assert_eq!(term.last_executed_shell_prompt(), Some(first));
     assert_eq!(term.shell_prompt_awaiting_execution(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn bash_history_requires_permission_from_the_matching_execution_marker() {
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    let mut previous = None;
+    for (serial, execution, recorded) in [
+        (1, "C;term41=local;bash-history", true),
+        (2, "C;term41=local;bash-history-filtered", false),
+        (3, "C;term41=local", false),
+        (4, "C;term41=local;unknown", false),
+        (5, "C;term41=wrong;bash-history", false),
+    ] {
+        term.process(
+            format!("\x1b]133;A;term41=local;bash={serial}\x07$ \x1b]133;B;term41=local\x07")
+                .as_bytes(),
+        );
+        let prompt = term.shell_prompt_id().unwrap();
+        assert!(!term.shell_prompt_allows_history(prompt));
+        term.process(format!("\x1b]133;{execution}\x07\x1b]133;D;0\x07").as_bytes());
+        assert_eq!(term.shell_prompt_allows_history(prompt), recorded);
+        if serial == 5 {
+            assert_eq!(term.last_executed_shell_prompt(), previous);
+        } else {
+            assert_eq!(term.last_executed_shell_prompt(), Some(prompt));
+            previous = Some(prompt);
+        }
+    }
 }
 
 fn parse_prompt_serial(args: &[u8]) -> Option<(PromptShell, u64)> {

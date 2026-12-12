@@ -169,7 +169,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       return
     fi
     __term41_command_running=1
-    __term41_emit_osc133 'C;term41='
+    __term41_emit_osc133 'C;term41=;bash-history-unknown'
   }
 
   __term41_after_user_debug() {
@@ -198,7 +198,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     PS0=${PS0#"$__term41_ps0_prefix"}
     __term41_ps0_prefix=
     if __term41_bash_supports_ps0 && shopt -q promptvars; then
-      __term41_ps0_prefix='\033]133;C;term41=\007'
+      __term41_ps0_prefix='\033]133;C;term41=;bash-history${HISTIGNORE:+-filtered}\007'
       # shellcheck disable=SC2016
       __term41_ps0_prefix='${__term41_command_running:0:$((__term41_command_running=1,0))}'"$__term41_ps0_prefix"
       PS0="$__term41_ps0_prefix$PS0"
@@ -1777,6 +1777,7 @@ exit 0
             unset __TERM41_SHELL_INTEGRATION_INSTALLED
             PS0=
             PS1='test prompt> '
+            unset HISTIGNORE
             PWD='/term41 test'
             {BASH_HOOK}
             __term41_prompt_command
@@ -1811,9 +1812,35 @@ exit 0
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             osc133_markers(&stdout),
-            ["A;bash=1", "B", "C;term41=", "D;0"]
+            ["A;bash=1", "B", "C;term41=;bash-history", "D;0"]
         );
         assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
+    fn bash_reports_histignore_at_execution_without_exposing_patterns() {
+        let output = run_interactive_bash(
+            "PS0=; unset HISTIGNORE; shopt -s promptvars",
+            "HISTIGNORE='echo sample*'\necho sample\nunset HISTIGNORE\necho ordinary\nexit 0\n",
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let markers: Vec<_> = osc133_markers(&stderr)
+            .into_iter()
+            .filter(|marker| marker.starts_with("C;"))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                "C;term41=;bash-history",
+                "C;term41=;bash-history-filtered",
+                "C;term41=;bash-history-filtered",
+                "C;term41=;bash-history",
+                "C;term41=;bash-history",
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -1862,7 +1889,9 @@ exit 0
         assert!(stdout.contains("user DEBUG handler\n"));
         assert!(!stdout.contains("${__term41_command_running:"));
         assert!(!stderr.contains("${__term41_command_running:"));
-        let completed: Vec<_> = osc133_markers(&stdout)
+        let markers = osc133_markers(&stdout);
+        assert!(markers.contains(&"C;term41=;bash-history-unknown"));
+        let completed: Vec<_> = markers
             .into_iter()
             .filter(|marker| marker.starts_with("D;"))
             .collect();
