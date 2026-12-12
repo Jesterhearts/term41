@@ -163,34 +163,6 @@ fn install_config(
     InstalledConfig { deferred, change }
 }
 
-#[cfg(test)]
-fn reload_from_with_catalogs(
-    current: &Mutex<Option<Config>>,
-    path: &Path,
-    catalogs: &mut CompletionCatalogs,
-    reload_catalog: impl Fn(&Path) -> bool,
-    reload: ConfigReload,
-) -> Result<(), ConfigLoadError> {
-    let mut replacement = load_from(path)?;
-    catalogs.refresh(&mut replacement.config.command_editor, reload_catalog);
-    install_config(current, replacement, reload);
-    Ok(())
-}
-
-#[cfg(test)]
-fn reload_from(
-    current: &Mutex<Option<Config>>,
-    path: &Path,
-) -> Result<(), ConfigLoadError> {
-    reload_from_with_catalogs(
-        current,
-        path,
-        &mut CompletionCatalogs::default(),
-        |_| true,
-        ConfigReload::Confirmed,
-    )
-}
-
 pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for path in paths {
@@ -2605,11 +2577,10 @@ mod tests {
         use winit::keyboard::Key;
         use winit::keyboard::ModifiersState;
 
-        let current = Mutex::new(None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "").unwrap();
-        reload_from(&current, &path).unwrap();
+        let current = Mutex::new(Some(load_startup_config(&path).0));
         let key = Key::Character("w".into());
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let binding = || {
@@ -2627,7 +2598,16 @@ mod tests {
             r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "typo" }]"#,
         )
         .unwrap();
-        reload_from(&current, &path).unwrap();
+        assert_eq!(
+            publish_config(
+                &current,
+                &path,
+                &mut CompletionCatalogs::default(),
+                load_from(&path),
+                ReloadStatus::Confidence(ConfigReload::Confirmed),
+            ),
+            Some(ConfigChange::default())
+        );
         assert_eq!(binding(), None);
     }
 
@@ -2646,8 +2626,7 @@ mod tests {
         }
         std::os::unix::fs::symlink("old", external.join("current")).unwrap();
         std::os::unix::fs::symlink(external.join("current/config.toml"), &path).unwrap();
-        let current = Mutex::new(None);
-        reload_from(&current, &path).unwrap();
+        let current = Mutex::new(Some(load_startup_config(&path).0));
         assert_eq!(current.lock().as_ref().unwrap().font_size, 12.0);
         std::thread::scope(|scope| {
             let (sender, events) = watch_event_channel();
@@ -2719,7 +2698,7 @@ mod tests {
         } else {
             std::os::unix::fs::symlink(&target, &path).unwrap();
         }
-        let current = Mutex::new(Some(Config::default()));
+        let current = Mutex::new(Some(load_startup_config(&path).0));
         std::thread::scope(|scope| {
             let (keep_events_open, events) = watch_event_channel();
             let event_sender = std::sync::Arc::downgrade(&keep_events_open);
@@ -2752,7 +2731,6 @@ mod tests {
                 );
             });
             if replace {
-                reload_from(&current, &path).unwrap();
                 let replacement = base.join("replacement");
                 std::os::unix::fs::symlink(&target, &replacement).unwrap();
                 std::fs::rename(replacement, &path).unwrap();
@@ -2919,7 +2897,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            reload_from(&current, &path).unwrap();
+            *current.lock() = Some(load_startup_config(&path).0);
             assert!(
                 current
                     .lock()
@@ -2981,45 +2959,94 @@ mod tests {
     }
 
     #[test]
-    fn failed_reload_preserves_config_and_a_later_valid_reload_applies() {
+    fn failed_publications_keep_the_last_config_until_a_valid_reload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let catalog_path = dir.path().join("commands.json");
+        std::fs::write(&catalog_path, r#"{"command":"example"}"#).unwrap();
+        let entries = read_catalog(&catalog_path).unwrap();
+        let mut catalogs = CompletionCatalogs::default();
+        catalogs.apply(catalog_path.clone(), Some(entries.clone()));
+        let previous_editor = crate::CommandEditorConfig {
+            completion_files: vec![catalog_path.clone()],
+            command_completions: entries.clone(),
+            max_persistent_history_per_dir: 50,
+            ..Default::default()
+        };
         let current = Mutex::new(Some(Config {
             font_size: 37.0,
             gutter: false,
+            command_editor: previous_editor.clone(),
             ..Config::default()
         }));
+        let mut publish = |replacement| {
+            publish_config(
+                &current,
+                &path,
+                &mut catalogs,
+                replacement,
+                ReloadStatus::Confidence(ConfigReload::Confirmed),
+            )
+        };
+        let assert_unchanged = || {
+            let current = current.lock();
+            let config = current.as_ref().unwrap();
+            assert_eq!(config.font_size, 37.0);
+            assert!(!config.gutter);
+            assert_eq!(config.reload, ConfigReload::Unconfirmed);
+            assert_eq!(config.command_editor, previous_editor);
+        };
+
+        let replacement = load_from(&path);
+        assert!(matches!(
+            &replacement,
+            Err(ConfigLoadError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert_eq!(publish(replacement), None);
+        assert_unchanged();
 
         std::fs::write(&path, "font_size = [").unwrap();
-        assert!(matches!(
-            reload_from(&current, &path),
-            Err(ConfigLoadError::Parse { .. })
-        ));
-        assert_eq!(current.lock().as_ref().unwrap().font_size, 37.0);
-        assert!(!current.lock().as_ref().unwrap().gutter);
+        let replacement = load_from(&path);
+        assert!(matches!(&replacement, Err(ConfigLoadError::Parse { .. })));
+        assert_eq!(publish(replacement), None);
+        assert_unchanged();
 
-        std::fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            reload_from(&current, &path),
-            Err(ConfigLoadError::Read { .. })
-        ));
-        assert_eq!(current.lock().as_ref().unwrap().font_size, 37.0);
-
-        std::fs::File::create_new(&path)
+        std::fs::File::create(&path)
             .unwrap()
             .set_len(MAX_CONFIG_BYTES + 1)
             .unwrap();
+        let replacement = load_from(&path);
         assert!(matches!(
-            reload_from(&current, &path),
+            &replacement,
             Err(ConfigLoadError::Read { source, .. })
                 if source.kind() == std::io::ErrorKind::InvalidData
         ));
-        assert_eq!(current.lock().as_ref().unwrap().font_size, 37.0);
+        assert_eq!(publish(replacement), None);
+        assert_unchanged();
 
-        std::fs::write(&path, "font_size = 19\ngutter = true").unwrap();
-        reload_from(&current, &path).unwrap();
-        assert_eq!(current.lock().as_ref().unwrap().font_size, 19.0);
-        assert!(current.lock().as_ref().unwrap().gutter);
+        let catalog_path = toml::Value::try_from(&catalog_path).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "font_size = 19\ngutter = true\n[command_editor]\nmax_persistent_history_per_dir \
+                 = 10\ncompletion_files = [{catalog_path}]"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            publish(load_from(&path)),
+            Some(ConfigChange {
+                persistent_history_trim: Some(10),
+            })
+        );
+        let current = current.lock();
+        let config = current.as_ref().unwrap();
+        assert_eq!(config.font_size, 19.0);
+        assert!(config.gutter);
+        assert_eq!(config.reload, ConfigReload::Confirmed);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 10);
+        assert_eq!(config.command_editor.command_completions, entries);
     }
 
     #[cfg(unix)]
