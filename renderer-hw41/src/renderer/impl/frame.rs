@@ -274,6 +274,13 @@ pub(super) fn build_render_geometry(
     suspend_terminal_area: bool,
     blink_sampled_at: Instant,
 ) -> (RenderGeometry, Option<ImeAnchor>) {
+    let chrome = overlays.resolve_chrome(
+        snap,
+        snap.synchronized_update_active,
+        controls.tab_menu,
+        gutter_popup,
+        command_editor,
+    );
     if !suspend_terminal_area {
         renderer.terminal_layer.surface_clear_color = surface_clear_color(snap, renderer.bg_alpha);
     }
@@ -282,7 +289,7 @@ pub(super) fn build_render_geometry(
     let elapsed = frame_time.duration_since(renderer.app_started);
     let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
     renderer.cursor_blink_deadline = cursor_deadline;
-    let cursor = cursor_state_from_snapshot(snap, command_editor, cursor_off);
+    let cursor = cursor_state_from_snapshot(snap, chrome.command_editor, cursor_off);
     let text_cursor = match cursor {
         CursorRenderState::Visible { row, col, .. } => {
             Some(renderer41::paint::text_cursor(snap, row, col))
@@ -424,14 +431,17 @@ pub(super) fn build_render_geometry(
         &mut geometry.terminal_overlay_fg,
     );
 
-    let modal_open = overlays.modal_open();
+    let controls = WindowControls {
+        tab_menu: chrome.tab_menu,
+        ..*controls
+    };
     let tab_tooltip = render_tab_bar(
         renderer,
         font_system,
         tabs,
         &snap.palette,
         new_tab_text,
-        controls,
+        &controls,
         layout.tab_bar_h,
         &mut geometry.bg_vertices,
         &mut geometry.bg_indices,
@@ -462,9 +472,7 @@ pub(super) fn build_render_geometry(
         renderer.surface_config.height as f32,
     );
     let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
-    let menu_open = controls.tab_menu.is_some() || gutter_popup.is_some();
-    if !menu_open
-        && !modal_open
+    if chrome.show_tab_tooltip
         && let Some(tooltip) = &tab_tooltip
     {
         render_tab_tooltip(
@@ -479,20 +487,16 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
-        overlays.image_hover_pointer,
-        menu_open,
-        snap.synchronized_update_active,
-        snap.search_active,
-        command_editor,
-    ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
-        visible_images,
-        pointer,
-        layout,
-        &card_style,
-        surface_size,
-        layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
-    ) {
+    if let Some(pointer) = chrome.image_tooltip_pointer
+        && let Some(tooltip) = renderer41::overlay::image_tooltip(
+            visible_images,
+            pointer,
+            layout,
+            &card_style,
+            surface_size,
+            layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
+        )
+    {
         render_overlay(
             renderer,
             font_system,
@@ -533,9 +537,7 @@ pub(super) fn build_render_geometry(
         });
     let ime_anchor = overlays.ime_anchor(dialog_anchor, terminal_anchor);
 
-    if let Some(command_editor) = overlays.command_editor_for_completion(command_editor, menu_open)
-        && !snap.search_active
-    {
+    if let Some(command_editor) = chrome.completion_editor {
         render_command_editor(
             renderer,
             font_system,
@@ -549,9 +551,8 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if !modal_open
-        && layout.gutter_px > 0.0
-        && let Some(popup) = gutter_popup
+    if layout.gutter_px > 0.0
+        && let Some(popup) = chrome.gutter_popup
     {
         render_gutter_popup(
             renderer,

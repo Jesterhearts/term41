@@ -31,7 +31,6 @@ use renderer41::layout::apply_terminal_layout_offsets;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
-use renderer41::layout::visible_command_editor;
 use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::centered_ink_origin_x;
 use renderer41::paint::fitted_ink_origin_y;
@@ -1044,12 +1043,7 @@ impl Renderer {
         blink_sampled_at: Instant,
     ) -> Option<PresentedFrame> {
         let overlays = overlays.resolve();
-        let mut controls = *controls;
-        if overlays.modal_open() {
-            controls.tab_menu = None;
-        }
         let mut layout = frame::frame_layout(self, font_system, tabs, snap);
-        let command_editor = visible_command_editor(command_editor, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         if suspend_terminal_area {
             frame::apply_terminal_snapshot_status_row(self, snap);
@@ -1117,7 +1111,7 @@ impl Renderer {
             terminal_rows.rows(),
             tabs,
             new_tab_text,
-            &controls,
+            controls,
             visible_images,
             gutter_popup,
             &overlays,

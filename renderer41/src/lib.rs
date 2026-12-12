@@ -50,6 +50,7 @@ pub use ui_state::Overlays;
 pub use ui_state::PreeditField;
 pub use ui_state::PreeditState;
 pub use ui_state::RecordingPopup;
+pub use ui_state::ResolvedChrome;
 pub use ui_state::ResolvedOverlays;
 pub use ui_state::Toast;
 

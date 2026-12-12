@@ -4,9 +4,6 @@ use terminal41::TermSnapshot;
 use unicode_width::UnicodeWidthStr;
 
 use super::Label;
-use crate::PreeditField;
-use crate::PreeditState;
-use crate::RecordingPopup;
 use crate::card::CardPaint;
 use crate::card::CardStyle;
 use crate::card::card_item_paint;
@@ -23,21 +20,6 @@ pub enum CompletionPaint {
         background: Srgb<u8>,
         ghost: bool,
     },
-}
-
-pub fn command_editor_for_completion<'a>(
-    editor: Option<&'a CommandLineView>,
-    menu_open: bool,
-    recording_popup: Option<&RecordingPopup>,
-    preedit: Option<&PreeditState>,
-) -> Option<&'a CommandLineView> {
-    editor.filter(|_| {
-        !menu_open
-            && recording_popup.is_none()
-            && !preedit.is_some_and(|state| {
-                state.field == PreeditField::Terminal && !state.text.is_empty()
-            })
-    })
 }
 
 /// Paint operations in order: ghost text, popup card, then each candidate.
@@ -180,6 +162,10 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+    use crate::Overlays;
+    use crate::PreeditField;
+    use crate::PreeditState;
+    use crate::RecordingPopup;
 
     fn completion_fixture() -> (TermSnapshot, FrameLayout, CommandLineView) {
         let mut term = TestTerm::new(4, 4, 0, 16, 8);
@@ -213,7 +199,10 @@ mod tests {
         snap.cursor = Some((2, 1));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         for menu_open in [false, true, false] {
-            let visible = command_editor_for_completion(Some(&editor), menu_open, None, None);
+            let visible = Overlays::default()
+                .resolve()
+                .resolve_chrome(&snap, false, menu_open.then_some(()), None, Some(&editor))
+                .completion_editor;
             let paint = visible
                 .map(|editor| command_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
@@ -254,11 +243,18 @@ mod tests {
                     && label.y < y + h
             })
         };
-        for active in [None, Some(&confirmation), None] {
-            let paint = command_editor_for_completion(Some(&editor), false, active, None)
+        for active in [false, true, false] {
+            let overlays = Overlays {
+                recording_popup: active.then(|| confirmation.clone()),
+                ..Overlays::default()
+            };
+            let paint = overlays
+                .resolve()
+                .resolve_chrome(&snap, false, None::<()>, None, Some(&editor))
+                .completion_editor
                 .map(|editor| command_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
-            if active.is_some() {
+            if active {
                 assert!(paint.is_empty());
             } else {
                 for ghost in [true, false] {
@@ -310,7 +306,14 @@ mod tests {
             (Some(&palette), false),
             (Some(&history), false),
         ] {
-            let paint = command_editor_for_completion(Some(&editor), false, None, preedit)
+            let overlays = Overlays {
+                preedit: preedit.cloned(),
+                ..Overlays::default()
+            };
+            let paint = overlays
+                .resolve()
+                .resolve_chrome(&snap, false, None::<()>, None, Some(&editor))
+                .completion_editor
                 .map(|editor| command_completion(&snap, editor, &layout, &style))
                 .unwrap_or_default();
             if hidden {

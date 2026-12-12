@@ -598,6 +598,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drcs_geometry_class_buckets_to_nearest_compatible_size() {
+        use font41::DrcsGeometryClass::*;
+        use terminal41::terminal_snapshot_buffer;
+        use terminal41::test_support::TestTerm;
+
+        for (cols, rows, class) in [
+            (80, 24, Col80Line24),
+            (80, 30, Col80Line36),
+            (80, 60, Col80Line48),
+            (100, 30, Col132Line36),
+        ] {
+            let mut term = TestTerm::new(cols, rows, 0, 16, 8);
+            let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+            assert_eq!(drcs_geometry_class(snapshots.read()), Some(class));
+        }
+    }
+
+    #[test]
     fn double_height_glyph_halves_meet_at_the_same_target_resolution_atlas_coordinate() {
         let top = raster_terminal_glyph_y(
             false,

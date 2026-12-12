@@ -856,6 +856,16 @@ mod tests {
     }
 
     #[test]
+    fn label_fit_moves_top_edge_inside_row() {
+        assert_eq!(fitted_ink_origin_y(0.0, 28.0, -0.5, 18.0), 1.5);
+    }
+
+    #[test]
+    fn label_fit_prefers_top_inset_when_ink_is_taller_than_row() {
+        assert_eq!(fitted_ink_origin_y(0.0, 10.0, -3.0, 12.0), 4.0);
+    }
+
+    #[test]
     fn only_the_reporting_tab_has_activity_geometry() {
         let activity = TabActivity {
             state: ActivityState::Working,

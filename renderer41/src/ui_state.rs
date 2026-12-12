@@ -1,3 +1,9 @@
+use commands41::CommandLineView;
+use terminal41::TermSnapshot;
+
+use crate::GutterPopup;
+use crate::layout::visible_command_editor;
+
 #[derive(Clone)]
 pub struct RecordingPopup {
     pub lines: Vec<String>,
@@ -235,7 +241,16 @@ pub struct ResolvedOverlays<'a> {
     dialog: Option<Dialog<'a>>,
     preedit: Option<&'a PreeditState>,
     pub toast: Option<&'a Toast>,
-    pub image_hover_pointer: Option<(f32, f32)>,
+    image_hover_pointer: Option<(f32, f32)>,
+}
+
+pub struct ResolvedChrome<'a, TabMenu> {
+    pub tab_menu: Option<TabMenu>,
+    pub gutter_popup: Option<&'a GutterPopup>,
+    pub command_editor: Option<&'a CommandLineView>,
+    pub completion_editor: Option<&'a CommandLineView>,
+    pub show_tab_tooltip: bool,
+    pub image_tooltip_pointer: Option<(f32, f32)>,
 }
 
 impl Overlays {
@@ -256,14 +271,13 @@ impl Overlays {
         };
         if resolved.modal_open() {
             resolved.toast = None;
-            resolved.image_hover_pointer = None;
         }
         resolved
     }
 }
 
 impl ResolvedOverlays<'_> {
-    pub fn modal_open(&self) -> bool {
+    fn modal_open(&self) -> bool {
         matches!(
             self.dialog,
             Some(Dialog::Permission(_) | Dialog::Recording(_) | Dialog::Confirmation(_))
@@ -274,17 +288,39 @@ impl ResolvedOverlays<'_> {
         self.preedit.filter(|_| self.dialog.is_none())
     }
 
-    pub fn command_editor_for_completion<'a>(
+    /// Resolve which chrome can be drawn. Each backend owns its paint order.
+    pub fn resolve_chrome<'a, TabMenu>(
         &self,
-        editor: Option<&'a commands41::CommandLineView>,
-        menu_open: bool,
-    ) -> Option<&'a commands41::CommandLineView> {
-        crate::overlay::command_editor_for_completion(
-            editor,
-            menu_open || self.dialog.is_some(),
-            None,
-            self.preedit,
-        )
+        snap: &TermSnapshot,
+        terminal_frozen: bool,
+        tab_menu: Option<TabMenu>,
+        gutter_popup: Option<&'a GutterPopup>,
+        command_editor: Option<&'a CommandLineView>,
+    ) -> ResolvedChrome<'a, TabMenu> {
+        let modal_open = self.modal_open();
+        let menu_open = tab_menu.is_some() || gutter_popup.is_some();
+        let command_editor = visible_command_editor(command_editor, snap);
+        let composing = self
+            .preedit
+            .is_some_and(|state| state.field == PreeditField::Terminal && !state.text.is_empty());
+        let completion_editor =
+            command_editor.filter(|_| !menu_open && self.dialog.is_none() && !composing);
+
+        // Preedit can hide completion paint while it still blocks image hover.
+        let completion_pending = command_editor
+            .is_some_and(|editor| editor.completion.is_some() || !editor.candidates.is_empty());
+        let tooltips_allowed = !menu_open && !modal_open;
+        let image_tooltip_pointer = self.image_hover_pointer.filter(|_| {
+            tooltips_allowed && !terminal_frozen && !snap.search_active && !completion_pending
+        });
+        ResolvedChrome {
+            tab_menu: tab_menu.filter(|_| !modal_open),
+            gutter_popup: gutter_popup.filter(|_| !modal_open),
+            command_editor,
+            completion_editor,
+            show_tab_tooltip: tooltips_allowed,
+            image_tooltip_pointer,
+        }
     }
 
     pub fn dialog_overlay(
@@ -344,7 +380,132 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use commands41::CommandEditorCursorStyle;
+    use terminal41::terminal_snapshot_buffer;
+    use terminal41::test_support::TestTerm;
+
     use super::*;
+
+    #[test]
+    fn dialogs_and_menus_resolve_completion_and_tooltips_together() {
+        let mut term = TestTerm::new_80x24();
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let pointer = Some((32.0, 74.0));
+        let mut overlays = Overlays {
+            image_hover_pointer: pointer,
+            history_deletion: Some(HistoryDeletionView::new("find".into(), [].into())),
+            recording_popup: Some(RecordingPopup::new(vec!["Save recording?".into()])),
+            ..Overlays::default()
+        };
+        let gutter = GutterPopup {
+            tab_id: crate::TabId(1),
+            prompt: terminal41::prompt::PromptRef {
+                rendered_row: 0,
+                active_abs_row: Some(0),
+            },
+            anchor_x: 0.0,
+            anchor_y: 24.0,
+            duration_text: None,
+            hovered_item: None,
+        };
+        let editor = CommandLineView {
+            text: String::new(),
+            cursor: 0,
+            cursor_style: CommandEditorCursorStyle::Beam,
+            spans: Vec::new(),
+            selection: None,
+            completion: Some("preview".into()),
+            candidates: Vec::new(),
+            candidate_index: 0,
+        };
+        let chrome =
+            overlays
+                .resolve()
+                .resolve_chrome(snap, false, Some(1), Some(&gutter), Some(&editor));
+        assert_eq!(chrome.tab_menu, None);
+        assert!(chrome.gutter_popup.is_none());
+        assert!(chrome.completion_editor.is_none());
+        assert!(chrome.image_tooltip_pointer.is_none());
+        assert!(!chrome.show_tab_tooltip);
+
+        overlays.recording_popup = None;
+        for (tab_menu, gutter_popup) in [(Some(1), None), (None, Some(&gutter))] {
+            let chrome = overlays.resolve().resolve_chrome(
+                snap,
+                false,
+                tab_menu,
+                gutter_popup,
+                Some(&editor),
+            );
+            assert_eq!(chrome.tab_menu, tab_menu);
+            assert_eq!(chrome.gutter_popup.is_some(), gutter_popup.is_some());
+            assert!(chrome.completion_editor.is_none());
+            assert!(chrome.image_tooltip_pointer.is_none());
+            assert!(!chrome.show_tab_tooltip);
+        }
+
+        let resolved = overlays.resolve();
+        let chrome = resolved.resolve_chrome(snap, false, None::<()>, None, Some(&editor));
+        assert!(chrome.completion_editor.is_none());
+        assert!(chrome.image_tooltip_pointer.is_none());
+        assert!(chrome.show_tab_tooltip);
+        let chrome = resolved.resolve_chrome(snap, false, None::<()>, None, None);
+        assert_eq!(chrome.image_tooltip_pointer, pointer);
+    }
+
+    #[test]
+    fn frozen_terminal_search_and_preedit_keep_their_distinct_suppression_rules() {
+        let mut term = TestTerm::new_80x24();
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = (**snapshots.read()).clone();
+        let pointer = Some((32.0, 74.0));
+        let mut overlays = Overlays {
+            image_hover_pointer: pointer,
+            ..Overlays::default()
+        };
+        let mut editor = CommandLineView {
+            text: String::new(),
+            cursor: 0,
+            cursor_style: CommandEditorCursorStyle::Beam,
+            spans: Vec::new(),
+            selection: None,
+            completion: None,
+            candidates: Vec::new(),
+            candidate_index: 0,
+        };
+        let resolved = overlays.resolve();
+        let chrome = resolved.resolve_chrome(&snap, false, None::<()>, None, Some(&editor));
+        assert_eq!(chrome.image_tooltip_pointer, pointer);
+        let chrome = resolved.resolve_chrome(&snap, true, None::<()>, None, Some(&editor));
+        assert!(chrome.image_tooltip_pointer.is_none());
+        assert!(chrome.completion_editor.is_some());
+        assert!(chrome.show_tab_tooltip);
+
+        snap.search_active = true;
+        let chrome = resolved.resolve_chrome(&snap, false, None::<()>, None, Some(&editor));
+        assert!(chrome.command_editor.is_none());
+        assert!(chrome.completion_editor.is_none());
+        assert!(chrome.image_tooltip_pointer.is_none());
+        assert!(chrome.show_tab_tooltip);
+        snap.search_active = false;
+
+        overlays.preedit = Some(PreeditState {
+            text: "composing".into(),
+            ..PreeditState::default()
+        });
+        let resolved = overlays.resolve();
+        let chrome = resolved.resolve_chrome(&snap, false, None::<()>, None, Some(&editor));
+        assert!(chrome.command_editor.is_some());
+        assert!(chrome.completion_editor.is_none());
+        assert_eq!(chrome.image_tooltip_pointer, pointer);
+
+        editor.candidates.push("candidate".into());
+        let chrome = resolved.resolve_chrome(&snap, false, None::<()>, None, Some(&editor));
+        assert!(chrome.completion_editor.is_none());
+        assert!(chrome.image_tooltip_pointer.is_none());
+        assert!(chrome.show_tab_tooltip);
+    }
 
     #[test]
     fn failed_presentation_does_not_acknowledge_the_winning_modal() {
@@ -374,7 +535,6 @@ mod tests {
         let later = now + Duration::from_secs(1);
         let resolved = overlays.resolve();
         assert!(resolved.toast.is_none());
-        assert!(resolved.image_hover_pointer.is_none());
         assert!(resolved.terminal_preedit().is_none());
         assert_eq!(resolved.ime_anchor(None, Some((0.0, 0.0, 8.0, 16.0))), None);
         resolved.acknowledge_presentation(false, geometry, 0.0, now);

@@ -59,7 +59,6 @@ use renderer41::layout::image_render_order;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::layout::terminal_block_y_offset_rows;
-use renderer41::layout::visible_command_editor;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
 use renderer41::paint::blink_animation_enabled;
@@ -484,7 +483,13 @@ fn paint_frame(
         geometry,
         glyphs: &snap.drcs_glyphs,
     });
-    let command_editor = visible_command_editor(command_editor, snap);
+    let chrome = overlays.resolve_chrome(
+        snap,
+        mode.is_frozen(),
+        tab_context_menu,
+        gutter_popup,
+        command_editor,
+    );
     let mut layout = FrameLayout::for_snapshot(
         font_system,
         gutter_w as u32,
@@ -536,7 +541,7 @@ fn paint_frame(
     );
     paint_visible_images(buffer, width, height, under_background, &layout, image_clip);
     let terminal_cursor_visible = frame.cursor_visible;
-    let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, command_editor);
+    let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, chrome.command_editor);
     let block_cursor = match cursor_shape {
         CursorShape::Block if terminal_cursor_visible => frame
             .snap
@@ -732,13 +737,9 @@ fn paint_frame(
         width,
         height,
     };
-    let modal_open = overlays.modal_open();
     let terminal_anchor =
         overlay_painter.paint_terminal(&frame.snap, &layout, overlays.terminal_preedit());
-    let menu_open = tab_context_menu.is_some() || gutter_popup.is_some();
-    if let Some(command_editor) = overlays.command_editor_for_completion(command_editor, menu_open)
-        && !frame.snap.search_active
-    {
+    if let Some(command_editor) = chrome.completion_editor {
         paint_command_editor(
             overlay_painter.font_system,
             overlay_painter.glyph_cache,
@@ -750,8 +751,7 @@ fn paint_frame(
             height,
         );
     }
-    if !menu_open
-        && !modal_open
+    if chrome.show_tab_tooltip
         && let Some(tooltip) = tab_tooltip.as_ref()
     {
         paint_tab_tooltip(
@@ -765,25 +765,20 @@ fn paint_frame(
             tab_bar_h,
         );
     }
-    if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
-        overlays.image_hover_pointer,
-        menu_open,
-        mode.is_frozen(),
-        frame.snap.search_active,
-        command_editor,
-    ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
-        &frame.visible_images,
-        pointer,
-        &layout,
-        &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
-        (width as f32, height as f32),
-        image_clip,
-    ) {
+    if let Some(pointer) = chrome.image_tooltip_pointer
+        && let Some(tooltip) = renderer41::overlay::image_tooltip(
+            &frame.visible_images,
+            pointer,
+            &layout,
+            &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
+            (width as f32, height as f32),
+            image_clip,
+        )
+    {
         overlay_painter.paint(tooltip, &layout);
     }
     if gutter_w > 0
-        && !modal_open
-        && let Some(popup) = gutter_popup
+        && let Some(popup) = chrome.gutter_popup
     {
         paint_gutter_popup(
             font_system,
@@ -799,9 +794,7 @@ fn paint_frame(
             tab_bar_h,
         );
     }
-    if let Some(menu) = tab_context_menu
-        && !modal_open
-    {
+    if let Some(menu) = chrome.tab_menu {
         paint_tab_context_menu(
             font_system,
             glyph_cache,

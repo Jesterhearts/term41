@@ -9,7 +9,6 @@ mod toast;
 
 pub use command_completion::CompletionPaint;
 pub use command_completion::command_completion;
-pub use command_completion::command_editor_for_completion;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_row_at;
@@ -19,7 +18,6 @@ pub(crate) use history_deletion::HistoryReviewText;
 pub use history_deletion::history_deletion;
 pub use history_deletion::history_deletion_visible_rows;
 pub use image_tooltip::image_tooltip;
-pub use image_tooltip::image_tooltip_pointer;
 use palette::Srgb;
 pub use permission_modal::permission_modal;
 pub use recording_popup::recording_popup;

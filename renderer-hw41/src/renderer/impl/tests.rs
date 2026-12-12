@@ -347,7 +347,6 @@ mod geometry_tests {
 
     use config41::ColorPalette;
     use config41::CursorStyle;
-    use font41::DrcsGeometryClass;
     use font41::attrs::CellAttrs;
     use palette::Srgb;
     use renderer41::text::GlyphLayout;
@@ -369,9 +368,7 @@ mod geometry_tests {
     use super::append_gutter_marker;
     use super::clip_image_quad;
     use super::dirty_rect_clear_geometry;
-    use super::drcs_geometry_class;
     use super::fg_batch_for_page;
-    use super::fitted_ink_origin_y;
     use super::frame::append_block_separator_row;
     use super::frame::cell_background_cutout;
     use super::frame::surface_clear_color;
@@ -836,16 +833,6 @@ mod geometry_tests {
     }
 
     #[test]
-    fn label_fit_moves_top_edge_inside_row() {
-        assert_eq!(fitted_ink_origin_y(0.0, 28.0, -0.5, 18.0), 1.5);
-    }
-
-    #[test]
-    fn label_fit_prefers_top_inset_when_ink_is_taller_than_row() {
-        assert_eq!(fitted_ink_origin_y(0.0, 10.0, -3.0, 12.0), 4.0);
-    }
-
-    #[test]
     fn page_geometry_upload_records_draw_ranges_without_rewriting_indices() {
         let vertex = FgVertex {
             pos: [0.0, 0.0],
@@ -874,25 +861,5 @@ mod geometry_tests {
             ]
         );
         assert_eq!(upload.indices, vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
-    }
-
-    #[test]
-    fn drcs_geometry_class_buckets_to_nearest_compatible_size() {
-        assert_eq!(
-            drcs_geometry_class(&snapshot(80, 24)),
-            Some(DrcsGeometryClass::Col80Line24)
-        );
-        assert_eq!(
-            drcs_geometry_class(&snapshot(80, 30)),
-            Some(DrcsGeometryClass::Col80Line36)
-        );
-        assert_eq!(
-            drcs_geometry_class(&snapshot(80, 60)),
-            Some(DrcsGeometryClass::Col80Line48)
-        );
-        assert_eq!(
-            drcs_geometry_class(&snapshot(100, 30)),
-            Some(DrcsGeometryClass::Col132Line36)
-        );
     }
 }
