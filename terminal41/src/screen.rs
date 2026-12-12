@@ -3663,7 +3663,7 @@ mod integration_tests {
                 image,
                 placement_charge: None,
                 kitty_geometry: None,
-                sixel_cell_height: None,
+                sixel_geometry: None,
                 iterm_geometry: None,
                 name: None,
                 id,

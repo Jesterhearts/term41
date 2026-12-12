@@ -493,48 +493,44 @@ fn append_visible_physical_images<'a>(
             continue;
         }
         let col = image_screen_column(rows, row, col);
-        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
-            match &img.image {
-                crate::PlacedImageData::Inline(image)
-                | crate::PlacedImageData::Iterm { image, .. } => {
-                    let image = &image.image;
-                    let elapsed = now.saturating_duration_since(img.placed_at);
-                    let (frame_index, next_frame_in) = image.frame_timing(elapsed);
-                    (
-                        image.clone(),
-                        (img.sixel_cell_height.is_some() && img.display_height < image.height)
-                            .then(|| {
-                                [
-                                    0,
-                                    image.height - img.display_height,
-                                    image.width,
-                                    img.display_height,
-                                ]
-                            }),
-                        img.id,
-                        None,
-                        frame_index,
-                        next_frame_in,
-                    )
-                }
-                crate::PlacedImageData::Kitty { source_rect, .. } => {
-                    let Some(image_id) = img.kitty_image_id else {
-                        continue;
-                    };
-                    let Some(presentation) = kitty_images.presentation(image_id, now) else {
-                        continue;
-                    };
-                    let id = physical_visible_image_id(image_id, presentation.revision, img.id);
-                    (
-                        presentation.image.clone(),
-                        Some(*source_rect),
-                        id,
-                        Some(presentation.revision),
-                        0,
-                        presentation.next_frame_in,
-                    )
-                }
-            };
+        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) = match &img
+            .image
+        {
+            crate::PlacedImageData::Inline(image) | crate::PlacedImageData::Iterm { image, .. } => {
+                let image = &image.image;
+                let elapsed = now.saturating_duration_since(img.placed_at);
+                let (frame_index, next_frame_in) = image.frame_timing(elapsed);
+                (
+                    image.clone(),
+                    img.sixel_geometry
+                        .filter(|_| img.display_height < image.height)
+                        .map(|geometry| {
+                            [0, geometry.clipped_top_px, image.width, img.display_height]
+                        }),
+                    img.id,
+                    None,
+                    frame_index,
+                    next_frame_in,
+                )
+            }
+            crate::PlacedImageData::Kitty { source_rect, .. } => {
+                let Some(image_id) = img.kitty_image_id else {
+                    continue;
+                };
+                let Some(presentation) = kitty_images.presentation(image_id, now) else {
+                    continue;
+                };
+                let id = physical_visible_image_id(image_id, presentation.revision, img.id);
+                (
+                    presentation.image.clone(),
+                    Some(*source_rect),
+                    id,
+                    Some(presentation.revision),
+                    0,
+                    presentation.next_frame_in,
+                )
+            }
+        };
         visible.push(VisibleImage {
             image,
             source_rect,
@@ -1659,7 +1655,7 @@ mod tests {
                 image,
                 placement_charge: None,
                 kitty_geometry: None,
-                sixel_cell_height: None,
+                sixel_geometry: None,
                 iterm_geometry: None,
                 name: None,
                 id,

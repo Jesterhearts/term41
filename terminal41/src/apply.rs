@@ -435,7 +435,10 @@ pub fn place_sixel_image(
             image,
             placement_charge: None,
             kitty_geometry: None,
-            sixel_cell_height: Some(terminal.cell_height),
+            sixel_geometry: Some(crate::image::SixelPlacementGeometry {
+                cell_height: terminal.cell_height,
+                clipped_top_px: 0,
+            }),
             iterm_geometry: None,
             name: None,
             id,

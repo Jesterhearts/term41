@@ -930,7 +930,7 @@ fn prepare_kitty_placement(
             image,
             placement_charge: Some(placement_charge),
             kitty_geometry: Some(geometry),
-            sixel_cell_height: None,
+            sixel_geometry: None,
             iterm_geometry: None,
             name: None,
             id: 0,
@@ -2081,7 +2081,7 @@ fn place_iterm_image(
             image,
             placement_charge: None,
             kitty_geometry: None,
-            sixel_cell_height: None,
+            sixel_geometry: None,
             iterm_geometry: geometry.uses_cell_units().then_some(geometry),
             name: cmd
                 .name
@@ -3082,6 +3082,36 @@ mod tests {
             term.process(b"\r\n\r\n\r\n");
             assert!(visible_images(&term).is_empty());
         }
+    }
+
+    #[test]
+    fn sixel_full_erase_clears_visible_pixels_and_keeps_scrollback() {
+        let sixel = b"\x1bPq\"1;1;4;48#1;2;100;0;0!4~-!4~-!4~-!4~-!4~-!4~-!4~-!4~\x1b\\";
+        let mut term = TestTerm::new(10, 3, 1, 16, 8);
+        term.process(sixel);
+        let original = visible_images(&term).pop().unwrap();
+        assert_eq!((original.screen_row, original.display_height), (-1, 48));
+
+        term.process(b"\x1b[2J");
+        assert!(visible_images(&term).is_empty());
+
+        assert_eq!(term.scroll_viewport_up(1), 1);
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, original.id);
+        assert_eq!((images[0].screen_row, images[0].display_height), (0, 16));
+        assert_eq!(images[0].source_bounds(), [0, 0, 4, 16]);
+        assert_eq!(term.scroll_viewport_down(1), 1);
+
+        term.process(b"\x1b[3J");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.active.images.is_empty());
+
+        let mut term = TestTerm::new(10, 3, 1, 16, 8);
+        term.process(sixel);
+        term.process(b"\x1b[H\x1b[2J\x1b[3J");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.active.images.is_empty());
     }
 
     #[test]

@@ -131,7 +131,7 @@ pub struct PlacedImage {
     pub image: PlacedImageData,
     pub(crate) placement_charge: Option<Arc<PlacementCharge>>,
     pub(crate) kitty_geometry: Option<KittyPlacementGeometry>,
-    pub(crate) sixel_cell_height: Option<u32>,
+    pub(crate) sixel_geometry: Option<SixelPlacementGeometry>,
     pub(crate) iterm_geometry: Option<ItermPlacementGeometry>,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
@@ -167,6 +167,12 @@ pub struct PlacedImage {
     /// Placement time for inline GIF/video playback. Kitty placements use the
     /// shared image clock instead.
     pub placed_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SixelPlacementGeometry {
+    pub(crate) cell_height: u32,
+    pub(crate) clipped_top_px: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -571,8 +577,8 @@ impl PlacedImage {
             geometry.cell_size.1
         } else if let PlacedImageData::Iterm { cell_height, .. } = self.image {
             cell_height
-        } else if let Some(cell_height) = self.sixel_cell_height {
-            cell_height
+        } else if let Some(geometry) = self.sixel_geometry {
+            geometry.cell_height
         } else {
             return false;
         };
@@ -582,6 +588,8 @@ impl PlacedImage {
         self.display_height = self.display_height.saturating_sub(clipped);
         if let Some(geometry) = &mut self.kitty_geometry {
             geometry.clipped_pixels = geometry.clipped_pixels.saturating_add(clipped);
+        } else if let Some(geometry) = &mut self.sixel_geometry {
+            geometry.clipped_top_px = geometry.clipped_top_px.saturating_add(clipped);
         } else if let PlacedImageData::Iterm { clipped_top_px, .. } = &mut self.image {
             *clipped_top_px = clipped_top_px.saturating_add(clipped);
             if let Some(geometry) = &mut self.iterm_geometry {
@@ -602,8 +610,8 @@ impl PlacedImage {
         &mut self,
         cell_size: (u32, u32),
     ) {
-        if self.sixel_cell_height.is_some() {
-            self.sixel_cell_height = Some(cell_size.1);
+        if let Some(geometry) = &mut self.sixel_geometry {
+            geometry.cell_height = cell_size.1;
         }
         if let PlacedImageData::Iterm {
             image,
@@ -1026,7 +1034,7 @@ pub(super) fn retain_sixel_patch(
         let PlacedImageData::Inline(old) = &placed.image else {
             return None;
         };
-        placed.sixel_cell_height?;
+        let geometry = placed.sixel_geometry?;
         let [old_frame] = &*old.image.frames else {
             return None;
         };
@@ -1039,7 +1047,7 @@ pub(super) fn retain_sixel_patch(
                 .ok()?
                 .checked_mul(4)
         };
-        if old_height > old.image.height
+        if geometry.clipped_top_px.saturating_add(old_height) > old.image.height
             || old_frame.pixels.len() != bytes(old_width, old.image.height)?
             || patch_frame.pixels.len() != bytes(patch.width, patch.height)?
         {
@@ -1057,7 +1065,9 @@ pub(super) fn retain_sixel_patch(
             return None;
         }
         let old_stride = bytes(old_width, 1)?;
-        let old_pixels = &old_frame.pixels[bytes(old_width, old.image.height - old_height)?..];
+        let old_start = bytes(old_width, geometry.clipped_top_px)?;
+        let old_end = bytes(old_width, geometry.clipped_top_px + old_height)?;
+        let old_pixels = &old_frame.pixels[old_start..old_end];
         if (width, height) == size {
             let patch_stride = bytes(width, 1)?;
             for (dest, source) in Arc::make_mut(&mut patch.frames)[0]
@@ -1360,6 +1370,23 @@ pub(super) fn clear_anchored_cells(
     });
 }
 
+pub(super) fn clip_sixels_above_viewport(
+    images: &mut BTreeMap<u64, PlacedImage>,
+    top_row: usize,
+    cols: usize,
+) {
+    for image in images.values_mut() {
+        if image.row < top_row
+            && (image.col as usize) < cols
+            && let Some(geometry) = image.sixel_geometry
+        {
+            let pixels = (top_row - image.row) as u64 * u64::from(geometry.cell_height);
+            let height = pixels.saturating_sub(u64::from(image.cell_y_offset));
+            image.display_height = u64::from(image.display_height).min(height) as u32;
+        }
+    }
+}
+
 /// Remove anchors from consecutive destination rows whose written widths can
 /// differ.
 pub(super) fn clear_anchored_row_spans(
@@ -1636,7 +1663,7 @@ mod tests {
                 image,
                 placement_charge: None,
                 kitty_geometry: None,
-                sixel_cell_height: None,
+                sixel_geometry: None,
                 iterm_geometry: None,
                 name: None,
                 id,
