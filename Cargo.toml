@@ -58,7 +58,7 @@ pty-pipe41           = { path = "pty-pipe41" }
 renderer-hw41        = { path = "renderer-hw41" }
 renderer-sw41        = { path = "renderer-sw41" }
 renderer41           = { path = "renderer41" }
-rusqlite             = { version = "0.43.0", features = ["bundled"] }
+rusqlite             = { version = "0.44.0", features = ["bundled"] }
 serde                = { version = "1.0.230", features = ["derive"] }
 shellhist41          = { path = "shellhist41" }
 smol_str             = { version = "0.3.7", features = ["serde"] }
@@ -112,7 +112,7 @@ hooks41.workspace              = true
 image41.workspace              = true
 infer.workspace                = true
 log.workspace                  = true
-mio                            = { version = "1.2.5", features = ["net", "os-poll"] }
+mio                            = { version = "1.2.6", features = ["net", "os-poll"] }
 mlua                           = { version = "0.12.3", default-features = false, features = ["lua54", "vendored"] }
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
