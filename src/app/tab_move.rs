@@ -7,8 +7,9 @@ use winit::event_loop::ActiveEventLoop;
 use super::AppHost;
 use super::PendingMove;
 use super::WindowAddress;
-use super::WindowPosition;
-use super::WindowStart;
+use super::launch::WindowStart;
+use super::launch::presentation_failure;
+use super::tab_drop::WindowPosition;
 use crate::session::SessionView;
 use crate::unpark_thread_if_started;
 use crate::window_host::DetachedTab;
@@ -473,7 +474,7 @@ impl AppHost {
                 let (target, _) = pending.attachment.as_ref()?;
                 let startup = &self.live_window(*target)?.startup;
                 pending.waiting_for_presentation.then_some(())?;
-                super::presentation_failure(startup).map(|error| (target.id, error))
+                presentation_failure(startup).map(|error| (target.id, error))
             })
             .collect();
         for (id, error) in failed {
