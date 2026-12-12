@@ -1611,8 +1611,9 @@ impl RenderHost {
         // Opacity is unconditional because it's a UI dim factor, not
         // bound to a specific image.
         let bg_path_changed = cfg.background_image != self.config.background_image;
-        let bg_opacity_changed =
-            (cfg.background_opacity - self.config.background_opacity).abs() > f32::EPSILON;
+        let bg_opacity_changed = (cfg.background_opacity - self.config.background_opacity).abs()
+            > f32::EPSILON
+            || (cfg.background_opacity == 0.0) != (self.config.background_opacity == 0.0);
         if bg_path_changed || bg_opacity_changed {
             self.config.background_image = cfg.background_image.clone();
             self.config.background_opacity = cfg.background_opacity;
