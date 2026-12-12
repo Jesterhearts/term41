@@ -59,8 +59,8 @@ use super::collect_row_glyphs;
 use super::dirty_rect_clear_geometry;
 use super::drcs_geometry_class;
 use super::geometry::LayerRect;
+use super::geometry::push_page_quad;
 use super::gutter_fill_bg_for_col0;
-use super::image_batch_for_page;
 use super::image_render_order;
 use super::image_vertex_z;
 use super::invalidate_row_cache_with_neighbors;
@@ -216,12 +216,7 @@ pub(super) fn build_image_geometry(
             ) else {
                 continue;
             };
-            let batch = image_batch_for_page(&mut geometry, tile.page_index);
-            let ii = batch.vertices.len() as u32;
-            batch.vertices.extend_from_slice(&vertices);
-            batch
-                .indices
-                .extend_from_slice(&[ii, ii + 1, ii + 2, ii + 2, ii + 1, ii + 3]);
+            push_page_quad(&mut geometry, tile.page_index, &vertices);
         }
     }
     geometry

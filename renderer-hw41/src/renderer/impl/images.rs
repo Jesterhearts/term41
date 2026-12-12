@@ -1,17 +1,8 @@
 use super::ClipRect;
 use super::ImageVertex;
+use super::geometry::PageGeometry;
 
-#[derive(Default)]
-pub(super) struct ImageGeometry {
-    pub(super) batches: Vec<ImageDrawBatch>,
-}
-
-#[derive(Default)]
-pub(super) struct ImageDrawBatch {
-    pub(super) page_index: usize,
-    pub(super) vertices: Vec<ImageVertex>,
-    pub(super) indices: Vec<u32>,
-}
+pub(super) type ImageGeometry = PageGeometry<ImageVertex>;
 
 #[derive(Clone, Copy)]
 pub(super) struct ImageQuad {
@@ -24,26 +15,6 @@ pub(super) struct ImageQuad {
     pub(super) u1: f32,
     pub(super) v1: f32,
     pub(super) z: f32,
-}
-
-pub(super) fn image_batch_for_page(
-    geometry: &mut ImageGeometry,
-    page_index: usize,
-) -> &mut ImageDrawBatch {
-    if geometry
-        .batches
-        .last()
-        .is_some_and(|batch| batch.page_index == page_index)
-    {
-        return geometry.batches.last_mut().unwrap();
-    }
-
-    geometry.batches.push(ImageDrawBatch {
-        page_index,
-        vertices: Vec::new(),
-        indices: Vec::new(),
-    });
-    geometry.batches.last_mut().unwrap()
 }
 
 pub(super) fn clip_image_quad(

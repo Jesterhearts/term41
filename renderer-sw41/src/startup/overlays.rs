@@ -12,9 +12,9 @@ use renderer41::overlay::Overlay;
 use terminal41::TermSnapshot;
 
 use super::GlyphCache;
-use super::blit_glyph;
-use super::blit_glyph_region;
 use super::paint_card_spans;
+use super::raster::blit_glyph;
+use super::raster::blit_glyph_region;
 
 pub(super) struct OverlayPainter<'a> {
     pub font_system: &'a mut FontSystem,

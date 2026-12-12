@@ -3,7 +3,7 @@ use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use terminal41::VisibleImage;
 
-use super::blend_rgba_over;
+use super::raster::blend_rgba_over;
 
 pub(super) fn paint_cached_background(
     buffer: &mut [u32],

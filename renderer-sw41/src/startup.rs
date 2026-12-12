@@ -1,6 +1,8 @@
 mod glyph_cache;
 mod images;
 mod overlays;
+mod raster;
+mod rows;
 mod tab_bar;
 pub use drag_preview::DragPreviewImage;
 pub use drag_preview::DragPreviewImages;
@@ -15,10 +17,8 @@ use std::time::Instant;
 
 #[cfg(test)]
 use config41::ColorPalette;
-use config41::CursorShape;
 use font41::FontSystem;
 use font41::GlyphRasterRequest;
-use font41::RasterizedGlyph;
 use font41::attrs::CellAttrs;
 use glyph_cache::GlyphCache;
 use image41::background::BackgroundFrame;
@@ -26,6 +26,12 @@ use image41::background::BackgroundPlayback;
 use images::paint_cached_background;
 use images::paint_visible_images;
 use palette::Srgb;
+use raster::blit_glyph;
+use raster::fill_rect;
+use raster::fill_rect_rgba;
+use raster::pack_rgb;
+use raster::pixel_span;
+use raster::rect_i32;
 use renderer41::CURSOR_BLINK_HALF_PERIOD;
 use renderer41::GutterPopup;
 use renderer41::GutterPopupLayout;
@@ -61,20 +67,13 @@ use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
-use renderer41::paint::cell_background_spans;
-use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::gutter_marker_rgb;
-use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::row_blink_attrs;
 use renderer41::paint::status_line_label_row;
-use renderer41::paint::text_cursor;
-use renderer41::paint::visible_row_cols;
 use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
-use renderer41::text::raster_glyph_x;
-use renderer41::text::raster_terminal_glyph_y;
-use renderer41::text::terminal_ink_rows;
+use rows::RowPaint;
 use smol_str::SmolStr;
 use softbuffer::Context;
 use softbuffer::Surface;
@@ -479,10 +478,6 @@ fn paint_frame(
         0
     };
     let snap = &frame.snap;
-    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
-        geometry,
-        glyphs: &snap.drcs_glyphs,
-    });
     let chrome = overlays.resolve_chrome(
         snap,
         mode.is_frozen(),
@@ -511,14 +506,10 @@ fn paint_frame(
 
     let width = size.width.max(1) as usize;
     let height = size.height.max(1) as usize;
-    let baseline = font_system.baseline_offset();
     let image_clip = layout.terminal_image_clip(&frame.snap, width as f32, height as f32);
     let tab_bar_h = layout.tab_bar_h.round() as i32;
 
-    clear(
-        buffer,
-        pack_rgb(renderer41::paint::terminal_base_background(&frame.snap)),
-    );
+    buffer.fill(pack_rgb(renderer41::paint::terminal_base_background(snap)));
     let (has_wallpaper, background_deadline) = background.map_or((false, None), |background| {
         background.paint(buffer, width, height)
     });
@@ -540,167 +531,32 @@ fn paint_frame(
         tab_sampled_at.duration_since(app_started),
     );
     paint_visible_images(buffer, width, height, under_background, &layout, image_clip);
-    let terminal_cursor_visible = frame.cursor_visible;
     let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, chrome.command_editor);
-    let block_cursor = match cursor_shape {
-        CursorShape::Block if terminal_cursor_visible => frame
-            .snap
-            .cursor
-            .map(|(row, col)| text_cursor(&frame.snap, row, col)),
-        _ => None,
+    let cursor = rows::visible_cursor(snap, frame.cursor_visible, cursor_shape);
+    let row_paint = RowPaint {
+        snap,
+        layout: &layout,
+        width,
+        height,
+        has_background_image: has_background,
     };
-    let terminal_bottom = frame.snap.status_line_row.map_or(height as f32, |row| {
-        snapshot_row_y(row, &frame.snap, &layout)
-    });
-
-    let drawable_rows = frame.snap.rows.iter().filter_map(|row| {
-        let row_idx = row.screen_row;
-        let block_cursor = block_cursor
-            .as_ref()
-            .filter(|cursor| cursor.rows.contains(&(row_idx as i32)))
-            .map(|cursor| (row_idx, cursor.col));
-        if row_hidden_by_sticky_prompt(row, &frame.snap, &layout) {
-            return None;
-        }
-        let row_top = snapshot_row_y(row_idx, &frame.snap, &layout);
-        let bottom = if frame.snap.status_line_row == Some(row_idx) {
-            height as f32
-        } else {
-            terminal_bottom
-        };
-        if pixel_edge(row_top) >= pixel_edge(bottom) {
-            // Shifted rows can fall below the status row.
-            return None;
-        }
-        let cell_w = layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
-        Some((row, row_idx, row_top, cell_w, block_cursor))
-    });
-
-    for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows.clone() {
-        if !row.block_separator {
-            paint_row_backgrounds(
-                buffer,
-                width,
-                height,
-                &frame.snap,
-                row,
-                row_idx,
-                row_top,
-                effective_cell_w,
-                layout.cell_h,
-                gutter_w,
-                block_cursor,
-                has_background,
-            );
-        }
-    }
+    rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref());
     paint_visible_images(buffer, width, height, over_background, &layout, image_clip);
-
-    for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows {
-        if row.block_separator {
-            let (x, y, w, h) =
-                renderer41::decorations::block_separator_span(&frame.snap, row_top, &layout);
-            fill_rect_rgba(
-                buffer,
-                width,
-                height,
-                rect_i32(x, y, w, h),
-                renderer41::paint::block_separator_foreground(&frame.snap, has_wallpaper),
-                72,
-            );
-            continue;
-        }
-        let visible_cols = visible_row_cols(&frame.snap, row);
-
-        paint_row_decorations(
-            buffer,
-            width,
-            height,
-            &frame.snap,
-            row,
-            row_idx,
-            row_top,
-            effective_cell_w,
-            layout.cell_h,
-            gutter_w,
-            block_cursor,
-            has_background,
-        );
-
-        let glyphs = collect_row_glyphs(
-            font_system,
-            &frame.snap,
-            row,
-            row_idx,
-            visible_cols,
-            block_cursor,
-            frame.blink_off,
-            frame.rapid_blink_off,
-        );
-
-        for glyph in glyphs {
-            let request = glyph.raster_request(drcs);
-            let raster_scale = request.raster_scale;
-            let raster = glyph_cache.get_or_rasterize(font_system, request);
-            if raster.width == 0 || raster.height == 0 {
-                continue;
-            }
-
-            let Some(x) = raster_glyph_x(
-                glyph.col as f32 * effective_cell_w + gutter_w as f32,
-                layout.cell_w,
-                glyph.layout,
-                raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
-                0.0..raster.width as f32,
-                raster_scale[0],
-            ) else {
-                continue;
-            };
-            let Some(y) = raster_terminal_glyph_y(
-                glyph.fills_cell,
-                row_top,
-                layout.cell_h,
-                glyph.layout,
-                baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
-                0.0..raster.height as f32,
-                terminal_ink_rows(
-                    raster.ink_rows,
-                    raster.is_color,
-                    layout.cell_h,
-                    font_system.cell_height,
-                ),
-                raster_scale[1],
-            ) else {
-                continue;
-            };
-            blit_glyph_region(
-                buffer,
-                width,
-                height,
-                x,
-                y,
-                &raster,
-                glyph.fg,
-                (
-                    renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
-                    glyph.layout.baseline_y(row_top, layout.cell_h, baseline),
-                ),
-            );
-        }
-    }
+    rows::paint_content(
+        buffer,
+        &row_paint,
+        cursor.as_ref(),
+        font_system,
+        glyph_cache,
+        frame.blink_off,
+        frame.rapid_blink_off,
+        has_wallpaper,
+    );
 
     if gutter_w > 0 {
         paint_gutter_markers(buffer, width, height, &frame.snap, &layout);
     }
-    paint_cursor_overlay(
-        buffer,
-        width,
-        height,
-        &frame.snap,
-        terminal_cursor_visible,
-        cursor_shape,
-        &layout,
-    );
+    rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
     paint_visible_images(buffer, width, height, over_text, &layout, image_clip);
     let bell_deadline = bell_started.and_then(|started| {
         let sampled_at = Instant::now();
@@ -1161,114 +1017,6 @@ fn paint_shaped_label(
     }
 }
 
-/// Match the GPU's coverage rule: a pixel belongs to the span containing its
-/// center.
-fn pixel_span(
-    start: f32,
-    end: f32,
-) -> (i32, i32) {
-    let first = pixel_edge(start);
-    let limit = pixel_edge(end);
-    (first, limit - first)
-}
-
-fn pixel_edge(position: f32) -> i32 {
-    (position - 0.5).ceil() as i32
-}
-
-fn paint_row_backgrounds(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    snap: &TermSnapshot,
-    row: &RowSnapshot,
-    row_idx: u32,
-    row_top: f32,
-    cell_w: f32,
-    cell_h: f32,
-    gutter_w: i32,
-    block_cursor: Option<(u32, u32)>,
-    has_background_image: bool,
-) {
-    let (y, row_height) = pixel_span(row_top, row_top + cell_h);
-    for col in 0..visible_row_cols(snap, row) {
-        let cell_x = gutter_w as f32 + col as f32 * cell_w;
-        let painted =
-            resolve_painted_cell(snap, row, row_idx, col, block_cursor, has_background_image);
-        if col == 0
-            && gutter_w > 0
-            && let Some(gutter_bg) =
-                gutter_fill_bg_for_col0(snap, row, row_idx, block_cursor, has_background_image)
-        {
-            fill_rect(
-                buffer,
-                width,
-                height,
-                0,
-                y,
-                gutter_w,
-                row_height,
-                pack_rgb(gutter_bg),
-            );
-        }
-        for span in cell_background_spans(
-            snap,
-            row,
-            row_idx,
-            col,
-            &painted,
-            has_background_image,
-            (cell_x, cell_w, width as f32),
-        ) {
-            let (x, width_px) = pixel_span(span.left, span.right);
-            fill_rect(
-                buffer,
-                width,
-                height,
-                x,
-                y,
-                width_px,
-                row_height,
-                pack_rgb(span.color),
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_row_decorations(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    snap: &TermSnapshot,
-    row: &RowSnapshot,
-    row_idx: u32,
-    row_top: f32,
-    cell_w: f32,
-    cell_h: f32,
-    gutter_w: i32,
-    block_cursor: Option<(u32, u32)>,
-    has_background_image: bool,
-) {
-    for col in 0..visible_row_cols(snap, row) {
-        let cell_x = gutter_w as f32 + col as f32 * cell_w;
-        let painted =
-            resolve_painted_cell(snap, row, row_idx, col, block_cursor, has_background_image);
-        renderer41::decorations::cell_decoration_spans(
-            snap,
-            row,
-            col as usize,
-            (cell_x, row_top, cell_w, cell_h),
-            painted.fg,
-            |(x, y, w, h), color| {
-                let (x, w) = pixel_span(x, x + w);
-                let (y, h) = pixel_span(y, y + h);
-                fill_rect_rgba(buffer, width, height, PixelRect { x, y, w, h }, color, 255);
-            },
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_command_editor(
     font_system: &mut FontSystem,
@@ -1363,65 +1111,6 @@ fn paint_status_line_chrome(
     );
 }
 
-fn blend_rgba_over(
-    dst: u32,
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-) -> u32 {
-    if a == 255 {
-        return ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
-    }
-    if a == 0 {
-        return dst;
-    }
-    let alpha = a as u32;
-    let inv = 255 - alpha;
-    let dr = (dst >> 16) & 0xff;
-    let dg = (dst >> 8) & 0xff;
-    let db = dst & 0xff;
-    let out_r = (r as u32 * alpha + dr * inv + 127) / 255;
-    let out_g = (g as u32 * alpha + dg * inv + 127) / 255;
-    let out_b = (b as u32 * alpha + db * inv + 127) / 255;
-    (out_r << 16) | (out_g << 8) | out_b
-}
-
-fn paint_cursor_overlay(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    snap: &TermSnapshot,
-    cursor_visible: bool,
-    cursor_shape: CursorShape,
-    layout: &FrameLayout,
-) {
-    if !cursor_visible || cursor_shape == CursorShape::Block {
-        return;
-    }
-    let Some((row, col)) = snap.cursor else {
-        return;
-    };
-    let cursor = text_cursor(snap, row, col);
-    for row in &snap.rows {
-        let index = row.screen_row as i32;
-        if !cursor.rows.contains(&index)
-            || cursor_shape == CursorShape::Underline && index != cursor.rows.end - 1
-            || row_hidden_by_sticky_prompt(row, snap, layout)
-        {
-            continue;
-        }
-        let Some(([x, y, w, h], color)) =
-            renderer41::paint::bar_cursor_rect(snap, row, cursor.col, cursor_shape, layout)
-        else {
-            continue;
-        };
-        let (x, w) = pixel_span(x, x + w);
-        let (y, h) = pixel_span(y, y + h);
-        fill_rect(buffer, width, height, x, y, w, h, pack_rgb(color));
-    }
-}
-
 fn paint_gutter_markers(
     buffer: &mut [u32],
     width: usize,
@@ -1458,112 +1147,6 @@ fn paint_gutter_markers(
     }
 }
 
-fn blit_glyph(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    dst_x: i32,
-    dst_y: i32,
-    glyph: &RasterizedGlyph,
-    fg: Srgb<u8>,
-) {
-    let glyph_w = glyph.width as f32;
-    let glyph_h = glyph.height as f32;
-    blit_glyph_region(
-        buffer,
-        width,
-        height,
-        (dst_x as f32..dst_x as f32 + glyph_w, 0.0..glyph_w),
-        (dst_y as f32..dst_y as f32 + glyph_h, 0.0..glyph_h),
-        glyph,
-        fg,
-        (0.0, 0.0),
-    );
-}
-
-fn blit_glyph_region(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    (x, tex_x): (std::ops::Range<f32>, std::ops::Range<f32>),
-    (y, tex_y): (std::ops::Range<f32>, std::ops::Range<f32>),
-    glyph: &RasterizedGlyph,
-    fg: Srgb<u8>,
-    (shear, baseline_y): (f32, f32),
-) {
-    let glyph_w = glyph.width as usize;
-    let glyph_h = glyph.height as usize;
-    let sample_x = (tex_x.end - tex_x.start) / (x.end - x.start);
-    let sample_y = (tex_y.end - tex_y.start) / (y.end - y.start);
-    let pixel_start = |edge: f32| (edge - 0.5).ceil().max(0.0) as usize;
-    for py in pixel_start(y.start)..pixel_start(y.end).min(height) {
-        let gy = (tex_y.start + (py as f32 + 0.5 - y.start) * sample_y) as usize;
-        let shift = shear * (baseline_y - (py as f32 + 0.5));
-        let left = x.start + shift;
-        let right = x.end + shift;
-        for px in pixel_start(left)..pixel_start(right).min(width) {
-            let gx = (tex_x.start + (px as f32 + 0.5 - left) * sample_x) as usize;
-
-            let src = (gy.min(glyph_h - 1) * glyph_w + gx.min(glyph_w - 1)) * 4;
-            let alpha = glyph.bitmap[src + 3] as u32;
-            if alpha == 0 {
-                continue;
-            }
-
-            let (src_r, src_g, src_b) = if glyph.is_color {
-                (
-                    glyph.bitmap[src] as u32,
-                    glyph.bitmap[src + 1] as u32,
-                    glyph.bitmap[src + 2] as u32,
-                )
-            } else {
-                (
-                    fg.red as u32 * alpha / 255,
-                    fg.green as u32 * alpha / 255,
-                    fg.blue as u32 * alpha / 255,
-                )
-            };
-
-            let idx = py * width + px;
-            let dst = buffer[idx];
-            let dst_r = (dst >> 16) & 0xFF;
-            let dst_g = (dst >> 8) & 0xFF;
-            let dst_b = dst & 0xFF;
-            let inv = 255 - alpha;
-            let out_r = src_r + dst_r * inv / 255;
-            let out_g = src_g + dst_g * inv / 255;
-            let out_b = src_b + dst_b * inv / 255;
-            buffer[idx] = (out_r << 16) | (out_g << 8) | out_b;
-        }
-    }
-}
-
-fn clear(
-    buffer: &mut [u32],
-    color: u32,
-) {
-    buffer.fill(color);
-}
-
-#[derive(Clone, Copy)]
-struct PixelRect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-fn rect_i32(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) -> PixelRect {
-    let (x, w) = pixel_span(x, x + w);
-    let (y, h) = pixel_span(y, y + h);
-    PixelRect { x, y, w, h }
-}
-
 fn paint_card_spans(
     buffer: &mut [u32],
     width: usize,
@@ -1580,76 +1163,8 @@ fn paint_card_spans(
     }
 }
 
-fn fill_rect_rgba(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    rect: PixelRect,
-    color: Srgb<u8>,
-    alpha: u8,
-) {
-    if alpha == 255 {
-        fill_rect(
-            buffer,
-            width,
-            height,
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            pack_rgb(color),
-        );
-        return;
-    }
-
-    let left = rect.x.clamp(0, width as i32);
-    let top = rect.y.clamp(0, height as i32);
-    let right = (rect.x + rect.w).clamp(0, width as i32);
-    let bottom = (rect.y + rect.h).clamp(0, height as i32);
-    if left >= right || top >= bottom {
-        return;
-    }
-    for row in top as usize..bottom as usize {
-        let start = row * width + left as usize;
-        let end = row * width + right as usize;
-        for pixel in &mut buffer[start..end] {
-            *pixel = blend_rgba_over(*pixel, color.red, color.green, color.blue, alpha);
-        }
-    }
-}
-
-fn fill_rect(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    color: u32,
-) {
-    let left = x.clamp(0, width as i32);
-    let top = y.clamp(0, height as i32);
-    let right = (x + w).clamp(0, width as i32);
-    let bottom = (y + h).clamp(0, height as i32);
-    if left >= right || top >= bottom {
-        return;
-    }
-    for row in top as usize..bottom as usize {
-        let start = row * width + left as usize;
-        let end = row * width + right as usize;
-        buffer[start..end].fill(color);
-    }
-}
-
-fn pack_rgb(color: Srgb<u8>) -> u32 {
-    ((color.red as u32) << 16) | ((color.green as u32) << 8) | color.blue as u32
-}
-
 #[cfg(test)]
 mod tests {
-    use renderer41::text::terminal_glyph_y;
-
     use super::*;
 
     #[cfg(feature = "oxideav")]
@@ -1674,127 +1189,6 @@ mod tests {
         assert!(deadline.is_some());
         background.set_dim(0.0);
         assert_eq!(background.paint(&mut buffer, 1, 1), (false, None));
-    }
-
-    #[test]
-    fn last_column_block_cursor_leaves_the_margins_background_visible() {
-        let mut snap = test_snapshot(2, 1, &[0]);
-        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
-        for (has_wallpaper, explicit, right_color) in [
-            (false, false, pack_rgb(snap.palette.bg)),
-            (true, false, 0x00ff00),
-            (true, true, 0x0000ff),
-        ] {
-            let row = Arc::make_mut(&mut snap.rows[0]);
-            row.bg[1] = if explicit {
-                Srgb::new(0, 0, 255)
-            } else {
-                snap.palette.bg
-            };
-            row.bg_source[1] = if explicit {
-                terminal41::ColorSource::Direct
-            } else {
-                terminal41::ColorSource::Default
-            };
-            let mut buffer = [0x00ff00; 10];
-            paint_row_backgrounds(
-                &mut buffer,
-                10,
-                1,
-                &snap,
-                &snap.rows[0],
-                0,
-                0.0,
-                4.0,
-                1.0,
-                0,
-                Some((0, 1)),
-                has_wallpaper,
-            );
-            assert_eq!(&buffer[4..8], &[0xff0000; 4]);
-            assert_eq!(&buffer[8..10], &[right_color; 2]);
-        }
-    }
-
-    #[test]
-    fn software_blit_keeps_the_fairfax_accent_inside_its_row() {
-        let mut fonts = FontSystem::new(None, 16.0, 4);
-        let glyph = fonts
-            .shape_row(&["\u{1e4c}".into()], &[CellAttrs::empty()])
-            .remove(0);
-        let raster = GlyphCache::new()
-            .get_or_rasterize(&fonts, GlyphRasterRequest::unscaled(&glyph, [0; 3]));
-        let layout = renderer41::text::GlyphLayout::line(terminal41::LineAttr::Normal);
-        let row_height = fonts.cell_height as usize;
-        let y = terminal_glyph_y(
-            false,
-            1.0,
-            row_height as f32,
-            layout,
-            fonts.baseline_offset() - raster.bearing_y as f32 - glyph.y_offset,
-            0.0..raster.height as f32,
-            raster.ink_rows,
-        )
-        .unwrap();
-        let width = raster.width as usize;
-        let height = row_height + 2;
-        let mut buffer = vec![0; width * height];
-        let x = 0.0..width as f32;
-        blit_glyph_region(
-            &mut buffer,
-            width,
-            height,
-            (x.clone(), x),
-            y,
-            &raster,
-            Srgb::new(255, 255, 255),
-            (0.0, 0.0),
-        );
-        assert!(buffer[..width].iter().all(|&pixel| pixel == 0));
-        assert!(buffer[width..2 * width].iter().any(|&pixel| pixel != 0));
-        assert!(
-            buffer[(row_height + 1) * width..]
-                .iter()
-                .all(|&pixel| pixel == 0)
-        );
-    }
-
-    #[test]
-    fn target_resolution_blit_samples_each_physical_pixel_across_row_halves() {
-        let raster = RasterizedGlyph {
-            bitmap: (1..=16).flat_map(|red| [red, 0, 0, 255]).collect(),
-            width: 4,
-            height: 4,
-            bearing_x: 0,
-            bearing_y: 0,
-            is_color: true,
-        };
-        let mut buffer = [0; 16];
-        for (row_top, attr) in [
-            (0.0, LineAttr::DoubleHeightTop),
-            (2.0, LineAttr::DoubleHeightBottom),
-        ] {
-            let layout = renderer41::text::GlyphLayout::line(attr);
-            let x = raster_glyph_x(0.0, 2.0, layout, 0.0, 0.0..4.0, 2.0).unwrap();
-            let y = raster_terminal_glyph_y(false, row_top, 2.0, layout, 0.0, 0.0..4.0, None, 2.0)
-                .unwrap();
-            assert_eq!(x, (0.0..4.0, 0.0..4.0));
-            assert_eq!(y, (row_top..row_top + 2.0, row_top..row_top + 2.0));
-            blit_glyph_region(
-                &mut buffer,
-                4,
-                4,
-                x,
-                y,
-                &raster,
-                Srgb::new(255, 255, 255),
-                (0.0, 0.0),
-            );
-        }
-        assert_eq!(
-            buffer,
-            std::array::from_fn(|index| ((index + 1) as u32) << 16)
-        );
     }
 
     #[test]
@@ -1828,94 +1222,6 @@ mod tests {
         let normal = paint(&snap);
         snap.screen_reverse = true;
         assert_eq!(paint(&snap), normal);
-    }
-
-    #[test]
-    fn resize_with_same_column_count_paints_the_extra_pixel() {
-        let mut snap = test_snapshot(2, 1, &[0]);
-        let row = Arc::make_mut(&mut snap.rows[0]);
-        row.bg[0] = Srgb::new(255, 0, 0);
-        row.bg[1] = Srgb::new(0, 0, 255);
-        for width in [8, 9, 10, 11] {
-            let mut buffer = vec![0; width];
-            paint_row_backgrounds(
-                &mut buffer,
-                width,
-                1,
-                &snap,
-                &snap.rows[0],
-                0,
-                0.0,
-                4.0,
-                1.0,
-                0,
-                None,
-                false,
-            );
-            assert_eq!(&buffer[..4], &[0xff0000; 4]);
-            assert!(buffer[4..].iter().all(|pixel| *pixel == 0x0000ff));
-        }
-    }
-
-    #[test]
-    fn bar_cursor_uses_double_width_cell_geometry_and_foreground() {
-        let mut snap = test_snapshot(4, 1, &[0]);
-        snap.cursor = Some((0, 1));
-        snap.palette.cursor = None;
-        let row = Arc::make_mut(&mut snap.rows[0]);
-        row.line_attr = terminal41::LineAttr::DoubleWidth;
-        row.fg[1] = Srgb::new(0, 255, 0);
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        };
-        let mut buffer = [0; 32 * 16];
-        paint_cursor_overlay(&mut buffer, 32, 16, &snap, true, CursorShape::Beam, &layout);
-        assert_eq!(&buffer[16..18], &[0x00ff00; 2]);
-        assert_eq!(buffer[8], 0);
-        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
-        paint_cursor_overlay(
-            &mut buffer,
-            32,
-            16,
-            &snap,
-            true,
-            CursorShape::Underline,
-            &layout,
-        );
-        assert_eq!(&buffer[15 * 32 + 16..], &[0xff0000; 16]);
-    }
-
-    #[test]
-    fn reverse_video_cursor_bars_change_the_painted_pixels() {
-        let mut snap = test_snapshot(1, 1, &[0]);
-        snap.cursor = Some((0, 0));
-        snap.palette.cursor = None;
-        let row = Arc::make_mut(&mut snap.rows[0]);
-        row.attrs[0] = CellAttrs::REVERSE;
-        row.fg[0] = Srgb::new(255, 0, 0);
-        row.bg[0] = Srgb::new(0, 0, 255);
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        };
-        for shape in [CursorShape::Beam, CursorShape::Underline] {
-            let off = [0xff0000; 8 * 16];
-            let mut on = off;
-            paint_cursor_overlay(&mut on, 8, 16, &snap, true, shape, &layout);
-            assert_ne!(on, off);
-            assert!(on.contains(&0x0000ff));
-        }
     }
 
     #[test]

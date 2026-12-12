@@ -1,0 +1,495 @@
+use config41::CursorShape;
+use font41::FontSystem;
+use renderer41::layout::FrameLayout;
+use renderer41::layout::row_hidden_by_sticky_prompt;
+use renderer41::layout::snapshot_row_y;
+use renderer41::paint::TextCursor;
+use renderer41::paint::cell_background_spans;
+use renderer41::paint::gutter_fill_bg_for_col0;
+use renderer41::paint::resolve_painted_cell;
+use renderer41::paint::text_cursor;
+use renderer41::paint::visible_row_cols;
+use renderer41::text::collect_row_glyphs;
+use renderer41::text::drcs_geometry_class;
+use renderer41::text::raster_glyph_x;
+use renderer41::text::raster_terminal_glyph_y;
+use renderer41::text::terminal_ink_rows;
+use terminal41::RowSnapshot;
+use terminal41::TermSnapshot;
+
+use super::glyph_cache::GlyphCache;
+use super::raster::blit_glyph_region;
+use super::raster::fill_rect;
+use super::raster::fill_rect_rgba;
+use super::raster::pack_rgb;
+use super::raster::pixel_edge;
+use super::raster::pixel_span;
+use super::raster::rect_i32;
+
+pub(super) struct RowPaint<'a> {
+    pub(super) snap: &'a TermSnapshot,
+    pub(super) layout: &'a FrameLayout,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) has_background_image: bool,
+}
+
+pub(super) struct VisibleCursor {
+    shape: CursorShape,
+    text: TextCursor,
+}
+
+pub(super) fn visible_cursor(
+    snap: &TermSnapshot,
+    visible: bool,
+    shape: CursorShape,
+) -> Option<VisibleCursor> {
+    let (row, col) = snap.cursor?;
+    visible.then(|| VisibleCursor {
+        shape,
+        text: text_cursor(snap, row, col),
+    })
+}
+
+struct DrawableRow<'a> {
+    row: &'a RowSnapshot,
+    top: f32,
+    cell_w: f32,
+    visible_cols: u32,
+    block_cursor: Option<(u32, u32)>,
+}
+
+fn drawable_rows<'a>(
+    paint: &'a RowPaint<'_>,
+    cursor: Option<&'a VisibleCursor>,
+) -> impl Iterator<Item = DrawableRow<'a>> {
+    let RowPaint {
+        snap,
+        layout,
+        height,
+        ..
+    } = *paint;
+    let surface_bottom = height as f32;
+    let terminal_bottom = snap
+        .status_line_row
+        .map_or(surface_bottom, |row| snapshot_row_y(row, snap, layout));
+    let block_cursor = cursor.filter(|cursor| cursor.shape == CursorShape::Block);
+
+    snap.rows.iter().filter_map(move |row| {
+        if row_hidden_by_sticky_prompt(row, snap, layout) {
+            return None;
+        }
+        let index = row.screen_row;
+        let top = snapshot_row_y(index, snap, layout);
+        let bottom = if snap.status_line_row == Some(index) {
+            surface_bottom
+        } else {
+            terminal_bottom
+        };
+        // Shifted rows can fall below the status row.
+        if pixel_edge(top) >= pixel_edge(bottom) {
+            return None;
+        }
+        Some(DrawableRow {
+            row,
+            top,
+            cell_w: layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell()),
+            visible_cols: visible_row_cols(snap, row),
+            block_cursor: block_cursor
+                .filter(|cursor| cursor.text.rows.contains(&(index as i32)))
+                .map(|cursor| (index, cursor.text.col)),
+        })
+    })
+}
+
+pub(super) fn paint_backgrounds(
+    buffer: &mut [u32],
+    paint: &RowPaint<'_>,
+    cursor: Option<&VisibleCursor>,
+) {
+    let RowPaint {
+        snap,
+        layout,
+        width,
+        height,
+        has_background_image,
+    } = *paint;
+    let gutter_w = layout.gutter_px as i32;
+    for drawable in drawable_rows(paint, cursor).filter(|drawable| !drawable.row.block_separator) {
+        let DrawableRow {
+            row,
+            top,
+            cell_w,
+            visible_cols,
+            block_cursor,
+        } = drawable;
+        let index = row.screen_row;
+        let (y, row_height) = pixel_span(top, top + layout.cell_h);
+        for col in 0..visible_cols {
+            let cell_x = layout.gutter_px + col as f32 * cell_w;
+            let painted =
+                resolve_painted_cell(snap, row, index, col, block_cursor, has_background_image);
+            if col == 0
+                && gutter_w > 0
+                && let Some(gutter_bg) =
+                    gutter_fill_bg_for_col0(snap, row, index, block_cursor, has_background_image)
+            {
+                fill_rect(
+                    buffer,
+                    width,
+                    height,
+                    0,
+                    y,
+                    gutter_w,
+                    row_height,
+                    pack_rgb(gutter_bg),
+                );
+            }
+            for span in cell_background_spans(
+                snap,
+                row,
+                index,
+                col,
+                &painted,
+                has_background_image,
+                (cell_x, cell_w, width as f32),
+            ) {
+                let (x, width_px) = pixel_span(span.left, span.right);
+                fill_rect(
+                    buffer,
+                    width,
+                    height,
+                    x,
+                    y,
+                    width_px,
+                    row_height,
+                    pack_rgb(span.color),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn paint_content(
+    buffer: &mut [u32],
+    paint: &RowPaint<'_>,
+    cursor: Option<&VisibleCursor>,
+    font_system: &mut FontSystem,
+    glyph_cache: &mut GlyphCache,
+    blink_off: bool,
+    rapid_blink_off: bool,
+    has_wallpaper: bool,
+) {
+    let RowPaint {
+        snap,
+        layout,
+        width,
+        height,
+        ..
+    } = *paint;
+    let baseline = font_system.baseline_offset();
+    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
+        geometry,
+        glyphs: &snap.drcs_glyphs,
+    });
+    for drawable in drawable_rows(paint, cursor) {
+        let DrawableRow {
+            row,
+            top,
+            cell_w,
+            visible_cols,
+            block_cursor,
+        } = drawable;
+        if row.block_separator {
+            let (x, y, w, h) = renderer41::decorations::block_separator_span(snap, top, layout);
+            fill_rect_rgba(
+                buffer,
+                width,
+                height,
+                rect_i32(x, y, w, h),
+                renderer41::paint::block_separator_foreground(snap, has_wallpaper),
+                72,
+            );
+            continue;
+        }
+        paint_decorations(buffer, paint, &drawable);
+        let glyphs = collect_row_glyphs(
+            font_system,
+            snap,
+            row,
+            row.screen_row,
+            visible_cols,
+            block_cursor,
+            blink_off,
+            rapid_blink_off,
+        );
+        for glyph in glyphs {
+            let request = glyph.raster_request(drcs);
+            let raster_scale = request.raster_scale;
+            let raster = glyph_cache.get_or_rasterize(font_system, request);
+            if raster.width == 0 || raster.height == 0 {
+                continue;
+            }
+            let Some(x) = raster_glyph_x(
+                glyph.col as f32 * cell_w + layout.gutter_px,
+                layout.cell_w,
+                glyph.layout,
+                raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
+                0.0..raster.width as f32,
+                raster_scale[0],
+            ) else {
+                continue;
+            };
+            let Some(y) = raster_terminal_glyph_y(
+                glyph.fills_cell,
+                top,
+                layout.cell_h,
+                glyph.layout,
+                baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
+                0.0..raster.height as f32,
+                terminal_ink_rows(
+                    raster.ink_rows,
+                    raster.is_color,
+                    layout.cell_h,
+                    font_system.cell_height,
+                ),
+                raster_scale[1],
+            ) else {
+                continue;
+            };
+            blit_glyph_region(
+                buffer,
+                width,
+                height,
+                x,
+                y,
+                &raster,
+                glyph.fg,
+                (
+                    renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
+                    glyph.layout.baseline_y(top, layout.cell_h, baseline),
+                ),
+            );
+        }
+    }
+}
+
+fn paint_decorations(
+    buffer: &mut [u32],
+    paint: &RowPaint<'_>,
+    drawable: &DrawableRow<'_>,
+) {
+    let RowPaint {
+        snap,
+        layout,
+        width,
+        height,
+        has_background_image,
+    } = *paint;
+    let DrawableRow {
+        row,
+        top,
+        cell_w,
+        visible_cols,
+        block_cursor,
+    } = *drawable;
+    for col in 0..visible_cols {
+        let cell_x = layout.gutter_px + col as f32 * cell_w;
+        let painted = resolve_painted_cell(
+            snap,
+            row,
+            row.screen_row,
+            col,
+            block_cursor,
+            has_background_image,
+        );
+        renderer41::decorations::cell_decoration_spans(
+            snap,
+            row,
+            col as usize,
+            (cell_x, top, cell_w, layout.cell_h),
+            painted.fg,
+            |(x, y, w, h), color| {
+                fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, 255);
+            },
+        );
+    }
+}
+
+pub(super) fn paint_cursor_overlay(
+    buffer: &mut [u32],
+    paint: &RowPaint<'_>,
+    cursor: Option<&VisibleCursor>,
+) {
+    let Some(cursor) = cursor.filter(|cursor| cursor.shape != CursorShape::Block) else {
+        return;
+    };
+    let RowPaint {
+        snap,
+        layout,
+        width,
+        height,
+        ..
+    } = *paint;
+    let VisibleCursor { shape, text } = cursor;
+    for row in &snap.rows {
+        let index = row.screen_row as i32;
+        if !text.rows.contains(&index)
+            || *shape == CursorShape::Underline && index != text.rows.end - 1
+            || row_hidden_by_sticky_prompt(row, snap, layout)
+        {
+            continue;
+        }
+        let Some(([x, y, w, h], color)) =
+            renderer41::paint::bar_cursor_rect(snap, row, text.col, *shape, layout)
+        else {
+            continue;
+        };
+        let (x, w) = pixel_span(x, x + w);
+        let (y, h) = pixel_span(y, y + h);
+        fill_rect(buffer, width, height, x, y, w, h, pack_rgb(color));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use font41::attrs::CellAttrs;
+    use palette::Srgb;
+    use terminal41::ColorSource;
+    use terminal41::LineAttr;
+
+    use super::super::tests::test_snapshot;
+    use super::*;
+
+    fn layout(
+        cell_w: f32,
+        cell_h: f32,
+    ) -> FrameLayout {
+        FrameLayout {
+            cell_w,
+            cell_h,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        }
+    }
+
+    #[test]
+    fn last_column_block_cursor_leaves_the_margins_background_visible() {
+        let mut snap = test_snapshot(2, 1, &[0]);
+        snap.cursor = Some((0, 1));
+        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        let layout = layout(4.0, 1.0);
+        for (has_background_image, explicit, right_color) in [
+            (false, false, pack_rgb(snap.palette.bg)),
+            (true, false, 0x00ff00),
+            (true, true, 0x0000ff),
+        ] {
+            let row = Arc::make_mut(&mut snap.rows[0]);
+            row.bg[1] = if explicit {
+                Srgb::new(0, 0, 255)
+            } else {
+                snap.palette.bg
+            };
+            row.bg_source[1] = if explicit {
+                ColorSource::Direct
+            } else {
+                ColorSource::Default
+            };
+            let mut buffer = [0x00ff00; 10];
+            let paint = RowPaint {
+                snap: &snap,
+                layout: &layout,
+                width: 10,
+                height: 1,
+                has_background_image,
+            };
+            let cursor = visible_cursor(&snap, true, CursorShape::Block);
+            paint_backgrounds(&mut buffer, &paint, cursor.as_ref());
+            assert_eq!(&buffer[4..8], &[0xff0000; 4]);
+            assert_eq!(&buffer[8..10], &[right_color; 2]);
+        }
+    }
+
+    #[test]
+    fn resize_with_same_column_count_paints_the_extra_pixel() {
+        let mut snap = test_snapshot(2, 1, &[0]);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.bg[0] = Srgb::new(255, 0, 0);
+        row.bg[1] = Srgb::new(0, 0, 255);
+        let layout = layout(4.0, 1.0);
+        for width in [8, 9, 10, 11] {
+            let mut buffer = vec![0; width];
+            let paint = RowPaint {
+                snap: &snap,
+                layout: &layout,
+                width,
+                height: 1,
+                has_background_image: false,
+            };
+            paint_backgrounds(&mut buffer, &paint, None);
+            assert_eq!(&buffer[..4], &[0xff0000; 4]);
+            assert!(buffer[4..].iter().all(|pixel| *pixel == 0x0000ff));
+        }
+    }
+
+    #[test]
+    fn bar_cursor_uses_double_width_cell_geometry_and_foreground() {
+        let mut snap = test_snapshot(4, 1, &[0]);
+        snap.cursor = Some((0, 1));
+        snap.palette.cursor = None;
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.line_attr = LineAttr::DoubleWidth;
+        row.fg[1] = Srgb::new(0, 255, 0);
+        let layout = layout(8.0, 16.0);
+        let mut buffer = [0; 32 * 16];
+        let paint_bar = |buffer: &mut [u32], snap: &TermSnapshot, shape| {
+            let paint = RowPaint {
+                snap,
+                layout: &layout,
+                width: 32,
+                height: 16,
+                has_background_image: false,
+            };
+            let cursor = visible_cursor(snap, true, shape);
+            paint_cursor_overlay(buffer, &paint, cursor.as_ref());
+        };
+        paint_bar(&mut buffer, &snap, CursorShape::Beam);
+        assert_eq!(&buffer[16..18], &[0x00ff00; 2]);
+        assert_eq!(buffer[8], 0);
+        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        paint_bar(&mut buffer, &snap, CursorShape::Underline);
+        assert_eq!(&buffer[15 * 32 + 16..], &[0xff0000; 16]);
+    }
+
+    #[test]
+    fn reverse_video_cursor_bars_change_the_painted_pixels() {
+        let mut snap = test_snapshot(1, 1, &[0]);
+        snap.cursor = Some((0, 0));
+        snap.palette.cursor = None;
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::REVERSE;
+        row.fg[0] = Srgb::new(255, 0, 0);
+        row.bg[0] = Srgb::new(0, 0, 255);
+        let layout = layout(8.0, 16.0);
+        let paint = RowPaint {
+            snap: &snap,
+            layout: &layout,
+            width: 8,
+            height: 16,
+            has_background_image: false,
+        };
+        for shape in [CursorShape::Beam, CursorShape::Underline] {
+            let off = [0xff0000; 8 * 16];
+            let mut on = off;
+            let cursor = visible_cursor(&snap, true, shape);
+            paint_cursor_overlay(&mut on, &paint, cursor.as_ref());
+            assert_ne!(on, off);
+            assert!(on.contains(&0x0000ff));
+        }
+    }
+}

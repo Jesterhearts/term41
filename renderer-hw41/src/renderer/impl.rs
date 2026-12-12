@@ -79,8 +79,6 @@ use geometry::RenderGeometry;
 use geometry::RowGeometry;
 use geometry::append_cached_row_geometry;
 use geometry::dirty_rect_clear_geometry;
-#[cfg(test)]
-use geometry::fg_batch_for_page;
 use geometry::push_fg_quad;
 use geometry::push_terminal_dirty_rect;
 use gutter::append_gutter_marker;
@@ -89,7 +87,6 @@ use gutter::gutter_marker_color;
 use images::ImageGeometry;
 use images::ImageQuad;
 use images::clip_image_quad;
-use images::image_batch_for_page;
 use images::image_vertex_z;
 use layers::IMAGE_DEPTH_FORMAT;
 use layers::ImageDepthLayer;
@@ -110,8 +107,6 @@ use row_cache::row_blink_key;
 use row_cache::row_cursor_key;
 use row_cache::row_suspended_by_terminal_area;
 use uploads::GeometryUpload;
-#[cfg(test)]
-use uploads::PageDrawRange;
 use uploads::PageGeometryUpload;
 use uploads::RendererUploads;
 use uploads::upload_fg_geometry;

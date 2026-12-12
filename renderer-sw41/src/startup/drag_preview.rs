@@ -6,8 +6,8 @@ use terminal41::TermSnapshot;
 use unicode_segmentation::UnicodeSegmentation;
 use utils41::blend_colors;
 
-use super::fill_rect;
-use super::pack_rgb;
+use super::raster::fill_rect;
+use super::raster::pack_rgb;
 use super::tab_bar::paint_tab_label;
 
 const WIDTH: usize = 144;

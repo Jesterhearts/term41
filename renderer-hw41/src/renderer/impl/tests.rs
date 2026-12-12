@@ -369,26 +369,19 @@ mod geometry_tests {
     use terminal41::test_support::empty_snapshot;
 
     use super::ClipRect;
-    use super::FgGeometry;
-    use super::FgVertex;
     use super::FrameLayout;
-    use super::ImageGeometry;
     use super::ImageQuad;
-    use super::PageDrawRange;
-    use super::PageGeometryUpload;
     use super::RenderGeometry;
     use super::RowGeometry;
     use super::TermSnapshot;
     use super::append_gutter_marker;
     use super::clip_image_quad;
     use super::dirty_rect_clear_geometry;
-    use super::fg_batch_for_page;
     use super::frame::append_block_separator_row;
     use super::frame::cell_background_cutout;
     use super::frame::surface_clear_color;
     use super::gutter_fill_bg_for_col0;
     use super::gutter_marker_color;
-    use super::image_batch_for_page;
     use super::image_vertex_z;
     use super::push_terminal_dirty_rect;
     use super::row_suspended_by_terminal_area;
@@ -633,22 +626,6 @@ mod geometry_tests {
     }
 
     #[test]
-    fn image_batches_coalesce_adjacent_page_runs_only() {
-        let mut geometry = ImageGeometry::default();
-        image_batch_for_page(&mut geometry, 0);
-        image_batch_for_page(&mut geometry, 0);
-        image_batch_for_page(&mut geometry, 1);
-        image_batch_for_page(&mut geometry, 0);
-
-        let pages: Vec<usize> = geometry
-            .batches
-            .iter()
-            .map(|batch| batch.page_index)
-            .collect();
-        assert_eq!(pages, vec![0, 1, 0]);
-    }
-
-    #[test]
     fn gutter_marker_geometry_is_row_local() {
         let mut row = blank_row(0, 4, &ColorPalette::default());
         let mut geometry = RowGeometry::default();
@@ -808,52 +785,5 @@ mod geometry_tests {
     ) {
         assert!((actual[0] - expected[0]).abs() < f32::EPSILON * 8.0);
         assert!((actual[1] - expected[1]).abs() < f32::EPSILON * 8.0);
-    }
-
-    #[test]
-    fn fg_batches_coalesce_adjacent_page_runs_only() {
-        let mut geometry = FgGeometry::default();
-        fg_batch_for_page(&mut geometry, 0);
-        fg_batch_for_page(&mut geometry, 0);
-        fg_batch_for_page(&mut geometry, 1);
-        fg_batch_for_page(&mut geometry, 0);
-
-        let pages: Vec<usize> = geometry
-            .batches
-            .iter()
-            .map(|batch| batch.page_index)
-            .collect();
-        assert_eq!(pages, vec![0, 1, 0]);
-    }
-
-    #[test]
-    fn page_geometry_upload_records_draw_ranges_without_rewriting_indices() {
-        let vertex = FgVertex {
-            pos: [0.0, 0.0],
-            uv: [0.0, 0.0],
-            color: 0,
-            flags: 0,
-        };
-        let mut upload = PageGeometryUpload::default();
-
-        upload.push_batch(2, &[vertex; 4], &[0, 1, 2, 2, 1, 3]);
-        upload.push_batch(3, &[vertex; 4], &[0, 1, 2, 2, 1, 3]);
-
-        assert_eq!(
-            upload.ranges,
-            vec![
-                PageDrawRange {
-                    page_index: 2,
-                    index_start: 0,
-                    index_count: 6,
-                },
-                PageDrawRange {
-                    page_index: 3,
-                    index_start: 6,
-                    index_count: 6,
-                },
-            ]
-        );
-        assert_eq!(upload.indices, vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
     }
 }

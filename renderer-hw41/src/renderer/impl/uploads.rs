@@ -2,6 +2,7 @@ use super::FgGeometry;
 use super::FgVertex;
 use super::ImageGeometry;
 use super::ImageVertex;
+use super::geometry::PageGeometry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PageDrawRange {
@@ -119,15 +120,21 @@ impl<V> Default for PageGeometryUpload<V> {
 }
 
 impl<V: bytemuck::Pod + Copy> PageGeometryUpload<V> {
-    pub(super) fn clear(&mut self) {
+    fn prepare_batches(
+        &mut self,
+        geometry: &PageGeometry<V>,
+    ) {
         self.vertices.clear();
         self.indices.clear();
         self.ranges.clear();
         self.has_vertices = false;
         self.has_indices = false;
+        for batch in &geometry.batches {
+            self.push_batch(batch.page_index, &batch.vertices, &batch.indices);
+        }
     }
 
-    pub(super) fn push_batch(
+    fn push_batch(
         &mut self,
         page_index: usize,
         vertices: &[V],
@@ -183,11 +190,7 @@ pub(super) fn upload_fg_geometry(
     upload: &mut PageGeometryUpload<FgVertex>,
     geometry: &FgGeometry,
 ) {
-    upload.clear();
-    for batch in &geometry.batches {
-        upload.push_batch(batch.page_index, &batch.vertices, &batch.indices);
-    }
-    upload.upload(device, queue, "fg_verts", "fg_idx");
+    upload_page_geometry(device, queue, upload, geometry, "fg_verts", "fg_idx");
 }
 
 pub(super) fn upload_image_geometry(
@@ -196,11 +199,19 @@ pub(super) fn upload_image_geometry(
     upload: &mut PageGeometryUpload<ImageVertex>,
     geometry: &ImageGeometry,
 ) {
-    upload.clear();
-    for batch in &geometry.batches {
-        upload.push_batch(batch.page_index, &batch.vertices, &batch.indices);
-    }
-    upload.upload(device, queue, "img_verts", "img_idx");
+    upload_page_geometry(device, queue, upload, geometry, "img_verts", "img_idx");
+}
+
+fn upload_page_geometry<V: bytemuck::Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    upload: &mut PageGeometryUpload<V>,
+    geometry: &PageGeometry<V>,
+    vertex_label: &'static str,
+    index_label: &'static str,
+) {
+    upload.prepare_batches(geometry);
+    upload.upload(device, queue, vertex_label, index_label);
 }
 
 #[derive(Default)]
@@ -226,4 +237,86 @@ pub(super) struct RendererUploads {
     pub(super) under_image: PageGeometryUpload<ImageVertex>,
     pub(super) middle_image: PageGeometryUpload<ImageVertex>,
     pub(super) over_image: PageGeometryUpload<ImageVertex>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ClipRect;
+    use super::super::geometry::push_fg_quad;
+    use super::super::geometry::push_page_quad;
+    use super::super::images::ImageQuad;
+    use super::super::images::clip_image_quad;
+    use super::*;
+
+    #[test]
+    fn foreground_and_image_uploads_keep_separated_runs_of_the_same_page() {
+        let mut foreground = FgGeometry::default();
+        let mut images = ImageGeometry::default();
+        let clip = ClipRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        };
+        for (index, page) in [2, 2, 3, 2].into_iter().enumerate() {
+            push_fg_quad(
+                &mut foreground,
+                page,
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                [0.0, 0.0, 1.0, 1.0],
+                index as u32,
+                false,
+            );
+            let vertices = clip_image_quad(
+                ImageQuad {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 1.0,
+                    bottom: 1.0,
+                    u0: 0.0,
+                    v0: 0.0,
+                    u1: 1.0,
+                    v1: 1.0,
+                    z: index as f32 / 4.0,
+                },
+                clip,
+            )
+            .unwrap();
+            push_page_quad(&mut images, page, &vertices);
+        }
+
+        let mut foreground_upload = PageGeometryUpload::default();
+        foreground_upload.prepare_batches(&foreground);
+        let mut image_upload = PageGeometryUpload::default();
+        image_upload.prepare_batches(&images);
+
+        let expected_ranges = [
+            PageDrawRange {
+                page_index: 2,
+                index_start: 0,
+                index_count: 12,
+            },
+            PageDrawRange {
+                page_index: 3,
+                index_start: 12,
+                index_count: 6,
+            },
+            PageDrawRange {
+                page_index: 2,
+                index_start: 18,
+                index_count: 6,
+            },
+        ];
+        let expected_indices = [
+            0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 8, 9, 10, 10, 9, 11, 12, 13, 14, 14, 13, 15,
+        ];
+        assert_eq!(foreground_upload.ranges, expected_ranges);
+        assert_eq!(image_upload.ranges, expected_ranges);
+        assert_eq!(foreground_upload.indices, expected_indices);
+        assert_eq!(image_upload.indices, expected_indices);
+        for index in 0..4 {
+            assert_eq!(foreground_upload.vertices[index * 4].color, index as u32);
+            assert_eq!(image_upload.vertices[index * 4].z, index as f32 / 4.0);
+        }
+    }
 }

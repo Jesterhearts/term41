@@ -12,36 +12,58 @@ pub(super) struct BgGeometry {
     pub(super) indices: Vec<u32>,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct FgGeometry {
-    pub(super) batches: Vec<FgDrawBatch>,
+pub(super) type FgGeometry = PageGeometry<FgVertex>;
+
+#[derive(Clone)]
+pub(super) struct PageGeometry<V> {
+    pub(super) batches: Vec<PageDrawBatch<V>>,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct FgDrawBatch {
+impl<V> Default for PageGeometry<V> {
+    fn default() -> Self {
+        Self {
+            batches: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PageDrawBatch<V> {
     pub(super) page_index: usize,
-    pub(super) vertices: Vec<FgVertex>,
+    pub(super) vertices: Vec<V>,
     pub(super) indices: Vec<u32>,
 }
 
-pub(super) fn fg_batch_for_page(
-    geometry: &mut FgGeometry,
+fn batch_for_page<V>(
+    geometry: &mut PageGeometry<V>,
     page_index: usize,
-) -> &mut FgDrawBatch {
-    if geometry
+) -> &mut PageDrawBatch<V> {
+    // Only adjacent draws can share a batch without changing compositing order.
+    if !geometry
         .batches
         .last()
         .is_some_and(|batch| batch.page_index == page_index)
     {
-        return geometry.batches.last_mut().unwrap();
+        geometry.batches.push(PageDrawBatch {
+            page_index,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        });
     }
-
-    geometry.batches.push(FgDrawBatch {
-        page_index,
-        vertices: Vec::new(),
-        indices: Vec::new(),
-    });
     geometry.batches.last_mut().unwrap()
+}
+
+pub(super) fn push_page_quad<V: Copy>(
+    geometry: &mut PageGeometry<V>,
+    page_index: usize,
+    vertices: &[V; 4],
+) {
+    let batch = batch_for_page(geometry, page_index);
+    let base = batch.vertices.len() as u32;
+    batch.vertices.extend_from_slice(vertices);
+    batch
+        .indices
+        .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
 }
 
 pub(super) fn push_fg_quad(
@@ -59,12 +81,7 @@ pub(super) fn push_fg_quad(
         color,
         flags: u32::from(is_color),
     });
-    let batch = fg_batch_for_page(geometry, page_index);
-    let fi = batch.vertices.len() as u32;
-    batch.vertices.extend_from_slice(&vertices);
-    batch
-        .indices
-        .extend_from_slice(&[fi, fi + 1, fi + 2, fi + 2, fi + 1, fi + 3]);
+    push_page_quad(geometry, page_index, &vertices);
 }
 
 pub(super) fn push_label_quad(
@@ -120,7 +137,7 @@ pub(super) fn append_fg_geometry(
     source: &FgGeometry,
 ) {
     for source_batch in &source.batches {
-        let target_batch = fg_batch_for_page(target, source_batch.page_index);
+        let target_batch = batch_for_page(target, source_batch.page_index);
         let base = target_batch.vertices.len() as u32;
         target_batch
             .vertices

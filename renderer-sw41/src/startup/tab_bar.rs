@@ -20,10 +20,10 @@ use smol_str::SmolStr;
 use terminal41::TermSnapshot;
 
 use super::GlyphCache;
-use super::blit_glyph_region;
-use super::fill_rect;
-use super::pack_rgb;
 use super::paint_card_spans;
+use super::raster::blit_glyph_region;
+use super::raster::fill_rect;
+use super::raster::pack_rgb;
 
 pub(super) fn paint_tab_bar(
     font_system: &mut FontSystem,
