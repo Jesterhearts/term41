@@ -35,9 +35,19 @@ cargo_root="$scratch/custom install root=1%2"
 cargo_home="$scratch/custom cargo home"
 fixture_home="$scratch/home"
 mkdir -p "$installer_path" "$cargo_root/bin" "$cargo_home/bin" "$fixture_home/.cargo/bin"
-for tool in awk cat chmod cp dirname flock install mkdir mktemp mv rm sh; do
+for tool in awk cat chmod cp dirname install ln mkdir mktemp mv rm sh; do
     ln -s "$(command -v "$tool")" "$installer_path/$tool"
 done
+export TERM41_REAL_FLOCK
+TERM41_REAL_FLOCK=$(command -v flock)
+cat > "$installer_path/flock" <<'EOF'
+#!/bin/sh
+[ "$1" = -x ] && [ -f "/proc/self/fd/$2" ] || exit 1
+awk '$1 == "flags:" && $2 ~ /[12]$/ { writable = 1 } END { exit !writable }' \
+    "/proc/self/fdinfo/$2" || exit 1
+exec "$TERM41_REAL_FLOCK" "$@"
+EOF
+chmod +x "$installer_path/flock"
 for bin in "$cargo_root/bin" "$cargo_home/bin" "$fixture_home/.cargo/bin"; do
     cp "$executable" "$bin/term41"
 done
@@ -72,6 +82,40 @@ check_launchers "$fixture_home/.cargo/bin/term41"
 
 svg=icons/hicolor/scalable/apps/term41.svg
 png=icons/hicolor/128x128/apps/term41.png
+lock_name=.term41-desktop-assets.lock
+(
+    unsafe_data="$scratch/unsafe-lock"
+    mkdir "$unsafe_data"
+    lock="$unsafe_data/$lock_name"
+    target="$scratch/lock-target"
+    reject_lock() {
+        if install_with_cargo_paths --data-home "$unsafe_data" --exec '/bin/true'; then
+            echo "The installer accepted an unsafe lock path: $lock" >&2
+            exit 1
+        fi
+        test ! -e "$unsafe_data/applications"
+        test ! -e "$unsafe_data/icons"
+    }
+
+    ln -s "$target" "$lock"
+    reject_lock
+    test -L "$lock"
+    test ! -e "$target"
+    printf 'untouched\n' > "$target"
+    reject_lock
+    test -L "$lock"
+    grep -Fx 'untouched' "$target"
+    rm "$lock"
+
+    mkdir "$lock"
+    reject_lock
+    test -d "$lock"
+    rmdir "$lock"
+
+    mkfifo "$lock"
+    reject_lock
+    test -p "$lock"
+)
 (
     cd "$scratch"
     export XDG_DATA_HOME=relative-data
@@ -84,7 +128,12 @@ png=icons/hicolor/128x128/apps/term41.png
     done
 
     install_with_cargo_paths --data-home "$XDG_DATA_HOME" --exec '/bin/true'
+    fallback_lock="$fallback/$lock_name"
+    lock_inode=$(stat -c '%d:%i' "$fallback_lock")
+    printf 'keep lock contents\n' > "$fallback_lock"
     install_with_cargo_paths --uninstall
+    test "$(stat -c '%d:%i' "$fallback_lock")" = "$lock_inode"
+    grep -Fx 'keep lock contents' "$fallback_lock"
     for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
         test ! -e "$fallback/$file"
         test -f "$XDG_DATA_HOME/$file"
@@ -168,7 +217,9 @@ EOF
 PATH="$scratch/rename-bin:$PATH" timeout 10 sh "$installer" --exec '/bin/false' &
 failed_install=$!
 timeout 5 cat "$TERM41_RENAME_READY"
-if flock -n "$XDG_DATA_HOME" true; then
+lock_status=0
+(exec 9<> "$XDG_DATA_HOME/$lock_name"; flock -n -x -E 73 9) || lock_status=$?
+if [ "$lock_status" -ne 73 ]; then
     echo 'The paused installer does not own the transaction lock' >&2
     exit 1
 fi

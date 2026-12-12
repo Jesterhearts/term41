@@ -289,6 +289,29 @@ uninstall_desktop_assets() {
     info "Removed $png_icon"
 }
 
+lock_desktop_assets() {
+    command -v flock >/dev/null 2>&1 || die "flock is required to manage desktop assets"
+    mkdir -p -- "$1"
+    lock_file="$1/.term41-desktop-assets.lock"
+    if [ ! -e "$lock_file" ] && [ ! -L "$lock_file" ]; then
+        (
+            umask 077
+            lock_temp=$(mktemp -- "$1/.term41-lock.XXXXXXXX") || exit 1
+            trap 'rm -f -- "$lock_temp"' EXIT
+            trap 'exit 1' HUP INT TERM
+            ln -T -- "$lock_temp" "$lock_file" 2>/dev/null || [ -f "$lock_file" ]
+        ) || die "could not create desktop asset lock: $lock_file"
+    fi
+    [ ! -L "$lock_file" ] && [ -f "$lock_file" ] || die "expected a regular lock file at $lock_file"
+    exec 9< "$lock_file"
+    [ -f /proc/self/fd/9 ] && [ ! -L "$lock_file" ] && [ "$lock_file" -ef /proc/self/fd/9 ] \
+        || die "desktop asset lock changed while opening: $lock_file"
+    exec 9<> /proc/self/fd/9
+    flock -x 9 || die "could not acquire desktop asset lock: $lock_file"
+    [ ! -L "$lock_file" ] && [ "$lock_file" -ef /proc/self/fd/9 ] \
+        || die "desktop asset lock changed while waiting: $lock_file"
+}
+
 main() {
     exec_command=""
     data_home=""
@@ -328,12 +351,7 @@ main() {
     root=$(repo_root)
     data_home=${data_home:-$(default_data_home)}
 
-    # Lock the directory inode for the whole transaction. Removing a lock file
-    # while another invocation waits could let a third invocation bypass it.
-    command -v flock >/dev/null 2>&1 || die "flock is required to manage desktop assets"
-    mkdir -p -- "$data_home"
-    exec 9< "$data_home"
-    flock -x 9 || die "could not lock the desktop data directory"
+    lock_desktop_assets "$data_home"
 
     if [ "$uninstall" = "true" ]; then
         uninstall_desktop_assets "$data_home"
