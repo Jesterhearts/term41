@@ -1,0 +1,433 @@
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use super::CellDimensions;
+use super::remove_detached_screen_placements;
+use crate::PlacedImage;
+use crate::Screen;
+use crate::Viewport;
+use crate::image::PlacementAnchor;
+use crate::image::PlacementParent;
+use crate::image::RelativePlacement;
+use crate::image::kitty_placement_is_current;
+use crate::image::resolve_placement_anchor;
+use crate::screen;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KittyPlacementAnchor {
+    row: usize,
+    col: u32,
+    from_cursor: bool,
+}
+
+pub(super) struct PreparedKittyPlacement {
+    placement: PlacedImage,
+    existing: Option<u64>,
+    rows: u32,
+    cols: u32,
+    move_cursor: bool,
+}
+
+impl PreparedKittyPlacement {
+    pub(super) fn relative_to(&self) -> Option<RelativePlacement> {
+        self.placement.relative_to
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_kitty_placement(
+    image: &image41::DecodedImage,
+    cmd: &image41::kitty::KittyCommand,
+    kitty_image_id: u32,
+    store: &image41::kitty::KittyImageStore,
+    screen: &mut Screen,
+    cell_size: CellDimensions,
+    anchor: KittyPlacementAnchor,
+    inline_limit: usize,
+    replacement_stash: Option<&Screen>,
+) -> Result<PreparedKittyPlacement, &'static str> {
+    if cmd.virtual_placement {
+        return Err("EINVAL");
+    }
+    let KittyPlacementAnchor {
+        row,
+        col,
+        from_cursor,
+    } = anchor;
+
+    // A second placement command for the same image generation moves the
+    // placement. A new transmission with the same image ID has a new identity.
+    let previous_slot = if kitty_image_id != 0 && cmd.placement_id != 0 {
+        find_physical_placement(&screen.images, store, kitty_image_id, cmd.placement_id).or_else(
+            || {
+                screen.scrollback_blocks.iter().rev().find_map(|block| {
+                    find_physical_placement(&block.images, store, kitty_image_id, cmd.placement_id)
+                })
+            },
+        )
+    } else {
+        None
+    };
+    let replace_root = replacement_stash.is_some();
+    let existing = previous_slot
+        .filter(|_| !replace_root)
+        .map(|image| image.id);
+    let relative_to = relative_placement(cmd, screen, store)?;
+    if relative_to.is_none()
+        && screen
+            .images
+            .values()
+            .filter(|placement| {
+                placement.is_kitty
+                    && placement.relative_to.is_none()
+                    && placement.row == row
+                    && placement.col == col
+                    && Some(placement.id) != existing
+                    && !(replace_root && placement.kitty_image_id == Some(kitty_image_id))
+            })
+            .nth(15)
+            .is_some()
+    {
+        return Err("ENOSPC");
+    }
+    let virtual_parent = relative_to
+        .map(|relative| {
+            resolve_placement_anchor(&screen.images, &store.placement_index(), relative, existing)
+        })
+        .transpose()?;
+    if let Some(PlacementAnchor::Virtual(parent, ..)) = virtual_parent {
+        if parent.image_id == kitty_image_id
+            && parent.placement_id == cmd.placement_id
+            && cmd.placement_id != 0
+        {
+            return Err("ECYCLE");
+        }
+        if virtual_descendants_after_placement(screen, store, existing)
+            >= crate::image::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN
+        {
+            return Err("ENOSPC");
+        }
+    }
+
+    let source_rect = [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h];
+    let [_, _, width, height] = image41::kitty::source_rect(image, source_rect);
+    let geometry = crate::image::KittyPlacementGeometry {
+        source_size: (width, height),
+        cell_span: (cmd.columns, cmd.rows),
+        offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
+        cell_size: (cell_size.width, cell_size.height),
+        clipped_rows: 0,
+        clipped_pixels: 0,
+        crop: 0.0,
+    };
+    let layout = geometry.layout(geometry.cell_size).ok_or("EINVAL")?;
+
+    let (image, placement_charge) = if kitty_image_id == 0 {
+        crate::image::retain_inline_kitty(
+            screen,
+            image41::kitty::crop_source_rect(image.clone(), cmd),
+            inline_limit,
+        )
+        .ok_or("ENOSPC")?
+    } else {
+        let placement_charge = previous_slot
+            .and_then(|placement| placement.placement_charge.clone())
+            .or_else(|| {
+                let stash = replacement_stash?;
+                // Both screens share this budget, and replacing a root
+                // removes all its old placements from either screen.
+                [&*screen, stash]
+                    .into_iter()
+                    .flat_map(|screen| {
+                        let archived = screen
+                            .scrollback_blocks
+                            .iter()
+                            .flat_map(|block| block.images.values());
+                        screen.images.values().chain(archived)
+                    })
+                    .filter(|placement| placement.kitty_image_id == Some(kitty_image_id))
+                    .find_map(|placement| placement.placement_charge.clone())
+            })
+            .or_else(|| {
+                screen
+                    .inline_image_budget
+                    .reserve_kitty_placement(inline_limit)
+            })
+            .ok_or("ENOSPC")?;
+        let image = crate::image::PlacedImageData::Kitty {
+            generation: store.image_generation(kitty_image_id),
+            source_rect,
+        };
+        (image, placement_charge)
+    };
+
+    Ok(PreparedKittyPlacement {
+        existing,
+        rows: layout.rows,
+        cols: layout.cols,
+        move_cursor: from_cursor && !cmd.no_move_cursor,
+        placement: PlacedImage {
+            image,
+            placement_charge: Some(placement_charge),
+            kitty_geometry: Some(geometry),
+            sixel_geometry: None,
+            iterm_geometry: None,
+            name: None,
+            id: 0,
+            kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
+            is_kitty: true,
+            kitty_placement_id: (kitty_image_id != 0 && cmd.placement_id != 0)
+                .then_some(cmd.placement_id),
+            relative_to,
+            row,
+            col,
+            display_width: layout.width,
+            display_height: layout.height,
+            cell_x_offset: layout.x,
+            cell_y_offset: layout.y,
+            z_index: cmd.z_index,
+            placed_at: Instant::now(),
+        },
+    })
+}
+
+pub(super) fn commit_kitty_placement(
+    prepared: PreparedKittyPlacement,
+    store: &mut image41::kitty::KittyImageStore,
+    screen: &mut Screen,
+    viewport: &Viewport,
+    next_image_id: &mut u64,
+) {
+    let PreparedKittyPlacement {
+        mut placement,
+        existing,
+        rows,
+        cols,
+        move_cursor,
+    } = prepared;
+    if let Some(kitty_image_id) = placement.kitty_image_id
+        && let Some(placement_id) = placement.kitty_placement_id
+    {
+        if let Some(parent) = existing
+            && let Some(block) = screen
+                .scrollback_blocks
+                .iter_mut()
+                .rev()
+                .find(|block| block.images.contains_key(&parent))
+        {
+            crate::image::move_relative_descendants(&mut block.images, &mut screen.images, parent);
+        }
+        remove_kitty_physical_placement(screen, kitty_image_id, placement_id);
+        if store
+            .virtual_placement(kitty_image_id, placement_id)
+            .is_some()
+        {
+            store.remove_virtual_placements(kitty_image_id, Some(placement_id));
+            remove_detached_screen_placements(screen, store);
+        }
+    }
+
+    placement.id = existing.unwrap_or_else(|| {
+        let id = *next_image_id;
+        *next_image_id += 1;
+        id
+    });
+    if let Some(kitty_image_id) = placement.kitty_image_id {
+        if let crate::image::PlacedImageData::Kitty { generation, .. } = &mut placement.image {
+            *generation = store.image_generation(kitty_image_id);
+        }
+        store.mark_image_updated(kitty_image_id);
+    }
+    let (row, col) = (placement.row, placement.col);
+    screen.images.insert(placement.id, placement);
+
+    if move_cursor
+        && screen::active_row_index(screen, viewport) == row
+        && crate::parser::visible_cursor_column(screen, viewport) == col
+    {
+        crate::image::advance_cursor_after_inline_image(screen, viewport, rows);
+        let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
+        screen.cursor.col = col.saturating_add(cols).min(right);
+    }
+}
+
+fn virtual_descendants_after_placement(
+    screen: &Screen,
+    store: &image41::kitty::KittyImageStore,
+    replaced: Option<u64>,
+) -> usize {
+    let index = store.placement_index();
+    let from_block = replaced.and_then(|id| {
+        screen
+            .scrollback_blocks
+            .iter()
+            .rev()
+            .find(|block| block.images.contains_key(&id))
+            .map(|block| &block.images)
+    });
+    std::iter::once(&screen.images)
+        .chain(from_block)
+        .flat_map(|images| {
+            images.values().filter(|image| {
+                Some(image.id) != replaced
+                    && image.relative_to.is_some_and(|relative| {
+                        // In another placement's parent chain, reaching the
+                        // replaced placement means it will inherit the
+                        // replacement's anchor.
+                        matches!(
+                            resolve_placement_anchor(images, &index, relative, replaced),
+                            Ok(PlacementAnchor::Virtual(..)) | Err("ECYCLE")
+                        )
+                    })
+            })
+        })
+        .count()
+}
+
+pub(super) fn remove_kitty_physical_placement(
+    screen: &mut Screen,
+    image_id: u32,
+    placement_id: u32,
+) {
+    let keep = |_: &u64, img: &mut PlacedImage| {
+        img.kitty_image_id != Some(image_id) || img.kitty_placement_id != Some(placement_id)
+    };
+    screen.images.retain(keep);
+    for block in &mut screen.scrollback_blocks {
+        block.images.retain(keep);
+    }
+}
+
+pub(super) fn placement_anchor(
+    cmd: &image41::kitty::KittyCommand,
+    screen: &Screen,
+    viewport: &Viewport,
+    store: &image41::kitty::KittyImageStore,
+) -> Result<KittyPlacementAnchor, &'static str> {
+    let Some(relative) = relative_placement(cmd, screen, store)? else {
+        return Ok(KittyPlacementAnchor {
+            row: screen::active_row_index(screen, viewport),
+            col: crate::parser::visible_cursor_column(screen, viewport),
+            from_cursor: true,
+        });
+    };
+    let PlacementAnchor::Grid(row, col) =
+        resolve_placement_anchor(&screen.images, &store.placement_index(), relative, None)?
+    else {
+        // A virtual parent can exist without any placeholder cells yet.
+        return Ok(KittyPlacementAnchor {
+            row: 0,
+            col: 0,
+            from_cursor: false,
+        });
+    };
+    let row = usize::try_from(row).map_err(|_| "EINVAL")?;
+    let col = u32::try_from(col).map_err(|_| "EINVAL")?;
+    if row >= screen.grid.rows.len() || col >= viewport.cols {
+        return Err("EINVAL");
+    }
+    Ok(KittyPlacementAnchor {
+        row,
+        col,
+        from_cursor: false,
+    })
+}
+
+pub(super) fn relative_placement(
+    cmd: &image41::kitty::KittyCommand,
+    screen: &Screen,
+    store: &image41::kitty::KittyImageStore,
+) -> Result<Option<RelativePlacement>, &'static str> {
+    if cmd.parent_image_id == 0 && cmd.parent_placement_id == 0 {
+        return Ok(None);
+    }
+    if cmd.virtual_placement {
+        return Err("EINVAL");
+    }
+    let parent = find_physical_placement(
+        &screen.images,
+        store,
+        cmd.parent_image_id,
+        cmd.parent_placement_id,
+    )
+    .map(|image| PlacementParent::Physical(image.id))
+    .or_else(|| {
+        store
+            .placement_index()
+            .virtual_placement(cmd.parent_image_id, cmd.parent_placement_id)
+            .map(|placement| PlacementParent::Virtual(placement.into()))
+    })
+    .ok_or("ENOPARENT")?;
+
+    Ok(Some(RelativePlacement {
+        parent,
+        row_offset: cmd.relative_row_offset,
+        col_offset: cmd.relative_col_offset,
+    }))
+}
+
+fn find_physical_placement<'a>(
+    images: &'a BTreeMap<u64, PlacedImage>,
+    store: &image41::kitty::KittyImageStore,
+    image_id: u32,
+    placement_id: u32,
+) -> Option<&'a PlacedImage> {
+    let index = store.placement_index();
+    images.values().find(|image| {
+        image.kitty_image_id == Some(image_id)
+            && image.kitty_placement_id.unwrap_or(0) == placement_id
+            && kitty_placement_is_current(image, &index)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::graphics::tests::submit_kitty_transmission;
+    use crate::graphics::tests::visible_images;
+    use crate::graphics::tests::write_temp_payload;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn kitty_placement_moves_right_and_down_unless_cursor_is_preserved() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\");
+        term.take_pending_output();
+        for (columns, cursor_policy, reply) in [
+            (1, 0, &b"\x1b[3;6R"[..]),
+            (5, 0, &b"\x1b[3;10R"[..]),
+            (1, 1, &b"\x1b[2;5R"[..]),
+        ] {
+            term.process(
+                format!(
+                    "\x1b[2;5H\x1b_Ga=p,i=1,c={columns},r=1,C={cursor_policy},q=2\x1b\\\x1b[6n"
+                )
+                .as_bytes(),
+            );
+            assert_eq!(term.take_pending_output(), reply);
+        }
+    }
+
+    #[test]
+    fn kitty_transmit_and_place_use_non_square_cells_for_cursor_advance() {
+        let pixels = [255; 8 * 17 * 4];
+        let path = write_temp_payload("non-square-cells", &pixels);
+        for file in [None, Some(path.as_path())] {
+            let mut term = TestTerm::new_80x24();
+            term.set_cell_dimensions(7, 19);
+            term.process(b"\x1b[2;5H");
+            let response =
+                submit_kitty_transmission(&mut term, "a=T,i=47,f=32,s=8,v=17", &pixels, file);
+            assert_eq!(response, b"\x1b_Gi=47;OK\x1b\\");
+            term.process(b"\x1b[6n");
+            assert_eq!(term.take_pending_output(), b"\x1b[3;7R");
+
+            term.process(b"\x1b[5;10H\x1b_Ga=p,i=47\x1b\\\x1b[6n");
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=47;OK\x1b\\\x1b[6;12R");
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 2);
+            assert_eq!((images[0].screen_row, images[0].screen_col), (1, 4));
+            assert_eq!((images[1].screen_row, images[1].screen_col), (4, 9));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
