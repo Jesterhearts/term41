@@ -691,6 +691,7 @@ dependencies = [
  "smol_str 0.3.7",
  "strum",
  "toml",
+ "tracing",
  "utils41",
  "winit",
 ]

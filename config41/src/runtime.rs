@@ -91,31 +91,35 @@ fn install_config(
     current: &Mutex<Option<Config>>,
     mut replacement: Config,
     reload: ConfigReload,
-) {
+) -> Vec<&'static str> {
     let mut current = current.lock();
+    let mut deferred = Vec::new();
     if let ConfigReload::Unconfirmed = reload
         && let Some(previous) = current.as_ref()
     {
-        replacement.scrollback_lines = replacement.scrollback_lines.max(previous.scrollback_lines);
-        replacement.command_editor.max_history = replacement
-            .command_editor
-            .max_history
-            .max(previous.command_editor.max_history);
-        replacement.command_editor.max_persistent_history_per_dir = replacement
-            .command_editor
-            .max_persistent_history_per_dir
-            .max(previous.command_editor.max_persistent_history_per_dir);
+        macro_rules! defer {
+            ($comparison:tt; $field:ident $(.$nested:ident)*) => {
+                if replacement.$field$(.$nested)* $comparison previous.$field$(.$nested)* {
+                    replacement.$field$(.$nested)*.clone_from(&previous.$field$(.$nested)*);
+                    deferred.push(concat!(stringify!($field) $(, ".", stringify!($nested))*));
+                }
+            };
+        }
+        defer!(<; scrollback_lines);
+        defer!(<; command_editor.max_history);
+        defer!(<; command_editor.max_persistent_history_per_dir);
 
         // Resizing or reflowing the live grid can discard rows even when the
         // scrollback limit stays the same.
-        replacement.fonts.clone_from(&previous.fonts);
-        replacement.font_size = previous.font_size;
-        replacement.font_supersampling = previous.font_supersampling;
-        replacement.gutter = previous.gutter;
-        replacement.status_line = previous.status_line;
+        defer!(!=; fonts);
+        defer!(!=; font_size);
+        defer!(!=; font_supersampling);
+        defer!(!=; gutter);
+        defer!(!=; status_line);
     }
     replacement.reload = reload;
     *current = Some(replacement);
+    deferred
 }
 
 #[cfg(test)]
@@ -645,55 +649,64 @@ impl ConfigGeneration {
     ) -> PublicationLoad {
         #[cfg(target_os = "linux")]
         {
-            if !Self::read(path).is_some_and(|generation| self.matches(&generation)) {
-                return PublicationLoad::Superseded;
-            }
-            let read_error = |source| ConfigLoadError::Read {
-                path: path.to_owned(),
-                source,
-            };
-            let file = match crate::open_regular_file(path) {
-                Ok(file) => file,
-                Err(source) => {
-                    return PublicationLoad::Ready(
-                        Err(read_error(source)),
-                        ConfigReload::Unconfirmed,
-                    );
-                }
-            };
-            let lease = read_lease::acquire(&file);
-            let busy = lease
-                .as_ref()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
-            if !file.metadata().is_ok_and(|metadata| {
-                self.matches(&Self::from_metadata(self.target.clone(), &metadata))
-            }) {
-                return PublicationLoad::Superseded;
-            }
-            if busy && !read_busy {
-                return PublicationLoad::Busy(None);
-            }
-            let contents = crate::read_regular_file(&file, MAX_CONFIG_BYTES);
-            if !Self::read(path).is_some_and(|generation| self.matches(&generation)) {
-                return PublicationLoad::Superseded;
-            }
-            let reload = if lease.is_ok() {
-                ConfigReload::Confirmed
-            } else {
-                ConfigReload::Unconfirmed
-            };
-            drop(file);
-            if busy {
-                PublicationLoad::Busy(Some(contents.map_err(read_error)))
-            } else {
-                PublicationLoad::Ready(contents.map_err(read_error), reload)
-            }
+            self.load_with_lease(path, read_busy, read_lease::acquire)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (path, read_busy);
             match *self {}
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_with_lease(
+        &self,
+        path: &Path,
+        read_busy: bool,
+        acquire_lease: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> PublicationLoad {
+        if !Self::read(path).is_some_and(|generation| self.matches(&generation)) {
+            return PublicationLoad::Superseded;
+        }
+        let read_error = |source| ConfigLoadError::Read {
+            path: path.to_owned(),
+            source,
+        };
+        let file = match crate::open_regular_file(path) {
+            Ok(file) => file,
+            Err(source) => {
+                return PublicationLoad::Ready((
+                    Err(read_error(source)),
+                    ReloadStatus::Confidence(ConfigReload::Unconfirmed),
+                ));
+            }
+        };
+        let lease = acquire_lease(&file);
+        let busy = lease
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+        if !file.metadata().is_ok_and(|metadata| {
+            self.matches(&Self::from_metadata(self.target.clone(), &metadata))
+        }) {
+            return PublicationLoad::Superseded;
+        }
+        if busy && !read_busy {
+            return PublicationLoad::Busy(None);
+        }
+        let contents = crate::read_regular_file(&file, MAX_CONFIG_BYTES);
+        if !Self::read(path).is_some_and(|generation| self.matches(&generation)) {
+            return PublicationLoad::Superseded;
+        }
+        drop(file);
+        let contents = contents.map_err(read_error);
+        if busy {
+            return PublicationLoad::Busy(Some(contents));
+        }
+        let status = match lease {
+            Ok(()) => ReloadStatus::Confidence(ConfigReload::Confirmed),
+            Err(error) => ReloadStatus::LeaseUnavailable(error),
+        };
+        PublicationLoad::Ready((contents, status))
     }
 }
 
@@ -737,7 +750,7 @@ mod read_lease {
 
 enum PublicationLoad {
     #[cfg(target_os = "linux")]
-    Ready(Result<String, ConfigLoadError>, ConfigReload),
+    Ready((Result<String, ConfigLoadError>, ReloadStatus)),
     #[cfg(target_os = "linux")]
     Busy(Option<Result<String, ConfigLoadError>>),
     #[cfg(target_os = "linux")]
@@ -749,7 +762,44 @@ enum PendingConfig {
     Reload(ConfigReload),
 }
 
-type ConfigReplacement = (Result<Config, ConfigLoadError>, ConfigReload);
+enum ReloadStatus {
+    Confidence(ConfigReload),
+    #[cfg(target_os = "linux")]
+    LeaseUnavailable(std::io::Error),
+}
+
+impl ReloadStatus {
+    fn confidence(&self) -> ConfigReload {
+        match self {
+            Self::Confidence(confidence) => *confidence,
+            #[cfg(target_os = "linux")]
+            Self::LeaseUnavailable(_) => ConfigReload::Unconfirmed,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deferred_settings_warning(
+        &self,
+        path: &Path,
+        deferred: &[&str],
+    ) -> Option<String> {
+        let Self::LeaseUnavailable(error) = self else {
+            return None;
+        };
+        if deferred.is_empty() {
+            return None;
+        }
+        let settings = deferred.join(", ");
+        let path = path.display();
+        Some(format!(
+            "Deferred config settings: {settings}. Could not confirm the save of {path}: Linux \
+             read lease unavailable ({error}). Restart term41 after saving to apply these \
+             settings."
+        ))
+    }
+}
+
+type ConfigReplacement = (Result<Config, ConfigLoadError>, ReloadStatus);
 
 struct ConfigBusy;
 
@@ -761,9 +811,9 @@ impl PendingConfig {
         match self {
             Self::Confirmed(Some(generation)) => match generation.load(path, false) {
                 #[cfg(target_os = "linux")]
-                PublicationLoad::Ready(text, reload) => Ok(Some((
+                PublicationLoad::Ready((text, status)) => Ok(Some((
                     text.and_then(|text| parse_loaded_config(path, &text)),
-                    reload,
+                    status,
                 ))),
                 #[cfg(target_os = "linux")]
                 PublicationLoad::Busy(_) => Err(ConfigBusy),
@@ -771,7 +821,7 @@ impl PendingConfig {
                 PublicationLoad::Superseded => Ok(None),
             },
             Self::Confirmed(None) => Ok(None),
-            Self::Reload(reload) => Ok(Some((load_from(path), *reload))),
+            Self::Reload(reload) => Ok(Some((load_from(path), ReloadStatus::Confidence(*reload)))),
         }
     }
 }
@@ -867,9 +917,9 @@ fn watch_config_events(
                     {
                         match generation.load(config_path, !create.applied_tentatively) {
                             #[cfg(target_os = "linux")]
-                            PublicationLoad::Ready(text, reload) => Some((
+                            PublicationLoad::Ready((text, status)) => Some((
                                 text.and_then(|text| parse_loaded_config(config_path, &text)),
-                                reload,
+                                status,
                             )),
                             #[cfg(target_os = "linux")]
                             PublicationLoad::Superseded => None,
@@ -885,7 +935,7 @@ fn watch_config_events(
                                         text.and_then(|text| {
                                             parse_loaded_config(config_path, &text)
                                         }),
-                                        ConfigReload::Unconfirmed,
+                                        ReloadStatus::Confidence(ConfigReload::Unconfirmed),
                                     )
                                 })
                             }
@@ -919,9 +969,19 @@ fn watch_config_events(
                     (BTreeSet::new(), BTreeSet::new())
                 };
                 let changed = match replacement {
-                    Some((Ok(mut replacement), reload)) => {
+                    Some((Ok(mut replacement), status)) => {
                         catalogs.update_editor(&mut replacement.command_editor);
-                        install_config(current, replacement, reload);
+                        let _deferred = install_config(current, replacement, status.confidence());
+                        #[cfg(target_os = "linux")]
+                        if let Some(warning) =
+                            status.deferred_settings_warning(config_path, &_deferred)
+                        {
+                            warn!("{warning}");
+                            tracing::warn!(
+                                target: "term41::user_notification",
+                                "Config settings deferred; restart term41 after saving."
+                            );
+                        }
                         refresh_watches(&mut paths, &mut watcher, config_path, current);
                         true
                     }
@@ -1480,6 +1540,79 @@ mod tests {
         let config = current.as_ref().unwrap();
         assert_eq!(config.reload, ConfigReload::Confirmed);
         assert_eq!(config.scrollback_lines, 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_lease_reports_only_settings_that_were_deferred() {
+        use std::io;
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "term41-config-lease-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = base.join("config.toml");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(
+            &path,
+            "opacity = 0.5\nfonts = 'monospace'\nfont_size = 28\nfont_supersampling = 2\ngutter = \
+             false\nstatus_line = 'indicator'\nscrollback_lines = \
+             1000\n[command_editor]\nmax_history = 250\nmax_persistent_history_per_dir = 50",
+        )
+        .unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let current = Mutex::new(Some(Config::default()));
+        let generation = ConfigGeneration::read(&path).unwrap();
+        let deny_lease = |_: &std::fs::File| Err(io::Error::from_raw_os_error(libc::EACCES));
+        let PublicationLoad::Ready((Ok(text), status)) =
+            generation.load_with_lease(&path, false, deny_lease)
+        else {
+            panic!("expected a readable snapshot despite the denied lease");
+        };
+        assert_eq!(status.confidence(), ConfigReload::Unconfirmed);
+        let replacement = parse_loaded_config(&path, &text).unwrap();
+        let deferred = install_config(&current, replacement, status.confidence());
+        assert_eq!(
+            deferred,
+            [
+                "scrollback_lines",
+                "command_editor.max_persistent_history_per_dir",
+                "fonts",
+                "font_size",
+                "font_supersampling",
+                "gutter",
+                "status_line"
+            ]
+        );
+        let warning = status.deferred_settings_warning(&path, &deferred).unwrap();
+        assert!(warning.contains(&deferred.join(", ")));
+        assert!(warning.contains(&path.display().to_string()));
+        assert!(warning.contains("Linux read lease unavailable"));
+        assert!(warning.contains(&io::Error::from_raw_os_error(libc::EACCES).to_string()));
+        assert!(warning.contains("Restart term41"));
+        assert!(status.deferred_settings_warning(&path, &[]).is_none());
+        {
+            let current = current.lock();
+            let config = current.as_ref().unwrap();
+            assert_eq!(config.opacity, 0.5);
+            assert_eq!(config.command_editor.max_history, 250);
+            assert_eq!(config.scrollback_lines, crate::DEFAULT_SCROLLBACK);
+            assert_eq!(config.font_size, Config::default().font_size);
+            assert_eq!(
+                config.command_editor.max_persistent_history_per_dir,
+                crate::CommandEditorConfig::default().max_persistent_history_per_dir
+            );
+        }
+        drop(writer);
+        let PublicationLoad::Ready((Ok(text), status)) = generation.load(&path, false) else {
+            panic!("expected a confirmed snapshot after the writer closed");
+        };
+        assert_eq!(status.confidence(), ConfigReload::Confirmed);
+        let replacement = parse_loaded_config(&path, &text).unwrap();
+        assert!(install_config(&current, replacement, status.confidence()).is_empty());
+        assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1000);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
