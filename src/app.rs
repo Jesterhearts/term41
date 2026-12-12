@@ -333,7 +333,12 @@ fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
     #[cfg(target_os = "linux")]
     let mut launch = launch;
     #[cfg(target_os = "linux")]
-    let activation = DesktopActivation::take_from(&mut launch.environment);
+    let activation = {
+        launch
+            .environment
+            .retain(|(key, _)| key != "WAYLAND_SOCKET");
+        DesktopActivation::take_from(&mut launch.environment)
+    };
     let cwd = launch.cwd.map(PathBuf::from);
     #[cfg(windows)]
     let cwd = cwd.or_else(|| {
@@ -603,6 +608,7 @@ struct AppHost {
     child_shutdown_deadline: Option<Instant>,
     session_workers: Arc<AtomicUsize>,
     initial_launch: Option<Launch>,
+    initial_command_requested: bool,
     start_time: Instant,
     history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     exit_status: ExitCode,
@@ -672,6 +678,9 @@ impl AppHost {
             download_shutdown_deadline: None,
             child_shutdown_deadline: None,
             session_workers: Arc::default(),
+            initial_command_requested: initial_launch
+                .as_ref()
+                .is_some_and(|launch| launch.command.is_some()),
             initial_launch,
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
@@ -1035,6 +1044,22 @@ impl AppHost {
         }
     }
 
+    fn cancel_window_launch(
+        &mut self,
+        requester: Option<&WindowRequester>,
+        spawning: Option<&AtomicBool>,
+    ) {
+        let reply = if let Some(canceled) = spawning {
+            canceled.store(true, Ordering::Release);
+            LaunchReply::PossiblyStarted("Window closed during session setup".into())
+        } else {
+            LaunchReply::Failed("Window closed before the command started".into())
+        };
+        if requester.is_some() || self.initial_command_requested {
+            self.finish_window_launch(requester, reply);
+        }
+    }
+
     fn window_presented(
         &mut self,
         address: WindowAddress,
@@ -1319,15 +1344,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                     let pending = self.configuring_windows.remove(&id).unwrap();
-                    let reply = if let Some((_, canceled)) = pending.spawning {
-                        canceled.store(true, Ordering::Release);
-                        LaunchReply::PossiblyStarted("Window closed during session setup".into())
-                    } else {
-                        LaunchReply::Failed("Window closed before the command started".into())
-                    };
-                    if let Some(requester) = pending.requester.as_ref() {
-                        self.finish_window_launch(Some(requester), reply);
-                    }
+                    self.cancel_window_launch(
+                        pending.requester.as_ref(),
+                        pending
+                            .spawning
+                            .as_ref()
+                            .map(|(_, canceled)| canceled.as_ref()),
+                    );
                 }
                 _ => {}
             }
@@ -1748,6 +1771,35 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_the_initial_window_during_setup_only_fails_an_explicit_command() {
+        for (command, expected) in [
+            (None, ExitCode::SUCCESS),
+            (Some(vec![OsString::from("command")]), ExitCode::FAILURE),
+        ] {
+            let launch = Launch {
+                cwd: None,
+                command,
+                environment: vec![],
+                umask: None,
+            };
+            for spawning in [false, true] {
+                let (events, _) = mpsc::channel();
+                let mut app = AppHost::new(
+                    WindowEventSender::Headless(events),
+                    None,
+                    Some(launch.clone()),
+                    Instant::now(),
+                );
+                assert!(app.initial_launch.take().is_some());
+                let canceled = AtomicBool::new(false);
+                app.cancel_window_launch(None, spawning.then_some(&canceled));
+                assert_eq!(app.exit_status, expected);
+                assert_eq!(canceled.load(Ordering::Acquire), spawning);
+            }
+        }
+    }
+
+    #[test]
     fn a_session_worker_queued_past_the_launch_deadline_never_spawns() {
         let (events, replies) = mpsc::channel();
         let (spawned, entered) = mpsc::channel();
@@ -1914,6 +1966,27 @@ mod tests {
         assert_eq!(prepared.umask, Some(0o077));
         assert!(prepared.command.flatten().is_some());
         assert!(!marker.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_environment_keeps_the_wayland_display_but_not_the_inherited_socket() {
+        let prepared = prepare_forwarded_window(Launch {
+            cwd: None,
+            command: None,
+            environment: vec![
+                ("WAYLAND_SOCKET".into(), "42".into()),
+                ("WAYLAND_DISPLAY".into(), "wayland-2".into()),
+            ],
+            umask: None,
+        });
+        assert_eq!(
+            prepared.environment.unwrap().as_ref(),
+            &[(
+                OsString::from("WAYLAND_DISPLAY"),
+                OsString::from("wayland-2")
+            )]
+        );
     }
 
     #[cfg(unix)]
