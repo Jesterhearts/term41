@@ -104,6 +104,7 @@ pub(crate) enum ShellEditPolicy {
     Local,
     Paste,
     Handoff,
+    ClearDraft,
     KeepVimMode,
 }
 
@@ -228,6 +229,13 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     }
     let terminal = target.terminal.lock();
+    if matches!(policy, ShellEditPolicy::ClearDraft)
+        && terminal.shell_prompt_id() != target.shell_editing.prompt
+    {
+        drop(terminal);
+        restore_shell_editor(target);
+        return Err("The shell prompt changed before Escape could clear it");
+    }
     if command_editor_input_context(&terminal).is_none() {
         return Ok(false);
     }
@@ -280,6 +288,11 @@ pub(crate) fn sync_shell_input(
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(true)
         }
+        Err(ShellEditError::RequiresShell)
+            if matches!(policy, ShellEditPolicy::ClearDraft) && view.text.is_empty() =>
+        {
+            handoff_shell_cancel(target)
+        }
         Err(ShellEditError::RequiresShell) if matches!(policy, ShellEditPolicy::Handoff) => {
             restore_shell_editor(target);
             suspend_shell_editing(target);
@@ -294,6 +307,28 @@ pub(crate) fn sync_shell_input(
             Err(error)
         }
     }
+}
+
+fn handoff_shell_cancel(target: &mut InputEndpoint) -> Result<bool, &'static str> {
+    let mut terminal = target.terminal.lock();
+    let prompt = target.shell_editing.prompt;
+    if prompt.is_none() || terminal.shell_prompt_id() != prompt {
+        drop(terminal);
+        restore_shell_editor(target);
+        return Err("The shell prompt changed before Escape could clear it");
+    }
+    if target.writer.write(b"\x03").is_err() {
+        drop(terminal);
+        restore_shell_editor(target);
+        return Err("Could not clear input: terminal input is full or closed");
+    }
+    crate::reset_viewport_and_invalidate(&mut terminal);
+    drop(terminal);
+    crate::unpark_thread_if_started(&target.terminal_thread);
+    suspend_shell_editing_at(target, prompt);
+    target.shell_editing.sent = None;
+    target.shell_editing.confirmed = None;
+    Ok(false)
 }
 
 pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
@@ -485,27 +520,62 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        for (report, command, save) in [
-            ("", "echo no history report", true),
+        let mut most_recent = "";
+        for (report, shell, policy, command, save) in [
+            ("", "", "", "echo no history report", true),
             (
                 "\x1b]133;H;term41=test-token;unknown\x07",
+                "",
+                "",
                 "echo unknown report",
                 true,
             ),
             (
                 "\x1b]133;H;term41=wrong;disabled\x07",
+                "",
+                "",
                 "echo wrong token",
                 true,
             ),
             (
                 "\x1b]133;H;term41=test-token;disabled\x07",
-                "echo private",
+                "",
+                "",
+                "echo disabled",
                 false,
             ),
-            ("", " echo leading space", false),
+            ("", "", "", " echo leading space", false),
+            (
+                "",
+                ";term41=test-token;zsh=1",
+                ";zsh-history-filtered",
+                "echo zsh filtered",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;zsh=2",
+                "",
+                "echo zsh unknown",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;zsh=3",
+                ";zsh-history",
+                "echo zsh allowed",
+                true,
+            ),
+            (
+                "",
+                ";term41=test-token;powershell=1",
+                ";powershell-history-unknown",
+                "Write-Output powershell",
+                false,
+            ),
         ] {
             let prompt = format!(
-                "\r\n{report}\x1b]133;P;term41=test-token;file://localhost{}\x07\x1b]133;A\x07$ \
+                "\r\n{report}\x1b]133;P;term41=test-token;file://localhost{}\x07\x1b]133;A{shell}\x07$ \
                  \x1b]133;B;term41=test-token\x07",
                 root.path().display(),
             );
@@ -521,23 +591,21 @@ mod tests {
             ));
             assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
 
-            let effects = processor.process_bytes(
-                &mut terminal.lock(),
-                b"\x1b]133;C;term41=test-token\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \
-                  \x1b]133;B;term41=test-token\x07",
+            let execution = format!(
+                "\x1b]133;C;term41=test-token{policy}\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \
+                 \x1b]133;B;term41=test-token\x07"
             );
+            let effects = processor.process_bytes(&mut terminal.lock(), execution.as_bytes());
             assert_eq!(terminal.lock().last_executed_shell_prompt(), prompt);
             apply_terminal_effects(&mut host, tab, effects);
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
             let mut editor = endpoint.command_editor.clone();
             let settings = EditorSettings::default();
             apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
-            let recalled = editor.view(&settings).text;
             if save {
-                assert_eq!(recalled, command);
-            } else {
-                assert_eq!(recalled, "echo wrong token");
+                most_recent = command;
             }
+            assert_eq!(editor.view(&settings).text, most_recent);
         }
         super::super::tests::wait_for_history_writer(&host);
         drop(host);
@@ -553,7 +621,8 @@ mod tests {
             [
                 "echo no history report",
                 "echo unknown report",
-                "echo wrong token"
+                "echo wrong token",
+                "echo zsh allowed"
             ]
         );
     }

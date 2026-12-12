@@ -674,15 +674,28 @@ Notes:
   multiline input. When term41 cannot safely replay an edit, it passes standard navigation and
   editing keys, such as arrows, Backspace, and Tab, to the shell. It rejects local-only edits, such
   as term41 Vim commands, if it cannot replay them. If an edit queued during a clipboard read needs
-  a handoff, term41 cancels that edit and the remaining queued edits. Term41 does not save a local
-  history entry after handing off a line. Running commands and alternate-screen applications receive
-  normal terminal input.
+  a handoff, term41 normally cancels that edit and the remaining queued edits. If Escape cancels
+  a draft through the shell, only the remaining queued edits are dropped. Term41 does not save a
+  local history entry after handing off a line. Running commands and alternate-screen applications
+  receive normal terminal input.
 
   When Bash has a nonempty `HISTIGNORE`, term41 skips all new editor history entries, both in
   memory and on disk, even if Bash saves some of those commands. Term41 also skips recording when
   Bash cannot report this setting at execution time (for example, with `promptvars` disabled).
-  This does not change Bash's own history or optional read-only history discovery, and does not
-  remove previously recorded entries.
+  For Zsh, term41 likewise skips all new editor history entries if `HISTORY_IGNORE` is nonempty
+  at the prompt or just before the command executes, or if the Zsh hook cannot confirm the
+  setting at execution. Term41 does not evaluate the pattern or check custom `zshaddhistory`
+  hooks. Zsh applies `HISTORY_IGNORE` when it writes its history file; changing it later does not
+  retroactively filter term41's history.
+
+  For PowerShell, term41 does not record new editor history entries, even for ordinary commands.
+  PSReadLine does not report a per-command history decision to the integration hook, so term41
+  cannot tell whether its built-in sensitive-data filter or a custom `AddToHistoryHandler` rejected
+  a command or kept it in memory only. The hook does not call or replace the handler. This also
+  applies if PSReadLine is unavailable.
+
+  These restrictions do not change the shell's history, optional read-only history discovery, or
+  previously recorded term41 entries.
 
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands
@@ -744,8 +757,10 @@ Notes:
   It supports common readline-style editing keys: `Ctrl+A/E`, `Ctrl+D`, `Alt+B/F`, `Ctrl+W`,
   `Alt+Backspace`, `Alt+D`, `Ctrl+K/U`, and `Ctrl+Y`; `Ctrl+Left/Right` and `Ctrl+Backspace/Delete`
   are also accepted. In the default editing mode, `Ctrl+_` undoes, `Ctrl+Shift+Z` redoes, and
-  `Ctrl+R` goes to the shell's history search. Escape clears the current input. Multiline paste,
-  `Shift+Enter` to insert a newline, and literal tabs require the shell to enable bracketed paste.
+  `Ctrl+R` goes to the shell's history search. Escape clears the current input. For multiline or
+  non-ASCII drafts, Escape uses the shell's `Ctrl+C` cancellation and hands back control until the
+  next empty prompt; it does not submit the draft. Multiline paste, `Shift+Enter` to insert a
+  newline, and literal tabs require the shell to enable bracketed paste.
   Without it, the editor rejects these edits because the shell can treat a newline as Enter. Plain
   Enter submits the command already in the shell. `Ctrl+C` cancels the shell input, and `Ctrl+D` at
   an empty non-Vim prompt sends EOF. Set `vim_mode = true` to start in normal mode with mostly-vim

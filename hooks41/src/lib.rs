@@ -235,6 +235,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __term41_prompt_seen=0
   typeset -g __term41_command_running=0
   typeset -g __term41_prompt_serial=0 __term41_prompt_prefix=
+  typeset -g __term41_zsh_history_filtered=
   typeset -g __term41_prompt_suffix="%{"$'\e]133;B\a'"%}"
   typeset -g __term41_rprompt_prefix="%{"$'\e]133;R;start\a'"%}"
   typeset -g __term41_rprompt_suffix="%{"$'\e]133;R;end\a'"%}"
@@ -324,12 +325,17 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
       fi
     fi
     __term41_emit_cwd
+    __term41_zsh_history_filtered=${HISTORY_IGNORE:+1}
     printf '%s' "$__term41_start"
     return "$__term41_status"
   }
 
   __term41_preexec() {
-    printf '\e]133;C;term41=\a'
+    if [[ -n ${__term41_zsh_history_filtered}${HISTORY_IGNORE:+1} ]]; then
+      printf '\e]133;C;term41=;zsh-history-filtered\a'
+    else
+      printf '\e]133;C;term41=;zsh-history\a'
+    fi
     __term41_command_running=1
   }
 
@@ -485,6 +491,7 @@ const POWERSHELL_HOOK: &str = r#"
 if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global -ValueOnly -ErrorAction Ignore)) {
     $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $true
     $global:__term41PromptSeen = $false
+    $global:__term41PromptSerial = 0L
     $global:__term41CommandRunning = $false
     $global:__term41PreviousNativeExit = $null
     $global:__term41PreviousError = $null
@@ -589,7 +596,7 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         if (-not $global:__term41CommandRunning) {
             $global:__term41PreviousNativeExit = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE')
             $global:__term41PreviousError = if ($Error.Count -gt 0) { $Error[0] }
-            [Console]::Write("$([char]27)]133;C;term41=`a")
+            [Console]::Write("$([char]27)]133;C;term41=;powershell-history-unknown`a")
             $global:__term41CommandRunning = $true
         }
     }
@@ -634,7 +641,8 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         $global:__term41CommandRunning = $false
         __term41EmitCwd
         __term41EmitHistoryPath
-        [Console]::Write("$([char]27)]133;A`a")
+        $global:__term41PromptSerial++
+        [Console]::Write("$([char]27)]133;A;powershell=$global:__term41PromptSerial`a")
         "$term41PromptText$([char]27)]133;B`a"
     }
 
@@ -1215,6 +1223,10 @@ fn write_hook(
         .replace("133;H;", &format!("133;H;term41={prompt_token};"))
         .replace("133;A;bash=", &format!("133;A;term41={prompt_token};bash="))
         .replace("133;A;zsh=", &format!("133;A;term41={prompt_token};zsh="))
+        .replace(
+            "133;A;powershell=",
+            &format!("133;A;term41={prompt_token};powershell="),
+        )
         .replace("133;B", &format!("133;B;term41={prompt_token}"))
         .replace("C;term41=", &format!("C;term41={prompt_token}"));
     fs::write(&path, contents)?;
@@ -1556,7 +1568,7 @@ exit 0
             }
             assert_eq!(fs::read_to_string(renders).unwrap(), "render\n".repeat(4));
             let (first_prompt, commands) = stdout
-                .split_once(&format!("\x1b]133;C;term41={token}\x07"))
+                .split_once(&format!("\x1b]133;C;term41={token};zsh-history\x07"))
                 .unwrap();
             assert!(
                 first_prompt.starts_with("direct-precmd:42\nfirst-precmd:42\nsecond-precmd:42\n")
@@ -1573,6 +1585,53 @@ exit 0
                     .contains("direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1\x07")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn zsh_reports_history_ignore_without_exposing_the_pattern() {
+        let script = format!(
+            r#"
+            unset __TERM41_SHELL_INTEGRATION_INSTALLED HISTORY_IGNORE
+            {ZSH_HOOK}
+            __term41_precmd
+            __term41_preexec
+            HISTORY_IGNORE='synthetic-(sample|example)*'
+            __term41_precmd
+            __term41_preexec
+            unset HISTORY_IGNORE
+            __term41_preexec
+            __term41_precmd
+            HISTORY_IGNORE='synthetic-(sample|example)*'
+            __term41_preexec
+            HISTORY_IGNORE=''
+            __term41_precmd
+            __term41_preexec
+            "#
+        );
+        let output = std::process::Command::new("zsh")
+            .args(["-fc", &script])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("synthetic-"), "{stdout:?}");
+        let markers: Vec<_> = osc133_markers(&stdout)
+            .into_iter()
+            .filter(|marker| marker.starts_with("C;"))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                "C;term41=;zsh-history",
+                "C;term41=;zsh-history-filtered",
+                "C;term41=;zsh-history-filtered",
+                "C;term41=;zsh-history-filtered",
+                "C;term41=;zsh-history",
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -1683,7 +1742,7 @@ bindkey '^Xr' reset_test_prompt
         assert!(hooked.contains("left%? value> ab"), "{hooked:?}");
         let token = installed.prompt_token().unwrap();
         let b = format!("\x1b]133;B;term41={token}\x07");
-        let c = format!("\x1b]133;C;term41={token}\x07");
+        let c = format!("\x1b]133;C;term41={token};zsh-history\x07");
         assert_eq!(hooked.matches(&c).count(), 4, "{hooked:?}");
         assert!(
             hooked.contains(&format!("{c}\x1b]133;D;1\x07")),
@@ -2433,31 +2492,31 @@ bindkey '^Xr' reset_test_prompt
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "A",
+                "A;powershell=1",
                 "B",
-                "C;term41=",
+                "C;term41=;powershell-history-unknown",
                 "D;0",
-                "A",
+                "A;powershell=2",
                 "B",
-                "C;term41=",
+                "C;term41=;powershell-history-unknown",
                 "D;23",
-                "A",
+                "A;powershell=3",
                 "B",
-                "C;term41=",
+                "C;term41=;powershell-history-unknown",
                 "D;1",
-                "A",
+                "A;powershell=4",
                 "B",
-                "C;term41=",
+                "C;term41=;powershell-history-unknown",
                 "D;23",
-                "A",
+                "A;powershell=5",
                 "B",
-                "C;term41=",
+                "C;term41=;powershell-history-unknown",
                 "D;1",
-                "A",
+                "A;powershell=6",
                 "B",
-                "C;term41=",
+                "C;term41=;powershell-history-unknown",
                 "D;23",
-                "A",
+                "A;powershell=7",
                 "B"
             ]
         );
@@ -2476,8 +2535,21 @@ bindkey '^Xr' reset_test_prompt
             $ErrorActionPreference = 'Stop'
             $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $false
             Import-Module PSReadLine
-            Set-PSReadLineOption -HistorySavePath $env:TERM41_TEST_HISTORY
+            $global:term41TestHandlerCalls = 0
+            Set-PSReadLineOption -HistorySavePath $env:TERM41_TEST_HISTORY -AddToHistoryHandler {{
+                $global:term41TestHandlerCalls++
+                'SkipAdding'
+            }}
+            $handler = (Get-PSReadLineOption).AddToHistoryHandler
+            function global:PSConsoleHostReadLine {{ 'Write-Output sample' }}
             {POWERSHELL_HOOK}
+            [Console]::Write((prompt))
+            $line = PSConsoleHostReadLine
+            if ($line -cne 'Write-Output sample' -or $global:term41TestHandlerCalls -ne 0 -or
+                -not [object]::ReferenceEquals($handler, (Get-PSReadLineOption).AddToHistoryHandler)) {{
+                throw 'Hook changed or invoked the native history handler'
+            }}
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing
             [Console]::Write((prompt))
             [Console]::Write("`n$(__term41PathUri $env:TERM41_TEST_URI_PATH)")
             "#
@@ -2497,6 +2569,8 @@ bindkey '^Xr' reset_test_prompt
             marker.contains("\x1b]133;H;file://localhost/")
                 && marker.ends_with("/profile%20history.txt")
         }));
+        assert!(stdout.contains("\x1b]133;C;term41=;powershell-history-unknown\x07"));
+        assert!(stdout.contains("\x1b]133;H;disabled\x07"));
         let expected = if cfg!(windows) {
             "file://localhost/C:/a/b"
         } else {
@@ -2517,11 +2591,8 @@ bindkey '^Xr' reset_test_prompt
 
     #[test]
     fn powershell_preserves_the_users_history_handler() {
-        assert!(!POWERSHELL_HOOK.contains("-AddToHistoryHandler"));
+        assert!(!POWERSHELL_HOOK.contains("AddToHistoryHandler"));
         assert!(POWERSHELL_HOOK.contains("__term41EmitCommandStart"));
-        assert!(!POWERSHELL_HOOK.contains(
-            r#"[Console]::Write("$([char]27)]133;C;term41=`a")
-                $global:__term41CommandRunning = $true"#
-        ));
+        assert!(POWERSHELL_HOOK.contains("C;term41=;powershell-history-unknown"));
     }
 }

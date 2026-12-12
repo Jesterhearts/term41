@@ -49,9 +49,10 @@ impl ShellHistoryFile {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PromptShell {
+pub(crate) enum PromptShell {
     Bash,
     Zsh,
+    PowerShell,
 }
 
 #[derive(Default)]
@@ -60,7 +61,7 @@ pub(crate) struct ShellPromptTrust {
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
     pub(crate) executed_prompt: Option<(u64, bool)>,
-    pub(crate) execution_prompt: Option<(u64, bool)>,
+    pub(crate) execution_prompt: Option<(u64, Option<PromptShell>)>,
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
     redrawing_prompt: bool,
@@ -145,8 +146,6 @@ impl ShellPromptTrust {
                     if phase == ShellIntegrationPhase::Prompt && !self.redrawing_prompt {
                         self.prompt_id = self.prompt_id.wrapping_add(1);
                     }
-                    let bash = matches!(self.prompt_serial, Some((PromptShell::Bash, _)));
-                    self.execution_prompt = Some((self.prompt_id, bash));
                     self.redrawing_prompt = false;
                     if let Some(directory) = self.pending_directory.take() {
                         self.directory = Some(directory);
@@ -154,6 +153,15 @@ impl ShellPromptTrust {
                     if let Some(history) = self.pending_history.take() {
                         self.history = Some(history);
                     }
+                    let shell = self
+                        .prompt_serial
+                        .map(|(shell, _)| shell)
+                        .or(match self.history {
+                            Some(ShellHistoryFile::Zsh(_)) => Some(PromptShell::Zsh),
+                            Some(ShellHistoryFile::PowerShell(_)) => Some(PromptShell::PowerShell),
+                            _ => None,
+                        });
+                    self.execution_prompt = Some((self.prompt_id, shell));
                 } else {
                     self.reset_prompt();
                 }
@@ -187,11 +195,12 @@ impl ShellPromptTrust {
                 self.reset_prompt();
                 let (token, history) = split_osc(args);
                 if protocol == b"133" && self.matches_token(token) {
-                    if let Some((prompt, bash)) = execution_prompt {
-                        let record_history = if bash {
-                            history == b"bash-history"
-                        } else {
-                            history.is_empty()
+                    if let Some((prompt, shell)) = execution_prompt {
+                        let record_history = match shell {
+                            Some(PromptShell::Bash) => history == b"bash-history",
+                            Some(PromptShell::Zsh) => history == b"zsh-history",
+                            Some(PromptShell::PowerShell) => false,
+                            None => history.is_empty(),
                         };
                         self.executed_prompt = Some((prompt, record_history));
                     }
@@ -301,11 +310,44 @@ fn bash_history_requires_permission_from_the_matching_execution_marker() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn zsh_and_powershell_history_do_not_fall_back_to_a_bare_execution_marker() {
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    for (start, policy, record) in [
+        ("A;term41=local;zsh=1", ";zsh-history", true),
+        ("A;term41=local;zsh=2", ";zsh-history-filtered", false),
+        ("A;term41=local;zsh=3", "", false),
+        ("A;term41=local;zsh=4", ";bash-history", false),
+        ("A;term41=local;zsh=5", ";zsh-history;extra", false),
+        (
+            "A;term41=local;powershell=1",
+            ";powershell-history-unknown",
+            false,
+        ),
+        ("A;term41=local;powershell=2", "", false),
+        ("A;term41=local;powershell=3", ";zsh-history", false),
+        ("A", "", true),
+    ] {
+        term.process(format!("\x1b]133;{start}\x07$ \x1b]133;B;term41=local\x07").as_bytes());
+        let prompt = term.shell_prompt_id().unwrap();
+        term.process(
+            b"\x1b]633;C;term41=local;zsh-history\x07\x1b]133;C;term41=wrong;zsh-history\x07",
+        );
+        assert_ne!(term.last_executed_shell_prompt(), Some(prompt));
+        term.process(format!("\x1b]133;C;term41=local{policy}\x07\x1b]133;D;0\x07").as_bytes());
+        assert_eq!(term.last_executed_shell_prompt(), Some(prompt));
+        assert_eq!(term.shell_prompt_allows_history(prompt), record);
+    }
+}
+
 fn parse_prompt_serial(args: &[u8]) -> Option<(PromptShell, u64)> {
     let (shell, serial) = split_key_value(args)?;
     let shell = match shell {
         b"bash" => PromptShell::Bash,
         b"zsh" => PromptShell::Zsh,
+        b"powershell" => PromptShell::PowerShell,
         _ => return None,
     };
     Some((shell, std::str::from_utf8(serial).ok()?.parse().ok()?))

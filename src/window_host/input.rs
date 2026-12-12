@@ -915,12 +915,13 @@ fn handle_command_editor_input(
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
         let allow_handoff = can_forward_key && shell_handoff_key(key, modifiers);
-        let policy = if matches!(input, EditorInput::Vim(commands41::VimKey::Escape)) {
-            super::shell_editing::ShellEditPolicy::KeepVimMode
-        } else if allow_handoff {
-            super::shell_editing::ShellEditPolicy::Handoff
-        } else {
-            super::shell_editing::ShellEditPolicy::Local
+        let policy = match input {
+            EditorInput::Vim(commands41::VimKey::Escape) => {
+                super::shell_editing::ShellEditPolicy::KeepVimMode
+            }
+            EditorInput::Cancel if !control_c => super::shell_editing::ShellEditPolicy::ClearDraft,
+            _ if allow_handoff => super::shell_editing::ShellEditPolicy::Handoff,
+            _ => super::shell_editing::ShellEditPolicy::Local,
         };
         let has_edit = view.is_some();
         if !set_command_editor_view(host, tab_id, view, policy)? && has_edit && allow_handoff {
@@ -3708,6 +3709,195 @@ mod tests {
             read_pty_until(&mut reader, b"|", timeout),
             expected.as_bytes()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escape_cancels_nonportable_default_drafts_without_replaying_them() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::reserve_remaining_input;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for (draft, deferred) in [("cafe\u{301}", false), ("one\ntwo", true)] {
+            let (mut host, replies) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.clipboard.set(ClipboardKind::Clipboard, draft);
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+            let press = |host: &mut WindowHost, key: NamedKey, code| {
+                paste_test_key(host, Key::Named(key), code, false);
+                handle_key_release(host, PhysicalKey::Code(code));
+            };
+
+            let paste = format!("\x1b[200~{draft}\x1b[201~");
+            if deferred {
+                assert!(request_editor_paste(
+                    &mut host,
+                    tab,
+                    ClipboardKind::Clipboard
+                ));
+                press(&mut host, NamedKey::Escape, KeyCode::Escape);
+                press(&mut host, NamedKey::Enter, KeyCode::Enter);
+                loop {
+                    if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                        replies.recv_timeout(timeout).unwrap()
+                    {
+                        host.handle_tab_message(id, reply);
+                        break;
+                    }
+                }
+                assert_eq!(
+                    host.render.input_state.lock().toast.as_ref().unwrap().text,
+                    "Queued editor actions canceled after leaving the editor"
+                );
+            } else {
+                handle_ime_commit(&mut host, draft);
+                assert_eq!(
+                    read_pty_until(&mut reader, b"\x1b[201~", timeout),
+                    paste.as_bytes()
+                );
+                let reserved = reserve_remaining_input(
+                    &mut host.input.endpoints.get_mut(&tab).unwrap().writer,
+                );
+                press(&mut host, NamedKey::Escape, KeyCode::Escape);
+                assert_eq!(
+                    host.render.input_state.lock().command_editor_views[&tab].text,
+                    draft
+                );
+                drop(reserved);
+                press(&mut host, NamedKey::Escape, KeyCode::Escape);
+            }
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert!(endpoint.command_editor.is_empty());
+            assert!(!super::super::shell_editing_active(endpoint));
+            assert!(
+                !host
+                    .render
+                    .input_state
+                    .lock()
+                    .command_editor_views
+                    .contains_key(&tab)
+            );
+            super::super::adopt_shell_input(endpoint);
+            assert!(!super::super::shell_editing_active(endpoint));
+            endpoint.writer.write(b"|").unwrap();
+            let expected = if deferred {
+                format!("{paste}\x03|")
+            } else {
+                "\x03|".into()
+            };
+            assert_eq!(
+                read_pty_until(&mut reader, b"|", timeout),
+                expected.as_bytes()
+            );
+
+            terminal41::TerminalProcessor::new().process_bytes(
+                &mut endpoint.terminal.lock(),
+                b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07",
+            );
+            super::super::adopt_shell_input(endpoint);
+            assert!(super::super::shell_editing_active(endpoint));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn escape_clears_bash_drafts_without_running_them() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("keyboard-test"));
+        term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+        let (mut endpoint, _pty, mut reader) = test_pty(
+            tab,
+            term.inner,
+            "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null PS1='test-prompt> '; \
+             unset BASH_ENV ENV HISTFILE POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec bash \
+             --noprofile --norc -i",
+        );
+        let timeout = Duration::from_secs(5);
+        let ready = b"test-prompt> ";
+        assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
+        endpoint
+            .writer
+            .write(b"bind 'set enable-bracketed-paste on'\r")
+            .unwrap();
+        assert!(read_pty_until(&mut reader, ready, timeout).ends_with(ready));
+        let (mut host, _) = headless_host();
+        host.input.active_tab = Some(tab);
+        host.input.endpoints.insert(tab, endpoint);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        for draft in [
+            "printf 'unexpected-%s\\n' café",
+            "printf 'unexpected-%s\\n' one\nprintf 'unexpected-%s\\n' two",
+        ] {
+            handle_ime_commit(&mut host, draft);
+            assert_eq!(
+                host.render.input_state.lock().command_editor_views[&tab].text,
+                draft
+            );
+            let echoed = read_pty_until(&mut reader, b"\x1b[27m", timeout);
+            assert!(echoed.ends_with(b"\x1b[27m"), "{echoed:?}");
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::Escape),
+                KeyCode::Escape,
+                false,
+            );
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Escape));
+            let canceled = read_pty_until(&mut reader, ready, timeout);
+            assert!(canceled.ends_with(ready), "{canceled:?}");
+            assert!(
+                !host
+                    .render
+                    .input_state
+                    .lock()
+                    .command_editor_views
+                    .contains_key(&tab)
+            );
+
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            endpoint.writer.write(b"printf '\\n%s\\n' clean\r").unwrap();
+            let after = read_pty_until(&mut reader, ready, timeout);
+            assert!(after.ends_with(ready), "{after:?}");
+            for marker in ["unexpected-café", "unexpected-one", "unexpected-two"] {
+                assert!(
+                    !canceled
+                        .windows(marker.len())
+                        .any(|part| part == marker.as_bytes())
+                );
+                assert!(
+                    !after
+                        .windows(marker.len())
+                        .any(|part| part == marker.as_bytes())
+                );
+            }
+            assert!(
+                after
+                    .windows(b"\nclean\r\n".len())
+                    .any(|line| line == b"\nclean\r\n"),
+                "{after:?}"
+            );
+            terminal41::TerminalProcessor::new().process_bytes(
+                &mut endpoint.terminal.lock(),
+                b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07",
+            );
+        }
     }
 
     #[cfg(unix)]
