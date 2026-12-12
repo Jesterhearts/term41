@@ -809,9 +809,10 @@ impl RenderHost {
                     focus_generation,
                     recover_on_stop,
                 } => {
-                    let Some(attached) = tab.lock().take() else {
+                    let Some(mut attached) = tab.lock().take() else {
                         continue;
                     };
+                    attached.window_sync_epoch = self.window_resize_epoch;
                     let id = attached.id;
                     if recover_on_stop {
                         self.uncommitted_attachments
@@ -2150,7 +2151,7 @@ impl RenderHost {
         let Some(tab) = self.tabs.get_mut(tab_idx) else {
             return;
         };
-        if tab.window_sync_epoch < epoch {
+        if tab.window_sync_epoch != epoch {
             resize_tab_to_grid(tab, cols, rows, &self.font_system);
             tab.window_sync_epoch = epoch;
         } else {
@@ -2587,6 +2588,97 @@ fn render_wait_uses_the_earliest_pending_animation_frame() {
         animation_frame_wait(Duration::ZERO, false, true, None),
         Some(TAB_SPARK_INTERVAL)
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_pty;
+
+    let (window, messages) = headless_host();
+    let (transfers, transfer_rx) = mpsc::channel();
+    let original = TabId(1);
+    let moved = TabId(2);
+    let mut renderer = RenderHost::new(
+        mpsc::channel().1,
+        transfer_rx,
+        Default::default(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        Config::default(),
+        window.render.input_state.clone(),
+        Default::default(),
+        original,
+        None,
+    );
+    let make_tab = |id, window_sync_epoch| {
+        let (endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        let tab = Tab {
+            id,
+            terminal: endpoint.terminal.clone(),
+            #[cfg(feature = "hardware-accelerated")]
+            snapshot_output: endpoint.snapshot_output.clone(),
+            route: endpoint.route.clone(),
+            pty,
+            window_sync_epoch,
+            terminal_thread: Default::default(),
+        };
+        (tab, endpoint, reader)
+    };
+    let (first, _first_endpoint, _first_reader) = make_tab(original, 0);
+    renderer.accept_startup_tabs(vec![first]);
+    renderer.handle_render_event(&RenderEvent::Resized {
+        width: 480,
+        height: 240,
+    });
+    let expected_grid = renderer.current_window_grid_size().unwrap();
+    assert_ne!(expected_grid, (80, 24));
+    let source_epoch = 100;
+    let (tab, _moved_endpoint, _moved_reader) = make_tab(moved, source_epoch);
+    transfers
+        .send(TabTransfer::Attach {
+            tab: Arc::new(Mutex::new(Some(tab))),
+            before: None,
+            focus_generation: None,
+            recover_on_stop: false,
+        })
+        .unwrap();
+    renderer.drain_transfers();
+    assert_eq!(renderer.active_tab_id, original);
+    assert!(messages.try_iter().any(|event| matches!(
+        event,
+        AppEvent::Window(_, WindowMessage::TabAttached { id, activated_at: None }) if id == moved
+    )));
+    let pty_matches_grid = |tab: &Tab, (cols, rows)| {
+        let terminal = tab.terminal.lock();
+        let viewport = terminal.viewport();
+        let total_rows = terminal41::view::total_rows(terminal.active(), viewport);
+        (viewport.cols, total_rows) == (cols, rows)
+            && tab.pty.is_current_size(
+                cols,
+                viewport.rows,
+                terminal.cell_width(),
+                terminal.cell_height(),
+            )
+    };
+    let destination_epoch = renderer.window_resize_epoch;
+    assert!(source_epoch > destination_epoch);
+    assert!(pty_matches_grid(&renderer.tabs[1], (80, 24)));
+
+    renderer.handle_render_event(&RenderEvent::SetActiveTab(moved, 1));
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(AppEvent::Window(_, WindowMessage::SetActiveInputTab {
+            tab_id: Some(id), focus_request: Some(1),
+        })) if id == moved
+    ));
+    let tab = renderer.active_tab().unwrap();
+    assert!(pty_matches_grid(tab, expected_grid));
+    assert_eq!(tab.window_sync_epoch, destination_epoch);
 }
 
 #[cfg(all(test, unix))]
