@@ -1043,9 +1043,19 @@ pub(crate) fn request_local_paste(
         );
         return;
     }
+    let mut terminal = endpoint.terminal.lock();
+    let destination = if destination == LocalPasteDestination::Editor
+        && endpoint.hooked_shell == Some(hooks41::Shell::Fish)
+        && terminal.modes.bracketed_paste
+    {
+        LocalPasteDestination::Terminal
+    } else {
+        destination
+    };
     if destination == LocalPasteDestination::Terminal
         && endpoint.writer.begin_deferred_write().is_err()
     {
+        drop(terminal);
         reject_local_paste(
             host,
             tab_id,
@@ -1056,26 +1066,23 @@ pub(crate) fn request_local_paste(
     }
     let proxy = host.render.event_proxy.clone();
     let requested_at = Instant::now();
-    let (started, foreground) = {
-        let mut terminal = endpoint.terminal.lock();
-        let target = local_paste_target(&terminal, destination);
-        let foreground = if destination == LocalPasteDestination::Terminal && !target.bracketed {
-            endpoint.foreground.process_group()
-        } else {
-            None
-        };
-        let started = terminal.clipboard.read_text_async(kind, move |text| {
-            proxy.send_tab_event(
-                tab_id,
-                TabMessage::LocalPasteReady {
-                    requested_at,
-                    target,
-                    text,
-                },
-            );
-        });
-        (started, foreground)
+    let target = local_paste_target(&terminal, destination);
+    let foreground = if destination == LocalPasteDestination::Terminal && !target.bracketed {
+        endpoint.foreground.process_group()
+    } else {
+        None
     };
+    let started = terminal.clipboard.read_text_async(kind, move |text| {
+        proxy.send_tab_event(
+            tab_id,
+            TabMessage::LocalPasteReady {
+                requested_at,
+                target,
+                text,
+            },
+        );
+    });
+    drop(terminal);
     if started {
         endpoint.pending_local_paste = Some(PendingLocalPaste {
             requested_at,
@@ -6710,6 +6717,77 @@ mod tests {
         );
         handle_key_release(host, physical);
         host.keyboard.modifiers = ModifiersState::empty();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooked_fish_clipboard_paste_uses_native_brackets_when_enabled() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for (shell, bracketed, native, expected) in [
+            (
+                hooks41::Shell::Fish,
+                true,
+                true,
+                b"\x1b[200~one\n\ttwo\x1b[201~|".as_slice(),
+            ),
+            (hooks41::Shell::Fish, false, false, b"|".as_slice()),
+            (
+                hooks41::Shell::Bash,
+                true,
+                false,
+                b"\x1b[200~one\n\ttwo\x1b[201~|".as_slice(),
+            ),
+        ] {
+            let (mut host, replies) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("test-token"));
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+            if bracketed {
+                term.process(b"\x1b[?2004h");
+            }
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.clipboard.set(ClipboardKind::Clipboard, "one\n\ttwo");
+            let (mut endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            endpoint.hooked_shell = Some(shell);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+
+            assert!(request_editor_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard
+            ));
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            let destination = endpoint.pending_local_paste.as_ref().unwrap().destination;
+            assert_eq!(destination == LocalPasteDestination::Terminal, native);
+            if native {
+                endpoint.writer.write(b"|").unwrap();
+            }
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert!(endpoint.pending_local_paste.is_none());
+            assert_eq!(super::super::shell_editing_active(endpoint), !native);
+            if !native {
+                endpoint.writer.write(b"|").unwrap();
+            }
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
     }
 
     #[cfg(unix)]
