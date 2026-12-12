@@ -931,7 +931,13 @@ fn handle_command_editor_input(
                     key,
                     modifiers,
                     editor_was_empty,
-                ) {
+                ) || (can_forward_key
+                    && editor_was_empty
+                    && target.hooked_shell == Some(hooks41::Shell::PowerShell)
+                    && modifiers.is_empty()
+                    && matches!(key, Key::Named(NamedKey::ArrowUp))
+                    && history_arrow)
+                {
                     (false, None)
                 } else {
                     let view =
@@ -3805,6 +3811,50 @@ mod tests {
                 read_pty_until(&mut reader, b"\r", timeout),
                 expected.as_bytes()
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_powershell_history_up_is_forwarded_to_the_pty() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for vim_mode in [false, true] {
+            let (mut host, _) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(b"\x1b]133;A\x07PS> \x1b]133;B;term41=keyboard-test\x07");
+            let (mut endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            endpoint.hooked_shell = Some(hooks41::Shell::PowerShell);
+            super::super::adopt_shell_input(&mut endpoint);
+            assert!(super::super::shell_editing_active(&endpoint));
+            assert!(endpoint.command_editor.is_empty());
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            {
+                let mut state = host.render.input_state.lock();
+                state.command_editor_config.enabled = true;
+                state.command_editor_config.vim_mode = vim_mode;
+                state.command_editor_config.deep_history_integration = false;
+            }
+
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::ArrowUp),
+                KeyCode::ArrowUp,
+                false,
+            );
+
+            assert!(!super::super::shell_editing_active(
+                &host.input.endpoints[&tab]
+            ));
+            assert_eq!(read_pty_until(&mut reader, b"\x1b[A", timeout), b"\x1b[A");
         }
     }
 
