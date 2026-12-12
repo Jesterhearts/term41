@@ -389,6 +389,7 @@ mod tests {
     fn linux_picker_failure_is_not_a_cancel() {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
+
         use tracing_subscriber::util::SubscriberInitExt;
 
         const CHILD_MODE: &str = "TERM41_PICKER_TEST_CHILD";
