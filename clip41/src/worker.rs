@@ -39,6 +39,21 @@ enum Request {
     GetImage(Reply<ClipboardImage>),
 }
 
+impl Request {
+    fn write_deadline(
+        &self,
+        now: Instant,
+    ) -> Option<Instant> {
+        match self {
+            Self::SetText(..) => Some(now + REQUEST_TIMEOUT),
+            Self::SetSelections(_, _, _, deadline) | Self::SetPrimarySelection(_, deadline) => {
+                Some(*deadline)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct ClipboardWorker {
     requests: SyncSender<Request>,
     // A timed-out platform call still owns the worker. Require its completion
@@ -51,6 +66,8 @@ pub(super) struct ClipboardWorker {
 #[derive(Default)]
 struct AfterWrite {
     write_deadline: Option<Instant>,
+    active_write_deadline: Option<Instant>,
+    selection_before_write: Option<(String, Instant)>,
     queued_write: Option<Request>,
     selection_before_read: Option<(String, Instant)>,
     read: Option<(Request, Instant)>,
@@ -360,15 +377,23 @@ fn finish_request(
     after_write: &Mutex<AfterWrite>,
 ) -> Option<Request> {
     let mut state = after_write.lock().unwrap();
+    let now = Instant::now();
+    if let Some((text, deadline)) = state.selection_before_write.take() {
+        state.active_write_deadline = Some(deadline);
+        return Some(Request::SetPrimarySelection(text, deadline));
+    }
     if let Some(write) = state.queued_write.take() {
+        state.active_write_deadline = write.write_deadline(now);
         return Some(write);
     }
     if let Some((text, deadline)) = state.selection_before_read.take() {
+        state.active_write_deadline = Some(deadline);
         return Some(Request::SetPrimarySelection(text, deadline));
     }
+    state.active_write_deadline = None;
     let expired = match state.read.take() {
         // The read owns the idle token before the write reports completion.
-        Some((read, deadline)) if Instant::now() < deadline => {
+        Some((read, deadline)) if now < deadline => {
             if state.primary_selection.is_none() {
                 state.write_deadline = None;
             }
@@ -376,14 +401,14 @@ fn finish_request(
         }
         expired => expired,
     };
-    let next = state
-        .primary_selection
-        .take()
-        .map(|(text, deadline)| Request::SetPrimarySelection(text, deadline));
-    if next.is_none() {
+    let next = if let Some((text, deadline)) = state.primary_selection.take() {
+        state.active_write_deadline = Some(deadline);
+        Some(Request::SetPrimarySelection(text, deadline))
+    } else {
         state.write_deadline = None;
         let _ = idle.send(());
-    }
+        None
+    };
     drop(state);
     match expired {
         Some((Request::ReadText(_, callback, _), _)) => callback(None),
@@ -428,13 +453,15 @@ fn admit(
     let now = Instant::now();
     if matches!(idle, Err(mpsc::TryRecvError::Empty))
         && let Request::SetSelections(_, _, _, deadline) = &request
-        && state.write_deadline.is_some_and(|deadline| now < deadline)
+        && state
+            .active_write_deadline
+            .is_some_and(|deadline| now < deadline)
         && state.queued_write.is_none()
         && state.read.is_none()
-        && state.primary_selection.is_none()
         && state.selection_before_read.is_none()
     {
         state.write_deadline = Some(*deadline);
+        state.selection_before_write = state.primary_selection.take();
         state.queued_write = Some(request);
         return Ok(());
     }
@@ -462,17 +489,12 @@ fn admit(
         mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
         mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
     })?;
-    let write_deadline = match &request {
-        Request::SetText(..) => Some(now + REQUEST_TIMEOUT),
-        Request::SetSelections(_, _, _, deadline) | Request::SetPrimarySelection(_, deadline) => {
-            Some(*deadline)
-        }
-        _ => None,
-    };
+    let write_deadline = request.write_deadline(now);
     worker
         .requests
         .try_send(request)
         .map_err(|_| "clipboard worker stopped".to_owned())?;
+    state.active_write_deadline = write_deadline;
     if write_deadline.is_some() {
         state.write_deadline = write_deadline;
     }
@@ -814,6 +836,94 @@ printf '\001\000\000\000\005'
         };
         reply.send(backend.get(kind, true)).unwrap();
         assert_eq!(read.recv().unwrap().unwrap(), "second");
+    }
+
+    #[test]
+    fn an_explicit_clipboard_copy_queues_behind_pending_automatic_primary_copies() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let primary = |text: &str| {
+            send(&worker, Request::SetPrimarySelection(text.into(), deadline)).unwrap();
+        };
+        primary("active");
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::SetPrimarySelection(text, _)) if text == "active"
+        ));
+        primary("before copy");
+
+        let kind = ClipboardKind::Clipboard;
+        let copy_deadline = deadline + REQUEST_TIMEOUT;
+        send(
+            &worker,
+            Request::SetSelections(vec![kind], "copy".into(), Box::new(|_| {}), copy_deadline),
+        )
+        .unwrap();
+        assert_eq!(worker.pending_write_deadline(), Some(copy_deadline));
+        primary("before paste");
+        admit(
+            &worker,
+            Request::ReadText(kind, Box::new(|_| {}), deadline),
+            true,
+        )
+        .unwrap();
+        primary("after paste");
+
+        let finish = || finish_request(&idle, &worker.after_write);
+        assert!(matches!(
+            finish(),
+            Some(Request::SetPrimarySelection(text, at)) if text == "before copy" && at == deadline
+        ));
+        assert!(matches!(
+            finish(),
+            Some(Request::SetSelections(kinds, text, _, at))
+                if kinds == [kind] && text == "copy" && at == copy_deadline
+        ));
+        assert!(matches!(
+            finish(),
+            Some(Request::SetPrimarySelection(text, _)) if text == "before paste"
+        ));
+        assert!(matches!(
+            finish(),
+            Some(Request::ReadText(ClipboardKind::Clipboard, ..))
+        ));
+        assert!(matches!(
+            finish(),
+            Some(Request::SetPrimarySelection(text, _)) if text == "after paste"
+        ));
+        assert!(finish().is_none());
+        assert!(worker.pending_write_deadline().is_none());
+    }
+
+    #[test]
+    fn a_pending_primary_copy_does_not_hide_an_expired_active_write() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        send(
+            &worker,
+            Request::SetPrimarySelection("expired".into(), Instant::now()),
+        )
+        .unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::SetPrimarySelection(text, _)) if text == "expired"
+        ));
+        set_primary_selection(&worker, "pending".into()).unwrap();
+        assert_eq!(
+            begin_set_selections(
+                &worker,
+                vec![ClipboardKind::Clipboard],
+                "copy".into(),
+                Box::new(|_| panic!("a rejected copy must not call back")),
+            )
+            .unwrap_err(),
+            "previous clipboard request is still running"
+        );
+        assert!(matches!(
+            finish_request(&idle, &worker.after_write),
+            Some(Request::SetPrimarySelection(text, _)) if text == "pending"
+        ));
     }
 
     #[test]
