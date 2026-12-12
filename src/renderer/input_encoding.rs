@@ -451,13 +451,15 @@ fn kitty_named_identity(
         NamedKey::F3 => Some(KittyKeyForm::Tilde(13)),
         NamedKey::F4 => Some(KittyKeyForm::Letter('S')),
         NamedKey::F5 => Some(KittyKeyForm::Tilde(15)),
-        NamedKey::F6 => Some(KittyKeyForm::Tilde(17)),
-        NamedKey::F7 => Some(KittyKeyForm::Tilde(18)),
-        NamedKey::F8 => Some(KittyKeyForm::Tilde(19)),
-        NamedKey::F9 => Some(KittyKeyForm::Tilde(20)),
-        NamedKey::F10 => Some(KittyKeyForm::Tilde(21)),
-        NamedKey::F11 => Some(KittyKeyForm::Tilde(23)),
-        NamedKey::F12 => Some(KittyKeyForm::Tilde(24)),
+        NamedKey::F6
+        | NamedKey::F7
+        | NamedKey::F8
+        | NamedKey::F9
+        | NamedKey::F10
+        | NamedKey::F11
+        | NamedKey::F12 => function_key_tilde_code(named)
+            .map(u32::from)
+            .map(KittyKeyForm::Tilde),
         _ => None,
     };
     if let Some(form) = legacy_form {
@@ -818,24 +820,10 @@ pub(crate) fn legacy_encode_named(
         };
     }
 
-    let fkey_code = match key {
-        NamedKey::F5 => Some(15),
-        NamedKey::F6 => Some(17),
-        NamedKey::F7 => Some(18),
-        NamedKey::F8 => Some(19),
-        NamedKey::F9 => Some(20),
-        NamedKey::F10 => Some(21),
-        NamedKey::F11 => Some(23),
-        NamedKey::F12 => Some(24),
-        NamedKey::F13 => Some(25),
-        NamedKey::F14 => Some(26),
-        NamedKey::F15 => Some(28),
-        NamedKey::F16 => Some(29),
-        NamedKey::F17 => Some(31),
-        NamedKey::F18 => Some(32),
-        NamedKey::F19 => Some(33),
-        NamedKey::F20 => Some(34),
-        _ => None,
+    let fkey_code = if key == NamedKey::F5 {
+        Some(15)
+    } else {
+        function_key_tilde_code(key)
     };
     if let Some(code) = fkey_code {
         return if mod_param > 0 {
@@ -849,6 +837,28 @@ pub(crate) fn legacy_encode_named(
     }
 
     None
+}
+
+/// Return the F6-F20 tilde codes, which also serve as DEC UDK selectors.
+pub(crate) fn function_key_tilde_code(key: NamedKey) -> Option<u16> {
+    Some(match key {
+        NamedKey::F6 => 17,
+        NamedKey::F7 => 18,
+        NamedKey::F8 => 19,
+        NamedKey::F9 => 20,
+        NamedKey::F10 => 21,
+        NamedKey::F11 => 23,
+        NamedKey::F12 => 24,
+        NamedKey::F13 => 25,
+        NamedKey::F14 => 26,
+        NamedKey::F15 => 28,
+        NamedKey::F16 => 29,
+        NamedKey::F17 => 31,
+        NamedKey::F18 => 32,
+        NamedKey::F19 => 33,
+        NamedKey::F20 => 34,
+        _ => return None,
+    })
 }
 
 fn legacy_direct_key(
@@ -1758,6 +1768,40 @@ mod kitty_encode_tests {
 
     #[test]
     fn extended_function_key_boundaries_in_legacy_vt52_and_kitty_modes() {
+        for (named, physical, unmodified, modified) in [
+            (NamedKey::F5, KeyCode::F5, b"\x1b[15~", b"\x1b[15;5~"),
+            (NamedKey::F6, KeyCode::F6, b"\x1b[17~", b"\x1b[17;5~"),
+            (NamedKey::F12, KeyCode::F12, b"\x1b[24~", b"\x1b[24;5~"),
+        ] {
+            let key = Key::Named(named);
+            let kitty_press = |mods| {
+                encode(
+                    &key,
+                    &key,
+                    PhysicalKey::Code(physical),
+                    mods,
+                    KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
+                    KittyKeyEventType::Press,
+                )
+            };
+            assert_eq!(kitty_press(ModifiersState::empty()), None);
+            assert_eq!(
+                kitty_press(ModifiersState::CONTROL).as_deref(),
+                Some(modified.as_slice())
+            );
+            assert_eq!(
+                legacy_encode_named(
+                    named,
+                    ModifiersState::empty(),
+                    false,
+                    C1Mode::SevenBit,
+                    false,
+                )
+                .as_deref(),
+                Some(unmodified.as_slice())
+            );
+        }
+
         for (key, expected) in [(NamedKey::F13, b"\x1b[25~"), (NamedKey::F20, b"\x1b[34~")] {
             assert_eq!(
                 legacy_encode_named(key, ModifiersState::empty(), false, C1Mode::SevenBit, true)

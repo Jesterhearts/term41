@@ -2668,7 +2668,7 @@ mod tests {
 
         use crate::window_host::tests::headless_host;
         use crate::window_host::tests::read_pty_until;
-        use crate::window_host::tests::test_pty;
+        use crate::window_host::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2676,10 +2676,8 @@ mod tests {
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b[1$~one\r\ntwo\r\nthree\r\n\x1b]8;;https://example.com\x07last row\x1b]8;;\x07\x1b[?1000;1006h");
         assert_eq!(term.viewport().rows, 3);
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         let terminal = endpoint.terminal.clone();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2871,16 +2869,14 @@ mod tests {
 
         use crate::window_host::tests::headless_host;
         use crate::window_host::tests::read_pty_until;
-        use crate::window_host::tests::test_pty;
+        use crate::window_host::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1007h");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         {
@@ -2949,7 +2945,7 @@ mod tests {
 
         use crate::window_host::tests::headless_host;
         use crate::window_host::tests::read_pty_until;
-        use crate::window_host::tests::test_pty;
+        use crate::window_host::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2957,10 +2953,8 @@ mod tests {
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
         assert_eq!(term.scroll_viewport_up(1), 1);
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         {

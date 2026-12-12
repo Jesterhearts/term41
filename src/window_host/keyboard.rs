@@ -696,7 +696,7 @@ mod tests {
     fn native_option_text_reaches_the_pty_and_keeps_kitty_key_identity() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         for (query, expected) in [
             (b"\x1b[>3u".as_slice(), "ååa|".as_bytes()),
@@ -709,10 +709,8 @@ mod tests {
             let tab = TabId(1);
             let mut term = TestTerm::new_80x24();
             term.process(query);
-            let (endpoint, _pty, mut reader) =
-                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             let timeout = Duration::from_secs(5);
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             let physical = PhysicalKey::Code(KeyCode::KeyA);
@@ -750,7 +748,7 @@ mod tests {
     fn kitty_repeats_a_modified_key_with_current_modifiers() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         for (query, disable_events, expected) in [
             (
@@ -771,10 +769,8 @@ mod tests {
             let tab = TabId(1);
             let mut term = TestTerm::new_80x24();
             term.process(query);
-            let (endpoint, _pty, mut reader) =
-                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             let timeout = Duration::from_secs(5);
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
 
@@ -816,16 +812,14 @@ mod tests {
     fn kitty_repeats_and_releases_a_modified_reset_key_with_current_modifiers() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>3u");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let key = Key::Named(NamedKey::Backspace);
@@ -873,7 +867,7 @@ mod tests {
 
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         host.render.input_state.lock().keybindings = Keybindings::defaults();
@@ -883,10 +877,8 @@ mod tests {
             term.process(b"line\r\n");
         }
         term.process(b"\x1b[>11u");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -935,16 +927,14 @@ mod tests {
     fn application_keypad_uses_physical_keys_for_presses_and_repeats() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b=");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -1025,16 +1015,14 @@ mod tests {
     fn vt52_key_presses_and_repeats_use_legacy_sequences() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1h\x1b[>11u\x1b[?2l\x1b=");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let press = |host: &mut WindowHost, key, code, location| {
@@ -1104,16 +1092,14 @@ mod tests {
     fn detaching_a_tab_releases_its_held_kitty_key() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let key = Key::Character("a".into());
@@ -1141,16 +1127,14 @@ mod tests {
     fn context_menus_swallow_new_keys_but_preserve_owed_releases() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let press = |host: &mut WindowHost, key: Key, code| {
@@ -1216,17 +1200,15 @@ mod tests {
     fn a_delayed_paste_cannot_put_a_kitty_repeat_after_its_release() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         for committed in [false, true] {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b[>11u");
-            let (endpoint, _pty, mut reader) =
-                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             let timeout = Duration::from_secs(5);
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             let key = Key::Character("a".into());
@@ -1307,17 +1289,12 @@ mod tests {
     fn a_forwarded_key_stops_repeating_when_find_takes_input() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
-        let (endpoint, _pty, mut reader) = test_pty(
-            tab,
-            TestTerm::new_80x24().inner,
-            "stty raw -echo; printf ready; exec cat",
-        );
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let key = Key::Character("a".into());
@@ -1347,16 +1324,14 @@ mod tests {
     fn legacy_return_and_repeat_follow_ansi_newline_mode() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[20h");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let key = Key::Named(NamedKey::Enter);

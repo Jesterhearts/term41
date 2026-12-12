@@ -866,17 +866,15 @@ mod tests {
     fn raw_paste_commits_before_enter_or_cancels_the_enter() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -958,15 +956,10 @@ mod tests {
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
-        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
-            tab,
-            term.inner,
-            "stty raw -echo; printf ready; exec cat",
-        );
+        let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let read =
             |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
-        assert_eq!(read(&mut reader, b"ready"), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         host.input.window_focused = true;
@@ -1067,15 +1060,10 @@ mod tests {
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
-        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
-            tab,
-            term.inner,
-            "stty raw -echo; printf ready; exec cat",
-        );
+        let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let read =
             |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
-        assert_eq!(read(&mut reader, b"ready"), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         host.input.window_focused = true;
@@ -1194,15 +1182,10 @@ mod tests {
         term.clipboard = clip41::Clipboard::in_memory();
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
-        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
-            tab,
-            term.inner,
-            "stty raw -echo; printf ready; exec cat",
-        );
+        let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let read =
             |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
-        assert_eq!(read(&mut reader, b"ready"), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let mut processor = terminal41::TerminalProcessor::new();
@@ -1317,7 +1300,7 @@ mod tests {
     fn a_rejected_second_paste_cannot_submit_the_first_paste() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -1326,10 +1309,8 @@ mod tests {
         term.process(b"\x1b[>10u");
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "first");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -1392,17 +1373,15 @@ mod tests {
     fn an_empty_paste_reply_blocks_only_an_immediate_uninterrupted_submit() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let reject = |host: &mut WindowHost| {
@@ -1504,7 +1483,7 @@ mod tests {
     fn hooked_fish_clipboard_paste_uses_native_brackets_when_enabled() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let timeout = Duration::from_secs(5);
@@ -1533,9 +1512,7 @@ mod tests {
             }
             term.clipboard = clip41::Clipboard::in_memory();
             term.clipboard.set(ClipboardKind::Clipboard, "one\n\ttwo");
-            let (mut endpoint, _pty, mut reader) =
-                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             endpoint.hooked_shell = Some(shell);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
@@ -1575,7 +1552,7 @@ mod tests {
     fn hooked_fish_shift_enter_inserts_a_newline_only_with_bracketed_paste() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
@@ -1592,9 +1569,7 @@ mod tests {
             if bracketed {
                 term.process(b"\x1b[?2004h");
             }
-            let (mut endpoint, _pty, mut reader) =
-                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             endpoint.hooked_shell = Some(hooks41::Shell::Fish);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
@@ -1629,7 +1604,7 @@ mod tests {
     fn ctrl_c_cancels_raw_paste_and_preserves_terminal_key_encoding() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         for (kitty, clipboard, interrupt) in [
@@ -1643,10 +1618,8 @@ mod tests {
             if kitty {
                 term.process(b"\x1b[>11u");
             }
-            let (endpoint, _pty, mut reader) =
-                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             let timeout = Duration::from_secs(5);
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
 
@@ -1843,7 +1816,7 @@ mod tests {
     fn ctrl_c_cancels_editor_paste_and_the_live_command() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -1853,10 +1826,8 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[>11u");
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "stale");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.render.input_state.lock().command_editor_config.enabled = true;
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2014,18 +1985,16 @@ mod tests {
     fn editor_paste_rejected_by_a_full_queue_restores_the_draft() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
+        use super::super::tests::ready_echo_pty;
         use super::super::tests::reserve_remaining_input;
-        use super::super::tests::test_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[?2004h");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.render.input_state.lock().command_editor_config.enabled = true;
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2274,7 +2243,7 @@ mod tests {
 
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -2283,10 +2252,8 @@ mod tests {
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "needle");
         term.update_search(SearchAction::Open);
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         {

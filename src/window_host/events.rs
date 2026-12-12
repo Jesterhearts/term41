@@ -41,8 +41,9 @@ use super::handle_modifiers_changed;
 use super::handle_mouse_input;
 use super::handle_mouse_wheel;
 use super::notify_interaction_changed;
+use super::permissions::apply_approved_kitty_file;
+use super::permissions::receive_permission_requests;
 use super::present_startup_frame;
-use super::receive_permission_requests;
 use super::refresh_command_editor_view;
 use super::report_terminal_focus;
 use super::request_due_startup_redraw;
@@ -132,7 +133,7 @@ impl WindowHost {
                 clip41::WriteOutcome::Failed => show_toast(self, "Could not copy to the clipboard"),
             },
             TabMessage::PermissionRequestsReady => receive_permission_requests(self, id),
-            TabMessage::KittyFileReady(file) => super::apply_approved_kitty_file(self, id, *file),
+            TabMessage::KittyFileReady(file) => apply_approved_kitty_file(self, id, *file),
             TabMessage::RecordingReady(result) => super::finish_recording_start(self, id, result),
             TabMessage::RecordingFinished(result) => {
                 super::recording::finish_recording(self, result)

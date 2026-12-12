@@ -117,7 +117,7 @@ pub(crate) fn dec_udk_selector(
         return None;
     }
     match key {
-        Key::Named(named) => dec_function_key_selector(*named),
+        Key::Named(named) => crate::renderer::function_key_tilde_code(*named),
         _ => None,
     }
 }
@@ -329,30 +329,25 @@ pub(crate) fn dec_local_function_key_selector(
     }
 }
 
-fn dec_function_key_selector(named: NamedKey) -> Option<u16> {
-    match named {
-        NamedKey::F6 => Some(17),
-        NamedKey::F7 => Some(18),
-        NamedKey::F8 => Some(19),
-        NamedKey::F9 => Some(20),
-        NamedKey::F10 => Some(21),
-        NamedKey::F11 => Some(23),
-        NamedKey::F12 => Some(24),
-        NamedKey::F13 => Some(25),
-        NamedKey::F14 => Some(26),
-        NamedKey::F15 => Some(28),
-        NamedKey::F16 => Some(29),
-        NamedKey::F17 => Some(31),
-        NamedKey::F18 => Some(32),
-        NamedKey::F19 => Some(33),
-        NamedKey::F20 => Some(34),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod command_editor_input_tests {
     use super::*;
+
+    #[test]
+    fn dec_udk_selectors_require_shift_and_exclude_f5() {
+        for (named, selector) in [
+            (NamedKey::F5, None),
+            (NamedKey::F6, Some(17)),
+            (NamedKey::F12, Some(24)),
+            (NamedKey::F13, Some(25)),
+            (NamedKey::F20, Some(34)),
+            (NamedKey::F21, None),
+        ] {
+            let key = Key::Named(named);
+            assert_eq!(dec_udk_selector(&key, ModifiersState::empty()), None);
+            assert_eq!(dec_udk_selector(&key, ModifiersState::SHIFT), selector);
+        }
+    }
 
     #[test]
     fn command_editor_view_requires_enabled_editor_for_the_selected_tab() {

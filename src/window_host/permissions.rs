@@ -1,19 +1,30 @@
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Instant;
+
+use terminal41::ClipboardRequest;
+use terminal41::KittyFileRequest;
+use terminal41::PreparedKittyFile;
 
 use super::PermissionDecision;
 use super::PermissionModalState;
 use super::PermissionRequest;
 use super::TabId;
+use super::TabMessage;
 use super::WindowHost;
 use super::close_gutter_popup;
 use super::notify_interaction_changed;
-use super::resolve_permission_request;
+use super::paste::resolve_raw_paste;
+use super::show_toast;
 use super::stop_selection_drag;
 use super::update_tab_context_menu;
 use crate::renderer::PermissionChoice;
 use crate::renderer::PermissionModal;
+use crate::unpark_thread_if_started;
 
-pub(crate) const UNVERIFIED_CLIPBOARD_READ: &str =
+const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
 
 pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
@@ -118,6 +129,208 @@ pub(crate) fn update_permission_hover(
     }
 }
 
+pub(super) fn receive_permission_requests(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
+        return;
+    };
+    let pending = std::mem::take(&mut *target.route.pending_permissions.lock());
+    let mut dropped = pending.files.dropped_iterm_downloads;
+    for request in pending
+        .clipboard
+        .into_iter()
+        .map(|(request, group)| PermissionRequest::Clipboard(request, group))
+        .chain(
+            pending
+                .files
+                .kitty_file_requests
+                .into_iter()
+                .map(|request| PermissionRequest::KittyFile(Box::new(request))),
+        )
+        .chain(
+            pending
+                .files
+                .iterm_downloads
+                .into_iter()
+                .map(PermissionRequest::ItermDownload),
+        )
+    {
+        if queue_permission_request(host, tab_id, request) {
+            dropped = dropped.saturating_add(1);
+        }
+    }
+    notify_dropped_downloads(host, dropped);
+}
+
+fn resolve_permission_request(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: PermissionRequest,
+    decision: PermissionDecision,
+) {
+    let requires_live_child = matches!(
+        &request,
+        PermissionRequest::Clipboard(..) | PermissionRequest::KittyFile(_)
+    );
+    if !host
+        .input
+        .endpoints
+        .get(&tab_id)
+        .is_some_and(|target| !requires_live_child || !target.route.exited.load(Ordering::Acquire))
+    {
+        return;
+    }
+    match request {
+        PermissionRequest::Clipboard(request, process_group) => {
+            resolve_clipboard_request(host, tab_id, request, process_group, decision)
+        }
+        PermissionRequest::KittyFile(request) => {
+            resolve_kitty_file_request(host, tab_id, *request, decision)
+        }
+        PermissionRequest::ItermDownload(download) if decision == PermissionDecision::Allow => {
+            super::downloads::start_save(host, tab_id, download);
+        }
+        PermissionRequest::ItermDownload(_) => {}
+        PermissionRequest::SaveDownloadCopy { path, bytes }
+            if decision == PermissionDecision::Allow =>
+        {
+            super::downloads::save_copy(host, tab_id, path, bytes);
+        }
+        PermissionRequest::SaveDownloadCopy { .. } => {}
+        PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
+            drop(open::that_in_background(&url));
+        }
+        PermissionRequest::OpenLink(_) => {}
+        PermissionRequest::RawPaste {
+            requested_at,
+            target,
+            text,
+        } => resolve_raw_paste(host, tab_id, requested_at, target, &text, decision),
+    }
+}
+
+fn resolve_clipboard_request(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: ClipboardRequest,
+    process_group: Option<u32>,
+    decision: PermissionDecision,
+) {
+    if decision != PermissionDecision::Allow {
+        return;
+    }
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    if matches!(request, ClipboardRequest::Read { .. })
+        && (process_group.is_none() || target.foreground.process_group() != process_group)
+    {
+        show_toast(host, UNVERIFIED_CLIPBOARD_READ);
+        return;
+    }
+    let replies = {
+        let mut terminal = target.terminal.lock();
+        let proxy = host.render.event_proxy.clone();
+        terminal41::io::clipboard::queue_approved_clipboard_request(
+            &mut terminal,
+            request,
+            target.terminal_thread.get().cloned(),
+            process_group.map(|group| (target.foreground.clone(), group)),
+            move |outcome| proxy.send_tab_event(tab_id, TabMessage::ClipboardWritten(outcome)),
+        )
+    };
+    let replies = match replies {
+        Ok(replies) => replies,
+        Err(message) => {
+            show_toast(host, message);
+            return;
+        }
+    };
+    unpark_thread_if_started(&target.terminal_thread);
+    for reply in replies {
+        let _ = reply.enqueue(&mut target.writer);
+    }
+}
+
+fn resolve_kitty_file_request(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    request: KittyFileRequest,
+    decision: PermissionDecision,
+) {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    if decision == PermissionDecision::Allow && request.allowed_by(&target.terminal.lock()) {
+        let approved = request.clone();
+        let route = Arc::downgrade(&target.route);
+        let terminal = Arc::downgrade(&target.terminal);
+        let proxy = host.render.event_proxy.clone();
+        if queue_kitty_file_job(move || {
+            if route
+                .upgrade()
+                .is_some_and(|route| !route.exited.load(Ordering::Acquire))
+            {
+                let config = config41::config();
+                let permitted = terminal.upgrade().is_some_and(|terminal| {
+                    approved.allowed_by(&terminal.lock())
+                        && config.feature_permissions.kitty_graphics_files
+                            != config41::PermissionPolicy::Deny
+                });
+                let file = if permitted {
+                    approved.prepare_with_limits(config.limits)
+                } else {
+                    approved.reject()
+                };
+                proxy.send_tab_event(tab_id, TabMessage::KittyFileReady(Box::new(file)));
+            }
+        }) {
+            return;
+        }
+        warn!("Kitty image file worker is busy");
+    }
+    let effects = target.terminal.lock().deny_kitty_file_request(request);
+    unpark_thread_if_started(&target.terminal_thread);
+    let _ = target.writer.write_reply(&effects.host_bytes);
+}
+
+fn queue_kitty_file_job(job: impl FnOnce() + Send + 'static) -> bool {
+    type Job = Box<dyn FnOnce() + Send>;
+    static SEND: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    SEND.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<Job>(1);
+        std::thread::Builder::new()
+            .name("kitty-file-reader".to_owned())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    job();
+                }
+            })
+            .ok()?;
+        Some(sender)
+    })
+    .as_ref()
+    .is_some_and(|sender| sender.try_send(Box::new(job)).is_ok())
+}
+
+pub(super) fn apply_approved_kitty_file(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    file: PreparedKittyFile,
+) {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    if target.route.exited.load(Ordering::Acquire) {
+        return;
+    }
+    let effects = target.terminal.lock().apply_prepared_kitty_file(file);
+    unpark_thread_if_started(&target.terminal_thread);
+    let _ = target.writer.write_reply(&effects.host_bytes);
+}
+
 pub(crate) fn request_permission(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -128,14 +341,14 @@ pub(crate) fn request_permission(
     }
 }
 
-pub(super) fn notify_dropped_downloads(
+fn notify_dropped_downloads(
     host: &mut WindowHost,
     dropped: usize,
 ) {
     match dropped {
         0 => {}
-        1 => super::show_toast(host, "Download dropped: approval queue is full"),
-        _ => super::show_toast(
+        1 => show_toast(host, "Download dropped: approval queue is full"),
+        _ => show_toast(
             host,
             format!("{dropped} downloads dropped: approval queue is full"),
         ),
@@ -143,7 +356,7 @@ pub(super) fn notify_dropped_downloads(
 }
 
 /// Returns true if a download was dropped because the approval queue was full.
-pub(super) fn queue_permission_request(
+fn queue_permission_request(
     host: &mut WindowHost,
     tab_id: TabId,
     request: PermissionRequest,
@@ -156,7 +369,7 @@ pub(super) fn queue_permission_request(
         request,
         PermissionRequest::Clipboard(terminal41::ClipboardRequest::Read { .. }, None)
     ) {
-        super::show_toast(host, UNVERIFIED_CLIPBOARD_READ);
+        show_toast(host, UNVERIFIED_CLIPBOARD_READ);
         return false;
     }
     let modal = host.modals.permission_modal.as_ref();
@@ -336,5 +549,157 @@ pub(crate) fn discard_tab_permissions(
         settle_permission_modal(host, PermissionDecision::Deny);
     } else {
         show_next_permission(host);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clip41::ClipboardKind;
+    #[cfg(unix)]
+    use terminal41::test_support::TestTerm;
+
+    use super::super::tests::headless_host;
+    #[cfg(unix)]
+    use super::super::tests::test_pty;
+    use super::*;
+
+    #[test]
+    fn unverified_clipboard_reads_do_not_open_permission_prompts() {
+        let (mut host, _) = headless_host();
+        let tab_id = TabId(1);
+        host.input.active_tab = Some(tab_id);
+        request_permission(
+            &mut host,
+            tab_id,
+            PermissionRequest::Clipboard(
+                terminal41::ClipboardRequest::Read {
+                    kind: ClipboardKind::Clipboard,
+                    response_selector: b"c".to_vec(),
+                    c1_mode: terminal41::C1Mode::SevenBit,
+                },
+                None,
+            ),
+        );
+        assert!(host.modals.permission_modal.is_none());
+        assert!(host.modals.queued_permission_requests.is_empty());
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            UNVERIFIED_CLIPBOARD_READ,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_file_reply_is_only_written_for_a_live_child() {
+        use std::time::Duration;
+
+        use super::super::tests::read_pty_until;
+        use super::super::tests::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        for (id, exited, expected) in [
+            (TabId(1), false, b"\x1b_Gi=7;EPERM\x1b\\|".as_slice()),
+            (TabId(2), true, b"|".as_slice()),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            // The encoded path is "/tmp/image.rgba". Rejecting the request
+            // never opens it.
+            term.process(b"\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;L3RtcC9pbWFnZS5yZ2Jh\x1b\\");
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
+            endpoint.route.exited.store(exited, Ordering::Release);
+            host.input.endpoints.insert(id, endpoint);
+
+            host.handle_tab_message(id, TabMessage::KittyFileReady(Box::new(request.reject())));
+            host.input
+                .endpoints
+                .get_mut(&id)
+                .unwrap()
+                .writer
+                .write_reply(b"|")
+                .unwrap();
+            assert_eq!(
+                read_pty_until(&mut reader, b"|", Duration::from_secs(5)),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn downloads_use_the_permission_queue_only_for_the_active_tab() {
+        let id = TabId(1);
+        for active_tab in [TabId(2), id] {
+            let (mut host, _) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b]1337;File=name=YS50eHQ=:YQ==\x07");
+            let [download] = term.effects.iterm_downloads.as_slice() else {
+                panic!("expected exactly one parsed download");
+            };
+            assert_eq!(download.suggested_name.as_deref(), Some("a.txt"));
+            assert_eq!(download.bytes, b"a");
+            let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+            endpoint.route.pending_permissions.lock().files = term.effects;
+            host.input.endpoints.insert(id, endpoint);
+            host.input.active_tab = Some(active_tab);
+
+            host.handle_tab_message(id, TabMessage::PermissionRequestsReady);
+            assert!(host.modals.queued_permission_requests.is_empty());
+            if active_tab == id {
+                {
+                    let state = host.render.input_state.lock();
+                    let modal = state.permission_modal.as_ref().unwrap();
+                    assert!(modal.feature().contains("Save incoming file?"));
+                    assert!(modal.feature().contains("a.txt (1 byte)"));
+                }
+                settle_permission_modal(&mut host, PermissionDecision::Deny);
+            }
+            assert!(host.modals.permission_modal.is_none());
+            assert!(host.modals.pending_download.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_overflow_from_both_queues_is_reported_together() {
+        let (mut host, _) = headless_host();
+        let id = TabId(1);
+        let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        let route = endpoint.route.clone();
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+
+        request_permission(
+            &mut host,
+            id,
+            PermissionRequest::OpenLink("https://example.com".into()),
+        );
+        route.pending_permissions.lock().files = terminal41::TerminalEffects {
+            iterm_downloads: (1..=4)
+                .map(|number| terminal41::ItermDownload {
+                    suggested_name: Some(format!("{number}.txt")),
+                    bytes: vec![number],
+                })
+                .collect(),
+            dropped_iterm_downloads: 1,
+            ..Default::default()
+        };
+        host.handle_tab_message(id, TabMessage::PermissionRequestsReady);
+
+        let queued = &host.modals.queued_permission_requests;
+        let names: Vec<_> = queued
+            .iter()
+            .map(|(_, request)| match request {
+                PermissionRequest::ItermDownload(download) => {
+                    download.suggested_name.as_deref().unwrap()
+                }
+                _ => panic!("unexpected queued permission"),
+            })
+            .collect();
+        assert_eq!(names, ["1.txt", "2.txt", "3.txt"]);
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "2 downloads dropped: approval queue is full"
+        );
     }
 }

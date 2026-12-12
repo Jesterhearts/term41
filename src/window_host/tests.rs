@@ -316,13 +316,8 @@ fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
 
     let (mut host, _) = headless_host();
     let tab = TabId(1);
-    let (endpoint, _pty, mut reader) = test_pty(
-        tab,
-        TestTerm::new_80x24().inner,
-        "stty raw -echo; printf ready; exec cat",
-    );
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
 
@@ -347,10 +342,8 @@ fn ime_commits_only_to_the_active_modal_query() {
     let tab = TabId(1);
     let mut term = TestTerm::new_80x24();
     term.update_search(view::SearchAction::Open);
-    let (endpoint, _pty, mut reader) =
-        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     host.render.input_state.lock().history_deletion = Some(history_deletion_view(Vec::new()));
@@ -439,10 +432,8 @@ fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
     let tab = TabId(1);
     let mut term = TestTerm::new_80x24();
     term.update_search(view::SearchAction::Open);
-    let (endpoint, _pty, mut reader) =
-        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
 
@@ -489,10 +480,8 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     term.update_search(view::SearchAction::Open);
-    let (endpoint, _pty, mut reader) =
-        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     {
@@ -634,15 +623,16 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             window_sync_epoch: 0,
             route: endpoint.route.clone(),
         };
-        let (keeper, keep_pty, mut keep_output) = test_pty(
-            keep,
-            TestTerm::new_80x24().inner,
-            if keeper_exits {
-                "stty -echo; printf ready; read -r line"
-            } else {
-                "stty raw -echo; printf ready; exec cat"
-            },
-        );
+        let keeper_terminal = TestTerm::new_80x24().inner;
+        let (keeper, keep_pty, mut keep_output) = if keeper_exits {
+            test_pty(
+                keep,
+                keeper_terminal,
+                "stty -echo; printf ready; read -r line",
+            )
+        } else {
+            ready_echo_pty(keep, keeper_terminal)
+        };
         let keeper_recorder = keeper.recorder.clone();
         keeper
             .recorder
@@ -688,11 +678,11 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         ));
         assert!(host.input.endpoints.contains_key(&closing));
 
-        assert_eq!(
-            read_pty_until(&mut keep_output, b"ready", timeout),
-            b"ready"
-        );
         if keeper_exits {
+            assert_eq!(
+                read_pty_until(&mut keep_output, b"ready", timeout),
+                b"ready"
+            );
             let keeper = host.input.endpoints.get_mut(&keep).unwrap();
             keeper.writer.write(b"\n").unwrap();
             read_pty_until(&mut keep_output, b"", timeout);
@@ -711,11 +701,8 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         }
 
         let late_output = if late_arrives {
-            let (attached, late_pty, late_output) = test_pty(
-                late,
-                TestTerm::new_80x24().inner,
-                "stty raw -echo; printf ready; exec cat",
-            );
+            let (attached, late_pty, late_output) =
+                ready_echo_pty(late, TestTerm::new_80x24().inner);
             host.render
                 .transfer_tx
                 .send(TabTransfer::Attach {
@@ -799,10 +786,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             );
         }
         if let Some(mut late_output) = late_output {
-            assert_eq!(
-                read_pty_until(&mut late_output, b"ready", timeout),
-                b"ready"
-            );
             let attached = host.input.endpoints.get_mut(&late).unwrap();
             attached.writer.write(b"survived").unwrap();
             assert_eq!(
@@ -879,10 +862,8 @@ fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
     let tab = TabId(1);
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) =
-        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     {
@@ -922,10 +903,8 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     term.clipboard = clip41::Clipboard::in_memory();
     term.clipboard.set(ClipboardKind::Clipboard, "paste");
     term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) =
-        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     {
@@ -1011,19 +990,9 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     host.render.event_tx = send;
     let original = TabId(1);
     let new = TabId(2);
-    let spawn = |id| {
-        test_pty(
-            id,
-            TestTerm::new_80x24().inner,
-            "stty raw -echo; printf ready; exec cat",
-        )
-    };
+    let spawn = |id| ready_echo_pty(id, TestTerm::new_80x24().inner);
     let timeout = Duration::from_secs(5);
     let (endpoint, _original_pty, mut original_reader) = spawn(original);
-    assert_eq!(
-        read_pty_until(&mut original_reader, b"ready", timeout),
-        b"ready"
-    );
     host.input.endpoints.insert(original, endpoint);
     host.input.active_tab = Some(original);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
@@ -1045,7 +1014,6 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     assert_eq!(read_pty_until(&mut original_reader, b"|", timeout), b"|");
 
     let (endpoint, _new_pty, mut new_reader) = spawn(new);
-    assert_eq!(read_pty_until(&mut new_reader, b"ready", timeout), b"ready");
     host.handle_message(WindowMessage::OpenInputTab {
         focus_request,
         tab_id: new,
@@ -1087,13 +1055,8 @@ fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
 
     let (mut host, _) = headless_host();
     let original = TabId(1);
-    let (endpoint, _pty, mut reader) = test_pty(
-        original,
-        TestTerm::new_80x24().inner,
-        "stty raw -echo; printf ready; exec cat",
-    );
+    let (endpoint, _pty, mut reader) = ready_echo_pty(original, TestTerm::new_80x24().inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(original, endpoint);
     host.input.active_tab = Some(original);
     super::events::open_input_tab(&mut host);
@@ -1131,10 +1094,8 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
         if mouse_reporting {
             term.process(b"\x1b[?1003h\x1b[?1006h");
         }
-        let (endpoint, _pty, mut reader) =
-            test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
         {
@@ -1265,10 +1226,8 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     let id = TabId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) =
-        test_pty(id, terminal.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(id, terminal.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
     {
@@ -1308,10 +1267,8 @@ fn outside_middle_press_dismisses_tab_menu_before_reporting_both_clicks() {
     let id = TabId(1);
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) =
-        test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
     {
@@ -1797,6 +1754,23 @@ pub(crate) fn test_pty(
     )
 }
 
+/// Spawn a raw PTY that echoes input and consume its readiness marker.
+#[cfg(unix)]
+#[track_caller]
+pub(crate) fn ready_echo_pty(
+    id: TabId,
+    terminal: Terminal,
+) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
+    let (endpoint, pty, mut reader) =
+        test_pty(id, terminal, "stty raw -echo && printf ready && exec cat");
+    assert_eq!(
+        read_pty_until(&mut reader, b"ready", std::time::Duration::from_secs(5)),
+        b"ready",
+        "raw echo PTY did not become ready"
+    );
+    (endpoint, pty, reader)
+}
+
 #[cfg(unix)]
 pub(crate) fn test_pty_with_wakeup(
     id: TabId,
@@ -1937,12 +1911,7 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
         }
         term.process(b"\x1b[?1004h");
         assert_eq!(term.scroll_viewport_up(6), 6);
-        let (endpoint, pty, mut reader) =
-            test_pty(id, term.inner, "stty raw -echo; printf ready; exec cat");
-        assert_eq!(
-            read_pty_until(&mut reader, b"ready", Duration::from_secs(5)),
-            b"ready"
-        );
+        let (endpoint, pty, reader) = ready_echo_pty(id, term.inner);
         host.input.endpoints.insert(id, endpoint);
         (pty, reader)
     };
@@ -1982,107 +1951,6 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
     host.handle_window_event(WindowEvent::Focused(true), false);
     check(&mut host, a, &mut reader_a, b"|");
     check(&mut host, b, &mut reader_b, b"\x1b[I|");
-}
-
-#[test]
-fn unverified_clipboard_reads_do_not_open_permission_prompts() {
-    let (mut host, _) = headless_host();
-    let tab_id = TabId(1);
-    host.input.active_tab = Some(tab_id);
-    request_permission(
-        &mut host,
-        tab_id,
-        PermissionRequest::Clipboard(
-            terminal41::ClipboardRequest::Read {
-                kind: ClipboardKind::Clipboard,
-                response_selector: b"c".to_vec(),
-                c1_mode: terminal41::C1Mode::SevenBit,
-            },
-            None,
-        ),
-    );
-    assert!(host.modals.permission_modal.is_none());
-    assert!(host.modals.queued_permission_requests.is_empty());
-    assert_eq!(
-        host.render.input_state.lock().toast.as_ref().unwrap().text,
-        UNVERIFIED_CLIPBOARD_READ,
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn downloads_use_the_permission_queue_only_for_the_active_tab() {
-    let (mut host, _) = headless_host();
-    let id = TabId(1);
-    let mut term = terminal41::test_support::TestTerm::new_80x24();
-    term.process(b"\x1b]1337;File=name=YS50eHQ=:YQ==\x07");
-    let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
-    let route = endpoint.route.clone();
-    host.input.endpoints.insert(id, endpoint);
-
-    route.pending_permissions.lock().files = std::mem::take(&mut term.effects);
-    super::receive_permission_requests(&mut host, id);
-    assert!(host.modals.permission_modal.is_none());
-
-    host.input.active_tab = Some(id);
-    route.pending_permissions.lock().files.iterm_downloads = vec![terminal41::ItermDownload {
-        suggested_name: Some("a.txt".to_owned()),
-        bytes: b"a".to_vec(),
-    }];
-    super::receive_permission_requests(&mut host, id);
-    let state = host.render.input_state.lock();
-    let modal = state.permission_modal.as_ref().unwrap();
-    assert!(modal.feature().contains("Save incoming file?"));
-    assert!(modal.feature().contains("a.txt (1 byte)"));
-    drop(state);
-
-    super::settle_permission_modal(&mut host, PermissionDecision::Deny);
-    assert!(host.modals.permission_modal.is_none());
-    assert!(host.modals.pending_download.is_none());
-}
-
-#[cfg(unix)]
-#[test]
-fn download_overflow_from_both_queues_is_reported_together() {
-    let (mut host, _) = headless_host();
-    let id = TabId(1);
-    let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-    let route = endpoint.route.clone();
-    host.input.endpoints.insert(id, endpoint);
-    host.input.active_tab = Some(id);
-
-    request_permission(
-        &mut host,
-        id,
-        PermissionRequest::OpenLink("https://example.com".into()),
-    );
-    route.pending_permissions.lock().files = terminal41::TerminalEffects {
-        iterm_downloads: (1..=4)
-            .map(|number| terminal41::ItermDownload {
-                suggested_name: Some(format!("{number}.txt")),
-                bytes: vec![number],
-            })
-            .collect(),
-        dropped_iterm_downloads: 1,
-        ..Default::default()
-    };
-    super::receive_permission_requests(&mut host, id);
-
-    let queued = &host.modals.queued_permission_requests;
-    let names: Vec<_> = queued
-        .iter()
-        .map(|(_, request)| match request {
-            PermissionRequest::ItermDownload(download) => {
-                download.suggested_name.as_deref().unwrap()
-            }
-            _ => panic!("unexpected queued permission"),
-        })
-        .collect();
-    assert_eq!(names, ["1.txt", "2.txt", "3.txt"]);
-    assert_eq!(
-        host.render.input_state.lock().toast.as_ref().unwrap().text,
-        "2 downloads dropped: approval queue is full"
-    );
 }
 
 #[cfg(unix)]
@@ -2140,13 +2008,8 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
             .unwrap()
             .has_queued_events()
     );
-    let (mut endpoint, _pty, mut reader) = test_pty(
-        id,
-        TestTerm::new_80x24().inner,
-        "stty raw -echo; printf ready; exec cat",
-    );
+    let (mut endpoint, _pty, mut reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
     let timeout = std::time::Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     let environment = vec![(
         "TERM41_TRANSFER_TEST".into(),
         "from the attached tab".into(),
@@ -2228,10 +2091,8 @@ fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
     let tab_id = TabId(1);
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) =
-        test_pty(tab_id, term.inner, "stty raw -echo; printf ready; exec cat");
+    let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, term.inner);
     let timeout = Duration::from_secs(5);
-    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
     host.input.endpoints.insert(tab_id, endpoint);
     host.input.active_tab = Some(tab_id);
     {
