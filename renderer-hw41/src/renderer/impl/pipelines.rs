@@ -582,6 +582,16 @@ mod tests {
     #[test]
     #[ignore = "requires a graphics adapter"]
     fn explicit_sgr_backgrounds_mask_deep_kitty_images_at_every_opacity() {
+        verify_image_layers(false);
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn streaming_image_tiles_preserves_blending_and_terminal_layers() {
+        verify_image_layers(true);
+    }
+
+    fn verify_image_layers(stream_images: bool) {
         use image41::background::BackgroundFrame;
         use image41::background::BackgroundPlayback;
         use renderer41::layout::FrameLayout;
@@ -604,6 +614,9 @@ mod tests {
         let wallpaper_layout = background::bind_group_layout(&device);
         let glyph_atlas = GlyphAtlas::new(&device);
         let mut image_atlas = ImageAtlas::new(&device);
+        if stream_images {
+            image_atlas.set_page_limit(0);
+        }
         let (
             FgPipeline(glyph),
             bg,
@@ -687,11 +700,12 @@ mod tests {
         };
         let red = [255, 0, 0, 255];
         let green = [0, 255, 0, 255];
-        let purple = [255, 0, 255, 255];
+        let purple_half_alpha = [255, 0, 255, 128];
         let images = [
             solid_image(1, 1, 5, IMAGE_CELL_BACKGROUND_Z - 1, red),
             solid_image(2, 3, 2, IMAGE_CELL_BACKGROUND_Z, green),
-            solid_image(3, 1, 1, 0, purple),
+            solid_image(4, 1, 1, 1, purple_half_alpha),
+            solid_image(3, 1, 1, 0, green),
         ];
         let mut image_geometry = |range| {
             build_image_geometry(
@@ -708,6 +722,7 @@ mod tests {
         let deep = image_geometry(i32::MIN..=IMAGE_CELL_BACKGROUND_Z - 1);
         let middle = image_geometry(IMAGE_CELL_BACKGROUND_Z..=-1);
         let over = image_geometry(0..=i32::MAX);
+        assert_eq!(over.batches.len(), if stream_images { 2 } else { 1 });
         let mut uploads = RendererUploads::default();
         upload_image_geometry(&device, &queue, &mut uploads.under_image, &deep);
 
@@ -812,6 +827,8 @@ mod tests {
                         &mut encoder,
                         &view,
                         &TerminalScene {
+                            device: &device,
+                            queue: &queue,
                             screen: &screen,
                             background_pipeline: &bg,
                             layer_pipeline: &layer_pipeline,
@@ -836,7 +853,7 @@ mod tests {
                     let expected = if split_ink {
                         [
                             base_pixel,
-                            purple,
+                            [128, 127, 128, 255],
                             blue,
                             green,
                             [255; 4],

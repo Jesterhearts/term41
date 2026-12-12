@@ -1,17 +1,4 @@
-//! Image atlas: lazily-created 2048^2 texture pages packed with images
-//! (potentially tiled), each backed by a [`ShelfPacker`] and a shared LRU
-//! cache.
-//!
-//! Images that exceed a page are split into tiles of at most
-//! `IMAGE_ATLAS_SIZE` on each side; each tile is packed independently. The
-//! renderer walks the cached tile list and emits one quad per tile.
-//!
-//! Eviction has two triggers: all allocated pages are full and the page limit
-//! has been reached (handled by popping the LRU and returning each of its tile
-//! regions to its page until the new allocation fits), and a full cache
-//! (entries used by the current frame may temporarily spill into a separate
-//! map). The page cap keeps a single terminal process from pinning excessive
-//! GPU texture memory during long inline-image or animated-image sessions.
+//! Image atlas: lazily-created 2048^2 texture pages.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -27,6 +14,7 @@ use crate::renderer::shelf::ShelfPacker;
 pub const IMAGE_ATLAS_SIZE: u32 = 2048;
 const MAX_ATLAS_PAGES: usize = 12;
 const CACHE_CAPACITY: usize = 256;
+const MINIFICATION_THRESHOLD: u32 = 4;
 
 /// Image ids are terminal-local, but the atlas is shared by all tabs.
 /// Keep each component intact: kitty virtual placements use full-width ids.
@@ -36,6 +24,8 @@ struct ImageKey {
     image_id: ImageSourceId,
     frame_index: usize,
     source: [u32; 4],
+    sampled_size: [u32; 2],
+    tile_origin: [u32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,21 +43,79 @@ impl From<&terminal41::VisibleImage> for ImageSourceId {
     }
 }
 
-/// A single rectangular tile of an image in the atlas.
-///
-/// Images can be split into a grid to fit or share an atlas page.
 #[derive(Clone, Copy)]
 pub struct ImageTile {
     pub page_index: usize,
     pub alloc: Allocation,
-    /// Offset of this tile's top-left within the source image (in pixels).
-    pub src_x: u32,
-    pub src_y: u32,
-    pub padding: [u32; 4],
 }
 
-pub struct ImageEntry {
-    pub tiles: Vec<ImageTile>,
+pub(super) struct ImagePixels<'a> {
+    image: &'a DecodedImage,
+    frame_index: usize,
+    source: [u32; 4],
+    pub sampled_size: [u32; 2],
+}
+
+impl<'a> ImagePixels<'a> {
+    pub fn new(
+        image: &'a DecodedImage,
+        frame_index: usize,
+        [src_x, src_y, width, height]: [u32; 4],
+        [display_width, display_height]: [f32; 2],
+    ) -> Option<Self> {
+        let frame = image.frames.get(frame_index)?;
+        let row_bytes = image.width.checked_mul(4)? as usize;
+        let frame_bytes = row_bytes.checked_mul(image.height as usize)?;
+        if frame.pixels.len() != frame_bytes
+            || width == 0
+            || height == 0
+            || src_x.checked_add(width)? > image.width
+            || src_y.checked_add(height)? > image.height
+        {
+            return None;
+        }
+        Some(Self {
+            image,
+            frame_index,
+            source: [src_x, src_y, width, height],
+            sampled_size: [
+                sampled_axis(width, display_width),
+                sampled_axis(height, display_height),
+            ],
+        })
+    }
+
+    pub fn regions(&self) -> impl Iterator<Item = TileRegion> + use<> {
+        let [width, height] = self.sampled_size;
+        tile_regions(width, height, packed_tile_side(width, height))
+    }
+
+    fn pixel_data(&self) -> &[u8] {
+        &self.image.frames[self.frame_index].pixels
+    }
+}
+
+fn sampled_axis(
+    source: u32,
+    display: f32,
+) -> u32 {
+    let target = (display.ceil() as u32).max(1);
+    if source / MINIFICATION_THRESHOLD < target {
+        return source;
+    }
+    let mut size = source;
+    while size.div_ceil(2) >= target && size > 1 {
+        size = size.div_ceil(2);
+    }
+    size
+}
+
+struct OverflowTile {
+    image: DecodedImage,
+    frame_index: usize,
+    source: [u32; 4],
+    sampled_size: [u32; 2],
+    region: TileRegion,
 }
 
 struct ImageAtlasPage {
@@ -80,9 +128,12 @@ pub struct ImageAtlas {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pages: Vec<ImageAtlasPage>,
-    cache: Lru<ImageKey, ImageEntry>,
+    page_limit: usize,
+    cache: Lru<ImageKey, ImageTile>,
     frame_pins: HashSet<ImageKey>,
-    frame_images: HashMap<ImageKey, ImageEntry>,
+    frame_tiles: HashMap<ImageKey, ImageTile>,
+    overflow_page: Option<ImageAtlasPage>,
+    overflow_tiles: Vec<OverflowTile>,
 }
 
 impl ImageAtlas {
@@ -119,24 +170,31 @@ impl ImageAtlas {
             bind_group_layout,
             sampler,
             pages: Vec::new(),
+            page_limit: MAX_ATLAS_PAGES,
             cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
             frame_pins: HashSet::new(),
-            frame_images: HashMap::new(),
+            frame_tiles: HashMap::new(),
+            overflow_page: None,
+            overflow_tiles: Vec::new(),
         }
     }
 
-    /// Start a new renderer frame. Entries touched after this point are
-    /// protected from eviction until [`Self::end_frame`], because emitted
-    /// geometry contains direct atlas coordinates into those entries.
-    pub fn begin_frame(&mut self) {
-        self.frame_pins.clear();
+    #[cfg(test)]
+    pub fn set_page_limit(
+        &mut self,
+        limit: usize,
+    ) {
+        self.page_limit = limit;
     }
 
     pub fn end_frame(&mut self) {
         self.frame_pins.clear();
-        for (_, entry) in self.frame_images.drain() {
-            free_tiles(&mut self.pages, &entry.tiles);
+        for (_, tile) in self.frame_tiles.drain() {
+            if let Some(page) = self.pages.get_mut(tile.page_index) {
+                page.packer.free(&tile.alloc);
+            }
         }
+        self.overflow_tiles.clear();
     }
 
     pub fn bind_group(
@@ -150,94 +208,113 @@ impl ImageAtlas {
         &self.bind_group_layout
     }
 
-    /// Look up a specific frame of an image in the cache, tiling and
-    /// uploading on miss. Returns `None` only if a tile cannot be packed
-    /// even after full eviction (impossible given that tiles are bounded
-    /// by the atlas size) or the requested frame index is out of range.
-    ///
-    /// Static images pass `frame_index = 0`; animated images pass the
-    /// current frame index, and each frame is packed independently under
-    /// a composite `(tab_id, image_id, frame_index)` cache key. This means a
-    /// 20-frame animation occupies up to 20 atlas entries, and LRU
-    /// eviction can rotate them like any other cached image.
-    pub fn ensure_cached(
+    pub fn is_overflow(page_index: usize) -> bool {
+        page_index >= MAX_ATLAS_PAGES
+    }
+
+    pub fn upload_overflow(
+        &self,
+        queue: &wgpu::Queue,
+        page_index: usize,
+    ) -> &wgpu::BindGroup {
+        let page = self.overflow_page.as_ref().unwrap();
+        let tile = &self.overflow_tiles[page_index - MAX_ATLAS_PAGES];
+        let pixels = ImagePixels {
+            image: &tile.image,
+            frame_index: tile.frame_index,
+            source: tile.source,
+            sampled_size: tile.sampled_size,
+        };
+        upload_tile(
+            queue,
+            &page.texture,
+            overflow_allocation(&tile.region),
+            &tile.region,
+            &pixels,
+        );
+        &page.bind_group
+    }
+
+    pub fn ensure_tile(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        tab_id: TabId,
-        image_id: ImageSourceId,
-        frame_index: usize,
-        image: &DecodedImage,
-        [src_x, src_y, width, height]: [u32; 4],
-    ) -> Option<&ImageEntry> {
-        let frame = image.frames.get(frame_index)?;
-        let row_bytes = image.width.checked_mul(4)? as usize;
-        let frame_bytes = row_bytes.checked_mul(image.height as usize)?;
-        if frame.pixels.len() != frame_bytes
-            || width == 0
-            || height == 0
-            || src_x.checked_add(width)? > image.width
-            || src_y.checked_add(height)? > image.height
-        {
-            return None;
-        }
+        (tab_id, image_id): (TabId, ImageSourceId),
+        pixels: &ImagePixels<'_>,
+        region: &TileRegion,
+    ) -> ImageTile {
         let key = ImageKey {
             tab_id,
             image_id,
-            frame_index,
-            source: [src_x, src_y, width, height],
+            frame_index: pixels.frame_index,
+            source: pixels.source,
+            sampled_size: pixels.sampled_size,
+            tile_origin: [region.src_x, region.src_y],
         };
-        if self.cache.contains_key(&key) {
+        if let Some(&tile) = self.cache.get(&key) {
             self.frame_pins.insert(key);
-            return self.cache.get(&key);
+            return tile;
+        }
+        if let Some(&tile) = self.frame_tiles.get(&key) {
+            return tile;
         }
 
-        if self.frame_images.contains_key(&key) {
-            return self.frame_images.get(&key);
-        }
-
-        let regions = tile_regions(width, height, packed_tile_side(width, height));
-        let mut tiles: Vec<ImageTile> = Vec::with_capacity(regions.len());
-
-        for region in &regions {
-            let tile = loop {
-                if let Some(tile) = allocate_tile(self, device, region) {
-                    break tile;
-                }
-                if !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins) {
-                    // All allocated pages are full, the page limit has been
-                    // reached, and no unpinned cached entry exists to evict.
-                    free_tiles(&mut self.pages, &tiles);
-                    warn!(
-                        "image {image_id:?} frame {frame_index} tile {}x{} does not fit in atlas",
-                        region.width, region.height
-                    );
-                    return None;
-                }
-            };
-            upload_tile(
-                queue,
-                &self.pages[tile.page_index].texture,
-                &tile,
-                image.width,
-                (src_x, src_y),
-                &frame.pixels,
-            );
-            tiles.push(tile);
-        }
+        let tile = loop {
+            if let Some(tile) = allocate_tile(self, device, region) {
+                break tile;
+            }
+            if !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins) {
+                let page_index = MAX_ATLAS_PAGES + self.overflow_tiles.len();
+                self.overflow_page.get_or_insert_with(|| {
+                    create_page(
+                        device,
+                        &self.bind_group_layout,
+                        &self.sampler,
+                        MAX_ATLAS_PAGES,
+                    )
+                });
+                self.overflow_tiles.push(OverflowTile {
+                    image: pixels.image.clone(),
+                    frame_index: pixels.frame_index,
+                    source: pixels.source,
+                    sampled_size: pixels.sampled_size,
+                    region: *region,
+                });
+                let tile = ImageTile {
+                    page_index,
+                    alloc: overflow_allocation(region),
+                };
+                self.frame_tiles.insert(key, tile);
+                return tile;
+            }
+        };
+        upload_tile(
+            queue,
+            &self.pages[tile.page_index].texture,
+            tile.alloc,
+            region,
+            pixels,
+        );
 
         if self.cache.len() >= self.cache.capacity()
             && !evict_one_unpinned(&mut self.cache, &mut self.pages, &self.frame_pins)
         {
-            return Some(self.frame_images.entry(key).or_insert(ImageEntry { tiles }));
+            self.frame_tiles.insert(key, tile);
+        } else {
+            debug_assert!(self.cache.len() < self.cache.capacity());
+            self.cache.insert(key, tile);
+            self.frame_pins.insert(key);
         }
+        tile
+    }
+}
 
-        let evicted = self.cache.insert(key, ImageEntry { tiles });
-        if let Some(entry) = evicted {
-            free_tiles(&mut self.pages, &entry.tiles);
-        }
-        self.frame_pins.insert(key);
-        self.cache.get(&key)
+fn overflow_allocation(region: &TileRegion) -> Allocation {
+    Allocation {
+        x: 0,
+        y: 0,
+        width: region.upload_width(),
+        height: region.upload_height(),
     }
 }
 
@@ -265,7 +342,7 @@ fn allocate_tile(
     if let Some(tile) = allocate_in_existing_pages(atlas, region) {
         return Some(tile);
     }
-    if atlas.pages.len() >= MAX_ATLAS_PAGES {
+    if atlas.pages.len() >= atlas.page_limit {
         return None;
     }
 
@@ -279,13 +356,7 @@ fn allocate_tile(
     atlas.pages[page_index]
         .packer
         .allocate(region.upload_width(), region.upload_height())
-        .map(|alloc| ImageTile {
-            page_index,
-            alloc,
-            src_x: region.src_x,
-            src_y: region.src_y,
-            padding: region.padding,
-        })
+        .map(|alloc| ImageTile { page_index, alloc })
 }
 
 fn allocate_in_existing_pages(
@@ -297,13 +368,7 @@ fn allocate_in_existing_pages(
             .packer
             .allocate(region.upload_width(), region.upload_height())
         {
-            return Some(ImageTile {
-                page_index,
-                alloc,
-                src_x: region.src_x,
-                src_y: region.src_y,
-                padding: region.padding,
-            });
+            return Some(ImageTile { page_index, alloc });
         }
     }
     None
@@ -367,17 +432,19 @@ fn atlas_key(
         image_id: ImageSourceId::Inline(image_id),
         frame_index,
         source: [0, 0, 1, 1],
+        sampled_size: [1, 1],
+        tile_origin: [0, 0],
     }
 }
 
 /// A sub-rectangle of a source image that fits within one atlas tile.
 #[derive(Clone, Copy)]
-struct TileRegion {
-    src_x: u32,
-    src_y: u32,
-    width: u32,
-    height: u32,
-    padding: [u32; 4],
+pub(super) struct TileRegion {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub padding: [u32; 4],
 }
 
 impl TileRegion {
@@ -401,116 +468,142 @@ fn tile_span(
     (remaining.min(max - before - after), before, after)
 }
 
-/// Split an image into tiles no larger than `max` on each side. Images that
-/// already fit produce a single tile covering the whole image.
 fn tile_regions(
     image_width: u32,
     image_height: u32,
     max: u32,
-) -> Vec<TileRegion> {
-    let mut tiles = Vec::new();
+) -> impl Iterator<Item = TileRegion> {
+    let mut x = 0;
     let mut y = 0;
-    while y < image_height {
-        let (h, top, bottom) = tile_span(y, image_height, max);
-        let mut x = 0;
-        while x < image_width {
-            let (w, left, right) = tile_span(x, image_width, max);
-            tiles.push(TileRegion {
-                src_x: x,
-                src_y: y,
-                width: w,
-                height: h,
-                padding: [left, top, right, bottom],
-            });
-            x += w;
+    std::iter::from_fn(move || {
+        if y >= image_height || image_width == 0 {
+            return None;
         }
-        y += h;
-    }
-    tiles
+        let (height, top, bottom) = tile_span(y, image_height, max);
+        let (width, left, right) = tile_span(x, image_width, max);
+        let region = TileRegion {
+            src_x: x,
+            src_y: y,
+            width,
+            height,
+            padding: [left, top, right, bottom],
+        };
+        x += width;
+        if x == image_width {
+            x = 0;
+            y += height;
+        }
+        Some(region)
+    })
 }
 
 fn evict_one_unpinned(
-    cache: &mut Lru<ImageKey, ImageEntry>,
+    cache: &mut Lru<ImageKey, ImageTile>,
     pages: &mut [ImageAtlasPage],
     pinned: &HashSet<ImageKey>,
 ) -> bool {
-    match least_recent_unpinned_key(cache, pinned) {
-        Some(key) => {
-            let Some(entry) = cache.remove(&key) else {
-                return false;
-            };
-            free_tiles(pages, &entry.tiles);
-            true
-        }
-        None => false,
-    }
+    let Some(key) = least_recent_unpinned_key(cache, pinned) else {
+        return false;
+    };
+    let tile = cache.remove(&key).unwrap();
+    pages[tile.page_index].packer.free(&tile.alloc);
+    true
 }
 
 fn least_recent_unpinned_key(
-    cache: &Lru<ImageKey, ImageEntry>,
+    cache: &Lru<ImageKey, ImageTile>,
     pinned: &HashSet<ImageKey>,
 ) -> Option<ImageKey> {
     cache.keys().find(|key| !pinned.contains(key)).copied()
 }
 
-fn free_tiles(
-    pages: &mut [ImageAtlasPage],
-    tiles: &[ImageTile],
-) {
-    for tile in tiles {
-        if let Some(page) = pages.get_mut(tile.page_index) {
-            page.packer.free(&tile.alloc);
+fn tile_rgba(
+    region: &TileRegion,
+    pixels: &ImagePixels<'_>,
+) -> Vec<u8> {
+    let [crop_x, crop_y, width, height] = pixels.source;
+    let [sampled_width, sampled_height] = pixels.sampled_size;
+    let start_x = region.src_x - region.padding[0];
+    let start_y = region.src_y - region.padding[1];
+    let mut rgba =
+        Vec::with_capacity(region.upload_width() as usize * region.upload_height() as usize * 4);
+    let data = pixels.pixel_data();
+    let stride = pixels.image.width as usize * 4;
+    let sample_edge =
+        |i, source, sampled| (u64::from(i) * u64::from(source) / u64::from(sampled)) as u32;
+    for y in start_y..start_y + region.upload_height() {
+        let y0 = crop_y + sample_edge(y, height, sampled_height);
+        let y1 = crop_y + sample_edge(y + 1, height, sampled_height);
+        if width == sampled_width && height == sampled_height {
+            let offset = y0 as usize * stride + (crop_x + start_x) as usize * 4;
+            for &[r, g, b, alpha] in data[offset..offset + region.upload_width() as usize * 4]
+                .as_chunks::<4>()
+                .0
+            {
+                let multiply =
+                    |channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+                rgba.extend_from_slice(&[multiply(r), multiply(g), multiply(b), alpha]);
+            }
+        } else {
+            for x in start_x..start_x + region.upload_width() {
+                let x0 = crop_x + sample_edge(x, width, sampled_width);
+                let x1 = crop_x + sample_edge(x + 1, width, sampled_width);
+                let mut sum = [0u64; 4];
+                for src_y in y0..y1 {
+                    let row = src_y as usize * stride;
+                    for &[r, g, b, a] in data[row + x0 as usize * 4..row + x1 as usize * 4]
+                        .as_chunks::<4>()
+                        .0
+                    {
+                        let alpha = u64::from(a);
+                        sum[0] += u64::from(r) * alpha;
+                        sum[1] += u64::from(g) * alpha;
+                        sum[2] += u64::from(b) * alpha;
+                        sum[3] += alpha;
+                    }
+                }
+                let count = u64::from(x1 - x0) * u64::from(y1 - y0);
+                let divisor = count * 255;
+                rgba.extend_from_slice(&[
+                    ((sum[0] + divisor / 2) / divisor) as u8,
+                    ((sum[1] + divisor / 2) / divisor) as u8,
+                    ((sum[2] + divisor / 2) / divisor) as u8,
+                    ((sum[3] + count / 2) / count) as u8,
+                ]);
+            }
         }
     }
+    rgba
 }
 
 fn upload_tile(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
-    tile: &ImageTile,
-    image_width: u32,
-    (src_x, src_y): (u32, u32),
-    pixels: &[u8],
+    alloc: Allocation,
+    region: &TileRegion,
+    pixels: &ImagePixels<'_>,
 ) {
-    // Point write_texture at the sub-rectangle by offsetting into the source
-    // buffer; `bytes_per_row` stays at the full image stride so wgpu walks
-    // the right distance between rows.
-    let bytes_per_pixel = 4;
-    let row_stride = image_width * bytes_per_pixel;
-    let offset = (src_y + tile.src_y - tile.padding[1]) as usize * row_stride as usize
-        + (src_x + tile.src_x - tile.padding[0]) as usize * bytes_per_pixel as usize;
-    let tile_stride = tile.alloc.width * bytes_per_pixel;
-    let mut premultiplied = Vec::with_capacity(tile_stride as usize * tile.alloc.height as usize);
-    for row in pixels[offset..]
-        .chunks(row_stride as usize)
-        .take(tile.alloc.height as usize)
-    {
-        for &[r, g, b, alpha] in row[..tile_stride as usize].as_chunks::<4>().0 {
-            let multiply = |channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
-            premultiplied.extend_from_slice(&[multiply(r), multiply(g), multiply(b), alpha]);
-        }
-    }
-
+    let rgba = tile_rgba(region, pixels);
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
             origin: wgpu::Origin3d {
-                x: tile.alloc.x,
-                y: tile.alloc.y,
+                x: alloc.x,
+                y: alloc.y,
                 z: 0,
             },
             aspect: wgpu::TextureAspect::All,
         },
-        &premultiplied,
+        &rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(tile_stride),
+            bytes_per_row: Some(alloc.width * 4),
             rows_per_image: None,
         },
         wgpu::Extent3d {
-            width: tile.alloc.width,
-            height: tile.alloc.height,
+            width: alloc.width,
+            height: alloc.height,
             depth_or_array_layers: 1,
         },
     );
@@ -527,74 +620,87 @@ mod tests {
 
     #[test]
     #[ignore = "requires a graphics adapter"]
-    fn thirteen_distinct_1080_pixel_images_fit_in_one_frame() {
+    fn thirteen_distinct_1080_pixel_thumbnails_share_an_atlas_page() {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);
-        atlas.begin_frame();
+        let image = DecodedImage::single_frame(1080, 1080, [42, 12, 34, 255].repeat(1080 * 1080));
+        let pixels = ImagePixels::new(&image, 0, [0, 0, 1080, 1080], [100.0; 2]).unwrap();
+        assert_eq!(pixels.sampled_size, [135, 135]);
         for id in 0..13 {
-            let image =
-                DecodedImage::single_frame(1080, 1080, [id as u8, 12, 34, 255].repeat(1080 * 1080));
-            let entry = atlas
-                .ensure_cached(
-                    &device,
-                    &queue,
-                    TabId(1),
-                    ImageSourceId::Inline(id),
-                    0,
-                    &image,
-                    [0, 0, 1080, 1080],
-                )
-                .expect("every image in the contact sheet fits");
-            let pixels: u32 = entry
-                .tiles
-                .iter()
-                .map(|tile| {
-                    let [l, t, r, b] = tile.padding;
-                    (tile.alloc.width - l - r) * (tile.alloc.height - t - b)
-                })
-                .sum();
-            assert_eq!(pixels, 1080 * 1080);
+            let tile = atlas.ensure_tile(
+                &device,
+                &queue,
+                (TabId(1), ImageSourceId::Inline(id)),
+                &pixels,
+                &pixels.regions().next().unwrap(),
+            );
+            assert_eq!(tile.page_index, 0);
         }
-        atlas.end_frame();
+        assert_eq!(atlas.pages.len(), 1);
+        assert_eq!(atlas.cache.len(), 13);
     }
 
     #[test]
     #[ignore = "requires a graphics adapter"]
-    fn large_square_images_leave_room_for_a_narrow_image() {
+    fn an_image_larger_than_the_atlas_streams_remaining_tiles() {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);
-        atlas.begin_frame();
-        let square = DecodedImage::single_frame(1536, 1536, vec![255; 1536 * 1536 * 4]);
-        for id in 0..12 {
-            assert!(
-                atlas
-                    .ensure_cached(
-                        &device,
-                        &queue,
-                        TabId(1),
-                        ImageSourceId::Inline(id),
-                        0,
-                        &square,
-                        [0, 0, 1536, 1536],
-                    )
-                    .is_some()
-            );
-        }
-        let narrow = DecodedImage::single_frame(512, 700, vec![255; 512 * 700 * 4]);
-        assert!(
-            atlas
-                .ensure_cached(
+        atlas.set_page_limit(1);
+        let image = DecodedImage::single_frame(4096, 2048, vec![255; 4096 * 2048 * 4]);
+        let pixels = ImagePixels::new(&image, 0, [0, 0, 4096, 2048], [4096.0, 2048.0]).unwrap();
+        let tiles: Vec<_> = pixels
+            .regions()
+            .map(|region| {
+                atlas.ensure_tile(
                     &device,
                     &queue,
-                    TabId(1),
-                    ImageSourceId::Inline(12),
-                    0,
-                    &narrow,
-                    [0, 0, 512, 700],
+                    (TabId(1), ImageSourceId::Inline(1)),
+                    &pixels,
+                    &region,
                 )
-                .is_some()
-        );
+            })
+            .collect();
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].page_index, 0);
+        assert!(ImageAtlas::is_overflow(tiles[1].page_index));
+        assert!(ImageAtlas::is_overflow(tiles[2].page_index));
+        assert_ne!(tiles[1].page_index, tiles[2].page_index);
+        assert_eq!(atlas.pages.len(), 1);
+        assert_eq!(atlas.overflow_tiles.len(), 2);
         atlas.end_frame();
+        assert_eq!(atlas.cache.len(), 1);
+        assert!(atlas.overflow_tiles.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn full_atlas_streams_a_large_image_without_using_space_for_a_narrow_one() {
+        let (device, queue) = graphics_device();
+        let mut atlas = ImageAtlas::new(&device);
+        let square = DecodedImage::single_frame(1536, 1536, vec![255; 1536 * 1536 * 4]);
+        let pixels = ImagePixels::new(&square, 0, [0, 0, 1536, 1536], [1536.0; 2]).unwrap();
+        for id in 0..=MAX_ATLAS_PAGES {
+            let tile = atlas.ensure_tile(
+                &device,
+                &queue,
+                (TabId(1), ImageSourceId::Inline(id as u64)),
+                &pixels,
+                &pixels.regions().next().unwrap(),
+            );
+            assert_eq!(tile.page_index, id);
+        }
+        let narrow = DecodedImage::single_frame(512, 700, vec![255; 512 * 700 * 4]);
+        let pixels = ImagePixels::new(&narrow, 0, [0, 0, 512, 700], [512.0, 700.0]).unwrap();
+        let tile = atlas.ensure_tile(
+            &device,
+            &queue,
+            (TabId(1), ImageSourceId::Inline(MAX_ATLAS_PAGES as u64 + 1)),
+            &pixels,
+            &pixels.regions().next().unwrap(),
+        );
+        assert!(!ImageAtlas::is_overflow(tile.page_index));
+        assert_eq!(atlas.pages.len(), MAX_ATLAS_PAGES);
+        assert_eq!(atlas.overflow_tiles.len(), 1);
     }
 
     #[test]
@@ -602,27 +708,22 @@ mod tests {
     fn one_frame_can_use_more_images_than_the_persistent_cache_holds() {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);
-        atlas.begin_frame();
         let mut tiles = HashSet::new();
         for index in 0..=CACHE_CAPACITY {
             let image = DecodedImage::single_frame(1, 1, vec![index as u8, 12, 34, 255]);
-            let entry = atlas
-                .ensure_cached(
-                    &device,
-                    &queue,
-                    TabId(1),
-                    ImageSourceId::Inline(index as u64),
-                    0,
-                    &image,
-                    [0, 0, 1, 1],
-                )
-                .expect("image fits in the atlas texture");
-            let tile = entry.tiles[0];
+            let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+            let tile = atlas.ensure_tile(
+                &device,
+                &queue,
+                (TabId(1), ImageSourceId::Inline(index as u64)),
+                &pixels,
+                &pixels.regions().next().unwrap(),
+            );
             assert!(tiles.insert((tile.page_index, tile.alloc.x, tile.alloc.y)));
         }
-        assert_eq!(atlas.frame_images.len(), 1);
+        assert_eq!(atlas.frame_tiles.len(), 1);
         atlas.end_frame();
-        assert!(atlas.frame_images.is_empty());
+        assert!(atlas.frame_tiles.is_empty());
         assert_eq!(atlas.cache.len(), CACHE_CAPACITY);
     }
 
@@ -655,20 +756,20 @@ mod tests {
         assert_eq!(images.len(), count);
         let placements: HashSet<_> = images.iter().map(|image| image.id).collect();
         assert_eq!(placements.len(), count);
-        atlas.begin_frame();
         for image in &images {
-            assert!(
-                atlas
-                    .ensure_cached(
-                        &device,
-                        &queue,
-                        TabId(1),
-                        image.into(),
-                        image.frame_index,
-                        &image.image,
-                        image.source_bounds(),
-                    )
-                    .is_some()
+            let pixels = ImagePixels::new(
+                &image.image,
+                image.frame_index,
+                image.source_bounds(),
+                [1.0; 2],
+            )
+            .unwrap();
+            atlas.ensure_tile(
+                &device,
+                &queue,
+                (TabId(1), image.into()),
+                &pixels,
+                &pixels.regions().next().unwrap(),
             );
         }
         assert_eq!(atlas.cache.len(), 1);
@@ -793,20 +894,20 @@ mod tests {
         tab_id: TabId,
         image: &terminal41::VisibleImage,
     ) -> (usize, u32, u32) {
-        atlas.begin_frame();
-        let entry = atlas
-            .ensure_cached(
-                device,
-                queue,
-                tab_id,
-                image.into(),
-                image.frame_index,
-                &image.image,
-                image.source_bounds(),
-            )
-            .expect("cached sixel image");
-        assert_eq!(entry.tiles.len(), 1);
-        let tile = entry.tiles[0];
+        let pixels = ImagePixels::new(
+            &image.image,
+            image.frame_index,
+            image.source_bounds(),
+            [1.0; 2],
+        )
+        .unwrap();
+        let tile = atlas.ensure_tile(
+            device,
+            queue,
+            (tab_id, image.into()),
+            &pixels,
+            &pixels.regions().next().unwrap(),
+        );
         atlas.end_frame();
         (tile.page_index, tile.alloc.x, tile.alloc.y)
     }
@@ -844,8 +945,27 @@ mod tests {
     }
 
     #[test]
+    fn sampled_size_uses_real_minification_not_viewport_clipping() {
+        assert_eq!(sampled_axis(1080, 100.0), 135);
+        assert_eq!(sampled_axis(1080, 540.0), 1080);
+        assert_eq!(sampled_axis(1080, 2160.0), 1080);
+        assert_eq!(sampled_axis(16, 0.5), 1);
+    }
+
+    #[test]
+    fn minification_filters_the_crop_in_premultiplied_alpha() {
+        let mut row = Vec::from([0, 0, 255, 255]);
+        row.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 0].repeat(2));
+        row.extend_from_slice(&[0, 0, 255, 255]);
+        let image = DecodedImage::single_frame(6, 1, row);
+        let pixels = ImagePixels::new(&image, 0, [1, 0, 4, 1], [1.0; 2]).unwrap();
+        let region = pixels.regions().next().unwrap();
+        assert_eq!(tile_rgba(&region, &pixels), [128, 0, 0, 128]);
+    }
+
+    #[test]
     fn small_image_produces_single_tile() {
-        let tiles = tile_regions(100, 50, 2048);
+        let tiles: Vec<_> = tile_regions(100, 50, 2048).collect();
         assert_eq!(tiles.len(), 1);
         assert_eq!(tiles[0].width, 100);
         assert_eq!(tiles[0].height, 50);
@@ -862,7 +982,18 @@ mod tests {
             atlas_key(TabId(2), 1, 0),
         ];
         for key in keys {
-            cache.insert(key, ImageEntry { tiles: Vec::new() });
+            cache.insert(
+                key,
+                ImageTile {
+                    page_index: 0,
+                    alloc: Allocation {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                },
+            );
         }
 
         let pinned = HashSet::from([keys[0], keys[1]]);
@@ -872,7 +1003,7 @@ mod tests {
 
     #[test]
     fn magnified_tile_edges_have_neighbor_texels_on_each_side_of_the_seam() {
-        let tiles = tile_regions(2049, 1, 2048);
+        let tiles: Vec<_> = tile_regions(2049, 1, 2048).collect();
         assert_eq!(tiles.len(), 2);
         assert_eq!((tiles[0].src_x, tiles[0].width), (0, 2047));
         assert_eq!((tiles[1].src_x, tiles[1].width), (2047, 2));
@@ -882,7 +1013,7 @@ mod tests {
 
     #[test]
     fn non_multiple_produces_remainder_tiles() {
-        let tiles = tile_regions(3000, 2500, 2048);
+        let tiles: Vec<_> = tile_regions(3000, 2500, 2048).collect();
         assert_eq!(tiles.len(), 4);
         assert!(tiles.iter().any(|t| t.width == 953 && t.height == 2047));
         assert!(tiles.iter().any(|t| t.width == 953 && t.height == 453));
@@ -891,7 +1022,7 @@ mod tests {
 
     #[test]
     fn tiles_cover_whole_image_without_overlap() {
-        let tiles = tile_regions(5000, 3000, 2048);
+        let tiles: Vec<_> = tile_regions(5000, 3000, 2048).collect();
         let total: u64 = tiles.iter().map(|t| t.width as u64 * t.height as u64).sum();
         assert_eq!(total, 5000u64 * 3000u64);
     }

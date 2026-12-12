@@ -1012,7 +1012,6 @@ impl Renderer {
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
         self.glyph_atlas
             .begin_frame(font_system.font_generation(), &snap.drcs_glyphs);
-        self.image_atlas.begin_frame();
         let image_clip = layout.terminal_image_clip(
             snap,
             self.surface_config.width as f32,

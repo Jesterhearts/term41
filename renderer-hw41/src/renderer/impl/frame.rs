@@ -88,6 +88,7 @@ use crate::renderer::background::Background;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
 use crate::renderer::image_atlas::ImageAtlas;
+use crate::renderer::image_atlas::ImagePixels;
 
 pub(super) fn apply_terminal_snapshot_rows(
     renderer: &mut Renderer,
@@ -222,58 +223,50 @@ pub(super) fn build_image_geometry(
     for (draw_index, vis) in ordered_images.into_iter().enumerate() {
         let z = image_vertex_z(draw_index, draw_count);
         let clip = content_clip.for_image(vis, layout);
-        let bounds = vis.source_bounds();
-        let [_, _, width, height] = bounds;
-        if width == 0 || height == 0 {
-            continue;
-        }
         let (base_x, base_y, display_width, display_height) = layout.image_rect(vis);
         if base_x.max(clip.left) >= (base_x + display_width).min(clip.right)
             || base_y.max(clip.top) >= (base_y + display_height).min(clip.bottom)
         {
             continue;
         }
-        let entry = match image_atlas.ensure_cached(
-            device,
-            queue,
-            tab_id,
-            vis.into(),
-            vis.frame_index,
+        let Some(pixels) = ImagePixels::new(
             &vis.image,
-            bounds,
-        ) {
-            Some(e) => e,
-            None => continue,
+            vis.frame_index,
+            vis.source_bounds(),
+            [display_width, display_height],
+        ) else {
+            continue;
         };
+        let [sampled_width, sampled_height] = pixels.sampled_size;
+        let scale_x = display_width / sampled_width as f32;
+        let scale_y = display_height / sampled_height as f32;
+        let target_x = |x| base_x + x as f32 * scale_x;
+        let target_y = |y| base_y + y as f32 * scale_y;
 
-        let scale_x = display_width / width as f32;
-        let scale_y = display_height / height as f32;
-
-        for tile in &entry.tiles {
-            let a = &tile.alloc;
-            let [left, top, right, bottom] = tile.padding;
-            let x = base_x + (tile.src_x - left) as f32 * scale_x;
-            let y = base_y + (tile.src_y - top) as f32 * scale_y;
+        for region in pixels.regions() {
             let tile_clip = ClipRect {
-                left: clip.left.max(base_x + tile.src_x as f32 * scale_x),
-                top: clip.top.max(base_y + tile.src_y as f32 * scale_y),
-                right: clip
-                    .right
-                    .min(base_x + (tile.src_x + a.width - left - right) as f32 * scale_x),
-                bottom: clip
-                    .bottom
-                    .min(base_y + (tile.src_y + a.height - top - bottom) as f32 * scale_y),
+                left: clip.left.max(target_x(region.src_x)),
+                top: clip.top.max(target_y(region.src_y)),
+                right: clip.right.min(target_x(region.src_x + region.width)),
+                bottom: clip.bottom.min(target_y(region.src_y + region.height)),
             };
+            if tile_clip.left >= tile_clip.right || tile_clip.top >= tile_clip.bottom {
+                continue;
+            }
+            let tile =
+                image_atlas.ensure_tile(device, queue, (tab_id, vis.into()), &pixels, &region);
+            let a = tile.alloc;
+            let [left, top, right, bottom] = region.padding;
             let u0 = a.x as f32 / IMAGE_ATLAS_SIZE as f32;
             let v0 = a.y as f32 / IMAGE_ATLAS_SIZE as f32;
             let u1 = (a.x + a.width) as f32 / IMAGE_ATLAS_SIZE as f32;
             let v1 = (a.y + a.height) as f32 / IMAGE_ATLAS_SIZE as f32;
             let Some(vertices) = clip_image_quad(
                 ImageQuad {
-                    left: x,
-                    top: y,
-                    right: x + a.width as f32 * scale_x,
-                    bottom: y + a.height as f32 * scale_y,
+                    left: target_x(region.src_x - left),
+                    top: target_y(region.src_y - top),
+                    right: target_x(region.src_x + region.width + right),
+                    bottom: target_y(region.src_y + region.height + bottom),
                     u0,
                     v0,
                     u1,
@@ -1240,6 +1233,8 @@ pub(super) fn submit_render_passes(
         &mut encoder,
         &view,
         &TerminalScene {
+            device: &renderer.device,
+            queue: &renderer.queue,
             screen: &renderer.screen_size_bind_group,
             background_pipeline: &renderer.bg_pipeline,
             layer_pipeline: &renderer.layer_pipeline,
@@ -1299,6 +1294,8 @@ pub(super) fn submit_render_passes(
 }
 
 pub(super) struct TerminalScene<'a> {
+    pub(super) device: &'a wgpu::Device,
+    pub(super) queue: &'a wgpu::Queue,
     pub(super) screen: &'a wgpu::BindGroup,
     pub(super) background_pipeline: &'a BgPipeline,
     pub(super) layer_pipeline: &'a wgpu::RenderPipeline,
@@ -1551,41 +1548,80 @@ fn submit_image_pass(
         return;
     };
 
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("image_pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-            depth_slice: None,
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: scene.image_depth,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0.0),
-                store: wgpu::StoreOp::Discard,
-            }),
-            stencil_ops: None,
-        }),
-        ..Default::default()
-    });
-    pass.set_pipeline(scene.image_pipeline);
-    pass.set_bind_group(0, scene.screen, &[]);
-    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-    pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-    for range in &image_upload.ranges {
-        let Some(bind_group) = scene.image_atlas.bind_group(range.page_index) else {
-            continue;
+    let ranges = &image_upload.ranges;
+    let mut start = 0;
+    while start < ranges.len() {
+        let page_index = ranges[start].page_index;
+        let (end, overflow) = if ImageAtlas::is_overflow(page_index) {
+            let next_encoder = scene
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let commands = std::mem::replace(encoder, next_encoder).finish();
+            let Some(submission_index) = scene.queue.submit([commands]) else {
+                return;
+            };
+            if let Err(error) = scene.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission_index),
+                timeout: None,
+            }) {
+                warn!("could not submit inline image batch: {error}");
+                return;
+            }
+            (
+                start + 1,
+                Some(scene.image_atlas.upload_overflow(scene.queue, page_index)),
+            )
+        } else {
+            let cached = ranges[start..]
+                .iter()
+                .take_while(|range| !ImageAtlas::is_overflow(range.page_index))
+                .count();
+            (start + cached, None)
         };
-        pass.set_bind_group(1, bind_group, &[]);
-        pass.draw_indexed(
-            range.index_start..range.index_start + range.index_count,
-            0,
-            0..1,
-        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("image_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: scene.image_depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: if start == 0 {
+                        wgpu::LoadOp::Clear(0.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: if end == ranges.len() {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(scene.image_pipeline);
+        pass.set_bind_group(0, scene.screen, &[]);
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for range in &ranges[start..end] {
+            let bind_group =
+                overflow.unwrap_or_else(|| scene.image_atlas.bind_group(range.page_index).unwrap());
+            pass.set_bind_group(1, bind_group, &[]);
+            pass.draw_indexed(
+                range.index_start..range.index_start + range.index_count,
+                0,
+                0..1,
+            );
+        }
+        start = end;
     }
 }
 
