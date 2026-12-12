@@ -688,7 +688,14 @@ mod tests {
         let letter = fonts.shape_row(&["H".into()], &attrs).remove(0);
         let raster = fonts.rasterize_glyph(dash.font_index, dash.glyph_id, dash.cells_wide.into());
         assert!(raster.width > ATLAS_SIZE);
-        assert!(raster.bitmap.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(
+            raster
+                .bitmap
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 0)
+        );
 
         let glyphs = Arc::default();
         let cache = |atlas: &mut GlyphAtlas, glyph: &font41::ShapedGlyph| {

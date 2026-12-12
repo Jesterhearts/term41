@@ -1102,7 +1102,7 @@ mod tests {
                 history -a "$1"
             }
         "#;
-        for marker in [b'#', b';'] {
+        for marker in *b"#;" {
             let output = Command::new("bash")
                 .args(["--noprofile", "--norc", "-c", script, "bash"])
                 .arg(&path)

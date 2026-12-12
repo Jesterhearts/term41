@@ -547,7 +547,7 @@ mod tests {
                     unread.push_back(byte);
                     assert_eq!(decoder.next_event(&mut unread, &mut None).unwrap(), None);
                 }
-                unread.extend([b'~', b'q']);
+                unread.extend(b"~q");
                 assert_eq!(
                     decoder.next_event(&mut unread, &mut None).unwrap(),
                     Some(Event::Paste(String::from_utf8_lossy(payload).into_owned()))
