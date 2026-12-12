@@ -822,6 +822,21 @@ impl CommandBuilder {
             self.search_path(&self.args[0])?
         };
 
+        let resolved = std::path::absolute(&exe)?;
+        let is_batch = resolved
+            .as_os_str()
+            .as_encoded_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|suffix| {
+                suffix.eq_ignore_ascii_case(b".bat") || suffix.eq_ignore_ascii_case(b".cmd")
+            });
+        anyhow::ensure!(
+            !is_batch,
+            "Cannot launch Windows batch file {} directly in a PTY: cmd.exe uses different \
+             argument quoting. Launch it through an explicit shell such as cmd.exe instead.",
+            resolved.display()
+        );
+
         Self::append_quoted(&exe, &mut cmdline);
 
         // Ensure that we nul terminate the module name, otherwise we'll
@@ -969,6 +984,58 @@ mod tests {
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-i"]);
             assert_eq!(child_shell(&cmd), invalid);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_windows_batch_launches_require_explicit_shell() {
+        use std::fs;
+        use std::time::SystemTime;
+        use std::time::UNIX_EPOCH;
+
+        struct TempDir(std::path::PathBuf);
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "portable-pty-batch-{}-{}",
+            std::process::id(),
+            stamp.as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = TempDir(dir);
+        let bat = dir.0.join("sample.BaT");
+        let cmd = dir.0.join("sample.CmD");
+        fs::write(&bat, "@echo off\r\n").unwrap();
+        fs::write(&cmd, "@echo off\r\n").unwrap();
+
+        let explicit_path = CommandBuilder::new(&bat);
+        let mut from_path = CommandBuilder::new("sample");
+        from_path.env("PATH", &dir.0);
+        from_path.env("PATHEXT", ".EXE;.CmD");
+        let mut default_shell = CommandBuilder::new_default_prog();
+        default_shell.env("ComSpec", &cmd);
+
+        for (builder, filename) in [
+            (explicit_path, "sample.BaT"),
+            (from_path, "sample.CmD"),
+            (default_shell, "sample.CmD"),
+        ] {
+            let error = builder.cmdline().unwrap_err().to_string();
+            assert!(error.contains(filename), "{}", error);
+            assert!(error.contains("explicit shell"), "{}", error);
+        }
+
+        let shell = system_command_prompt().unwrap();
+        let mut explicit_shell = CommandBuilder::new(&shell);
+        explicit_shell.arg("/D");
+        let (exe, _) = explicit_shell.cmdline().unwrap();
+        assert_eq!(exe, shell.encode_wide().chain(Some(0)).collect::<Vec<_>>());
     }
 
     #[cfg(windows)]
