@@ -1172,7 +1172,14 @@ fn install_powershell_hooks(
             OsString::from("-NoLogo"),
             OsString::from("-NoExit"),
             OsString::from("-Command"),
-            OsString::from(". $env:TERM41_POWERSHELL_HOOK; Remove-Item Env:TERM41_POWERSHELL_HOOK"),
+            OsString::from(concat!(
+                "try { . $env:TERM41_POWERSHELL_HOOK } ",
+                "catch [System.Management.Automation.PSSecurityException] { ",
+                "Write-Warning 'term41: PowerShell blocked the startup hook. ",
+                "This session continues without term41 hooks or its command editor.' ",
+                "-WarningAction Continue; throw ",
+                "} finally { Remove-Item Env:TERM41_POWERSHELL_HOOK }",
+            )),
         ],
         env: vec![(OsString::from("TERM41_POWERSHELL_HOOK"), hook_path.into())],
     })
@@ -2086,6 +2093,52 @@ exit 0
         fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+
+    #[test]
+    #[ignore = "requires pwsh on PATH and permission to run a test .ps1 file"]
+    fn powershell_hook_security_error_warns_and_keeps_the_shell_open() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let root = create_temp_dir().unwrap();
+        let hook = install_powershell_hooks(&root, OsString::from("pwsh"), "test").unwrap();
+        fs::write(
+            root.join("term41.ps1"),
+            "throw [System.Management.Automation.PSSecurityException]::new('simulated hook ' + 'denial')",
+        )
+        .unwrap();
+        let mut child = Command::new(hook.program)
+            .args(["-NoProfile", "-NonInteractive"])
+            .args(hook.args)
+            .envs(hook.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                b"if (Test-Path Env:TERM41_POWERSHELL_HOOK) { exit 1 }; 'term41-' + 'ready'; exit 0\n",
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("term41: PowerShell blocked the startup hook."),
+            "{output:?}"
+        );
+        assert!(stdout.contains("term41-ready"), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("simulated hook denial"),
+            "{output:?}"
+        );
     }
 
     #[test]

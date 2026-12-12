@@ -629,6 +629,14 @@ Notes:
   per-child-process and temporary; term41 logs a warning when it cannot identify the shell or has no
   hook implementation for it.
 
+  On Windows, PowerShell loads the term41 hook as a `.ps1` file. An effective execution policy of
+  `Restricted` blocks it. PowerShell still opens an interactive prompt, but term41's hooks and
+  command editor are unavailable in that session. Term41 does not change the policy. To check it,
+  run `Get-ExecutionPolicy` (effective policy) or `Get-ExecutionPolicy -List` (all scopes). To stop
+  term41 from attempting to load the hook, set both `[shell_integration] hooks = false` and
+  `[command_editor] enabled = false`, then open a new session. This does not affect any separate
+  errors PowerShell reports for its own profile scripts.
+
   If the system `zshenv` unconditionally changes `ZDOTDIR`, Zsh can skip term41's startup wrapper.
   Add this to the end of the `.zshrc` that Zsh loads in that directory:
 
