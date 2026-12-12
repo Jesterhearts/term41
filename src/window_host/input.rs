@@ -1344,7 +1344,8 @@ pub(crate) fn finish_local_paste(
                 } else if !raw_paste_target_matches(endpoint, target, pending.foreground) {
                     Err("Paste canceled because the terminal state changed")
                 } else {
-                    pending.raw_review = Some(super::permissions::RawPasteReview::new(requested_at));
+                    pending.raw_review =
+                        Some(super::permissions::RawPasteReview::new(requested_at));
                     endpoint.pending_local_paste = Some(pending);
                     super::request_permission(
                         host,

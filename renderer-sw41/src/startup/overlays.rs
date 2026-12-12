@@ -270,8 +270,7 @@ mod tests {
         assert!(confirmation.iter().any(|&pixel| pixel != 0));
         overlays.history_deletion = Some(renderer41::HistoryDeletionView::new(
             String::new(),
-            [renderer41::HistoryDeletionRow::new("echo a command", "/tmp").into()]
-            .into(),
+            [renderer41::HistoryDeletionRow::new("echo a command", "/tmp").into()].into(),
         ));
         assert_eq!(paint(&overlays), confirmation);
     }
