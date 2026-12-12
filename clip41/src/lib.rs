@@ -370,8 +370,50 @@ impl Clipboard {
 pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
-        for mime in &["image/gif", "image/png"] {
-            if let Some(bytes) = raw_clipboard_bytes(mime) {
+        let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        let x11 = std::env::var_os("DISPLAY").is_some();
+        read_raw_image_bytes(wayland, x11, |helper, args| {
+            let mut command = std::process::Command::new(helper);
+            command.args(args);
+            command
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_raw_image_bytes(
+    wayland: bool,
+    x11: bool,
+    mut command: impl FnMut(&str, &[&str]) -> std::process::Command,
+) -> Option<Vec<u8>> {
+    const MIME_TYPES: [&str; 2] = ["image/gif", "image/png"];
+    if wayland {
+        let mut result = RawClipboardRead::NoData;
+        for mime in MIME_TYPES {
+            result = bounded_clipboard_output(&mut command(
+                "wl-paste",
+                &["--no-newline", "--type", mime],
+            ));
+            if result != RawClipboardRead::NoData {
+                break;
+            }
+        }
+        match result {
+            RawClipboardRead::Bytes(bytes) => return Some(bytes),
+            RawClipboardRead::NoData => return None,
+            RawClipboardRead::Unavailable => {}
+        }
+    }
+    if x11 {
+        for mime in MIME_TYPES {
+            if let RawClipboardRead::Bytes(bytes) = bounded_clipboard_output(&mut command(
+                "xclip",
+                &["-selection", "clipboard", "-t", mime, "-o"],
+            )) {
                 return Some(bytes);
             }
         }
@@ -380,36 +422,29 @@ pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-fn raw_clipboard_bytes(mime: &str) -> Option<Vec<u8>> {
-    use std::process::Command;
-    if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .into_iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-    {
-        return bounded_clipboard_output(Command::new("wl-paste").args([
-            "--no-newline",
-            "--type",
-            mime,
-        ]));
-    }
-    if std::env::var_os("DISPLAY").is_some()
-        && let Some(bytes) = bounded_clipboard_output(Command::new("xclip").args([
-            "-selection",
-            "clipboard",
-            "-t",
-            mime,
-            "-o",
-        ]))
-    {
-        return Some(bytes);
-    }
-    None
+#[derive(Debug, PartialEq, Eq)]
+enum RawClipboardRead {
+    Bytes(Vec<u8>),
+    NoData,
+    Unavailable,
 }
 
 #[cfg(target_os = "linux")]
-fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u8>> {
+fn wayland_clipboard_declined(stderr: &[u8]) -> bool {
+    stderr.split(|&byte| byte == b'\n').any(|line| {
+        matches!(
+            line,
+            b"Nothing is copied" | b"No selection" | b"No suitable type of content copied"
+        ) || line.starts_with(b"Clipboard content is not available as requested type ")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboardRead {
+    use std::fs::File;
     use std::io::ErrorKind;
     use std::io::Read;
+    use std::os::fd::OwnedFd;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -422,11 +457,21 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u
     use rustix::fs::fcntl_setfl;
 
     const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_STDERR: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(1);
-    let (child, mut stdout) = raw_children::spawn(command)?;
+    let Some((child, stdout, stderr)) = raw_children::spawn(command) else {
+        return RawClipboardRead::Unavailable;
+    };
     let result = (|| {
-        fcntl_setfl(&stdout, fcntl_getfl(&stdout).ok()? | OFlags::NONBLOCK).ok()?;
+        let mut streams = [
+            Some(File::from(OwnedFd::from(stdout))),
+            Some(File::from(OwnedFd::from(stderr))),
+        ];
+        for stream in streams.iter().flatten() {
+            fcntl_setfl(stream, fcntl_getfl(stream).ok()? | OFlags::NONBLOCK).ok()?;
+        }
         let mut bytes = Vec::new();
+        let mut diagnostic = Vec::new();
         let mut buf = [0; 16 * 1024];
         loop {
             let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -434,38 +479,72 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> Option<Vec<u
                 tv_sec: remaining.as_secs() as i64,
                 tv_nsec: remaining.subsec_nanos().into(),
             };
-            let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
-            match poll(&mut fds, Some(&timeout)) {
+            let ready = match &streams {
+                [Some(stdout), Some(stderr)] => poll(
+                    &mut [
+                        PollFd::new(stdout, PollFlags::IN),
+                        PollFd::new(stderr, PollFlags::IN),
+                    ],
+                    Some(&timeout),
+                ),
+                [Some(pipe), None] | [None, Some(pipe)] => {
+                    poll(&mut [PollFd::new(pipe, PollFlags::IN)], Some(&timeout))
+                }
+                [None, None] => break,
+            };
+            match ready {
                 Ok(0) => return None,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => return None,
                 Ok(_) => {}
             }
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(len) if len <= MAX_BYTES - bytes.len() => bytes.extend_from_slice(&buf[..len]),
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
-                _ => return None,
+            for (index, stream) in streams.iter_mut().enumerate() {
+                let Some(pipe) = stream.as_mut() else {
+                    continue;
+                };
+                match pipe.read(&mut buf) {
+                    Ok(0) => *stream = None,
+                    Ok(len) if index == 1 => {
+                        diagnostic
+                            .extend_from_slice(&buf[..len.min(MAX_STDERR - diagnostic.len())]);
+                    }
+                    Ok(len) if len <= MAX_BYTES - bytes.len() => {
+                        bytes.extend_from_slice(&buf[..len])
+                    }
+                    Ok(_) => return Some(RawClipboardRead::NoData),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::Interrupted | ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return None,
+                }
             }
         }
         while Instant::now() < deadline {
             if let Some(status) = child.lock().unwrap().try_wait().ok()? {
-                return (status.success() && !bytes.is_empty()).then_some(bytes);
+                return if status.success() && !bytes.is_empty() {
+                    Some(RawClipboardRead::Bytes(bytes))
+                } else if status.success()
+                    || (status.code() == Some(1) && wayland_clipboard_declined(&diagnostic))
+                {
+                    Some(RawClipboardRead::NoData)
+                } else {
+                    None
+                };
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         None
     })();
-    if result.is_none() {
-        raw_children::reap(&child);
-    }
-    result
+    raw_children::reap(&child);
+    result.unwrap_or(RawClipboardRead::Unavailable)
 }
 
 #[cfg(target_os = "linux")]
 mod raw_children {
     use std::process::Child;
+    use std::process::ChildStderr;
     use std::process::ChildStdout;
     use std::process::Command;
     use std::process::Stdio;
@@ -478,20 +557,21 @@ mod raw_children {
     // so shutdown cannot miss a child that has just been created.
     static CHILDREN: Mutex<Option<Vec<Weak<Mutex<Child>>>>> = Mutex::new(Some(Vec::new()));
 
-    pub(super) fn spawn(command: &mut Command) -> Option<(RawChild, ChildStdout)> {
+    pub(super) fn spawn(command: &mut Command) -> Option<(RawChild, ChildStdout, ChildStderr)> {
         let mut registry = CHILDREN.lock().unwrap();
         let children = registry.as_mut()?;
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .ok()?;
         let stdout = child.stdout.take().expect("piped clipboard stdout");
+        let stderr = child.stderr.take().expect("piped clipboard stderr");
         let child = Arc::new(Mutex::new(child));
         children.retain(|child| child.strong_count() != 0);
         children.push(Arc::downgrade(&child));
-        Some((child, stdout))
+        Some((child, stdout, stderr))
     }
 
     pub(super) fn reap(child: &RawChild) {
@@ -601,6 +681,72 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn raw_clipboard_falls_back_to_x11_for_unavailable_wayland() {
+        use std::process::Command;
+
+        const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b";
+        for wayland_failure in [
+            None,
+            Some("echo 'Failed to connect to a Wayland server' >&2; exit 1"),
+        ] {
+            let mut calls = Vec::new();
+            let bytes = super::read_raw_image_bytes(true, true, |helper, args| {
+                calls.push(helper.to_owned());
+                match helper {
+                    "wl-paste" => {
+                        assert_eq!(args, ["--no-newline", "--type", "image/gif"]);
+                        match wayland_failure {
+                            Some(script) => shell_command(script),
+                            None => Command::new("/dev/null/wl-paste"),
+                        }
+                    }
+                    "xclip" => {
+                        assert_eq!(args, ["-selection", "clipboard", "-t", "image/gif", "-o"]);
+                        let octal: String =
+                            GIF.iter().map(|byte| format!("\\{byte:03o}")).collect();
+                        shell_command(&format!("printf '{octal}'"))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            assert_eq!(bytes.as_deref(), Some(GIF));
+            assert_eq!(calls, ["wl-paste", "xclip"]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_clipboard_does_not_use_x11_when_wayland_declines_a_format() {
+        for (png_script, expected) in [
+            ("printf wayland-png", Some(&b"wayland-png"[..])),
+            ("echo 'Nothing is copied' >&2; exit 1", None),
+        ] {
+            let mut formats = Vec::new();
+            let bytes = super::read_raw_image_bytes(true, true, |helper, args| {
+                assert_eq!(helper, "wl-paste");
+                formats.push(args[2].to_owned());
+                match args {
+                    ["--no-newline", "--type", "image/gif"] => shell_command(
+                        "echo 'Clipboard content is not available as requested type \"image/gif\"' >&2; exit 1",
+                    ),
+                    ["--no-newline", "--type", "image/png"] => shell_command(png_script),
+                    _ => unreachable!(),
+                }
+            });
+            assert_eq!(bytes.as_deref(), expected);
+            assert_eq!(formats, ["image/gif", "image/png"]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shell_command(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn clipboard_helper_timeout_kills_and_reaps_the_child() {
         use std::process::Command;
         use std::time::Duration;
@@ -623,7 +769,7 @@ mod tests {
         );
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         std::fs::remove_file(pid_file).unwrap();
-        assert!(result.is_none());
+        assert_eq!(result, super::RawClipboardRead::Unavailable);
         assert!(started.elapsed() >= Duration::from_secs(1));
         let pid: u32 = pid.parse().unwrap();
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
