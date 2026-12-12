@@ -132,7 +132,7 @@ impl RenderHost {
     }
 
     pub(super) fn can_advance_tab_launches(&self) -> bool {
-        !self.waiting_for_recordings && !self.quit_window_pending()
+        !self.close.recordings_pending() && !self.close.quit_pending()
     }
 
     pub(super) fn tab_launch_wait(&self) -> Option<Duration> {

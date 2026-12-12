@@ -9,67 +9,14 @@ use super::RenderRuntime;
 use super::StartupState;
 use super::TabId;
 use super::WindowHost;
-use super::command_editor_view_for_input_tab;
 use crate::app::WindowLifecycleEvent;
 use crate::renderer;
-use crate::renderer::TabContextMenu;
 use crate::renderer::grid::fit_startup_tab;
+use crate::renderer::tab_presentation::InteractionPresentation;
+use crate::renderer::tab_presentation::TabBarPresentation;
 use crate::unpark_thread_if_started;
 
 pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
-
-fn startup_tab_labels(
-    input: &InputRuntime,
-    render: &RenderRuntime,
-    script: Option<&renderer::script_status::SoftwareScriptOutput>,
-    displayed_tab: TabId,
-) -> Vec<(
-    TabId,
-    String,
-    bool,
-    Option<terminal41::TabActivity>,
-    Option<f32>,
-)> {
-    let (tab_order, tab_drag) = {
-        let state = render.input_state.lock();
-        (state.tab_order.clone(), state.tab_drag)
-    };
-    tab_order
-        .iter()
-        .filter_map(|tab_id| {
-            let tab = input.endpoints.get(tab_id)?;
-            let mut output = tab.snapshot_output.lock();
-            let snapshot = output.read();
-            let title = script
-                .filter(|output| output.tab_id == *tab_id)
-                .and_then(|output| output.title.clone())
-                .or_else(|| snapshot.current_title.clone())
-                .unwrap_or_else(|| "Shell".to_owned());
-            Some((
-                *tab_id,
-                title,
-                *tab_id == displayed_tab,
-                snapshot.activity.clone(),
-                tab_drag.and_then(|drag| drag.left_for(*tab_id)),
-            ))
-        })
-        .collect()
-}
-
-pub(crate) fn startup_interaction_snapshot(
-    render: &RenderRuntime
-) -> (
-    Option<renderer::TabBarHover>,
-    Option<TabContextMenu>,
-    Option<renderer::GutterPopup>,
-) {
-    let state = render.input_state.lock();
-    (
-        state.tab_bar_hover(),
-        state.tab_context_menu.clone(),
-        state.gutter_popup.clone(),
-    )
-}
 
 fn startup_displayed_tab(
     input: &InputRuntime,
@@ -133,23 +80,29 @@ pub(crate) fn present_startup_frame(
         .script_output
         .as_ref()
         .filter(|output| output.tab_id == tab_id);
-    let tab_labels = startup_tab_labels(&host.input, &host.render, script, tab_id);
-    let slot = host.render.input_state.lock().tab_drop_slot;
-    let tabs = super::tab_bar_entries(
+    let (tab_order, tab_bar) = {
+        let state = host.render.input_state.lock();
+        (state.tab_order.clone(), TabBarPresentation::capture(&state))
+    };
+    let tab_labels: Vec<_> = tab_order
+        .into_iter()
+        .filter_map(|id| {
+            let tab = host.input.endpoints.get(&id)?;
+            let mut output = tab.snapshot_output.lock();
+            let snapshot = output.read();
+            Some((
+                id,
+                snapshot.current_title.clone(),
+                snapshot.activity.clone(),
+            ))
+        })
+        .collect();
+    let tabs = tab_bar.entries(
         tab_labels
             .iter()
-            .map(|(id, label, active, activity, drag_left)| {
-                (
-                    *id,
-                    renderer::TabInfo {
-                        label,
-                        active: *active,
-                        activity: activity.as_ref(),
-                        drag_left: *drag_left,
-                    },
-                )
-            }),
-        slot,
+            .map(|(id, title, activity)| (*id, title.as_deref(), activity.as_ref())),
+        tab_id,
+        script.and_then(|output| output.title.as_deref()),
     );
     let startup_grid = host
         .startup
@@ -186,19 +139,9 @@ pub(crate) fn present_startup_frame(
     ) else {
         return false;
     };
-    let (hovered_button, tab_context_menu, gutter_popup) =
-        startup_interaction_snapshot(&host.render);
-    let (command_editor, overlays) = {
-        let input_state = host.render.input_state.lock();
-        (
-            host.input
-                .active_tab
-                .filter(|active| *active == tab_id)
-                .and_then(|active| command_editor_view_for_input_tab(&input_state, active))
-                .cloned(),
-            input_state.overlays(),
-        )
-    };
+    let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
+    let interaction =
+        InteractionPresentation::capture(&host.render.input_state.lock(), editing_tab);
     let maximized = window.is_maximized();
 
     let delay = presenter.present(
@@ -210,11 +153,11 @@ pub(crate) fn present_startup_frame(
         frame.mode(),
         &tabs,
         host.metrics.new_tab_text.clone(),
-        hovered_button,
-        tab_context_menu.as_ref(),
-        gutter_popup.as_ref(),
-        command_editor.as_ref(),
-        &overlays,
+        interaction.hovered_button,
+        interaction.tab_context_menu.as_ref(),
+        interaction.gutter_popup.as_ref(),
+        interaction.command_editor.as_ref(),
+        &interaction.overlays,
         maximized,
         frame.captured_selection.clone(),
     );

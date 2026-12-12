@@ -70,6 +70,7 @@ use crate::window_host::create_window;
 mod lock_keys;
 #[cfg(target_os = "macos")]
 mod macos_quit;
+mod quit;
 mod tab_drop;
 mod tab_move;
 mod tab_preview;
@@ -643,19 +644,6 @@ impl Drop for WindowWorkerLifetime {
     }
 }
 
-fn wait_for_child_cleanup(
-    deadline: &mut Option<Instant>,
-    finishing_windows: bool,
-    children_pending: bool,
-    now: Instant,
-) -> bool {
-    if !finishing_windows || !children_pending {
-        *deadline = None;
-        return false;
-    }
-    now < *deadline.get_or_insert(now + Duration::from_secs(2))
-}
-
 struct PendingMove {
     source: WindowAddress,
     destination: MoveDestination,
@@ -703,11 +691,9 @@ struct AppHost {
     next_window_generation: u64,
     last_focused: Option<WindowId>,
     #[cfg(any(target_os = "macos", test))]
-    quit: Option<Quit>,
+    quit: quit::Quit,
     recording_warnings: VecDeque<String>,
-    recording_shutdown_deadline: Option<Instant>,
-    download_shutdown_deadline: Option<Instant>,
-    child_shutdown_deadline: Option<Instant>,
+    shutdown_cleanup: quit::ShutdownCleanup,
     local_session_workers: Arc<AtomicUsize>,
     forwarded_session_workers: Arc<AtomicUsize>,
     initial_launch: Option<Launch>,
@@ -801,11 +787,9 @@ impl AppHost {
             next_window_generation: 0,
             last_focused: None,
             #[cfg(any(target_os = "macos", test))]
-            quit: None,
+            quit: quit::Quit::default(),
             recording_warnings: VecDeque::new(),
-            recording_shutdown_deadline: None,
-            download_shutdown_deadline: None,
-            child_shutdown_deadline: None,
+            shutdown_cleanup: quit::ShutdownCleanup::default(),
             local_session_workers: Arc::default(),
             forwarded_session_workers: Arc::default(),
             initial_command_requested: initial_launch
@@ -841,62 +825,34 @@ impl AppHost {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn request_quit(&mut self) {
-        self.quit.get_or_insert_with(|| Quit::Reviewing {
-            current: None,
-            approved: VecDeque::new(),
-        });
-    }
-
-    #[cfg(any(target_os = "macos", test))]
     fn advance_quit(&mut self) {
-        let Some(quit) = &mut self.quit else {
-            return;
-        };
-        let live = |address: WindowAddress| {
-            self.windows
-                .get(&address.id)
-                .is_some_and(|host| host.render.event_proxy.address == address)
-        };
-        match quit {
-            Quit::Reviewing { current, approved } => {
-                if current.is_some_and(live) || !self.pending_moves.is_empty() {
-                    return;
-                }
-                let next = self
-                    .windows
+        use quit::QuitStep;
+
+        loop {
+            let step = self.quit.next_step(
+                self.windows
                     .values()
-                    .map(|host| host.render.event_proxy.address)
-                    .filter(|address| !approved.contains(address))
-                    .max_by_key(|address| {
-                        (Some(address.id) == self.last_focused, address.generation)
-                    });
-                if let Some(address) = next {
-                    *current = Some(address);
+                    .map(|host| host.render.event_proxy.address),
+                |address| {
+                    self.windows
+                        .get(&address.id)
+                        .is_some_and(|host| host.render.event_proxy.address == address)
+                },
+                self.last_focused,
+                !self.pending_moves.is_empty(),
+            );
+            match step {
+                Some(QuitStep::Review(address)) => {
                     self.send_quit_step(address, RenderEvent::ReviewQuitWindow);
                     return;
                 }
-                self.quit = Some(Quit::Closing {
-                    current: None,
-                    remaining: std::mem::take(approved),
-                });
-                self.cancel_pending_windows_for_quit();
-                self.advance_quit();
-            }
-            Quit::Closing { current, remaining } => {
-                if current.is_some_and(live) {
+                Some(QuitStep::BeginClosing) => self.cancel_pending_windows_for_quit(),
+                Some(QuitStep::Commit(address)) => {
+                    self.send_quit_step(address, RenderEvent::CommitQuitWindow);
                     return;
                 }
-                if let Some(address) =
-                    std::iter::from_fn(|| remaining.pop_front()).find(|address| live(*address))
-                {
-                    *current = Some(address);
-                    self.send_quit_step(address, RenderEvent::CommitQuitWindow);
-                } else {
-                    self.quit = Some(Quit::Finishing);
-                }
+                None => return,
             }
-            Quit::Finishing => {}
         }
     }
 
@@ -938,46 +894,20 @@ impl AppHost {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn approve_quit_window(
-        &mut self,
-        address: WindowAddress,
-    ) {
-        if let Some(Quit::Reviewing { current, approved }) = &mut self.quit
-            && *current == Some(address)
-        {
-            *current = None;
-            approved.push_back(address);
-        }
-    }
-
-    #[cfg(any(target_os = "macos", test))]
     fn cancel_quit(
         &mut self,
         address: WindowAddress,
     ) -> bool {
-        if !matches!(self.quit, Some(Quit::Reviewing { current: Some(current), .. }) if current == address)
-        {
+        let Some(canceled) = self.quit.cancel(address) else {
             return false;
-        }
-        let Some(Quit::Reviewing { approved, .. }) = self.quit.take() else {
-            unreachable!();
         };
-        for address in approved.into_iter().chain(std::iter::once(address)) {
-            if let Some(host) = self
-                .windows
-                .get_mut(&address.id)
-                .filter(|host| host.render.event_proxy.address == address)
-            {
+        for address in canceled {
+            if let Some(host) = self.live_window_mut(address) {
                 host.modals.quit_recording_review = false;
                 crate::window_host::send(&mut host.render, RenderEvent::CancelQuitWindow);
             }
         }
         true
-    }
-
-    #[cfg(target_os = "macos")]
-    fn quit_committed(&self) -> bool {
-        matches!(self.quit, Some(Quit::Closing { .. } | Quit::Finishing))
     }
 
     fn show_pending_toast(&mut self) -> Option<Instant> {
@@ -1478,7 +1408,7 @@ impl AppHost {
         prepare: impl FnOnce(&dyn Fn() -> bool) -> io::Result<PreparedWindow> + Send + 'static,
     ) {
         #[cfg(target_os = "macos")]
-        if self.quit_committed() {
+        if self.quit.committed() {
             return;
         }
         let workers = &self.local_preparation_workers;
@@ -1651,7 +1581,7 @@ impl AppHost {
 
         match (event, self.live_window_mut(address)) {
             #[cfg(any(target_os = "macos", test))]
-            (QuitWindowApproved, _) => self.approve_quit_window(address),
+            (QuitWindowApproved, _) => self.quit.approve(address),
             #[cfg(any(target_os = "macos", test))]
             (QuitWindowCanceled, _) => {
                 if self.cancel_quit(address) {
@@ -1763,19 +1693,6 @@ fn show_pending_toast<'a>(
         .or_else(crate::take_log_toast)?;
     let _ = host.handle_message(WindowMessage::ShowToast(message));
     host.modals.toast_deadline
-}
-
-#[cfg(any(target_os = "macos", test))]
-enum Quit {
-    Reviewing {
-        current: Option<WindowAddress>,
-        approved: VecDeque<WindowAddress>,
-    },
-    Closing {
-        current: Option<WindowAddress>,
-        remaining: VecDeque<WindowAddress>,
-    },
-    Finishing,
 }
 
 impl ApplicationHandler<AppEvent> for AppHost {
@@ -1936,13 +1853,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 if app.isHidden() {
                     app.unhide(None);
                 }
-                self.request_quit();
+                self.quit.request();
             }
             AppEvent::Launch(id, launch) => {
                 #[cfg(target_os = "macos")]
                 self.advance_quit();
                 #[cfg(target_os = "macos")]
-                if self.quit_committed() {
+                if self.quit.committed() {
                     self.reply_to_window_request(&WindowRequester::Broker(id), LaunchReply::Retry);
                     return;
                 }
@@ -2139,57 +2056,25 @@ impl ApplicationHandler<AppEvent> for AppHost {
         }
         self.recover_unpresented_moves();
         let finishing_windows = self.windows_finished();
-        let recording_pending = if finishing_windows
-            && crate::output_recording::recordings_in_progress()
-        {
-            // A previously closed tab cannot present the finalization dialog.
-            let deadline = self
-                .recording_shutdown_deadline
-                .get_or_insert(now + Duration::from_secs(2));
-            now < *deadline
-        } else {
-            self.recording_shutdown_deadline = None;
-            false
-        };
         let clipboard_pending =
             clip41::pending_write_deadline().is_some_and(|at| Instant::now() < at);
-        if !finishing_windows {
-            self.download_shutdown_deadline = None;
-        }
-        let download_pending = finishing_windows
-            && crate::window_host::download_cleanup_pending(
-                &mut self.download_shutdown_deadline,
-                now,
-            );
         let children_pending = self.local_session_workers.load(Ordering::Acquire) != 0
             || self.forwarded_session_workers.load(Ordering::Acquire) != 0
             || crate::renderer::tab_launch::tab_launch_cleanup_pending()
             || pty_pipe41::child_cleanup_pending()
             || crate::scripting::script_cleanup_pending();
-        let child_cleanup_pending = wait_for_child_cleanup(
-            &mut self.child_shutdown_deadline,
-            finishing_windows,
-            children_pending,
-            now,
-        );
         let cleanup_pending =
-            child_cleanup_pending || recording_pending || download_pending || clipboard_pending;
+            self.shutdown_cleanup
+                .pending(finishing_windows, children_pending, now)
+                || clipboard_pending;
         if finishing_windows
             && !cleanup_pending
             && self.server.as_ref().is_none_or(Server::close_if_idle)
         {
-            if self.recording_shutdown_deadline.is_some() {
-                warn!("Closing with unfinished recordings; their files may be partial");
-            }
-            if self.download_shutdown_deadline.is_some() {
-                warn!("Closing with an unfinished file save");
-            }
-            if children_pending {
-                warn!("Closing before all child processes could be reaped");
-            }
+            self.shutdown_cleanup.warn_if_unfinished();
             clip41::shutdown_platform_workers();
             #[cfg(target_os = "macos")]
-            if matches!(self.quit, Some(Quit::Finishing)) {
+            if matches!(self.quit, quit::Quit::Finishing) {
                 drop(self.history_writer.borrow_mut().take());
                 drop(self.server.take());
                 if macos_quit::NativeQuit::reply(true) {
@@ -2257,18 +2142,18 @@ mod tests {
         let (second, second_events) = add_quit_test_window(&mut app, 2);
         app.last_focused = Some(first.id);
 
-        app.request_quit();
+        app.quit.request();
         app.advance_quit();
         assert!(matches!(
             first_events.try_recv(),
             Ok(RenderEvent::ReviewQuitWindow)
         ));
-        app.approve_quit_window(second);
-        app.request_quit();
+        app.quit.approve(second);
+        app.quit.request();
         app.advance_quit();
         assert!(second_events.try_recv().is_err());
 
-        app.approve_quit_window(first);
+        app.quit.approve(first);
         app.advance_quit();
         assert!(matches!(
             second_events.try_recv(),
@@ -2290,20 +2175,20 @@ mod tests {
         assert!(first_events.try_recv().is_err());
         assert!(second_events.try_recv().is_err());
 
-        app.request_quit();
+        app.quit.request();
         app.advance_quit();
         assert!(matches!(
             first_events.try_recv(),
             Ok(RenderEvent::ReviewQuitWindow)
         ));
-        app.approve_quit_window(first);
+        app.quit.approve(first);
         app.advance_quit();
         assert!(matches!(
             second_events.try_recv(),
             Ok(RenderEvent::ReviewQuitWindow)
         ));
         let (third, third_events) = add_quit_test_window(&mut app, 3);
-        app.approve_quit_window(second);
+        app.quit.approve(second);
         app.advance_quit();
         assert!(matches!(
             third_events.try_recv(),
@@ -2311,7 +2196,7 @@ mod tests {
         ));
         assert!(first_events.try_recv().is_err());
         assert!(second_events.try_recv().is_err());
-        app.approve_quit_window(third);
+        app.quit.approve(third);
         app.advance_quit();
         assert!(matches!(
             first_events.try_recv(),
@@ -2333,7 +2218,7 @@ mod tests {
         ));
         app.close_window(third.id, Ok(()));
         app.advance_quit();
-        assert!(matches!(app.quit, Some(Quit::Finishing)));
+        assert!(matches!(app.quit, quit::Quit::Finishing));
     }
 
     #[test]
@@ -2413,9 +2298,9 @@ mod tests {
         app.preparing_launches
             .insert(LaunchId::with_deadline(now + LOCAL_PREPARATION_TIMEOUT));
 
-        app.request_quit();
+        app.quit.request();
         app.advance_quit();
-        assert!(matches!(app.quit, Some(Quit::Finishing)));
+        assert!(matches!(app.quit, quit::Quit::Finishing));
         assert!(app.preparing_launches.is_empty());
         assert!(app.windows_finished());
         assert_eq!(app.local_preparation_workers.load(Ordering::Acquire), 1);
@@ -2751,32 +2636,6 @@ mod tests {
             matches!(check_launch_surface(fail(), false, true), Err(LaunchReply::PossiblyStarted(message)) if message.contains("presenter"))
         );
         assert!(check_launch_surface(fail(), true, false).is_ok());
-    }
-
-    #[test]
-    fn unfinished_child_cleanup_cannot_extend_the_shutdown_deadline() {
-        let mut deadline = None;
-        let now = Instant::now();
-        assert!(wait_for_child_cleanup(&mut deadline, true, true, now));
-        assert!(wait_for_child_cleanup(
-            &mut deadline,
-            true,
-            true,
-            now + Duration::from_secs(1)
-        ));
-        assert!(!wait_for_child_cleanup(
-            &mut deadline,
-            true,
-            true,
-            now + Duration::from_secs(2)
-        ));
-        assert!(!wait_for_child_cleanup(
-            &mut deadline,
-            false,
-            true,
-            now + Duration::from_secs(3)
-        ));
-        assert!(deadline.is_none());
     }
 
     #[cfg(unix)]

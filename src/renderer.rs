@@ -1,3 +1,4 @@
+mod close;
 mod command_editor_config;
 pub(crate) mod grid;
 mod input_encoding;
@@ -5,6 +6,7 @@ mod pasted_background;
 pub(crate) mod script_status;
 pub(crate) mod sticky_prompt;
 pub(crate) mod tab_launch;
+pub(crate) mod tab_presentation;
 mod tab_ui;
 
 use std::collections::HashMap;
@@ -33,7 +35,6 @@ pub(crate) use renderer41::PermissionModal;
 pub(crate) use renderer41::PreeditState;
 pub(crate) use renderer41::TabBarHover;
 pub(crate) use renderer41::TabContextMenu;
-pub(crate) use renderer41::TabInfo;
 pub(crate) use renderer41::compute_gutter_width;
 use renderer41::frame_state::TerminalFrameMode;
 #[cfg(not(any(feature = "hardware-accelerated", test)))]
@@ -72,8 +73,6 @@ use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::read_wallpaper_paste;
 use crate::renderer::script_status::SoftwareScriptOutput;
 pub(crate) use crate::renderer::tab_ui::move_tab;
-use crate::renderer::tab_ui::other_tab_ids;
-use crate::renderer::tab_ui::window_close_needs_confirmation;
 use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
@@ -83,7 +82,6 @@ use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
 use crate::window_host::TabId;
-use crate::window_host::TabRecordingClose;
 use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
 use crate::window_host::action_owner;
@@ -96,7 +94,7 @@ cfg_if::cfg_if! {
             TAB_SPARK_INTERVAL, activity_animates, should_suspend_terminal_area,
         };
         use terminal41::VisibleImage;
-        use crate::window_host::command_editor_view_for_input_tab;
+        use self::tab_presentation::{InteractionPresentation, TabBarPresentation};
     }
 }
 
@@ -214,28 +212,13 @@ pub struct RenderHost {
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
-    waiting_for_recordings: bool,
-    #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-    waiting_for_close_confirmation: bool,
-    #[cfg(any(target_os = "macos", test))]
-    quit_window: Option<QuitWindow>,
+    close: close::WindowClose,
     #[cfg(feature = "hardware-accelerated")]
     launch_presented: bool,
 }
 
 #[cfg(feature = "hardware-accelerated")]
 static GPU_PREPARATION_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QuitWindow {
-    Waiting,
-    Sessions,
-    Recordings,
-    Approved,
-    Canceled,
-    Committed,
-}
 
 #[cfg(feature = "hardware-accelerated")]
 struct GpuPreparationWorker(Thread);
@@ -471,11 +454,7 @@ impl RenderHost {
             tab_launches: Default::default(),
             input_state,
             should_exit: false,
-            waiting_for_recordings: false,
-            #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-            waiting_for_close_confirmation: false,
-            #[cfg(any(target_os = "macos", test))]
-            quit_window: None,
+            close: close::WindowClose::default(),
             #[cfg(feature = "hardware-accelerated")]
             launch_presented: false,
         }
@@ -695,10 +674,7 @@ impl RenderHost {
             .inspect_err(|error| warn!("gpu: cannot start initialization: {error}"))
             .ok()?;
         while self.software_tick() {
-            if !self.waiting_for_recordings
-                && !self.waiting_for_close_confirmation
-                && !self.quit_window_pending()
-            {
+            if !self.close.blocks_gpu_startup() {
                 match preparation.try_recv() {
                     Ok(result) => return result,
                     Err(mpsc::TryRecvError::Disconnected) => return None,
@@ -809,8 +785,8 @@ impl RenderHost {
             && let Some(tab) = self.tabs.iter().find(|tab| {
                 !self.has_uncommitted_attachment(tab.id)
                     && (self.tabs.len() != 1
-                        || (!self.waiting_for_recordings
-                            && !self.quit_window_pending()
+                        || (!self.close.recordings_pending()
+                            && !self.close.quit_pending()
                             && self.pending_departures == 0
                             && (tab.route.retain_on_exit || !launch_pending)))
                     && tab.route.exited.load(Ordering::Acquire)
@@ -829,7 +805,7 @@ impl RenderHost {
         {
             match transfer {
                 TabTransfer::Detach(id) => {
-                    if self.waiting_for_recordings {
+                    if self.close.recordings_pending() {
                         self.proxy
                             .send_lifecycle_event(WindowLifecycleEvent::TabDetached(id, None));
                         continue;
@@ -1037,129 +1013,32 @@ impl RenderHost {
                 }
             }
             RenderEvent::CloseOtherTabs { keep, closing } => {
-                if self.quit_window_pending() {
-                    self.cancel_tab_closures(closing.to_vec());
-                    return;
-                }
-                let Some(other_ids) = other_tab_ids(self.tabs.iter().map(|tab| tab.id), *keep)
-                else {
-                    self.cancel_tab_closures(closing.to_vec());
-                    return;
-                };
-                let (accepted, rejected): (Vec<_>, Vec<_>) = closing
-                    .iter()
-                    .copied()
-                    .partition(|id| other_ids.contains(id));
-                if !rejected.is_empty() {
-                    self.cancel_tab_closures(rejected);
-                }
-                if !accepted.is_empty() {
-                    self.request_tab_recording_close(TabRecordingClose::OtherTabs {
-                        keep: *keep,
-                        tabs: accepted,
-                    });
-                }
+                self.request_close_other_tabs(*keep, closing);
             }
             RenderEvent::CloseOtherTabsAfterRecordings { keep, closing } => {
-                self.waiting_for_recordings = false;
-                self.close_selected_tabs(*keep, closing);
-                #[cfg(any(target_os = "macos", test))]
-                self.continue_quit_window();
+                self.close_other_tabs_after_recordings(*keep, closing);
             }
             #[cfg(any(target_os = "macos", test))]
-            RenderEvent::ReviewQuitWindow => {
-                self.quit_window = Some(QuitWindow::Waiting);
-                self.continue_quit_window();
-            }
+            RenderEvent::ReviewQuitWindow => self.request_quit_review(),
             #[cfg(any(target_os = "macos", test))]
-            RenderEvent::QuitRecordingsApproved => {
-                if self.quit_window == Some(QuitWindow::Recordings) {
-                    self.quit_window = Some(QuitWindow::Approved);
-                    self.proxy
-                        .send_lifecycle_event(WindowLifecycleEvent::QuitWindowApproved);
-                }
-            }
+            RenderEvent::QuitRecordingsApproved => self.approve_quit_recordings(),
             #[cfg(any(target_os = "macos", test))]
             RenderEvent::QuitRecordingsCanceled => self.cancel_quit_window(),
             #[cfg(any(target_os = "macos", test))]
-            RenderEvent::CancelQuitWindow => self.quit_window = None,
+            RenderEvent::CancelQuitWindow => self.reset_quit_window(),
             #[cfg(any(target_os = "macos", test))]
-            RenderEvent::CommitQuitWindow => {
-                if self.quit_window == Some(QuitWindow::Approved) {
-                    self.quit_window = Some(QuitWindow::Committed);
-                    self.waiting_for_recordings = true;
-                    self.proxy.send_event(WindowMessage::FinalizeQuitRecordings(
-                        self.tabs.iter().map(|tab| tab.id).collect(),
-                    ));
-                }
-            }
-            RenderEvent::CloseWindowConfirmed(tabs) => {
-                #[cfg(any(target_os = "macos", test))]
-                match self.quit_window {
-                    Some(QuitWindow::Sessions) => {
-                        self.review_quit_sessions(Some(tabs));
-                        return;
-                    }
-                    None | Some(QuitWindow::Waiting) => {}
-                    Some(_) => return,
-                }
-                self.request_close_window(Some(tabs));
-            }
+            RenderEvent::CommitQuitWindow => self.commit_quit_window(),
+            RenderEvent::CloseWindowConfirmed(tabs) => self.confirm_window_close(tabs),
             RenderEvent::CloseWindowConfirmationCanceled => {
-                #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-                {
-                    self.waiting_for_close_confirmation = false;
-                }
-                #[cfg(any(target_os = "macos", test))]
-                self.cancel_quit_window();
+                self.cancel_window_close_confirmation();
             }
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
-                self.waiting_for_recordings = false;
-                let has_later_tabs = self.tabs.iter().any(|tab| !tabs.contains(&tab.id));
-                for idx in (0..self.tabs.len()).rev() {
-                    let id = self.tabs[idx].id;
-                    if tabs.contains(&id) && !self.has_uncommitted_attachment(id) {
-                        self.take_tab(idx, true);
-                    }
-                }
-                if has_later_tabs {
-                    self.sync_after_tabs_removed(0);
-                    #[cfg(any(target_os = "macos", test))]
-                    self.continue_quit_window();
-                } else {
-                    self.should_exit = true;
-                }
+                self.close_window_after_recordings(tabs);
             }
-            RenderEvent::CloseTabAfterRecordings(id) => {
-                self.waiting_for_recordings = false;
-                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *id) {
-                    self.close_tab(idx);
-                }
-                #[cfg(any(target_os = "macos", test))]
-                self.continue_quit_window();
-            }
-            RenderEvent::CancelWindowClose => {
-                #[cfg(any(target_os = "macos", test))]
-                self.cancel_quit_window();
-                self.waiting_for_recordings = false;
-                self.sync_active_input_tab();
-            }
+            RenderEvent::CloseTabAfterRecordings(id) => self.close_tab_after_recordings(*id),
+            RenderEvent::CancelWindowClose => self.cancel_window_close(),
             RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
-            RenderEvent::CloseTab(tab_id) => {
-                if self.quit_window_pending() {
-                    self.cancel_tab_closures(vec![*tab_id]);
-                    return;
-                }
-                if self.tabs.iter().any(|tab| tab.id == *tab_id) {
-                    if self.tabs.len() == 1 && !self.waiting_for_recordings {
-                        self.request_close_window(None);
-                    } else {
-                        self.request_tab_recording_close(TabRecordingClose::Tab(*tab_id));
-                    }
-                } else {
-                    self.cancel_tab_closures(vec![*tab_id]);
-                }
-            }
+            RenderEvent::CloseTab(tab_id) => self.request_close_tab(*tab_id),
             RenderEvent::ScaleFactorChanged { scale_factor } => {
                 self.handle_scale_factor_changed(*scale_factor);
             }
@@ -1202,7 +1081,7 @@ impl RenderHost {
         }
 
         match action {
-            Action::CloseWindow if !self.quit_window_pending() => self.request_close_window(None),
+            Action::CloseWindow if !self.close.quit_pending() => self.request_close_window(None),
             Action::CloseWindow => {}
             Action::PasteAsBackground => {
                 self.handle_paste_as_background();
@@ -1645,45 +1524,28 @@ impl RenderHost {
             .collect();
         let tab = &self.tabs[active_idx];
 
-        let (tab_drag, slot) = {
-            let state = self.input_state.lock();
-            (state.tab_drag, state.tab_drop_slot)
-        };
-        let tab_infos = crate::window_host::tab_bar_entries(
+        let tab_bar = TabBarPresentation::capture(&self.input_state.lock());
+        let tab_infos = tab_bar.entries(
             self.tabs.iter().zip(&snapshots).map(|(tab, snapshot)| {
-                let active = tab.id == active_tab_id;
-                let title = active
-                    .then_some(script_output.title.as_deref())
-                    .flatten()
-                    .or(snapshot.current_title.as_deref())
-                    .unwrap_or("Shell");
                 (
                     tab.id,
-                    TabInfo {
-                        label: title,
-                        active,
-                        activity: snapshot.activity.as_ref(),
-                        drag_left: tab_drag.and_then(|drag| drag.left_for(tab.id)),
-                    },
+                    snapshot.current_title.as_deref(),
+                    snapshot.activity.as_ref(),
                 )
             }),
-            slot,
+            active_tab_id,
+            script_output.title.as_deref(),
         );
 
-        let (hovered_button, tab_context_menu, gutter_popup, overlays, command_editor) = {
-            let input_state = self.input_state.lock();
-            (
-                input_state.tab_bar_hover(),
-                input_state.tab_context_menu.clone(),
-                input_state.gutter_popup.clone(),
-                input_state.overlays(),
-                command_editor_view_for_input_tab(&input_state, active_tab_id).cloned(),
-            )
-        };
+        let interaction =
+            InteractionPresentation::capture(&self.input_state.lock(), Some(active_tab_id));
         let controls = WindowControls {
-            hovered: hovered_button,
+            hovered: interaction.hovered_button,
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
-            tab_menu: tab_context_menu.as_ref().map(|m| (m.x, m.hovered_item)),
+            tab_menu: interaction
+                .tab_context_menu
+                .as_ref()
+                .map(|m| (m.x, m.hovered_item)),
         };
 
         let Some(mut frame) = prepare_terminal_frame(
@@ -1734,9 +1596,9 @@ impl RenderHost {
             &tab_infos,
             self.config.new_tab_text.clone(),
             &controls,
-            gutter_popup.as_ref(),
-            &overlays,
-            command_editor.as_ref(),
+            interaction.gutter_popup.as_ref(),
+            &interaction.overlays,
+            interaction.command_editor.as_ref(),
             suspend_terminal_area,
             frame.scene.blink_sampled_at,
         );
@@ -1984,141 +1846,6 @@ impl RenderHost {
         }
         self.active_tab_id = tab.id;
         self.sync_input_state();
-    }
-
-    fn close_selected_tabs(
-        &mut self,
-        preferred: TabId,
-        closing: &[TabId],
-    ) {
-        // The targets were fixed before draining. The preferred tab can exit
-        // while we wait, and newly attached tabs are outside those targets.
-        self.tabs.retain(|tab| {
-            if closing.contains(&tab.id) {
-                self.proxy
-                    .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
-                false
-            } else {
-                true
-            }
-        });
-        if self.tabs.iter().any(|tab| tab.id == preferred) {
-            self.active_tab_id = preferred;
-        }
-        self.sync_after_tabs_removed(0);
-    }
-
-    fn cancel_tab_closures(
-        &self,
-        tabs: Vec<TabId>,
-    ) {
-        self.proxy
-            .send_event(WindowMessage::CancelTabClosures(tabs));
-        self.sync_active_input_tab();
-    }
-
-    fn request_tab_recording_close(
-        &mut self,
-        close: TabRecordingClose,
-    ) {
-        if self.waiting_for_recordings {
-            self.cancel_tab_closures(close.tabs().to_vec());
-            return;
-        }
-        self.waiting_for_recordings = true;
-        self.proxy
-            .send_event(WindowMessage::FinalizeTabRecordings(close));
-    }
-
-    fn quit_window_pending(&self) -> bool {
-        cfg_if::cfg_if! {
-            if #[cfg(any(target_os = "macos", test))] {
-                self.quit_window.is_some()
-            } else {
-                false
-            }
-        }
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn continue_quit_window(&mut self) {
-        if self.quit_window == Some(QuitWindow::Waiting)
-            && !self.waiting_for_recordings
-            && !self.should_exit
-        {
-            self.quit_window = Some(QuitWindow::Sessions);
-            if !self.waiting_for_close_confirmation {
-                self.review_quit_sessions(None);
-            }
-        }
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn review_quit_sessions(
-        &mut self,
-        confirmed: Option<&[TabId]>,
-    ) {
-        let live_tabs = self.live_tabs();
-        self.waiting_for_close_confirmation =
-            window_close_needs_confirmation(&live_tabs, confirmed);
-        if self.waiting_for_close_confirmation {
-            self.proxy
-                .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
-        } else {
-            self.quit_window = Some(QuitWindow::Recordings);
-            self.proxy.send_event(WindowMessage::ReviewQuitRecordings(
-                self.tabs.iter().map(|tab| tab.id).collect(),
-            ));
-        }
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn cancel_quit_window(&mut self) {
-        if matches!(
-            self.quit_window,
-            Some(QuitWindow::Waiting | QuitWindow::Sessions | QuitWindow::Recordings)
-        ) {
-            self.quit_window = Some(QuitWindow::Canceled);
-            self.proxy
-                .send_lifecycle_event(WindowLifecycleEvent::QuitWindowCanceled);
-        }
-    }
-
-    fn live_tabs(&self) -> Vec<TabId> {
-        self.tabs
-            .iter()
-            .filter(|tab| !tab.route.exited.load(Ordering::Acquire))
-            .map(|tab| tab.id)
-            .collect()
-    }
-
-    fn request_close_window(
-        &mut self,
-        confirmed: Option<&[TabId]>,
-    ) {
-        if self.waiting_for_recordings {
-            #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-            if confirmed.is_some() {
-                self.waiting_for_close_confirmation = false;
-            }
-            return;
-        }
-        let live_tabs = self.live_tabs();
-        let needs_confirmation = window_close_needs_confirmation(&live_tabs, confirmed);
-        #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-        {
-            self.waiting_for_close_confirmation = needs_confirmation;
-        }
-        if needs_confirmation {
-            self.proxy
-                .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
-            return;
-        }
-        self.waiting_for_recordings = true;
-        self.proxy
-            .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
-                tabs: self.tabs.iter().map(|tab| tab.id).collect(),
-            });
     }
 
     fn has_uncommitted_attachment(
@@ -2810,7 +2537,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
     }
     renderer.handle_render_event(&RenderEvent::CloseWindowAfterRecordings(vec![closing]));
     assert!(!renderer.should_exit);
-    assert!(!renderer.waiting_for_recordings);
+    assert!(!renderer.close.recordings_pending());
     assert_eq!(renderer.tabs.len(), 1);
     assert_eq!(renderer.tabs[0].id, later);
     assert_eq!(renderer.active_tab_id, later);
@@ -3035,7 +2762,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             AppEvent::WindowLifecycle(_, WindowLifecycleEvent::QuitWindowApproved)
         )));
         assert!(window.input.endpoints[&id].recorder.is_capturing());
-        assert!(!renderer.waiting_for_recordings);
+        assert!(!renderer.close.recordings_pending());
         assert!(!renderer.should_exit);
         renderer.handle_render_event(&RenderEvent::CommitQuitWindow);
         for event in messages.try_iter() {
