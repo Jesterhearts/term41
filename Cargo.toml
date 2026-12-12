@@ -71,7 +71,7 @@ unicode-width        = "0.2.3"
 utils41              = { path = "utils41" }
 vte-mode41           = { path = "vte-mode41" }
 vtepp                = { path = "vtepp" }
-winit                = "0.30.13"
+winit                = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
