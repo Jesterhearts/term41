@@ -31,18 +31,31 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
 fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
-    for (keys, ready, demo_reset) in [
-        (b"".as_slice(), b"Feature".as_slice(), None),
-        (b"jjjjjjjjjj\r", b"\x1b]52;c;?\x07", None),
+    for (keys, ready, demo_reset, disposable) in [
+        (b"".as_slice(), b"Feature".as_slice(), None, true),
+        (
+            b"jjjjjjjjjj\r",
+            b"\x1b]52;c;?\x07",
+            Some(b"\x1bc".as_slice()),
+            true,
+        ),
+        (
+            b"jjjjjjjjjj\r",
+            b"Run selftest41 --disposable-terminal",
+            None,
+            false,
+        ),
         (
             b"jjjjjjjjjjjj\r",
             b"\x1b[?1004h\x1b[?2004h",
             Some(b"\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r".as_slice()),
+            true,
         ),
         (
             b"jjjjjjjjjjjjjjjjjjjjjj\r",
             b"\x1bHVT52 home",
-            Some(b"\x1b<".as_slice()),
+            Some(b"\x1b<\x1bc".as_slice()),
+            true,
         ),
     ] {
         let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
@@ -73,7 +86,7 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
         assert!(original.local_modes.contains(LocalModes::ICANON));
         let mut child = TestChild(
             Command::new(env!("CARGO_BIN_EXE_selftest41"))
-                .arg("--disposable-terminal")
+                .args(disposable.then_some("--disposable-terminal"))
                 .env("TERM", "xterm-256color")
                 .stdin(slave.try_clone().unwrap())
                 .stdout(slave.try_clone().unwrap())
@@ -96,9 +109,17 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
         wait_for_output(&mut master, &mut output, b"\x1b[?1049l");
         assert!(has_bytes(&output, b"\x1b[?25h"));
         assert!(has_bytes(&output, b"\x1b[?1000l"));
+        let cleanup = output
+            .windows(8)
+            .position(|bytes| bytes == b"\x1b[?1049l")
+            .unwrap();
         if let Some(reset) = demo_reset {
-            assert!(has_bytes(&output, reset));
+            assert!(has_bytes(&output[..cleanup], reset));
         }
+        assert_eq!(
+            has_bytes(&output, b"\x1bc"),
+            demo_reset.is_some_and(|reset| has_bytes(reset, b"\x1bc"))
+        );
         assert!(child.wait().success());
         let restored = rustix::termios::tcgetattr(&slave).unwrap();
         assert_eq!(restored.local_modes, original.local_modes);

@@ -232,6 +232,11 @@ impl TerminalSession {
                     | DemoId::Vt52
             );
         self.suspend_tui(uses_primary && disposable)?;
+        let reset = uses_disposable && disposable;
+        let mut restore = RestoreDemoModes {
+            reset: None,
+            mouse: false,
+        };
         {
             let out = self.terminal.backend_mut();
             if uses_disposable && !disposable {
@@ -243,17 +248,13 @@ impl TerminalSession {
                 )?;
                 out.flush()?;
             } else {
+                let cols = terminal::size()?.0;
                 let input = &mut self.input;
                 let mut read_reply = |request: &[u8], timeout| {
                     input.read_reply(&Reply::for_request(request)?, Instant::now() + timeout)
                 };
-                demo::run_demo(
-                    out,
-                    demo_id,
-                    capabilities,
-                    terminal::size()?.0,
-                    &mut read_reply,
-                )?;
+                restore.reset = reset.then_some("\x1bc");
+                demo::run_demo(out, demo_id, capabilities, cols, &mut read_reply)?;
             }
         }
         loop {
@@ -263,12 +264,7 @@ impl TerminalSession {
                 _ => {}
             }
         }
-        let reset = uses_disposable && disposable;
-        if reset {
-            let out = self.terminal.backend_mut();
-            write!(out, "\x1bc")?;
-            out.flush()?;
-        }
+        restore.restore()?;
         self.resume_tui(reset)
     }
 
@@ -1232,9 +1228,48 @@ fn demo_event(event: Event) -> DemoEvent {
 
 #[cfg(unix)]
 #[derive(Default)]
+struct PasteEnd {
+    utf8: Utf8Boundary,
+    matched: usize,
+    c1: bool,
+}
+
+#[cfg(unix)]
+impl PasteEnd {
+    fn push(
+        &mut self,
+        byte: u8,
+    ) -> Option<usize> {
+        const END: &[u8] = b"\x1b[201~";
+        let continuation = self.utf8.continuation(byte);
+        match byte {
+            0x1b => {
+                self.matched = 1;
+                self.c1 = false;
+            }
+            0x9b if !continuation => {
+                self.matched = 2;
+                self.c1 = true;
+            }
+            _ if self.matched != 0 && END[self.matched] == byte => {
+                self.matched += 1;
+                if self.matched == END.len() {
+                    self.matched = 0;
+                    return Some(END.len() - usize::from(self.c1));
+                }
+            }
+            _ => self.matched = 0,
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
 struct DemoInput {
     parser: vtepp::Parser,
-    pasting: bool,
+    utf8: Utf8Boundary,
+    paste_end: Option<PasteEnd>,
 }
 
 #[cfg(unix)]
@@ -1243,23 +1278,29 @@ impl DemoInput {
         &mut self,
         bytes: &[u8],
     ) -> Option<usize> {
-        for (index, byte) in bytes.iter().enumerate() {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if let Some(end) = &mut self.paste_end {
+                if end.push(byte).is_some() {
+                    self.paste_end = None;
+                }
+                continue;
+            }
+            let continuation = self.utf8.continuation(byte);
+            if byte == 0x9b && !continuation {
+                self.parser.finish_input();
+            }
             // Stop on the byte that completes the quit key, even when the
             // terminal packed the next menu event into the same read.
-            for action in self.parser.parse(std::slice::from_ref(byte)) {
+            for action in self.parser.parse(&[byte]) {
                 match action {
                     vtepp::Action::CsiDispatch {
                         params,
+                        intermediates,
                         action: '~',
-                        ..
-                    } => match params.iter().next() {
-                        Some([200]) => self.pasting = true,
-                        Some([201]) => self.pasting = false,
-                        _ => {}
-                    },
-                    vtepp::Action::PrintAscii(b"q" | b"Q") if !self.pasting => {
-                        return Some(index + 1);
+                    } if intermediates.as_slice().is_empty() && params.iter().eq([&[200][..]]) => {
+                        self.paste_end = Some(PasteEnd::default());
                     }
+                    vtepp::Action::PrintAscii(b"q" | b"Q") => return Some(index + 1),
                     _ => {}
                 }
             }
@@ -1277,6 +1318,27 @@ fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
     let bytes = b"\x1b[<0;2;3Mq\x1b[B";
     let consumed = input.quit_key_end(bytes).unwrap();
     assert_eq!(&bytes[consumed..], b"\x1b[B");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_demo_ignores_quit_inside_paste_with_either_csi_form() {
+    for start in [b"\x1b[200~".as_slice(), b"\x9b200~", b"\xe0\x9b200~"] {
+        for end in [b"\x1b[201~".as_slice(), b"\x9b201~", b"\xf4\x9b201~"] {
+            let mut input = DemoInput::default();
+            for &byte in start {
+                assert_eq!(input.quit_key_end(&[byte]), None);
+            }
+            assert_eq!(input.quit_key_end(b"\xc3"), None);
+            assert_eq!(input.quit_key_end(b"\x9b201~q\x1b]unfinished Q"), None);
+            for &byte in end {
+                assert_eq!(input.quit_key_end(&[byte]), None);
+            }
+            assert_eq!(input.quit_key_end(b"\x9b<0;2;3Mqr"), Some(9));
+        }
+    }
+    let mut input = DemoInput::default();
+    assert_eq!(input.quit_key_end(b"\xc3\x9b200~q"), Some(7));
 }
 
 fn render_paste_focus_demo(

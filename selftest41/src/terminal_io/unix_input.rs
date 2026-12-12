@@ -16,6 +16,7 @@ use rustix::event::PollFlags;
 use signal_hook::SigId;
 
 use super::DCS_REPLY_PREFIXES;
+use super::PasteEnd;
 use super::Reply;
 use super::ReplyTail;
 use super::StringEnd;
@@ -185,6 +186,7 @@ struct EventDecoder {
     reply_tail: ReplyTail,
     clipboard_prefix_deadline: Option<Instant>,
     discard_csi: bool,
+    paste_end: Option<PasteEnd>,
 }
 
 impl EventDecoder {
@@ -222,6 +224,18 @@ impl EventDecoder {
         clipboard_expected_until: &mut Option<Instant>,
     ) -> io::Result<Option<Event>> {
         while let Some(byte) = unread.pop_front() {
+            if let Some(end) = &mut self.paste_end {
+                self.prefix.push(byte);
+                if let Some(len) = end.push(byte) {
+                    let text = String::from_utf8_lossy(&self.prefix[..self.prefix.len() - len]);
+                    let event = Event::Paste(text.into_owned());
+                    self.prefix.clear();
+                    self.paste_end = None;
+                    self.interrupted_prefix.clear();
+                    return Ok(Some(event));
+                }
+                continue;
+            }
             if self.reply_tail.is_pending() {
                 self.reply_tail.discard(&[byte])?;
                 if !self.reply_tail.is_pending() {
@@ -240,9 +254,21 @@ impl EventDecoder {
             }
             let possible_string =
                 self.prefix.starts_with(b"\x1bP") || self.prefix.starts_with(b"\x1b]");
+            if byte == 0x9b {
+                let text = self.prefix.strip_prefix(b"\x1b").unwrap_or(&self.prefix);
+                if text
+                    .first()
+                    .is_some_and(|byte| (0xc0..=0xf7).contains(byte))
+                {
+                    let mut utf8 = Utf8Boundary::default();
+                    utf8.advance(text);
+                    if !utf8.continuation(byte) {
+                        self.prefix.clear();
+                    }
+                }
+            }
             if self.prefix.len() > 1
                 && !possible_string
-                && !self.prefix.starts_with(PASTE_START)
                 && (byte == 0x1b
                     || (byte == 0x9b
                         && self.prefix.starts_with(b"\x1b[")
@@ -270,6 +296,11 @@ impl EventDecoder {
                 }
             }
             self.prefix.push(byte);
+            if self.prefix == PASTE_START {
+                self.prefix.clear();
+                self.paste_end = Some(PasteEnd::default());
+                continue;
+            }
 
             if let Some((kind, size)) = string_reply_header(&self.prefix, Utf8Boundary::default())
                 && self.prefix.len() == size
@@ -303,7 +334,6 @@ impl EventDecoder {
             }
             if self.prefix.len() >= MAX_CSI_BYTES
                 && self.prefix.starts_with(b"\x1b[")
-                && !self.prefix.starts_with(PASTE_START)
                 && matches!(byte, 0x20..=0x3f)
             {
                 self.prefix.clear();
@@ -374,7 +404,7 @@ fn is_unambiguous_cursor_report(prefix: &[u8]) -> bool {
 }
 
 fn at_csi_boundary(prefix: &[u8]) -> bool {
-    if !prefix.starts_with(b"\x1b[") || prefix.len() == 2 || prefix.starts_with(PASTE_START) {
+    if !prefix.starts_with(b"\x1b[") || prefix.len() == 2 {
         return false;
     }
     // X10 mouse has three data bytes after M. Linux console F1-F5
@@ -503,6 +533,46 @@ mod tests {
         );
         assert!(unread.is_empty());
         assert!(decoder.prefix.is_empty());
+    }
+
+    #[test]
+    fn bracketed_paste_accepts_both_csi_forms_without_mistaking_utf8_for_c1() {
+        for start in [b"\x1b[200~".as_slice(), b"\x9b200~"] {
+            for end in [b"\x1b[201~".as_slice(), b"\x9b201~"] {
+                let payload = b"q\xc3\x9b201~\xe2\x80\x9b201~\xf0\x9f\xa0\x9b201~\x1bP1$sq\x1b\\";
+                let mut decoder = EventDecoder::default();
+                let frame = [start, payload, end].concat();
+                let mut unread = VecDeque::new();
+                for &byte in &frame[..frame.len() - 1] {
+                    unread.push_back(byte);
+                    assert_eq!(decoder.next_event(&mut unread, &mut None).unwrap(), None);
+                }
+                unread.extend([b'~', b'q']);
+                assert_eq!(
+                    decoder.next_event(&mut unread, &mut None).unwrap(),
+                    Some(Event::Paste(String::from_utf8_lossy(payload).into_owned()))
+                );
+                assert_eq!(
+                    decoder.next_event(&mut unread, &mut None).unwrap(),
+                    Some(Event::Key(KeyCode::Char('q').into()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c1_paste_delimiters_after_invalid_utf8_leads_are_still_controls() {
+        for lead in [0xc0, 0xe0, 0xf4, 0xf5] {
+            let mut decoder = EventDecoder::default();
+            let mut unread = VecDeque::from([lead]);
+            unread.extend(b"\x9b200~");
+            unread.push_back(lead);
+            unread.extend(b"\x9b201~");
+            assert_eq!(
+                decoder.next_event(&mut unread, &mut None).unwrap(),
+                Some(Event::Paste(String::from("\u{fffd}")))
+            );
+        }
     }
 
     #[test]

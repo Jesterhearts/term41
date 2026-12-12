@@ -108,6 +108,23 @@ fn the_menu_receives_a_key_sent_in_the_same_write_as_a_da1_reply() {
 }
 
 #[test]
+fn c1_bracketed_paste_keeps_pasted_keys_out_of_the_menu() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+    writer.write(b"\x9b200~q\xc3").unwrap();
+    writer.write(b"\x9b201~q\x9b20").unwrap();
+    writer.write(b"1~r").unwrap();
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7cq").unwrap();
+    status
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
 fn a_late_private_mode_reply_does_not_block_later_keys() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     wait_for_output(&mut reader, b"\x1b[c");
@@ -154,7 +171,11 @@ fn clipboard_cancellation_discards_the_late_reply_before_accepting_keys() {
         writer.write(late_reply).unwrap();
         writer.write(b"\x1b").unwrap();
         writer.write(b"\\x").unwrap();
-        wait_for_output(&mut reader, b"Feature");
+        let output = wait_for_output_after(&mut reader, b"\x1bc", b"Feature");
+        assert_eq!(
+            output.windows(2).filter(|bytes| *bytes == b"\x1bc").count(),
+            1
+        );
         writer.write(b"r").unwrap();
         wait_for_output(&mut reader, b"\x1b[c");
         writer.write(b"\x1b[?63;4;7cq").unwrap();
@@ -182,7 +203,17 @@ fn an_unterminated_cancelled_clipboard_reply_exits_and_restores_the_terminal() {
             b"\x1b[?1049l",
             b"restart selftest41 after the terminal finishes sending it",
         );
-        assert!(!output.windows(2).any(|bytes| bytes == b"\x1bc"));
+        let cleanup = output
+            .windows(8)
+            .position(|bytes| bytes == b"\x1b[?1049l")
+            .unwrap();
+        assert_eq!(
+            output[..cleanup]
+                .windows(2)
+                .filter(|bytes| *bytes == b"\x1bc")
+                .count(),
+            1
+        );
         assert!(
             status
                 .recv_timeout(Duration::from_secs(5))
