@@ -439,6 +439,37 @@ impl ReplyTail {
         self.pending = Some((kind, end, Instant::now() + REPLY_RECOVERY_TIMEOUT));
     }
 
+    fn begin_frame(
+        &mut self,
+        reply: &Reply,
+        kind: StringReplyKind,
+        header: Vec<u8>,
+    ) -> Option<StringReplyFrame> {
+        if !reply.expects_string(kind, &header) {
+            self.start(kind, StringEnd::default());
+            return None;
+        }
+        if kind == StringReplyKind::Clipboard {
+            self.clipboard_expected_until = None;
+        }
+        Some(StringReplyFrame::new(kind, header))
+    }
+
+    fn finish_read(
+        &mut self,
+        deadline: Instant,
+        frame: Option<StringReplyFrame>,
+    ) -> io::Result<()> {
+        self.wait_until(deadline)?;
+        if let Some(frame) = frame {
+            if frame.kind == StringReplyKind::Clipboard {
+                return Err(incomplete_clipboard_reply());
+            }
+            self.start(frame.kind, frame.end);
+        }
+        Ok(())
+    }
+
     fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -834,14 +865,7 @@ fn read_terminal_reply_from_fd(
             let header = bytes.split_off(bytes.len() - len);
             unread.extend(bytes.drain(..));
             utf8 = *stream_utf8;
-            if kind == StringReplyKind::Clipboard {
-                reply_tail.clipboard_expected_until = None;
-            }
-            if reply.expects_string(kind, &header) {
-                frame = Some(StringReplyFrame::new(kind, header));
-            } else {
-                reply_tail.start(kind, StringEnd::default());
-            }
+            frame = reply_tail.begin_frame(reply, kind, header);
             continue;
         }
         if reply.could_end_at(byte[0])
@@ -851,13 +875,7 @@ fn read_terminal_reply_from_fd(
             return Ok(bytes[range].to_vec());
         }
     }
-    reply_tail.wait_until(deadline)?;
-    if let Some(frame) = frame {
-        if frame.kind == StringReplyKind::Clipboard {
-            return Err(incomplete_clipboard_reply());
-        }
-        reply_tail.start(frame.kind, frame.end);
-    }
+    reply_tail.finish_read(deadline, frame)?;
     unread.extend(bytes);
     Ok(Vec::new())
 }
@@ -1074,6 +1092,9 @@ fn read_terminal_reply_from_events(
         if let Some(current) = &mut frame {
             bytes.clear();
             collect_reply_bytes(&mut bytes, &event);
+            if bytes.is_empty() {
+                pending.push_back(event);
+            }
             for &byte in &bytes {
                 if current.push(byte) {
                     return frame.take().unwrap().finish();
@@ -1091,14 +1112,7 @@ fn read_terminal_reply_from_events(
             }));
             let header = bytes.split_off(header_start);
             bytes.clear();
-            if kind == StringReplyKind::Clipboard {
-                reply_tail.clipboard_expected_until = None;
-            }
-            if reply.expects_string(kind, &header) {
-                frame = Some(StringReplyFrame::new(kind, header));
-            } else {
-                reply_tail.start(kind, StringEnd::default());
-            }
+            frame = reply_tail.begin_frame(reply, kind, header);
             continue;
         }
         range = reply.range(&bytes, Utf8Boundary::default());
@@ -1106,13 +1120,7 @@ fn read_terminal_reply_from_events(
             break;
         }
     }
-    reply_tail.wait_until(deadline)?;
-    if let Some(frame) = frame {
-        if frame.kind == StringReplyKind::Clipboard {
-            return Err(incomplete_clipboard_reply());
-        }
-        reply_tail.start(frame.kind, frame.end);
-    }
+    reply_tail.finish_read(deadline, frame)?;
     pending.extend(input.into_iter().filter_map(|(event_bytes, event)| {
         (event_bytes.is_empty()
             || range.as_ref().is_none_or(|reply| {
@@ -1135,6 +1143,48 @@ fn discard_reply_event(
     collect_reply_bytes(&mut bytes, event);
     let remaining = tail.discard(&bytes)?;
     Ok(!bytes.is_empty() && remaining.is_empty())
+}
+
+#[test]
+fn console_reply_preserves_events_inside_a_string_frame() {
+    for (reply, header, body) in [
+        (Reply::Osc52, "]52;", "c;dA=="),
+        (Reply::Dcs(&[b"1$r"]), "P1$r", "63;1\"p"),
+    ] {
+        let key = |code: KeyCode| Event::Key(code.into());
+        let resize = Event::Resize(100, 30);
+        let release = Event::Key(event::KeyEvent::new_with_kind(
+            KeyCode::Char('x'),
+            event::KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        let before = key(KeyCode::Char('j'));
+        let after = key(KeyCode::Char('k'));
+        let mut events = [before.clone(), key(KeyCode::Esc)]
+            .into_iter()
+            .chain(header.chars().map(|ch| key(KeyCode::Char(ch))))
+            .chain([resize.clone()])
+            .chain(body.chars().map(|ch| key(KeyCode::Char(ch))))
+            .chain([
+                key(KeyCode::Esc),
+                release.clone(),
+                key(KeyCode::Char('\\')),
+                after.clone(),
+            ]);
+        let mut pending = VecDeque::new();
+        let result = read_terminal_reply_from_events(
+            &reply,
+            Instant::now() + Duration::from_secs(1),
+            &mut pending,
+            &mut ReplyTail::default(),
+            |_| Ok(events.next()),
+        )
+        .unwrap();
+
+        assert_eq!(result, format!("\x1b{header}{body}\x1b\\").as_bytes());
+        assert_eq!(pending, [before, resize, release]);
+        assert_eq!(events.next(), Some(after));
+    }
 }
 
 #[test]

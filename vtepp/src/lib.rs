@@ -1919,55 +1919,48 @@ mod tests {
     }
 
     #[test]
-    fn c0_control_inside_csi_is_executed_and_sequence_continues() {
-        // BS (0x08) embedded in a CSI H sequence should be executed mid-
-        // parse, then the CSI H dispatch should still fire with the
-        // correct parameters.
-        let out = collect(b"\x1b[1\x08;1H");
-        // Expect: Execute(BS), then CsiDispatch for 'H' with params [1,1].
-        assert!(out.contains(&Owned::Execute(0x08)));
-        assert!(out.contains(&Owned::Csi(vec![], 'H')));
-    }
-
-    #[test]
-    fn c0_controls_inside_escape_sequence_are_executed() {
-        // A LF (0x0A) between ESC and [ should be executed, then the CSI
-        // sequence should still parse.
-        let out = collect(b"\x1b\x0a[H");
-        assert!(out.contains(&Owned::Execute(0x0A)));
-        assert!(out.contains(&Owned::Csi(vec![], 'H')));
-    }
-
-    #[test]
-    fn ht_inside_csi_params_executes_and_dispatches() {
-        // HT (0x09) embedded mid-parameter: ESC [ 3 HT ; 1 H
-        // Should execute the HT and dispatch CHA (H) with params.
-        let out = collect(b"\x1b[3\x09;1H");
-        assert!(
-            out.contains(&Owned::Execute(0x09)),
-            "HT not executed: {out:?}"
-        );
-        assert!(
-            out.contains(&Owned::Csi(vec![], 'H')),
-            "CSI H not dispatched: {out:?}"
-        );
-    }
-
-    #[test]
-    fn cr_lf_inside_csi_params_execute_and_dispatches() {
-        // CR + LF embedded in CSI params: ESC [ 2 CR LF ; 1 G
-        let out = collect(b"\x1b[2\x0d\x0a;1G");
-        assert!(
-            out.contains(&Owned::Execute(0x0D)),
-            "CR not executed: {out:?}"
-        );
-        assert!(
-            out.contains(&Owned::Execute(0x0A)),
-            "LF not executed: {out:?}"
-        );
-        assert!(
-            out.contains(&Owned::Csi(vec![], 'G')),
-            "CSI G not dispatched: {out:?}"
-        );
+    fn embedded_c0_controls_execute_in_order_before_csi_dispatch() {
+        let first_groups: &[&[u16]] = &[&[1], &[1]];
+        let cases = [
+            (
+                b"\x1b[1\x08;1H".as_slice(),
+                b"\x08".as_slice(),
+                'H',
+                first_groups,
+            ),
+            (b"\x1b\n[H", b"\n", 'H', &[]),
+            (b"\x1b[3\t;1H", b"\t", 'H', &[&[3], &[1]]),
+            (b"\x1b[2\r\n;1G", b"\r\n", 'G', &[&[2], &[1]]),
+            (
+                b"\x1b[38:2:12\x083:45:67;1m",
+                b"\x08",
+                'm',
+                &[&[38, 2, 123, 45, 67], &[1]],
+            ),
+        ];
+        for (input, controls, final_char, groups) in cases {
+            let mut parser = Parser::new();
+            let mut actions = parser.parse(input);
+            for &control in controls {
+                let next = actions.next();
+                assert!(
+                    matches!(next, Some(Action::Execute(byte)) if byte == control),
+                    "{input:?}: expected Execute({control}), got {next:?}"
+                );
+            }
+            let next = actions.next();
+            let Some(Action::CsiDispatch {
+                params,
+                intermediates,
+                action,
+            }) = next
+            else {
+                panic!("{input:?}: expected CSI dispatch, got {next:?}");
+            };
+            assert_eq!(action, final_char, "{input:?}");
+            assert_eq!(intermediates.as_slice(), b"", "{input:?}");
+            assert_eq!(params.iter().collect::<Vec<_>>(), groups, "{input:?}");
+            assert!(actions.next().is_none(), "{input:?}: extra action");
+        }
     }
 }
