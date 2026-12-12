@@ -77,10 +77,18 @@ pub(super) fn apply_private_mode(
         set_national_replacement_mode(modes, [screen, stash], enable);
     } else if mode == mode::PrivateMode::BracketedPaste {
         modes.bracketed_paste = enable;
+    } else if mode == mode::PrivateMode::AlternateScroll {
+        modes.alternate_scroll = enable;
     } else if mode == mode::PrivateMode::FocusReporting {
         modes.focus_reporting = enable;
     } else if mode == mode::PrivateMode::SynchronizedUpdate {
-        modes.synchronized_update_since = enable.then(Instant::now);
+        if enable {
+            modes
+                .synchronized_update_since
+                .get_or_insert_with(Instant::now);
+        } else {
+            modes.synchronized_update_since = None;
+        }
     } else if mode == mode::PrivateMode::Grapheme {
         modes.grapheme_mode = enable;
     } else if mode == mode::PrivateMode::ColorSchemeReporting {
@@ -213,6 +221,7 @@ pub(super) fn query_private_mode(
         mode::PrivateMode::FocusReporting => modes.focus_reporting,
         mode::PrivateMode::Utf8Mouse => modes.mouse_encoding == MouseEncoding::Utf8,
         mode::PrivateMode::SgrMouse => modes.mouse_encoding == MouseEncoding::Sgr,
+        mode::PrivateMode::AlternateScroll => modes.alternate_scroll,
         mode::PrivateMode::UrxvtMouse => modes.mouse_encoding == MouseEncoding::Urxvt,
         mode::PrivateMode::SgrPixelsMouse => modes.mouse_encoding == MouseEncoding::SgrPixels,
         mode::PrivateMode::SaveCursor => screen.saved_cursor.is_some(),

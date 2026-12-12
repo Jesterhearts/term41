@@ -73,6 +73,7 @@ pub struct TerminalModes {
     pub mouse_tracking: MouseTracking,
     /// Wire encoding used for mouse events.
     pub mouse_encoding: MouseEncoding,
+    pub alternate_scroll: bool,
     /// Mode 2004 - when enabled, pasted text is wrapped in
     /// `\x1b[200~ ... \x1b[201~` so apps can distinguish it from typed input.
     pub bracketed_paste: bool,
@@ -140,6 +141,7 @@ impl TerminalModes {
         Self {
             mouse_tracking: MouseTracking::Off,
             mouse_encoding: MouseEncoding::Default,
+            alternate_scroll: false,
             bracketed_paste: false,
             focus_reporting: false,
             synchronized_update_since: None,

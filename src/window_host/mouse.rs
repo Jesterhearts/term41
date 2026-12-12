@@ -30,7 +30,12 @@ use terminal41::selection::start_document_selection;
 use terminal41::selection::start_rendered_selection;
 use terminal41::view;
 use winit::event::MouseButton;
+use winit::keyboard::Key;
+use winit::keyboard::KeyCode;
+use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
+use winit::keyboard::NamedKey;
+use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
 use super::InputEndpoint;
@@ -85,9 +90,13 @@ use crate::popup_item_at;
 use crate::popup_rerun_command_text;
 use crate::popup_rerun_paste;
 use crate::renderer;
+use crate::renderer::KittyInput;
+use crate::renderer::KittyKeyEventType;
 use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
+use crate::renderer::kitty_encode_press;
+use crate::renderer::legacy_encode_named;
 use crate::reset_viewport_and_invalidate;
 
 pub(crate) fn handle_cursor_moved(
@@ -1315,7 +1324,8 @@ pub(crate) fn handle_mouse_wheel(
         return;
     }
     close_gutter_popup(&host.render, &mut host.input);
-    let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
+    let layout = layout_snapshot(&host.render);
+    let (cell_w, cell_h, _, _) = layout;
     let (x_lines, y_lines) = wheel_scroll_lines(
         &mut host.mouse.scroll_carry,
         (raw_x, raw_y),
@@ -1328,104 +1338,127 @@ pub(crate) fn handle_mouse_wheel(
         host.mouse.scroll_carry
     );
 
-    if forward_mouse_to_app(&host.keyboard, &mut host.input)
-        && let Some(pos) = app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
-    {
-        let mods = mouse_modifiers(&host.keyboard);
-        let Some(target) = active_input_target(&mut host.input) else {
-            return;
-        };
-        let effects = {
-            let mut terminal = target.terminal.lock();
-            let mut effects = HostInputEffects::default();
-            if y_lines < 0 {
-                for _ in 0..y_lines.unsigned_abs() {
-                    effects.extend(apply_host_input(
-                        &mut terminal,
-                        HostInput::Mouse(HostMouse {
-                            kind: MouseEventKind::Press,
-                            button: TermMouseButton::WheelUp,
-                            col: pos.col,
-                            row: pos.row,
-                            pixel_x: pos.pixel_x,
-                            pixel_y: pos.pixel_y,
-                            mods,
-                        }),
-                    ));
-                }
-            } else if y_lines > 0 {
-                for _ in 0..y_lines as u32 {
-                    effects.extend(apply_host_input(
-                        &mut terminal,
-                        HostInput::Mouse(HostMouse {
-                            kind: MouseEventKind::Press,
-                            button: TermMouseButton::WheelDown,
-                            col: pos.col,
-                            row: pos.row,
-                            pixel_x: pos.pixel_x,
-                            pixel_y: pos.pixel_y,
-                            mods,
-                        }),
-                    ));
-                }
-            }
-            if x_lines < 0 {
-                for _ in 0..x_lines.unsigned_abs() {
-                    effects.extend(apply_host_input(
-                        &mut terminal,
-                        HostInput::Mouse(HostMouse {
-                            kind: MouseEventKind::Press,
-                            button: TermMouseButton::WheelLeft,
-                            col: pos.col,
-                            row: pos.row,
-                            pixel_x: pos.pixel_x,
-                            pixel_y: pos.pixel_y,
-                            mods,
-                        }),
-                    ));
-                }
-            } else if x_lines > 0 {
-                for _ in 0..x_lines as u32 {
-                    effects.extend(apply_host_input(
-                        &mut terminal,
-                        HostInput::Mouse(HostMouse {
-                            kind: MouseEventKind::Press,
-                            button: TermMouseButton::WheelRight,
-                            col: pos.col,
-                            row: pos.row,
-                            pixel_x: pos.pixel_x,
-                            pixel_y: pos.pixel_y,
-                            mods,
-                        }),
-                    ));
-                }
-            }
-            effects
-        };
-        write_host_bytes(target, effects.host_bytes, false);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+    let mods = mouse_modifiers(&host.keyboard);
+    let Some(target) = active_input_target(&mut host.input) else {
         return;
-    }
-
-    if let Some(target) = active_input_target(&mut host.input) {
+    };
+    let bytes = {
         let mut terminal = target.terminal.lock();
-        if y_lines < 0 {
-            terminal.scroll_viewport_up(y_lines.unsigned_abs());
-        } else if y_lines > 0 {
-            terminal.scroll_viewport_down(y_lines as u32);
+        let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
+        let alternate_scroll =
+            !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
+        let pos = if !mods.shift && (tracking || alternate_scroll) {
+            app_mouse_report_position_for_target(
+                target,
+                &terminal,
+                layout,
+                host.metrics.window_size.1,
+                host.mouse.pos,
+            )
+        } else {
+            None
+        };
+        if let Some(pos) = pos {
+            if tracking {
+                let mut effects = HostInputEffects::default();
+                for (lines, negative, positive) in [
+                    (
+                        y_lines,
+                        TermMouseButton::WheelUp,
+                        TermMouseButton::WheelDown,
+                    ),
+                    (
+                        x_lines,
+                        TermMouseButton::WheelLeft,
+                        TermMouseButton::WheelRight,
+                    ),
+                ] {
+                    let button = if lines < 0 { negative } else { positive };
+                    for _ in 0..lines.unsigned_abs() {
+                        effects.extend(apply_host_input(
+                            &mut terminal,
+                            HostInput::Mouse(HostMouse {
+                                kind: MouseEventKind::Press,
+                                button,
+                                col: pos.col,
+                                row: pos.row,
+                                pixel_x: pos.pixel_x,
+                                pixel_y: pos.pixel_y,
+                                mods,
+                            }),
+                        ));
+                    }
+                }
+                effects.host_bytes
+            } else {
+                alternate_scroll_bytes(&terminal, y_lines)
+            }
+        } else {
+            if y_lines < 0 {
+                terminal.scroll_viewport_up(y_lines.unsigned_abs());
+            } else if y_lines > 0 {
+                terminal.scroll_viewport_down(y_lines as u32);
+            }
+            Vec::new()
         }
-    }
+    };
+    write_host_bytes(target, bytes, false);
     notify_interaction_changed(
         &host.input,
         &mut host.render,
         &host.startup,
         host.window.as_ref(),
     );
+}
+
+fn alternate_scroll_bytes(
+    terminal: &terminal41::Terminal,
+    lines: i32,
+) -> Vec<u8> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let (named, code) = if lines < 0 {
+        (NamedKey::ArrowUp, KeyCode::ArrowUp)
+    } else {
+        (NamedKey::ArrowDown, KeyCode::ArrowDown)
+    };
+    let key = Key::Named(named);
+    let c1_mode = terminal.modes.c1_mode;
+    let vt52_mode = terminal.modes.vt52_mode;
+    let modifiers = ModifiersState::empty();
+    let lock_keys = terminal41::KittyKeys::empty();
+    if !vt52_mode
+        && let Some((mut bytes, release)) = kitty_encode_press(
+            KittyInput {
+                key: &key,
+                key_without_modifiers: &key,
+                text: None,
+                location: KeyLocation::Standard,
+                physical: PhysicalKey::Code(code),
+                modifiers,
+                lock_keys,
+                event_type: KittyKeyEventType::Press,
+            },
+            terminal.kitty_keyboard.current(),
+            c1_mode,
+        )
+    {
+        if let Some(release) = release {
+            bytes.extend(release.release(modifiers, lock_keys, c1_mode));
+        }
+        return bytes.repeat(lines.unsigned_abs() as usize);
+    }
+    legacy_encode_named(
+        named,
+        modifiers,
+        view::app_cursor_keys(terminal.active()),
+        c1_mode,
+        vt52_mode,
+    )
+    .map_or_else(Vec::new, |bytes| {
+        bytes.repeat(lines.unsigned_abs() as usize)
+    })
 }
 
 pub(crate) fn execute_tab_menu_action(
@@ -1724,12 +1757,23 @@ pub(crate) fn app_mouse_report_position_at(
     x: f64,
     y: f64,
 ) -> Option<MouseReportPosition> {
-    let (cell_w, cell_h, gutter_w, _) = layout_snapshot(&host.render);
-    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
-    let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
+    let layout = layout_snapshot(&host.render);
+    let window_height = host.metrics.window_size.1;
     let target = active_input_target(&mut host.input)?;
     let terminal = target.terminal.lock();
-    let pitch = terminal_cell_pitch(&terminal, cell_h, host.metrics.window_size.1);
+    app_mouse_report_position_for_target(target, &terminal, layout, window_height, (x, y))
+}
+
+fn app_mouse_report_position_for_target(
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+    (cell_w, cell_h, gutter_w, _): (u32, u32, u32, usize),
+    window_height: u32,
+    (x, y): (f64, f64),
+) -> Option<MouseReportPosition> {
+    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
+    let available_h = window_height.saturating_sub(tab_bar);
+    let pitch = terminal_cell_pitch(terminal, cell_h, window_height);
     let viewport = terminal.viewport();
     if !(f64::from(gutter_w)
         ..f64::from(gutter_w.saturating_add(cell_w.saturating_mul(viewport.cols))))
@@ -1752,8 +1796,8 @@ pub(crate) fn app_mouse_report_position_at(
         0,
         pitch,
     );
-    let report_pos = app_mouse_report_position_for_terminal(&terminal, pos, cell_h)?;
-    if sticky_prompt_at_pointer(target, &terminal, pos.row).is_some() {
+    let report_pos = app_mouse_report_position_for_terminal(terminal, pos, cell_h)?;
+    if sticky_prompt_at_pointer(target, terminal, pos.row).is_some() {
         return None;
     }
     Some(report_pos)
@@ -2157,6 +2201,98 @@ mod tests {
         assert_eq!(report_position(&term, 0), Some((0, 7)));
         assert_eq!(report_position(&term, 4), Some((4, 87)));
         assert_eq!(report_position(&term, 5), None);
+    }
+
+    #[test]
+    fn alternate_scroll_arrows_follow_the_active_keyboard_protocol() {
+        let mut term = TestTerm::new_80x24();
+        assert_eq!(alternate_scroll_bytes(&term, -2), b"\x1b[A\x1b[A");
+        term.process(b"\x1b[?1h");
+        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x1bOB");
+        term.process(b"\x1b G");
+        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x8fA");
+        term.process(b"\x1b[>2u");
+        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x9b1;1:1B\x9b1;1:3B");
+        term.process(b"\x1b[?2l");
+        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x1bA");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
+        use std::time::Duration;
+
+        use crate::window_host::tests::headless_host;
+        use crate::window_host::tests::read_pty_until;
+        use crate::window_host::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1007h");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 8;
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (88, tab_bar + 48);
+        let terminal = host.input.endpoints[&tab].terminal.clone();
+        let mut processor = terminal41::TerminalProcessor::new();
+        let mut process = |bytes: &[u8]| {
+            processor.process_bytes(&mut terminal.lock(), bytes);
+        };
+
+        host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        assert_eq!(view::viewport_offset(terminal.lock().active()), 1);
+        process(b"\x1b[?1049h\x1b[?1007l");
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        process(b"\x1b[?1007;1006h");
+        handle_mouse_wheel(&mut host, 1.0, 0.0, false);
+        handle_mouse_wheel(&mut host, 0.0, 8.0, true);
+        handle_mouse_wheel(&mut host, 0.0, 8.0, true);
+        handle_mouse_wheel(&mut host, 0.0, -2.0, false);
+        host.keyboard.modifiers = ModifiersState::SHIFT;
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.keyboard.modifiers = ModifiersState::empty();
+        host.mouse.pos = (4.0, f64::from(tab_bar + 8));
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.mouse.pos = (12.0, 2.0);
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        host.modals.history_deletion_opening = true;
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.modals.history_deletion_opening = false;
+        process(b"\x1b[?1000h");
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.keyboard.modifiers = ModifiersState::SHIFT;
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        host.keyboard.modifiers = ModifiersState::empty();
+        process(b"\x1b[?1000l\x1b[?1h");
+        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        process(b"\x1b[?1049l");
+        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[A\x1b[B\x1b[B\x1b[<64;1;1M\x1bOB|"
+        );
     }
 
     #[cfg(unix)]

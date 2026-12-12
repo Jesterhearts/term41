@@ -657,7 +657,10 @@ pub(crate) fn apply_hard_reset_state(
         screen::clear_visible(s, &Viewport { rows, ..*viewport });
     }
     viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
-    *modes = TerminalModes::new();
+    *modes = TerminalModes {
+        alternate_scroll: modes.alternate_scroll,
+        ..TerminalModes::new()
+    };
     modes.conformance_level = conformance_level;
     modes.c1_mode = c1_mode;
     *kitty_keyboard = KittyKeyboardState::new();

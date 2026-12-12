@@ -28,6 +28,12 @@ that improve real terminal applications while preserving `term41`'s trust bounda
 
 ## Supported
 
+### Alternate Scroll
+
+[xterm private mode `?1007`][xterm] is off by default. When enabled, vertical wheel motion over the
+alternate screen sends Up/Down keys to apps without mouse tracking. Mouse reporting, Shift-local
+scrolling, and terminal UI controls take precedence. The primary screen still scrolls normally.
+
 ### iTerm2 Downloads
 
 `term41` receives [iTerm2 OSC 1337 downloads][iterm-files] from tools such as `it2dl`. It accepts
@@ -203,7 +209,7 @@ supporting them.
 ### Other Compatibility Gaps
 
 - [xterm input and screen controls][xterm]: `modifyOtherKeys`, highlight mouse tracking (`?1001`),
-  alternate scroll (`?1007`), and the alternate-screen inhibit switch (`?1046`).
+  and the alternate-screen inhibit switch (`?1046`).
 - [xterm sixel extensions][xterm]: private palette mode (`?1070`), cursor placement to the right of
   a sixel image (`?8452`), and graphics attribute queries and controls (`XTSMGRAPHICS`).
 

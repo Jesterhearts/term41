@@ -108,6 +108,20 @@ mod tests {
     }
 
     #[test]
+    fn alternate_scroll_reports_and_restores_independently_of_mouse_modes() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1007$p\x1b[?1007;1000;1006h\x1b[?1007$p\x1b[?1007s");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1007;2$y\x1b[?1007;1$y");
+        term.process(b"\x1b[?1007l\x1b[?1007$p\x1b[?1007r\x1b[?1049h\x1b[?1007$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1007;2$y\x1b[?1007;1$y");
+        assert_eq!(term.modes.mouse_tracking, MouseTracking::Normal);
+        assert_eq!(term.modes.mouse_encoding, MouseEncoding::Sgr);
+        term.process(b"\x1b[!p\x1b[?1007$p\x1bc\x1b[?1007$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1007;1$y\x1b[?1007;1$y");
+        assert!(!term.on_alt_screen());
+    }
+
+    #[test]
     fn decset_1016_switches_to_sgr_pixels_encoding() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1016h");
@@ -303,9 +317,21 @@ mod tests {
     }
 
     #[test]
+    fn repeated_synchronized_update_begin_preserves_the_original_start() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2026h\x1b[?2026s");
+        let start = Some(Instant::now() - Duration::from_millis(50));
+        term.modes.synchronized_update_since = start;
+        term.process(b"A\x1b[?2026hB");
+        assert_eq!(term.modes.synchronized_update_since, start);
+        term.process(b"\x1b[?2026rC");
+        assert_eq!(term.modes.synchronized_update_since, start);
+    }
+
+    #[test]
     fn synchronized_update_expires_after_timeout() {
         let start = Instant::now();
-        let deadline = start + SYNCHRONIZED_UPDATE_TIMEOUT;
+        let deadline = start + Duration::from_millis(150);
         assert!(!synchronized_update_active(None));
         assert!(!synchronized_update_active(Some(
             start - SYNCHRONIZED_UPDATE_TIMEOUT

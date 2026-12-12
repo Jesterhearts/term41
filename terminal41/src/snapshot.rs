@@ -395,6 +395,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let synchronized_update_active =
         host::synchronized_update_active(terminal.modes.synchronized_update_since);
     if !synchronized_update_active {
+        terminal.modes.synchronized_update_since = None;
         terminal.synchronized_scene = None;
     }
     TermSnapshot {
