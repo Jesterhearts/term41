@@ -217,18 +217,18 @@ pub fn scripts_dir_path() -> Option<PathBuf> {
 }
 
 /// Load configuration and notify the caller when config or scripts change.
-pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> Config {
+pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config, ConfigChange) {
     let mut current = CONFIG.lock();
     if let Some(config) = current.as_ref() {
         warn!("Init config called twice");
-        return config.clone();
+        return (config.clone(), ConfigChange::default());
     }
 
     let Some(config_path) = config_path() else {
         error!("Failed to initialize config watcher");
         let defaults = Config::default();
         *current = Some(defaults.clone());
-        return defaults;
+        return (defaults, ConfigChange::default());
     };
 
     // Queue events before reading the file so changes during startup are not
@@ -241,18 +241,7 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> Config 
     if let Some(watcher) = &mut watcher {
         paths.refresh(watcher, &config_path, None);
     }
-    let config = match load_from(&config_path) {
-        Ok(config) => config.resolve(None),
-        Err(ConfigLoadError::Read { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Config::default()
-        }
-        Err(error) => {
-            warn!("{error}; using startup defaults");
-            Config::default()
-        }
-    };
+    let (config, startup_change) = load_startup_config(&config_path);
     *current = Some(config.clone());
     drop(current);
 
@@ -281,7 +270,26 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> Config 
                 on_change(ConfigChange::default());
             });
     }
-    config
+    (config, startup_change)
+}
+
+fn load_startup_config(path: &Path) -> (Config, ConfigChange) {
+    match load_from(path) {
+        Ok(parsed) => {
+            let change = ConfigChange {
+                persistent_history_trim: parsed.configured_persistent_history_limit,
+            };
+            (parsed.resolve(None), change)
+        }
+        Err(error) => {
+            if !matches!(&error, ConfigLoadError::Read { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound)
+            {
+                warn!("{error}; using startup defaults");
+            }
+            (Config::default(), ConfigChange::default())
+        }
+    }
 }
 
 pub fn config() -> Config {
@@ -1566,6 +1574,60 @@ mod tests {
         let config = current.as_ref().unwrap();
         assert_eq!(config.reload, ConfigReload::Confirmed);
         assert_eq!(config.scrollback_lines, 5);
+    }
+
+    #[test]
+    fn startup_trims_only_for_an_explicit_valid_persistent_history_limit() {
+        let stamp = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "term41-startup-config-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let default_limit = Config::default()
+            .command_editor
+            .max_persistent_history_per_dir;
+        let check = |limit, trim| {
+            let (config, change) = load_startup_config(&path);
+            assert_eq!(config.command_editor.max_persistent_history_per_dir, limit);
+            assert_eq!(change.persistent_history_trim, trim);
+        };
+
+        check(default_limit, None);
+        std::fs::create_dir(&path).unwrap();
+        check(default_limit, None);
+        std::fs::remove_dir(&path).unwrap();
+        for (text, limit, trim) in [
+            (
+                "[command_editor]\nmax_persistent_history_per_dir = 1\n[invalid",
+                default_limit,
+                None,
+            ),
+            ("[command_editor]\nenabled = true", default_limit, None),
+            (
+                "[command_editor]\nmax_persistent_history_per_dir = -1",
+                default_limit,
+                None,
+            ),
+            (
+                "[command_editor]\nmax_persistent_history_per_dir = 400",
+                400,
+                Some(400),
+            ),
+            (
+                "[command_editor]\nmax_persistent_history_per_dir = 0",
+                1,
+                Some(1),
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            check(limit, trim);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

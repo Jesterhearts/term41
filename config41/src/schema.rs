@@ -176,6 +176,7 @@ fn bounded_integer(
 #[derive(Debug)]
 pub(crate) struct ParsedConfig {
     pub(crate) config: Config,
+    pub(crate) configured_persistent_history_limit: Option<usize>,
     invalid_history: InvalidHistoryLimits,
 }
 
@@ -241,7 +242,14 @@ pub(crate) fn parse_config(
             .as_mut()
             .and_then(|editor| editor.max_persistent_history_per_dir.take_error()),
     };
+    let has_persistent_history_limit = file
+        .command_editor
+        .as_ref()
+        .and_then(|editor| editor.max_persistent_history_per_dir.value())
+        .is_some();
     let command_editor = build_command_editor(file.command_editor);
+    let configured_persistent_history_limit =
+        has_persistent_history_limit.then_some(command_editor.max_persistent_history_per_dir);
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
     let config = Config {
@@ -286,6 +294,7 @@ pub(crate) fn parse_config(
     };
     Ok(ParsedConfig {
         config,
+        configured_persistent_history_limit,
         invalid_history,
     })
 }

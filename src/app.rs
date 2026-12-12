@@ -705,7 +705,7 @@ pub(crate) fn run(
     });
     crate::install_log_toast_forwarder(proxy.clone());
     let config_proxy = proxy.clone();
-    config41::init_config(move |change| {
+    let (_, startup_change) = config41::init_config(move |change| {
         let _ = config_proxy.send_event(AppEvent::ConfigChanged(change));
     });
 
@@ -715,6 +715,7 @@ pub(crate) fn run(
         Some(launch),
         start_time,
     );
+    host.apply_history_config(startup_change);
     #[cfg(windows)]
     if initial_cmd.is_some() {
         host.initial_cmd = initial_cmd;
@@ -775,6 +776,25 @@ impl AppHost {
             history_writer: Rc::new(RefCell::new(None)),
             exit_status: ExitCode::SUCCESS,
             window_failure_diagnostic: None,
+        }
+    }
+
+    fn apply_history_config(
+        &self,
+        change: config41::ConfigChange,
+    ) {
+        if let Some(limit) = change.persistent_history_trim
+            && let Some(path) = history_runtime::history_db_path()
+        {
+            let proxy = self.proxy.clone();
+            history_runtime::schedule_retention_trim(
+                &mut self.history_writer.borrow_mut(),
+                path,
+                limit,
+                move || {
+                    proxy.send(AppEvent::HistoryChanged);
+                },
+            );
         }
     }
 
@@ -2030,17 +2050,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
             }
             AppEvent::ConfigChanged(change) => {
-                if let Some(limit) = change.persistent_history_trim {
-                    let mut writer = self.history_writer.borrow_mut();
-                    let proxy = self.proxy.clone();
-                    if !history_runtime::shared_history_writer(&mut writer, move || {
-                        proxy.send(AppEvent::HistoryChanged);
-                    })
-                    .is_some_and(|writer| writer.enqueue_retention_trim(limit))
-                    {
-                        warn!("Could not schedule the persistent command history trim");
-                    }
-                }
+                self.apply_history_config(change);
                 for host in self.windows.values() {
                     host.render.config_reload.store(true, Ordering::Release);
                     unpark_thread_if_started(&host.render.thread_handle);

@@ -141,7 +141,7 @@ impl HistoryWriter {
         self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
     }
 
-    pub(crate) fn enqueue_retention_trim(
+    fn enqueue_retention_trim(
         &self,
         max_entries_per_cwd: usize,
     ) -> bool {
@@ -320,6 +320,32 @@ pub(crate) fn shared_history_writer(
         *writer = history_db_path().and_then(|path| spawn_history_writer(path, history_changed));
     }
     writer.as_mut()
+}
+
+pub(crate) fn schedule_retention_trim(
+    writer: &mut Option<HistoryWriter>,
+    path: PathBuf,
+    limit: usize,
+    history_changed: impl Fn() + Send + Sync + 'static,
+) {
+    if writer.is_none() {
+        match path.metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                warn!("Could not check the persistent command history database: {error}");
+                return;
+            }
+        }
+        *writer = spawn_history_writer(path, history_changed);
+    }
+    if !writer
+        .as_ref()
+        .is_some_and(|writer| writer.enqueue_retention_trim(limit))
+    {
+        warn!("Could not schedule the persistent command history trim");
+    }
 }
 
 pub(crate) fn spawn_history_writer(
@@ -714,6 +740,77 @@ mod tests {
     fn global_retention_scales_from_per_directory_limit() {
         assert_eq!(global_retention_limit(0), 20);
         assert_eq!(global_retention_limit(5), 100);
+    }
+
+    #[test]
+    fn startup_trim_does_not_create_a_database_or_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let path = data.join("history.sqlite3");
+        let mut writer = None;
+        schedule_retention_trim(&mut writer, path.clone(), 1, || {});
+        assert!(writer.is_none());
+        assert!(!data.exists());
+
+        std::fs::create_dir(&data).unwrap();
+        schedule_retention_trim(&mut writer, path, 1, || {});
+        assert!(writer.is_none());
+        assert_eq!(data.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn startup_trim_limits_inactive_directories_and_global_history_before_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let store = history41::open(&path).unwrap();
+        let inactive = dir.path().join("inactive");
+        let other = dir.path().join("other");
+        let config = CommandEditorConfig::default();
+        for (name, cwd) in [("inactive", &inactive), ("other", &other)] {
+            for index in 0..13 {
+                history41::store_command(
+                    &store,
+                    store_request(format!("{name} {index}"), cwd.clone(), &config),
+                )
+                .unwrap();
+            }
+        }
+        drop(store);
+
+        let mut writer = None;
+        let (changed, changes) = mpsc::channel();
+        schedule_retention_trim(&mut writer, path, 1, move || changed.send(()).unwrap());
+        let (send, rows) = mpsc::channel();
+        let unseen = dir.path().join("unseen");
+        assert!(writer.as_ref().unwrap().submit(move |store| {
+            let store = store.unwrap();
+            let recent = |cwd, include_global_fallback| {
+                history41::recent_commands(
+                    store,
+                    history41::HistoryQuery {
+                        cwd,
+                        limit: 30,
+                        include_global_fallback,
+                    },
+                )
+                .unwrap()
+            };
+            send.send((
+                recent(inactive, false),
+                recent(other, false),
+                recent(unseen, true),
+            ))
+            .unwrap();
+        }));
+        let (inactive, other, global) = rows.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
+        assert_eq!(inactive.len(), 1);
+        assert_eq!(inactive[0].command, "inactive 12");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].command, "other 12");
+        assert_eq!(global.len(), 20);
+        assert_eq!(global[0].command, "other 12");
+        assert_eq!(global[19].command, "inactive 6");
+        changes.try_recv().unwrap();
     }
 
     #[test]
