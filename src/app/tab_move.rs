@@ -488,21 +488,20 @@ mod tests {
     use std::time::Duration;
 
     use config41::keybindings::Action;
-    use terminal41::test_support::TestTerm;
     use winit::window::WindowId;
 
     use super::*;
     use crate::app::AppEvent;
-    use crate::app::FontSystem;
     use crate::app::WindowEventSender;
     use crate::app::WindowLifecycleEvent;
     use crate::renderer::RenderHost;
+    use crate::renderer::test_support::connect_renderer;
+    use crate::renderer::test_support::test_tab_pty;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
     use crate::window_host::input::run_local_action;
     use crate::window_host::read_pty_until;
     use crate::window_host::request_close_other_tabs;
-    use crate::window_host::test_pty;
 
     fn test_window(
         id: u64,
@@ -510,22 +509,7 @@ mod tests {
     ) -> (WindowHost, RenderHost, mpsc::Receiver<AppEvent>) {
         let (mut host, events) = headless_host();
         host.render.event_proxy.address.id = WindowId::from(id);
-        let (tx, rx) = mpsc::channel();
-        host.render.transfer_tx = tx;
-        let (tx, render_events) = mpsc::channel();
-        host.render.event_tx = tx;
-        let renderer = RenderHost::new(
-            render_events,
-            rx,
-            host.render.config_reload.clone(),
-            host.render.event_proxy.clone(),
-            FontSystem::new(None, 16.0, 1),
-            Default::default(),
-            host.render.input_state.clone(),
-            host.render.thread_handle.clone(),
-            first_tab,
-            None,
-        );
+        let renderer = connect_renderer(&mut host, first_tab);
         (host, renderer, events)
     }
 
@@ -977,17 +961,7 @@ mod tests {
         id: TabId,
         script: &str,
     ) -> (Tab, pty_pipe41::PtyReader) {
-        let (endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, script);
-        let tab = Tab {
-            id,
-            terminal: endpoint.terminal.clone(),
-            #[cfg(feature = "hardware-accelerated")]
-            snapshot_output: endpoint.snapshot_output.clone(),
-            pty,
-            window_sync_epoch: 0,
-            terminal_thread: Default::default(),
-            route: endpoint.route.clone(),
-        };
+        let (tab, endpoint, reader) = test_tab_pty(id, script);
         host.input.endpoints.insert(id, endpoint);
         (tab, reader)
     }

@@ -554,7 +554,6 @@ fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
 fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -562,7 +561,9 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecorderControl;
     use crate::output_recording::RecordingEnd;
-    use crate::renderer::RenderHost;
+    use crate::renderer::test_support::connect_renderer;
+    use crate::renderer::test_support::deliver_window_messages;
+    use crate::renderer::test_support::tab_from_pty;
 
     let timeout = Duration::from_secs(5);
     for (close_others, keeper_exits, late_arrives) in [
@@ -572,25 +573,10 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         (true, true, false),
     ] {
         let (mut host, events) = headless_host();
-        let (send, actions) = mpsc::channel();
-        host.render.event_tx = send;
-        let (send, transfers) = mpsc::channel();
-        host.render.transfer_tx = send;
         let closing = TabId(1);
         let keep = TabId(2);
         let late = TabId(3);
-        let mut renderer = RenderHost::new(
-            actions,
-            transfers,
-            Default::default(),
-            host.render.event_proxy.clone(),
-            font41::FontSystem::new(None, 16.0, 1),
-            Default::default(),
-            host.render.input_state.clone(),
-            Default::default(),
-            keep,
-            None,
-        );
+        let mut renderer = connect_renderer(&mut host, keep);
         let worker = Arc::new(terminal41::TerminalThread::new());
         let (mut endpoint, pty, mut output) = test_pty_with_wakeup(
             closing,
@@ -613,16 +599,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             })
             .unwrap();
 
-        let tab = |id, endpoint: &InputEndpoint, pty, terminal_thread| Tab {
-            id,
-            terminal: endpoint.terminal.clone(),
-            #[cfg(feature = "hardware-accelerated")]
-            snapshot_output: endpoint.snapshot_output.clone(),
-            terminal_thread,
-            pty,
-            window_sync_epoch: 0,
-            route: endpoint.route.clone(),
-        };
         let keeper_terminal = TestTerm::new_80x24().inner;
         let (keeper, keep_pty, mut keep_output) = if keeper_exits {
             test_pty(
@@ -643,8 +619,8 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             )
             .unwrap();
         renderer.accept_startup_tabs(vec![
-            tab(closing, &endpoint, pty, worker.clone()),
-            tab(keep, &keeper, keep_pty, Default::default()),
+            tab_from_pty(closing, &endpoint, pty, worker.clone()),
+            tab_from_pty(keep, &keeper, keep_pty, Default::default()),
         ]);
         host.input.endpoints.insert(closing, endpoint);
         host.input.endpoints.insert(keep, keeper);
@@ -666,11 +642,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             super::events::request_close_tab(&mut host, closing);
         }
         renderer.drain_render_events();
-        for event in events.try_iter() {
-            if let AppEvent::Window(_, message) = event {
-                host.handle_message(message).unwrap();
-            }
-        }
+        deliver_window_messages(&mut host, &events);
         super::confirm_recording_close(&mut host);
         assert!(matches!(
             host.modals.recording_popup,
@@ -692,11 +664,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             keeper.route.exited.store(true, Ordering::Release);
             keeper.route.output_drained.store(true, Ordering::Release);
             renderer.drain_child_exit_notifications();
-            for event in events.try_iter() {
-                if let AppEvent::Window(_, message) = event {
-                    host.handle_message(message).unwrap();
-                }
-            }
+            deliver_window_messages(&mut host, &events);
             assert!(!host.input.endpoints.contains_key(&keep));
         }
 
@@ -706,7 +674,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             host.render
                 .transfer_tx
                 .send(TabTransfer::Attach {
-                    tab: Arc::new(parking_lot::Mutex::new(Some(tab(
+                    tab: Arc::new(parking_lot::Mutex::new(Some(tab_from_pty(
                         late,
                         &attached,
                         late_pty,
@@ -748,11 +716,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         assert_eq!(std::fs::read(path).unwrap(), b"tail");
         super::recording::settle_close_recording(&mut host, &result);
         renderer.drain_render_events();
-        for event in events.try_iter() {
-            if let AppEvent::Window(_, message) = event {
-                host.handle_message(message).unwrap();
-            }
-        }
+        deliver_window_messages(&mut host, &events);
         assert!(!host.input.endpoints.contains_key(&closing));
         assert_eq!(
             host.render.input_state.lock().tab_order,

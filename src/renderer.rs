@@ -2639,45 +2639,90 @@ fn render_wait_uses_the_earliest_pending_animation_frame() {
 }
 
 #[cfg(all(test, unix))]
-#[test]
-fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
-    use terminal41::test_support::TestTerm;
-
+pub(crate) mod test_support {
+    use super::*;
     use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-    use crate::window_host::test_pty;
+    use crate::window_host::InputEndpoint;
+    use crate::window_host::WindowHost;
 
-    let (window, messages) = headless_host();
-    let (transfers, transfer_rx) = mpsc::channel();
-    let original = TabId(1);
-    let moved = TabId(2);
-    let mut renderer = RenderHost::new(
-        mpsc::channel().1,
-        transfer_rx,
-        Default::default(),
-        window.render.event_proxy.clone(),
-        FontSystem::new(None, 16.0, 1),
-        Config::default(),
-        window.render.input_state.clone(),
-        Default::default(),
-        original,
-        None,
-    );
-    let make_tab = |id, window_sync_epoch| {
-        let (endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-        let tab = Tab {
+    pub(crate) fn connect_renderer(
+        window: &mut WindowHost,
+        first_tab: TabId,
+    ) -> RenderHost {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (transfer_tx, transfer_rx) = mpsc::channel();
+        window.render.event_tx = event_tx;
+        window.render.transfer_tx = transfer_tx;
+        RenderHost::new(
+            event_rx,
+            transfer_rx,
+            window.render.config_reload.clone(),
+            window.render.event_proxy.clone(),
+            FontSystem::new(None, 16.0, 1),
+            Config::default(),
+            window.render.input_state.clone(),
+            window.render.thread_handle.clone(),
+            first_tab,
+            None,
+        )
+    }
+
+    /// Deliver queued window messages and consume other app events.
+    pub(crate) fn deliver_window_messages(
+        window: &mut WindowHost,
+        events: &mpsc::Receiver<AppEvent>,
+    ) {
+        for event in events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                window.handle_message(message).unwrap();
+            }
+        }
+    }
+
+    pub(crate) fn tab_from_pty(
+        id: TabId,
+        endpoint: &InputEndpoint,
+        pty: pty_pipe41::Pty,
+        terminal_thread: Arc<terminal41::TerminalThread>,
+    ) -> Tab {
+        Tab {
             id,
             terminal: endpoint.terminal.clone(),
             #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
-            window_sync_epoch,
-            terminal_thread: Default::default(),
-        };
+            window_sync_epoch: 0,
+            terminal_thread,
+        }
+    }
+
+    /// Spawn the child without a terminal worker so the test can read PTY
+    /// output.
+    pub(crate) fn test_tab_pty(
+        id: TabId,
+        script: &str,
+    ) -> (Tab, InputEndpoint, pty_pipe41::PtyReader) {
+        let terminal = terminal41::test_support::TestTerm::new_80x24().inner;
+        let (endpoint, pty, reader) = crate::window_host::test_pty(id, terminal, script);
+        let tab = tab_from_pty(id, &endpoint, pty, Default::default());
         (tab, endpoint, reader)
-    };
-    let (first, _first_endpoint, _first_reader) = make_tab(original, 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
+    use self::test_support::connect_renderer;
+    use self::test_support::test_tab_pty;
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+
+    let (mut window, messages) = headless_host();
+    let original = TabId(1);
+    let moved = TabId(2);
+    let mut renderer = connect_renderer(&mut window, original);
+    let (first, _first_endpoint, _first_reader) = test_tab_pty(original, "exec cat");
     renderer.accept_startup_tabs(vec![first]);
     renderer.handle_render_event(&RenderEvent::Resized {
         width: 480,
@@ -2686,8 +2731,11 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     let expected_grid = renderer.current_window_grid_size().unwrap();
     assert_ne!(expected_grid, (80, 24));
     let source_epoch = 100;
-    let (tab, _moved_endpoint, _moved_reader) = make_tab(moved, source_epoch);
-    transfers
+    let (mut tab, _moved_endpoint, _moved_reader) = test_tab_pty(moved, "exec cat");
+    tab.window_sync_epoch = source_epoch;
+    window
+        .render
+        .transfer_tx
         .send(TabTransfer::Attach {
             tab: Arc::new(Mutex::new(Some(tab))),
             before: None,
@@ -2732,50 +2780,25 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
 #[cfg(all(test, unix))]
 #[test]
 fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
-    use std::time::Duration;
-
-    use terminal41::test_support::TestTerm;
-
-    use crate::app::AppEvent;
+    use self::test_support::connect_renderer;
+    use self::test_support::deliver_window_messages;
+    use self::test_support::test_tab_pty;
     use crate::window_host::headless_host;
     use crate::window_host::read_pty_until;
-    use crate::window_host::test_pty;
 
     let (mut window, messages) = headless_host();
-    let (send, actions) = mpsc::channel();
-    window.render.event_tx = send;
     let first = TabId(1);
     let second = TabId(2);
-    let mut renderer = RenderHost::new(
-        actions,
-        mpsc::channel().1,
-        Default::default(),
-        window.render.event_proxy.clone(),
-        FontSystem::new(None, 16.0, 1),
-        Config::default(),
-        window.render.input_state.clone(),
-        Default::default(),
-        first,
-        None,
-    );
+    let mut renderer = connect_renderer(&mut window, first);
     let timeout = Duration::from_secs(5);
     let mut readers = Vec::new();
     for (id, script) in [
         (first, "stty raw -echo; printf ready; read line"),
         (second, "stty raw -echo; printf ready; exec cat"),
     ] {
-        let (endpoint, pty, mut reader) = test_pty(id, TestTerm::new_80x24().inner, script);
+        let (tab, endpoint, mut reader) = test_tab_pty(id, script);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-        renderer.tabs.push(Tab {
-            id,
-            terminal: endpoint.terminal.clone(),
-            #[cfg(feature = "hardware-accelerated")]
-            snapshot_output: endpoint.snapshot_output.clone(),
-            route: endpoint.route.clone(),
-            pty,
-            window_sync_epoch: 0,
-            terminal_thread: Arc::new(terminal41::TerminalThread::new()),
-        });
+        renderer.tabs.push(tab);
         readers.push(reader);
         window.input.endpoints.insert(id, endpoint);
     }
@@ -2797,11 +2820,7 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
     assert!(readers[0].output_ended());
     renderer.handle_child_exited(first);
     renderer.drain_render_events();
-    for message in messages.try_iter() {
-        if let AppEvent::Window(_, message) = message {
-            window.handle_message(message).unwrap();
-        }
-    }
+    deliver_window_messages(&mut window, &messages);
     assert_eq!(renderer.active_tab_id, second);
     assert_eq!(renderer.tabs.len(), 1);
     assert!(!window.input.endpoints.contains_key(&first));
@@ -2822,67 +2841,32 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
 #[cfg(all(test, unix))]
 #[test]
 fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
-    use std::time::Duration;
-
-    use terminal41::test_support::TestTerm;
     use winit::event::Ime;
     use winit::event::WindowEvent;
 
-    use crate::app::AppEvent;
+    use self::test_support::connect_renderer;
+    use self::test_support::deliver_window_messages;
+    use self::test_support::test_tab_pty;
     use crate::window_host::headless_host;
     use crate::window_host::read_pty_until;
-    use crate::window_host::test_pty;
 
     for selection_reaches_renderer_first in [true, false] {
         let (mut window, messages) = headless_host();
-        let (send, actions) = mpsc::channel();
-        window.render.event_tx = send;
         let [original, selected, opened] = [TabId(1), TabId(2), TabId(3)];
-        let mut renderer = RenderHost::new(
-            actions,
-            mpsc::channel().1,
-            Default::default(),
-            window.render.event_proxy.clone(),
-            FontSystem::new(None, 16.0, 1),
-            Config::default(),
-            window.render.input_state.clone(),
-            Default::default(),
-            original,
-            None,
-        );
-        let deliver_messages = |window: &mut crate::window_host::WindowHost| {
-            for message in messages.try_iter() {
-                if let AppEvent::Window(_, message) = message {
-                    window.handle_message(message).unwrap();
-                }
-            }
-        };
+        let mut renderer = connect_renderer(&mut window, original);
         let timeout = Duration::from_secs(5);
-        let make_session = |id| {
-            let (endpoint, pty, mut reader) = test_pty(
-                id,
-                TestTerm::new_80x24().inner,
-                "stty raw -echo; printf ready; exec cat",
-            );
+        let make_ready_tab = |id| {
+            let (tab, endpoint, mut reader) =
+                test_tab_pty(id, "stty raw -echo; printf ready; exec cat");
             assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-            let tab = Tab {
-                id,
-                terminal: endpoint.terminal.clone(),
-                #[cfg(feature = "hardware-accelerated")]
-                snapshot_output: endpoint.snapshot_output.clone(),
-                route: endpoint.route.clone(),
-                pty,
-                window_sync_epoch: 0,
-                terminal_thread: Arc::new(terminal41::TerminalThread::new()),
-            };
             (tab, endpoint, reader)
         };
-        let (original_tab, original_endpoint, _original_reader) = make_session(original);
-        let (selected_tab, selected_endpoint, mut selected_reader) = make_session(selected);
+        let (original_tab, original_endpoint, _original_reader) = make_ready_tab(original);
+        let (selected_tab, selected_endpoint, mut selected_reader) = make_ready_tab(selected);
         window.input.endpoints.insert(original, original_endpoint);
         window.input.endpoints.insert(selected, selected_endpoint);
         renderer.accept_startup_tabs(vec![original_tab, selected_tab]);
-        deliver_messages(&mut window);
+        deliver_window_messages(&mut window, &messages);
         assert_eq!(window.input.active_tab, Some(original));
 
         assert!(crate::window_host::input::run_local_action(
@@ -2910,10 +2894,10 @@ fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
         assert_eq!(window.input.active_tab, Some(selected));
         if selection_reaches_renderer_first {
             renderer.drain_render_events();
-            deliver_messages(&mut window);
+            deliver_window_messages(&mut window, &messages);
         }
 
-        let (tab, endpoint, mut opened_reader) = make_session(opened);
+        let (tab, endpoint, mut opened_reader) = make_ready_tab(opened);
         let (started, start) = mpsc::channel();
         finish
             .send((
@@ -2937,12 +2921,12 @@ fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
                 original
             }
         );
-        deliver_messages(&mut window);
+        deliver_window_messages(&mut window, &messages);
         assert_eq!(window.input.active_tab, Some(selected));
         start.try_recv().unwrap();
 
         renderer.drain_render_events();
-        deliver_messages(&mut window);
+        deliver_window_messages(&mut window, &messages);
         assert_eq!(renderer.active_tab_id, selected);
         assert_eq!(window.input.active_tab, Some(selected));
         assert!(window.input.pending_tab_focus.is_none());
@@ -2970,55 +2954,24 @@ fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
 #[cfg(all(test, unix))]
 #[test]
 fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
-    use terminal41::test_support::TestTerm;
-
+    use self::test_support::connect_renderer;
+    use self::test_support::test_tab_pty;
     use crate::app::AppEvent;
     use crate::window_host::headless_host;
-    use crate::window_host::test_pty;
-
-    let make_session = |id| {
-        let (endpoint, pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-        session::Session {
-            tab: Tab {
-                id,
-                terminal: endpoint.terminal.clone(),
-                #[cfg(feature = "hardware-accelerated")]
-                snapshot_output: endpoint.snapshot_output.clone(),
-                route: endpoint.route.clone(),
-                pty,
-                window_sync_epoch: 0,
-                terminal_thread: Arc::new(terminal41::TerminalThread::new()),
-            },
-            endpoint,
-            start_terminal: Box::new(|| Ok(())),
-        }
-    };
     for (outcome, late) in [
         (Some(true), false),
         (Some(true), true),
         (Some(false), false),
         (None, false),
     ] {
-        let (window, messages) = headless_host();
-        let (events, rx) = mpsc::channel();
+        let (mut window, messages) = headless_host();
         let [original, replacement] = [TabId(1), TabId(2)];
-        let mut renderer = RenderHost::new(
-            rx,
-            mpsc::channel().1,
-            Default::default(),
-            window.render.event_proxy.clone(),
-            FontSystem::new(None, 16.0, 1),
-            Config::default(),
-            window.render.input_state.clone(),
-            Default::default(),
-            original,
-            None,
-        );
-        let session = make_session(original);
-        let route = session.tab.route.clone();
+        let mut renderer = connect_renderer(&mut window, original);
+        let (tab, _endpoint, _) = test_tab_pty(original, "exec cat");
+        let route = tab.route.clone();
         route.exited.store(true, Ordering::Release);
         route.output_drained.store(true, Ordering::Release);
-        renderer.tabs.push(session.tab);
+        renderer.tabs.push(tab);
 
         renderer.handle_render_event(&RenderEvent::SpawnNewTab(Default::default(), 0));
         renderer.drain_child_exit_notifications();
@@ -3050,7 +3003,12 @@ fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
                 .send((
                     finished_at,
                     if succeeded {
-                        Ok(make_session(replacement))
+                        let (tab, endpoint, _) = test_tab_pty(replacement, "exec cat");
+                        Ok(session::Session {
+                            tab,
+                            endpoint,
+                            start_terminal: Box::new(|| Ok(())),
+                        })
                     } else {
                         Err(std::io::Error::other("test launch failure"))
                     },
@@ -3075,7 +3033,9 @@ fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
                     if (error.kind() == std::io::ErrorKind::TimedOut) == late
             ));
         } else {
-            events
+            window
+                .render
+                .event_tx
                 .send(RenderEvent::Action(Action::CloseWindow))
                 .unwrap();
             renderer.drain_render_events();
@@ -3085,7 +3045,9 @@ fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
             Ok(AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { tabs }))
                 if tabs == [original]
         ));
-        events
+        window
+            .render
+            .event_tx
             .send(RenderEvent::CloseWindowAfterRecordings(vec![original]))
             .unwrap();
         renderer.drain_render_events();
