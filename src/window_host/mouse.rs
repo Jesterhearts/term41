@@ -7,9 +7,8 @@ use config41::keybindings::Action;
 use renderer41::GutterCopyAction;
 use renderer41::GutterMenuAction;
 use renderer41::GutterPopupLayout;
-use renderer41::TAB_MENU_ITEMS;
-use renderer41::TAB_MENU_WIDTH_CELLS;
 use renderer41::TabMenuAction;
+use renderer41::TabMenuLayout;
 use renderer41::build_tab_bar_layout;
 use terminal41::HostInput;
 use terminal41::HostInputEffects;
@@ -2315,7 +2314,14 @@ fn popup_hit_at(
     (x, y): (f64, f64),
 ) -> Option<PopupHit> {
     if let Some(menu) = &state.tab_context_menu {
-        return tab_menu_item_at(state, metrics, menu, x, y);
+        let layout = TabMenuLayout::new(
+            menu.x,
+            (state.cell_width as f32, state.cell_height as f32),
+            renderer41::layout::tab_bar_height(state.cell_height) as f32,
+            metrics.window_size.0 as f32,
+        );
+        let (action, idx) = layout.item_at((x as f32, y as f32))?;
+        return Some(PopupHit::Tab(action, menu.tab_id, idx));
     }
     if state.gutter_width == 0 {
         return None;
@@ -2330,27 +2336,6 @@ fn popup_hit_at(
     );
     let (action, idx) = layout.item_at((x as f32, y as f32))?;
     Some(PopupHit::Gutter(action, idx))
-}
-
-fn tab_menu_item_at(
-    state: &InputState,
-    metrics: &WindowMetrics,
-    menu: &TabContextMenu,
-    mx: f64,
-    my: f64,
-) -> Option<PopupHit> {
-    let pw = state.cell_width as f32 * TAB_MENU_WIDTH_CELLS;
-    let ph = TAB_MENU_ITEMS.len() as f32 * state.cell_height as f32;
-    let px = menu.x.min(metrics.window_size.0 as f32 - pw).max(0.0);
-    let py = renderer41::layout::tab_bar_height(state.cell_height) as f32;
-    let fx = mx as f32;
-    let fy = my as f32;
-    if fx < px || fx >= px + pw || fy < py || fy >= py + ph {
-        return None;
-    }
-    let idx = ((fy - py) / state.cell_height as f32) as usize;
-    let action = TAB_MENU_ITEMS.get(idx)?.action;
-    Some(PopupHit::Tab(action, menu.tab_id, idx))
 }
 
 #[cfg(test)]

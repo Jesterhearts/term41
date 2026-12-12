@@ -397,16 +397,6 @@ pub(super) fn build_render_geometry(
             &mut row_geometry,
         );
         renderer.terminal_layer.cell_background_rects[row as usize] = cell_background_rect;
-        let cache_key = row_render_key(
-            renderer,
-            snap,
-            snap_row,
-            row,
-            cursor_state,
-            blink_key,
-            font_generation,
-            layout,
-        );
         append_cached_row_geometry(&mut geometry, &row_geometry);
         if row as usize >= renderer.row_geometry_cache.len() {
             renderer

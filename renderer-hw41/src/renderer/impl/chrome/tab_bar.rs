@@ -1,5 +1,4 @@
-use renderer41::TAB_MENU_ITEMS;
-use renderer41::TAB_MENU_WIDTH_CELLS;
+use renderer41::TabMenuLayout;
 use renderer41::card::CardStyle;
 use renderer41::paint::TabTooltip;
 use renderer41::paint::dragged_tab_rects;
@@ -128,28 +127,20 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
 
     // ---- Tab context menu ----
     if let Some((menu_x, hovered_idx)) = controls.tab_menu {
-        let menu_items = TAB_MENU_ITEMS;
-        let menu_w = cell_w * TAB_MENU_WIDTH_CELLS;
-        let menu_h = menu_items.len() as f32 * cell_h;
-        let mx = menu_x.min(surface_w - menu_w).max(0.0);
-        let my = bar_h;
-
+        let layout = TabMenuLayout::new(menu_x, (cell_w, cell_h), bar_h, surface_w);
         let style = CardStyle::new(palette, cell_h);
         push_card(
-            (mx, my, menu_w, menu_h),
+            layout.bounds(),
             &style,
             overlay_bg_vertices,
             overlay_bg_indices,
         );
 
-        let margin = cell_w * 0.5;
-
-        for (i, item) in menu_items.iter().enumerate() {
-            let iy = my + i as f32 * cell_h;
-
+        let text_x = layout.text_x();
+        for (i, (item, bounds)) in layout.item_rows().enumerate() {
             if hovered_idx == Some(i) {
                 push_card_item(
-                    (mx, iy, menu_w, cell_h),
+                    bounds,
                     &style,
                     style.highlight,
                     overlay_bg_vertices,
@@ -160,10 +151,10 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
             super::shape_and_render_label(
                 renderer,
                 font_system,
-                item.label,
+                item.display_label(),
                 CellAttrs::empty(),
-                mx + margin,
-                iy,
+                text_x,
+                bounds.1,
                 baseline,
                 cell_w,
                 None,

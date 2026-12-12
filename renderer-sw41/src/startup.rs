@@ -31,13 +31,12 @@ use renderer41::GutterPopup;
 use renderer41::GutterPopupLayout;
 use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
-use renderer41::TAB_MENU_ITEMS;
-use renderer41::TAB_MENU_WIDTH_CELLS;
 use renderer41::TAB_SPARK_INTERVAL;
 use renderer41::TabBarEntry;
 use renderer41::TabBarHover;
 use renderer41::TabContextMenu;
 use renderer41::TabId;
+use renderer41::TabMenuLayout;
 use renderer41::activity_animates;
 use renderer41::card::CardPaint;
 use renderer41::card::CardStyle;
@@ -1033,40 +1032,27 @@ fn paint_tab_context_menu(
     cell_h: i32,
     menu_y: i32,
 ) {
-    let menu_w = (cell_w as f32 * TAB_MENU_WIDTH_CELLS).round() as i32;
-    let menu_h = TAB_MENU_ITEMS.len() as i32 * cell_h;
-    let menu_x = (menu.x.round() as i32).min(width as i32 - menu_w).max(0);
-
-    let style = CardStyle::new(&snap.palette, cell_h as f32);
-    paint_card_spans(
-        buffer,
-        width,
-        height,
-        card_paint(
-            (menu_x as f32, menu_y as f32, menu_w as f32, menu_h as f32),
-            &style,
-        ),
+    let layout = TabMenuLayout::new(
+        menu.x,
+        (cell_w as f32, cell_h as f32),
+        menu_y as f32,
+        width as f32,
     );
+    let style = CardStyle::new(&snap.palette, cell_h as f32);
+    paint_card_spans(buffer, width, height, card_paint(layout.bounds(), &style));
 
-    let margin = cell_w as f32 * 0.5;
-    let max_chars = ((menu_w as f32 - margin * 2.0) / cell_w as f32).max(1.0) as usize;
-    for (idx, item) in TAB_MENU_ITEMS.iter().enumerate() {
-        let item_y = menu_y + idx as i32 * cell_h;
+    let text_x = layout.text_x();
+    for (idx, (item, bounds)) in layout.item_rows().enumerate() {
         if menu.hovered_item == Some(idx) {
             paint_card_spans(
                 buffer,
                 width,
                 height,
-                card_item_paint(
-                    (menu_x as f32, item_y as f32, menu_w as f32, cell_h as f32),
-                    &style,
-                    style.highlight,
-                ),
+                card_item_paint(bounds, &style, style.highlight),
             );
         }
 
-        let label: String = item.label.chars().take(max_chars).collect();
-        let row = label_row(&label, style.text, style.surface, false);
+        let row = label_row(item.display_label(), style.text, style.surface, false);
         paint_shaped_label(
             font_system,
             glyph_cache,
@@ -1075,8 +1061,8 @@ fn paint_tab_context_menu(
             width,
             height,
             &row,
-            menu_x as f32 + margin,
-            item_y as f32,
+            text_x,
+            bounds.1,
         );
     }
 }

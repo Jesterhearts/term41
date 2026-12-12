@@ -51,6 +51,76 @@ pub const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 ];
 
 pub const TAB_MENU_WIDTH_CELLS: f32 = 24.0;
+const TAB_MENU_MARGIN_CELLS: f32 = 0.5;
+
+impl TabMenuItem {
+    pub fn display_label(&self) -> &'static str {
+        let max_chars = (TAB_MENU_WIDTH_CELLS - 2.0 * TAB_MENU_MARGIN_CELLS) as usize;
+        match self.label.char_indices().nth(max_chars) {
+            Some((end, _)) => &self.label[..end],
+            None => self.label,
+        }
+    }
+}
+
+type Rect = (f32, f32, f32, f32);
+
+/// Pixel-aligned bounds shared by tab menu painting and pointer hit testing.
+pub struct TabMenuLayout {
+    bounds: Rect,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+impl TabMenuLayout {
+    /// Cell dimensions and the tab bar height are in whole window pixels.
+    pub fn new(
+        anchor_x: f32,
+        (cell_w, cell_h): (f32, f32),
+        tab_bar_h: f32,
+        window_w: f32,
+    ) -> Self {
+        let width = cell_w * TAB_MENU_WIDTH_CELLS;
+        let height = TAB_MENU_ITEMS.len() as f32 * cell_h;
+        // Card painting rounds the edges to pixels. Snap the anchor once so
+        // text placement and hit testing use the same edges as the card.
+        let x = anchor_x.min(window_w - width).max(0.0).round();
+        Self {
+            bounds: (x, tab_bar_h, width, height),
+            cell_w,
+            cell_h,
+        }
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub fn text_x(&self) -> f32 {
+        self.bounds.0 + self.cell_w * TAB_MENU_MARGIN_CELLS
+    }
+
+    pub fn item_rows(&self) -> impl Iterator<Item = (&'static TabMenuItem, Rect)> + '_ {
+        let (x, y, width, _) = self.bounds;
+        TAB_MENU_ITEMS
+            .iter()
+            .enumerate()
+            .map(move |(idx, item)| (item, (x, y + idx as f32 * self.cell_h, width, self.cell_h)))
+    }
+
+    /// Find the action and hover index within the menu's half-open row bounds.
+    pub fn item_at(
+        &self,
+        (x, y): (f32, f32),
+    ) -> Option<(TabMenuAction, usize)> {
+        self.item_rows()
+            .enumerate()
+            .find_map(|(idx, (item, (left, top, width, height)))| {
+                ((left..left + width).contains(&x) && (top..top + height).contains(&y))
+                    .then_some((item.action, idx))
+            })
+    }
+}
 
 /// The content and placement of a tab in the title bar.
 pub struct TabInfo<'a> {
@@ -74,4 +144,46 @@ pub struct TabContextMenu {
     /// Pixel position where the popup was opened.
     pub x: f32,
     pub hovered_item: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_anchor_uses_the_painted_edges_for_hits() {
+        let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, 400.0);
+        assert_eq!(layout.bounds(), (21.0, 24.0, 192.0, 64.0));
+        assert_eq!(layout.text_x(), 25.0);
+        assert!(layout.item_at((20.875, 32.0)).is_none());
+        assert!(layout.item_at((21.0, 23.875)).is_none());
+        assert!(matches!(
+            layout.item_at((21.0, 39.875)),
+            Some((TabMenuAction::NewTab, 0))
+        ));
+        assert!(matches!(
+            layout.item_at((212.875, 40.0)),
+            Some((TabMenuAction::CloseTab, 1))
+        ));
+        assert!(layout.item_at((213.0, 40.0)).is_none());
+        assert!(layout.item_at((21.0, 88.0)).is_none());
+    }
+
+    #[test]
+    fn menu_shifts_left_to_fit_when_possible() {
+        let layout = TabMenuLayout::new(200.75, (8.0, 16.0), 24.0, 300.0);
+        assert_eq!(layout.bounds(), (108.0, 24.0, 192.0, 64.0));
+
+        let narrow = TabMenuLayout::new(50.75, (8.0, 16.0), 24.0, 100.0);
+        assert_eq!(narrow.bounds(), (0.0, 24.0, 192.0, 64.0));
+    }
+
+    #[test]
+    fn label_leaves_room_for_both_margins() {
+        let item = TabMenuItem {
+            label: "123456789012345678901234",
+            action: TabMenuAction::NewTab,
+        };
+        assert_eq!(item.display_label(), "12345678901234567890123");
+    }
 }
