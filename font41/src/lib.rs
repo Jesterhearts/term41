@@ -208,18 +208,23 @@ impl FontSystem {
         font_size: f32,
         supersample: u32,
     ) -> Self {
-        let pending_fonts = Some(loader::start_background_font_load(
-            fonts_config.clone(),
-            false,
-        ));
+        let pending_fonts = loader::start_background_font_load(fonts_config.clone(), false);
+        Self::with_pending_fonts(fonts_config, font_size, supersample, pending_fonts)
+    }
 
+    fn with_pending_fonts(
+        fonts_config: Option<String>,
+        font_size: f32,
+        supersample: u32,
+        pending_fonts: loader::PendingFonts,
+    ) -> Self {
         let final_font = loader::load_font(Arc::new(FAIRFAX_HD), 0, false, false)
             .expect("Failed to load embedded font");
 
         let mut font_system = Self {
             final_font: Arc::new(final_font),
             fonts: Arc::new(loader::FontSet::default()),
-            pending_fonts,
+            pending_fonts: Some(pending_fonts),
             fonts_config,
             plan_cache: HashMap::new(),
             font_generation: 0,
@@ -334,16 +339,22 @@ impl FontSystem {
     /// including replacements with identical metrics. Callers must invalidate
     /// raster caches on true before starting the next frame.
     pub fn sync_loaded_fonts(&mut self) -> bool {
-        let Some(fonts) = self
-            .pending_fonts
-            .as_ref()
-            .and_then(|pending| pending.fonts.get())
-            .cloned()
-        else {
+        let Some(pending) = &self.pending_fonts else {
             return false;
         };
+        let fonts = if let Some(fonts) = pending.fonts.get() {
+            let fonts = fonts.clone();
+            self.pending_fonts = None;
+            fonts
+        } else if let Some(fonts) = pending.cached_fonts.get() {
+            fonts.clone()
+        } else {
+            return false;
+        };
+        if Arc::ptr_eq(&self.fonts, &fonts) {
+            return false;
+        }
         self.fonts = fonts;
-        self.pending_fonts = None;
         self.plan_cache.clear();
         self.font_generation = self.font_generation.wrapping_add(1);
         self.recompute_metrics();

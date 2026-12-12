@@ -360,7 +360,7 @@ fn remap_fixture(
     }
 }
 
-fn fixture_face(
+pub(crate) fn fixture_face(
     name: &str,
     cp: u16,
     wide: bool,
