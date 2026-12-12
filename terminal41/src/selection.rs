@@ -133,6 +133,28 @@ mod integration_tests {
     }
 
     #[test]
+    fn deleting_a_wrapped_continuation_keeps_unrelated_lines_separate() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"ABCDE\r\nXYZ\x1b[2;1H\x1b[M");
+        term.clipboard = Clipboard::in_memory();
+
+        for width in [4, 8] {
+            term.resize(width, 4);
+            let screen = &term.inner.active;
+            let viewport = &term.inner.viewport;
+            let start = start_selection(screen, viewport, 0, 0, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, screen, viewport, 2, 1);
+            term.set_selection(selection);
+            term.copy_selection(ClipboardKind::Clipboard);
+            assert_eq!(
+                term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                Some("ABCD\nXYZ"),
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
     fn copying_a_wrapped_wide_glyph_skips_padding_but_keeps_printed_spaces() {
         for prefix in ["abc", "ab ", "abc "] {
             let text = format!("{prefix}\u{754c}x");
