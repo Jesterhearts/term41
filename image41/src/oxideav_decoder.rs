@@ -497,7 +497,8 @@ mod tests {
     }
 
     /// Two 2x1 frames with different colors and delays.
-    const TWO_FRAME_GIF_B64: &str = "R0lGODlhAgABAIEAAP8AAAAAAAAAAAAAACH/\
+    const TWO_FRAME_GIF_B64: &str =
+        "R0lGODlhAgABAIEAAP8AAAAAAAAAAAAAACH/\
          C05FVFNDQVBFMi4wAwEAAAAh+QQAAwAAACwAAAAAAgABAAAIBQABAAgIACH5BAEHAAEALAAAAAACAAEAgQAA/\
          wAAAAAAAAAAAAgFAAEACAgAOw==";
 
