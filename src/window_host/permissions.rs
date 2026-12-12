@@ -24,6 +24,39 @@ pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
     })
 }
 
+pub(super) fn permission_input_focused(host: &WindowHost) -> bool {
+    !host.input.window_hidden
+        && host
+            .window
+            .as_ref()
+            .map_or(host.input.window_focused, |window| window.has_focus())
+}
+
+pub(super) fn navigate_permission_modal(
+    host: &mut WindowHost,
+    forward: bool,
+) {
+    let changed = {
+        let mut state = host.render.input_state.lock();
+        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
+        state
+            .permission_modal
+            .as_mut()
+            .is_some_and(|modal| modal.navigate(geometry, forward, Instant::now()))
+    };
+    if changed {
+        if let Some(modal) = &mut host.modals.permission_modal {
+            modal.pressed = None;
+        }
+        notify_interaction_changed(
+            &host.input,
+            &mut host.render,
+            &host.startup,
+            host.window.as_ref(),
+        );
+    }
+}
+
 pub(crate) fn update_permission_modal_view(
     host: &mut WindowHost,
     modal: Option<PermissionModal>,

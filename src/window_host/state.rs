@@ -339,7 +339,10 @@ impl PermissionRequest {
 pub(crate) struct PermissionModalState {
     pub(crate) tab_id: TabId,
     pub(crate) request: PermissionRequest,
-    pub(crate) pressed: Option<renderer::PermissionChoice>,
+    pub(crate) pressed: Option<(
+        renderer::PermissionChoice,
+        renderer41::card::ConsentGeometry,
+    )>,
 }
 
 pub(crate) enum RecordingPopupState {

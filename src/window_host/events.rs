@@ -655,6 +655,9 @@ impl WindowHost {
         update_hovered_tab_bar_button(&self.render, None);
         if self.metrics.window_size != size.into() {
             self.startup.present_failures = 0;
+            if let Some(modal) = &mut self.modals.permission_modal {
+                modal.pressed = None;
+            }
             let mut state = self.render.input_state.lock();
             if let Some(modal) = state.permission_modal.as_mut() {
                 modal.invalidate_presentation();
@@ -780,6 +783,9 @@ impl WindowHost {
             WindowEvent::Focused(f) => {
                 sync_window_visibility(self);
                 if !f {
+                    if let Some(modal) = &mut self.modals.permission_modal {
+                        modal.pressed = None;
+                    }
                     if let Some(input) = &mut self.input.new_tab_input {
                         let before = input.events.len();
                         input.events.retain(|event| {

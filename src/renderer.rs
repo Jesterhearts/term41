@@ -34,7 +34,6 @@ pub(crate) use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabInfo;
 pub(crate) use renderer41::compute_gutter_width;
 pub(crate) use renderer41::gutter_popup_origin;
-pub(crate) use renderer41::permission_modal_button_at;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
@@ -1835,6 +1834,13 @@ impl RenderHost {
             || input_state.cell_height != self.font_system.cell_height
         {
             input_state.hovered_tab_bar_button = None;
+        }
+        if (input_state.cell_width != self.font_system.cell_width
+            || input_state.cell_height != self.font_system.cell_height
+            || (self.startup_complete && (input_state.tab_count == 0) != self.tabs.is_empty()))
+            && let Some(modal) = input_state.permission_modal.as_mut()
+        {
+            modal.invalidate_presentation();
         }
         if self.startup_complete {
             input_state.tab_count = self.tabs.len();

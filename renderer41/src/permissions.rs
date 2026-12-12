@@ -11,15 +11,33 @@ use crate::text::chrome_grapheme_width;
 pub enum PermissionChoice {
     Allow,
     Deny,
+    Previous,
+    Next,
 }
+
+type Rect = (f32, f32, f32, f32);
+
+const APPROVAL_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone)]
 pub struct PermissionModal {
-    pub feature: String,
+    feature: String,
     pub hovered: Option<PermissionChoice>,
-    // Each prompt owns its acknowledgement, including clones held by an
-    // in-flight renderer. A late frame cannot arm a replacement prompt.
+    page: Option<(ConsentGeometry, usize)>,
     presented: ConsentPresentation,
+}
+
+pub struct PermissionLayout {
+    pub panel: Rect,
+    pub lines: Vec<String>,
+    pub page: Option<(usize, usize)>,
+    pub buttons: Vec<PermissionButton>,
+}
+
+pub struct PermissionButton {
+    pub choice: PermissionChoice,
+    pub rect: Rect,
+    pub label: &'static str,
 }
 
 impl PermissionModal {
@@ -27,7 +45,118 @@ impl PermissionModal {
         Self {
             feature,
             hovered: None,
+            page: None,
             presented: ConsentPresentation::default(),
+        }
+    }
+
+    pub fn feature(&self) -> &str {
+        &self.feature
+    }
+
+    pub fn layout(
+        &self,
+        geometry: ConsentGeometry,
+    ) -> PermissionLayout {
+        let (cw, ch) = geometry.cell;
+        let (sw, sh) = geometry.surface;
+        let available_h = sh - geometry.tab_bar_h;
+        let columns = ((sw / cw) as usize).saturating_sub(4).min(80);
+        let rows = ((available_h / ch) as usize).saturating_sub(4);
+        if cw <= 0.0 || ch <= 0.0 || columns < 19 || rows == 0 {
+            let panel = (0.0, geometry.tab_bar_h, sw, available_h.max(0.0));
+            let height = if ch > 0.0 {
+                (available_h / ch) as usize
+            } else {
+                0
+            };
+            let can_deny = cw > 0.0 && sw >= 6.0 * cw && height >= 2;
+            let text_rows = height.saturating_sub(if can_deny { 3 } else { 1 });
+            let lines = if cw > 0.0 && columns > 0 && text_rows > 0 {
+                permission_lines("Resize to see details", columns)
+                    .into_iter()
+                    .take(text_rows)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let buttons = can_deny.then(|| PermissionButton {
+                choice: PermissionChoice::Deny,
+                rect: ((sw - 6.0 * cw) * 0.5, sh - 1.5 * ch, 6.0 * cw, ch),
+                label: "[n]o",
+            });
+            return PermissionLayout {
+                panel,
+                lines,
+                page: None,
+                buttons: buttons.into_iter().collect(),
+            };
+        }
+
+        let lines = permission_lines(&self.feature, columns);
+        let pages = lines.len().div_ceil(rows).max(1);
+        let page = self
+            .page
+            .filter(|(g, _)| *g == geometry)
+            .map_or(0, |(_, p)| p);
+        let count = lines.len().min(rows);
+        let max_cells = lines
+            .iter()
+            .map(|line| {
+                line.graphemes(true)
+                    .map(chrome_grapheme_width)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or_default()
+            .max(19);
+        let panel_w = (max_cells + 4) as f32 * cw;
+        let panel_h = (count + 4) as f32 * ch;
+        let x = (sw - panel_w) * 0.5;
+        let y = geometry.tab_bar_h + (available_h - panel_h) * 0.5;
+        let control_y = y + panel_h - 2.0 * ch;
+        let mut buttons = Vec::with_capacity(4);
+        let mut button = |choice, label, x, y, w: f32| {
+            buttons.push(PermissionButton {
+                choice,
+                label,
+                rect: (x, y, w * cw, ch),
+            });
+        };
+        let left = x + (panel_w - 15.0 * cw) * 0.5;
+        if page + 1 == pages {
+            button(PermissionChoice::Allow, "[y]es", left, control_y, 7.0);
+        }
+        button(
+            PermissionChoice::Deny,
+            "[n]o",
+            left + 9.0 * cw,
+            control_y,
+            6.0,
+        );
+        if page > 0 {
+            button(
+                PermissionChoice::Previous,
+                "Prev",
+                x + cw,
+                control_y - ch,
+                6.0,
+            );
+        }
+        if page + 1 < pages {
+            button(
+                PermissionChoice::Next,
+                "Next",
+                x + panel_w - 7.0 * cw,
+                control_y - ch,
+                6.0,
+            );
+        }
+        PermissionLayout {
+            panel: (x, y, panel_w, panel_h),
+            lines: lines.into_iter().skip(page * rows).take(rows).collect(),
+            page: Some((page, pages)),
+            buttons,
         }
     }
 
@@ -36,17 +165,8 @@ impl PermissionModal {
         geometry: ConsentGeometry,
         now: Instant,
     ) {
-        let (cell_w, cell_h) = geometry.cell;
-        let (surface_w, surface_h) = geometry.surface;
-        let fits = permission_details_fit(
-            &self.feature,
-            cell_w,
-            cell_h,
-            surface_w,
-            surface_h,
-            geometry.tab_bar_h,
-        );
-        self.presented.acknowledge(geometry, fits, now);
+        self.presented
+            .acknowledge(geometry, self.layout(geometry).page.is_some(), now);
     }
 
     pub fn approval_ready(
@@ -56,145 +176,63 @@ impl PermissionModal {
     ) -> bool {
         self.presented
             .visible_for(geometry, now)
-            .is_some_and(|shown| shown >= Duration::from_millis(300))
+            .is_some_and(|shown| shown >= APPROVAL_DELAY)
+            && self
+                .layout(geometry)
+                .page
+                .is_some_and(|(page, pages)| page + 1 == pages)
+    }
+
+    pub fn button_at(
+        &self,
+        geometry: ConsentGeometry,
+        (x, y): (f32, f32),
+        now: Instant,
+    ) -> Option<PermissionChoice> {
+        let shown = self.presented.visible_for(geometry, now);
+        self.layout(geometry)
+            .buttons
+            .into_iter()
+            .find_map(|button| {
+                let enabled = match button.choice {
+                    PermissionChoice::Allow => shown.is_some_and(|t| t >= APPROVAL_DELAY),
+                    PermissionChoice::Next => shown.is_some(),
+                    _ => true,
+                };
+                (enabled && point_in_rect(x, y, button.rect)).then_some(button.choice)
+            })
+    }
+
+    pub fn navigate(
+        &mut self,
+        geometry: ConsentGeometry,
+        forward: bool,
+        now: Instant,
+    ) -> bool {
+        let Some((page, pages)) = self.layout(geometry).page else {
+            return false;
+        };
+        let next = if forward {
+            if page + 1 >= pages || self.presented.visible_for(geometry, now).is_none() {
+                return false;
+            }
+            page + 1
+        } else if page > 0 {
+            page - 1
+        } else {
+            return false;
+        };
+        self.page = Some((geometry, next));
+        self.hovered = None;
+        self.presented = ConsentPresentation::default();
+        true
     }
 
     pub fn invalidate_presentation(&mut self) {
+        self.page = None;
+        self.hovered = None;
         self.presented = ConsentPresentation::default();
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PermissionButtonLayout {
-    pub yes: (f32, f32, f32, f32),
-    pub no: (f32, f32, f32, f32),
-}
-
-pub fn permission_modal_button_at(
-    feature: &str,
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    surface_w: f32,
-    surface_h: f32,
-    tab_bar_h: f32,
-) -> Option<PermissionChoice> {
-    let layout = permission_button_layout(feature, cell_w, cell_h, surface_w, surface_h, tab_bar_h);
-    if point_in_rect(x, y, layout.yes)
-        && permission_details_fit(feature, cell_w, cell_h, surface_w, surface_h, tab_bar_h)
-    {
-        return Some(PermissionChoice::Allow);
-    }
-    if point_in_rect(x, y, layout.no) {
-        return Some(PermissionChoice::Deny);
-    }
-    None
-}
-
-pub fn permission_button_layout(
-    feature: &str,
-    cell_w: f32,
-    cell_h: f32,
-    surface_w: f32,
-    surface_h: f32,
-    tab_bar_h: f32,
-) -> PermissionButtonLayout {
-    let panel = permission_panel_rect(feature, cell_w, cell_h, surface_w, surface_h, tab_bar_h);
-    let button_y = panel.1 + panel.3 - 2.0 * cell_h;
-    let yes_w = 7.0 * cell_w;
-    let no_w = 6.0 * cell_w;
-    let gap = 2.0 * cell_w;
-    let buttons_w = yes_w + gap + no_w;
-    let yes_x = panel.0 + (panel.2 - buttons_w) * 0.5;
-    let no_x = yes_x + yes_w + gap;
-    PermissionButtonLayout {
-        yes: (yes_x, button_y, yes_w, cell_h),
-        no: (no_x, button_y, no_w, cell_h),
-    }
-}
-
-pub fn permission_panel_rect(
-    feature: &str,
-    cell_w: f32,
-    cell_h: f32,
-    surface_w: f32,
-    surface_h: f32,
-    tab_bar_h: f32,
-) -> (f32, f32, f32, f32) {
-    let width = permission_text_width(cell_w, surface_w);
-    let lines = permission_lines(feature, width);
-    let visible_lines = lines
-        .len()
-        .min(permission_text_height(cell_h, surface_h, tab_bar_h));
-    let max_cells = lines
-        .iter()
-        .map(|line| {
-            line.graphemes(true)
-                .map(chrome_grapheme_width)
-                .sum::<usize>()
-        })
-        .max()
-        .unwrap_or_default()
-        .max(19);
-    let panel_w = ((max_cells as f32 + 4.0) * cell_w).min(surface_w);
-    let panel_h = (visible_lines as f32 + 4.0) * cell_h;
-    let panel_x = ((surface_w - panel_w) * 0.5).max(0.0);
-    let panel_y = ((surface_h - panel_h + tab_bar_h) * 0.5).max(tab_bar_h);
-    (panel_x, panel_y, panel_w, panel_h)
-}
-
-pub fn permission_details_fit(
-    feature: &str,
-    cell_w: f32,
-    cell_h: f32,
-    surface_w: f32,
-    surface_h: f32,
-    tab_bar_h: f32,
-) -> bool {
-    cell_w > 0.0
-        && cell_h > 0.0
-        && surface_w >= 23.0 * cell_w
-        && permission_lines(feature, permission_text_width(cell_w, surface_w)).len()
-            <= permission_text_height(cell_h, surface_h, tab_bar_h)
-}
-
-pub(crate) fn visible_permission_lines(
-    feature: &str,
-    cell_w: f32,
-    cell_h: f32,
-    surface_w: f32,
-    surface_h: f32,
-    tab_bar_h: f32,
-) -> Vec<String> {
-    let width = permission_text_width(cell_w, surface_w);
-    let rows = permission_text_height(cell_h, surface_h, tab_bar_h);
-    let mut lines = permission_lines(feature, width);
-    if rows == 0 {
-        return Vec::new();
-    }
-    if lines.len() > rows {
-        lines.truncate(rows.saturating_sub(1));
-        lines.push("Resize to see details".chars().take(width).collect());
-    }
-    lines
-}
-
-fn permission_text_width(
-    cell_w: f32,
-    surface_w: f32,
-) -> usize {
-    ((surface_w / cell_w) as usize)
-        .saturating_sub(4)
-        .clamp(1, 80)
-}
-
-fn permission_text_height(
-    cell_h: f32,
-    surface_h: f32,
-    tab_bar_h: f32,
-) -> usize {
-    (((surface_h - tab_bar_h) / cell_h) as usize).saturating_sub(4)
 }
 
 pub(crate) fn permission_lines(
@@ -268,39 +306,94 @@ mod tests {
     }
 
     #[test]
-    fn permission_buttons_are_centered_in_panel() {
-        let panel = permission_panel_rect("the clipboard", 10.0, 20.0, 800.0, 600.0, 20.0);
-        let buttons = permission_button_layout("the clipboard", 10.0, 20.0, 800.0, 600.0, 20.0);
-        let left_gap = buttons.yes.0 - panel.0;
-        let right_gap = panel.0 + panel.2 - (buttons.no.0 + buttons.no.2);
-        assert!((left_gap - right_gap).abs() < 0.01);
+    fn long_details_require_presenting_each_page_before_allowing() {
+        let url = format!("https://example.test/{}?tail=final", "界a".repeat(600));
+        let feature = format!("Tab 1: Open link in browser\n{url}");
+        let mut modal = PermissionModal::new(feature.clone());
+        let geometry = ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (640.0, 280.0),
+            tab_bar_h: 24.0,
+        };
+        let mut now = Instant::now();
+        let first = modal.clone();
+        let (_, pages) = modal.layout(geometry).page.unwrap();
+        assert!(pages > 1);
+        let mut details = Vec::new();
+        for page in 0..pages {
+            let view = modal.layout(geometry);
+            assert_eq!(view.page, Some((page, pages)));
+            assert!(
+                view.lines
+                    .iter()
+                    .all(|line| crate::text::chrome_cells(line, 76)
+                        == crate::text::chrome_cells(line, usize::MAX))
+            );
+            assert_eq!(
+                view.buttons
+                    .iter()
+                    .any(|b| b.choice == PermissionChoice::Allow),
+                page + 1 == pages
+            );
+            details.extend(view.lines);
+            assert!(!modal.approval_ready(geometry, now));
+            assert!(!modal.navigate(geometry, true, now));
+            if page > 0 {
+                first.acknowledge_if_readable(geometry, now);
+                assert!(!modal.navigate(geometry, true, now));
+            }
+            modal.clone().acknowledge_if_readable(geometry, now);
+            if page + 1 < pages {
+                assert!(modal.navigate(geometry, true, now));
+                now += Duration::from_secs(1);
+            }
+        }
+        assert_eq!(details, permission_lines(&feature, 76));
+        assert_eq!(details[1..].concat(), url);
+        let button = modal
+            .layout(geometry)
+            .buttons
+            .into_iter()
+            .find(|b| b.choice == PermissionChoice::Allow)
+            .unwrap();
+        let point = (button.rect.0 + 1.0, button.rect.1 + 1.0);
+        assert_eq!(
+            modal.button_at(geometry, point, now + Duration::from_millis(299)),
+            None
+        );
+        now += Duration::from_millis(300);
+        assert!(modal.approval_ready(geometry, now));
+        assert_eq!(
+            modal.button_at(geometry, point, now),
+            Some(PermissionChoice::Allow)
+        );
+        assert!(modal.navigate(geometry, false, now));
+        assert!(!modal.approval_ready(geometry, now));
+        assert!(!modal.navigate(geometry, true, now));
     }
 
     #[test]
-    fn permission_button_hit_testing_distinguishes_yes_and_no() {
-        let buttons = permission_button_layout("the clipboard", 10.0, 20.0, 800.0, 600.0, 20.0);
-        let yes = permission_modal_button_at(
-            "the clipboard",
-            buttons.yes.0 + 1.0,
-            buttons.yes.1 + 1.0,
-            10.0,
-            20.0,
-            800.0,
-            600.0,
-            20.0,
-        );
-        let no = permission_modal_button_at(
-            "the clipboard",
-            buttons.no.0 + 1.0,
-            buttons.no.1 + 1.0,
-            10.0,
-            20.0,
-            800.0,
-            600.0,
-            20.0,
-        );
-        assert_eq!(yes, Some(PermissionChoice::Allow));
-        assert_eq!(no, Some(PermissionChoice::Deny));
+    fn resize_restarts_review_and_rejects_in_flight_acknowledgements() {
+        let mut modal = PermissionModal::new("a".repeat(300));
+        let narrow = ConsentGeometry {
+            cell: (10.0, 20.0),
+            surface: (230.0, 160.0),
+            tab_bar_h: 30.0,
+        };
+        let wide = ConsentGeometry {
+            surface: (800.0, 160.0),
+            ..narrow
+        };
+        let now = Instant::now();
+        modal.acknowledge_if_readable(narrow, now);
+        assert!(modal.navigate(narrow, true, now));
+        assert_eq!(modal.layout(narrow).page.unwrap().0, 1);
+        assert_eq!(modal.layout(wide).page.unwrap().0, 0);
+        let stale = modal.clone();
+        modal.invalidate_presentation();
+        stale.acknowledge_if_readable(narrow, now);
+        assert_eq!(modal.layout(narrow).page.unwrap().0, 0);
+        assert!(!modal.navigate(narrow, true, now));
     }
 
     #[test]
@@ -309,36 +402,5 @@ mod tests {
             permission_lines("Read\n/path/to/file", 8),
             ["Read", "/path/to", "/file"]
         );
-        assert!(!permission_details_fit(
-            "Read\n/path/to/file",
-            10.0,
-            20.0,
-            270.0,
-            120.0,
-            20.0
-        ));
-    }
-
-    #[test]
-    fn approval_requires_room_for_every_display_cell() {
-        let path = format!("/{}", "\u{754c}".repeat(18));
-        let feature = format!("Replace\n{path}");
-        let (cw, ch, sw, tab) = (10.0, 20.0, 230.0, 20.0);
-        let short = tab + 6.0 * ch;
-        let tall = short + ch;
-        assert!(!permission_details_fit(&feature, cw, ch, sw, short, tab));
-        assert!(permission_details_fit(&feature, cw, ch, sw, tall, tab));
-        for (height, expected) in [(short, None), (tall, Some(PermissionChoice::Allow))] {
-            let buttons = permission_button_layout(&feature, cw, ch, sw, height, tab);
-            let (x, y, _, _) = buttons.yes;
-            assert_eq!(
-                permission_modal_button_at(&feature, x, y, cw, ch, sw, height, tab),
-                expected
-            );
-        }
-        let lines = visible_permission_lines(&feature, cw, ch, sw, tall, tab);
-        assert_eq!(lines[1..].concat(), path);
-        assert!(lines.iter().all(|line| crate::text::chrome_cells(line, 19)
-            == crate::text::chrome_cells(line, usize::MAX)));
     }
 }

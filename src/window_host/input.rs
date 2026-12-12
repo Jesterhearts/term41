@@ -172,15 +172,24 @@ pub(crate) fn handle_permission_modal_key(
     host: &mut WindowHost,
     key: &Key,
 ) {
-    if host.modals.permission_modal.is_none()
-        || !host
-            .window
-            .as_deref()
-            .is_some_and(winit::window::Window::has_focus)
+    if host.modals.permission_modal.is_none() || !super::permissions::permission_input_focused(host)
     {
         return;
     }
     let modifiers = host.keyboard.modifiers | host.keyboard.physical_modifiers.modifiers();
+    if modifiers.is_empty() {
+        match key {
+            Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => {
+                super::permissions::navigate_permission_modal(host, true);
+                return;
+            }
+            Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => {
+                super::permissions::navigate_permission_modal(host, false);
+                return;
+            }
+            _ => {}
+        }
+    }
     let Some(decision) = permission_key_decision(key, modifiers) else {
         return;
     };
@@ -1689,7 +1698,18 @@ fn handle_key_press(
             Some(super::LocalKeyOwner::Terminal(tab))
         });
     let modifiers = host.keyboard.modifiers;
-    let text_modifiers = native_text_modifiers(&key, &key_without_modifiers, modifiers);
+    let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
+    let native_text = native_option_text(
+        &key,
+        &key_without_modifiers,
+        text_with_all_modifiers.as_deref(),
+        kitty_modifiers,
+    );
+    let text_modifiers = if native_text.is_some() {
+        modifiers - ModifiersState::ALT
+    } else {
+        modifiers
+    };
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
     let bindings = keybindings(&host.render);
@@ -2670,6 +2690,120 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[test]
+    fn long_link_permission_routes_paging_and_requires_a_fresh_explicit_choice() {
+        use renderer41::PermissionChoice;
+        use winit::event::WindowEvent;
+
+        let (mut host, _) = super::super::tests::headless_host();
+        let tab = TabId(1);
+        host.input.active_tab = Some(tab);
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        host.metrics.window_size = (640, 360);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        let url = format!("https://example.test/{}?tail=END", "a".repeat(4030));
+        super::super::request_permission(&mut host, tab, PermissionRequest::OpenLink(url));
+        let view = |host: &WindowHost| {
+            let state = host.render.input_state.lock();
+            let geometry =
+                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+            (state.permission_modal.clone().unwrap(), geometry)
+        };
+        let page = |host: &WindowHost| {
+            let (modal, geometry) = view(host);
+            modal.layout(geometry).page.unwrap()
+        };
+        let key = |host: &mut WindowHost, key: Key, code, repeat| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                repeat,
+                key,
+                None,
+            );
+        };
+        let release =
+            |host: &mut WindowHost, code| handle_key_release(host, PhysicalKey::Code(code));
+        let next = |host: &mut WindowHost, repeat| {
+            key(
+                host,
+                Key::Named(NamedKey::PageDown),
+                KeyCode::PageDown,
+                repeat,
+            )
+        };
+        let allow = |host: &mut WindowHost, repeat| {
+            key(host, Key::Character("y".into()), KeyCode::KeyY, repeat)
+        };
+        let acknowledge = |host: &WindowHost, age| {
+            let (modal, geometry) = view(host);
+            modal.acknowledge_if_readable(geometry, Instant::now() - age);
+        };
+        let mouse = |host: &mut WindowHost, choice, pressed| {
+            let (modal, geometry) = view(host);
+            let button = modal
+                .layout(geometry)
+                .buttons
+                .into_iter()
+                .find(|b| b.choice == choice)
+                .unwrap();
+            let (x, y, w, h) = button.rect;
+            super::super::handle_cursor_moved(
+                host,
+                f64::from(x + w * 0.5),
+                f64::from(y + h * 0.5),
+                false,
+            );
+            super::super::handle_mouse_input(host, pressed, winit::event::MouseButton::Left, false);
+        };
+        let (_, total) = page(&host);
+        assert!(total >= 3);
+        allow(&mut host, false);
+        release(&mut host, KeyCode::KeyY);
+        assert_eq!(page(&host).0, 0);
+        next(&mut host, false);
+        assert_eq!(page(&host).0, 0);
+        acknowledge(&host, Duration::ZERO);
+        next(&mut host, true);
+        assert_eq!(page(&host).0, 0);
+        release(&mut host, KeyCode::PageDown);
+        next(&mut host, false);
+        release(&mut host, KeyCode::PageDown);
+        assert_eq!(page(&host).0, 1);
+        for expected in 2..total {
+            acknowledge(&host, Duration::ZERO);
+            mouse(&mut host, PermissionChoice::Next, false);
+            assert_eq!(page(&host).0, expected - 1);
+            mouse(&mut host, PermissionChoice::Next, true);
+            mouse(&mut host, PermissionChoice::Next, false);
+            assert_eq!(page(&host).0, expected);
+        }
+        let (modal, geometry) = view(&host);
+        assert!(modal.layout(geometry).lines.concat().ends_with("?tail=END"));
+        allow(&mut host, false);
+        mouse(&mut host, PermissionChoice::Allow, true);
+        acknowledge(&host, Duration::from_secs(1));
+        mouse(&mut host, PermissionChoice::Allow, false);
+        allow(&mut host, true);
+        handle_ime_commit(&mut host, "y");
+        assert!(host.modals.permission_modal.is_some());
+        mouse(&mut host, PermissionChoice::Allow, true);
+        host.handle_window_event(WindowEvent::Focused(false), false);
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        mouse(&mut host, PermissionChoice::Allow, false);
+        assert!(host.modals.permission_modal.is_some());
+        release(&mut host, KeyCode::KeyY);
+        allow(&mut host, false);
+        assert!(host.modals.permission_modal.is_none());
+    }
 
     #[cfg(unix)]
     fn exhaust_write_capacity(

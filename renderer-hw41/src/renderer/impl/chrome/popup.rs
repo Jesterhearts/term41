@@ -213,6 +213,74 @@ fn gpu_toast_shapes_the_truncated_wide_path() {
     atlas.end_frame();
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn gpu_shapes_the_last_page_of_long_permission_details() {
+    let (device, queue) = crate::graphics_device();
+    let mut atlas = GlyphAtlas::new(&device);
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    atlas.begin_frame(fonts.font_generation(), &Default::default());
+    let surface = (640.0, 320.0);
+    let layout = FrameLayout::new(&fonts, 0, true, surface.1 as u32);
+    let geometry = renderer41::card::ConsentGeometry {
+        cell: (layout.cell_w, layout.cell_h),
+        surface,
+        tab_bar_h: layout.tab_bar_h,
+    };
+    let mut modal = renderer41::PermissionModal::new(format!(
+        "Open link in browser\nhttps://example.test/{}REVIEW",
+        "x".repeat(4000)
+    ));
+    let first = renderer41::overlay::permission_modal(&modal, &layout, surface);
+    assert!(
+        !first
+            .labels
+            .iter()
+            .any(|label| label.cells.concat() == "[y]es")
+    );
+    let now = std::time::Instant::now();
+    let (_, pages) = modal.layout(geometry).page.unwrap();
+    assert!(pages > 1);
+    for _ in 1..pages {
+        modal.acknowledge_if_readable(geometry, now);
+        assert!(modal.navigate(geometry, true, now));
+    }
+    let last = renderer41::overlay::permission_modal(&modal, &layout, surface);
+    for target in ["REVIEW", "[y]es"] {
+        let label = last
+            .labels
+            .iter()
+            .find(|label| label.cells.concat().ends_with(target))
+            .unwrap();
+        let mut fg = FgGeometry::default();
+        render_label_cells(
+            &mut atlas,
+            &device,
+            &queue,
+            &mut fonts,
+            &label.cells,
+            label.x,
+            label.y,
+            layout.baseline,
+            layout.cell_w,
+            pack_color(&label.color, 255),
+            label.round_y_up,
+            last.text_band,
+            &mut fg,
+        );
+        let suffix = label.x + (label.cells.len() - target.len()) as f32 * layout.cell_w;
+        assert!(
+            fg.batches
+                .iter()
+                .flat_map(|batch| &batch.vertices)
+                .any(|vertex| vertex.pos[0] > suffix)
+        );
+    }
+    queue.submit([]);
+    atlas.end_frame();
+}
+
 pub(super) fn push_card(
     panel: (f32, f32, f32, f32),
     style: &CardStyle,

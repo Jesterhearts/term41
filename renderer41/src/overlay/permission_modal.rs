@@ -1,86 +1,53 @@
 use super::Overlay;
-use crate::PermissionChoice;
 use crate::PermissionModal;
 use crate::card::CardStyle;
+use crate::card::ConsentGeometry;
 use crate::layout::FrameLayout;
-use crate::permissions::permission_button_layout;
-use crate::permissions::permission_details_fit;
-use crate::permissions::permission_panel_rect;
-use crate::permissions::visible_permission_lines;
 
 pub fn permission_modal(
     modal: &PermissionModal,
     layout: &FrameLayout,
-    (surface_w, surface_h): (f32, f32),
+    surface: (f32, f32),
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let style = &CardStyle::consent(layout.cell_h);
-    let panel = permission_panel_rect(
-        &modal.feature,
-        layout.cell_w,
-        layout.cell_h,
-        surface_w,
-        surface_h,
-        layout.tab_bar_h,
-    );
-    let buttons = permission_button_layout(
-        &modal.feature,
-        layout.cell_w,
-        layout.cell_h,
-        surface_w,
-        surface_h,
-        layout.tab_bar_h,
-    );
-
-    let text_fg = style.text;
+    let view = modal.layout(ConsentGeometry {
+        cell: (layout.cell_w, layout.cell_h),
+        surface,
+        tab_bar_h: layout.tab_bar_h,
+    });
+    let panel = view.panel;
     overlay.card(panel, style);
-    let can_allow = permission_details_fit(
-        &modal.feature,
-        layout.cell_w,
-        layout.cell_h,
-        surface_w,
-        surface_h,
-        layout.tab_bar_h,
-    );
-    for (button, choice) in [
-        (buttons.yes, PermissionChoice::Allow),
-        (buttons.no, PermissionChoice::Deny),
-    ] {
-        if choice == PermissionChoice::Allow && !can_allow {
-            continue;
-        }
-        let fill = if modal.hovered == Some(choice) {
+    for button in view.buttons {
+        let fill = if modal.hovered == Some(button.choice) {
             style.highlight
         } else {
             style.control
         };
-        overlay.item(button, style, fill);
+        overlay.item(button.rect, style, fill);
+        overlay.label(
+            button.label,
+            button.rect.0 + layout.cell_w,
+            button.rect.1,
+            style.text,
+        );
     }
-
-    let lines = visible_permission_lines(
-        &modal.feature,
-        layout.cell_w,
-        layout.cell_h,
-        surface_w,
-        surface_h,
-        layout.tab_bar_h,
-    );
-    for (row, line) in lines.iter().enumerate() {
+    for (row, line) in view.lines.iter().enumerate() {
         overlay.label(
             line,
             panel.0 + 2.0 * layout.cell_w,
             panel.1 + (row as f32 + 1.0) * layout.cell_h,
-            text_fg,
+            style.text,
         );
     }
-    if can_allow {
-        overlay.label(
-            "[y]es",
-            buttons.yes.0 + layout.cell_w,
-            buttons.yes.1,
-            text_fg,
+    if let Some((page, total)) = view.page.filter(|&(_, total)| total > 1) {
+        overlay.centered_label(
+            &format!("{}/{}", page + 1, total),
+            panel,
+            panel.1 + panel.3 - 3.0 * layout.cell_h,
+            layout,
+            style.muted,
         );
     }
-    overlay.label("[n]o", buttons.no.0 + layout.cell_w, buttons.no.1, text_fg);
     overlay
 }

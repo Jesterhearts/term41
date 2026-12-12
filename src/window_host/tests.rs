@@ -1753,8 +1753,8 @@ fn downloads_use_the_permission_queue_only_for_the_active_tab() {
     super::receive_permission_requests(&mut host, id);
     let state = host.render.input_state.lock();
     let modal = state.permission_modal.as_ref().unwrap();
-    assert!(modal.feature.contains("Save incoming file?"));
-    assert!(modal.feature.contains("a.txt (1 byte)"));
+    assert!(modal.feature().contains("Save incoming file?"));
+    assert!(modal.feature().contains("a.txt (1 byte)"));
     drop(state);
 
     super::settle_permission_modal(&mut host, PermissionDecision::Deny);
@@ -2350,52 +2350,38 @@ mod permission_tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn mouse_and_keyboard_fit_checks_agree_for_localized_details() {
+    fn ctrl_click_routes_full_osc8_url_to_permission_review() {
         let (mut host, _) = headless_host();
         let tab = TabId(1);
+        let url = format!("https://example.test/{}?tail=END", "x".repeat(4030));
+        let mut terminal = TestTerm::new_80x24();
+        terminal.process(format!("\x1b[?1049h\x1b]8;;{url}\x07link\x1b]8;;\x07").as_bytes());
+        let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.active_tab = Some(tab);
+        host.input.endpoints.insert(tab, endpoint);
         {
             let mut state = host.render.input_state.lock();
-            state.cell_width = 10;
-            state.cell_height = 20;
+            state.cell_width = 8;
+            state.cell_height = 16;
             state.tab_count = 1;
             state.tab_order = vec![tab];
         }
-        request_permission(
-            &mut host,
-            tab,
-            PermissionRequest::SaveDownloadCopy {
-                path: format!("/{}", "\u{754c}".repeat(18)).into(),
-                bytes: Vec::new(),
-            },
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        handle_cursor_moved(&mut host, 12.0, 32.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(
+            matches!(host.modals.permission_modal.as_ref().map(|modal| &modal.request),
+            Some(PermissionRequest::OpenLink(link)) if link == &url)
         );
-        let feature = host
-            .render
-            .input_state
-            .lock()
-            .permission_modal
-            .as_ref()
-            .unwrap()
-            .feature
-            .clone();
-        for (height, can_allow) in [(170, false), (190, true)] {
-            host.metrics.window_size = (230, height);
-            let (x, y, _, _) = renderer41::permissions::permission_button_layout(
-                &feature,
-                10.0,
-                20.0,
-                230.0,
-                height as f32,
-                30.0,
-            )
-            .yes;
-            assert_eq!(
-                permission_choice_at(&host.render, &host.metrics, f64::from(x), f64::from(y)),
-                can_allow.then_some(renderer41::PermissionChoice::Allow),
-            );
-            assert_eq!(permission_details_fit(&host), can_allow);
-        }
+        let state = host.render.input_state.lock();
+        let modal = state.permission_modal.as_ref().unwrap();
+        assert_eq!(
+            modal.feature(),
+            format!("Tab 1: Open link in browser\n{url}")
+        );
     }
 
     #[test]

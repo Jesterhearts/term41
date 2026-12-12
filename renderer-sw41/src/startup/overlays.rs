@@ -189,7 +189,7 @@ fn software_toast_paints_the_truncated_wide_path() {
 mod tests {
     use renderer41::PermissionChoice;
     use renderer41::PermissionModal;
-    use renderer41::permissions::permission_button_layout;
+    use renderer41::card::ConsentGeometry;
 
     use super::*;
 
@@ -287,6 +287,74 @@ mod tests {
     }
 
     #[test]
+    fn long_permission_prompt_paints_the_final_detail_and_allow_control() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let (width, height) = (640, 320);
+        let layout = FrameLayout::new(&fonts, 0, true, height as u32);
+        let geometry = ConsentGeometry {
+            cell: (layout.cell_w, layout.cell_h),
+            surface: (width as f32, height as f32),
+            tab_bar_h: layout.tab_bar_h,
+        };
+        let feature = format!(
+            "Open link in browser\nhttps://example.test/{}REVIEW",
+            "x".repeat(4000)
+        );
+        let mut modal = PermissionModal::new(feature);
+        let now = std::time::Instant::now();
+        let mut cache = GlyphCache::new();
+        let mut paint = |modal: &PermissionModal| {
+            let mut buffer = vec![0; width * height];
+            let overlays = Overlays {
+                permission_modal: Some(modal.clone()),
+                ..Overlays::default()
+            };
+            OverlayPainter {
+                font_system: &mut fonts,
+                glyph_cache: &mut cache,
+                buffer: &mut buffer,
+                width,
+                height,
+            }
+            .paint_top(&overlays, &layout, &ColorPalette::default());
+            buffer
+        };
+        let first = paint(&modal);
+        let (_, total) = modal.layout(geometry).page.unwrap();
+        assert!(total > 1);
+        for _ in 1..total {
+            modal.acknowledge_if_readable(geometry, now);
+            assert!(modal.navigate(geometry, true, now));
+        }
+        let view = modal.layout(geometry);
+        let last = paint(&modal);
+        let style = CardStyle::consent(layout.cell_h);
+        let button = view
+            .buttons
+            .iter()
+            .find(|b| b.choice == PermissionChoice::Allow)
+            .unwrap();
+        let (x, y, w, h) = button.rect;
+        let pixel =
+            (y + h * 0.5).round() as usize * width + (x + w - layout.cell_w * 0.5).round() as usize;
+        assert_eq!(first[pixel], super::super::pack_rgb(style.surface));
+        assert_eq!(last[pixel], super::super::pack_rgb(style.control));
+        let overlay = overlay::permission_modal(&modal, &layout, geometry.surface);
+        let tail = overlay
+            .labels
+            .iter()
+            .find(|label| label.cells.concat().ends_with("REVIEW"))
+            .unwrap();
+        let row = tail.y as usize;
+        let col = tail.x as usize + (tail.cells.len() - "REVIEW".len()) * layout.cell_w as usize;
+        assert!((row..row + layout.cell_h as usize).any(|y| {
+            last[y * width + col..y * width + col + "REVIEW".len() * layout.cell_w as usize]
+                .iter()
+                .any(|&px| px != super::super::pack_rgb(style.surface))
+        }));
+    }
+
+    #[test]
     fn permission_prompt_paints_buttons_in_their_hit_regions() {
         let mut font_system = FontSystem::new(None, 18.0, 4);
         let (width, height) = (800, 600);
@@ -300,14 +368,18 @@ mod tests {
         let style = CardStyle::consent(layout.cell_h);
         let mut modal = PermissionModal::new("the clipboard".to_owned());
         modal.hovered = Some(PermissionChoice::Allow);
-        let buttons = permission_button_layout(
-            &modal.feature,
-            layout.cell_w,
-            layout.cell_h,
-            width as f32,
-            height as f32,
-            layout.tab_bar_h,
-        );
+        let view = modal.layout(ConsentGeometry {
+            cell: (layout.cell_w, layout.cell_h),
+            surface: (width as f32, height as f32),
+            tab_bar_h: layout.tab_bar_h,
+        });
+        let button = |choice| {
+            view.buttons
+                .iter()
+                .find(|button| button.choice == choice)
+                .unwrap()
+                .rect
+        };
         let overlays = Overlays {
             permission_modal: Some(modal),
             ..Overlays::default()
@@ -327,7 +399,13 @@ mod tests {
             let y = (y + h * 0.5).round() as usize;
             buffer[y * width + x]
         };
-        assert_eq!(fill(buttons.yes), super::super::pack_rgb(style.highlight));
-        assert_eq!(fill(buttons.no), super::super::pack_rgb(style.control));
+        assert_eq!(
+            fill(button(PermissionChoice::Allow)),
+            super::super::pack_rgb(style.highlight)
+        );
+        assert_eq!(
+            fill(button(PermissionChoice::Deny)),
+            super::super::pack_rgb(style.control)
+        );
     }
 }

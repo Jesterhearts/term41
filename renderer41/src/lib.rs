@@ -32,7 +32,6 @@ pub use paint::build_tab_bar_layout;
 pub use paint::local_status_line_row;
 pub use permissions::PermissionChoice;
 pub use permissions::PermissionModal;
-pub use permissions::permission_modal_button_at;
 pub use tab_ui::TAB_MENU_ITEMS;
 pub use tab_ui::TAB_MENU_WIDTH_CELLS;
 pub use tab_ui::TabBarEntry;

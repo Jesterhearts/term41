@@ -104,7 +104,7 @@ pub(crate) fn handle_cursor_moved(
         if owner == ModalInput::Permission {
             update_permission_hover(
                 host,
-                permission_choice_at(&host.render, &host.metrics, x, y),
+                permission_button_at(&host.render, &host.metrics, x, y).map(|(choice, _)| choice),
             );
         }
         return;
@@ -347,49 +347,19 @@ pub(crate) fn insert_command_editor_text(
     )
 }
 
-pub(crate) fn permission_choice_at(
+fn permission_button_at(
     render: &RenderRuntime,
     metrics: &WindowMetrics,
     x: f64,
     y: f64,
-) -> Option<PermissionChoice> {
+) -> Option<(PermissionChoice, renderer41::card::ConsentGeometry)> {
     let state = render.input_state.lock();
-    let modal = state.permission_modal.as_ref()?;
-    let tab_bar_h = if state.tab_count > 0 {
-        renderer41::layout::tab_bar_height(state.cell_height) as f32
-    } else {
-        0.0
-    };
-    renderer::permission_modal_button_at(
-        &modal.feature,
-        x as f32,
-        y as f32,
-        state.cell_width as f32,
-        state.cell_height as f32,
-        metrics.window_size.0 as f32,
-        metrics.window_size.1 as f32,
-        tab_bar_h,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn permission_details_fit(host: &WindowHost) -> bool {
-    let state = host.render.input_state.lock();
-    let tab_bar_h = if state.tab_count > 0 {
-        renderer41::layout::tab_bar_height(state.cell_height) as f32
-    } else {
-        0.0
-    };
-    state.permission_modal.as_ref().is_some_and(|modal| {
-        renderer41::permissions::permission_details_fit(
-            &modal.feature,
-            state.cell_width as f32,
-            state.cell_height as f32,
-            host.metrics.window_size.0 as f32,
-            host.metrics.window_size.1 as f32,
-            tab_bar_h,
-        )
-    })
+    let geometry = super::interaction::consent_geometry(&state, metrics.window_size);
+    state
+        .permission_modal
+        .as_ref()?
+        .button_at(geometry, (x as f32, y as f32), Instant::now())
+        .map(|choice| (choice, geometry))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -538,31 +508,35 @@ fn handle_modal_mouse_input(
 ) {
     if owner == ModalInput::Permission && host.modals.permission_modal.is_some() {
         if button == MouseButton::Left {
-            let choice = permission_choice_at(
+            let button = permission_button_at(
                 &host.render,
                 &host.metrics,
                 host.mouse.pos.0,
                 host.mouse.pos.1,
             );
-            let ready = host
-                .window
-                .as_deref()
-                .is_some_and(winit::window::Window::has_focus)
-                && (choice != Some(PermissionChoice::Allow)
-                    || super::permissions::permission_approval_ready(host));
+            let focused = super::permissions::permission_input_focused(host);
             let modal = host.modals.permission_modal.as_mut().unwrap();
             if pressed {
-                modal.pressed = choice.filter(|_| ready);
-            } else if let Some(choice) = modal
+                modal.pressed = button.filter(|_| focused);
+            } else if let Some((choice, _)) = modal
                 .pressed
                 .take()
-                .filter(|pressed| ready && Some(*pressed) == choice)
+                .filter(|pressed| focused && Some(*pressed) == button)
             {
-                let decision = match choice {
-                    PermissionChoice::Allow => PermissionDecision::Allow,
-                    PermissionChoice::Deny => PermissionDecision::Deny,
-                };
-                settle_permission_modal(host, decision);
+                match choice {
+                    PermissionChoice::Allow => {
+                        settle_permission_modal(host, PermissionDecision::Allow)
+                    }
+                    PermissionChoice::Deny => {
+                        settle_permission_modal(host, PermissionDecision::Deny)
+                    }
+                    PermissionChoice::Previous => {
+                        super::permissions::navigate_permission_modal(host, false)
+                    }
+                    PermissionChoice::Next => {
+                        super::permissions::navigate_permission_modal(host, true)
+                    }
+                }
             }
         }
     } else if owner == ModalInput::WindowPicker {
