@@ -60,7 +60,7 @@ pub fn active_screen_row_at_viewport_row(
 ) -> Option<u32> {
     let screen_row =
         rendered_screen_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
-    if on_alt_screen || screen.completed_block_rows == 0 || screen::page_memory_active(screen) {
+    if on_alt_screen || screen.archive.blocks().is_empty() || screen::page_memory_active(screen) {
         return Some(screen_row);
     }
 

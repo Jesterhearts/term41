@@ -339,7 +339,7 @@ fn frame_edits_reach_completed_blocks_and_stale_placements_do_not_bind_reused_id
     term.process(b"\x1b]133;A\x07prompt\x1b]133;B\x07cmd\x1b]133;C\x07\r\n");
     seed(&mut term);
     term.process(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07next");
-    assert!(!term.active.scrollback_blocks.is_empty());
+    assert!(!term.active.archive.blocks().is_empty());
     send(
         &mut term,
         "a=f,i=7,r=1,s=2,v=1,X=1",

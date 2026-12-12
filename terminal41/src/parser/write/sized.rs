@@ -509,8 +509,8 @@ mod tests {
         for (width, anchor_rows) in [(18, 3), (21, 3), (60, 1), (17, 4), (60, 1)] {
             term.inner.resize(width, 24);
             let screen = term.inner.active();
-            assert_eq!(screen.scrollback_blocks.len(), 2);
-            for block in &screen.scrollback_blocks {
+            assert_eq!(screen.archive.blocks().len(), 2);
+            for block in screen.archive.blocks() {
                 let rows = &block.grid.rows;
                 let prompts: Vec<_> = rows.iter().filter(|row| row.prompt_start).collect();
                 assert_eq!(prompts.len(), 1);

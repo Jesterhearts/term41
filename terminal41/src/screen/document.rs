@@ -7,7 +7,9 @@ use super::command_block_rendered_rows_len;
 /// Document row of the first retained active row. Recycled active rows leave
 /// a gap after the completed blocks so surviving active rows keep their IDs.
 pub(crate) fn active_block_document_base(screen: &Screen) -> u64 {
-    screen.rendered_row_base + screen.completed_block_rows as u64 + screen.grid.total_popped as u64
+    screen.archive.row_base()
+        + screen.archive.rendered_rows() as u64
+        + screen.grid.total_popped as u64
 }
 
 /// Retained command blocks and the document row where each starts.
@@ -15,9 +17,10 @@ pub(crate) fn completed_document_blocks(
     screen: &Screen
 ) -> impl Iterator<Item = (u64, &CommandBlock)> {
     screen
-        .scrollback_blocks
+        .archive
+        .blocks()
         .iter()
-        .scan(screen.rendered_row_base, |base, block| {
+        .scan(screen.archive.row_base(), |base, block| {
             let start = *base;
             *base += command_block_rendered_rows_len(block) as u64 + 1;
             Some((start, block))
@@ -30,7 +33,7 @@ pub(crate) fn active_row_for_local_row(
     screen: &Screen,
     local_row: usize,
 ) -> Option<usize> {
-    local_row.checked_sub(screen.completed_block_rows)
+    local_row.checked_sub(screen.archive.rendered_rows())
 }
 
 /// Convert a zero-based index into retained rows to its document row ID.
@@ -40,7 +43,7 @@ pub(crate) fn document_row_for_local_row(
     local_row: usize,
 ) -> Option<u64> {
     let Some(active_row) = active_row_for_local_row(screen, local_row) else {
-        return Some(screen.rendered_row_base + local_row as u64);
+        return Some(screen.archive.row_base() + local_row as u64);
     };
     (active_row < active_block_rendered_rows_len_for_viewport(screen, viewport))
         .then(|| active_block_document_base(screen) + active_row as u64)
@@ -53,14 +56,14 @@ pub(crate) fn local_row_for_document_row(
     viewport: &Viewport,
     document_row: u64,
 ) -> Option<usize> {
-    let retained_offset = document_row.checked_sub(screen.rendered_row_base)?;
-    if retained_offset < screen.completed_block_rows as u64 {
+    let retained_offset = document_row.checked_sub(screen.archive.row_base())?;
+    if retained_offset < screen.archive.rendered_rows() as u64 {
         return Some(retained_offset as usize);
     }
     let active_row =
         usize::try_from(document_row.checked_sub(active_block_document_base(screen))?).ok()?;
     (active_row < active_block_rendered_rows_len_for_viewport(screen, viewport))
-        .then(|| screen.completed_block_rows + active_row)
+        .then(|| screen.archive.rendered_rows() + active_row)
 }
 
 #[cfg(test)]
@@ -76,8 +79,8 @@ mod tests {
         term.set_scrollback_policy(0);
         let screen = &mut term.inner.active;
         let viewport = &term.inner.viewport;
-        assert_eq!(screen.rendered_row_base, 2);
-        assert_eq!(screen.completed_block_rows, 2);
+        assert_eq!(screen.archive.row_base(), 2);
+        assert_eq!(screen.archive.rendered_rows(), 2);
 
         // Model recycling before history trimming can also evict the retained
         // block.
@@ -118,9 +121,9 @@ mod tests {
     fn document_rows_follow_completed_block_reflow_and_clear() {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"abcdefghij\x1b]133;A\x07live");
-        assert_eq!(term.active.completed_block_rows, 2);
+        assert_eq!(term.active.archive.rendered_rows(), 2);
         term.resize(5, 3);
-        assert_eq!(term.active.completed_block_rows, 3);
+        assert_eq!(term.active.archive.rendered_rows(), 3);
         assert_eq!(
             document_row_for_local_row(&term.active, &term.viewport, 2),
             Some(2)
@@ -129,7 +132,7 @@ mod tests {
         assert_eq!(active_row_for_local_row(&term.active, 3), Some(0));
 
         term.process(b"\x1b[3J");
-        assert_eq!(term.active.completed_block_rows, 0);
+        assert_eq!(term.active.archive.rendered_rows(), 0);
         assert_eq!(active_row_for_local_row(&term.active, 0), Some(0));
     }
 }

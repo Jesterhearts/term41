@@ -162,7 +162,7 @@ pub(crate) fn document_viewport_top(
 ) -> u64 {
     let local_top = local_viewport_top(screen, viewport);
     screen::document_row_for_local_row(screen, viewport, local_top)
-        .unwrap_or(screen.rendered_row_base)
+        .unwrap_or(screen.archive.row_base())
 }
 
 pub(crate) fn scroll_document_row_to_viewport_top(
@@ -245,9 +245,9 @@ pub(crate) fn sticky_prompt_above_view<'a>(
         return None;
     }
     let mut idx = rendered_view_top(screen, viewport, viewport_rows);
-    let mut block_start = screen.rendered_row_base;
+    let mut block_start = screen.archive.row_base();
 
-    for block in &screen.scrollback_blocks {
+    for block in screen.archive.blocks() {
         let block_rows = screen::command_block_rendered_rows_len(block) as u32;
         if idx < block_rows {
             return last_prompt_before(&block.grid.rows, idx, block_start, None);
@@ -342,7 +342,7 @@ pub(crate) fn referenced_kitty_image_ids(
     kitty_images: &image41::kitty::KittyImageStore,
 ) -> HashSet<u32> {
     let mut referenced = HashSet::new();
-    for block in &screen.scrollback_blocks {
+    for block in screen.archive.blocks() {
         for img in block.images.values() {
             if let Some(image_id) = img.kitty_image_id {
                 referenced.insert(image_id);
@@ -407,7 +407,7 @@ fn visible_physical_images<'a>(
     }
 
     let mut rendered_base = 0usize;
-    for block in &screen.scrollback_blocks {
+    for block in screen.archive.blocks() {
         let block_bottom = rendered_base + screen::command_block_rendered_rows_len(block);
         append_visible_physical_images(
             &mut visible,
@@ -609,7 +609,7 @@ fn image_viewport_bounds<'a>(
         return (top, top + viewport.rows as usize);
     }
 
-    let rendered_len = screen.completed_block_rows
+    let rendered_len = screen.archive.rendered_rows()
         + screen::active_block_rows_with_image_anchors(screen, &viewport, index, virtual_anchors);
     let visible_rows = rendered_len.min(viewport.rows as usize).max(1);
     let max_top = rendered_len.saturating_sub(visible_rows);
@@ -627,7 +627,8 @@ fn append_placeholder_references(
     }
     let mut scan = PlaceholderScan::new(index);
     let rows = screen
-        .scrollback_blocks
+        .archive
+        .blocks()
         .iter()
         .flat_map(|block| block.grid.rows.iter())
         .chain(screen.grid.rows.iter());
@@ -682,7 +683,7 @@ fn append_unicode_placeholder_images(
 
     let mut rendered_base = 0usize;
     if command_blocks_rendered_for_images(screen) {
-        for block in &screen.scrollback_blocks {
+        for block in screen.archive.blocks() {
             append_rows(rendered_base, &block.grid.rows);
             rendered_base += screen::command_block_rendered_rows_len(block) + 1;
         }
@@ -691,14 +692,14 @@ fn append_unicode_placeholder_images(
 }
 
 fn command_blocks_rendered_for_images(screen: &Screen) -> bool {
-    !screen.scrollback_blocks.is_empty() && !screen::page_memory_active(screen)
+    !screen.archive.blocks().is_empty() && !screen::page_memory_active(screen)
 }
 
 pub(super) fn image_active_rendered_base(screen: &Screen) -> usize {
     if !command_blocks_rendered_for_images(screen) {
         return 0;
     }
-    screen.completed_block_rows
+    screen.archive.rendered_rows()
 }
 
 pub(super) fn virtual_placement_anchors(
@@ -725,52 +726,12 @@ pub(super) fn virtual_placement_anchors(
     let mut scan = PlaceholderScan::new(index);
     let base = image_active_rendered_base(screen);
     let mut anchors = if base != 0 {
-        completed_block_anchors(screen, cols, &mut scan, &wanted)
+        screen.archive.kitty_anchors(cols, &mut scan, &wanted)
     } else {
         VirtualAnchors::new()
     };
     scan.collect_anchors(&mut anchors, cols, base, &screen.grid.rows, Some(&wanted));
     anchors
-}
-
-#[derive(Debug)]
-pub(crate) struct ArchivedKittyAnchors {
-    revision: u64,
-    cols: u32,
-    anchors: VirtualAnchors,
-}
-
-fn completed_block_anchors(
-    screen: &Screen,
-    cols: u32,
-    scan: &mut PlaceholderScan<'_>,
-    wanted: &HashSet<VirtualParent>,
-) -> VirtualAnchors {
-    let revision = scan.index.virtual_revision();
-    let mut cached = screen.archived_kitty_anchors.lock();
-    if cached
-        .as_ref()
-        .is_none_or(|cached| cached.revision != revision || cached.cols != cols)
-    {
-        // Completed grids change only on archival, eviction, resize or palette
-        // remapping. Cache one origin per virtual placement, not per cell.
-        let mut anchors = VirtualAnchors::new();
-        let mut rendered_rows = 0;
-        for block in &screen.scrollback_blocks {
-            scan.collect_anchors(&mut anchors, cols, rendered_rows, &block.grid.rows, None);
-            rendered_rows += screen::command_block_rendered_rows_len(block) + 1;
-        }
-        *cached = Some(ArchivedKittyAnchors {
-            revision,
-            cols,
-            anchors,
-        });
-    }
-    let cached = cached.as_ref().unwrap();
-    wanted
-        .iter()
-        .filter_map(|parent| cached.anchors.get(parent).map(|&anchor| (*parent, anchor)))
-        .collect()
 }
 
 /// One entry per resolved placement or referenced image in a row. Origins
@@ -783,12 +744,16 @@ pub(crate) struct KittyPlaceholderSummary {
     references: HashSet<u32>,
 }
 
-struct PlaceholderScan<'a> {
+pub(crate) struct PlaceholderScan<'a> {
     index: &'a KittyPlacementIndex,
     resolved: PlaceholderLookup<'a>,
 }
 
 impl<'a> PlaceholderScan<'a> {
+    pub(crate) fn virtual_revision(&self) -> u64 {
+        self.index.virtual_revision()
+    }
+
     fn new(index: &'a KittyPlacementIndex) -> Self {
         Self {
             index,
@@ -802,7 +767,7 @@ impl<'a> PlaceholderScan<'a> {
         cached: &'cache mut Option<Box<KittyPlaceholderSummary>>,
         cols: Option<u32>,
     ) -> &'cache KittyPlaceholderSummary {
-        let revision = self.index.virtual_revision();
+        let revision = self.virtual_revision();
         if cached.as_ref().is_none_or(|summary| {
             summary.revision != revision || cols.is_some_and(|cols| cols != summary.cols)
         }) {
@@ -849,7 +814,7 @@ impl<'a> PlaceholderScan<'a> {
         cached.as_deref().unwrap()
     }
 
-    fn collect_anchors(
+    pub(crate) fn collect_anchors(
         &mut self,
         anchors: &mut VirtualAnchors,
         cols: u32,
@@ -1762,7 +1727,7 @@ mod tests {
 
         assert!(!term.active.images.contains_key(&image_id));
         assert!(
-            term.active.scrollback_blocks[0]
+            term.active.archive.blocks()[0]
                 .images
                 .contains_key(&image_id)
         );
@@ -1846,9 +1811,9 @@ mod tests {
             .unwrap();
         term.active.images.get_mut(&animated).unwrap().image = replacement;
         term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
-        assert_eq!(term.active.scrollback_blocks[0].grid.rows.len(), 3);
+        assert_eq!(term.active.archive.blocks()[0].grid.rows.len(), 3);
         assert!(
-            term.active.scrollback_blocks[0]
+            term.active.archive.blocks()[0]
                 .images
                 .contains_key(&animated)
         );
@@ -1895,32 +1860,54 @@ mod tests {
     }
 
     #[test]
-    fn hard_reset_restores_scrolling_after_page_memory_activation() {
-        let mut term = TestTerm::new(20, 5, 1000, 16, 8);
-        for i in 0..20 {
-            term.process(format!("line{i}\r\n").as_bytes());
-        }
-        let viewport = term.inner.viewport;
-        assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
-        reset_viewport(&mut term.inner.active);
+    fn archived_kitty_anchors_follow_archive_edits() {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        let placement = term.kitty_images().virtual_placement(42, 11).unwrap();
+        let parent = VirtualParent::from(&placement);
+        let wanted = HashSet::from([parent]);
+        let anchor = |term: &TestTerm, cols| {
+            let index = term.active.kitty_placements.read();
+            let mut scan = PlaceholderScan::new(&index);
+            term.active
+                .archive
+                .kitty_anchors(cols, &mut scan, &wanted)
+                .get(&parent)
+                .copied()
+        };
 
-        // Explicit page selection activates VT420 page memory.
-        term.process(b"\x1b[1U");
-        let viewport = term.inner.viewport;
-        assert_eq!(scroll_viewport_up(&mut term.inner.active, &viewport, 5), 0);
+        term.process(b"old\x1b]133;A\x07");
+        assert_eq!(term.active.archive.rendered_rows(), 2);
+        assert_eq!(anchor(&term, 10), None);
 
-        term.process(b"\x1bc");
-        assert!(term.inner.active.page_memory.is_none());
-        assert!(
-            term.inner.active.grid.rows.len() < 144,
-            "hard reset should drop the page-memory padding rather than leave it as scrollback"
-        );
+        // Use the default foreground so a palette change changes the image ID
+        // encoded in the archived placeholder.
+        term.process(b"\x1b]10;#00002a\x07");
+        term.process("0123456789\r\n\x1b[58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        term.process(b"\x1b]133;A\x07live");
+        assert_eq!(term.active.archive.rendered_rows(), 5);
+        assert_eq!(anchor(&term, 10), Some((3, 0)));
 
-        for i in 0..20 {
-            term.process(format!("after{i}\r\n").as_bytes());
-        }
-        let viewport = term.inner.viewport;
-        assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
+        term.process(b"\x1b]10;#00002b\x07");
+        assert_eq!(anchor(&term, 10), None);
+        term.process(b"\x1b]10;#00002a\x07");
+        assert_eq!(anchor(&term, 10), Some((3, 0)));
+
+        // Prime the cache at the destination width so the key itself does not
+        // force a refresh after reflow.
+        assert_eq!(anchor(&term, 5), Some((3, 0)));
+        term.resize(5, 3);
+        assert_eq!(term.active.archive.rendered_rows(), 6);
+        assert_eq!(anchor(&term, 5), Some((4, 0)));
+
+        term.set_scrollback_policy(0);
+        assert_eq!(term.active.archive.row_base(), 2);
+        assert_eq!(term.active.archive.rendered_rows(), 4);
+        assert_eq!(anchor(&term, 5), Some((2, 0)));
+
+        term.process(b"\x1b[3J");
+        assert_eq!(term.active.archive.rendered_rows(), 0);
+        assert_eq!(anchor(&term, 5), None);
     }
 
     #[test]
@@ -1971,7 +1958,7 @@ mod tests {
             emit_prompt(&mut term, &format!("$ cmd{command}"), 3, 0);
         }
         assert!(
-            term.active.rendered_row_base > 0,
+            term.active.archive.row_base() > 0,
             "test needs blocks to have been evicted"
         );
 

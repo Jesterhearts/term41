@@ -437,8 +437,8 @@ fn rendered_row_info(
     screen: &Screen,
     rendered_row: u64,
 ) -> Option<RenderedRowInfo<'_>> {
-    let mut base = screen.rendered_row_base;
-    for block in &screen.scrollback_blocks {
+    let mut base = screen.archive.row_base();
+    for block in screen.archive.blocks() {
         let block_rows = screen::command_block_rendered_rows_len(block) as u64;
         if rendered_row < base + block_rows {
             let local = rendered_row.checked_sub(base)?;
@@ -1310,7 +1310,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ b");
         term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
 
-        assert!(term.active.scrollback_blocks[0].grid.rows[1].output_start);
+        assert!(term.active.archive.blocks()[0].grid.rows[1].output_start);
         assert_eq!(
             find_prompt_for_screen_row(&term.active, &term.inner.viewport, 1),
             None
@@ -1629,7 +1629,7 @@ mod tests {
         term.process(b"\r\n\x1b]133;A\x07$ ");
         assert!(!term.metadata.command_metas.contains_key(&new_prompt));
         assert_eq!(
-            term.active.scrollback_blocks.last().unwrap().duration,
+            term.active.archive.blocks().last().unwrap().duration,
             Some(duration)
         );
     }

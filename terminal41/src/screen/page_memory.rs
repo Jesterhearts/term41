@@ -1,0 +1,342 @@
+use super::Screen;
+use super::Viewport;
+use super::grid;
+use super::screen_viewport;
+use crate::image::clear_in_range;
+
+#[derive(Debug, Clone)]
+pub struct PageMemory {
+    /// Total number of lines in each logical page.
+    pub lines_per_page: u32,
+    /// Local row index of each page's first row inside `grid.rows`.
+    pub page_starts: Vec<usize>,
+    /// Currently displayed page.
+    pub active_page: u32,
+    /// Top visible line within the active page.
+    pub display_top: u32,
+}
+
+impl PageMemory {
+    pub fn page_count(&self) -> u32 {
+        self.page_starts.len() as u32
+    }
+
+    pub fn active_page_start(&self) -> usize {
+        self.page_starts
+            .get(self.active_page as usize)
+            .or_else(|| self.page_starts.last())
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+fn page_count_for_lines(lines_per_page: u32) -> u32 {
+    (144 / lines_per_page.max(1)).max(1)
+}
+
+pub(crate) fn page_memory_active(screen: &Screen) -> bool {
+    screen.page_memory.is_some()
+}
+
+fn initialize_page_memory(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    lines_per_page: u32,
+    page_count: usize,
+) {
+    let view = screen_viewport(screen, viewport);
+    let page0_start = view.top_index(screen.grid.rows.len());
+    let required_rows = page0_start + page_count * lines_per_page as usize;
+    screen.grid.ensure_row_count(required_rows, viewport.cols);
+    let page_starts = (0..page_count)
+        .map(|idx| page0_start + idx * lines_per_page as usize)
+        .collect();
+    screen.page_memory = Some(PageMemory {
+        lines_per_page,
+        page_starts,
+        active_page: 0,
+        display_top: 0,
+    });
+    screen.offset = 0;
+}
+
+/// Drop page memory and return the grid to ordinary scrollback storage.
+/// The extra rows reserved for pages would otherwise appear as scrollback.
+pub(crate) fn deactivate_page_memory(
+    screen: &mut Screen,
+    viewport: &Viewport,
+) {
+    let Some(page) = screen.page_memory.take() else {
+        return;
+    };
+    let page0_start = page.page_starts.first().copied().unwrap_or(0);
+    let keep = page0_start + viewport.rows as usize;
+    if screen.grid.rows.len() > keep {
+        clear_in_range(&mut screen.images, keep, screen.grid.rows.len());
+        grid::sized::erase_split_at(&mut screen.grid, keep);
+        screen
+            .grid
+            .record_scrolled_rows(keep..screen.grid.rows.len());
+        screen.grid.rows.truncate(keep);
+    }
+    screen
+        .grid
+        .ensure_row_count(viewport.rows as usize, viewport.cols);
+    screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
+    screen.offset = 0;
+    let limit = screen.grid.scrollback_limit;
+    crate::feature::apply_scrollback_limit(screen, viewport, limit);
+}
+
+/// Resize existing pages or initialize page memory for an explicit request.
+pub(crate) fn resize_page_memory(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    lines_per_page: u32,
+) {
+    let lines_per_page = lines_per_page.max(viewport.rows).max(1);
+    let page_count = page_count_for_lines(lines_per_page) as usize;
+    let Some(page) = screen.page_memory.as_mut() else {
+        initialize_page_memory(screen, viewport, lines_per_page, page_count);
+        return;
+    };
+
+    let page0_start = page.page_starts.first().copied().unwrap_or(0);
+    let old_stride = page.lines_per_page as usize;
+    let new_stride = lines_per_page as usize;
+    let retained_pages = page_count.min(page.page_starts.len());
+    if old_stride != new_stride {
+        let retained_rows = old_stride.min(new_stride);
+        for &start in &page.page_starts[..retained_pages] {
+            grid::sized::erase_split_at(&mut screen.grid, start + retained_rows);
+        }
+
+        let grid = &mut screen.grid;
+        let first_moved_row = page0_start + retained_rows;
+        grid.record_scrolled_rows(first_moved_row..grid.rows.len());
+        let mut old_rows = grid.rows.split_off(page0_start);
+        for index in 0..page_count {
+            if index < retained_pages {
+                grid.rows.extend(old_rows.drain(..retained_rows));
+                old_rows.drain(..old_stride - retained_rows);
+            }
+            grid.ensure_row_count(page0_start + (index + 1) * new_stride, viewport.cols);
+        }
+        crate::image::retain_image_roots(&mut screen.images, |image| {
+            let Some(offset) = image.row.checked_sub(page0_start) else {
+                return true;
+            };
+            let index = offset / old_stride;
+            let line = offset % old_stride;
+            if index >= retained_pages || line >= retained_rows {
+                return false;
+            }
+            image.row = page0_start + index * new_stride + line;
+            true
+        });
+    }
+    page.lines_per_page = lines_per_page;
+    page.page_starts = (0..page_count)
+        .map(|idx| page0_start + idx * new_stride)
+        .collect();
+    page.active_page = page.active_page.min(page.page_count().saturating_sub(1));
+    page.display_top = page
+        .display_top
+        .min(lines_per_page.saturating_sub(viewport.rows));
+}
+
+pub(crate) fn page_rows(screen: &Screen) -> Option<u32> {
+    screen.page_memory.as_ref().map(|page| page.lines_per_page)
+}
+
+pub(crate) fn ensure_page_memory(
+    screen: &mut Screen,
+    viewport: &Viewport,
+) {
+    if screen.page_memory.is_none() {
+        resize_page_memory(screen, viewport, viewport.rows);
+    }
+}
+
+pub(crate) fn page_viewport(
+    screen: &Screen,
+    viewport: &Viewport,
+    page_number: u16,
+) -> Option<Viewport> {
+    let page_number = page_number.max(1) as usize;
+    let Some(page) = screen.page_memory.as_ref() else {
+        return (page_number == 1).then_some(screen_viewport(screen, viewport));
+    };
+    let page_index = page_number - 1;
+    let page_start = *page.page_starts.get(page_index)?;
+    Some(Viewport {
+        rows: page.lines_per_page,
+        cols: viewport.cols,
+        top: page_start,
+    })
+}
+
+pub(super) fn resize_page_grid(
+    screen: &mut Screen,
+    old_cols: u32,
+    new_cols: u32,
+    new_rows: u32,
+) {
+    // Page starts and cursor rows address fixed slots. Reflowing or trimming
+    // the grid as scrollback would shift those slots and could discard pages.
+    if new_cols != old_cols {
+        let grid = &mut screen.grid;
+        grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
+        for row in &mut grid.rows {
+            if row.wrapped {
+                let cols = row.line_attr.display_cols(row.len());
+                let new_display_cols = row.line_attr.display_cols(new_cols);
+                row.wrap_end = Some(
+                    row.wrap_end
+                        .unwrap_or(cols as usize)
+                        .min(cols.min(new_display_cols) as usize),
+                );
+            }
+            row.resize_styled(
+                new_cols,
+                grid.default_fg,
+                grid.default_fg_source,
+                grid.default_bg,
+                grid.default_bg_source,
+            );
+        }
+        screen.cursor.col = screen.cursor.col.min(new_cols.saturating_sub(1));
+    }
+    screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
+    if let Some(saved) = &mut screen.saved_cursor {
+        saved.cursor.row = saved.cursor.row.min(new_rows.saturating_sub(1));
+        saved.cursor.col = saved.cursor.col.min(new_cols.saturating_sub(1));
+    }
+    screen.offset = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lifecycle_ops::reset_viewport;
+    use crate::lifecycle_ops::scroll_viewport_up;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn hard_reset_restores_scrolling_after_page_memory_activation() {
+        let mut term = TestTerm::new(20, 5, 1000, 16, 8);
+        for i in 0..20 {
+            term.process(format!("line{i}\r\n").as_bytes());
+        }
+        let viewport = term.inner.viewport;
+        assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
+        reset_viewport(&mut term.inner.active);
+
+        // Explicit page selection activates VT420 page memory.
+        term.process(b"\x1b[1U");
+        let viewport = term.inner.viewport;
+        assert_eq!(scroll_viewport_up(&mut term.inner.active, &viewport, 5), 0);
+
+        term.process(b"\x1bc");
+        assert!(term.inner.active.page_memory.is_none());
+        assert!(
+            term.inner.active.grid.rows.len() < 144,
+            "hard reset should drop the page-memory padding rather than leave it as scrollback"
+        );
+
+        for i in 0..20 {
+            term.process(format!("after{i}\r\n").as_bytes());
+        }
+        let viewport = term.inner.viewport;
+        assert!(scroll_viewport_up(&mut term.inner.active, &viewport, 5) > 0);
+    }
+
+    #[test]
+    fn growing_page_stride_preserves_adjacent_pages() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"A\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1;/wAA/w==\x1b\\");
+        term.process(b"\x1b[1UB\x1b_Ga=T,f=32,s=1,v=1,i=2,C=1;AP8A/w==\x1b\\\x1b[1V");
+        term.resize(80, 25);
+        assert_eq!(term.row_text(0).trim_end(), "A");
+        assert_eq!(term.row_text(24).trim_end(), "");
+        term.process(b"\x1b[1U");
+        assert_eq!(term.row_text(0).trim_end(), "B");
+        let anchors: Vec<_> = term
+            .active
+            .images
+            .values()
+            .map(|image| (image.row, image.col))
+            .collect();
+        assert_eq!(anchors, [(0, 1), (25, 1)]);
+    }
+
+    #[test]
+    fn shrinking_page_stride_drops_only_each_pages_truncated_rows() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[1U\x1b[1V\x1b[25tA");
+        term.process(b"\x1b[1U\x1b[HB\x1b[1V\x1b[1;2HC\x1b[S\x1b[24;1HZ");
+        term.process(b"\x1b[24t");
+        assert_eq!(term.row_text(0).trim_end(), "AC");
+        assert_eq!(term.row_text(23).trim_end(), "");
+        term.process(b"\x1b[1U");
+        assert_eq!(term.row_text(0).trim_end(), "B");
+    }
+
+    #[test]
+    fn host_resize_preserves_page_rows_with_small_scrollback_limit() {
+        for new_cols in [4, 5, 6] {
+            let mut term = TestTerm::new(5, 6, 100, 16, 8);
+            term.process(b"12345\x1b[1UABCDE\r\nFGHIJ\x1b[2;3H");
+
+            term.resize(new_cols, 5);
+
+            let retained_cols = new_cols.min(5) as usize;
+            assert_eq!(term.row_text(0).trim_end(), &"ABCDE"[..retained_cols]);
+            assert_eq!(term.row_text(1).trim_end(), &"FGHIJ"[..retained_cols]);
+            assert_eq!(term.cursor(), (1, 2));
+            term.process(b"\x1b[1V");
+            assert_eq!(term.row_text(0).trim_end(), &"12345"[..retained_cols]);
+        }
+    }
+
+    #[test]
+    fn full_viewport_scroll_at_end_of_page_keeps_other_pages_intact() {
+        for command in [b"\x1b[S".as_slice(), b"\n", b"\x1bD", b"\x1bE"] {
+            let mut term = TestTerm::new(5, 6, 100, 16, 8);
+            term.process(b"12345\x1b[1UABCDE\r\nFGHIJ\x1b[6;1H");
+
+            term.process(command);
+
+            assert_eq!(term.row_text(0), "FGHIJ");
+            assert_eq!(term.row_text(5), "     ");
+            term.process(b"\x1b[1V");
+            assert_eq!(term.row_text(0), "12345");
+        }
+    }
+
+    #[test]
+    fn applying_settings_keeps_live_pages_outside_the_scrollback_limit() {
+        let mut term = TestTerm::new(5, 6, 2, 16, 8);
+        term.process(b"12345\x1b[1UABCDE");
+        let config = config41::Config {
+            scrollback_lines: 2,
+            ..Default::default()
+        };
+        term.inner
+            .apply_settings(crate::settings::RuntimeSettings::from(&config));
+        assert_eq!(term.row_text(0), "ABCDE");
+        term.process(b"\x1b[1V");
+        assert_eq!(term.row_text(0), "12345");
+    }
+
+    #[test]
+    fn line_feed_advances_the_view_within_a_long_page() {
+        let mut term = TestTerm::new(5, 6, 100, 16, 8);
+        term.process(b"\x1b[72tABCDE\r\nFGHIJ\x1b[6;1H");
+
+        term.process(b"\n");
+
+        assert_eq!(term.row_text(0), "FGHIJ");
+        assert_eq!(term.grid_row(0).cells.concat(), "ABCDE");
+    }
+}

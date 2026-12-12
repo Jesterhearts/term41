@@ -2241,7 +2241,7 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=42,H=2,q=2;AP8A/w==\x1b\\");
         term.process("\x1b[2;1H\x1b[38;5;42m\u{10EEEE}\u{030D}\u{0305}\x1b[0m".as_bytes());
         term.process(b"\x1b]133;A\x07new");
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.archive.blocks().len(), 1);
         assert_eq!(term.active.images.len(), 1);
 
         let child = visible_images(&term)
@@ -2371,10 +2371,10 @@ mod tests {
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\");
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=7,Q=11,H=2,q=2;AP8A/w==\x1b\\");
         term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
-        assert_eq!(term.active.scrollback_blocks[0].images.len(), 2);
+        assert_eq!(term.active.archive.blocks()[0].images.len(), 2);
 
         term.process(b"\x1b[3;5H\x1b_Ga=p,i=7,p=11,C=1,q=2\x1b\\");
-        assert!(term.active.scrollback_blocks[0].images.is_empty());
+        assert!(term.active.archive.blocks()[0].images.is_empty());
         let images = visible_images(&term);
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].screen_row, images[1].screen_row);
@@ -2386,7 +2386,7 @@ mod tests {
         let with_page = || {
             let mut term = TestTerm::new(5, 3, 100, 16, 8);
             let viewport = term.inner.viewport;
-            crate::screen::activate_page_memory(&mut term.inner.active, &viewport, 72);
+            crate::screen::resize_page_memory(&mut term.inner.active, &viewport, 72);
             term.process(b"AAA");
             term.process("\x1bE".repeat(66).as_bytes());
             term.process(b"BBB\r\nCCC\r\nDDD\r\nEEE\r\nFFF\x1b[3;1H");

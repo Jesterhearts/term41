@@ -1,6 +1,8 @@
+mod archive;
 mod document;
 pub(crate) mod grid;
 pub(crate) mod hyperlink;
+mod page_memory;
 pub(crate) mod palette_sync;
 pub(crate) mod row;
 pub(crate) mod scroll;
@@ -12,11 +14,22 @@ use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 
+use self::archive::CommandArchive;
+pub(crate) use self::archive::CommandBlock;
+pub(crate) use self::archive::command_block_rendered_rows_len;
 pub(super) use self::document::active_block_document_base;
 pub(super) use self::document::active_row_for_local_row;
 pub(super) use self::document::completed_document_blocks;
 pub(super) use self::document::document_row_for_local_row;
 pub(super) use self::document::local_row_for_document_row;
+pub(super) use self::page_memory::PageMemory;
+pub(super) use self::page_memory::deactivate_page_memory;
+pub(super) use self::page_memory::ensure_page_memory;
+pub(super) use self::page_memory::page_memory_active;
+pub(super) use self::page_memory::page_rows;
+pub(super) use self::page_memory::page_viewport;
+use self::page_memory::resize_page_grid;
+pub(super) use self::page_memory::resize_page_memory;
 use crate::ColorPalette;
 use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
@@ -39,14 +52,6 @@ use crate::screen::row::Row;
 
 pub(super) const MIN_MAIN_ROWS: u32 = 1;
 
-#[derive(Debug)]
-pub struct CommandBlock {
-    pub grid: Grid,
-    pub images: BTreeMap<u64, PlacedImage>,
-    pub duration: Option<std::time::Duration>,
-    pub(crate) prompt_markers: Vec<(usize, Option<i32>)>,
-}
-
 /// Snapshot of cursor position and active colors, used by DECSC/DECRC
 /// (ESC 7 / ESC 8) and the `?1048`/`?1049` private modes.
 #[derive(Debug, Clone, Copy)]
@@ -62,32 +67,6 @@ pub struct SavedCursor {
     pub origin_mode: bool,
     pub autowrap: bool,
     pub charset: CharsetState,
-}
-
-#[derive(Debug, Clone)]
-pub struct PageMemory {
-    /// Total number of lines in each logical page.
-    pub lines_per_page: u32,
-    /// Local row index of each page's first row inside `grid.rows`.
-    pub page_starts: Vec<usize>,
-    /// Currently displayed page.
-    pub active_page: u32,
-    /// Top visible line within the active page.
-    pub display_top: u32,
-}
-
-impl PageMemory {
-    pub fn page_count(&self) -> u32 {
-        self.page_starts.len() as u32
-    }
-
-    pub fn active_page_start(&self) -> usize {
-        self.page_starts
-            .get(self.active_page as usize)
-            .or_else(|| self.page_starts.last())
-            .copied()
-            .unwrap_or_default()
-    }
 }
 
 /// Which display surface receives host output.
@@ -162,23 +141,9 @@ impl StatusLine {
 pub struct Screen {
     /// Backing rows, including visible rows and scrollback.
     pub(crate) grid: Grid,
-    /// Completed primary-screen command blocks. The writable active block is
-    /// `grid`; alternate screens keep this empty and behave as a single block.
-    pub(crate) scrollback_blocks: Vec<CommandBlock>,
-    /// Sum of retained block heights, including one separator per block.
-    pub(crate) completed_block_rows: usize,
-    pub(crate) archived_kitty_anchors:
-        parking_lot::Mutex<Option<crate::lifecycle_ops::ArchivedKittyAnchors>>,
+    pub(crate) archive: CommandArchive,
     pub(crate) kitty_placements: image41::kitty::KittyPlacementLookup,
     pub(crate) is_alternate: bool,
-    /// Rendered-document row number of the first row of the first retained
-    /// command block.
-    ///
-    /// Rendered rows are stable identities that selections and search spans
-    /// hold onto, so evicting an old block must not renumber the blocks behind
-    /// it. Each eviction advances this base by the rows the block occupied,
-    /// leaving every surviving row's number untouched.
-    pub(crate) rendered_row_base: u64,
     /// Whether `grid` is an explicit shell-integration command block.
     pub(crate) active_command_block_started: bool,
     /// Cursor position within the active visible display.
@@ -309,12 +274,9 @@ impl Screen {
                 default_bg: bg,
                 default_bg_source: ColorSource::Default,
             },
-            scrollback_blocks: Vec::new(),
-            completed_block_rows: 0,
-            archived_kitty_anchors: parking_lot::Mutex::new(None),
+            archive: CommandArchive::default(),
             kitty_placements: Default::default(),
             is_alternate: false,
-            rendered_row_base: 0,
             active_command_block_started: false,
             cursor: Cursor::default(),
             fg,
@@ -547,15 +509,7 @@ pub(super) fn start_command_block(
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
-    let prompt_markers = command_block_prompt_markers(&completed);
-    screen.scrollback_blocks.push(CommandBlock {
-        grid: completed,
-        images,
-        duration,
-        prompt_markers,
-    });
-    screen.completed_block_rows += completed_rows + 1;
-    *screen.archived_kitty_anchors.get_mut() = None;
+    screen.archive.append(completed, images, duration);
     trim_scrollback_blocks(screen, viewport);
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
@@ -593,66 +547,28 @@ fn cursor_is_on_prompt_row(
 
 /// Evict whole command blocks from the front of the document once the budget
 /// has no room left for them.
-///
-/// The active grid enforces the same budget on itself, but completed blocks
-/// live outside it -- without this a long session accumulates every command it
-/// ever ran. Blocks are dropped whole because a block is one prompt/command/
-/// output unit; half a block is not something the user can read or rerun.
-///
-/// A block is only surplus when the rows behind it already fill the budget on
-/// their own. Evicting on "retained exceeds the budget" instead spends whole
-/// blocks to reclaim a handful of rows, and because the active grid is allowed
-/// to fill the entire budget by itself that check is true the moment any one
-/// command's output reaches the limit: the next prompt then closes that command
-/// into a block and immediately evicts it along with everything behind it,
-/// leaving a screen with no scrollback at all. Waiting until a block is fully
-/// surplus keeps the configured limit a floor the user actually gets, at the
-/// cost of retaining up to one extra block's worth of rows above it.
-///
-/// Retention is measured in stored rows rather than rendered rows so this stays
-/// O(blocks) and can run on every processed batch: stored rows are what the
-/// budget is actually about, and scanning each grid for its last row of content
-/// would put a full grid walk on the PTY path.
 pub(super) fn trim_scrollback_blocks(
     screen: &mut Screen,
     viewport: &Viewport,
 ) {
     let max_rows = viewport.rows as usize + screen.grid.scrollback_limit as usize;
-    let mut retained = retained_budget_rows(screen, viewport);
-    let mut evicted_blocks = 0;
-    let mut evicted_rows = 0_u64;
-    for block in &screen.scrollback_blocks {
-        let block_rows = command_block_rendered_rows_len(block) + 1;
-        if retained.saturating_sub(block_rows) < max_rows {
-            break;
-        }
-        retained -= block_rows;
-        evicted_rows += block_rows as u64;
-        evicted_blocks += 1;
-    }
-    if evicted_blocks == 0 {
-        return;
-    }
-    screen.scrollback_blocks.drain(..evicted_blocks);
-    screen.completed_block_rows -= evicted_rows as usize;
-    *screen.archived_kitty_anchors.get_mut() = None;
-    screen.rendered_row_base += evicted_rows;
-    if screen.offset != 0 {
+    let active_rows = active_budget_rows(screen, viewport);
+    if screen.archive.trim(active_rows, max_rows) && screen.offset != 0 {
         screen.offset = screen.offset.min(rendered_scrollback_len(screen, viewport));
     }
 }
 
-fn retained_budget_rows(
+// Use stored rows so trimming stays O(blocks) on the PTY path.
+fn active_budget_rows(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
-    let grid_rows = match &screen.page_memory {
+    match &screen.page_memory {
         Some(page) => {
             page.page_starts.first().copied().unwrap_or_default() + viewport.rows as usize
         }
         None => screen.grid.rows.len(),
-    };
-    screen.completed_block_rows + grid_rows
+    }
 }
 
 fn active_block_is_unfinished_prompt_or_command(screen: &Screen) -> bool {
@@ -699,9 +615,7 @@ pub(super) fn clear_command_history_blocks(
     if page_memory_active(screen) {
         return;
     }
-    screen.scrollback_blocks.clear();
-    screen.completed_block_rows = 0;
-    *screen.archived_kitty_anchors.get_mut() = None;
+    screen.archive.clear();
     screen.offset = 0;
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
 }
@@ -710,8 +624,8 @@ pub(super) fn retain_images(
     screen: &mut Screen,
     mut keep: impl FnMut(&PlacedImage) -> bool,
 ) {
-    for block in &mut screen.scrollback_blocks {
-        block.images.retain(|_, img| keep(img));
+    for images in screen.archive.images_mut() {
+        images.retain(|_, img| keep(img));
     }
     screen.images.retain(|_, img| keep(img));
 }
@@ -720,7 +634,7 @@ pub(crate) fn rendered_rows_len_for_viewport(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
-    screen.completed_block_rows + active_block_rendered_rows_len_for_viewport(screen, viewport)
+    screen.archive.rendered_rows() + active_block_rendered_rows_len_for_viewport(screen, viewport)
 }
 
 pub(super) fn cursor_viewport_row(
@@ -736,7 +650,7 @@ pub(super) fn cursor_viewport_row(
     let visible_rows = rendered_len.min(viewport.rows).max(1);
     let row_offset = viewport.rows.saturating_sub(visible_rows);
     let rendered_top = rendered_len.saturating_sub(visible_rows);
-    let rendered_cursor = (screen.completed_block_rows as u32)
+    let rendered_cursor = (screen.archive.rendered_rows() as u32)
         .saturating_add(active_row_index(screen, viewport) as u32);
     row_offset
         + rendered_cursor
@@ -781,7 +695,7 @@ pub(crate) fn reading_position(
     }
     Some(ReadingPosition {
         top: rendered_scrollback_len(screen, viewport).saturating_sub(screen.offset),
-        archived_rows: screen.rendered_row_base,
+        archived_rows: screen.archive.row_base(),
         active_rows_popped: screen.grid.total_popped,
     })
 }
@@ -795,10 +709,11 @@ pub(crate) fn restore_reading_position(
         return false;
     };
     let archived_evictions = screen
-        .rendered_row_base
+        .archive
+        .row_base()
         .saturating_sub(position.archived_rows);
     let mut top = position.top.saturating_sub(archived_evictions as u32);
-    let active_start = screen.completed_block_rows as u32;
+    let active_start = screen.archive.rendered_rows() as u32;
     if top >= active_start {
         let active_evictions = screen
             .grid
@@ -829,11 +744,7 @@ fn active_block_has_pty_backed_content(
 /// Rendered rows occupied by the retained completed blocks, separators
 /// included.
 pub(super) fn completed_block_rendered_rows_len(screen: &Screen) -> u64 {
-    screen.completed_block_rows as u64
-}
-
-pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
-    block.grid.rows.len()
+    screen.archive.rendered_rows() as u64
 }
 
 pub(super) fn active_block_rendered_rows_len(screen: &Screen) -> usize {
@@ -891,7 +802,7 @@ fn extend_rows_for_images<'a>(
             &screen.images,
             index,
             &virtual_anchors,
-            screen.completed_block_rows,
+            screen.archive.rendered_rows(),
         ) else {
             continue;
         };
@@ -953,196 +864,6 @@ fn row_has_visible_content(row: &Row) -> bool {
         || row.prompt_start
         || row.output_start
         || row.has_visible_paint()
-}
-
-pub(super) fn page_count_for_lines(lines_per_page: u32) -> u32 {
-    (144 / lines_per_page.max(1)).max(1)
-}
-
-pub(super) fn page_memory_active(screen: &Screen) -> bool {
-    screen.page_memory.is_some()
-}
-
-pub(super) fn activate_page_memory(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    lines_per_page: u32,
-) {
-    let lines_per_page = lines_per_page.max(viewport.rows).max(1);
-    if screen.page_memory.is_some() {
-        resize_page_memory(screen, viewport, lines_per_page);
-        if let Some(page) = screen.page_memory.as_mut() {
-            page.display_top = page
-                .display_top
-                .min(lines_per_page.saturating_sub(viewport.rows));
-        }
-        return;
-    }
-
-    let view = screen_viewport(screen, viewport);
-    let page_count = page_count_for_lines(lines_per_page) as usize;
-    let page0_start = view.top_index(screen.grid.rows.len());
-    let required_tail_rows = page_count * lines_per_page as usize;
-    let current_tail_rows = screen.grid.rows.len().saturating_sub(page0_start);
-    if current_tail_rows < required_tail_rows {
-        let missing = required_tail_rows - current_tail_rows;
-        for _ in 0..missing {
-            screen.grid.rows.push_back(Row::new_styled(
-                viewport.cols,
-                screen.grid.default_fg,
-                screen.grid.default_fg_source,
-                screen.grid.default_bg,
-                screen.grid.default_bg_source,
-            ));
-        }
-    }
-    let page_starts = (0..page_count)
-        .map(|idx| page0_start + idx * lines_per_page as usize)
-        .collect();
-    screen.page_memory = Some(PageMemory {
-        lines_per_page,
-        page_starts,
-        active_page: 0,
-        display_top: 0,
-    });
-    screen.offset = 0;
-}
-
-/// Drop page memory and return the grid to ordinary scrollback storage.
-///
-/// Page memory is the terminal's power-up-off state here, so a hard reset has
-/// to be able to get back to it -- while it is active, viewport scrolling is
-/// disabled entirely and nothing else ever clears it. Activation padded the
-/// grid out to the full page span, so that padding leaves with it; otherwise
-/// the leftover page storage would surface as scrollback the user never wrote.
-pub(super) fn deactivate_page_memory(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    let Some(page) = screen.page_memory.take() else {
-        return;
-    };
-    let page0_start = page.page_starts.first().copied().unwrap_or(0);
-    let keep = page0_start + viewport.rows as usize;
-    if screen.grid.rows.len() > keep {
-        clear_in_range(&mut screen.images, keep, screen.grid.rows.len());
-        grid::sized::erase_split_at(&mut screen.grid, keep);
-        screen
-            .grid
-            .record_scrolled_rows(keep..screen.grid.rows.len());
-        screen.grid.rows.truncate(keep);
-    }
-    while screen.grid.rows.len() < viewport.rows as usize {
-        screen.grid.rows.push_back(Row::new_styled(
-            viewport.cols,
-            screen.grid.default_fg,
-            screen.grid.default_fg_source,
-            screen.grid.default_bg,
-            screen.grid.default_bg_source,
-        ));
-    }
-    screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
-    screen.offset = 0;
-    let limit = screen.grid.scrollback_limit;
-    crate::feature::apply_scrollback_limit(screen, viewport, limit);
-}
-
-pub(super) fn resize_page_memory(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    lines_per_page: u32,
-) {
-    let lines_per_page = lines_per_page.max(viewport.rows).max(1);
-    let Some(page) = screen.page_memory.as_mut() else {
-        activate_page_memory(screen, viewport, lines_per_page);
-        return;
-    };
-
-    let page_count = page_count_for_lines(lines_per_page) as usize;
-    let active_page = page.active_page.min(page_count.saturating_sub(1) as u32);
-    let display_top = page
-        .display_top
-        .min(lines_per_page.saturating_sub(viewport.rows));
-    let page0_start = page.page_starts.first().copied().unwrap_or(0);
-    let old_stride = page.lines_per_page as usize;
-    let new_stride = lines_per_page as usize;
-    let retained_pages = page_count.min(page.page_starts.len());
-    if old_stride != new_stride {
-        let retained_rows = old_stride.min(new_stride);
-        for &start in &page.page_starts[..retained_pages] {
-            grid::sized::erase_split_at(&mut screen.grid, start + retained_rows);
-        }
-
-        let grid = &mut screen.grid;
-        let first_moved_row = page0_start + retained_rows;
-        grid.record_scrolled_rows(first_moved_row..grid.rows.len());
-        let mut old_rows = grid.rows.split_off(page0_start);
-        for index in 0..page_count {
-            if index < retained_pages {
-                grid.rows.extend(old_rows.drain(..retained_rows));
-                old_rows.drain(..old_stride - retained_rows);
-            }
-            grid.rows
-                .resize_with(page0_start + (index + 1) * new_stride, || {
-                    Row::new_styled(
-                        viewport.cols,
-                        grid.default_fg,
-                        grid.default_fg_source,
-                        grid.default_bg,
-                        grid.default_bg_source,
-                    )
-                });
-        }
-        crate::image::retain_image_roots(&mut screen.images, |image| {
-            let Some(offset) = image.row.checked_sub(page0_start) else {
-                return true;
-            };
-            let index = offset / old_stride;
-            let line = offset % old_stride;
-            if index >= retained_pages || line >= retained_rows {
-                return false;
-            }
-            image.row = page0_start + index * new_stride + line;
-            true
-        });
-    }
-    page.lines_per_page = lines_per_page;
-    page.page_starts = (0..page_count)
-        .map(|idx| page0_start + idx * lines_per_page as usize)
-        .collect();
-    page.active_page = active_page;
-    page.display_top = display_top;
-}
-
-pub(super) fn page_rows(screen: &Screen) -> Option<u32> {
-    screen.page_memory.as_ref().map(|page| page.lines_per_page)
-}
-
-pub(super) fn ensure_page_memory(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    if screen.page_memory.is_none() {
-        activate_page_memory(screen, viewport, viewport.rows);
-    }
-}
-
-pub(super) fn page_viewport(
-    screen: &Screen,
-    viewport: &Viewport,
-    page_number: u16,
-) -> Option<Viewport> {
-    let page_number = page_number.max(1) as usize;
-    let Some(page) = screen.page_memory.as_ref() else {
-        return (page_number == 1).then_some(screen_viewport(screen, viewport));
-    };
-    let page_index = page_number - 1;
-    let page_start = *page.page_starts.get(page_index)?;
-    Some(Viewport {
-        rows: page.lines_per_page,
-        cols: viewport.cols,
-        top: page_start,
-    })
 }
 
 /// Create the default tab-stop pattern: a stop every 8 columns
@@ -1430,10 +1151,7 @@ pub(super) fn resize_screen(
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
     grid::sized::erase_outside_size(&mut screen.grid, usize::MAX, new_rows);
-    for block in &mut screen.scrollback_blocks {
-        grid::sized::erase_outside_size(&mut block.grid, usize::MAX, new_rows);
-    }
-    *screen.archived_kitty_anchors.get_mut() = None;
+    screen.archive.erase_unfit_sized_text(new_rows);
 
     let old_viewport = Viewport {
         rows: old_rows,
@@ -1441,11 +1159,11 @@ pub(super) fn resize_screen(
         top: 0,
     };
     let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
-    let mut active_top = top.and_then(|row| row.checked_sub(screen.completed_block_rows));
-    let mut archived_top = top.filter(|&row| row < screen.completed_block_rows);
+    let completed_rows = screen.archive.rendered_rows();
+    let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
+    let mut archived_top = top.filter(|&row| row < completed_rows);
     if new_cols != old_cols {
-        (screen.completed_block_rows, archived_top) =
-            reflow_command_blocks(&mut screen.scrollback_blocks, new_cols, archived_top);
+        archived_top = screen.archive.reflow(new_cols, archived_top);
     }
     if page_memory_active(screen) {
         resize_page_grid(screen, old_cols, new_cols, new_rows);
@@ -1467,7 +1185,7 @@ pub(super) fn resize_screen(
             top: 0,
         };
         let mapped_top =
-            archived_top.unwrap_or(screen.completed_block_rows + active_top.unwrap_or(0));
+            archived_top.unwrap_or(screen.archive.rendered_rows() + active_top.unwrap_or(0));
         screen.offset =
             rendered_scrollback_len(screen, &viewport).saturating_sub(mapped_top as u32);
     }
@@ -1481,45 +1199,6 @@ pub(super) fn resize_screen(
     for (col, stop) in screen.tab_stops.iter_mut().enumerate().skip(first_new_col) {
         *stop = col.is_multiple_of(8);
     }
-}
-
-fn resize_page_grid(
-    screen: &mut Screen,
-    old_cols: u32,
-    new_cols: u32,
-    new_rows: u32,
-) {
-    // Page starts and cursor rows address fixed slots. Reflowing or trimming
-    // the grid as scrollback would shift those slots and could discard pages.
-    if new_cols != old_cols {
-        let grid = &mut screen.grid;
-        grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
-        for row in &mut grid.rows {
-            if row.wrapped {
-                let cols = row.line_attr.display_cols(row.len());
-                let new_display_cols = row.line_attr.display_cols(new_cols);
-                row.wrap_end = Some(
-                    row.wrap_end
-                        .unwrap_or(cols as usize)
-                        .min(cols.min(new_display_cols) as usize),
-                );
-            }
-            row.resize_styled(
-                new_cols,
-                grid.default_fg,
-                grid.default_fg_source,
-                grid.default_bg,
-                grid.default_bg_source,
-            );
-        }
-        screen.cursor.col = screen.cursor.col.min(new_cols.saturating_sub(1));
-    }
-    screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
-    if let Some(saved) = &mut screen.saved_cursor {
-        saved.cursor.row = saved.cursor.row.min(new_rows.saturating_sub(1));
-        saved.cursor.col = saved.cursor.col.min(new_cols.saturating_sub(1));
-    }
-    screen.offset = 0;
 }
 
 fn resize_scrolling_grid(
@@ -1653,54 +1332,6 @@ fn insertion_column(
     }
 }
 
-fn reflow_command_blocks(
-    blocks: &mut [CommandBlock],
-    new_cols: u32,
-    mut old_top: Option<usize>,
-) -> (usize, Option<usize>) {
-    let mut completed_rows = 0;
-    let mut new_top = None;
-    for block in blocks {
-        let old_rows = command_block_rendered_rows_len(block);
-        let row_here = old_top.filter(|&row| row <= old_rows);
-        let mut positions: Vec<_> = row_here
-            .filter(|&row| row < old_rows)
-            .map(|row| grid::ReflowPosition { row, col: 0 })
-            .into_iter()
-            .collect();
-        let image_start = positions.len();
-        let ids = track_image_positions(&block.images, &mut positions);
-        grid::reflow_rows(&mut block.grid, new_cols, &mut positions, usize::MAX);
-        block.prompt_markers = command_block_prompt_markers(&block.grid);
-        restore_image_positions(
-            &block.grid,
-            ids,
-            &positions[image_start..],
-            0,
-            &mut block.images,
-        );
-        let new_rows = command_block_rendered_rows_len(block);
-        if row_here.is_some() {
-            let row = positions[..image_start]
-                .first()
-                .map_or(new_rows, |position| position.row);
-            new_top = Some(completed_rows + row);
-        }
-        old_top = old_top.and_then(|row| row.checked_sub(old_rows + 1));
-        completed_rows += new_rows + 1;
-    }
-    (completed_rows, new_top)
-}
-
-fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
-    grid.rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.prompt_start)
-        .map(|(index, row)| (index, row.exit_status))
-        .collect()
-}
-
 #[cfg(test)]
 mod integration_tests {
     use config41::StatusLineMode;
@@ -1765,7 +1396,7 @@ mod integration_tests {
             }
             if archived {
                 term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
-                assert_eq!(term.active.scrollback_blocks.len(), 1);
+                assert_eq!(term.active.archive.blocks().len(), 1);
             }
             let top = if archived { 3 } else { 2 };
             let offset = super::rendered_scrollback_len(&term.active, &term.viewport) - top;
@@ -1921,7 +1552,7 @@ mod integration_tests {
         assert_eq!(viewport_top(&term), reading_top);
         term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ ");
         assert_eq!(viewport_top(&term), reading_top);
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.archive.blocks().len(), 1);
 
         term.set_viewport_offset(0);
         let live_top = viewport_top(&term);
@@ -2148,7 +1779,8 @@ mod integration_tests {
     }
 
     fn retained_rows(term: &TestTerm) -> usize {
-        super::retained_budget_rows(&term.active, &term.viewport)
+        term.active.archive.rendered_rows()
+            + super::active_budget_rows(&term.active, &term.viewport)
     }
 
     /// Rows the oldest retained block would take with it, which is how far
@@ -2156,7 +1788,8 @@ mod integration_tests {
     /// once the rows behind it fill the budget on their own.
     fn oldest_block_rows(term: &TestTerm) -> usize {
         term.active
-            .scrollback_blocks
+            .archive
+            .blocks()
             .first()
             .map_or(0, |block| super::command_block_rendered_rows_len(block) + 1)
     }
@@ -2176,8 +1809,8 @@ mod integration_tests {
             );
         }
 
-        assert!(!term.active.scrollback_blocks.is_empty());
-        assert!(term.active.rendered_row_base > 0);
+        assert!(!term.active.archive.blocks().is_empty());
+        assert!(term.active.archive.row_base() > 0);
     }
 
     #[test]
@@ -2236,8 +1869,8 @@ mod integration_tests {
         term.process(
             b"\x1b]133;A\x07$next\x1b]133;B\x07\r\n\x1b]133;C\x07next\r\nmore\r\nlast\r\n",
         );
-        let history = term.active.scrollback_blocks.len();
-        let base = term.active.rendered_row_base;
+        let history = term.active.archive.blocks().len();
+        let base = term.active.archive.row_base();
         let rows = retained_rows(&term);
         let live_rows = term.active.grid.rows.len();
         let budget = term.viewport.rows as usize + 12;
@@ -2247,15 +1880,15 @@ mod integration_tests {
         for sequence in [b"\x1b[1U".as_slice(), b"\x1b[25t", b"\x1b[1V", b"\x1b[1U"] {
             term.process(sequence);
             assert!(term.active.grid.rows.len() > budget);
-            assert_eq!(term.active.scrollback_blocks.len(), history);
-            assert_eq!(term.active.rendered_row_base, base);
+            assert_eq!(term.active.archive.blocks().len(), history);
+            assert_eq!(term.active.archive.row_base(), base);
             assert_eq!(retained_rows(&term), rows);
         }
 
         term.process(b"\x1b[!p");
         assert!(term.active.page_memory.is_none());
         assert_eq!(term.active.grid.rows.len(), live_rows);
-        assert_eq!(term.active.scrollback_blocks.len(), history);
+        assert_eq!(term.active.archive.blocks().len(), history);
         assert_eq!(retained_rows(&term), rows);
     }
 
@@ -2266,7 +1899,7 @@ mod integration_tests {
         for command in 0..5 {
             run_command_block(&mut term, &format!("$cmd{command}"), 3);
         }
-        assert!(!term.active.scrollback_blocks.is_empty());
+        assert!(!term.active.archive.blocks().is_empty());
 
         term.process(b"\x1b]133;A\x07$long\x1b]133;B\x07\r\n\x1b]133;C\x07");
         for line in 0..200 {
@@ -2274,7 +1907,7 @@ mod integration_tests {
         }
 
         assert!(
-            term.active.scrollback_blocks.is_empty(),
+            term.active.archive.blocks().is_empty(),
             "a command that fills the whole budget should push every older block out"
         );
         assert!(retained_rows(&term) <= budget);
@@ -2308,7 +1941,7 @@ mod integration_tests {
         // selections and search spans are holding those numbers.
         term.set_scrollback_policy(6);
 
-        assert!(term.active.rendered_row_base > 0);
+        assert!(term.active.archive.row_base() > 0);
         let after = commands_by_rendered_row(&term);
         assert!(
             after.len() < before.len(),
@@ -2569,7 +2202,7 @@ mod integration_tests {
             assert_eq!(image.clip_bottom_row, None);
 
             term.process(b"\r\x1b]133;A\x07next");
-            let block = term.active.scrollback_blocks.last().unwrap();
+            let block = term.active.archive.blocks().last().unwrap();
             assert_eq!(block.grid.rows.len(), 3);
             assert_eq!(block.images.len(), 1);
             assert_eq!(term.cursor(), (0, 4));
@@ -2644,7 +2277,7 @@ mod integration_tests {
         let snap = crate::snapshot::snapshot_terminal(&mut term);
         assert_eq!(snap.rows.len(), 5);
         assert_eq!(snap.cursor, Some((0, 4)));
-        assert_eq!(term.active.completed_block_rows, 2);
+        assert_eq!(term.active.archive.rendered_rows(), 2);
         assert_eq!(term.active.grid.rows.len(), 1);
         assert_eq!(view::rendered_rows_len(&term.active, &term.viewport), 7);
         assert!(compact_block_images(&term).iter().any(|image| {
@@ -2652,8 +2285,8 @@ mod integration_tests {
         }));
 
         term.process(b"\x1b]133;A\x07new");
-        assert_eq!(term.active.scrollback_blocks[0].grid.rows.len(), 1);
-        assert_eq!(term.active.scrollback_blocks[1].grid.rows.len(), 1);
+        assert_eq!(term.active.archive.blocks()[0].grid.rows.len(), 1);
+        assert_eq!(term.active.archive.blocks()[1].grid.rows.len(), 1);
         assert_eq!(term.active.grid.rows.len(), 1);
         term.process(b"\x1b_Ga=d,d=i,i=42,p=11,q=2\x1b\\");
         assert_eq!(view::rendered_rows_len(&term.active, &term.viewport), 5);
@@ -2671,10 +2304,10 @@ mod integration_tests {
         );
 
         term.process(b"\x1b]133;A\x07next");
-        let block = term.active.scrollback_blocks.last().unwrap();
+        let block = term.active.archive.blocks().last().unwrap();
         assert_eq!(block.grid.rows.len(), 4);
         assert_eq!(block.images.len(), 1);
-        assert_eq!(term.active.completed_block_rows, 5);
+        assert_eq!(term.active.archive.rendered_rows(), 5);
         assert_eq!(term.active.grid.rows.len(), 1);
         assert_eq!(term.cursor(), (0, 4));
 
@@ -3088,38 +2721,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn growing_page_stride_preserves_adjacent_pages() {
-        let mut term = TestTerm::new_80x24();
-        term.process(b"A\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1;/wAA/w==\x1b\\");
-        term.process(b"\x1b[1UB\x1b_Ga=T,f=32,s=1,v=1,i=2,C=1;AP8A/w==\x1b\\\x1b[1V");
-        term.resize(80, 25);
-        assert_eq!(visible_row_text(&term, 0).trim_end(), "A");
-        assert_eq!(visible_row_text(&term, 24).trim_end(), "");
-        term.process(b"\x1b[1U");
-        assert_eq!(visible_row_text(&term, 0).trim_end(), "B");
-        let anchors: Vec<_> = term
-            .active
-            .images
-            .values()
-            .map(|image| (image.row, image.col))
-            .collect();
-        assert_eq!(anchors, [(0, 1), (25, 1)]);
-    }
-
-    #[test]
-    fn shrinking_page_stride_drops_only_each_pages_truncated_rows() {
-        let mut term = TestTerm::new_80x24();
-        term.allow_host_resize();
-        term.process(b"\x1b[1U\x1b[1V\x1b[25tA");
-        term.process(b"\x1b[1U\x1b[HB\x1b[1V\x1b[1;2HC\x1b[S\x1b[24;1HZ");
-        term.process(b"\x1b[24t");
-        assert_eq!(visible_row_text(&term, 0).trim_end(), "AC");
-        assert_eq!(visible_row_text(&term, 23).trim_end(), "");
-        term.process(b"\x1b[1U");
-        assert_eq!(visible_row_text(&term, 0).trim_end(), "B");
-    }
-
-    #[test]
     fn terminal_requested_resize_rebases_images_once() {
         let mut direct = TestTerm::new(5, 30, 0, 16, 8);
         let mut requested = TestTerm::new(5, 30, 0, 16, 8);
@@ -3141,62 +2742,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn host_resize_preserves_page_rows_with_small_scrollback_limit() {
-        for new_cols in [4, 5, 6] {
-            let mut term = TestTerm::new(5, 6, 100, 16, 8);
-            term.process(b"12345\x1b[1UABCDE\r\nFGHIJ\x1b[2;3H");
-
-            term.resize(new_cols, 5);
-
-            let retained_cols = new_cols.min(5) as usize;
-            assert_eq!(
-                visible_row_text(&term, 0).trim_end(),
-                &"ABCDE"[..retained_cols]
-            );
-            assert_eq!(
-                visible_row_text(&term, 1).trim_end(),
-                &"FGHIJ"[..retained_cols]
-            );
-            assert_eq!(term.cursor(), (1, 2));
-            term.process(b"\x1b[1V");
-            assert_eq!(
-                visible_row_text(&term, 0).trim_end(),
-                &"12345"[..retained_cols]
-            );
-        }
-    }
-
-    #[test]
-    fn full_viewport_scroll_at_end_of_page_keeps_other_pages_intact() {
-        for command in [b"\x1b[S".as_slice(), b"\n", b"\x1bD", b"\x1bE"] {
-            let mut term = TestTerm::new(5, 6, 100, 16, 8);
-            term.process(b"12345\x1b[1UABCDE\r\nFGHIJ\x1b[6;1H");
-
-            term.process(command);
-
-            assert_eq!(visible_row_text(&term, 0), "FGHIJ");
-            assert_eq!(visible_row_text(&term, 5), "     ");
-            term.process(b"\x1b[1V");
-            assert_eq!(visible_row_text(&term, 0), "12345");
-        }
-    }
-
-    #[test]
-    fn applying_settings_keeps_live_pages_outside_the_scrollback_limit() {
-        let mut term = TestTerm::new(5, 6, 2, 16, 8);
-        term.process(b"12345\x1b[1UABCDE");
-        let config = config41::Config {
-            scrollback_lines: 2,
-            ..Default::default()
-        };
-        term.inner
-            .apply_settings(crate::settings::RuntimeSettings::from(&config));
-        assert_eq!(visible_row_text(&term, 0), "ABCDE");
-        term.process(b"\x1b[1V");
-        assert_eq!(visible_row_text(&term, 0), "12345");
-    }
-
-    #[test]
     fn rendered_alternate_screen_links_follow_both_rows_after_scroll() {
         let mut term = TestTerm::new(5, 2, 100, 16, 8);
         term.process(b"\x1b[?1049hfirst\r\n\x1b]8;;https://one.example\x1b\\A\r\n\x1b]8;;https://two.example\x1b\\B");
@@ -3213,17 +2758,6 @@ mod integration_tests {
                 Some(url)
             );
         }
-    }
-
-    #[test]
-    fn line_feed_advances_the_view_within_a_long_page() {
-        let mut term = TestTerm::new(5, 6, 100, 16, 8);
-        term.process(b"\x1b[72tABCDE\r\nFGHIJ\x1b[6;1H");
-
-        term.process(b"\n");
-
-        assert_eq!(visible_row_text(&term, 0), "FGHIJ");
-        assert_eq!(grid_row_text(&term, 0), "ABCDE");
     }
 
     #[test]
@@ -3631,7 +3165,7 @@ mod integration_tests {
         );
 
         term.process(b"\x1b[3J");
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
     }
 
     #[test]

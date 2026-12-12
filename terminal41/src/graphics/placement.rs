@@ -60,7 +60,7 @@ pub(super) fn prepare_kitty_placement(
     let previous_slot = if kitty_image_id != 0 && cmd.placement_id != 0 {
         find_physical_placement(&screen.images, store, kitty_image_id, cmd.placement_id).or_else(
             || {
-                screen.scrollback_blocks.iter().rev().find_map(|block| {
+                screen.archive.blocks().iter().rev().find_map(|block| {
                     find_physical_placement(&block.images, store, kitty_image_id, cmd.placement_id)
                 })
             },
@@ -140,7 +140,8 @@ pub(super) fn prepare_kitty_placement(
                     .into_iter()
                     .flat_map(|screen| {
                         let archived = screen
-                            .scrollback_blocks
+                            .archive
+                            .blocks()
                             .iter()
                             .flat_map(|block| block.images.values());
                         screen.images.values().chain(archived)
@@ -209,13 +210,13 @@ pub(super) fn commit_kitty_placement(
         && let Some(placement_id) = placement.kitty_placement_id
     {
         if let Some(parent) = existing
-            && let Some(block) = screen
-                .scrollback_blocks
-                .iter_mut()
+            && let Some(images) = screen
+                .archive
+                .images_mut()
                 .rev()
-                .find(|block| block.images.contains_key(&parent))
+                .find(|images| images.contains_key(&parent))
         {
-            crate::image::move_relative_descendants(&mut block.images, &mut screen.images, parent);
+            crate::image::move_relative_descendants(images, &mut screen.images, parent);
         }
         remove_kitty_physical_placement(screen, kitty_image_id, placement_id);
         if store
@@ -259,7 +260,8 @@ fn virtual_descendants_after_placement(
     let index = store.placement_index();
     let from_block = replaced.and_then(|id| {
         screen
-            .scrollback_blocks
+            .archive
+            .blocks()
             .iter()
             .rev()
             .find(|block| block.images.contains_key(&id))
@@ -293,8 +295,8 @@ pub(super) fn remove_kitty_physical_placement(
         img.kitty_image_id != Some(image_id) || img.kitty_placement_id != Some(placement_id)
     };
     screen.images.retain(keep);
-    for block in &mut screen.scrollback_blocks {
-        block.images.retain(keep);
+    for images in screen.archive.images_mut() {
+        images.retain(keep);
     }
 }
 

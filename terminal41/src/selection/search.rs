@@ -624,10 +624,10 @@ impl SearchLayout {
         let active_base = screen::active_block_document_base(screen);
         let active_start = active_base - popped;
         Self {
-            first: if screen.scrollback_blocks.is_empty() {
+            first: if screen.archive.blocks().is_empty() {
                 active_base
             } else {
-                screen.rendered_row_base
+                screen.archive.row_base()
             },
             active_start,
             active_base,
@@ -898,7 +898,7 @@ mod tests {
         );
 
         term.process(b"\x1b]133;A\x07prompt");
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.archive.blocks().len(), 1);
         term.inner.update_search(SearchAction::Open);
         term.inner.update_search(SearchAction::Append("  "));
         term.inner.refresh_search_matches(None);
@@ -1070,9 +1070,11 @@ mod tests {
     #[test]
     fn find_does_not_join_hard_lines_or_command_blocks() {
         let mut term = TestTerm::new(4, 8, 100, 16, 8);
-        term.process(b"abcd\r\nefgh\x1b]133;A\x07ijkl");
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
-        term.inner.active.scrollback_blocks[0].grid.rows[1].wrapped = true;
+        term.process(b"abcd\r\nefghi\x1b[2K\x1b[2;1H\x1b]133;A\x07ijkl");
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        let rows = &term.active.archive.blocks()[0].grid.rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].wrapped);
         for query in ["de", "hi"] {
             term.inner.update_search(SearchAction::Open);
             term.inner.update_search(SearchAction::Append(query));

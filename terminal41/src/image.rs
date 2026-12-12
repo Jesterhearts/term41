@@ -1605,7 +1605,7 @@ mod tests {
             for (width, right_anchor) in [(4, (1, 1)), (8, (0, 5))] {
                 term.resize(width, 6);
                 let images = if archive {
-                    &term.active.scrollback_blocks[0].images
+                    &term.active.archive.blocks()[0].images
                 } else {
                     &term.active.images
                 };

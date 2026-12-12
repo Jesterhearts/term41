@@ -7,8 +7,9 @@ use crate::color::ColorSource;
 use crate::dec::color::DEFAULT_TEXT_BG_INDEX;
 use crate::dec::color::erase_background_color;
 use crate::dec::color::table_color;
+use crate::screen::grid::Grid;
 
-struct PaletteColorRemap<'a> {
+pub(super) struct PaletteColorRemap<'a> {
     new_text_fg: Srgb<u8>,
     new_text_bg: Srgb<u8>,
     new_status_fg: Srgb<u8>,
@@ -18,6 +19,17 @@ struct PaletteColorRemap<'a> {
 }
 
 impl<'a> PaletteColorRemap<'a> {
+    pub(super) fn remap_archived_grid(
+        &self,
+        grid: &mut Grid,
+    ) {
+        grid.default_fg = self.text_fg(grid.default_fg, grid.default_fg_source);
+        grid.default_bg = self.text_bg(grid.default_bg, grid.default_bg_source);
+        for row in &mut grid.rows {
+            remap_row_palette_colors(row, self, false);
+        }
+    }
+
     fn new(
         new_palette: &'a ColorPalette,
         dec_color: &'a DecColorState,
@@ -151,14 +163,7 @@ fn remap_screen_palette_colors(
     for row in &mut screen.grid.rows {
         remap_row_palette_colors(row, remap, false);
     }
-    *screen.archived_kitty_anchors.get_mut() = None;
-    for block in &mut screen.scrollback_blocks {
-        block.grid.default_fg = remap.text_fg(block.grid.default_fg, block.grid.default_fg_source);
-        block.grid.default_bg = remap.text_bg(block.grid.default_bg, block.grid.default_bg_source);
-        for row in &mut block.grid.rows {
-            remap_row_palette_colors(row, remap, false);
-        }
-    }
+    screen.archive.remap_palette(remap);
     if let Some(status) = screen.status_line.as_mut() {
         remap_row_palette_colors(&mut status.row, remap, true);
     }

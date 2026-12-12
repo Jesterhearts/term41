@@ -219,7 +219,7 @@ mod terminal_effects_tests {
                 ShellIntegrationPhase::Prompt
             );
             assert!(!term.trusted_shell_prompt());
-            assert_eq!(term.active.scrollback_blocks.len(), 1);
+            assert_eq!(term.active.archive.blocks().len(), 1);
             assert!(
                 term.active.grid.rows[0]
                     .cells
@@ -354,8 +354,8 @@ mod command_block_tests {
         term.process(b"old");
         term.process(b"\x1b]133;A\x07$ ");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
-        assert!(row_text(&term.active.scrollback_blocks[0].grid.rows[0]).starts_with("old"));
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
     }
 
@@ -367,13 +367,13 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ prompt");
         term.process(b"\x1b[2J");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
-        assert!(row_text(&term.active.scrollback_blocks[0].grid.rows[0]).starts_with("old"));
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
         assert!(row_text(&term.active.grid.rows[0]).trim().is_empty());
 
         term.process(b"\x1b[3J");
 
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -384,7 +384,7 @@ mod command_block_tests {
         term.process(b"alt");
         term.process(b"\x1b]133;A\x07");
 
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
         assert!(row_text(&term.active.grid.rows[0]).starts_with("alt"));
     }
 
@@ -395,7 +395,7 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07");
         term.process(b"\x1b]133;A\x07$ ");
 
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
         assert!(term.active.grid.rows[0].prompt_start);
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
     }
@@ -408,9 +408,9 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ ");
         term.process(b"\x1b]133;A\x07");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 2);
-        assert!(row_text(&term.active.scrollback_blocks[0].grid.rows[0]).starts_with("old"));
-        assert!(row_text(&term.active.scrollback_blocks[1].grid.rows[0]).starts_with("$ "));
+        assert_eq!(term.active.archive.blocks().len(), 2);
+        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("old"));
+        assert!(row_text(&term.active.archive.blocks()[1].grid.rows[0]).starts_with("$ "));
         assert!(term.active.grid.rows[0].prompt_start);
     }
 
@@ -425,8 +425,8 @@ mod command_block_tests {
         term.process(b"\r\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
         term.process(b"\r\n\x1b]133;C\x07running");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
-        assert!(row_text(&term.active.scrollback_blocks[0].grid.rows[0]).starts_with("$ old"));
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("$ old"));
         assert!(
             row_text(&term.active.grid.rows[0]).starts_with("$ abc"),
             "{}",
@@ -449,8 +449,8 @@ mod command_block_tests {
         term.process(b"\r\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
         term.process(b"\r\n\x1b]133;C\x07running");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
-        assert!(row_text(&term.active.scrollback_blocks[0].grid.rows[0]).starts_with("$ old"));
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("$ old"));
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ abc"));
         assert!(row_text(&term.active.grid.rows[1]).starts_with("ghijk"));
     }
@@ -462,11 +462,11 @@ mod command_block_tests {
         // Readline reprints PS1, then skips command cells it already painted.
         term.process(b"\r\x1b]133;A\x07$ \x1b]133;B\x07\x1b[21C");
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ cd Documents/Projects"));
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
 
         term.process(b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
         assert!(
-            row_text(&term.active.scrollback_blocks[0].grid.rows[0])
+            row_text(&term.active.archive.blocks()[0].grid.rows[0])
                 .starts_with("$ cd Documents/Projects")
         );
     }
@@ -479,7 +479,7 @@ mod command_block_tests {
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ abcdef"));
         assert!(row_text(&term.active.grid.rows[1]).starts_with("ghijk"));
         assert_eq!(term.cursor(), (1, 5));
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -490,7 +490,7 @@ mod command_block_tests {
         assert!(row_text(&term.active.grid.rows[0]).starts_with("header"));
         assert!(row_text(&term.active.grid.rows[1]).starts_with("$ cd /tmp"));
         assert_eq!(term.cursor(), (1, 9));
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -503,9 +503,9 @@ mod command_block_tests {
         term.process(b"\x1b]133;D;130\x07");
         term.process(b"\x1b]133;A\x07$ ");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.archive.blocks().len(), 1);
         assert_eq!(
-            term.active.scrollback_blocks[0].grid.rows[0].exit_status,
+            term.active.archive.blocks()[0].grid.rows[0].exit_status,
             Some(130)
         );
         assert!(row_text(&term.active.grid.rows[0]).starts_with("$ "));
@@ -579,11 +579,11 @@ mod command_block_tests {
         term.process(b"\x1b]133;D;0\x07");
         term.process(b"\x1b]133;A\x07$ two\x1b]133;B\x07");
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.archive.blocks().len(), 1);
         term.resize(6, 6);
 
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
-        assert!(row_text(&term.active.scrollback_blocks[0].grid.rows[0]).starts_with("$ one"));
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert!(row_text(&term.active.archive.blocks()[0].grid.rows[0]).starts_with("$ one"));
     }
 
     #[test]
@@ -622,7 +622,7 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ y\x1b]133;B\x07");
         term.resize(12, 4);
 
-        let block = &term.active.scrollback_blocks[0];
+        let block = &term.active.archive.blocks()[0];
         assert!(block.grid.rows.iter().all(|row| row.len() == 12));
         assert!(
             block
@@ -643,7 +643,7 @@ mod command_block_tests {
         term.process(b"\x1b]133;A\x07$ y\x1b]133;B\x07");
         term.resize(6, 4);
 
-        let block_text = term.active.scrollback_blocks[0]
+        let block_text = term.active.archive.blocks()[0]
             .grid
             .rows
             .iter()

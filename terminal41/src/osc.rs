@@ -1311,7 +1311,7 @@ mod tests {
         term.process(b"\x1b]4;196;#123456\x07\x1b8");
 
         assert_eq!(
-            term.active.scrollback_blocks[0].grid.rows[0].fg[0],
+            term.active.archive.blocks()[0].grid.rows[0].fg[0],
             palette::Srgb::new(0x12, 0x34, 0x56)
         );
         assert_eq!(term.active.fg, palette::Srgb::new(0x12, 0x34, 0x56));
@@ -1331,7 +1331,7 @@ mod tests {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
         term.process(b"\x1b[48;5;196mold\x1b]133;A\x07new\x1b]12;#123456\x07");
 
-        let block = &term.active.scrollback_blocks[0];
+        let block = &term.active.archive.blocks()[0];
         assert_eq!(
             block.grid.default_bg_source,
             crate::color::ColorSource::Indexed(196)
@@ -1602,7 +1602,7 @@ mod tests {
         dispatch_osc(&mut term, b"133;D;7");
         assert_eq!(term.visible_row(2).exit_status, Some(7));
         assert!(term.visible_row(2).prompt_start);
-        assert!(term.active.scrollback_blocks.is_empty());
+        assert!(term.active.archive.blocks().is_empty());
     }
 
     #[test]
@@ -1954,7 +1954,8 @@ mod process_tests {
         emit_prompt(&mut term, "$ second", 2, 1);
         let first = term
             .active
-            .scrollback_blocks
+            .archive
+            .blocks()
             .iter()
             .flat_map(|block| block.grid.rows.iter())
             .find(|r| r.prompt_start)
@@ -2089,6 +2090,6 @@ mod process_tests {
             )
             .is_none()
         );
-        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        assert_eq!(term.active.archive.blocks().len(), 1);
     }
 }

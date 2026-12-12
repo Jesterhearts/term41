@@ -327,7 +327,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let mut rows = Vec::new();
     debug_span!("copying visible rows").in_scope(|| {
         let mut blocks = crate::screen::completed_document_blocks(&terminal.active).peekable();
-        let mut active_base = terminal.active.rendered_row_base;
+        let mut active_base = terminal.active.archive.row_base();
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
             if terminal.on_alt_screen {
@@ -338,7 +338,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
                 continue;
             }
             let document_row =
-                terminal.active.rendered_row_base + u64::from(rendered_view_top) + u64::from(row);
+                terminal.active.archive.row_base() + u64::from(rendered_view_top) + u64::from(row);
             while let Some(&(base, block)) = blocks.peek() {
                 let next = base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;
                 if document_row < next {

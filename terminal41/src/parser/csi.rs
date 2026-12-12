@@ -1276,7 +1276,7 @@ pub(crate) fn csi_apply(
             {
                 let page_rows = screen::page_rows(screen).unwrap_or(rows.max(viewport.rows));
                 for screen in [&mut *screen, &mut *stash] {
-                    screen::activate_page_memory(
+                    screen::resize_page_memory(
                         screen,
                         &Viewport {
                             rows,

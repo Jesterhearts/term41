@@ -140,9 +140,9 @@ impl crate::Terminal {
                 screen.image_cell_size = cell_size;
                 for placement in screen.images.values_mut().chain(
                     screen
-                        .scrollback_blocks
-                        .iter_mut()
-                        .flat_map(|block| block.images.values_mut()),
+                        .archive
+                        .images_mut()
+                        .flat_map(|images| images.values_mut()),
                 ) {
                     placement.update_cell_size(cell_size);
                 }
