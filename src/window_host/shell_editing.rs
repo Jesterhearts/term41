@@ -61,12 +61,14 @@ fn prepare_shell_input(
         editing.suspended = true;
         return;
     }
-    if editing.sent.is_some() && !editing.suspended {
+    if editing.prompt == prompt && (editing.sent.is_some() || editing.suspended) {
         return;
     }
-    if (editing.suspended && editing.prompt == prompt)
-        || !terminal41::view::shell_prompt_is_empty(terminal)
-    {
+    if !terminal41::view::shell_prompt_is_empty(terminal) {
+        if editing.sent.take().is_some() {
+            editor.clear();
+            editing.confirmed = None;
+        }
         return;
     }
     editor.clear();
@@ -197,7 +199,10 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07already typed");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(editing.sent.is_none());
-        term.process(b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        term.process(
+            b"\r\n\x1b]133;A;term41=test-token;bash=1\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        let prompt = term.shell_prompt_id();
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_eq!(editing.sent, Some((String::new(), 0)));
         assert!(!editing.suspended);
@@ -209,10 +214,11 @@ mod tests {
         term.process(b"echo hello");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(!editor.is_empty());
-        term.process(b"\r\x1b[2K\x1b]133;A\x07$ ");
+        term.process(b"\r\x1b[2K\x1b]133;A;term41=test-token;bash=1\x07$ ");
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(!editing.suspended);
         term.process(b"\x1b]133;B;term41=test-token\x07echo hello");
+        assert_eq!(term.shell_prompt_id(), prompt);
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert_eq!(editor.view(&EditorSettings::default()).text, "echo hello");
         term.process(b"\r\n\x1b]133;C\x07hello\r\n");
@@ -264,6 +270,87 @@ mod tests {
         suspend_shell_editing_at(&mut endpoint, submitted);
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn batched_shell_transition_discards_the_previous_prompt_draft() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::input::apply_terminal_effects;
+        use super::super::insert_command_editor_text;
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        assert!(insert_command_editor_text(&mut host, tab, "old draft".into()).unwrap());
+        assert_eq!(
+            read_pty_until(&mut reader, b"old draft", timeout),
+            b"old draft"
+        );
+        let mut processor = terminal41::TerminalProcessor::new();
+        let effects = {
+            let mut terminal = host.input.endpoints[&tab].terminal.lock();
+            let old_prompt = terminal.shell_prompt_id().unwrap();
+            let effects = processor.process_bytes(
+                &mut terminal,
+                b"old draft\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07",
+            );
+            assert_ne!(terminal.shell_prompt_id().unwrap(), old_prompt);
+            effects
+        };
+        apply_terminal_effects(&mut host, tab, effects);
+
+        let endpoint = &host.input.endpoints[&tab];
+        assert!(shell_editing_active(endpoint));
+        assert!(endpoint.command_editor.is_empty());
+        assert!(
+            host.render.input_state.lock().command_editor_views[&tab]
+                .text
+                .is_empty()
+        );
+        assert!(insert_command_editor_text(&mut host, tab, "new draft".into()).unwrap());
+        assert_eq!(
+            read_pty_until(&mut reader, b"new draft", timeout),
+            b"new draft"
+        );
+    }
+
+    #[test]
+    fn different_nonempty_prompt_invalidates_the_draft_without_taking_ownership() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let mut editor = CommandEditor::new();
+        let mut editing = ShellEditing::default();
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("old draft".into()),
+            &EditorSettings::default(),
+        );
+        editing.sent = Some(("old draft".into(), 9));
+        editing.confirmed = Some(editor.clone());
+
+        term.process(b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07already typed");
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        assert!(editor.is_empty());
+        assert!(editing.sent.is_none());
+        assert!(editing.confirmed.is_none());
     }
 
     #[test]
