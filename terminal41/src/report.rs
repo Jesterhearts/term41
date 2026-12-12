@@ -896,14 +896,14 @@ fn xtgettcap_value(
         "kf10" | "k;" => Some(b"\x1b[21~"),
         "kf11" => Some(b"\x1b[23~"),
         "kf12" => Some(b"\x1b[24~"),
-        "kf13" => Some(b"\x1b[25~"),
-        "kf14" => Some(b"\x1b[26~"),
-        "kf15" => Some(b"\x1b[28~"),
-        "kf16" => Some(b"\x1b[29~"),
-        "kf17" => Some(b"\x1b[31~"),
-        "kf18" => Some(b"\x1b[32~"),
-        "kf19" => Some(b"\x1b[33~"),
-        "kf20" => Some(b"\x1b[34~"),
+        "kf13" => Some(b"\x1b[1;2P"),
+        "kf14" => Some(b"\x1b[1;2Q"),
+        "kf15" => Some(b"\x1b[1;2R"),
+        "kf16" => Some(b"\x1b[1;2S"),
+        "kf17" => Some(b"\x1b[15;2~"),
+        "kf18" => Some(b"\x1b[17;2~"),
+        "kf19" => Some(b"\x1b[18;2~"),
+        "kf20" => Some(b"\x1b[19;2~"),
         _ => None,
     }
 }
@@ -969,6 +969,16 @@ mod integration_tests {
             term.take_pending_output(),
             b"\x1bP1+r544E=787465726D2D323536636F6C6F72;636F6C6F7273=323536;6B6631=1B4F50\x1b\\"
         );
+    }
+
+    #[test]
+    fn xtgettcap_does_not_advertise_function_keys_beyond_kf20() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        for number in 21..=63 {
+            let capability = super::hex_encode(format!("kf{number}").as_bytes());
+            term.process(format!("\x1bP+q{capability}\x1b\\").as_bytes());
+            assert_eq!(term.take_pending_output(), b"\x1bP0+r\x1b\\", "kf{number}");
+        }
     }
 
     #[test]

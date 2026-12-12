@@ -768,6 +768,19 @@ pub(crate) fn legacy_encode_named(
     c1_mode: C1Mode,
     vt52_mode: bool,
 ) -> Option<Vec<u8>> {
+    let shifted_function_key = match (key, vt52_mode) {
+        (NamedKey::F13, false) => Some(NamedKey::F1),
+        (NamedKey::F14, false) => Some(NamedKey::F2),
+        (NamedKey::F15, false) => Some(NamedKey::F3),
+        (NamedKey::F16, false) => Some(NamedKey::F4),
+        (NamedKey::F17, false) => Some(NamedKey::F5),
+        (NamedKey::F18, false) => Some(NamedKey::F6),
+        (NamedKey::F19, false) => Some(NamedKey::F7),
+        (NamedKey::F20, false) => Some(NamedKey::F8),
+        _ => None,
+    };
+    let (key, mods) =
+        shifted_function_key.map_or((key, mods), |key| (key, mods | ModifiersState::SHIFT));
     let mod_param = legacy_modifier_param(mods);
 
     if let Some(mut bytes) = legacy_direct_key(key, mods, c1_mode) {
@@ -838,7 +851,6 @@ pub(crate) fn legacy_encode_named(
         };
     }
 
-    // F5-F20 use tilde-style: CSI code [;mod] ~. DEC skips 22, 27, and 30.
     let fkey_code = match key {
         NamedKey::F5 => Some(15),
         NamedKey::F6 => Some(17),
@@ -1699,6 +1711,122 @@ mod kitty_encode_tests {
             };
             assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor)).as_bytes()));
             assert_eq!(encode(false), normal);
+        }
+    }
+
+    #[test]
+    fn legacy_f13_through_f20_and_xtgettcap_match_xterm_256color() {
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>()
+        };
+        for (name, key, sequence) in [
+            ("kf13", NamedKey::F13, b"\x1b[1;2P".as_slice()),
+            ("kf14", NamedKey::F14, b"\x1b[1;2Q"),
+            ("kf15", NamedKey::F15, b"\x1b[1;2R"),
+            ("kf16", NamedKey::F16, b"\x1b[1;2S"),
+            ("kf17", NamedKey::F17, b"\x1b[15;2~"),
+            ("kf18", NamedKey::F18, b"\x1b[17;2~"),
+            ("kf19", NamedKey::F19, b"\x1b[18;2~"),
+            ("kf20", NamedKey::F20, b"\x1b[19;2~"),
+        ] {
+            let capability = hex(name.as_bytes());
+            let value = hex(sequence);
+            terminal.process(format!("\x1bP+q{capability}\x1b\\").as_bytes());
+            assert_eq!(
+                terminal.take_pending_output(),
+                format!("\x1bP1+r{capability}={value}\x1b\\").as_bytes()
+            );
+
+            let eight_bit_sequence = [&[0x9B], &sequence[2..]].concat();
+            for app_cursor in [false, true] {
+                for (c1_mode, expected) in [
+                    (C1Mode::SevenBit, sequence),
+                    (C1Mode::EightBit, eight_bit_sequence.as_slice()),
+                ] {
+                    assert_eq!(
+                        legacy_encode_named(
+                            key,
+                            ModifiersState::empty(),
+                            app_cursor,
+                            c1_mode,
+                            false
+                        )
+                        .as_deref(),
+                        Some(expected),
+                        "{key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_f13_through_f20_merge_implicit_shift_with_held_modifiers() {
+        use ModifiersState as M;
+
+        for (mods, f15, f20) in [
+            (M::SHIFT, b"\x1b[1;2R", b"\x1b[19;2~"),
+            (M::ALT, b"\x1b[1;4R", b"\x1b[19;4~"),
+            (M::CONTROL, b"\x1b[1;6R", b"\x1b[19;6~"),
+            (M::ALT | M::CONTROL, b"\x1b[1;8R", b"\x1b[19;8~"),
+            (M::all(), b"\x1b[1;8R", b"\x1b[19;8~"),
+            (M::SUPER, b"\x1b[1;2R", b"\x1b[19;2~"),
+        ] {
+            for (key, expected) in [
+                (NamedKey::F15, f15.as_slice()),
+                (NamedKey::F20, f20.as_slice()),
+            ] {
+                assert_eq!(
+                    legacy_encode_named(key, mods, false, C1Mode::SevenBit, false).as_deref(),
+                    Some(expected),
+                    "{key:?} with {mods:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extended_function_key_boundaries_in_legacy_vt52_and_kitty_modes() {
+        for (key, expected) in [(NamedKey::F13, b"\x1b[25~"), (NamedKey::F20, b"\x1b[34~")] {
+            assert_eq!(
+                legacy_encode_named(key, ModifiersState::empty(), false, C1Mode::SevenBit, true)
+                    .as_deref(),
+                Some(expected.as_slice())
+            );
+        }
+
+        for key in [NamedKey::F21, NamedKey::F24, NamedKey::F25, NamedKey::F35] {
+            for mods in [ModifiersState::empty(), ModifiersState::all()] {
+                assert_eq!(
+                    legacy_encode_named(key, mods, false, C1Mode::SevenBit, false),
+                    None
+                );
+            }
+        }
+
+        for (key, physical, expected) in [
+            (NamedKey::F13, KeyCode::F13, b"\x1b[57376;5u"),
+            (NamedKey::F20, KeyCode::F20, b"\x1b[57383;5u"),
+            (NamedKey::F21, KeyCode::F21, b"\x1b[57384;5u"),
+            (NamedKey::F35, KeyCode::F35, b"\x1b[57398;5u"),
+        ] {
+            let key = Key::Named(key);
+            assert_eq!(
+                encode(
+                    &key,
+                    &key,
+                    PhysicalKey::Code(physical),
+                    ModifiersState::CONTROL,
+                    KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
+                    KittyKeyEventType::Press,
+                )
+                .as_deref(),
+                Some(expected.as_slice())
+            );
         }
     }
 
