@@ -217,8 +217,8 @@ fn legacy_key_end(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::TEST_TIMEOUT;
-    use crate::tests::stepped_writer;
+    use crate::TEST_TIMEOUT;
+    use crate::writer::tests::stepped_writer;
 
     #[test]
     fn encoded_key_runs_cannot_end_mid_key_or_cross_into_paste() {
