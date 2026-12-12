@@ -729,11 +729,8 @@ mod tests {
 
     #[test]
     fn preparing_a_recording_times_out_while_the_quota_has_another_owner() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-lock-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let prepared = RecorderControl::prepare(directory.join("held.rec")).unwrap();
         let destination = directory.join("blocked.rec");
         let Err(error) = RecorderControl::prepare(destination.clone()) else {
@@ -742,17 +739,13 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(!destination.exists());
         prepared.cancel_and_wait();
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn incomplete_eviction_restores_a_completed_recording() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-rollback-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let destination = directory.join("new.rec");
         let prepared = RecorderControl::prepare(destination.clone()).unwrap();
         let old = directory.join("old.rec");
@@ -779,16 +772,12 @@ mod tests {
         assert_eq!(std::fs::read(old).unwrap(), b"keep");
         assert_eq!(protected.metadata().unwrap().len(), MAX_RECORDINGS_BYTES);
         std::fs::set_permissions(protected, original_permissions).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn a_recording_start_recovers_evictions_interrupted_before_commit() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-recovery-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let prepared = RecorderControl::prepare(directory.join("new.rec")).unwrap();
         let staging = directory.join(".evicting");
         std::fs::create_dir(&staging).unwrap();
@@ -824,7 +813,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(std::fs::read(recovered.path()).unwrap(), b"original");
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn recording_with_writer(
@@ -869,8 +857,8 @@ mod tests {
             assert!(Instant::now() < deadline, "PTY did not buffer the tail");
             thread::sleep(Duration::from_millis(1));
         }
-        let path =
-            std::env::temp_dir().join(format!("term41-recording-tail-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tail.rec");
         let (recorder, completed) = recording_with_writer(File::create_new(&path).unwrap());
         let closing = recorder.begin_finish().unwrap();
         closing.drain(Some(&terminal_worker));
@@ -893,9 +881,7 @@ mod tests {
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::Complete
         ));
-        let recorded = std::fs::read(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(recorded, b"tail");
+        assert_eq!(std::fs::read(path).unwrap(), b"tail");
     }
 
     struct BlockedWriter {
@@ -1202,11 +1188,8 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-drain-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let path = directory.join("shell.rec");
         let recorder = RecorderControl::new();
         let (finished, completed) = mpsc::channel();
@@ -1282,16 +1265,12 @@ mod tests {
             .position(|bytes| bytes == b"\r\nrecording-start\r\n")
             .expect("recorded start marker");
         assert!(recorded[start..].starts_with(expected.as_bytes()));
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn starting_a_recording_prunes_completed_files_and_preserves_active_files() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-quota-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let active = directory.join("active.rec");
         let recorder = RecorderControl::new();
         let (finished, completed) = mpsc::channel();
@@ -1335,17 +1314,13 @@ mod tests {
         assert!(canceled.exists());
         prepared.cancel_and_wait();
         assert!(!canceled.exists());
-        std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(remaining, (false, true, true));
     }
 
     #[test]
     fn canceling_preparation_at_quota_preserves_completed_recordings() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-cancel-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let canceled = directory.join("canceled.rec");
         RecorderControl::prepare(canceled.clone())
             .unwrap()
@@ -1377,23 +1352,19 @@ mod tests {
             .cancel_and_wait();
         assert!(!canceled.exists());
         assert!(completed.iter().all(|path| path.exists()));
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn activation_failure_at_quota_releases_the_reservation() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-quota-failure-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let path = directory.join("new.rec");
         RecorderControl::prepare(path.clone())
             .unwrap()
             .cancel_and_wait();
         let completed = directory.join("completed.rec");
         std::fs::write(&completed, b"keep").unwrap();
-        let active: Vec<_> = (0..MAX_RECORDINGS_BYTES / MAX_RECORDING_BYTES as u64)
+        let _active: Vec<_> = (0..MAX_RECORDINGS_BYTES / MAX_RECORDING_BYTES as u64)
             .map(|index| {
                 let file = File::create_new(directory.join(format!("active-{index}.rec"))).unwrap();
                 file.lock().unwrap();
@@ -1427,18 +1398,12 @@ mod tests {
             .open(directory.join(".quota.lock"))
             .unwrap();
         quota.try_lock().unwrap();
-        drop(quota);
-        drop(active);
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn read_only_recordings_use_their_actual_size() {
-        let directory = std::env::temp_dir().join(format!(
-            "term41-recording-read-only-test-{}-{}",
-            std::process::id(),
-            NEXT_RECORDING.fetch_add(1, Ordering::Relaxed),
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
         let active = RecorderControl::prepare(directory.join("active.rec")).unwrap();
         let mut read_only = Vec::new();
         for index in 0..8 {
@@ -1459,6 +1424,5 @@ mod tests {
         for (path, permissions) in read_only {
             std::fs::set_permissions(path, permissions).unwrap();
         }
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

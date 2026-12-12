@@ -544,7 +544,39 @@ fn image_frame_limit_includes_the_status_and_dimensions() {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) fn open_test_worker(script: &str) -> ProcessClipboard {
+pub(super) fn scripted_test_worker(
+    script: &'static [(&'static [u8], &'static [u8])]
+) -> (ProcessClipboard, std::thread::JoinHandle<()>) {
+    use std::os::unix::net::UnixStream;
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let timeout = crate::worker::REQUEST_TIMEOUT;
+    server.set_read_timeout(Some(timeout)).unwrap();
+    let peer = std::thread::spawn(move || {
+        for (expected, response) in [(&[PING][..], &[OK][..])].iter().chain(script) {
+            let request = read_frame(&mut server).expect("expected a clipboard request");
+            assert_eq!(request, *expected, "unexpected clipboard request");
+            write_frame(&mut server, response).unwrap();
+        }
+    });
+    let (exchanges, requests) = mpsc::sync_channel(1);
+    let input = client.try_clone().unwrap();
+    std::thread::spawn(move || run_transport(input, client, requests));
+    let mut clipboard = ProcessClipboard {
+        child: Arc::new(WorkerChild {
+            child: Mutex::new(None),
+            exchanges,
+        }),
+        failed: false,
+    };
+    clipboard
+        .exchange_before(vec![PING], Instant::now() + timeout)
+        .unwrap();
+    (clipboard, peer)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn open_test_worker(script: &str) -> ProcessClipboard {
     ProcessClipboard::open_command(
         Command::new("/bin/sh").args(["-c", script]),
         Instant::now() + crate::worker::REQUEST_TIMEOUT,

@@ -53,7 +53,7 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
         ..Default::default()
     })
     .unwrap();
-    let (report, reports) = mpsc::sync_channel(1);
+    let (report, reports) = mpsc::channel();
     std::thread::scope(|scope| {
         let worker = scope.spawn(move || {
             supervise(
@@ -62,7 +62,7 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
                 ScriptPermissions::default(),
                 &updates,
                 &|output| {
-                    let _ = report.try_send(output);
+                    let _ = report.send(output);
                 },
                 &|| {},
             )

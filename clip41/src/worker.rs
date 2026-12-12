@@ -603,6 +603,8 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::super::worker_process::scripted_test_worker;
     use super::*;
 
     #[test]
@@ -626,23 +628,14 @@ mod tests {
     #[test]
     fn an_unsupported_primary_selection_falls_back_without_affecting_the_system_clipboard() {
         use super::super::WriteOutcome;
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x02\x01primary", b"\x06"),
+            (b"\x02\x00copied", b"\x00"),
+            (b"\x01\x01", b"\x06"),
+            (b"\x01\x00", b"\x00external"),
+        ]);
         let mut backend = WorkerBackend {
-            clipboard: Some(PlatformClipboard::Process(
-                super::super::worker_process::open_test_worker(
-                    r"
-dd bs=1 count=5 of=/dev/null
-printf '\001\000\000\000\000'
-dd bs=1 count=13 of=/dev/null
-printf '\001\000\000\000\006'
-dd bs=1 count=12 of=/dev/null
-printf '\001\000\000\000\000'
-dd bs=1 count=6 of=/dev/null
-printf '\001\000\000\000\006'
-dd bs=1 count=6 of=/dev/null
-printf '\011\000\000\000\000external'
-",
-                ),
-            )),
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
             ..Default::default()
         };
         let primary = ClipboardKind::Primary;
@@ -661,6 +654,7 @@ printf '\011\000\000\000\000external'
         );
         assert_eq!(backend.get(primary, true).unwrap(), "primary");
         assert_eq!(backend.get(clipboard, false).unwrap(), "external");
+        peer.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -669,25 +663,15 @@ printf '\011\000\000\000\000external'
         use arboard::Error;
 
         use super::super::WriteOutcome;
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x02\x01primary", b"\x06"),
+            (b"\x02\x00older", b"\x06"),
+            (b"\x02\x00copied", b"\x00"),
+            (b"\x01\x00", b"\x06"),
+            (b"\x01\x00", b"\x02lost"),
+        ]);
         let mut backend = WorkerBackend {
-            clipboard: Some(PlatformClipboard::Process(
-                super::super::worker_process::open_test_worker(
-                    r"
-dd bs=1 count=5 of=/dev/null
-printf '\001\000\000\000\000'
-dd bs=1 count=13 of=/dev/null
-printf '\001\000\000\000\006'
-dd bs=1 count=11 of=/dev/null
-printf '\001\000\000\000\006'
-dd bs=1 count=12 of=/dev/null
-printf '\001\000\000\000\000'
-dd bs=1 count=6 of=/dev/null
-printf '\001\000\000\000\006'
-dd bs=1 count=6 of=/dev/null
-printf '\005\000\000\000\002lost'
-",
-                ),
-            )),
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
             ..Default::default()
         };
         let primary = ClipboardKind::Primary;
@@ -732,27 +716,20 @@ printf '\005\000\000\000\002lost'
             WriteOutcome::LocalOnly
         );
         assert_eq!(backend.get(clipboard, true).unwrap(), "local");
+        peer.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn supported_selection_errors_do_not_read_or_overwrite_the_local_buffer() {
         use arboard::Error;
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x01\x01", b"\x01"),
+            (b"\x02\x01blocked", b"\x04"),
+            (b"\x01\x01", b"\x05"),
+        ]);
         let mut backend = WorkerBackend {
-            clipboard: Some(PlatformClipboard::Process(
-                super::super::worker_process::open_test_worker(
-                    r"
-dd bs=1 count=5 of=/dev/null
-printf '\001\000\000\000\000'
-dd bs=1 count=6 of=/dev/null
-printf '\001\000\000\000\001'
-dd bs=1 count=13 of=/dev/null
-printf '\001\000\000\000\004'
-dd bs=1 count=6 of=/dev/null
-printf '\001\000\000\000\005'
-",
-                ),
-            )),
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
             ..Default::default()
         };
         let kind = ClipboardKind::Primary;
@@ -774,6 +751,7 @@ printf '\001\000\000\000\005'
             Err(Error::ConversionFailure)
         ));
         assert_eq!(backend.fallback_text(kind).unwrap(), "previous selection");
+        peer.join().unwrap();
     }
 
     #[test]
