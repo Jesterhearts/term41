@@ -27,16 +27,31 @@ minimum-rust:
 
 graphics-and-clipboard:
   stage: test
+  variables:
+    WAYLAND_RENDERER_TESTS: &wayland_renderer_tests >-
+      renderer::r#impl::tests::consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes
+      renderer::r#impl::tests::open_menus_emit_no_completion_foreground_or_background_geometry
+      renderer::r#impl::tests::geometry_tests::visible_blinking_text_schedules_its_next_phase
   before_script:
     - apt-get update
     - apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
   script:
-    - WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored --nocapture --skip consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes
-    - WGPU_BACKEND=gl cargo test --locked -p renderer-hw41 --no-default-features -- --ignored --nocapture --skip consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes
+    - |
+      (
+        set -eu
+        set --
+        for test_name in $WAYLAND_RENDERER_TESTS; do
+          set -- "$@" --skip "$test_name"
+        done
+        WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored --nocapture "$@"
+        WGPU_BACKEND=gl cargo test --locked -p renderer-hw41 --no-default-features -- --ignored --nocapture "$@"
+      )
     - xvfb-run -a cargo test --locked -p term41 --test worker_processes clipboard_worker_answers_ping_and_exits_on_input_close -- --ignored
 
 wayland-renderer:
   stage: test
+  variables:
+    WAYLAND_RENDERER_TESTS: *wayland_renderer_tests
   before_script:
     - apt-get update
     - apt-get install -y --no-install-recommends libxkbcommon-dev mesa-vulkan-drivers weston
@@ -69,8 +84,11 @@ wayland-renderer:
           remaining=$((remaining - 1))
           sleep 0.1
         done
-        WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan --lib \
-          consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes -- --ignored --nocapture
+        # Each Winit event loop needs its own test process.
+        for test_name in $WAYLAND_RENDERER_TESTS; do
+          WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan --lib \
+            "$test_name" -- --exact --ignored --nocapture
+        done
       )
 
 wayland-clipboard:
