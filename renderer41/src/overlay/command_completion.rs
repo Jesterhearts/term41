@@ -9,7 +9,7 @@ use crate::card::card_item_paint;
 use crate::card::card_paint;
 use crate::layout::FrameLayout;
 use crate::layout::command_completion_layout;
-use crate::layout::command_completion_list_y;
+use crate::layout::command_completion_popup;
 use crate::layout::truncate_command_label;
 
 pub enum CompletionPaint {
@@ -45,11 +45,11 @@ pub fn command_completion(
             ghost: true,
         });
     }
-    if editor.candidates.is_empty() {
+    let Some((list_y, visible_rows)) =
+        command_completion_popup(&completion, editor.candidates.len(), snap, layout)
+    else {
         return paint;
-    }
-
-    let visible_rows = editor.candidates.len().min(snap.viewport_rows as usize);
+    };
     let first_index = editor
         .candidate_index
         .saturating_add(1)
@@ -68,12 +68,25 @@ pub fn command_completion(
     let list_x = completion
         .x
         .min(layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w - list_w);
-    let list_y = command_completion_list_y(&completion, list_h, snap, layout);
-
-    paint.push(CompletionPaint::Rects(card_paint(
-        (list_x, list_y, list_w, list_h),
-        style,
-    )));
+    let (top, bottom) = if list_y < completion.y {
+        (layout.tab_bar_h, completion.y)
+    } else {
+        (
+            completion.y + layout.cell_h,
+            layout.tab_bar_h + snap.viewport_rows as f32 * layout.cell_h,
+        )
+    };
+    let [top, bottom] = [top, bottom].map(|edge| (edge - 0.5).ceil());
+    let mut card = card_paint((list_x, list_y, list_w, list_h), style);
+    card.retain_mut(|span| {
+        let (_, y, _, h) = span.rect;
+        let clipped_y = y.max(top);
+        let clipped_h = (y + h).min(bottom) - clipped_y;
+        span.rect.1 = clipped_y;
+        span.rect.3 = clipped_h;
+        clipped_h > 0.0
+    });
+    paint.push(CompletionPaint::Rects(card));
     for (row, candidate) in editor.candidates[first_index..first_index + visible_rows]
         .iter()
         .enumerate()
@@ -112,12 +125,10 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn narrow_popup_clips_wide_labels_and_opens_above_the_bottom_cursor() {
+    fn completion_fixture() -> (TermSnapshot, FrameLayout, CommandLineView) {
         let mut term = TestTerm::new(4, 4, 0, 16, 8);
         let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
-        let mut snap = (**snapshots.read()).clone();
-        snap.cursor = Some((3, 3));
+        let snap = (**snapshots.read()).clone();
         let layout = FrameLayout {
             cell_w: 8.0,
             cell_h: 16.0,
@@ -126,7 +137,6 @@ mod tests {
             tab_bar_h: 24.0,
             block_y_offset: 0.0,
         };
-        let style = CardStyle::new(&snap.palette, layout.cell_h);
         let editor = CommandLineView {
             text: String::new(),
             cursor: 0,
@@ -137,7 +147,14 @@ mod tests {
             candidates: vec!["\u{754c}\u{8a9e}abc".into(), "next".into()],
             candidate_index: 1,
         };
+        (snap, layout, editor)
+    }
 
+    #[test]
+    fn narrow_popup_clips_wide_labels_and_opens_above_the_bottom_cursor() {
+        let (mut snap, layout, editor) = completion_fixture();
+        snap.cursor = Some((3, 3));
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
         let paint = command_completion(&snap, &editor, &layout, &style);
         let [
             CompletionPaint::Label { label: ghost, .. },
@@ -167,14 +184,69 @@ mod tests {
         assert_eq!(selected.color, style.text);
         assert!(!highlight.is_empty());
         assert!(highlight.iter().all(|span| span.color == style.highlight));
+    }
 
+    #[test]
+    fn short_popup_keeps_the_selected_candidate_off_the_cursor_row() {
+        let (mut snap, mut layout, mut editor) = completion_fixture();
+        snap.viewport_rows = 2;
+        snap.cursor = Some((0, 3));
+        editor.candidates = ["one", "two", "end"].map(String::from).into();
+        editor.candidate_index = 2;
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+
+        for (block_offset, cursor_y, list_y) in [(0.0, 24.0, 40.0), (16.0, 40.0, 24.0)] {
+            layout.block_y_offset = block_offset;
+            let paint = command_completion(&snap, &editor, &layout, &style);
+            let [
+                CompletionPaint::Label {
+                    label: ghost,
+                    ghost: true,
+                    ..
+                },
+                CompletionPaint::Rects(card),
+                CompletionPaint::Rects(highlight),
+                CompletionPaint::Label {
+                    label: selected,
+                    ghost: false,
+                    ..
+                },
+            ] = paint.as_slice()
+            else {
+                panic!("expected ghost, card, highlight, and only the selected label");
+            };
+            assert_eq!(ghost.y, cursor_y);
+            assert_eq!(selected.y, list_y);
+            assert_eq!(selected.cells.concat(), "end");
+            assert_eq!(selected.color, style.text);
+            assert!(!card.is_empty());
+            assert!(!highlight.is_empty());
+            assert!(card.iter().chain(highlight).all(|span| {
+                let (_, y, _, h) = span.rect;
+                y >= list_y && y + h <= list_y + layout.cell_h
+            }));
+        }
+    }
+
+    #[test]
+    fn popup_with_no_spare_rows_preserves_only_the_ghost_preview() {
+        let (mut snap, layout, mut editor) = completion_fixture();
         snap.viewport_rows = 1;
         snap.cursor = Some((0, 3));
-        let short_popup = command_completion(&snap, &editor, &layout, &style);
-        let Some(CompletionPaint::Label { label, .. }) = short_popup.last() else {
-            panic!("expected the selected candidate");
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let paint = command_completion(&snap, &editor, &layout, &style);
+        let [
+            CompletionPaint::Label {
+                label, ghost: true, ..
+            },
+        ] = paint.as_slice()
+        else {
+            panic!("expected only the ghost preview");
         };
-        assert_eq!(label.cells.concat(), "ne\u{2026}");
-        assert_eq!(label.color, style.text);
+        assert_eq!((label.x, label.y), (36.0, 24.0));
+        assert_eq!(label.cells.concat(), "\u{2026}");
+
+        editor.completion = None;
+        assert!(command_completion(&snap, &editor, &layout, &style).is_empty());
     }
 }

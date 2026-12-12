@@ -391,7 +391,7 @@ pub fn command_completion_layout(
     Some(CommandCompletionLayout {
         x,
         y,
-        cursor_row: cursor_row.saturating_add(block_offset_rows),
+        cursor_row: snapshot_display_row(cursor_row, snap, block_offset_rows),
         cols: snap
             .viewport_cols
             .saturating_sub(((x - layout.gutter_px) / layout.cell_w).round() as u32)
@@ -403,48 +403,27 @@ pub fn status_border_thickness(cell_height: f32) -> f32 {
     1.0_f32.max((cell_height * 0.04).round())
 }
 
-pub fn command_completion_list_y(
+pub(crate) fn command_completion_popup(
     completion: &CommandCompletionLayout,
-    list_h: f32,
+    candidate_count: usize,
     snap: &TermSnapshot,
     layout: &FrameLayout,
-) -> f32 {
-    match command_editor_popup_side_for_row(completion.cursor_row, snap.viewport_rows) {
-        CommandEditorPopupSide::Below => (completion.y + layout.cell_h)
-            .min(layout.tab_bar_h + snap.viewport_rows as f32 * layout.cell_h - list_h)
-            .max(layout.tab_bar_h),
-        CommandEditorPopupSide::Above => (completion.y - list_h).max(layout.tab_bar_h),
+) -> Option<(f32, usize)> {
+    if completion.cursor_row >= snap.viewport_rows {
+        return None;
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommandEditorPopupSide {
-    Above,
-    Below,
-}
-
-fn command_editor_popup_side_for_row(
-    screen_row: u32,
-    viewport_rows: u32,
-) -> CommandEditorPopupSide {
-    if screen_row < viewport_rows.max(1) / 2 {
-        CommandEditorPopupSide::Below
+    let above = completion.cursor_row as usize;
+    let below = (snap.viewport_rows - completion.cursor_row - 1) as usize;
+    let visible_rows = candidate_count.min(above.max(below));
+    if visible_rows == 0 {
+        return None;
+    }
+    let y = if below >= above {
+        completion.y + layout.cell_h
     } else {
-        CommandEditorPopupSide::Above
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn command_editor_popup_side_chooses_from_editor_cursor_position() {
-    assert_eq!(
-        command_editor_popup_side_for_row(3, 24),
-        CommandEditorPopupSide::Below
-    );
-    assert_eq!(
-        command_editor_popup_side_for_row(12, 24),
-        CommandEditorPopupSide::Above
-    );
+        completion.y - visible_rows as f32 * layout.cell_h
+    };
+    Some((y, visible_rows))
 }
 
 pub fn truncate_command_label(
