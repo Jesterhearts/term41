@@ -753,12 +753,28 @@ max_persistent_history_per_dir = 75
 
     #[test]
     fn background_image_path_expands_env_var() {
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
+        const WALLPAPER_DIR: &str = "term41-test-wallpapers";
 
-        let cfg = parse("background_image = \"$HOME/term41-wallpaper.png\"");
-        let expected = Path::new(&home).join("term41-wallpaper.png");
+        // Set the fixture in a child process so parallel tests keep their
+        // environment.
+        if std::env::var("TERM41_TEST_WALLPAPER_DIR").as_deref() != Ok(WALLPAPER_DIR) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::background_image_path_expands_env_var"])
+                .env("TERM41_TEST_WALLPAPER_DIR", WALLPAPER_DIR)
+                .env_remove("HOME")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let cfg = parse("background_image = \"$TERM41_TEST_WALLPAPER_DIR/term41-wallpaper.png\"");
+        let expected = Path::new(WALLPAPER_DIR).join("term41-wallpaper.png");
         assert_eq!(cfg.background_image.as_deref(), Some(expected.as_path()));
     }
 

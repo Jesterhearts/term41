@@ -690,8 +690,6 @@ fn watch_config_events(
     refresh_watches(&mut paths, &mut watcher, config_path, current);
     let mut publication = ConfigPublication::default();
     let mut catalog_events = CatalogEvents::default();
-    let mut catalog_rescan = false;
-    let mut catalog_deadline = None;
     let mut scripts_deadline = None;
     loop {
         let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
@@ -705,10 +703,14 @@ fn watch_config_events(
             on_change(ConfigChange::default());
         }
         loads.start_pending(read_catalog);
-        let due = [publication.deadline(), catalog_deadline, scripts_deadline]
-            .into_iter()
-            .flatten()
-            .min();
+        let due = [
+            publication.deadline(),
+            catalog_events.deadline(),
+            scripts_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let wait_until = if loads.running != 0 {
             let check_results = Instant::now() + Duration::from_millis(25);
             Some(due.map_or(check_results, |at| at.min(check_results)))
@@ -731,22 +733,19 @@ fn watch_config_events(
                             publish_config(current, config_path, &mut catalogs, replacement, status)
                         });
                 let config_changed = change.is_some();
-                let catalog_due = catalog_deadline.take_if(|at| *at <= queued_at).is_some();
                 let scripts_changed = scripts_deadline.take_if(|at| *at <= queued_at).is_some();
                 if config_changed || scripts_changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
-                if config_changed || catalog_due {
-                    catalog_events.flush(
-                        &mut loads,
-                        current
-                            .lock()
-                            .as_ref()
-                            .map(|config| config.command_editor.completion_files.as_slice()),
-                        catalog_due,
-                        catalog_due && std::mem::take(&mut catalog_rescan),
-                    );
-                }
+                catalog_events.flush(
+                    &mut loads,
+                    current
+                        .lock()
+                        .as_ref()
+                        .map(|config| config.command_editor.completion_files.as_slice()),
+                    queued_at,
+                    config_changed,
+                );
                 if config_changed || scripts_changed {
                     on_change(change.unwrap_or_default());
                 }
@@ -754,16 +753,12 @@ fn watch_config_events(
             }
         };
         if event.need_rescan() {
-            // Missed events may include a new write. Earlier events can no
-            // longer confirm the contents we will read after the rescan.
-            catalog_events.reset();
             discard_external_watches(&mut paths, &mut watcher, |_| true);
             restore_config_dir_watch(&mut watcher, base);
             refresh_watches(&mut paths, &mut watcher, config_path, current);
             let deadline = Instant::now() + WATCH_DEBOUNCE;
             publication.rescan(deadline);
-            catalog_rescan = true;
-            catalog_deadline = Some(deadline);
+            catalog_events.rescan(deadline);
             scripts_deadline = Some(deadline);
             continue;
         }
@@ -805,7 +800,7 @@ fn watch_config_events(
         }
         let deadline = Instant::now() + WATCH_DEBOUNCE;
         if catalog_change.debounce {
-            catalog_deadline = Some(deadline);
+            catalog_events.debounce(deadline);
         }
         if impact.touches_config {
             record_config_publication(

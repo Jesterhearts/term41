@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use notify::Event;
 use notify::EventKind;
@@ -18,6 +19,12 @@ pub(super) struct CatalogEvents {
     changed: BTreeSet<PathBuf>,
     creating: BTreeMap<PathBuf, PendingCreate>,
     possible_links: BTreeSet<PathBuf>,
+    batch: Option<CatalogBatch>,
+}
+
+struct CatalogBatch {
+    deadline: Instant,
+    from_rescan: bool,
 }
 
 #[derive(Default)]
@@ -27,8 +34,35 @@ pub(super) struct CatalogEventChange {
 }
 
 impl CatalogEvents {
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.batch.as_ref().map(|batch| batch.deadline)
+    }
+
+    pub(super) fn rescan(
+        &mut self,
+        deadline: Instant,
+    ) {
+        // Lost events may include a new write, invalidating earlier
+        // confirmations.
+        *self = Self {
+            batch: Some(CatalogBatch {
+                deadline,
+                from_rescan: true,
+            }),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn debounce(
+        &mut self,
+        deadline: Instant,
+    ) {
+        self.batch
+            .get_or_insert(CatalogBatch {
+                deadline,
+                from_rescan: false,
+            })
+            .deadline = deadline;
     }
 
     pub(super) fn record(
@@ -111,12 +145,17 @@ impl CatalogEvents {
         &mut self,
         loads: &mut CatalogLoads,
         configured: Option<&[PathBuf]>,
-        batch_due: bool,
-        from_rescan: bool,
+        queued_at: Instant,
+        config_changed: bool,
     ) {
+        let batch = self.batch.take_if(|batch| batch.deadline <= queued_at);
+        if batch.is_none() && !config_changed {
+            return;
+        }
+
         // A config-only retry can change the configured files before the
         // catalog batch is due.
-        let (changed, links) = if batch_due {
+        let (changed, links, from_rescan) = if let Some(batch) = batch {
             let mut changed = std::mem::take(&mut self.changed);
             self.creating.retain(|path, create| {
                 if create.ready() {
@@ -126,9 +165,13 @@ impl CatalogEvents {
                     true
                 }
             });
-            (changed, std::mem::take(&mut self.possible_links))
+            (
+                changed,
+                std::mem::take(&mut self.possible_links),
+                batch.from_rescan,
+            )
         } else {
-            (BTreeSet::new(), BTreeSet::new())
+            (BTreeSet::new(), BTreeSet::new(), false)
         };
         if let Some(files) = configured {
             self.creating.retain(|path, _| files.contains(path));
@@ -138,5 +181,39 @@ impl CatalogEvents {
                 |path| links.contains(path),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn config_only_flush_does_not_consume_pending_catalog_rescan() {
+        let mut events = CatalogEvents::default();
+        let mut loads = CatalogLoads::new();
+        let existing = PathBuf::from("existing.toml");
+        let added = PathBuf::from("added.toml");
+        loads.request(std::slice::from_ref(&existing), |_| false, |_| false);
+        loads.pending.clear();
+
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        events.rescan(deadline);
+        let configured = [existing.clone(), added.clone()];
+
+        events.flush(&mut loads, Some(&configured), now, true);
+        assert_eq!(loads.pending.keys().collect::<Vec<_>>(), [&added]);
+        assert_eq!(events.deadline(), Some(deadline));
+        loads.pending.clear();
+
+        events.flush(&mut loads, Some(&configured), deadline, false);
+        assert_eq!(
+            loads.pending.keys().collect::<Vec<_>>(),
+            [&added, &existing]
+        );
+        assert_eq!(events.deadline(), None);
     }
 }
