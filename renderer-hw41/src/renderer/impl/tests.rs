@@ -35,7 +35,7 @@ fn device_loss_wakes_every_registered_render_host() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a Wayland compositor and GPU; set TERM41_TEST_WAYLAND_RENDERER=1"]
+#[ignore = "requires a Wayland compositor and graphics adapter"]
 fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes() {
     use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
     use terminal41::ColorSource;
@@ -43,15 +43,11 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     use winit::event_loop::EventLoop;
     use winit::platform::wayland::EventLoopBuilderExtWayland;
 
-    if std::env::var_os("TERM41_TEST_WAYLAND_RENDERER").is_none() {
-        eprintln!("Set TERM41_TEST_WAYLAND_RENDERER=1 to run the Wayland renderer test");
-        return;
-    }
     let event_loop = EventLoop::builder()
         .with_any_thread(true)
         .with_wayland()
         .build()
-        .unwrap();
+        .expect("connect to a running Wayland compositor");
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let window_attributes = Window::default_attributes()
         .with_title("term41 row mask regression")
@@ -74,7 +70,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let start = Instant::now();
     let mut renderer = Renderer::from_prepared(prepared, window, 0.5, false, VSync::Off, start)
         .expect("create Wayland renderer");
-    let cell_w = frame::frame_layout(&renderer, &fonts, &[]).cell_w;
+    let cell_w = fonts.cell_width as f32;
     let deep_image = VisibleImage {
         name: None,
         source_rect: None,

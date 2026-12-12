@@ -31,9 +31,47 @@ graphics-and-clipboard:
     - apt-get update
     - apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
   script:
-    - WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored --nocapture
-    - WGPU_BACKEND=gl cargo test --locked -p renderer-hw41 --no-default-features -- --ignored --nocapture
+    - WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored --nocapture --skip consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes
+    - WGPU_BACKEND=gl cargo test --locked -p renderer-hw41 --no-default-features -- --ignored --nocapture --skip consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes
     - xvfb-run -a cargo test --locked -p term41 --test worker_processes clipboard_worker_answers_ping_and_exits_on_input_close -- --ignored
+
+wayland-renderer:
+  stage: test
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends libxkbcommon-dev mesa-vulkan-drivers weston
+  script:
+    - |
+      (
+        set -eu
+        runtime_dir=$(mktemp -d)
+        export XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=wayland-ci
+        unset DISPLAY WAYLAND_SOCKET
+        weston --backend=headless-backend.so --shell=kiosk-shell.so --use-pixman \
+          --no-config --idle-time=0 --socket="$WAYLAND_DISPLAY" > "$runtime_dir/weston.log" 2>&1 &
+        weston_pid=$!
+        cleanup() {
+          status=$?
+          kill "$weston_pid" 2>/dev/null || true
+          wait "$weston_pid" 2>/dev/null || true
+          if [ "$status" -ne 0 ]; then
+            cat "$runtime_dir/weston.log" >&2
+          fi
+          rm -rf "$runtime_dir"
+        }
+        trap cleanup EXIT
+        remaining=100
+        until [ -S "$runtime_dir/$WAYLAND_DISPLAY" ]; do
+          if [ "$remaining" -eq 0 ] || ! kill -0 "$weston_pid" 2>/dev/null; then
+            echo 'Headless Weston did not start' >&2
+            exit 1
+          fi
+          remaining=$((remaining - 1))
+          sleep 0.1
+        done
+        WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan --lib \
+          consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes -- --ignored --nocapture
+      )
 
 wayland-clipboard:
   stage: test
