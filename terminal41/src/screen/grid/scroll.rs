@@ -166,6 +166,49 @@ fn trim_scrollback_to_limit(
     }
 }
 
+struct ScrollRect {
+    top: usize,
+    end: usize,
+    left: usize,
+    right: usize,
+    count: usize,
+}
+
+fn prepare_scroll_rect(
+    grid: &mut Grid,
+    viewport: &Viewport,
+    top: u32,
+    bottom: u32,
+    left: u32,
+    right: u32,
+    n: u32,
+) -> Option<ScrollRect> {
+    let first_visible = grid.ensure_viewport_rows(viewport);
+    let top = first_visible + top as usize;
+    let end = first_visible + bottom as usize + 1;
+    let left = left as usize;
+    let right = (right as usize + 1).min(grid.rows[top].cells.len());
+    if left >= right {
+        return None;
+    }
+    let count = (n as usize).min(end - top);
+    if count == 0 {
+        return None;
+    }
+    for row in top..end {
+        grid.track_selection_row(row);
+        sized::erase_intersecting(grid, row, left..right, false);
+        super::rect::erase_wide_at_rect_edges(grid, row, left, right);
+    }
+    Some(ScrollRect {
+        top,
+        end,
+        left,
+        right,
+        count,
+    })
+}
+
 pub(crate) fn scroll_up_in_rect(
     grid: &mut Grid,
     viewport: &Viewport,
@@ -176,33 +219,26 @@ pub(crate) fn scroll_up_in_rect(
     right: u32,
     n: u32,
 ) {
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    let abs_top = first_visible + top as usize;
-    let end = first_visible + bottom as usize + 1;
-    let l = left as usize;
-    let r = (right as usize + 1).min(grid.rows[abs_top].cells.len());
-    if l >= r {
+    let Some(ScrollRect {
+        top,
+        end,
+        left,
+        right,
+        count,
+    }) = prepare_scroll_rect(grid, viewport, top, bottom, left, right, n)
+    else {
         return;
-    }
-    let n = (n as usize).min(end - abs_top);
-    if n == 0 {
-        return;
-    }
-    for row in abs_top..end {
-        grid.track_selection_row(row);
-        sized::erase_intersecting(grid, row, l..r, false);
-        super::rect::erase_wide_at_rect_edges(grid, row, l, r);
+    };
+
+    for row in top..end - count {
+        let cells = grid.rows[row + count].snap_range(left, right);
+        grid.rows[row].paste_range(&cells, left, cells.cells.len());
     }
 
-    for row in abs_top..end - n {
-        let cells = grid.rows[row + n].snap_range(l, r);
-        grid.rows[row].paste_range(&cells, l, cells.cells.len());
+    for row in end - count..end {
+        clear_range(grid, row, left..right);
     }
-
-    for row in end - n..end {
-        clear_range(grid, row, l..r);
-    }
-    shift_anchored_cells_up(images, abs_top, end, l, r, n);
+    shift_anchored_cells_up(images, top, end, left, right, count);
 }
 
 pub(crate) fn scroll_down_in_rect(
@@ -215,33 +251,26 @@ pub(crate) fn scroll_down_in_rect(
     right: u32,
     n: u32,
 ) {
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    let abs_top = first_visible + top as usize;
-    let abs_bottom = first_visible + bottom as usize;
-    let l = left as usize;
-    let r = (right as usize + 1).min(grid.rows[abs_top].cells.len());
-    if l >= r {
+    let Some(ScrollRect {
+        top,
+        end,
+        left,
+        right,
+        count,
+    }) = prepare_scroll_rect(grid, viewport, top, bottom, left, right, n)
+    else {
         return;
-    }
-    let n = (n as usize).min(abs_bottom - abs_top + 1);
-    if n == 0 {
-        return;
-    }
-    for row in abs_top..=abs_bottom {
-        grid.track_selection_row(row);
-        sized::erase_intersecting(grid, row, l..r, false);
-        super::rect::erase_wide_at_rect_edges(grid, row, l, r);
+    };
+
+    for row in (top + count..end).rev() {
+        let cells = grid.rows[row - count].snap_range(left, right);
+        grid.rows[row].paste_range(&cells, left, cells.cells.len());
     }
 
-    for row in ((abs_top + n)..=abs_bottom).rev() {
-        let cells = grid.rows[row - n].snap_range(l, r);
-        grid.rows[row].paste_range(&cells, l, cells.cells.len());
+    for row in top..top + count {
+        clear_range(grid, row, left..right);
     }
-
-    for row in abs_top..(abs_top + n) {
-        clear_range(grid, row, l..r);
-    }
-    shift_anchored_cells_down(images, abs_top, abs_bottom + 1, l, r, n);
+    shift_anchored_cells_down(images, top, end, left, right, count);
 }
 
 pub(crate) fn scroll_left(

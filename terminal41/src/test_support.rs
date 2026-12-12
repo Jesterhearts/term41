@@ -31,6 +31,23 @@ pub struct TestTerm {
     processor: TerminalProcessor,
 }
 
+#[cfg(test)]
+pub(crate) fn emit_prompt(
+    term: &mut TestTerm,
+    label: &str,
+    output_lines: u32,
+    exit: i32,
+) {
+    term.process(b"\x1b]133;A\x1b\\");
+    term.process(label.as_bytes());
+    term.process(b"\x1b]133;B\x1b\\");
+    term.process(b"\n\x1b]133;C\x1b\\");
+    for i in 0..output_lines {
+        term.process(format!("out{i}\n").as_bytes());
+    }
+    term.process(format!("\x1b]133;D;{exit}\x1b\\").as_bytes());
+}
+
 impl TestTerm {
     pub fn new(
         cols: u32,

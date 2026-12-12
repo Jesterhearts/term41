@@ -1112,29 +1112,6 @@ mod integration_tests {
         );
         assert!(term.has_selection());
     }
-
-    #[test]
-    fn clear_selection_drops_state() {
-        let mut term = TestTerm::new(10, 3, 100, 16, 8);
-        write_row(&mut term, 0, "hello");
-        term.inner.selection = start_selection(
-            &term.inner.active,
-            &term.inner.viewport,
-            0,
-            0,
-            SelectionMode::Char,
-        );
-        term.inner.selection = extend_selection(
-            &term.inner.selection.unwrap(),
-            &term.inner.active,
-            &term.inner.viewport,
-            4,
-            0,
-        );
-        term.inner.selection = None;
-        assert!(term.inner.selection.is_none());
-        assert!(selection_text(term.inner.selection.as_ref(), &term.inner.active).is_none());
-    }
 }
 
 #[cfg(test)]

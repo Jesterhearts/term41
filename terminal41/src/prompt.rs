@@ -1183,23 +1183,8 @@ mod tests {
     use crate::screen;
     use crate::selection;
     use crate::test_support::TestTerm;
+    use crate::test_support::emit_prompt;
     use crate::view;
-
-    fn emit_prompt(
-        term: &mut TestTerm,
-        label: &str,
-        output_lines: u32,
-        exit: i32,
-    ) {
-        term.process(b"\x1b]133;A\x1b\\");
-        term.process(label.as_bytes());
-        term.process(b"\x1b]133;B\x1b\\");
-        term.process(b"\n\x1b]133;C\x1b\\");
-        for i in 0..output_lines {
-            term.process(format!("out{i}\n").as_bytes());
-        }
-        term.process(format!("\x1b]133;D;{exit}\x1b\\").as_bytes());
-    }
 
     #[test]
     fn indicator_status_formats_path_and_running_command() {

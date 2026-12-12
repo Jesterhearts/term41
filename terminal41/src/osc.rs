@@ -1759,6 +1759,7 @@ mod process_tests {
     use base64::engine::general_purpose::STANDARD;
 
     use crate::test_support::TestTerm;
+    use crate::test_support::emit_prompt;
 
     #[cfg(unix)]
     #[test]
@@ -1861,22 +1862,6 @@ mod process_tests {
         assert_eq!(term.metadata.user_vars.len(), 255);
         term.process(b"\x1b]1337;SetUserVar=extra=MQ==\x07");
         assert_eq!(term.metadata.user_vars["extra"], "1");
-    }
-
-    fn emit_prompt(
-        term: &mut TestTerm,
-        label: &str,
-        output_lines: u32,
-        exit: i32,
-    ) {
-        term.process(b"\x1b]133;A\x1b\\");
-        term.process(label.as_bytes());
-        term.process(b"\x1b]133;B\x1b\\");
-        term.process(b"\n\x1b]133;C\x1b\\");
-        for i in 0..output_lines {
-            term.process(format!("out{i}\n").as_bytes());
-        }
-        term.process(format!("\x1b]133;D;{exit}\x1b\\").as_bytes());
     }
 
     #[test]

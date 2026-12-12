@@ -82,6 +82,8 @@ fn pending_wrap_cancelled_by_erase() {
     t.process(b"\x1b[J");
     assert_eq!(t.cell_char(0, 79), ' ');
     assert_eq!(t.cell_char(0, 78), 'A');
+    t.process(b"B");
+    assert_eq!(t.cell_char(0, 79), 'B');
 }
 
 // ---------------------------------------------------------------------------

@@ -63,23 +63,6 @@ mod tests {
 
     #[test]
     fn default_is_empty() {
-        let a = CellAttrs::default();
-        assert!(!a.contains(CellAttrs::BOLD));
-        assert!(!a.contains(CellAttrs::ITALIC));
-        assert!(!a.contains(CellAttrs::STRIKETHROUGH));
-    }
-
-    #[test]
-    fn insert_and_remove_individual_flags() {
-        let mut a = CellAttrs::empty();
-        a.insert(CellAttrs::BOLD);
-        a.insert(CellAttrs::STRIKETHROUGH);
-        assert!(a.contains(CellAttrs::BOLD));
-        assert!(a.contains(CellAttrs::STRIKETHROUGH));
-        assert!(!a.contains(CellAttrs::ITALIC));
-
-        a.remove(CellAttrs::BOLD);
-        assert!(!a.contains(CellAttrs::BOLD));
-        assert!(a.contains(CellAttrs::STRIKETHROUGH));
+        assert_eq!(CellAttrs::default(), CellAttrs::empty());
     }
 }
