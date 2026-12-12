@@ -58,6 +58,7 @@ pub(super) fn apply_vim_key(
     key: VimKey,
     settings: &EditorSettings,
 ) -> EditOutcome {
+    editor.undo.vim_active = true;
     match editor.vim_mode {
         VimMode::Insert => apply_vim_insert_key(editor, key, settings),
         VimMode::Normal => apply_vim_normal_key(editor, key, settings),
@@ -500,7 +501,7 @@ fn vim_paste(
     EditOutcome::Updated
 }
 
-fn normalize_vim_normal_cursor(editor: &mut CommandEditor) {
+pub(super) fn normalize_vim_normal_cursor(editor: &mut CommandEditor) {
     editor.cursor = normal_line_position(&editor.buffer, editor.cursor);
 }
 

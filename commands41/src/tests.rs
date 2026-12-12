@@ -943,6 +943,81 @@ fn vim_u_undoes_and_redo_restores_normal_mode_edits() {
 }
 
 #[test]
+fn vim_undo_puts_cursor_on_the_last_grapheme_before_delete() {
+    let settings = EditorSettings::default();
+    for (text, remainder, move_to_first_line) in
+        [("abc", "ab", false), ("abe\u{301}\nnext", "ab\nnext", true)]
+    {
+        let mut editor = CommandEditor::new();
+        vim_text(&mut editor, "i");
+        vim_text(&mut editor, text);
+        vim_escape(&mut editor);
+        if move_to_first_line {
+            vim_text(&mut editor, "k");
+        }
+        vim_text(&mut editor, "A");
+        vim_text(&mut editor, "d");
+        vim_escape(&mut editor);
+
+        assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+        let view = editor.view(&settings);
+        assert_eq!(view.text, text);
+        assert_eq!(view.cursor, "ab".len());
+        assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, remainder);
+    }
+}
+
+#[test]
+fn vim_redo_restores_a_normal_cursor_after_undo() {
+    let settings = EditorSettings::default();
+    let mut editor = CommandEditor::new();
+    vim_text(&mut editor, "i");
+    vim_text(&mut editor, "ab");
+    vim_escape(&mut editor);
+    vim_text(&mut editor, "A");
+    vim_text(&mut editor, "c");
+    vim_escape(&mut editor);
+    set_cursor(&mut editor, "abc".len());
+
+    assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Redo, &settings),
+        EditOutcome::Updated
+    );
+    let view = editor.view(&settings);
+    assert_eq!(view.text, "abc");
+    assert_eq!(view.cursor, "ab".len());
+}
+
+#[test]
+fn vim_insert_undo_and_redo_preserve_the_insertion_point() {
+    let settings = EditorSettings::default();
+    let mut editor = CommandEditor::new();
+    vim_text(&mut editor, "i");
+    vim_text(&mut editor, "abc");
+    vim_escape(&mut editor);
+    vim_text(&mut editor, "A");
+    vim_text(&mut editor, "d");
+
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Undo, &settings),
+        EditOutcome::Updated
+    );
+    let view = editor.view(&settings);
+    assert_eq!(view.text, "abc");
+    assert_eq!(view.cursor, "abc".len());
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Redo, &settings),
+        EditOutcome::Updated
+    );
+    let view = editor.view(&settings);
+    assert_eq!(view.text, "abcd");
+    assert_eq!(view.cursor, "abcd".len());
+    assert!(editor.is_vim_insert_mode());
+}
+
+#[test]
 fn vim_backward_motions_work_with_delete_and_yank() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings::default();

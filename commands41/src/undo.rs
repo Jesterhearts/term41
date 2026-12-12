@@ -37,6 +37,7 @@ impl UndoPoint {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UndoHistory {
+    pub(super) vim_active: bool,
     undo: Vec<UndoPoint>,
     redo: Vec<UndoPoint>,
     typing: Option<(usize, std::time::Instant)>,
@@ -206,5 +207,8 @@ fn apply_point(
     };
     editor.vim_pending = None;
     editing::replace_history_edit_with_draft(editor);
+    if editor.undo.vim_active && editor.vim_mode == crate::VimMode::Normal {
+        crate::vim::normalize_vim_normal_cursor(editor);
+    }
     inverse
 }

@@ -479,6 +479,7 @@ fn apply_history_navigation(
         return EditOutcome::Ignored;
     };
     completion::clear_completion_state(editor);
+    let vim_active = editor.undo.vim_active;
     match navigation {
         history::HistoryNavigation::Command(command) => {
             undo::end_typing_group(editor);
@@ -502,6 +503,7 @@ fn apply_history_navigation(
             editor.undo = draft.undo;
         }
     }
+    editor.undo.vim_active = vim_active;
     EditOutcome::Updated
 }
 
