@@ -1076,7 +1076,13 @@ pub fn resolve_painted_cell(
     } else if selected {
         Some(snap.palette.selection_bg.unwrap_or(base_fg))
     } else if block_cursor_here {
-        Some(snap.palette.cursor.unwrap_or(base_fg))
+        snap.palette.cursor.or_else(|| {
+            if cell_attrs.contains(CellAttrs::HIDDEN) {
+                default_cursor_color(snap, snap_row, col as usize)
+            } else {
+                Some(base_fg)
+            }
+        })
     } else if matched {
         Some(base_fg)
     } else if has_background_image
@@ -1216,21 +1222,27 @@ pub fn bar_cursor_rect(
             ]
         }
     };
-    let col = column as usize;
-    let color = if let Some(color) = snap.palette.cursor {
-        color
-    } else {
-        let (fg, _, _) = resolve_dec_color_cell(
-            snap,
-            row.fg.get(col)?,
-            row.bg.get(col)?,
-            *row.fg_source.get(col)?,
-            *row.bg_source.get(col)?,
-            *row.attrs.get(col)? - CellAttrs::HIDDEN,
-        );
-        fg
-    };
+    let color = snap
+        .palette
+        .cursor
+        .or_else(|| default_cursor_color(snap, row, column as usize))?;
     Some((rect, color))
+}
+
+fn default_cursor_color(
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+    col: usize,
+) -> Option<Srgb<u8>> {
+    let (fg, _, _) = resolve_dec_color_cell(
+        snap,
+        row.fg.get(col)?,
+        row.bg.get(col)?,
+        *row.fg_source.get(col)?,
+        *row.bg_source.get(col)?,
+        *row.attrs.get(col)? - CellAttrs::HIDDEN,
+    );
+    Some(fg)
 }
 
 fn resolve_dec_color_cell(
@@ -1503,6 +1515,42 @@ mod tests {
 
         let painted = resolve_painted_cell(&snap, &row, 0, 0, Some((0, 0)), false);
         assert_eq!(painted.fg, Srgb::new(1, 2, 3));
+    }
+
+    #[test]
+    fn default_block_cursor_remains_visible_over_concealed_text() {
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process(b"\x1b[8mABC\x1b[0m\r");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let snap = output.output_buffer();
+        let row = &snap.rows[0];
+        assert_eq!(snap.cursor, Some((0, 0)));
+        assert_eq!(snap.palette.cursor, None);
+        assert_eq!(row.cells[0], "A");
+
+        let painted = resolve_painted_cell(snap, row, 0, 0, snap.cursor, false);
+        assert!(painted.fill_is_block_cursor);
+        assert_eq!(painted.fill_bg, Some(snap.palette.fg));
+        assert_ne!(painted.fill_bg, Some(snap.palette.bg));
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        for shape in [CursorShape::Beam, CursorShape::Underline] {
+            assert_eq!(
+                painted.fill_bg,
+                bar_cursor_rect(snap, row, 0, shape, &layout).map(|(_, color)| color)
+            );
+        }
+
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let glyphs =
+            crate::text::collect_row_glyphs(&mut fonts, snap, row, 0, 3, snap.cursor, false, false);
+        assert!(glyphs.is_empty());
     }
 
     #[test]
