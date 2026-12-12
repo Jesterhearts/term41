@@ -886,7 +886,7 @@ fn handle_command_editor_input(
                     let result = target.writer.write_interrupt(b"\x03", 0);
                     discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
                     if result.is_ok() {
-                        super::shell_editing::suspend_shell_editing_at(target, prompt);
+                        super::shell_editing::interrupt_shell_editor_at(target, prompt);
                         unpark_thread_if_started(&target.terminal_thread);
                         (true, None)
                     } else {
@@ -1330,7 +1330,7 @@ pub(crate) fn finish_local_paste(
                 } else {
                     match super::insert_command_editor_text(host, tab_id, text) {
                         Ok(true) => {
-                            replay_editor_actions(host, tab_id, pending.editor_actions);
+                            replay_editor_actions(host, tab_id, target, pending.editor_actions);
                             return;
                         }
                         Ok(false) => Err("Paste canceled because the command editor closed"),
@@ -1507,10 +1507,22 @@ fn apply_search_paste(
 fn replay_editor_actions(
     host: &mut WindowHost,
     tab_id: TabId,
+    target: LocalPasteTarget,
     actions: Vec<DeferredEditorAction>,
 ) {
     let mut actions = actions.into_iter();
     while let Some(action) = actions.next() {
+        if local_paste_target(
+            &host.input.endpoints[&tab_id].terminal.lock(),
+            target.destination,
+        ) != target
+        {
+            show_toast(
+                host,
+                "Queued editor actions canceled because the terminal state changed",
+            );
+            break;
+        }
         let result = match action {
             DeferredEditorAction::Key {
                 key,
@@ -1527,7 +1539,7 @@ fn replay_editor_actions(
                 false,
             ),
             DeferredEditorAction::Paste(text) => {
-                super::insert_command_editor_text(host, tab_id, text).map(|_| true)
+                super::insert_command_editor_text(host, tab_id, text)
             }
         };
         match result {
@@ -2185,6 +2197,9 @@ fn handle_key_press(
         let result = if interrupt {
             super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
             let result = target.writer.write_interrupt(&bytes, release_bytes);
+            if result.is_ok() {
+                super::shell_editing::discard_interrupted_editor_paste(target);
+            }
             discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), active_tab_id);
             result.map(|reservation| (pty_pipe41::InputDelivery::default(), reservation))
         } else {
@@ -2264,6 +2279,9 @@ fn handle_key_press(
         let result = crate::perf_ctrl_c::record_ctrl_c_write(active_tab_id, ctrl_c_started, || {
             if interrupt {
                 let result = target.writer.write_interrupt(&bytes, 0);
+                if result.is_ok() {
+                    super::shell_editing::discard_interrupted_editor_paste(target);
+                }
                 discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), active_tab_id);
                 result.map(|_| pty_pipe41::InputDelivery::default())
             } else {
@@ -6694,6 +6712,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ctrl_c_cuts_off_an_accepted_editor_paste() {
+        check_interrupt_editor_paste(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_drops_editor_paste_replay_but_preserves_independent_writes() {
+        check_interrupt_editor_paste(true);
+    }
+
+    #[cfg(unix)]
+    fn check_interrupt_editor_paste(replay: bool) {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
         use super::super::tests::test_pty;
@@ -6729,6 +6758,15 @@ mod tests {
                 tab,
                 ClipboardKind::Clipboard
             ));
+            if replay {
+                handle_ime_commit(&mut host, "dependent edit");
+                paste_test_key(
+                    &mut host,
+                    Key::Named(NamedKey::Enter),
+                    KeyCode::Enter,
+                    false,
+                );
+            }
             loop {
                 if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
                     replies.recv_timeout(timeout).unwrap()
@@ -6739,16 +6777,30 @@ mod tests {
             }
             let endpoint = &host.input.endpoints[&tab];
             assert!(endpoint.pending_local_paste.is_none());
-            assert!(!endpoint.command_editor.is_empty());
+            assert_eq!(endpoint.command_editor.is_empty(), replay);
+            assert_eq!(super::super::shell_editing_active(endpoint), !replay);
             let first = if bracketed { b"\x1bpaused" } else { b"ppaused" };
             assert_eq!(read_pty_until(&mut reader, b"paused", timeout), first);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            writer.write_reply(b"reply").unwrap();
+            writer.write(b"independent|").unwrap();
             press_ctrl_c(&mut host);
             let endpoint = &host.input.endpoints[&tab];
             assert!(endpoint.command_editor.is_empty());
             assert!(!super::super::shell_editing_active(endpoint));
             std::fs::write(&read, b"").unwrap();
-            let output = read_pty_until(&mut reader, b"\x03", timeout);
-            let prefix = output.strip_suffix(b"\x03").unwrap();
+            let suffix = if replay {
+                b"\x1b[99;5:1ureplyindependent|\x1b[99;5:3u".as_slice()
+            } else {
+                b"\x03replyindependent|"
+            };
+            let output = read_pty_until(&mut reader, suffix, timeout);
+            let prefix = output.strip_suffix(suffix).unwrap_or_else(|| {
+                panic!(
+                    "unexpected paste tail: {:?}",
+                    &output[output.len().saturating_sub(80)..]
+                );
+            });
             let body = if bracketed {
                 prefix
                     .strip_prefix(b"[200~")

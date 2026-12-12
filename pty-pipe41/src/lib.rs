@@ -14,6 +14,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
@@ -499,11 +500,32 @@ enum DeliveryState {
 }
 
 #[derive(Clone, Default)]
-pub struct InputDelivery(Option<Arc<AtomicU8>>);
+pub struct InputDelivery(Option<Arc<TrackedDelivery>>);
+
+struct TrackedDelivery {
+    state: AtomicU8,
+    queue: Weak<parking_lot::Mutex<WriterQueue>>,
+}
 
 impl InputDelivery {
-    fn held() -> Self {
-        Self(Some(Arc::new(AtomicU8::new(DeliveryState::Held as u8))))
+    fn held(queue: &Arc<parking_lot::Mutex<WriterQueue>>) -> Self {
+        Self(Some(Arc::new(TrackedDelivery {
+            state: AtomicU8::new(DeliveryState::Held as u8),
+            queue: Arc::downgrade(queue),
+        })))
+    }
+
+    fn belongs_to(
+        &self,
+        queue: &Arc<parking_lot::Mutex<WriterQueue>>,
+    ) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|delivery| delivery.queue.as_ptr() == Arc::as_ptr(queue))
+    }
+
+    fn pending(&self) -> bool {
+        self.is(DeliveryState::Held)
     }
 
     fn is(
@@ -512,7 +534,7 @@ impl InputDelivery {
     ) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|delivery| delivery.load(Ordering::Acquire) == state as u8)
+            .is_some_and(|delivery| delivery.state.load(Ordering::Acquire) == state as u8)
     }
 
     fn set(
@@ -520,7 +542,7 @@ impl InputDelivery {
         state: DeliveryState,
     ) {
         if let Some(delivery) = &self.0 {
-            delivery.store(state as u8, Ordering::Release);
+            delivery.state.store(state as u8, Ordering::Release);
         }
     }
 
@@ -596,15 +618,16 @@ impl WriterQueue {
     ) {
         if !self.closed {
             self.bytes -= len;
-            if let Some(ActivePaste { held, .. }) = self.active_paste.take()
-                && !held.bytes.is_empty()
-            {
-                self.chunks.push_front(WriterChunk {
-                    bytes: held.release(),
-                    permitted: None,
-                    paste: None,
-                    delivery: InputDelivery::default(),
-                });
+            if let Some(ActivePaste { held, .. }) = self.active_paste.take() {
+                let bytes = held.release();
+                if !bytes.is_empty() {
+                    self.chunks.push_front(WriterChunk {
+                        bytes,
+                        permitted: None,
+                        paste: None,
+                        delivery: InputDelivery::default(),
+                    });
+                }
             }
         }
     }
@@ -1428,7 +1451,7 @@ impl PtyWriter {
         }
         queue.deferred = Some(HeldInput {
             bytes: Vec::new(),
-            delivery: InputDelivery::held(),
+            delivery: InputDelivery::held(&self.queue),
         });
         Ok(())
     }
@@ -1533,9 +1556,11 @@ impl PtyWriter {
         delivery: Option<&InputDelivery>,
         mut reservation: Option<WriteReservation>,
     ) -> io::Result<InputDelivery> {
-        if reservation.as_ref().is_some_and(|reservation| {
-            !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes
-        }) {
+        if delivery.is_some_and(|delivery| !delivery.belongs_to(&self.queue))
+            || reservation.as_ref().is_some_and(|reservation| {
+                !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes
+            })
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut queue = self.queue.lock();
@@ -1557,7 +1582,7 @@ impl PtyWriter {
             );
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let held_delivery = delivery.filter(|delivery| delivery.is(DeliveryState::Held));
+        let held_delivery = delivery.filter(|delivery| delivery.pending());
         if let Some(deferred) = &mut queue.deferred
             && held_delivery.map_or(!bypass_deferred, |delivery| {
                 delivery.matches(&deferred.delivery)
@@ -1586,8 +1611,8 @@ impl PtyWriter {
         data: Vec<u8>,
         span: Range<usize>,
         bracketed: bool,
-    ) -> io::Result<()> {
-        let paste = WriterPaste::new(&data, span, bracketed)?;
+    ) -> io::Result<InputDelivery> {
+        let mut paste = WriterPaste::new(&data, span, bracketed)?;
         let mut queue = self.queue.lock();
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -1595,10 +1620,12 @@ impl PtyWriter {
         if queue.deferred.is_some() || data.len() > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let delivery = InputDelivery::held(&self.queue);
+        paste.held.delivery = delivery.clone();
         queue.push_paste(data, paste);
         drop(queue);
         self.pump.unpark();
-        Ok(())
+        Ok(delivery)
     }
 
     pub fn has_pending_paste(&self) -> bool {
@@ -1642,10 +1669,14 @@ impl PtyWriter {
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
+        let required = data.len().saturating_add(release_bytes);
+        if required > INTERRUPT_HEADROOM && required > queue.available(self.capacity) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         queue.deferred = None;
         let position = queue.cancel_pastes();
         let capacity = self.capacity + position.map_or(0, |_| INTERRUPT_HEADROOM);
-        if data.len().saturating_add(release_bytes) > queue.available(capacity) {
+        if required > queue.available(capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if let Some(position) = position {
@@ -1745,21 +1776,19 @@ fn pump_writer(
                             break;
                         }
                         let close = end - paste.frame_len;
-                        if offset < close {
-                            let prefix_end = *canceled_at.get_or_insert_with(|| {
-                                let mut boundary = offset.max(paste.span.start + paste.frame_len);
-                                while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
-                                    boundary += 1;
-                                }
-                                boundary
-                            });
-                            if offset < prefix_end {
-                                end = prefix_end;
-                            } else if paste.frame_len == 0 {
-                                break;
-                            } else {
-                                offset = close;
+                        let prefix_end = *canceled_at.get_or_insert_with(|| {
+                            let mut boundary = offset.max(paste.span.start + paste.frame_len);
+                            while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
+                                boundary += 1;
                             }
+                            boundary
+                        });
+                        if offset < prefix_end {
+                            end = prefix_end;
+                        } else if paste.frame_len == 0 {
+                            break;
+                        } else {
+                            offset = offset.max(close);
                         }
                     }
                 } else if canceled {
@@ -2684,6 +2713,86 @@ mod tests {
                     respond.send(Ok(1)).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn interrupted_raw_paste_finishes_only_the_partial_utf8_character() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        let paste = "a🦀 discarded".as_bytes();
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"\r").unwrap();
+        writer.finish_deferred_paste(paste, false).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), paste);
+        writer.write_reply(b"reply").unwrap();
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        respond.send(Ok(2)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), &paste[2..5]);
+        respond.send(Ok(1)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), &paste[3..5]);
+        respond.send(Ok(2)).unwrap();
+        for expected in [b"\x03".as_slice(), b"reply"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejected_interrupt_preserves_the_editor_paste_and_its_followups() {
+        let (mut writer, attempted, respond) = stepped_writer(16);
+        let delivery = writer
+            .write_edit_paste(b"paste".to_vec(), 0..5, false)
+            .unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"paste");
+        writer.write_followup(&delivery, b"\r", true).unwrap();
+        assert_eq!(
+            writer
+                .write_interrupt(b"\x03", INTERRUPT_HEADROOM)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        assert!(delivery.pending());
+        respond.send(Ok(5)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\r");
+        respond.send(Ok(1)).unwrap();
+    }
+
+    #[test]
+    fn editor_paste_delivery_is_released_on_success_and_scoped_to_its_writer() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        let (mut other_writer, _, _) = stepped_writer(8192);
+        let delivery = writer
+            .write_edit_paste(b"paste".to_vec(), 0..5, false)
+            .unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"paste");
+        assert!(delivery.pending());
+        assert_eq!(
+            other_writer
+                .write_followup(&delivery, b"never written", true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        writer.write_reply(b"reply").unwrap();
+        respond.send(Ok(5)).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"reply");
+        assert!(!delivery.pending());
+        assert!(!delivery.discarded());
+
+        writer.write_followup(&delivery, b"edit", true).unwrap();
+        let later = writer
+            .write_edit_paste(b"another".to_vec(), 0..7, false)
+            .unwrap();
+        writer.write_followup(&later, b"\r", true).unwrap();
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        assert!(later.discarded());
+        assert!(!delivery.discarded());
+        respond.send(Ok(5)).unwrap();
+        for expected in [b"edit".as_slice(), b"\x03"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
         }
     }
 

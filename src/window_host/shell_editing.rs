@@ -1,11 +1,11 @@
 use commands41::CommandLineView;
+use pty_pipe41::InputDelivery;
 use terminal41::ShellHistoryFile;
 use terminal41::ShellIntegrationPhase;
 
 use super::InputEndpoint;
 use super::command_editor_input_context;
 use super::shell_edit::ShellEditError;
-use super::write_host_bytes;
 
 #[derive(Default)]
 pub(crate) struct ShellEditing {
@@ -13,6 +13,7 @@ pub(crate) struct ShellEditing {
     prompt: Option<u64>,
     sent: Option<(String, usize)>,
     confirmed: Option<commands41::CommandEditor>,
+    paste: Option<InputDelivery>,
     submission: Option<PendingSubmission>,
 }
 
@@ -20,6 +21,7 @@ struct PendingSubmission {
     prompt: u64,
     command: String,
     max_history: usize,
+    delivery: Option<InputDelivery>,
     persistent: Option<(history41::StoreCommandRequest, history41::DirectoryKey)>,
 }
 
@@ -35,7 +37,7 @@ pub(super) fn submit_shell_input(
     }) else {
         return false;
     };
-    if target.writer.write(b"\r").is_err() {
+    if !write_shell_edit(&mut target.writer, &target.shell_editing, b"\r") {
         return false;
     }
     target.shell_editing.submission = if !command.starts_with(char::is_whitespace)
@@ -56,6 +58,7 @@ pub(super) fn submit_shell_input(
             prompt,
             command,
             max_history: config.max_history,
+            delivery: target.shell_editing.paste.clone(),
             persistent,
         })
     } else {
@@ -72,6 +75,14 @@ pub(super) fn confirm_shell_submission(
     target: &mut InputEndpoint
 ) -> Option<(history41::StoreCommandRequest, history41::DirectoryKey)> {
     let submitted = target.shell_editing.submission.as_ref()?;
+    if submitted
+        .delivery
+        .as_ref()
+        .is_some_and(InputDelivery::discarded)
+    {
+        target.shell_editing.submission = None;
+        return None;
+    }
     let terminal = target.terminal.lock();
     if terminal.last_executed_shell_prompt() == Some(submitted.prompt) {
         let submitted = target.shell_editing.submission.take().unwrap();
@@ -167,6 +178,7 @@ fn prepare_shell_input(
     editing.prompt = prompt;
     editing.suspended = false;
     editing.sent = Some((String::new(), 0));
+    editing.paste = None;
     editing.confirmed = Some(editor.clone());
 }
 
@@ -204,6 +216,43 @@ pub(super) fn suspend_shell_editing_at(
     target.shell_editing.prompt = prompt;
 }
 
+pub(super) fn interrupt_shell_editor_at(
+    target: &mut InputEndpoint,
+    prompt: Option<u64>,
+) {
+    suspend_shell_editing_at(target, prompt);
+    target.command_editor.clear();
+    target.shell_editing.sent = None;
+    target.shell_editing.confirmed = None;
+    target.shell_editing.paste = None;
+}
+
+pub(super) fn discard_interrupted_editor_paste(target: &mut InputEndpoint) {
+    if target
+        .shell_editing
+        .paste
+        .as_ref()
+        .is_some_and(InputDelivery::discarded)
+    {
+        interrupt_shell_editor_at(target, target.shell_editing.prompt);
+    }
+}
+
+fn write_shell_edit(
+    writer: &mut pty_pipe41::PtyWriter,
+    editing: &ShellEditing,
+    bytes: &[u8],
+) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if let Some(delivery) = &editing.paste {
+        writer.write_followup(delivery, bytes, true).is_ok() && !delivery.discarded()
+    } else {
+        writer.write(bytes).is_ok()
+    }
+}
+
 pub(crate) fn handoff_shell_input(
     target: &mut InputEndpoint,
     bytes: &[u8],
@@ -233,12 +282,13 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     }
     let terminal = target.terminal.lock();
-    if matches!(policy, ShellEditPolicy::ClearDraft)
-        && terminal.shell_prompt_id() != target.shell_editing.prompt
-    {
+    if terminal.shell_prompt_id() != target.shell_editing.prompt {
         drop(terminal);
         restore_shell_editor(target);
-        return Err("The shell prompt changed before Escape could clear it");
+        if matches!(policy, ShellEditPolicy::ClearDraft) {
+            return Err("The shell prompt changed before Escape could clear it");
+        }
+        return Ok(false);
     }
     if command_editor_input_context(&terminal).is_none() {
         return Ok(false);
@@ -257,22 +307,39 @@ pub(crate) fn sync_shell_input(
     );
     match edit {
         Ok(edit) => {
-            let written = if matches!(policy, ShellEditPolicy::Paste) && !edit.insertion.is_empty()
+            let mut terminal = target.terminal.lock();
+            if terminal.shell_prompt_id() != target.shell_editing.prompt
+                || terminal.modes.bracketed_paste != bracketed_paste
+                || terminal41::view::app_cursor_keys(terminal.active()) != app_cursor
             {
-                let written = target
+                drop(terminal);
+                restore_shell_editor(target);
+                return Err("The shell input state changed before the edit could be sent");
+            }
+            let has_bytes = !edit.bytes.is_empty();
+            let written = if matches!(policy, ShellEditPolicy::Paste) && has_bytes {
+                let bracketed = bracketed_paste && !edit.insertion.is_empty();
+                match target
                     .writer
-                    .write_edit_paste(edit.bytes, edit.insertion, bracketed_paste)
-                    .is_ok();
-                if written {
-                    crate::unpark_thread_if_started(&target.terminal_thread);
+                    .write_edit_paste(edit.bytes, edit.insertion, bracketed)
+                {
+                    Ok(delivery) => {
+                        target.shell_editing.paste = Some(delivery);
+                        true
+                    }
+                    Err(_) => false,
                 }
-                written
             } else {
-                write_host_bytes(target, edit.bytes, true)
+                write_shell_edit(&mut target.writer, &target.shell_editing, &edit.bytes)
             };
             if !written {
+                drop(terminal);
                 restore_shell_editor(target);
                 return Err("terminal input queue is full or closed");
+            }
+            if has_bytes {
+                crate::reset_viewport_and_invalidate(&mut terminal);
+                crate::unpark_thread_if_started(&target.terminal_thread);
             }
             target.shell_editing.sent = Some((view.text.clone(), view.cursor));
             target.shell_editing.confirmed = Some(target.command_editor.clone());
@@ -321,7 +388,7 @@ fn handoff_shell_cancel(target: &mut InputEndpoint) -> Result<bool, &'static str
         restore_shell_editor(target);
         return Err("The shell prompt changed before Escape could clear it");
     }
-    if target.writer.write(b"\x03").is_err() {
+    if !write_shell_edit(&mut target.writer, &target.shell_editing, b"\x03") {
         drop(terminal);
         restore_shell_editor(target);
         return Err("Could not clear input: terminal input is full or closed");
@@ -329,9 +396,7 @@ fn handoff_shell_cancel(target: &mut InputEndpoint) -> Result<bool, &'static str
     crate::reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     crate::unpark_thread_if_started(&target.terminal_thread);
-    suspend_shell_editing_at(target, prompt);
-    target.shell_editing.sent = None;
-    target.shell_editing.confirmed = None;
+    interrupt_shell_editor_at(target, prompt);
     Ok(false)
 }
 

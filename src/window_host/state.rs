@@ -119,7 +119,7 @@ pub(crate) enum WindowMessage {
     RestoreSoftwareRenderer(Box<font41::FontSystem>),
     SoftwareScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
     SoftwareBackground {
-        background: Option<(PathBuf, image41::background::BackgroundPlayback)>,
+        background: Option<(PathBuf, Option<image41::background::BackgroundPlayback>)>,
         opacity: f32,
         replace: bool,
     },

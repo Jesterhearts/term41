@@ -325,6 +325,9 @@ impl WindowHost {
                 if let Some(presenter) = &mut self.startup.presenter {
                     presenter.set_background(background, opacity, replace);
                 }
+                if opacity == 0.0 && self.startup.present_failures == 0 {
+                    self.startup.next_redraw = None;
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -337,6 +340,9 @@ impl WindowHost {
             } => {
                 if let Some(presenter) = &mut self.startup.presenter {
                     presenter.set_prepared_background(path, opacity, playback, first);
+                }
+                if opacity == 0.0 && self.startup.present_failures == 0 {
+                    self.startup.next_redraw = None;
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
