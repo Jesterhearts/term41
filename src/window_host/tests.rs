@@ -151,13 +151,13 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
 }
 
 #[cfg(unix)]
-pub(super) fn wait_for_history_writer(host: &WindowHost) {
+pub(super) fn drain_history_writer(host: &WindowHost) {
     host.command
         .history_writer
-        .borrow()
-        .as_ref()
+        .borrow_mut()
+        .take()
         .expect("history writer was not installed")
-        .wait_for_pending_jobs();
+        .drain_and_join_for_test();
 }
 
 #[test]

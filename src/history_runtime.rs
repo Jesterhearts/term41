@@ -88,19 +88,16 @@ impl HistoryWriter {
         assert!(self.enqueue_for_directory(request, None, |_| {}));
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn wait_for_pending_jobs(&self) {
-        let (complete, completed) = mpsc::channel();
-        assert!(
-            self.submit(move |store| {
-                let _ = complete.send(store.map(|_| ()).map_err(ToString::to_string));
-            }),
-            "could not enqueue history writer barrier"
+    #[cfg(test)]
+    pub(crate) fn drain_and_join_for_test(mut self) {
+        self.tx.take();
+        let worker = self.worker.take().unwrap();
+        assert_eq!(
+            worker.finished.recv_timeout(HISTORY_TEST_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "history worker did not finish draining"
         );
-        completed
-            .recv_timeout(HISTORY_TEST_TIMEOUT)
-            .expect("history writer barrier did not complete")
-            .expect("history store unavailable at writer barrier");
+        worker.handle.join().unwrap();
     }
 
     pub(crate) fn enqueue_for_directory(
@@ -864,7 +861,7 @@ mod tests {
         for _ in 0..3 {
             changes.recv_timeout(HISTORY_TEST_TIMEOUT).unwrap();
         }
-        drop(writer);
+        writer.drain_and_join_for_test();
         assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         let store = history41::open(&path).unwrap();
         let entries = history41::recent_commands(

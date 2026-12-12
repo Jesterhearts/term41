@@ -4401,7 +4401,7 @@ mod tests {
                 .text,
             accepted
         );
-        super::super::tests::wait_for_history_writer(&host);
+        super::super::tests::drain_history_writer(&host);
         drop(host);
         let store = history41::open(&history_path).unwrap();
         let entries = history41::all_commands(&store).unwrap();
@@ -4532,7 +4532,7 @@ mod tests {
             }
             host.input.endpoints.remove(&id);
         }
-        super::super::tests::wait_for_history_writer(&host);
+        super::super::tests::drain_history_writer(&host);
         drop(host);
         let store = history41::open(&history_path).unwrap();
         let entries =
