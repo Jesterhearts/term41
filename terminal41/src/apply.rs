@@ -374,29 +374,31 @@ pub fn place_sixel_image(
     ) else {
         return;
     };
-    let display_width = image.width;
-    let display_height = image.height;
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let row = screen::active_row_index(&terminal.active, &terminal.viewport);
     let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
     let image_rows = layout.rows;
     let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
-    let retained = if transparent {
-        // Unpainted pixels and the area outside the patch still show the
-        // older image. Keep both layers under the same decoded-pixel limit.
-        terminal.active.inline_image_budget.retain(image, limit)
+    let size = (image.width, image.height);
+    let (image, (display_width, display_height)) = if transparent {
+        let Some(retained) =
+            crate::image::retain_sixel_patch(&mut terminal.active, image, limit, (row, col))
+        else {
+            return;
+        };
+        retained
     } else {
-        crate::image::retain_inline_replacement(
+        let Some(image) = crate::image::retain_inline_replacement(
             &mut terminal.active,
             image,
             limit,
             (row, col),
-            image_rows.max(1) as usize,
+            image_rows as usize,
             terminal.cell_height,
-        )
-    };
-    let Some(image) = retained else {
-        return;
+        ) else {
+            return;
+        };
+        (image, size)
     };
 
     let id = terminal.images.next_image_id;
@@ -408,6 +410,7 @@ pub fn place_sixel_image(
             placement_charge: None,
             kitty_geometry: None,
             sixel_cell_height: Some(terminal.cell_height),
+            iterm_geometry: None,
             name: None,
             id,
             kitty_image_id: None,

@@ -129,6 +129,7 @@ pub struct PlacedImage {
     pub(crate) placement_charge: Option<Arc<PlacementCharge>>,
     pub(crate) kitty_geometry: Option<KittyPlacementGeometry>,
     pub(crate) sixel_cell_height: Option<u32>,
+    pub(crate) iterm_geometry: Option<ItermPlacementGeometry>,
     /// Original filename supplied by an iTerm2 inline image sender.
     pub name: Option<Arc<str>>,
     /// Terminal-local image id used for storage and renderer diffing.
@@ -181,6 +182,59 @@ impl KittyPlacementGeometry {
         cell_size: (u32, u32),
     ) -> Option<ImageLayout> {
         kitty_image_layout(self.source_size, self.cell_span, cell_size, self.offsets)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ItermPlacementGeometry {
+    pub(crate) width: image41::iterm::Dimension,
+    pub(crate) height: image41::iterm::Dimension,
+    pub(crate) viewport_size: (u32, u32),
+    pub(crate) available_width: image41::iterm::Dimension,
+    pub(crate) preserve_aspect: bool,
+    pub(crate) trimmed_rows: u32,
+    pub(crate) crop: Option<(u32, u32)>,
+}
+
+impl ItermPlacementGeometry {
+    pub(crate) fn uses_cell_units(self) -> bool {
+        use image41::iterm::Dimension;
+
+        matches!(self.width, Dimension::Cells(_)) || matches!(self.height, Dimension::Cells(_))
+    }
+
+    pub(crate) fn layout(
+        self,
+        source_size: (u32, u32),
+        (cell_width, cell_height): (u32, u32),
+    ) -> Option<ImageLayout> {
+        use image41::iterm::Dimension;
+
+        let bound = |dimension: Dimension, cell: u32, cells: u32| match dimension {
+            Dimension::Auto => Some(None),
+            Dimension::Percent(_) => {
+                Some(Some(dimension.to_pixels(cell, cells.checked_mul(cell)?)?))
+            }
+            _ => Some(Some(dimension.to_pixels(cell, 0)?)),
+        };
+        let width = bound(self.width, cell_width, self.viewport_size.0)?;
+        let height = bound(self.height, cell_height, self.viewport_size.1)?;
+        let available = self.available_width.to_pixels(cell_width, 0)?;
+        let fit = |width| {
+            image_layout(
+                source_size,
+                (width, height),
+                self.preserve_aspect,
+                (cell_width, cell_height),
+                (0, 0),
+            )
+        };
+        let layout = fit(width.map(|w| w.min(available)))?;
+        if layout.width <= available {
+            Some(layout)
+        } else {
+            fit(Some(available))
+        }
     }
 }
 
@@ -446,9 +500,8 @@ impl PlacedImage {
         } else {
             return false;
         };
-        let pixels = u32::try_from(rows)
-            .unwrap_or(u32::MAX)
-            .saturating_mul(cell_height);
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+        let pixels = rows.saturating_mul(cell_height);
         let clipped = pixels.saturating_sub(self.cell_y_offset);
         self.cell_y_offset = self.cell_y_offset.saturating_sub(pixels);
         self.display_height = self.display_height.saturating_sub(clipped);
@@ -456,6 +509,15 @@ impl PlacedImage {
             geometry.clipped_pixels = geometry.clipped_pixels.saturating_add(clipped);
         } else if let PlacedImageData::Iterm { clipped_top_px, .. } = &mut self.image {
             *clipped_top_px = clipped_top_px.saturating_add(clipped);
+            if let Some(geometry) = &mut self.iterm_geometry {
+                geometry.trimmed_rows = geometry.trimmed_rows.saturating_add(rows);
+                if clipped != 0 {
+                    geometry.crop = Some((
+                        *clipped_top_px,
+                        self.display_height.saturating_add(*clipped_top_px),
+                    ));
+                }
+            }
         }
         self.row = new_row;
         self.display_height != 0
@@ -468,8 +530,34 @@ impl PlacedImage {
         if self.sixel_cell_height.is_some() {
             self.sixel_cell_height = Some(cell_size.1);
         }
-        if let PlacedImageData::Iterm { cell_height, .. } = &mut self.image {
+        if let PlacedImageData::Iterm {
+            image,
+            cell_height,
+            clipped_top_px,
+        } = &mut self.image
+        {
             *cell_height = cell_size.1;
+            if let Some(geometry) = self.iterm_geometry {
+                let Some(layout) =
+                    geometry.layout((image.image.width, image.image.height), cell_size)
+                else {
+                    self.display_width = 0;
+                    self.display_height = 0;
+                    return;
+                };
+                let trimmed_px = geometry.trimmed_rows.saturating_mul(cell_size.1);
+                *clipped_top_px = geometry.crop.map_or(0, |(clipped, full)| {
+                    (u64::from(clipped) * u64::from(layout.height) / u64::from(full)) as u32
+                });
+                self.display_width = layout.width;
+                self.display_height = layout.height.saturating_sub(*clipped_top_px);
+                self.cell_x_offset = layout.x;
+                self.cell_y_offset = if geometry.crop.is_some() {
+                    0
+                } else {
+                    layout.y.saturating_sub(trimmed_px)
+                };
+            }
         }
         if let Some(geometry) = &mut self.kitty_geometry {
             let Some(layout) = geometry.layout(cell_size) else {
@@ -708,6 +796,117 @@ pub(super) fn retain_inline_replacement(
 ) -> Option<PlacedImageData> {
     retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)
         .map(PlacedImageData::Inline)
+}
+
+pub(super) fn retain_sixel_patch(
+    screen: &mut Screen,
+    mut patch: DecodedImage,
+    limit: usize,
+    (row, col): (usize, u32),
+) -> Option<(PlacedImageData, (u32, u32))> {
+    let size = (patch.width, patch.height);
+    let budget = &screen.inline_image_budget;
+    let previous = screen.images.values().rev().find(|placed| {
+        placed.row == row
+            && placed.col == col
+            && placed.relative_to.is_none()
+            && placed.z_index == 0
+            && placed.cell_x_offset == 0
+            && placed.cell_y_offset == 0
+    });
+    let composite = previous.and_then(|placed| {
+        let PlacedImageData::Inline(old) = &placed.image else {
+            return None;
+        };
+        if placed.sixel_cell_height.is_none() {
+            return None;
+        }
+        let [old_frame] = &*old.image.frames else {
+            return None;
+        };
+        let [patch_frame] = &*patch.frames else {
+            return None;
+        };
+        let (old_width, old_height) = (old.image.width, placed.display_height);
+        let bytes = |width, height| {
+            usize::try_from(u64::from(width) * u64::from(height))
+                .ok()?
+                .checked_mul(4)
+        };
+        if old_height > old.image.height
+            || old_frame.pixels.len() != bytes(old_width, old.image.height)?
+            || patch_frame.pixels.len() != bytes(patch.width, patch.height)?
+        {
+            return None;
+        }
+        let (width, height) = (old_width.max(patch.width), old_height.max(patch.height));
+        let required = bytes(width, height)?;
+        let used = budget.0.bytes.load(Ordering::Relaxed);
+        let reclaimable = if Arc::strong_count(old) == 1 {
+            old.bytes
+        } else {
+            0
+        };
+        if used.saturating_sub(reclaimable).saturating_add(required) > limit {
+            return None;
+        }
+        let old_stride = bytes(old_width, 1)?;
+        let old_pixels = &old_frame.pixels[bytes(old_width, old.image.height - old_height)?..];
+        if (width, height) == size {
+            let patch_stride = bytes(width, 1)?;
+            for (dest, source) in Arc::make_mut(&mut patch.frames)[0]
+                .pixels
+                .chunks_exact_mut(patch_stride)
+                .zip(old_pixels.chunks_exact(old_stride))
+            {
+                for (dest, source) in dest
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.as_chunks::<4>().0)
+                {
+                    if dest[3] == 0 {
+                        *dest = *source;
+                    }
+                }
+            }
+            Some((placed.id, size, None))
+        } else {
+            let stride = bytes(width, 1)?;
+            let mut pixels = vec![0; required];
+            for (dest, source) in pixels
+                .chunks_exact_mut(stride)
+                .zip(old_pixels.chunks_exact(old_stride))
+            {
+                dest[..old_stride].copy_from_slice(source);
+            }
+            for (dest, source) in pixels
+                .chunks_exact_mut(stride)
+                .zip(patch_frame.pixels.chunks_exact(bytes(patch.width, 1)?))
+            {
+                for (dest, source) in dest
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.as_chunks::<4>().0)
+                {
+                    if source[3] != 0 {
+                        *dest = *source;
+                    }
+                }
+            }
+            Some((
+                placed.id,
+                (width, height),
+                Some(DecodedImage::single_frame(width, height, pixels)),
+            ))
+        }
+    });
+    if let Some((id, size, composed)) = composite {
+        screen.images.remove(&id);
+        return Some((budget.retain(composed.unwrap_or(patch), limit)?, size));
+    }
+    Some((budget.retain(patch, limit)?, size))
 }
 
 pub(super) fn retain_iterm_replacement(
@@ -1211,6 +1410,7 @@ mod tests {
                 placement_charge: None,
                 kitty_geometry: None,
                 sixel_cell_height: None,
+                iterm_geometry: None,
                 name: None,
                 id,
                 kitty_image_id: None,

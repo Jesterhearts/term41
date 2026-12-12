@@ -939,6 +939,7 @@ fn prepare_kitty_placement(
             placement_charge: Some(placement_charge),
             kitty_geometry: Some(geometry),
             sixel_cell_height: None,
+            iterm_geometry: None,
             name: None,
             id: 0,
             kitty_image_id: (kitty_image_id != 0).then_some(kitty_image_id),
@@ -2067,8 +2068,22 @@ fn place_iterm_image(
     let col = crate::parser::visible_cursor_column(screen, viewport);
     let columns = crate::parser::current_row_display_cols(screen, viewport);
     let remaining = columns.saturating_sub(col);
-    let Some(layout) =
-        iterm_image_layout(&cmd, &image, viewport, cell_width, cell_height, remaining)
+    use image41::iterm::Dimension;
+    let available_width = if matches!(cmd.width, Dimension::Pixels(_)) {
+        Dimension::Pixels(remaining.saturating_mul(cell_width))
+    } else {
+        Dimension::Cells(remaining)
+    };
+    let geometry = crate::image::ItermPlacementGeometry {
+        width: cmd.width,
+        height: cmd.height,
+        viewport_size: (viewport.cols, viewport.rows),
+        available_width,
+        preserve_aspect: cmd.preserve_aspect_ratio,
+        trimmed_rows: 0,
+        crop: None,
+    };
+    let Some(layout) = geometry.layout((image.width, image.height), (cell_width, cell_height))
     else {
         return;
     };
@@ -2093,6 +2108,7 @@ fn place_iterm_image(
             placement_charge: None,
             kitty_geometry: None,
             sixel_cell_height: None,
+            iterm_geometry: geometry.uses_cell_units().then_some(geometry),
             name: cmd
                 .name
                 .as_deref()
@@ -2119,45 +2135,6 @@ fn place_iterm_image(
         screen.cursor.col =
             (col + layout.cols).min(crate::parser::current_row_display_cols(screen, viewport));
     }
-}
-
-fn iterm_image_layout(
-    cmd: &image41::iterm::ItermCommand,
-    image: &image41::DecodedImage,
-    viewport: &Viewport,
-    cell_width: u32,
-    cell_height: u32,
-    remaining_columns: u32,
-) -> Option<crate::image::ImageLayout> {
-    use image41::iterm::Dimension;
-
-    let bound = |dimension: Dimension, cell: u32, cells: u32| {
-        if dimension == Dimension::Auto {
-            Some(None)
-        } else {
-            Some(Some(dimension.to_pixels(cell, cells.checked_mul(cell)?)?))
-        }
-    };
-    let width = bound(cmd.width, cell_width, viewport.cols)?;
-    let height = bound(cmd.height, cell_height, viewport.rows)?;
-    let available = remaining_columns.checked_mul(cell_width)?;
-    let layout = crate::image::image_layout(
-        (image.width, image.height),
-        (width.map(|w| w.min(available)), height),
-        cmd.preserve_aspect_ratio,
-        (cell_width, cell_height),
-        (0, 0),
-    )?;
-    if layout.width <= available {
-        return Some(layout);
-    }
-    crate::image::image_layout(
-        (image.width, image.height),
-        (Some(available), height),
-        cmd.preserve_aspect_ratio,
-        (cell_width, cell_height),
-        (0, 0),
-    )
 }
 
 #[cfg(test)]
@@ -2947,6 +2924,42 @@ mod tests {
     }
 
     #[test]
+    fn transparent_sixel_redraw_reuses_the_budget_and_preserves_unpainted_pixels() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\");
+        let original = visible_images(&term).pop().unwrap();
+        assert_eq!((original.image.width, original.image.height), (2, 2));
+        assert_eq!(original.image.frames[0].pixels[0..4], [255, 0, 0, 255]);
+        assert_eq!(original.image.frames[0].pixels[12..16], [255, 0, 0, 255]);
+        let redraws = [
+            (
+                b"\x1b[H\x1bP7;1q\"1;1;2;2#2;2;0;100;0?@\x1b\\".as_slice(),
+                [0, 255, 0, 255],
+            ),
+            (
+                b"\x1b[H\x1bP7;1q#2;2;0;0;100?@\x1b\\".as_slice(),
+                [0, 0, 255, 255],
+            ),
+        ];
+        for (redraw, color) in redraws.into_iter().cycle().take(12) {
+            term.process(redraw);
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1);
+            let image = &images[0];
+            assert_ne!(image.id, original.id);
+            let pixels = &image.image.frames[0].pixels;
+            assert_eq!(pixels[0..4], [255, 0, 0, 255]);
+            assert_eq!(pixels[4..8], color);
+            assert_eq!(pixels[8..12], [0, 0, 0, 0]);
+            assert_eq!(pixels[12..16], [255, 0, 0, 255]);
+            assert_eq!(term.active.images.len(), 1);
+            assert_eq!(term.cursor(), (if color[1] == 255 { 2 } else { 1 }, 0));
+        }
+        assert_eq!(original.image.frames[0].pixels[4..8], [0, 0, 0, 0]);
+    }
+
+    #[test]
     fn sixel_preserves_declared_blank_extent_and_advances_past_it() {
         let mut term = TestTerm::new(10, 8, 10, 16, 8);
         term.process(b"\x1bPq\"1;1;4;48~\x1b\\X");
@@ -3083,6 +3096,78 @@ mod tests {
             term.process(b"\r\n\r\n\r\n");
             assert!(visible_images(&term).is_empty());
         }
+    }
+
+    #[test]
+    fn iterm_cells_refit_on_cell_metric_changes_without_scaling_pixel_dimensions() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        let mut term = TestTerm::new(10, 8, 0, 16, 8);
+        for (col, width, height) in [
+            (1, "2", "3"),
+            (4, "2", "23px"),
+            (8, "9px", "19px"),
+            (10, "8px", "2"),
+        ] {
+            term.process(
+                format!(
+                    "\x1b[1;{col}H\x1b]1337;File=inline=1;doNotMoveCursor=1;preserveAspectRatio=0;\
+                     width={width};height={height}:{PNG}\x07"
+                )
+                .as_bytes(),
+            );
+        }
+        let cursor = term.cursor();
+        let images = visible_images(&term);
+        for (image, size) in images.iter().zip([(16, 48), (16, 23), (9, 19), (8, 32)]) {
+            assert_eq!((image.display_width, image.display_height), size);
+        }
+        assert_eq!(images.len(), 4);
+        term.set_cell_dimensions(6, 24);
+        let zoomed = visible_images(&term);
+        assert_eq!(zoomed.len(), 4);
+        for ((old, new), size) in
+            images
+                .iter()
+                .zip(zoomed)
+                .zip([(12, 72), (12, 23), (9, 19), (8, 48)])
+        {
+            assert_eq!((new.display_width, new.display_height), size);
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.source_bounds(), new.source_bounds());
+            assert_eq!(old.screen_col, new.screen_col);
+        }
+        assert_eq!(term.cursor(), cursor);
+    }
+
+    #[test]
+    fn iterm_cell_resize_preserves_the_fraction_of_source_already_cropped() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        term.process(format!("\x1b]1337;File=inline=1;width=40px;height=3:{PNG}\x07").as_bytes());
+        let original = visible_images(&term).pop().unwrap();
+        assert_eq!(original.cell_y_offset, 4);
+        term.process(b"\x1b[4;1H\n");
+        let trimmed = visible_images(&term).pop().unwrap();
+        assert_eq!((trimmed.display_height, trimmed.clipped_top_px), (28, 12));
+        term.set_cell_dimensions(12, 10);
+        let zoomed = visible_images(&term).pop().unwrap();
+        assert_eq!(zoomed.id, original.id);
+        assert_eq!(zoomed.cell_y_offset, 0);
+        assert_eq!(
+            (
+                zoomed.display_width,
+                zoomed.display_height,
+                zoomed.clipped_top_px
+            ),
+            (30, 21, 9)
+        );
+        assert_eq!(zoomed.source_bounds(), original.source_bounds());
     }
 
     #[test]

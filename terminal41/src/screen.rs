@@ -3413,6 +3413,7 @@ mod integration_tests {
                 placement_charge: None,
                 kitty_geometry: None,
                 sixel_cell_height: None,
+                iterm_geometry: None,
                 name: None,
                 id,
                 kitty_image_id: None,
