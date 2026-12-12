@@ -1989,8 +1989,7 @@ mod tests {
     #[cfg(unix)]
     fn check_editor_paste_ordering(disable_editor: bool) {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
         let mut term = TestTerm::new_80x24();
@@ -1998,21 +1997,16 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
         term.clipboard = clip41::Clipboard::in_memory();
         let tab_id = TabId(1);
-        let (endpoint, _pty, mut reader) = test_pty(
-            tab_id,
-            term.inner,
-            "stty -echo; printf 'ready\\n'; while IFS= read -r line; do printf '<%s>\\n' \
-             \"$line\"; done",
-        );
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(
-            read_pty_until(&mut reader, b"ready\r\n", timeout),
-            b"ready\r\n"
-        );
         let (mut host, replies) = headless_host();
         host.render.input_state.lock().command_editor_config.enabled = true;
         host.input.endpoints.insert(tab_id, endpoint);
         host.input.active_tab = Some(tab_id);
+        let mut capture_input = |host: &mut WindowHost| {
+            let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
+            capture_pty_input(writer, &mut reader, timeout)
+        };
         let type_key = |host: &mut WindowHost, key: Key| {
             assert_eq!(
                 route_local_input(host, &key, InputSource::Keyboard, None),
@@ -2044,6 +2038,7 @@ mod tests {
         };
 
         type_key(&mut host, Key::Character("echo ".into()));
+        assert_eq!(capture_input(&mut host), b"echo |");
         for (clipboard, enter_before_reply) in [("", true), ("", false), ("\x1b", false)] {
             host.input.endpoints[&tab_id]
                 .terminal
@@ -2062,7 +2057,7 @@ mod tests {
             if !enter_before_reply {
                 ctrl_m(&mut host);
             }
-            assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+            assert_eq!(capture_input(&mut host), PTY_MARKER);
         }
         let endpoint = &host.input.endpoints[&tab_id];
         assert!(super::super::shell_editing_active(endpoint));
@@ -2091,7 +2086,7 @@ mod tests {
                 &host,
                 "Paste canceled because the command editor closed; queued input canceled",
             );
-            assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+            assert_eq!(capture_input(&mut host), PTY_MARKER);
             return;
         }
         assert!(request_editor_paste(
@@ -2188,18 +2183,14 @@ mod tests {
         assert!(super::super::shell_editing_active(
             &host.input.endpoints[&tab_id]
         ));
-        assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+        assert_eq!(capture_input(&mut host), PTY_MARKER);
 
         deliver_clipboard_reply(&mut host);
         expect_toast(
             &host,
             "Queued editor actions canceled after leaving the editor",
         );
-        assert_eq!(
-            read_pty_until(&mut reader, b"\r\n", timeout),
-            b"<echo one Two>\r\n"
-        );
-        assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+        assert_eq!(capture_input(&mut host), b"one Two\r|");
     }
 
     #[test]
