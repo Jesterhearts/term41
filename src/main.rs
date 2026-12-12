@@ -8,7 +8,6 @@ mod instance;
 mod output_recording;
 mod perf_ctrl_c;
 mod renderer;
-mod scripting;
 mod session;
 mod window_host;
 
@@ -26,6 +25,7 @@ use std::time::Instant;
 
 use pty_pipe41::LaunchCommand;
 use renderer41::POPUP_WIDTH_CELLS;
+use term41::scripting;
 use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::prompt::CommandBlockCommand;

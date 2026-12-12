@@ -33,8 +33,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 #[path = "scripting/worker.rs"]
-pub(crate) mod worker;
-pub(crate) use worker::run_script_worker;
+mod worker;
+
+pub use worker::run_script_worker;
+pub use worker::supervise as supervise_script_worker;
 
 const MAX_SCRIPT_TEXT_BYTES: usize = 4096;
 const MAX_SCRIPT_SOURCE_BYTES: usize = 1024 * 1024;
@@ -45,7 +47,7 @@ const SCRIPT_IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 static LIVE_SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn script_cleanup_pending() -> bool {
+pub fn script_cleanup_pending() -> bool {
     LIVE_SUPERVISORS.load(Ordering::Acquire) != 0
 }
 
@@ -59,7 +61,7 @@ impl Drop for SupervisorLifetime {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ScriptInput {
+pub struct ScriptInput {
     pub tab_id: u64,
     pub generation: u64,
     pub tab_title: Option<String>,
@@ -70,16 +72,16 @@ pub(crate) struct ScriptInput {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ScriptOutput {
-    pub tab_id: u64,
-    pub generation: u64,
+pub struct ScriptOutput {
+    tab_id: u64,
+    generation: u64,
     pub title: Option<String>,
     pub status_text: Option<StatusText>,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum StatusText {
+pub enum StatusText {
     Replace(String),
     Append(String),
 }
@@ -96,7 +98,7 @@ struct ScriptHandle {
 }
 
 #[derive(Default)]
-pub(crate) struct ScriptRuntime {
+pub struct ScriptRuntime {
     scripts: Vec<ScriptHandle>,
     latest_input: Option<ScriptInput>,
     pending: Option<PendingScripts>,
@@ -122,7 +124,7 @@ struct ScriptSource {
 }
 
 impl ScriptRuntime {
-    pub(crate) fn discover(
+    pub fn discover(
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<OnceLock<Thread>>,
@@ -132,7 +134,7 @@ impl ScriptRuntime {
         runtime
     }
 
-    pub(crate) fn reload(
+    pub fn reload(
         &mut self,
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
@@ -256,7 +258,7 @@ impl ScriptRuntime {
         }
     }
 
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         mut input: ScriptInput,
     ) -> ScriptOutput {
@@ -273,7 +275,7 @@ impl ScriptRuntime {
         output
     }
 
-    pub(crate) fn send_input(
+    fn send_input(
         &self,
         input: ScriptInput,
     ) -> bool {
@@ -293,7 +295,7 @@ impl ScriptRuntime {
         delivered
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.scripts.is_empty() && self.pending.is_none()
     }
 
@@ -359,7 +361,7 @@ fn discover_script_files(scripts_dir: &Path) -> std::io::Result<Vec<ScriptFile>>
     Ok(scripts)
 }
 
-pub(crate) fn worker_executable() -> std::io::Result<PathBuf> {
+pub fn worker_executable() -> std::io::Result<PathBuf> {
     if cfg!(target_os = "linux") {
         // Resolving the link would lose access to the running image after
         // an upgrade atomically replaces the executable's original path.

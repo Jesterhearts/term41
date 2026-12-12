@@ -4,19 +4,13 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use config41::ScriptPermissions;
-
-// Exercise the same supervisor used by the application against the built
-// binary.
-#[allow(dead_code, unused_imports)]
-#[path = "../src/scripting.rs"]
-mod scripting;
+use term41::scripting;
 
 const TERM41: &str = env!("CARGO_BIN_EXE_term41");
 
@@ -28,7 +22,7 @@ fn supervise(
     report: &impl Fn(scripting::ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
-    scripting::worker::supervise(
+    scripting::supervise_script_worker(
         executable,
         script,
         fs::read_to_string(script).unwrap_or_default(),
@@ -39,29 +33,10 @@ fn supervise(
     )
 }
 
-struct WorkerDir(PathBuf);
-
-impl WorkerDir {
-    fn new() -> Self {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("term41-worker-{:016x}", u64::from_ne_bytes(random)));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for WorkerDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
-    let dir = WorkerDir::new();
-    let script = dir.0.join("test.lua");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.lua");
     fs::write(
         &script,
         b"
@@ -117,10 +92,10 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
 #[cfg(windows)]
 #[test]
 fn lua_windows_shell_command_preserves_quoted_paths() {
-    let dir = WorkerDir::new();
-    let script = dir.0.join("test.lua");
-    let input = dir.0.join("source file.txt");
-    let output = dir.0.join("copied file.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.lua");
+    let input = dir.path().join("source file.txt");
+    let output = dir.path().join("copied file.txt");
     fs::write(&input, b"quoted path").unwrap();
     fs::write(
         &script,
@@ -157,10 +132,10 @@ fn lua_windows_shell_command_preserves_quoted_paths() {
 fn lua_worker_rejects_a_broken_input_frame() {
     use std::os::unix::process::CommandExt;
 
-    let dir = WorkerDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let mut worker = Command::new(TERM41)
         .args(["--internal-lua-worker", "inline.lua", "0"])
-        .current_dir(&dir.0)
+        .current_dir(dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .process_group(0)
@@ -185,8 +160,8 @@ fn lua_worker_rejects_a_broken_input_frame() {
 
 #[test]
 fn lua_top_level_sees_the_first_real_tab_snapshot() {
-    let dir = WorkerDir::new();
-    let script = dir.0.join("test.lua");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.lua");
     for suffix in ["", "function update() end"] {
         fs::write(
             &script,
@@ -223,8 +198,8 @@ fn lua_top_level_sees_the_first_real_tab_snapshot() {
 
 #[test]
 fn lua_execution_budget_starts_with_the_first_snapshot() {
-    let dir = WorkerDir::new();
-    let script = dir.0.join("late.lua");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("late.lua");
     fs::write(&script, b"require('terminal').set_status_text('ready')").unwrap();
     let (send, updates) = mpsc::channel();
     let (reported, result) = mpsc::channel();
@@ -267,14 +242,14 @@ fn lua_supervisor_reports_worker_exit_without_a_final_message() {
 
 #[test]
 fn lua_worker_runs_the_discovered_source_even_if_the_file_changes() {
-    let dir = WorkerDir::new();
-    let script = dir.0.join("changed.lua");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("changed.lua");
     let source = "require('terminal').set_current_tab_title('discovered')".to_owned();
     fs::write(&script, "error('different source')").unwrap();
     let (send, updates) = mpsc::channel();
     send.send(scripting::ScriptInput::default()).unwrap();
     let send = RefCell::new(Some(send));
-    scripting::worker::supervise(
+    scripting::supervise_script_worker(
         Path::new(TERM41),
         &script,
         source,
@@ -296,15 +271,15 @@ fn disconnected_lua_owner_stops_a_blocked_shell_command() {
     use std::os::unix::process::CommandExt;
     use std::time::Instant;
 
-    let dir = WorkerDir::new();
-    let pid_file = dir.0.join("command.pid");
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("command.pid");
     let source = format!(
         "os.execute([=[sleep 30 & echo $! > '{}'; wait]=])",
         pid_file.display()
     );
     let mut worker = Command::new(TERM41)
         .arg("--internal-lua-worker")
-        .arg(dir.0.join("inline.lua"))
+        .arg(dir.path().join("inline.lua"))
         .arg("2")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -354,9 +329,9 @@ fn disconnected_lua_owner_stops_a_blocked_shell_command() {
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn lua_timeout_terminates_the_workers_running_shell_command() {
-    let dir = WorkerDir::new();
-    let script = dir.0.join("test.lua");
-    let pid_file = dir.0.join("command.pid");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("test.lua");
+    let pid_file = dir.path().join("command.pid");
     #[cfg(target_os = "linux")]
     let command = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
     #[cfg(windows)]

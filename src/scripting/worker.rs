@@ -37,7 +37,7 @@ const WORKER_DEADLINE: Duration = Duration::from_secs(3);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
-pub(crate) fn supervise(
+pub fn supervise(
     executable: &Path,
     script_path: &Path,
     source: String,
@@ -231,7 +231,7 @@ impl Drop for ScriptChild {
     }
 }
 
-pub(crate) fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitCode> {
+pub fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitCode> {
     if args.first().is_none_or(|arg| arg != WORKER_ARG) {
         return None;
     }
