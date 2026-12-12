@@ -2535,219 +2535,273 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn bash_editor_history_excludes_continuations_and_filtered_submissions() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
+    struct BashHistoryFixture {
+        host: WindowHost,
+        reader: pty_pipe41::PtyReader,
+        processor: terminal41::TerminalProcessor,
+        primary_prompt: String,
+        _pty: pty_pipe41::Pty,
+        _hooks: hooks41::InstalledHooks,
+        root: tempfile::TempDir,
+    }
 
-        let root = tempfile::tempdir().unwrap();
-        let history_path = root.path().join("history.sqlite3");
-        let bash_history = quote_shell_path(&root.path().join("bash.history"));
-        let rc_setup = format!(
-            "cd {}\nunset HISTIGNORE\nPS0= PS1='primary> ' PS2='secondary> \
-             '\nHISTFILE={bash_history} HISTSIZE=100 HISTFILESIZE=100 \
-             HISTCONTROL=ignorespace\nset -o history",
-            quote_shell_path(root.path()),
-        );
-        let (hooks, script) = hooked_bash_script(root.path(), &rc_setup);
-        let id = TabId(1);
-        let mut term = TestTerm::new_80x24();
-        term.set_shell_prompt_token(hooks.prompt_token());
-        let (endpoint, _pty, mut reader) = test_pty(id, term.inner, &script);
-        let terminal = endpoint.terminal.clone();
-        let (mut host, _) = headless_host();
-        *host.command.history_writer.borrow_mut() = Some(
-            crate::history_runtime::spawn_history_writer(history_path.clone(), || {}).unwrap(),
-        );
-        {
-            let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
-            state.command_editor_config.deep_history_integration = false;
+    #[cfg(target_os = "linux")]
+    impl BashHistoryFixture {
+        const TAB: TabId = TabId(1);
+
+        fn new() -> Self {
+            use super::super::test_support::headless_host;
+            use super::super::test_support::test_pty;
+
+            let root = tempfile::tempdir().unwrap();
+            let rc_setup = format!(
+                "cd {}\nunset HISTIGNORE\nPS0= PS1='primary> ' PS2='secondary> '\nHISTFILE={} \
+                 HISTSIZE=100 HISTFILESIZE=100 HISTCONTROL=ignorespace\nset -o history",
+                quote_shell_path(root.path()),
+                quote_shell_path(&root.path().join("bash.history")),
+            );
+            let (hooks, script) = hooked_bash_script(root.path(), &rc_setup);
+            let primary_prompt = format!(
+                "primary> \x1b]133;B;term41={}\x07",
+                hooks.prompt_token().unwrap()
+            );
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(hooks.prompt_token());
+            let (endpoint, pty, reader) = test_pty(Self::TAB, term.inner, &script);
+            let (mut host, _) = headless_host();
+            *host.command.history_writer.borrow_mut() = Some(
+                crate::history_runtime::spawn_history_writer(
+                    root.path().join("history.sqlite3"),
+                    || {},
+                )
+                .unwrap(),
+            );
+            {
+                let mut state = host.render.input_state.lock();
+                state.command_editor_config.enabled = true;
+                state.command_editor_config.deep_history_integration = false;
+            }
+            host.input.endpoints.insert(Self::TAB, endpoint);
+            host.input.active_tab = Some(Self::TAB);
+
+            let mut fixture = Self {
+                host,
+                reader,
+                processor: terminal41::TerminalProcessor::new(),
+                primary_prompt,
+                _pty: pty,
+                _hooks: hooks,
+                root,
+            };
+            fixture.wait_for_primary_prompt();
+            fixture
         }
-        host.input.endpoints.insert(id, endpoint);
-        host.input.active_tab = Some(id);
-        let mut processor = terminal41::TerminalProcessor::new();
-        let mut pump = |host: &mut WindowHost, expected: &[u8]| {
+
+        fn endpoint(&self) -> &InputEndpoint {
+            &self.host.input.endpoints[&Self::TAB]
+        }
+
+        fn pump_until(
+            &mut self,
+            prompt: Option<&str>,
+        ) {
+            let expected = prompt.unwrap_or(&self.primary_prompt).as_bytes();
             let contains_prompt = |output: &[u8]| {
                 output
                     .windows(expected.len())
                     .any(|window| window == expected)
             };
-            let output = read_output_until(&mut reader, Duration::from_secs(5), |chunk, output| {
-                let effects = processor.process_bytes(&mut terminal.lock(), chunk);
-                apply_terminal_effects(host, id, effects);
-                contains_prompt(output)
-            });
+            let terminal = self.endpoint().terminal.clone();
+            let output =
+                read_output_until(&mut self.reader, Duration::from_secs(5), |chunk, output| {
+                    let effects = self.processor.process_bytes(&mut terminal.lock(), chunk);
+                    apply_terminal_effects(&mut self.host, Self::TAB, effects);
+                    contains_prompt(output)
+                });
             assert!(
                 contains_prompt(&output),
                 "waiting for {expected:?}: {output:?}"
             );
-        };
-        let press = |host: &mut WindowHost, key: Key, code| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                PhysicalKey::Code(code),
-                false,
-                key,
-                None,
-            );
-        };
-        let enter =
-            |host: &mut WindowHost| press(host, Key::Named(NamedKey::Enter), KeyCode::Enter);
-        let ready = format!(
-            "primary> \x1b]133;B;term41={}\x07",
-            hooks.prompt_token().unwrap()
-        );
-        pump(&mut host, ready.as_bytes());
-        for (prefix, continuation) in [("echo '", Some("finished'")), ("echo value |", None)] {
-            handle_ime_commit(&mut host, prefix);
-            enter(&mut host);
-            pump(&mut host, b"secondary> ");
-            assert!(!super::super::shell_editing_active(
-                &host.input.endpoints[&id]
-            ));
-            if let Some(continuation) = continuation {
-                handle_ime_commit(&mut host, continuation);
-                enter(&mut host);
-            } else {
-                host.keyboard.modifiers = ModifiersState::CONTROL;
-                press(&mut host, Key::Character("c".into()), KeyCode::KeyC);
-                host.keyboard.modifiers = ModifiersState::empty();
-            }
-            pump(&mut host, ready.as_bytes());
-            press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
-            assert!(host.input.endpoints[&id].command_editor.is_empty());
         }
-        handle_ime_commit(&mut host, " echo private");
-        enter(&mut host);
-        pump(&mut host, ready.as_bytes());
-        press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
-        assert!(host.input.endpoints[&id].command_editor.is_empty());
 
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(b"HISTIGNORE='echo private*'\r")
-            .unwrap();
-        pump(&mut host, ready.as_bytes());
+        fn wait_for_primary_prompt(&mut self) {
+            self.pump_until(None);
+        }
+
+        fn enter(
+            &mut self,
+            command: &str,
+        ) {
+            handle_ime_commit(&mut self.host, command);
+            paste_test_key(
+                &mut self.host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+        }
+
+        fn submit(
+            &mut self,
+            command: &str,
+        ) {
+            self.enter(command);
+            self.wait_for_primary_prompt();
+        }
+
+        fn submit_directly_to_bash(
+            &mut self,
+            command: &str,
+        ) {
+            self.host
+                .input
+                .endpoints
+                .get_mut(&Self::TAB)
+                .unwrap()
+                .writer
+                .write(format!("{command}\r").as_bytes())
+                .unwrap();
+            self.wait_for_primary_prompt();
+        }
+
+        fn recall_previous(&mut self) {
+            paste_test_key(
+                &mut self.host,
+                Key::Named(NamedKey::ArrowUp),
+                KeyCode::ArrowUp,
+                false,
+            );
+        }
+
+        #[track_caller]
+        fn assert_history(
+            self,
+            newest_first: &[&str],
+        ) {
+            super::super::test_support::drain_history_writer(&self.host);
+            let store = history41::open(&self.root.path().join("history.sqlite3")).unwrap();
+            let entries = history41::all_commands(&store).unwrap();
+            let actual: Vec<_> = entries
+                .iter()
+                .map(|entry| (entry.command.as_str(), entry.cwd.as_path()))
+                .collect();
+            let expected: Vec<_> = newest_first
+                .iter()
+                .map(|&command| (command, self.root.path()))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_editor_history_excludes_continuations() {
+        let mut bash = BashHistoryFixture::new();
+        for (prefix, continuation) in [("echo '", Some("finished'")), ("echo value |", None)] {
+            bash.enter(prefix);
+            bash.pump_until(Some("secondary> "));
+            assert!(!super::super::shell_editing_active(bash.endpoint()));
+            if let Some(continuation) = continuation {
+                bash.enter(continuation);
+            } else {
+                press_ctrl_c(&mut bash.host);
+            }
+            bash.wait_for_primary_prompt();
+            bash.recall_previous();
+            assert!(
+                bash.endpoint().command_editor.is_empty(),
+                "{prefix:?} was recalled"
+            );
+        }
+        bash.assert_history(&[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_editor_history_respects_shell_filters() {
+        let mut bash = BashHistoryFixture::new();
+        bash.submit(" echo private");
+        bash.recall_previous();
+        assert!(bash.endpoint().command_editor.is_empty());
+
+        bash.submit_directly_to_bash("HISTIGNORE='echo private*'");
         for command in [
             "echo private sample",
             "echo ordinary sample",
             "unset HISTIGNORE",
         ] {
-            handle_ime_commit(&mut host, command);
-            enter(&mut host);
-            pump(&mut host, ready.as_bytes());
-            press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
+            bash.submit(command);
+            bash.recall_previous();
             assert!(
-                host.input.endpoints[&id].command_editor.is_empty(),
+                bash.endpoint().command_editor.is_empty(),
                 "{command:?} was recalled"
             );
         }
+        bash.assert_history(&[]);
+    }
 
-        for command in [
-            "!!",
-            "!echo",
-            "^HISTIGNORE^HISTIGNORE^",
-            "histchars='@~'",
-            "@@",
-            "~histchars~histchars~",
-            "unset histchars",
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_editor_history_excludes_history_expansions() {
+        let mut bash = BashHistoryFixture::new();
+        bash.submit_directly_to_bash("echo expansion seed");
+        for command in ["!!", "!echo", "^expansion^expansion^"] {
+            bash.submit(command);
+        }
+        bash.submit_directly_to_bash("histchars='@~'");
+        for command in ["@@", "~histchars~histchars~"] {
+            bash.submit(command);
+        }
+        bash.submit_directly_to_bash("unset histchars");
+
+        let literal = "printf '%s\\n' '!! $(printf literal) [*]'";
+        bash.submit(literal);
+        bash.assert_history(&[literal]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_editor_history_excludes_dev_null_and_its_symlink() {
+        let mut bash = BashHistoryFixture::new();
+        let restore = format!(
+            "HISTFILE={}",
+            quote_shell_path(&bash.root.path().join("bash.history"))
+        );
+        std::os::unix::fs::symlink("/dev/null", bash.root.path().join("null-alias")).unwrap();
+        for (histfile, command) in [
+            ("/dev/null", "echo discarded history"),
+            ("null-alias", "echo discarded alias history"),
         ] {
-            if command.starts_with("histchars=") || command == "unset histchars" {
-                host.input
-                    .endpoints
-                    .get_mut(&id)
-                    .unwrap()
-                    .writer
-                    .write(format!("{command}\r").as_bytes())
-                    .unwrap();
-            } else {
-                handle_ime_commit(&mut host, command);
-                enter(&mut host);
-            }
-            pump(&mut host, ready.as_bytes());
+            bash.submit_directly_to_bash(&format!("HISTFILE={histfile}"));
+            bash.submit(command);
+            bash.submit_directly_to_bash(&restore);
         }
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(b"HISTFILE=/dev/null\r")
-            .unwrap();
-        pump(&mut host, ready.as_bytes());
-        handle_ime_commit(&mut host, "echo discarded history");
-        enter(&mut host);
-        pump(&mut host, ready.as_bytes());
-        let restore = format!("HISTFILE={bash_history}\r");
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(restore.as_bytes())
-            .unwrap();
-        pump(&mut host, ready.as_bytes());
+        let accepted = "echo ordinary accepted";
+        bash.submit(accepted);
+        bash.assert_history(&[accepted]);
+    }
 
-        std::os::unix::fs::symlink("/dev/null", root.path().join("null-alias")).unwrap();
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(b"HISTFILE=null-alias\r")
-            .unwrap();
-        pump(&mut host, ready.as_bytes());
-        handle_ime_commit(&mut host, "echo discarded alias history");
-        enter(&mut host);
-        pump(&mut host, ready.as_bytes());
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(restore.as_bytes())
-            .unwrap();
-        pump(&mut host, ready.as_bytes());
-        let ordinary = [
-            "echo ordinary accepted",
-            "printf '%s\\n' '!! $(printf literal) [*]'",
-        ];
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_editor_history_uses_submission_directory_and_recalls_latest() {
+        let mut bash = BashHistoryFixture::new();
+        let ordinary = ["echo first accepted", "echo second accepted"];
         for command in ordinary {
-            handle_ime_commit(&mut host, command);
-            enter(&mut host);
-            pump(&mut host, ready.as_bytes());
+            bash.submit(command);
         }
 
-        std::fs::create_dir(root.path().join("changed")).unwrap();
+        std::fs::create_dir(bash.root.path().join("changed")).unwrap();
         let accepted = "cd changed";
-        handle_ime_commit(&mut host, accepted);
-        enter(&mut host);
-        pump(&mut host, ready.as_bytes());
-        press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
+        bash.submit(accepted);
+        bash.recall_previous();
         assert_eq!(
-            host.input.endpoints[&id]
+            bash.endpoint()
                 .command_editor
                 .view(&commands41::EditorSettings::default())
                 .text,
             accepted
         );
-        super::super::test_support::drain_history_writer(&host);
-        drop(host);
-        let store = history41::open(&history_path).unwrap();
-        let entries = history41::all_commands(&store).unwrap();
-        assert!(entries.iter().all(|entry| entry.cwd == root.path()));
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.command.as_str())
-                .collect::<Vec<_>>(),
-            [accepted, ordinary[1], ordinary[0]]
-        );
+        bash.assert_history(&[accepted, ordinary[1], ordinary[0]]);
     }
 
     #[cfg(target_os = "linux")]
