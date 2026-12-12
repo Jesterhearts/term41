@@ -384,9 +384,9 @@ fn find_physical_placement<'a>(
 
 #[cfg(test)]
 mod tests {
-    use crate::graphics::tests::submit_kitty_transmission;
+    use crate::graphics::file::tests::submit_kitty_transmission;
+    use crate::graphics::file::tests::write_temp_payload;
     use crate::graphics::tests::visible_images;
-    use crate::graphics::tests::write_temp_payload;
     use crate::test_support::TestTerm;
 
     #[test]

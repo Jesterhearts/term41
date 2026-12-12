@@ -70,12 +70,7 @@ pub(super) fn handle_frame(
         base,
     };
     match make_file_request(cmd, action, c1_mode, limits) {
-        Ok(Some(mut request)) => {
-            // An append must remain an append if other frames arrive while
-            // this request waits for file permission.
-            if target.is_none() {
-                request.cmd.rows = 0;
-            }
+        Ok(Some(request)) => {
             handle_file_request(request, file_permission, pending_output, file_requests);
         }
         Ok(None) => {
