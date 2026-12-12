@@ -15,6 +15,7 @@ use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
@@ -60,6 +61,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::System::Console::GetConsoleProcessList;
+use windows_sys::Win32::System::Console::GetConsoleWindow;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_ACE_TYPE;
@@ -71,12 +73,29 @@ use windows_sys::Win32::System::Threading::OpenProcessToken;
 pub(super) type PrivateDir = File;
 
 pub(super) fn broker_dir_name() -> io::Result<String> {
-    let namespace = if has_console()? { "" } else { "desktop-" };
+    let console = console_scope(unsafe { GetConsoleWindow() }, has_console)?;
     let session = graphical_session_id()?;
     let sid = String::from_utf16(&logon_sid_string()?).map_err(io::Error::other)?;
     // Separate election locks as well as proofs for distinct logons in the
     // same desktop session. Neither logon can use the other's broker.
-    Ok(format!("term41-instance-{namespace}v2-{session}-{sid}"))
+    Ok(match console {
+        Some(window) => format!("term41-instance-console-v2-{session}-{sid}-{window:08x}"),
+        None => format!("term41-instance-desktop-v2-{session}-{sid}"),
+    })
+}
+
+fn console_scope(
+    window: HWND,
+    has_console: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<u32>> {
+    let window = window as usize as u32;
+    if window != 0 {
+        Ok(Some(window))
+    } else if has_console()? {
+        Err(io::Error::other("attached console has no window identity"))
+    } else {
+        Ok(None)
+    }
 }
 
 fn has_console() -> io::Result<bool> {
@@ -471,52 +490,76 @@ mod tests {
     const BROKER_TEST: &str = "TERM41_WINDOWS_BROKER_TEST";
 
     #[test]
-    fn detached_launches_elect_separately_and_forward_to_each_other() {
+    fn missing_console_identity_does_not_use_the_desktop_broker() {
+        use crate::instance::windows_forwarding_scope;
+
+        assert_eq!(console_scope(ptr::null_mut(), || Ok(false)).unwrap(), None);
+        for attachment in [Ok(true), Err(io::Error::other("attachment lookup failed"))] {
+            assert!(
+                windows_forwarding_scope(
+                    || Ok(true),
+                    || { console_scope(ptr::null_mut(), || attachment).map(|_| "desktop".into()) }
+                )
+                .is_none()
+            );
+        }
+    }
+
+    fn probe(
+        case: &str,
+        root: &Path,
+        flags: u32,
+    ) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "instance::windows::tests::broker_probe",
+            "--nocapture",
+        ])
+        .env(BROKER_TEST, case)
+        .env("TERM41_WINDOWS_BROKER_ROOT", root)
+        .creation_flags(flags);
+        cmd
+    }
+
+    #[test]
+    fn distinct_consoles_and_desktop_elect_separately() {
         use std::io::BufRead;
         use std::io::BufReader;
         use std::sync::mpsc;
         use std::time::Duration;
 
         let dir = TestDir::new();
-        let probe = |case, flags| {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.args([
-                "--exact",
-                "instance::windows::tests::broker_probe",
-                "--nocapture",
-            ])
-            .env(BROKER_TEST, case)
-            .env("TERM41_WINDOWS_BROKER_ROOT", &dir.0)
-            .creation_flags(flags);
-            cmd
-        };
-        let mut console = probe("console", CREATE_NEW_CONSOLE)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (seen, ready) = mpsc::channel();
-        let stdout = console.stdout.take().unwrap();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line.ends_with("console owns its broker") {
-                    let _ = seen.send(());
+        let start_console = || {
+            let mut child = probe("console", &dir.0, CREATE_NEW_CONSOLE)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (seen, ready) = mpsc::channel();
+            let stdout = child.stdout.take().unwrap();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line.ends_with("console owns its broker") {
+                        let _ = seen.send(());
+                    }
                 }
+            });
+            if let Err(error) = ready.recv_timeout(Duration::from_secs(15)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("console broker did not become ready: {error}");
             }
-        });
-        let console_ready = ready.recv_timeout(Duration::from_secs(10));
-        if console_ready.is_err() {
-            let _ = console.kill();
-        }
-        let desktop = console_ready
-            .is_ok()
-            .then(|| probe("desktop", DETACHED_PROCESS).output());
-        drop(console.stdin.take());
-        let status = console.wait().unwrap();
-        reader.join().unwrap();
-        console_ready.unwrap();
-        assert!(status.success());
-        let desktop = desktop.unwrap().unwrap();
+            child
+        };
+        let mut first = start_console();
+        let mut second = start_console();
+        let desktop = probe("desktop", &dir.0, DETACHED_PROCESS).output();
+        let first = first.wait();
+        let second = second.wait();
+        assert!(first.unwrap().success());
+        assert!(second.unwrap().success());
+        let desktop = desktop.unwrap();
         assert!(desktop.status.success(), "{desktop:?}");
     }
 
@@ -525,49 +568,59 @@ mod tests {
         use std::io::Read;
         use std::sync::mpsc;
         use std::time::Duration;
+        use std::time::Instant;
 
         use crate::instance::Election;
         use crate::instance::LaunchReply;
-        use crate::instance::elect_in;
+        use crate::instance::elect_before;
         use crate::instance::tests::launch;
 
         let Ok(case) = std::env::var(BROKER_TEST) else {
             return;
         };
         let root = std::env::var_os("TERM41_WINDOWS_BROKER_ROOT").unwrap();
+        let root = Path::new(&root);
         let broker = broker_dir_name().unwrap();
         let prefix = match case.as_str() {
-            "console" => "term41-instance-v2-",
-            "desktop" => "term41-instance-desktop-v2-",
+            "console" | "console-client" => "term41-instance-console-v2-",
+            "desktop" | "desktop-client" => "term41-instance-desktop-v2-",
             _ => panic!("unexpected probe case: {case}"),
         };
         assert!(broker.starts_with(prefix), "{broker}");
-        let dir = Path::new(&root).join(broker);
-        let Election::Master(master) = elect_in(&dir, &launch(0)).unwrap() else {
-            panic!("expected a dedicated {case} master");
-        };
-        if case == "console" {
-            let server = master.listen_or_release(|_, _| panic!("unexpected forwarding"));
-            assert!(server.is_some());
-            println!("console owns its broker");
-            let mut byte = [0];
-            std::io::stdin().read(&mut byte).unwrap();
+        let dir = root.join(broker);
+        let elect = |id| elect_before(&dir, &launch(id), Instant::now() + Duration::from_secs(5));
+        if case.ends_with("-client") {
+            assert!(matches!(elect(1).unwrap(), Election::Forwarded));
             return;
         }
+        let Election::Master(master) = elect(0).unwrap() else {
+            panic!("expected a dedicated {case} master");
+        };
         let (send, received) = mpsc::channel();
         let server = master
             .listen_or_release(move |id, launch| send.send((id, launch)).is_ok())
             .unwrap();
-        std::thread::scope(|scope| {
-            let client = scope.spawn(|| elect_in(&dir, &launch(1)));
-            let (id, forwarded) = received.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(forwarded.command, launch(1).command);
-            server.complete(id, LaunchReply::Opened);
-            assert!(matches!(
-                client.join().unwrap().unwrap(),
-                Election::Forwarded
-            ));
-        });
+        let verify_forwarding = || {
+            let (client, flags) = if case == "console" {
+                ("console-client", 0)
+            } else {
+                ("desktop-client", DETACHED_PROCESS)
+            };
+            std::thread::scope(|scope| {
+                let client = scope.spawn(|| probe(client, root, flags).output().unwrap());
+                let (id, forwarded) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+                server.complete(id, LaunchReply::Opened);
+                assert_eq!(forwarded.command, launch(1).command);
+                let output = client.join().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            });
+        };
+        verify_forwarding();
+        if case == "console" {
+            println!("console owns its broker");
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            verify_forwarding();
+        }
     }
 
     #[test]
