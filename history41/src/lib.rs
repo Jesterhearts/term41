@@ -489,26 +489,42 @@ fn store_command_once(
     // A deferred read transaction can get SQLITE_BUSY when promoted to a
     // write transaction even when a busy timeout is set.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some((id, command, previous_time)) = most_recent_cwd_command(&tx, &cwd.key)?
-        && command == request.command
+    let submission_order = next_submission_order(&tx)?;
+    if let Some(previous) = most_recent_cwd_command(&tx, &cwd.key)?
+        && previous.command == request.command
     {
-        // Keep the local and global copies of a record in agreement for
-        // history listing and deletion. Reinsert globally for same-ms ties.
-        let time = submitted_at_sql.max(previous_time);
-        tx.execute(
-            "UPDATE commands_by_cwd SET submitted_millis = ?1, display_cwd = ?2 WHERE id = ?3",
-            params![time, cwd.display, id],
-        )?;
-        tx.execute(
-            "DELETE FROM commands_global WHERE cwd_key = ?1 AND command = ?2 AND submitted_millis \
-             = ?3",
-            params![cwd.key, request.command, previous_time],
-        )?;
-        insert_global_record(&tx, cwd, &request.command, time)?;
-    } else {
-        insert_cwd_record(&tx, cwd, &request.command, submitted_at_sql)?;
-        insert_global_record(&tx, cwd, &request.command, submitted_at_sql)?;
+        tx.execute("DELETE FROM commands_by_cwd WHERE id = ?1", [previous.id])?;
+        if let Some(order) = previous.submission_order {
+            tx.execute(
+                "DELETE FROM commands_global WHERE submission_order = ?1",
+                [order],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM commands_global WHERE id = (
+                    SELECT id FROM commands_global
+                    WHERE cwd_key = ?1 AND command = ?2 AND submitted_millis = ?3
+                      AND submission_order IS NULL
+                    ORDER BY id DESC LIMIT 1
+                )",
+                params![cwd.key, request.command, previous.submitted_millis],
+            )?;
+        }
     }
+    insert_cwd_record(
+        &tx,
+        cwd,
+        &request.command,
+        submitted_at_sql,
+        submission_order,
+    )?;
+    insert_global_record(
+        &tx,
+        cwd,
+        &request.command,
+        submitted_at_sql,
+        submission_order,
+    )?;
     trim_cwd_table(&tx, &cwd.key, request.retention.max_entries_per_cwd.max(1))?;
     trim_global_table(&tx, request.retention.max_global_entries.max(1))?;
     tx.commit()?;
@@ -556,12 +572,14 @@ pub fn all_commands(store: &HistoryStore) -> Result<Vec<StoredHistoryEntry>, His
     let conn = store.reader.lock();
     let mut stmt = conn.prepare(
         "\
-        SELECT cwd_key, display_cwd, command, submitted_millis, id, 0 AS source_order
+        SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
+               0 AS source_order
         FROM commands_global
         UNION ALL
-        SELECT cwd_key, display_cwd, command, submitted_millis, id, 1 AS source_order
+        SELECT cwd_key, display_cwd, command, submitted_millis, submission_order, id,
+               1 AS source_order
         FROM commands_by_cwd
-        ORDER BY submitted_millis DESC, source_order, id DESC
+        ORDER BY submission_order DESC, id DESC, source_order
         ",
     )?;
     let rows = stmt.query_map([], stored_history_entry_from_row)?;
@@ -735,7 +753,7 @@ fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
-    const SCHEMA_VERSION: u32 = 2;
+    const SCHEMA_VERSION: u32 = 3;
     let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema(version));
@@ -755,8 +773,6 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
             submitted_millis INTEGER NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS commands_by_cwd_recent
-            ON commands_by_cwd (cwd_key, submitted_millis DESC, id DESC);
         CREATE INDEX IF NOT EXISTS commands_by_cwd_insertion_order
             ON commands_by_cwd (cwd_key, id DESC);
 
@@ -767,9 +783,6 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
             command TEXT NOT NULL,
             submitted_millis INTEGER NOT NULL
         );
-
-        CREATE INDEX IF NOT EXISTS commands_global_recent
-            ON commands_global (submitted_millis DESC, id DESC);
         ",
     )?;
     if version < 2 {
@@ -781,6 +794,16 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
                  WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;
              UPDATE commands_global SET cwd_key = char(0) || 'legacy:' || cwd_key
                  WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;",
+        )?;
+    }
+    if version < 3 {
+        transaction.execute_batch(
+            "ALTER TABLE commands_by_cwd ADD COLUMN submission_order INTEGER;
+             ALTER TABLE commands_global ADD COLUMN submission_order INTEGER;
+             CREATE UNIQUE INDEX commands_global_submission_order
+                 ON commands_global (submission_order) WHERE submission_order IS NOT NULL;
+             DROP INDEX IF EXISTS commands_by_cwd_recent;
+             DROP INDEX IF EXISTS commands_global_recent;",
         )?;
     }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -837,21 +860,46 @@ fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn next_submission_order(tx: &Transaction<'_>) -> Result<i64, HistoryError> {
+    Ok(tx.query_row(
+        "SELECT 1 + max(
+            coalesce((SELECT submission_order FROM commands_by_cwd ORDER BY id DESC LIMIT 1), 0),
+            coalesce((SELECT submission_order FROM commands_global ORDER BY id DESC LIMIT 1), 0)
+        )",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+struct CwdRecord {
+    id: i64,
+    command: String,
+    submitted_millis: i64,
+    submission_order: Option<i64>,
+}
+
 fn most_recent_cwd_command(
     tx: &Transaction<'_>,
     cwd_key: &str,
-) -> Result<Option<(i64, String, i64)>, HistoryError> {
+) -> Result<Option<CwdRecord>, HistoryError> {
     Ok(tx
         .query_row(
             "\
-            SELECT id, command, submitted_millis
+            SELECT id, command, submitted_millis, submission_order
             FROM commands_by_cwd
             WHERE cwd_key = ?1
             ORDER BY id DESC
             LIMIT 1
             ",
             params![cwd_key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok(CwdRecord {
+                    id: row.get(0)?,
+                    command: row.get(1)?,
+                    submitted_millis: row.get(2)?,
+                    submission_order: row.get(3)?,
+                })
+            },
         )
         .optional()?)
 }
@@ -861,17 +909,20 @@ fn insert_cwd_record(
     cwd: &ResolvedCwd,
     command: &str,
     submitted_millis: i64,
+    submission_order: i64,
 ) -> Result<(), HistoryError> {
     tx.execute(
         "\
-        INSERT INTO commands_by_cwd (cwd_key, display_cwd, command, submitted_millis)
-        VALUES (?1, ?2, ?3, ?4)
+        INSERT INTO commands_by_cwd (cwd_key, display_cwd, command, submitted_millis, \
+         submission_order)
+        VALUES (?1, ?2, ?3, ?4, ?5)
         ",
         params![
             cwd.key.as_str(),
             cwd.display.as_str(),
             command,
-            submitted_millis
+            submitted_millis,
+            submission_order
         ],
     )?;
     Ok(())
@@ -882,17 +933,20 @@ fn insert_global_record(
     cwd: &ResolvedCwd,
     command: &str,
     submitted_millis: i64,
+    submission_order: i64,
 ) -> Result<(), HistoryError> {
     tx.execute(
         "\
-        INSERT INTO commands_global (cwd_key, display_cwd, command, submitted_millis)
-        VALUES (?1, ?2, ?3, ?4)
+        INSERT INTO commands_global (cwd_key, display_cwd, command, submitted_millis, \
+         submission_order)
+        VALUES (?1, ?2, ?3, ?4, ?5)
         ",
         params![
             cwd.key.as_str(),
             cwd.display.as_str(),
             command,
-            submitted_millis
+            submitted_millis,
+            submission_order
         ],
     )?;
     Ok(())
@@ -909,7 +963,7 @@ fn recent_cwd_entries(
         SELECT display_cwd, command, submitted_millis
         FROM commands_by_cwd
         WHERE cwd_key = ?1
-        ORDER BY submitted_millis DESC, id DESC
+        ORDER BY id DESC
         ",
     )?;
     let rows = stmt.query_map(params![cwd_key], |row| {
@@ -933,7 +987,7 @@ fn append_global_fallback(
         "\
         SELECT display_cwd, command, submitted_millis
         FROM commands_global
-        ORDER BY submitted_millis DESC, id DESC
+        ORDER BY id DESC
         ",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -992,7 +1046,6 @@ fn trim_cwd_table(
     limit: usize,
 ) -> Result<(), HistoryError> {
     // Row IDs follow insertion order even if the wall clock runs backward.
-    // Consecutive repeats update the newest directory row in place.
     tx.execute(
         "\
         DELETE FROM commands_by_cwd
@@ -1349,7 +1402,12 @@ mod tests {
         store
             .writer
             .lock()
-            .pragma_update(None, "user_version", 1)
+            .execute_batch(
+                "DROP INDEX commands_global_submission_order;
+                 ALTER TABLE commands_by_cwd DROP COLUMN submission_order;
+                 ALTER TABLE commands_global DROP COLUMN submission_order;
+                 PRAGMA user_version = 1;",
+            )
             .unwrap();
         drop(store);
 
@@ -1381,6 +1439,65 @@ mod tests {
     }
 
     #[test]
+    fn reopening_schema_two_keeps_insertion_order_and_refreshes_legacy_repeats() {
+        let root = temp_root("migrate_submission_order");
+        let path = root.join("history.sqlite3");
+        let cwd = root.join("cwd");
+        let cwd_key = DirectoryKey::resolve(&cwd).0;
+        let display = path_to_string(&cwd);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands_by_cwd (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             CREATE TABLE commands_global (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        for (id, command, millis) in [(7, "old", 10_000), (8, "new", 5_000)] {
+            conn.execute(
+                "INSERT INTO commands_by_cwd VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, cwd_key, display, command, millis],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO commands_global VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id + 10, cwd_key, display, command, millis],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = open(&path).unwrap();
+        let global = HistoryQuery::cwd(root.join("other"), 2);
+        let entries = recent_commands(&store, global.clone()).unwrap();
+        assert_eq!(entries[0].submitted_at, UNIX_EPOCH + Duration::from_secs(5));
+        assert_eq!(commands(entries), ["new", "old"]);
+        assert_eq!(
+            stored_commands(&all_commands(&store).unwrap()),
+            ["new", "old"]
+        );
+        store_at(&store, "new", cwd, 1);
+        let entries = recent_commands(&store, global).unwrap();
+        assert_eq!(entries[0].submitted_at, UNIX_EPOCH + Duration::from_secs(1));
+        assert_eq!(commands(entries), ["new", "old"]);
+        let listed = all_commands(&store).unwrap();
+        assert_eq!(stored_commands(&listed), ["new", "old"]);
+        assert_eq!(
+            delete_entries(&store, &[listed[0].key.clone()])
+                .unwrap()
+                .deleted_rows,
+            2
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn suppresses_adjacent_duplicate_for_same_cwd() {
         let root = temp_root("suppresses_adjacent_duplicate_for_same_cwd");
         fs::create_dir_all(root.join("a")).unwrap();
@@ -1404,20 +1521,33 @@ mod tests {
                 max_entries_per_cwd: 10,
                 max_global_entries: global_limit,
             };
-            for (command, dir, time) in [("alpha", "a", 1), ("beta", "b", 2), ("alpha", "a", 2)] {
+            for (command, dir, time) in [("alpha", "a", 3), ("beta", "b", 2), ("alpha", "a", 1)] {
                 store_with_retention(&store, command, root.join(dir), time, retention);
             }
-            let entries =
-                commands(recent_commands(&store, HistoryQuery::cwd(root.join("c"), 10)).unwrap());
-            assert_eq!(entries.first().map(String::as_str), Some("alpha"));
-            assert_eq!(
-                all_commands(&store)
-                    .unwrap()
-                    .iter()
-                    .filter(|entry| entry.command == "alpha")
-                    .count(),
-                1
+            let submitted_at = UNIX_EPOCH + Duration::from_secs(1);
+            for dir in ["a", "c"] {
+                let entries =
+                    recent_commands(&store, HistoryQuery::cwd(root.join(dir), 10)).unwrap();
+                assert_eq!(entries[0].command, "alpha");
+                assert_eq!(entries[0].submitted_at, submitted_at);
+            }
+            let listed = all_commands(&store).unwrap();
+            assert_eq!(stored_commands(&listed), ["alpha", "beta"]);
+            assert_eq!(listed[0].submitted_at, submitted_at);
+
+            store_with_retention(
+                &store,
+                "gamma",
+                root.join("c"),
+                0,
+                HistoryRetention {
+                    max_global_entries: 1,
+                    ..retention
+                },
             );
+            let listed = all_commands(&store).unwrap();
+            assert_eq!(stored_commands(&listed), ["gamma", "alpha", "beta"]);
+            assert_eq!(listed[1].submitted_at, submitted_at);
             drop(store);
             let _ = fs::remove_dir_all(root);
         }
@@ -1475,14 +1605,124 @@ mod tests {
         }
 
         let store = open(&database).unwrap();
-        for cwd in [&root, &root.join("other")] {
-            let entries = recent_commands(&store, HistoryQuery::cwd(cwd.clone(), 10)).unwrap();
+        let other = root.join("other");
+        for (cwd, source, include_global_fallback) in [
+            (&root, HistoryEntrySource::Cwd, false),
+            (&root, HistoryEntrySource::Cwd, true),
+            (&other, HistoryEntrySource::GlobalFallback, true),
+        ] {
+            let query = HistoryQuery {
+                cwd: cwd.clone(),
+                limit: 10,
+                include_global_fallback,
+            };
+            let entries = recent_commands(&store, query.clone()).unwrap();
             assert_eq!(
-                entries[1].submitted_at,
+                entries[0].submitted_at,
                 UNIX_EPOCH + Duration::from_secs(50)
             );
-            assert_eq!(commands(entries), ["middle", "latest"]);
+            assert_eq!(
+                entries[1].submitted_at,
+                UNIX_EPOCH + Duration::from_secs(101)
+            );
+            assert!(entries.iter().all(|entry| entry.source == source));
+            assert_eq!(commands(entries), ["latest", "middle"]);
+            assert_eq!(
+                commands(recent_commands(&store, HistoryQuery { limit: 1, ..query }).unwrap()),
+                ["latest"]
+            );
         }
+        assert_eq!(
+            stored_commands(&all_commands(&store).unwrap()),
+            ["latest", "middle"]
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_recall_prefers_the_directory_and_uses_newest_retained_copies() {
+        let root = temp_root("mixed_recall_clock_rollback");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        let retention = HistoryRetention {
+            max_entries_per_cwd: 1,
+            ..HistoryRetention::default()
+        };
+        let cwd = root.join("current");
+        let other = root.join("other");
+        for (command, dir, time) in [
+            ("shared", &other, 100),
+            ("shared", &cwd, 90),
+            ("local", &cwd, 80),
+            ("fallback", &other, 70),
+            ("shared", &other, 60),
+            ("local", &other, 50),
+        ] {
+            store_with_retention(&store, command, dir.clone(), time, retention);
+        }
+        let entries = recent_commands_in_directory(
+            &store,
+            HistoryQuery::cwd(&cwd, 3),
+            DirectoryKey::resolve(&cwd),
+        )
+        .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (
+                    entry.command.as_str(),
+                    &entry.cwd,
+                    entry.source,
+                    entry.submitted_at
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "local",
+                    &cwd,
+                    HistoryEntrySource::Cwd,
+                    UNIX_EPOCH + Duration::from_secs(80)
+                ),
+                (
+                    "shared",
+                    &other,
+                    HistoryEntrySource::GlobalFallback,
+                    UNIX_EPOCH + Duration::from_secs(60)
+                ),
+                (
+                    "fallback",
+                    &other,
+                    HistoryEntrySource::GlobalFallback,
+                    UNIX_EPOCH + Duration::from_secs(70)
+                ),
+            ]
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeating_a_command_replaces_only_its_latest_occurrence() {
+        let root = temp_root("repeat_same_timestamp");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        for (command, time) in [("alpha", 100), ("beta", 90), ("alpha", 100), ("alpha", 80)] {
+            store_at(&store, command, root.clone(), time);
+        }
+        let entries = recent_commands(&store, HistoryQuery::cwd(&root, 2)).unwrap();
+        assert_eq!(
+            entries[0].submitted_at,
+            UNIX_EPOCH + Duration::from_secs(80)
+        );
+        assert_eq!(commands(entries), ["alpha", "beta"]);
+        let listed = all_commands(&store).unwrap();
+        assert_eq!(stored_commands(&listed), ["alpha", "beta"]);
+        assert_eq!(listed[0].submitted_at, UNIX_EPOCH + Duration::from_secs(80));
+        assert_eq!(
+            delete_entries(&store, &[listed[0].key.clone()])
+                .unwrap()
+                .deleted_rows,
+            4
+        );
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
