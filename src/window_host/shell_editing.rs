@@ -93,8 +93,12 @@ pub(super) fn confirm_shell_submission(
 }
 
 pub(super) fn invalidate_shell_submission(target: &mut InputEndpoint) {
-    if let Some(submitted) = &target.shell_editing.submission
-        && target.terminal.lock().last_executed_shell_prompt() != Some(submitted.prompt)
+    let Some(submitted) = &target.shell_editing.submission else {
+        return;
+    };
+    let terminal = target.terminal.lock();
+    if terminal.last_executed_shell_prompt() != Some(submitted.prompt)
+        && terminal.fish_prompt_awaiting_history() != Some(submitted.prompt)
     {
         target.shell_editing.submission = None;
     }
@@ -496,6 +500,7 @@ mod tests {
 
         use super::super::TabId;
         use super::super::input::apply_terminal_effects;
+        use super::super::input::handle_ime_commit;
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
         use super::super::tests::test_pty;
@@ -515,11 +520,13 @@ mod tests {
             crate::history_runtime::spawn_history_writer(path.clone(), || {});
         assert!(host.command.history_writer.borrow().is_some());
         host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
         let mut processor = terminal41::TerminalProcessor::new();
         let config = config41::CommandEditorConfig {
             enabled: true,
             ..Default::default()
         };
+        host.render.input_state.lock().command_editor_config.enabled = true;
         let mut most_recent = "";
         for (report, shell, policy, completion, command, save) in [
             ("", "", "", "D;0", "echo no history report", true),
@@ -616,6 +623,14 @@ mod tests {
                 "",
                 ";term41=test-token;fish=5",
                 ";fish-history-pending",
+                "",
+                "echo fish next prompt without a result",
+                false,
+            ),
+            (
+                "",
+                ";term41=test-token;fish=6",
+                ";fish-history-pending",
                 "D;0;term41=test-token;fish-history",
                 "echo fish allowed",
                 true,
@@ -643,13 +658,32 @@ mod tests {
             if policy == ";fish-history-pending" {
                 apply_terminal_effects(&mut host, tab, effects);
                 assert_ne!(terminal.lock().last_executed_shell_prompt(), prompt);
+                handle_ime_commit(&mut host, "running input");
+                assert_eq!(
+                    read_pty_until(&mut reader, b"running input", timeout),
+                    b"running input"
+                );
+                let endpoint = &host.input.endpoints[&tab];
+                assert_eq!(
+                    endpoint.shell_editing.submission.is_some(),
+                    report.is_empty()
+                );
+                let mut editor = endpoint.command_editor.clone();
+                let settings = EditorSettings::default();
+                apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+                assert_eq!(editor.view(&settings).text, most_recent);
             }
-            let next_prompt = format!(
-                "\x1b]133;{completion}\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07"
-            );
+            let completion = if completion.is_empty() {
+                String::new()
+            } else {
+                format!("\x1b]133;{completion}\x07")
+            };
+            let next_prompt =
+                format!("{completion}\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
             let effects = processor.process_bytes(&mut terminal.lock(), next_prompt.as_bytes());
             apply_terminal_effects(&mut host, tab, effects);
-            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(endpoint.shell_editing.submission.is_none());
             let mut editor = endpoint.command_editor.clone();
             let settings = EditorSettings::default();
             apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
@@ -687,6 +721,65 @@ mod tests {
                 "echo zsh allowed"
             ]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn native_fish_continuation_invalidates_the_submission_before_execution() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::input::handle_ime_commit;
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07");
+        let tab = TabId(1);
+        let (mut endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        adopt_shell_input(&mut endpoint);
+        let terminal = endpoint.terminal.clone();
+        let prompt = terminal.lock().shell_prompt_id();
+        let config = config41::CommandEditorConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(submit_shell_input(
+            &mut endpoint,
+            prompt,
+            "echo '".into(),
+            &config
+        ));
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+        assert!(endpoint.shell_editing.submission.is_some());
+
+        let (mut host, _) = headless_host();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config = config;
+        handle_ime_commit(&mut host, "continued'");
+        assert_eq!(
+            read_pty_until(&mut reader, b"continued'", timeout),
+            b"continued'"
+        );
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert!(endpoint.shell_editing.submission.is_none());
+
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut terminal.lock(),
+            b"\x1b]133;C;term41=test-token;fish-history-pending\x07\x1b]133;D;0;term41=test-token;fish-history\x07",
+        );
+        assert!(terminal.lock().shell_prompt_allows_history(prompt.unwrap()));
+        assert!(confirm_shell_submission(endpoint).is_none());
+        let mut editor = endpoint.command_editor.clone();
+        let settings = EditorSettings::default();
+        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+        assert!(editor.is_empty());
     }
 
     #[test]

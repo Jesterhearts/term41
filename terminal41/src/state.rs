@@ -363,6 +363,10 @@ impl Terminal {
         self.shell_prompt_trust.executed_prompt == Some((prompt, true))
     }
 
+    pub fn fish_prompt_awaiting_history(&self) -> Option<u64> {
+        self.shell_prompt_trust.fish_prompt_awaiting_history()
+    }
+
     pub fn shell_prompt_awaiting_execution(&self) -> Option<u64> {
         self.shell_prompt_trust
             .execution_prompt

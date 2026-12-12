@@ -107,6 +107,12 @@ impl ShellPromptTrust {
         }
     }
 
+    pub(crate) fn fish_prompt_awaiting_history(&self) -> Option<u64> {
+        self.fish_execution_allows_history
+            .zip(self.execution_prompt)
+            .map(|(_, (prompt, _))| prompt)
+    }
+
     pub(crate) fn clear_right_prompt(&mut self) {
         self.right_prompt_start = None;
         self.right_prompt = None;
@@ -443,20 +449,29 @@ fn fish_history_requires_an_authenticated_start_and_completion_for_the_submitted
             .as_bytes(),
         );
         let prompt = term.shell_prompt_id().unwrap();
+        assert_eq!(term.fish_prompt_awaiting_history(), None);
         term.process(format!("\x1b]{execution}\x07").as_bytes());
+        assert_eq!(
+            term.fish_prompt_awaiting_history(),
+            (execution == start).then_some(prompt)
+        );
         assert!(!term.shell_prompt_allows_history(prompt));
         if execution == start {
             assert_eq!(term.shell_prompt_awaiting_execution(), Some(prompt));
             assert_ne!(term.last_executed_shell_prompt(), Some(prompt));
         }
         if index == 1 {
-            term.process(b"\x1b[?1049h\x1b]133;D;7;term41=local;fish-history\x07\x1b[?1049l");
+            term.process(b"\x1b[?1049h\x1b]133;D;7;term41=local;fish-history\x07");
+            assert_eq!(term.fish_prompt_awaiting_history(), Some(prompt));
+            term.process(b"\x1b[?1049l");
+            assert_eq!(term.fish_prompt_awaiting_history(), Some(prompt));
             assert!(!term.shell_prompt_allows_history(prompt));
         }
         term.effects.input_context_changed = false;
         term.process(format!("\x1b]{completion}\x07").as_bytes());
         assert_eq!(term.shell_prompt_allows_history(prompt), allowed);
         assert_eq!(term.shell_prompt_awaiting_execution(), None);
+        assert_eq!(term.fish_prompt_awaiting_history(), None);
         if allowed {
             assert!(term.effects.input_context_changed);
             assert_eq!(term.last_executed_shell_prompt(), Some(prompt));
