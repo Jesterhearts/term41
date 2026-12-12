@@ -806,7 +806,7 @@ impl RenderHost {
                 TabTransfer::Attach {
                     tab,
                     before,
-                    activate,
+                    focus_generation,
                     recover_on_stop,
                 } => {
                     let Some(attached) = tab.lock().take() else {
@@ -831,11 +831,19 @@ impl RenderHost {
                     if self.current_window_grid_size().is_none() {
                         update_terminal_cell_dimensions(attached, &self.font_system);
                     }
-                    if activate || self.tabs.len() == 1 {
-                        self.active_tab_id = id;
-                    }
+                    let activated_at = {
+                        let state = self.input_state.lock();
+                        let generation = state.tab_focus_generation;
+                        if self.tabs.len() == 1 || focus_generation == Some(generation) {
+                            self.active_tab_id = id;
+                            Some(generation)
+                        } else {
+                            None
+                        }
+                    };
                     self.recalculate_grid_size();
-                    self.proxy.send_event(WindowMessage::TabAttached(id));
+                    self.proxy
+                        .send_event(WindowMessage::TabAttached { id, activated_at });
                 }
                 TabTransfer::FinishDetach => {
                     self.pending_departures -= 1;
@@ -848,6 +856,11 @@ impl RenderHost {
                 }
             }
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn active_tab_for_test(&self) -> Option<TabId> {
+        self.active_tab().map(|tab| tab.id)
     }
 
     #[cfg(all(test, unix))]

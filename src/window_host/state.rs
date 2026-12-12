@@ -65,7 +65,10 @@ pub(crate) enum WindowMessage {
     DropTab(TabId, (f64, f64)),
     PickTabDestination(TabId),
     TabDetached(TabId, Option<DetachedTab>),
-    TabAttached(TabId),
+    TabAttached {
+        id: TabId,
+        activated_at: Option<u64>,
+    },
     RenderStopped(Result<(), &'static str>),
     SetTitle(String),
     RequestUserAttention,
@@ -226,7 +229,7 @@ pub(crate) enum TabTransfer {
     Attach {
         tab: Arc<Mutex<Option<Tab>>>,
         before: Option<TabId>,
-        activate: bool,
+        focus_generation: Option<u64>,
         recover_on_stop: bool,
     },
     FinishDetach,

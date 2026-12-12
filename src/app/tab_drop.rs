@@ -3,8 +3,8 @@ use winit::window::WindowId;
 
 use super::AppHost;
 use super::WindowAddress;
+use super::tab_move::MoveDestination;
 use super::tab_preview::DropTarget;
-use crate::window_host::TabDestination;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::tab_drop_before;
@@ -14,6 +14,13 @@ use crate::window_host::tab_drop_in_bar;
 type ScreenPosition = objc2_foundation::NSPoint;
 #[cfg(not(target_os = "macos"))]
 type ScreenPosition = PhysicalPosition<i32>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum WindowPosition {
+    Physical(PhysicalPosition<i32>),
+    #[cfg(target_os = "macos")]
+    AppKit(ScreenPosition),
+}
 
 impl AppHost {
     pub(super) fn drop_tab(
@@ -30,12 +37,11 @@ impl AppHost {
             return;
         };
         let target = self.tab_bar_at(source.id, screen);
-        self.complete_tab_drop(
-            source,
-            tab,
-            target,
-            physical_screen_position(host, position),
-        );
+        #[cfg(target_os = "macos")]
+        let position = WindowPosition::AppKit(screen);
+        #[cfg(not(target_os = "macos"))]
+        let position = WindowPosition::Physical(screen);
+        self.complete_tab_drop(source, tab, target, Some(position));
     }
 
     pub(super) fn tab_bar_at(
@@ -123,7 +129,7 @@ impl AppHost {
         source: WindowAddress,
         id: TabId,
         target: Option<DropTarget>,
-        position: Option<PhysicalPosition<i32>>,
+        position: Option<WindowPosition>,
     ) {
         let destination = match target.and_then(|(id, position)| {
             let host = self.windows.get_mut(&id)?;
@@ -136,9 +142,9 @@ impl AppHost {
                     host.reorder_dropped_tab(id, before);
                     return;
                 }
-                TabDestination::Existing { window, before }
+                MoveDestination::Existing { window, before }
             }
-            None => TabDestination::NewWindow(position),
+            None => MoveDestination::NewWindow(position),
         };
         self.begin_tab_move(source, id, destination);
     }
@@ -154,6 +160,83 @@ fn macos_view(window: &winit::window::Window) -> Option<&objc2_app_kit::NSView> 
     // The live winit window owns this view. The result borrows that window
     // and is used only on the AppKit thread.
     Some(unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn position_macos_window(
+    window: &winit::window::Window,
+    point: ScreenPosition,
+) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::NSMouseInRect;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(window) = macos_view(window).and_then(|view| view.window()) else {
+        return;
+    };
+    let screens = NSScreen::screens(mtm);
+    let point = screens
+        .iter()
+        .find(|screen| NSMouseInRect(point, screen.frame(), false))
+        .map_or(point, |screen| {
+            macos_window_top_left(point, screen.visibleFrame(), window.frame().size)
+        });
+    window.setFrameTopLeftPoint(point);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_window_top_left(
+    point: ScreenPosition,
+    visible: objc2_foundation::NSRect,
+    size: objc2_foundation::NSSize,
+) -> ScreenPosition {
+    let left = visible.origin.x;
+    let top = visible.origin.y + visible.size.height;
+    ScreenPosition::new(
+        point
+            .x
+            .clamp(left, left + (visible.size.width - size.width).max(0.0)),
+        point
+            .y
+            .clamp(top - (visible.size.height - size.height).max(0.0), top),
+    )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use objc2_foundation::NSPoint;
+    use objc2_foundation::NSRect;
+    use objc2_foundation::NSSize;
+
+    use super::macos_window_top_left;
+
+    #[test]
+    fn macos_window_placement_uses_global_points_in_the_drop_screen() {
+        let window = NSSize::new(600.0, 400.0);
+        let left = NSRect::new(NSPoint::new(-1600.0, 50.0), NSSize::new(1600.0, 900.0));
+        let above = NSRect::new(NSPoint::new(320.0, 1080.0), NSSize::new(1280.0, 700.0));
+        let point = NSPoint::new(-1280.5, 882.25);
+        assert_eq!(macos_window_top_left(point, left, window), point);
+        assert_eq!(
+            macos_window_top_left(NSPoint::new(-100.0, 200.0), left, window),
+            NSPoint::new(-600.0, 450.0),
+        );
+        assert_eq!(
+            macos_window_top_left(NSPoint::new(500.0, 1790.0), above, window),
+            NSPoint::new(500.0, 1780.0),
+        );
+        assert_eq!(
+            macos_window_top_left(
+                NSPoint::new(500.0, 1300.0),
+                above,
+                NSSize::new(1400.0, 900.0)
+            ),
+            NSPoint::new(320.0, 1780.0),
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -229,6 +312,7 @@ pub(super) fn screen_position(
     physical_screen_position(host, position)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn physical_screen_position(
     host: &WindowHost,
     position: (f64, f64),

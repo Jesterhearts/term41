@@ -26,6 +26,7 @@ use command_runtime::*;
 pub(crate) use downloads::download_cleanup_pending;
 #[cfg(target_os = "linux")]
 pub(crate) use downloads::enable_download_picker_diagnostics;
+#[cfg(test)]
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 use history_actions::*;
@@ -58,6 +59,8 @@ pub(crate) use window_picker::*;
 mod tests;
 #[cfg(all(test, unix))]
 pub(crate) use events::request_close_other_tabs;
+#[cfg(all(test, unix))]
+pub(crate) use events::select_input_tab;
 #[cfg(test)]
 pub(crate) use tests::headless_host;
 #[cfg(all(test, unix))]

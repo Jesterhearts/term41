@@ -239,7 +239,7 @@ impl WindowHost {
             | WindowMessage::DropTab(..)
             | WindowMessage::PickTabDestination(_)
             | WindowMessage::TabDetached(..)
-            | WindowMessage::TabAttached(_)
+            | WindowMessage::TabAttached { .. }
             | WindowMessage::RenderStopped(_)
             | WindowMessage::LaunchPresented => {
                 debug_assert!(false, "window lifecycle messages belong to the application");
@@ -532,6 +532,26 @@ impl WindowHost {
         let input = self.input.new_tab_input.take();
         activate_input_tab(self, tab_id);
         input
+    }
+
+    pub(crate) fn tab_transfer_focus_generation(&self) -> Option<u64> {
+        self.input
+            .pending_tab_focus
+            .is_none()
+            .then(|| self.render.input_state.lock().tab_focus_generation)
+    }
+
+    pub(crate) fn finish_attached_tab(
+        &mut self,
+        tab_id: TabId,
+        activated_at: Option<u64>,
+    ) {
+        if activated_at.is_some() && activated_at == self.tab_transfer_focus_generation() {
+            activate_input_tab(self, Some(tab_id));
+            self.finish_input_transfer(tab_id);
+        } else {
+            sync_tab_visibility(&self.input, tab_id);
+        }
     }
 
     pub(crate) fn finish_input_transfer(
@@ -1246,9 +1266,6 @@ pub(crate) fn select_input_tab(
     tab_id: TabId,
 ) {
     if !host.input.endpoints.contains_key(&tab_id) || host.input.closing_tabs.contains(&tab_id) {
-        return;
-    }
-    if host.input.active_tab == Some(tab_id) && host.input.pending_tab_focus.is_none() {
         return;
     }
     let focus_request = host.begin_tab_focus();

@@ -151,7 +151,7 @@ xkbcommon-dl   = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2            = { version = "0.6.5", default-features = false, features = ["std"] }
-objc2-app-kit    = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSView", "NSWindow", "std"] }
+objc2-app-kit    = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSView", "NSWindow", "std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "NSRunLoop", "std"] }
 
 [target."cfg(unix)".dependencies]

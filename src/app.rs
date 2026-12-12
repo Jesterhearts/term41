@@ -59,7 +59,6 @@ use crate::window_host::MouseRuntime;
 use crate::window_host::RenderRuntime;
 use crate::window_host::StartupState;
 use crate::window_host::Tab;
-use crate::window_host::TabDestination;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
 use crate::window_host::WindowHost;
@@ -75,6 +74,9 @@ mod tab_move;
 mod tab_preview;
 #[cfg(target_os = "linux")]
 mod wayland_tab_drag;
+
+use tab_drop::WindowPosition;
+use tab_move::MoveDestination;
 
 pub(crate) enum AppEvent {
     #[cfg(target_os = "macos")]
@@ -200,7 +202,7 @@ enum WindowStart {
     Session(Option<LaunchCommand>),
     Transfer {
         id: TabId,
-        position: Option<PhysicalPosition<i32>>,
+        position: Option<WindowPosition>,
     },
 }
 
@@ -212,7 +214,7 @@ pub(crate) struct PreparedWindow {
     font_system: FontSystem,
     render_thread_handle: Arc<OnceLock<thread::Thread>>,
     tab_id: TabId,
-    position: Option<PhysicalPosition<i32>>,
+    position: Option<WindowPosition>,
     command: Option<Option<LaunchCommand>>,
     #[cfg(target_os = "linux")]
     activation: DesktopActivation,
@@ -452,6 +454,10 @@ fn create_pending_window(
         std::mem::take(&mut prepared.activation).for_window(event_loop),
     )
     .map_err(|error| LaunchReply::Failed(error.to_string()))?;
+    #[cfg(target_os = "macos")]
+    if let Some(WindowPosition::AppKit(point)) = prepared.position {
+        tab_drop::position_macos_window(&window, point);
+    }
     let size = window.inner_size();
     let scale = config
         .dpi_scale
@@ -622,8 +628,10 @@ fn wait_for_child_cleanup(
 
 struct PendingMove {
     source: WindowAddress,
-    destination: TabDestination,
+    destination: MoveDestination,
     restore: Option<crate::window_host::TabRestore>,
+    source_focus: Option<u64>,
+    target_focus: Option<u64>,
     // The destination renderer returns the tab here if it stops before commit.
     attachment: Option<(WindowAddress, Arc<Mutex<Option<Tab>>>)>,
     waiting_for_presentation: bool,
@@ -1027,7 +1035,7 @@ impl AppHost {
         if let Some(presenter) = &mut presenter {
             presenter.set_layout(font_system.fork(), config.gutter);
         }
-        if let Some(position) = position {
+        if let Some(WindowPosition::Physical(position)) = position {
             window.set_outer_position(position);
         }
         let id = window.id();
@@ -2004,7 +2012,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         });
                     }
                     WindowMessage::MoveTab(tab, destination) => {
-                        self.begin_tab_move(address, tab, destination);
+                        self.begin_tab_move(address, tab, destination.into());
                     }
                     WindowMessage::DropTab(tab, position) => {
                         self.drop_tab(address, tab, position);
@@ -2012,8 +2020,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     WindowMessage::TabDetached(id, tab) => {
                         self.finish_tab_detach(event_loop, address, id, tab);
                     }
-                    WindowMessage::TabAttached(id) => {
-                        self.finish_tab_attach(address, id);
+                    WindowMessage::TabAttached { id, activated_at } => {
+                        self.finish_tab_attach(address, id, activated_at);
                     }
                     WindowMessage::PickTabDestination(tab) => {
                         self.pick_tab_destination(address, tab);

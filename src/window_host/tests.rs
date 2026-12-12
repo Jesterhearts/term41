@@ -721,7 +721,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                         Default::default(),
                     )))),
                     before: None,
-                    activate: false,
+                    focus_generation: None,
                     recover_on_stop: false,
                 })
                 .unwrap();
