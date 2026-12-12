@@ -1346,6 +1346,7 @@ pub(super) fn restore_cursor_slot(
             } else {
                 saved.cursor.row.min(viewport.rows.saturating_sub(1))
             };
+            ensure_cursor_row_exists(screen, viewport);
             let row = screen.grid.rows.get(active_row_index(screen, viewport));
             let cols = row.map_or(viewport.cols, |row| {
                 row.line_attr.display_cols(viewport.cols)

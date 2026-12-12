@@ -1312,6 +1312,15 @@ mod tests {
     }
 
     #[test]
+    fn restored_cursor_accepts_emoji_after_prompt_boundary() {
+        let mut term = TestTerm::new(8, 3, 10, 16, 8);
+        term.process(b"old\x1b[2;3H\x1b7\x1b]133;A\x07\x1b8");
+        term.process("\u{1f600}".as_bytes());
+
+        assert_eq!(term.active.grid.rows[1].cells[2].as_str(), "\u{1f600}");
+    }
+
+    #[test]
     fn palette_changes_preserve_completed_block_erase_provenance() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
         term.process(b"\x1b[48;5;196mold\x1b]133;A\x07new\x1b]12;#123456\x07");
