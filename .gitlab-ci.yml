@@ -115,6 +115,7 @@ macos:
   script:
     - cargo check --locked -p term41 -p selftest41 --all-targets
     - cargo test --locked -p term41 --test macos_gpu_startup
+    - cargo test --locked -p term41 --no-default-features --test macos_native_quit
     - cargo test --locked -p config41 native_watcher_reads_the_completed_split_save
     - cargo test --locked -p terminal41 an_unconfirmed_settings_reload_keeps_existing_scrollback
     - cargo test --locked -p pty-pipe41 child_exit_calls_watcher_callback_with_tab_id

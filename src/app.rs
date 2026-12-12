@@ -608,8 +608,6 @@ struct AppHost {
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
-    #[cfg(target_os = "macos")]
-    quit_target: Option<objc2::rc::Retained<macos_quit::QuitTarget>>,
     #[cfg(any(target_os = "macos", test))]
     quit: Option<Quit>,
     recording_warnings: VecDeque<String>,
@@ -636,6 +634,11 @@ pub(crate) fn run(
         .in_scope(|| EventLoop::with_user_event().build())
         .map_err(io::Error::other)?;
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    let _native_quit = {
+        let proxy = proxy.clone();
+        macos_quit::NativeQuit::install(move || proxy.send_event(AppEvent::QuitRequested).is_ok())?
+    };
     let launch_proxy = proxy.clone();
     let server = master.and_then(|elected| {
         elected.listen_or_release(move |id, launch| {
@@ -691,8 +694,6 @@ impl AppHost {
             wayland_lock_keys: None,
             next_window_generation: 0,
             last_focused: None,
-            #[cfg(target_os = "macos")]
-            quit_target: None,
             #[cfg(any(target_os = "macos", test))]
             quit: None,
             recording_warnings: VecDeque::new(),
@@ -762,9 +763,12 @@ impl AppHost {
     fn cancel_quit(
         &mut self,
         address: WindowAddress,
-    ) {
+    ) -> bool {
         if self.quit == Some(Quit::Closing(address)) {
             self.quit = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1380,13 +1384,6 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
             self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
         }
-        #[cfg(target_os = "macos")]
-        if self.quit_target.is_none() {
-            self.quit_target = macos_quit::QuitTarget::install(self.proxy.clone());
-            if self.quit_target.is_none() {
-                warn!("Could not connect the macOS Quit menu item to terminal shutdown");
-            }
-        }
         if let Some(launch) = self.initial_launch.take() {
             #[cfg(any(windows, target_os = "linux"))]
             let prepared = prepare_forwarded_window(launch);
@@ -1529,7 +1526,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
     ) {
         match event {
             #[cfg(target_os = "macos")]
-            AppEvent::QuitRequested => self.request_quit(),
+            AppEvent::QuitRequested => {
+                let mtm = objc2::MainThreadMarker::new().unwrap();
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                if app.isHidden() {
+                    app.unhide(None);
+                }
+                self.request_quit();
+            }
             AppEvent::Launch(id, launch) => {
                 #[cfg(target_os = "macos")]
                 if self.quit == Some(Quit::Finishing) {
@@ -1602,7 +1606,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
             }
             #[cfg(any(target_os = "macos", test))]
             AppEvent::Window(address, WindowMessage::WindowCloseCanceled) => {
-                self.cancel_quit(address);
+                if self.cancel_quit(address) {
+                    #[cfg(target_os = "macos")]
+                    macos_quit::NativeQuit::reply(false);
+                }
             }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
                 self.renderer_stopped(address, result);
@@ -1786,6 +1793,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 warn!("Closing before all child processes could be reaped");
             }
             clip41::shutdown_platform_workers();
+            #[cfg(target_os = "macos")]
+            if self.quit == Some(Quit::Finishing) {
+                drop(self.history_writer.borrow_mut().take());
+                drop(self.server.take());
+                if macos_quit::NativeQuit::reply(true) {
+                    return;
+                }
+            }
             event_loop.exit();
             return;
         }
@@ -1845,12 +1860,13 @@ mod tests {
             Ok(RenderEvent::QuitWindow)
         ));
         app.request_quit();
-        app.cancel_quit(second);
+        assert!(!app.cancel_quit(second));
         app.advance_quit();
         assert!(first_events.try_recv().is_err());
         assert!(second_events.try_recv().is_err());
 
-        app.cancel_quit(first);
+        assert!(app.cancel_quit(first));
+        assert!(!app.cancel_quit(first));
         app.advance_quit();
         assert_eq!(app.windows.len(), 2);
         assert!(first_events.try_recv().is_err());
