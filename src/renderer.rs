@@ -25,6 +25,8 @@ use std::time::Instant;
 
 use config41::BellMode;
 use config41::Config;
+use config41::PowerPreference;
+use config41::VSync;
 use config41::config;
 use config41::keybindings::Action;
 use font41::FontSystem;
@@ -156,6 +158,31 @@ struct AppliedTitle {
     exit_status: Option<String>,
 }
 
+pub(crate) struct RenderRestartSettings {
+    pub(crate) opacity: f32,
+    power_preference: PowerPreference,
+    vsync: VSync,
+}
+
+impl RenderRestartSettings {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        Self {
+            opacity: config.opacity,
+            power_preference: config.power_preference,
+            vsync: config.vsync,
+        }
+    }
+
+    pub(crate) fn apply_to(
+        &self,
+        config: &mut Config,
+    ) {
+        config.opacity = self.opacity;
+        config.power_preference = self.power_preference;
+        config.vsync = self.vsync;
+    }
+}
+
 pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     renderer: Option<Renderer>,
@@ -174,6 +201,7 @@ pub struct RenderHost {
 
     config: Config,
     requested_dpi_scale: Option<f32>,
+    requested_render_settings: RenderRestartSettings,
 
     applied_title: AppliedTitle,
     scripts: ScriptRuntime,
@@ -429,6 +457,7 @@ impl RenderHost {
             launch_directory,
             font_system,
             requested_dpi_scale: config.dpi_scale,
+            requested_render_settings: RenderRestartSettings::from_config(&config),
             config,
             applied_title: AppliedTitle::default(),
             scripts,
@@ -1392,7 +1421,6 @@ impl RenderHost {
         {
             self.last_rendered_tab_id = None;
         }
-        self.applied_title = AppliedTitle::default();
         self.config.script_permissions = cfg.script_permissions.clone();
         self.config.compatibility = cfg.compatibility;
         self.config.shell_integration = cfg.shell_integration;
@@ -1457,26 +1485,29 @@ impl RenderHost {
             self.config.new_tab_text = cfg.new_tab_text;
         }
         self.sync_software_layout();
-        if (cfg.opacity - self.config.opacity).abs() > f32::EPSILON {
+        // GPU preparation pumps reloads before creating the renderer. Keep
+        // using the settings captured when the native window was created.
+        let requested = &mut self.requested_render_settings;
+        if (cfg.opacity - requested.opacity).abs() > f32::EPSILON {
             warn!(
                 "config: opacity changed ({} to {}); restart to apply",
-                self.config.opacity, cfg.opacity
+                requested.opacity, cfg.opacity
             );
-            self.config.opacity = cfg.opacity;
+            requested.opacity = cfg.opacity;
         }
-        if self.config.power_preference != cfg.power_preference {
+        if requested.power_preference != cfg.power_preference {
             warn!(
                 "config: power_preference changed ({:?} to {:?}); restart to apply",
-                self.config.power_preference, cfg.power_preference
+                requested.power_preference, cfg.power_preference
             );
-            self.config.power_preference = cfg.power_preference;
+            requested.power_preference = cfg.power_preference;
         }
-        if self.config.vsync != cfg.vsync {
+        if requested.vsync != cfg.vsync {
             warn!(
                 "config: vsync changed ({:?} to {:?}); restart to apply",
-                self.config.vsync, cfg.vsync
+                requested.vsync, cfg.vsync
             );
-            self.config.vsync = cfg.vsync;
+            requested.vsync = cfg.vsync;
         }
 
         // Background hot-reload. Path: pasted-on-disk always wins
@@ -2100,6 +2131,84 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
 
 #[cfg(all(test, feature = "hardware-accelerated"))]
 #[test]
+fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+
+    let timeout = Duration::from_secs(5);
+    let reloaded = config();
+    let initial = Config {
+        opacity: if reloaded.opacity == 1.0 { 0.5 } else { 1.0 },
+        power_preference: if reloaded.power_preference == PowerPreference::LowPower {
+            PowerPreference::HighPerformance
+        } else {
+            PowerPreference::LowPower
+        },
+        vsync: if reloaded.vsync == VSync::Off {
+            VSync::On
+        } else {
+            VSync::Off
+        },
+        gutter: !reloaded.gutter,
+        ..reloaded.clone()
+    };
+    let (window, messages) = headless_host();
+    let (start_tabs, startup_tabs) = mpsc::sync_channel(1);
+    let (gpu_started, gpu_running) = mpsc::channel();
+    let (release_gpu, blocked_gpu) = mpsc::channel();
+    let (_events, event_rx) = mpsc::channel();
+    let (_transfers, transfer_rx) = mpsc::channel();
+    let reload = window.render.config_reload.clone();
+    let proxy = window.render.event_proxy.clone();
+    let mut renderer = RenderHost::new(
+        event_rx,
+        transfer_rx,
+        reload.clone(),
+        proxy,
+        FontSystem::new(None, 16.0, 1),
+        initial.clone(),
+        window.render.input_state.clone(),
+        window.render.thread_handle.clone(),
+        TabId(1),
+        None,
+    );
+    let reload_gutter = reloaded.gutter;
+    let controller = std::thread::spawn(move || {
+        gpu_running.recv_timeout(timeout).unwrap();
+        reload.store(true, Ordering::Release);
+        start_tabs.send(Vec::new()).unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if matches!(
+                messages.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap(),
+                AppEvent::Window(_, WindowMessage::SoftwareLayout { gutter, .. })
+                    if gutter == reload_gutter
+            ) {
+                break;
+            }
+        }
+        release_gpu.send(()).unwrap();
+    });
+    let prepared = renderer.prepare_gpu(&startup_tabs, move || {
+        gpu_started.send(()).unwrap();
+        blocked_gpu.recv_timeout(timeout).ok()
+    });
+    controller.join().unwrap();
+
+    assert_eq!(prepared, Some(()));
+    assert_eq!(renderer.config.gutter, reloaded.gutter);
+    assert_eq!(
+        (
+            renderer.config.opacity,
+            renderer.config.power_preference,
+            renderer.config.vsync
+        ),
+        (initial.opacity, initial.power_preference, initial.vsync),
+    );
+}
+
+#[cfg(all(test, feature = "hardware-accelerated"))]
+#[test]
 fn an_expired_blink_deadline_does_not_wake_a_synchronized_frame() {
     let expired = Some(Duration::ZERO);
     assert_eq!(terminal_blink_wait(true, expired, expired), None);
@@ -2213,6 +2322,38 @@ pub(crate) mod test_support {
         let tab = tab_from_pty(id, &endpoint, pty, Default::default());
         (tab, endpoint, reader)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn reloading_after_script_removal_restores_the_default_window_title() {
+    use self::test_support::connect_renderer;
+    use self::test_support::test_tab_pty;
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+
+    let (mut window, messages) = headless_host();
+    let id = TabId(1);
+    let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
+    let mut renderer = connect_renderer(&mut window, id);
+    renderer.accept_startup_tabs(vec![tab]);
+    let titles = || {
+        messages
+            .try_iter()
+            .filter_map(|message| match message {
+                AppEvent::Window(_, WindowMessage::SetTitle(title)) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut output = ScriptOutput::default();
+    output.title = Some("Script title".into());
+    renderer.sync_window_title(&output);
+    assert_eq!(titles(), ["Script title"]);
+
+    renderer.apply_config(Config::default());
+    renderer.sync_window_title(&ScriptOutput::default());
+    assert_eq!(titles(), ["term41"]);
 }
 
 #[cfg(all(test, unix))]

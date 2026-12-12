@@ -43,6 +43,7 @@ use crate::instance::LaunchReply;
 use crate::instance::LaunchStage;
 use crate::renderer::RenderEvent;
 use crate::renderer::RenderHost;
+use crate::renderer::RenderRestartSettings;
 use crate::renderer::compute_gutter_width;
 use crate::session;
 use crate::session::LaunchEnvironment;
@@ -155,6 +156,7 @@ enum WindowLaunchPhase {
 struct PendingSurface {
     window: Arc<Window>,
     presenter: Option<StartupPresenter>,
+    render_settings: RenderRestartSettings,
     start_time: Instant,
     size: PhysicalSize<u32>,
     input_events: Vec<WindowEvent>,
@@ -434,6 +436,7 @@ fn create_pending_surface(
 ) -> Result<(PendingSurface, WindowConfiguration), LaunchReply> {
     prepared.reconcile_config(config41::config());
     let config = &prepared.config;
+    let render_settings = RenderRestartSettings::from_config(config);
     let fonts = &prepared.font_system;
     let fixed_metrics = config.dpi_scale.map(|scale| {
         let mut fonts = fonts.fork();
@@ -445,7 +448,7 @@ fn create_pending_surface(
         event_loop,
         cell_width,
         cell_height,
-        config.opacity,
+        render_settings.opacity,
         config.gutter,
         fixed_metrics.is_some(),
         #[cfg(target_os = "linux")]
@@ -478,6 +481,7 @@ fn create_pending_surface(
     let surface = PendingSurface {
         window,
         presenter,
+        render_settings,
         start_time,
         size,
         input_events: Vec::new(),
@@ -896,6 +900,7 @@ impl AppHost {
         let PendingSurface {
             window,
             mut presenter,
+            render_settings,
             size,
             input_events,
             pointer,
@@ -1042,6 +1047,7 @@ impl AppHost {
                 // gone.
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let mut config = config;
+                    render_settings.apply_to(&mut config);
                     config.script_permissions = config41::config().script_permissions;
                     let mut renderer = RenderHost::new(
                         event_rx,
