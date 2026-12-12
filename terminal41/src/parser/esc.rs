@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn reverse_index_clamps_to_the_destination_line_width() {
-        for line_size in [b'3', b'4', b'6'] {
+        for line_size in *b"346" {
             for reverse_index in [b"\x1bM".as_slice(), b"\x1b G\x8d", b"\x1b[?2l\x1bI"] {
                 let (mut screen, mut viewport) = setup();
                 let mut input = b"\x1b[2;3r\x1b[2;1H\x1b#".to_vec();

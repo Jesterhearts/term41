@@ -868,8 +868,8 @@ impl ReloadStatus {
         let reason: String = match self {
             #[cfg(target_os = "macos")]
             Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
-                "the macOS file watcher cannot distinguish a completed save from an ongoing \
-                 write. Restart term41 after the save finishes to apply these settings."
+                "the macOS file watcher cannot distinguish a completed save from an ongoing write. \
+                 Restart term41 after the save finishes to apply these settings."
                     .into()
             }
             Self::Confidence(_) => return None,
