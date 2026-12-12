@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::ops::RangeInclusive;
 
 use terminal41::ImageCellFit;
 use terminal41::ItermCellFit;
@@ -110,6 +111,13 @@ pub struct ClipRect {
 
 /// Kitty images below this value are behind explicit cell backgrounds.
 pub const IMAGE_CELL_BACKGROUND_Z: i32 = -1_073_741_824;
+
+/// Draw these images before explicit cell backgrounds.
+pub const IMAGE_Z_BEHIND_BACKGROUND: RangeInclusive<i32> = i32::MIN..=IMAGE_CELL_BACKGROUND_Z - 1;
+/// Draw these images after cell backgrounds and before text.
+pub const IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT: RangeInclusive<i32> = IMAGE_CELL_BACKGROUND_Z..=-1;
+/// Draw these images after text.
+pub const IMAGE_Z_ABOVE_TEXT: RangeInclusive<i32> = 0..=i32::MAX;
 
 pub fn image_render_order(
     left: &VisibleImage,
@@ -603,6 +611,26 @@ mod image_tests {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
         "iZk9HQAAAABJRU5ErkJggg==",
     );
+
+    #[test]
+    fn image_z_ranges_assign_boundaries_to_one_layer_each() {
+        let layers = [
+            IMAGE_Z_BEHIND_BACKGROUND,
+            IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT,
+            IMAGE_Z_ABOVE_TEXT,
+        ];
+        for (z_index, expected) in [
+            (i32::MIN, [true, false, false]),
+            (-1_073_741_825, [true, false, false]),
+            (-1_073_741_824, [false, true, false]),
+            (-1, [false, true, false]),
+            (0, [false, false, true]),
+            (i32::MAX, [false, false, true]),
+        ] {
+            let membership = layers.each_ref().map(|layer| layer.contains(&z_index));
+            assert_eq!(membership, expected, "z-index {z_index}");
+        }
+    }
 
     fn place(
         term: &mut TestTerm,

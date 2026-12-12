@@ -24,6 +24,9 @@ use renderer41::TabId;
 use renderer41::compute_gutter_width;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
+use renderer41::layout::IMAGE_Z_ABOVE_TEXT;
+use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
+use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
 use renderer41::layout::apply_terminal_layout_offsets;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::row_hidden_by_sticky_prompt;
@@ -1059,7 +1062,6 @@ impl Renderer {
             self.surface_config.width as f32,
             self.surface_config.height as f32,
         );
-        let background_boundary = renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
         let under_text_image_geometry = frame::build_image_geometry(
             &self.device,
             &self.queue,
@@ -1068,7 +1070,7 @@ impl Renderer {
             visible_images,
             &layout,
             image_clip,
-            i32::MIN..=background_boundary - 1,
+            IMAGE_Z_BEHIND_BACKGROUND,
         );
         let middle_image_geometry = frame::build_image_geometry(
             &self.device,
@@ -1078,7 +1080,7 @@ impl Renderer {
             visible_images,
             &layout,
             image_clip,
-            background_boundary..=-1,
+            IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT,
         );
         if !suspend_terminal_area
             && !middle_image_geometry.batches.is_empty()
@@ -1098,7 +1100,7 @@ impl Renderer {
             visible_images,
             &layout,
             image_clip,
-            0..=i32::MAX,
+            IMAGE_Z_ABOVE_TEXT,
         );
         self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
         let (geometry, ime_anchor) = frame::build_render_geometry(

@@ -51,6 +51,8 @@ use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::layout::FrameLayout;
+use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
+use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::image_render_order;
 use renderer41::layout::row_hidden_by_sticky_prompt;
@@ -499,13 +501,13 @@ fn paint_frame(
     frame
         .visible_images
         .sort_by(|left, right| image_render_order(left, right, &layout));
-    let first_over_text = frame
+    let first_over_background = frame
         .visible_images
-        .partition_point(|image| image.z_index < 0);
-    let (under_text, over_text) = frame.visible_images.split_at(first_over_text);
-    let first_over_background = under_text
-        .partition_point(|image| image.z_index < renderer41::layout::IMAGE_CELL_BACKGROUND_Z);
-    let (under_background, over_background) = under_text.split_at(first_over_background);
+        .partition_point(|image| IMAGE_Z_BEHIND_BACKGROUND.contains(&image.z_index));
+    let (under_background, above_background) = frame.visible_images.split_at(first_over_background);
+    let first_over_text = above_background
+        .partition_point(|image| IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT.contains(&image.z_index));
+    let (over_background, over_text) = above_background.split_at(first_over_text);
 
     let width = size.width.max(1) as usize;
     let height = size.height.max(1) as usize;

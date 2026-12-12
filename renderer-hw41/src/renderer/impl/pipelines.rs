@@ -667,7 +667,9 @@ mod tests {
         use image41::background::BackgroundFrame;
         use image41::background::BackgroundPlayback;
         use renderer41::layout::FrameLayout;
-        use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
+        use renderer41::layout::IMAGE_Z_ABOVE_TEXT;
+        use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
+        use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
         use renderer41::paint::cell_background_spans;
         use renderer41::paint::resolve_painted_cell;
         use terminal41::VisibleImage;
@@ -776,8 +778,8 @@ mod tests {
         let green = [0, 255, 0, 255];
         let purple_half_alpha = [255, 0, 255, 128];
         let images = [
-            solid_image(1, 1, 5, IMAGE_CELL_BACKGROUND_Z - 1, red),
-            solid_image(2, 3, 2, IMAGE_CELL_BACKGROUND_Z, green),
+            solid_image(1, 1, 5, -1_073_741_825, red),
+            solid_image(2, 3, 2, -1_073_741_824, green),
             solid_image(4, 1, 1, 1, purple_half_alpha),
             solid_image(3, 1, 1, 0, green),
         ];
@@ -793,9 +795,9 @@ mod tests {
                 range,
             )
         };
-        let deep = image_geometry(i32::MIN..=IMAGE_CELL_BACKGROUND_Z - 1);
-        let middle = image_geometry(IMAGE_CELL_BACKGROUND_Z..=-1);
-        let over = image_geometry(0..=i32::MAX);
+        let deep = image_geometry(IMAGE_Z_BEHIND_BACKGROUND);
+        let middle = image_geometry(IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT);
+        let over = image_geometry(IMAGE_Z_ABOVE_TEXT);
         assert_eq!(over.batches.len(), if stream_images { 2 } else { 1 });
         let mut uploads = RendererUploads::default();
         upload_image_geometry(&device, &queue, &mut uploads.under_image, &deep);
