@@ -37,15 +37,16 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     local __term41_output=
     local __term41_i __term41_char __term41_hex
     local LC_ALL=C
-    for ((__term41_i = 0; __term41_i < ${#__term41_input}; __term41_i++)); do
+    local __term41_len=${#__term41_input}
+    for ((__term41_i = 0; __term41_i < __term41_len; __term41_i++)); do
       __term41_char=${__term41_input:__term41_i:1}
       case "$__term41_char" in
         [A-Za-z0-9._~/-])
-          __term41_output="${__term41_output}${__term41_char}"
+          __term41_output+="$__term41_char"
           ;;
         *)
-          __term41_hex=$(printf '%02X' "'$__term41_char")
-          __term41_output="${__term41_output}%${__term41_hex}"
+          printf -v __term41_hex '%%%02X' "'$__term41_char"
+          __term41_output+="$__term41_hex"
           ;;
       esac
     done
@@ -223,10 +224,12 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
 
   __term41_bash_history_start() {
     local __term41_entry
+    local LC_ALL=C
     if [[ -n ${HISTIGNORE:-} ]]; then
       __term41_emit_osc133 'C;term41=;bash-history-filtered'
     elif __term41_entry=$(HISTTIMEFORMAT= builtin history 1 && printf .) &&
-         [[ ${__term41_entry%$'\n.'} =~ ^[[:space:]]*[0-9]+[[:space:]][[:space:]](.*)$ ]]; then
+         [[ ${__term41_entry%$'\n.'} =~ ^[[:space:]]*[0-9]+[[:space:]][[:space:]](.*)$ ]] &&
+         (( ${#BASH_REMATCH[1]} <= 8192 )); then
       printf '\033]133;C;term41=;bash-history=%s\007' "$(__term41_percent_encode_path "${BASH_REMATCH[1]}")"
     else
       __term41_emit_osc133 'C;term41=;bash-history-unknown'
@@ -2320,6 +2323,49 @@ bindkey '^Xr' reset_test_prompt
                 "C;term41=;bash-history=echo%20ordinary",
                 "C;term41=;bash-history=exit%200",
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
+    fn bash_ps0_limits_history_by_bytes_before_encoding() {
+        let script = format!(
+            r#"
+            unset __TERM41_SHELL_INTEGRATION_INSTALLED HISTIGNORE HISTCONTROL
+            HISTSIZE=100
+            PS0=
+            set -o history
+            shopt -s promptvars
+            {BASH_HOOK}
+            {{ history -s -- "$1"; printf '%s' "${{PS0@P}}"; }}
+            {{ history -s -- "$2"; printf '%s' "${{PS0@P}}"; }}
+            "#
+        );
+        let payload = "é%".repeat(2729);
+        let at_limit = format!(": '{payload}x'");
+        let over_limit = format!(": '{payload}xx'");
+        assert_eq!(at_limit.len(), 8192);
+        assert_eq!(over_limit.len(), 8193);
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script, "bash"])
+            .args([at_limit, over_limit])
+            .env_remove("BASH_ENV")
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
+            .env("HISTFILE", "")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let encoded = format!(
+            "C;term41=;bash-history=%3A%20%27{}x%27",
+            "%C3%A9%25".repeat(2729)
+        );
+        assert_eq!(
+            osc133_markers(&stdout),
+            [encoded.as_str(), "C;term41=;bash-history-unknown"]
         );
     }
 
