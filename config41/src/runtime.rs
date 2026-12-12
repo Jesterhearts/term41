@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
@@ -190,10 +192,12 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
 
     // Queue events before reading the file so changes during startup are not
     // missed.
-    let (sender, events) = mpsc::channel();
-    let mut watcher = config_path
-        .parent()
-        .and_then(|dir| watch_config_dir(dir, sender));
+    let (sender, events) = watch_event_channel();
+    let mut watcher = config_path.parent().and_then(|dir| {
+        watch_config_dir(dir, move |event| {
+            let _ = sender.send(WatchMessage::Event(event));
+        })
+    });
     let mut paths = WatchPaths::default();
     if let Some(watcher) = &mut watcher {
         paths.refresh(watcher, &config_path, None);
@@ -286,9 +290,61 @@ fn watch_config_dir(
     Some(watcher)
 }
 
+#[derive(Debug)]
+enum WatchMessage {
+    Event(notify::Result<Event>),
+    Flush(Instant),
+}
+
+struct WatchEvents {
+    receiver: mpsc::Receiver<WatchMessage>,
+    sender: Weak<mpsc::Sender<WatchMessage>>,
+    flush_queued: bool,
+}
+
+fn watch_event_channel() -> (Arc<mpsc::Sender<WatchMessage>>, WatchEvents) {
+    let (sender, receiver) = mpsc::channel();
+    let sender = Arc::new(sender);
+    let events = WatchEvents {
+        receiver,
+        sender: Arc::downgrade(&sender),
+        flush_queued: false,
+    };
+    (sender, events)
+}
+
+impl WatchEvents {
+    fn recv(
+        &mut self,
+        now: Instant,
+        deadline: Option<Instant>,
+        wait_until: Option<Instant>,
+    ) -> Result<WatchMessage, mpsc::RecvTimeoutError> {
+        if !self.flush_queued
+            && deadline.is_some_and(|at| at <= now)
+            && let Some(sender) = self.sender.upgrade()
+        {
+            self.flush_queued = sender.send(WatchMessage::Flush(now)).is_ok();
+        }
+        let message = match wait_until {
+            Some(at) => self
+                .receiver
+                .recv_timeout(at.saturating_duration_since(now)),
+            None => self
+                .receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        if matches!(message, Ok(WatchMessage::Flush(_))) {
+            self.flush_queued = false;
+        }
+        message
+    }
+}
+
 fn spawn_config_watcher(
     watcher: RecommendedWatcher,
-    events: mpsc::Receiver<notify::Result<Event>>,
+    events: WatchEvents,
     config_path: PathBuf,
     paths: WatchPaths,
     catalogs: CompletionCatalogs,
@@ -490,7 +546,7 @@ impl PendingCreate {
 
 fn watch_config_events(
     mut watcher: RecommendedWatcher,
-    events: mpsc::Receiver<notify::Result<Event>>,
+    mut events: WatchEvents,
     config_path: &Path,
     current: &Mutex<Option<Config>>,
     mut paths: WatchPaths,
@@ -537,21 +593,16 @@ fn watch_config_events(
         } else {
             deadline
         };
-        let result = match wait_until {
-            Some(at) => events.recv_timeout(at.saturating_duration_since(Instant::now())),
-            None => events
-                .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-        };
-        let event = match result {
-            Ok(Ok(event)) => event,
-            Ok(Err(e)) => {
+        let event = match events.recv(Instant::now(), deadline, wait_until) {
+            Ok(WatchMessage::Event(Ok(event))) => event,
+            Ok(WatchMessage::Event(Err(e))) => {
                 warn!("config watcher error: {e}");
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if deadline.is_none_or(|at| at > Instant::now()) {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(WatchMessage::Flush(queued_at)) => {
+                if deadline.is_none_or(|at| at > queued_at) {
                     continue;
                 }
                 let created_config = pending_config_create
@@ -1052,6 +1103,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn due_reload_keeps_its_place_in_a_busy_event_queue() {
+        use notify::event::DataChange;
+        use notify::event::ModifyKind;
+
+        let (sender, mut events) = watch_event_channel();
+        let now = Instant::now();
+        let config = PathBuf::from("config.toml");
+        let unrelated = PathBuf::from("unrelated");
+        let kind = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let send = |path: &Path| {
+            sender
+                .send(WatchMessage::Event(Ok(
+                    Event::new(kind).add_path(path.to_owned())
+                )))
+                .unwrap();
+        };
+        let recv = |events: &mut WatchEvents| events.recv(now, Some(now), Some(now)).unwrap();
+        let assert_path = |message, path: &Path| match message {
+            WatchMessage::Event(Ok(event)) => assert_eq!(event.paths, [path]),
+            other => panic!("expected filesystem event, got {other:?}"),
+        };
+
+        send(&unrelated);
+        send(&config);
+        assert_path(recv(&mut events), &unrelated);
+        send(&unrelated);
+        assert_path(recv(&mut events), &config);
+        send(&unrelated);
+        assert!(matches!(recv(&mut events), WatchMessage::Flush(at) if at == now));
+        assert_path(events.receiver.try_recv().unwrap(), &unrelated);
+        assert_path(events.receiver.try_recv().unwrap(), &unrelated);
+        assert!(matches!(
+            events.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
     fn a_blocked_catalog_read_does_not_hold_or_replace_its_successor() {
         let path = PathBuf::from("catalog.json");
         let mut loads = CatalogLoads::new();
@@ -1256,7 +1345,7 @@ mod tests {
             // Feed the events Linux can deliver when two opens collapse into
             // one. A real writer remains open until the confirmed-save step.
             let watcher = watch_config_dir(&base, |_| {}).unwrap();
-            let (send, events) = mpsc::channel();
+            let (send, events) = watch_event_channel();
             let (changed, changes) = mpsc::channel();
             let watched = &path;
             let shared = &current;
@@ -1272,8 +1361,10 @@ mod tests {
                 );
             });
             let report = |kind| {
-                send.send(Ok(Event::new(kind).add_path(path.clone())))
-                    .unwrap()
+                send.send(WatchMessage::Event(Ok(
+                    Event::new(kind).add_path(path.clone())
+                )))
+                .unwrap()
             };
             let mut draft = std::fs::File::create_new(&path).unwrap();
             std::fs::File::open(&path).unwrap();
@@ -1340,7 +1431,7 @@ mod tests {
         }));
         let watcher = watch_config_dir(&base, |_| {}).unwrap();
         std::thread::scope(|scope| {
-            let (send, events) = mpsc::channel();
+            let (send, events) = watch_event_channel();
             let (changed, changes) = mpsc::channel();
             let save = || {
                 Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
@@ -1350,11 +1441,13 @@ mod tests {
             // Queue events before starting the consumer. The write that
             // truncated the saved file is among the events lost before rescan.
             std::fs::write(&path, "scrollback_lines = 50000").unwrap();
-            send.send(Ok(save())).unwrap();
+            send.send(WatchMessage::Event(Ok(save()))).unwrap();
             let mut draft = std::fs::File::create(&path).unwrap();
             writeln!(draft, "scrollback_lines = 1000\nbackground_opacity = 0.7").unwrap();
-            send.send(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
-                .unwrap();
+            send.send(WatchMessage::Event(Ok(
+                Event::new(EventKind::Other).set_flag(Flag::Rescan)
+            )))
+            .unwrap();
 
             let watched = &path;
             let shared = &current;
@@ -1378,7 +1471,7 @@ mod tests {
             }
 
             drop(draft);
-            send.send(Ok(save())).unwrap();
+            send.send(WatchMessage::Event(Ok(save()))).unwrap();
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1_000);
         });
@@ -1683,14 +1776,13 @@ mod tests {
         let current = Mutex::new(Some(Config::default()));
         let delivery = std::sync::Arc::new(Mutex::new(()));
         std::thread::scope(|scope| {
-            let (sender, events) = mpsc::channel();
-            let sender = std::sync::Arc::new(sender);
+            let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
             let event_delivery = delivery.clone();
             let watcher = watch_config_dir(&base, move |event| {
                 let _delivery = event_delivery.lock();
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(event);
+                    let _ = sender.send(WatchMessage::Event(event));
                 }
             })
             .unwrap();
@@ -1773,12 +1865,11 @@ mod tests {
         reload_from(&current, &path).unwrap();
         assert_eq!(current.lock().as_ref().unwrap().font_size, 12.0);
         std::thread::scope(|scope| {
-            let (sender, events) = mpsc::channel();
-            let sender = std::sync::Arc::new(sender);
+            let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
             let mut watcher = watch_config_dir(&base, move |event| {
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(event);
+                    let _ = sender.send(WatchMessage::Event(event));
                 }
             })
             .unwrap();
@@ -1839,12 +1930,11 @@ mod tests {
         }
         let current = Mutex::new(Some(Config::default()));
         std::thread::scope(|scope| {
-            let (sender, events) = mpsc::channel();
-            let keep_events_open = std::sync::Arc::new(sender);
+            let (keep_events_open, events) = watch_event_channel();
             let event_sender = std::sync::Arc::downgrade(&keep_events_open);
             let mut watcher = watch_config_dir(&base, move |event| {
                 if let Some(sender) = event_sender.upgrade() {
-                    let _ = sender.send(event);
+                    let _ = sender.send(WatchMessage::Event(event));
                 }
             })
             .unwrap();
@@ -1913,14 +2003,13 @@ mod tests {
         let current = Mutex::new(Some(Config::default()));
 
         thread::scope(|scope| {
-            let (sender, events) = mpsc::channel();
             // The scoped thread must see the channel close even if an assertion
             // panics.
-            let sender = std::sync::Arc::new(sender);
+            let (sender, events) = watch_event_channel();
             let event_sender = std::sync::Arc::downgrade(&sender);
             let watcher = watch_config_dir(&dir, move |event| {
                 if let Some(sender) = event_sender.upgrade() {
-                    let _ = sender.send(event);
+                    let _ = sender.send(WatchMessage::Event(event));
                 }
             })
             .expect("watch missing config directory");
@@ -2013,12 +2102,11 @@ mod tests {
         };
         assert_eq!(command(), "alpha");
         std::thread::scope(|scope| {
-            let (sender, events) = mpsc::channel();
-            let sender = std::sync::Arc::new(sender);
+            let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
             let mut watcher = watch_config_dir(&base, move |event| {
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(event);
+                    let _ = sender.send(WatchMessage::Event(event));
                 }
             })
             .unwrap();
@@ -2063,12 +2151,11 @@ mod tests {
         std::fs::create_dir_all(&parent).unwrap();
         let current = Mutex::new(None);
         std::thread::scope(|scope| {
-            let (sender, events) = mpsc::channel();
-            let sender = std::sync::Arc::new(sender);
+            let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
             let mut watcher = watch_config_dir(&dir, move |event| {
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(event);
+                    let _ = sender.send(WatchMessage::Event(event));
                 }
             })
             .unwrap();
