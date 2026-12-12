@@ -1587,11 +1587,17 @@ impl RenderHost {
                     return None;
                 }
                 let images = debug_span!("recording visible images").in_scope(|| {
-                    terminal41::view::visible_image_sources(
+                    let row_pitch = renderer.terminal_row_pitch(
+                        &self.font_system,
+                        !tab_infos.is_empty(),
+                        &snap,
+                    );
+                    terminal41::view::visible_image_sources_at_pitch(
                         terminal.active(),
                         terminal.viewport(),
                         terminal.cell_height(),
                         terminal.cell_width(),
+                        row_pitch,
                         terminal.kitty_images(),
                         terminal.palette(),
                         Instant::now(),
@@ -1662,10 +1668,13 @@ impl RenderHost {
             suspend_terminal_area,
             blink_sampled_at,
         );
-        if !self.launch_presented && !renderer.lost_device_or_surface() {
-            tracing::debug!("Presented first GPU frame");
-            self.launch_presented = true;
-            self.proxy.send_event(WindowMessage::LaunchPresented);
+        if !renderer.lost_device_or_surface() {
+            self.input_state.lock().last_presented_tab = Some(active_tab_id);
+            if !self.launch_presented {
+                tracing::debug!("Presented first GPU frame");
+                self.launch_presented = true;
+                self.proxy.send_event(WindowMessage::LaunchPresented);
+            }
         }
         if !frozen || committed_during_sync {
             let snapshot = match snap {

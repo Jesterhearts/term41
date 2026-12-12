@@ -70,20 +70,36 @@ pub(crate) fn startup_interaction_snapshot(
     )
 }
 
+fn startup_displayed_tab(
+    input: &InputRuntime,
+    render: &RenderRuntime,
+) -> Option<TabId> {
+    if let Some(id) = input
+        .active_tab
+        .filter(|id| input.endpoints.contains_key(id))
+    {
+        return Some(id);
+    }
+    let state = render.input_state.lock();
+    let retained = || {
+        state
+            .tab_order
+            .iter()
+            .copied()
+            .filter(|id| input.endpoints.contains_key(id))
+    };
+    state
+        .last_presented_tab
+        .filter(|id| state.tab_order.contains(id) && input.endpoints.contains_key(id))
+        .or_else(|| retained().find(|id| input.closing_tabs.contains(id)))
+        .or_else(|| retained().next())
+}
+
 pub(crate) fn present_startup_frame(
     host: &mut WindowHost,
     window: &Arc<Window>,
 ) -> bool {
-    let displayed_tab = host.input.active_tab.or_else(|| {
-        host.render
-            .input_state
-            .lock()
-            .tab_order
-            .iter()
-            .copied()
-            .find(|id| host.input.closing_tabs.contains(id))
-    });
-    let Some(tab_id) = displayed_tab else {
+    let Some(tab_id) = startup_displayed_tab(&host.input, &host.render) else {
         return false;
     };
     if !host.startup.launch_presented && host.startup.present_failures >= MAX_PRESENT_FAILURES {
@@ -175,11 +191,18 @@ pub(crate) fn present_startup_frame(
             return false;
         }
         let sticky_prompt = renderer::sticky_prompt::row_snapshot(&terminal, &snap);
-        let images = terminal41::view::visible_image_sources(
+        let row_pitch = renderer41::layout::FrameLayout::snapshot_row_pitch(
+            presenter.font_system().cell_height,
+            !tabs.is_empty(),
+            size.height,
+            &snap,
+        );
+        let images = terminal41::view::visible_image_sources_at_pitch(
             terminal.active(),
             terminal.viewport(),
             terminal.cell_height(),
             terminal.cell_width(),
+            row_pitch,
             terminal.kitty_images(),
             terminal.palette(),
             image_sampled_at,
@@ -204,7 +227,11 @@ pub(crate) fn present_startup_frame(
     let (command_editor, overlays) = {
         let input_state = host.render.input_state.lock();
         (
-            command_editor_view_for_input_tab(&input_state, tab_id).cloned(),
+            host.input
+                .active_tab
+                .filter(|active| *active == tab_id)
+                .and_then(|active| command_editor_view_for_input_tab(&input_state, active))
+                .cloned(),
             input_state.overlays(),
         )
     };
@@ -233,14 +260,17 @@ pub(crate) fn present_startup_frame(
         maximized,
     );
     let success = delay.is_ok();
-    if success && !host.startup.launch_presented {
-        host.startup.launch_presented = true;
-        host.render
-            .event_proxy
-            .send_event(super::WindowMessage::LaunchPresented);
-    }
-    if success && let Some(committed) = committed {
-        *tab.route.presented.lock() = Some(committed);
+    if success {
+        host.render.input_state.lock().last_presented_tab = Some(tab_id);
+        if !host.startup.launch_presented {
+            host.startup.launch_presented = true;
+            host.render
+                .event_proxy
+                .send_event(super::WindowMessage::LaunchPresented);
+        }
+        if let Some(committed) = committed {
+            *tab.route.presented.lock() = Some(committed);
+        }
     }
     host.startup.next_redraw = match delay {
         Ok(deadline) => {
@@ -290,6 +320,115 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
             Some(Duration::from_secs(1))
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn recording_close_can_draw_while_new_tab_input_is_pending() {
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+    use winit::keyboard::Key;
+    use winit::keyboard::NamedKey;
+
+    use crate::renderer::RenderEvent;
+    use crate::window_host::RecordingPopupState;
+    use crate::window_host::RecordingStart;
+    use crate::window_host::WindowMessage;
+    use crate::window_host::active_input_target;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_pty;
+
+    let (mut host, _) = headless_host();
+    let (render_tx, render_rx) = std::sync::mpsc::channel();
+    host.render.event_tx = render_tx;
+    let earlier = TabId(1);
+    let recording = TabId(2);
+    let terminal = || terminal41::test_support::TestTerm::new_80x24().inner;
+    let (earlier_endpoint, _earlier_pty, _earlier_reader) =
+        test_pty(earlier, terminal(), "exec cat");
+    let (mut endpoint, _pty, _reader) = test_pty(recording, terminal(), "exec cat");
+    endpoint.recording_start = RecordingStart::Preparing;
+    host.input.endpoints.insert(earlier, earlier_endpoint);
+    host.input.endpoints.insert(recording, endpoint);
+    let displayed_tab = |host: &WindowHost| startup_displayed_tab(&host.input, &host.render);
+    {
+        let mut state = host.render.input_state.lock();
+        state.tab_count = 2;
+        state.tab_order = vec![earlier, recording];
+        state.last_presented_tab = Some(earlier);
+        state.cell_width = 8;
+        state.cell_height = 16;
+    }
+    super::activate_input_tab(&mut host, Some(recording));
+    assert_eq!(displayed_tab(&host), Some(recording));
+    host.render.input_state.lock().last_presented_tab = Some(recording);
+    super::events::queue_input_tab(&mut host, Default::default());
+    assert!(matches!(
+        render_rx.try_recv(),
+        Ok(RenderEvent::SpawnNewTab(..))
+    ));
+    assert!(host.input.closing_tabs.is_empty());
+    assert_eq!(displayed_tab(&host), Some(recording));
+    assert!(active_input_target(&mut host.input).is_none());
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+    assert!(
+        host.input
+            .new_tab_input
+            .as_ref()
+            .unwrap()
+            .has_queued_events()
+    );
+
+    host.handle_message(WindowMessage::FinalizeRecordingsBeforeClose {
+        tabs: vec![earlier, recording],
+    })
+    .unwrap();
+    assert_eq!(displayed_tab(&host), Some(recording));
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .overlays()
+            .recording_popup
+            .is_some()
+    );
+    assert!(super::input::handle_recording_popup_key(
+        &mut host,
+        &Key::Named(NamedKey::Enter),
+    ));
+    assert!(matches!(
+        host.modals.recording_popup,
+        Some(RecordingPopupState::PendingClose { .. })
+    ));
+    assert!(render_rx.try_recv().is_err());
+    assert!(super::input::handle_recording_popup_key(
+        &mut host,
+        &Key::Named(NamedKey::Escape),
+    ));
+    assert!(matches!(
+        render_rx.try_recv(),
+        Ok(RenderEvent::CancelWindowClose)
+    ));
+    assert!(active_input_target(&mut host.input).is_none());
+
+    host.render.input_state.lock().tab_order = vec![earlier];
+    assert_eq!(displayed_tab(&host), Some(earlier));
+    host.render.input_state.lock().tab_order = vec![earlier, recording];
+    host.handle_message(WindowMessage::RemoveInputEndpoint(recording))
+        .unwrap();
+    assert_eq!(displayed_tab(&host), Some(earlier));
+    assert!(active_input_target(&mut host.input).is_none());
+    let focus_request = host.input.pending_tab_focus.unwrap();
+    host.handle_message(WindowMessage::SetActiveInputTab {
+        tab_id: Some(earlier),
+        focus_request: Some(focus_request),
+    })
+    .unwrap();
+    assert_eq!(host.input.active_tab, Some(earlier));
+    assert_eq!(displayed_tab(&host), Some(earlier));
+    host.handle_message(WindowMessage::RemoveInputEndpoint(earlier))
+        .unwrap();
+    assert_eq!(displayed_tab(&host), None);
 }
 
 pub(crate) fn request_due_startup_redraw(
