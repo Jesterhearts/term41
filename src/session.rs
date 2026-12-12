@@ -21,6 +21,8 @@ use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::LaunchCommand;
 use pty_pipe41::Pty;
+use pty_pipe41::PtyGeometry;
+use pty_pipe41::PtyLaunchOptions;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
@@ -292,6 +294,16 @@ pub(crate) struct Session {
     pub(crate) start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
 }
 
+pub(crate) fn pty_geometry(terminal: &Terminal) -> PtyGeometry {
+    let viewport = terminal.viewport();
+    PtyGeometry {
+        cols: viewport.cols,
+        rows: viewport.rows,
+        cell_width: terminal.cell_width(),
+        cell_height: terminal.cell_height(),
+    }
+}
+
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
 pub(crate) fn spawn_session(
     request: SessionRequest,
@@ -324,8 +336,6 @@ pub(crate) fn spawn_session(
         cell_width,
         config.palette.clone(),
     );
-    let viewport = terminal.viewport();
-
     // Create the terminal thread handle before spawning the PTY so the PTY
     // reader can unpark the terminal thread once it starts.
     let terminal_thread = Arc::new(TerminalThread::new());
@@ -357,19 +367,18 @@ pub(crate) fn spawn_session(
     let child_route = route.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
-        Pty::spawn_command(
+        Pty::spawn_with_options(
             id,
-            viewport.cols,
-            viewport.rows,
-            cell_width,
-            cell_height,
-            Some(term_features),
-            command,
-            environment.as_deref(),
-            config.shell_integration.hooks || config.command_editor.enabled,
-            cwd,
-            umask,
-            terminal_thread.thread_handle.clone(),
+            pty_geometry(&terminal),
+            PtyLaunchOptions {
+                term_features: Some(term_features),
+                command,
+                environment: environment.as_deref(),
+                shell_hooks: config.shell_integration.hooks || config.command_editor.enabled,
+                cwd,
+                umask,
+            },
+            terminal_thread_handle.clone(),
             move |_, status| {
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
@@ -397,7 +406,7 @@ pub(crate) fn spawn_session(
     let worker = Arc::downgrade(&terminal_thread);
     let worker_terminal = terminal.clone();
     let resize_terminal = terminal.clone();
-    let resize_pty = pty.resize_handle();
+    let resize_pty = pty.geometry_resize_handle();
     let snapshot_route = route.clone();
     let effects_route = route.clone();
     let drain_route = route.clone();
@@ -428,12 +437,7 @@ pub(crate) fn spawn_session(
                     // Read under the same lock as window-driven resizes so an
                     // older VT update cannot overwrite newer PTY dimensions.
                     let mut terminal = resize_terminal.lock();
-                    match resize_pty(
-                        terminal.viewport().cols,
-                        terminal.viewport().rows,
-                        terminal.cell_width(),
-                        terminal.cell_height(),
-                    ) {
+                    match resize_pty(pty_geometry(&terminal)) {
                         Ok(()) => terminal.queue_resize_report(),
                         Err(error) => warn!("could not resize PTY for tab {}: {error}", id.0),
                     }

@@ -723,6 +723,13 @@ pub(crate) fn next_recording_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use pty_pipe41::LaunchCommand;
+    #[cfg(unix)]
+    use pty_pipe41::PtyLaunchOptions;
+    #[cfg(unix)]
+    use pty_pipe41::test_support::TEST_GEOMETRY;
+
     use super::*;
 
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -833,21 +840,17 @@ mod tests {
     #[test]
     fn manual_close_records_the_tail_already_buffered_in_the_pty() {
         let terminal_worker = terminal41::TerminalThread::new();
-        let (_pty, _input, mut output) = pty_pipe41::Pty::spawn(
+        let (_pty, _input, mut output) = pty_pipe41::Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf tail; read line".into(),
-            ]),
-            None,
-            false,
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf tail; read line".into(),
+                ])),
+                ..PtyLaunchOptions::default()
+            },
             terminal_worker.thread_handle.clone(),
             |_, _| {},
         )
@@ -1106,24 +1109,17 @@ mod tests {
         use terminal41::test_support::TestTerm;
 
         let worker = terminal41::TerminalThread::new();
-        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
+        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(
-                [
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(vec![
                     "/bin/sh".into(),
                     "-c".into(),
                     format!("head -c {} /dev/zero | tr '\\000' x", expected.len()).into(),
-                ]
-                .into(),
-            ),
-            None,
-            false,
-            None,
+                ])),
+                ..PtyLaunchOptions::default()
+            },
             worker.thread_handle.clone(),
             |_, _| {},
         )
@@ -1213,17 +1209,14 @@ mod tests {
             ("TERM".into(), "dumb".into()),
         ];
         let (exited, status) = mpsc::channel();
-        let (_pty, mut writer, reader) = pty_pipe41::Pty::spawn(
+        let (_pty, mut writer, reader) = pty_pipe41::Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            None,
-            Some(&env),
-            false,
-            Some(directory.clone()),
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                environment: Some(&env),
+                cwd: Some(directory.clone()),
+                ..PtyLaunchOptions::default()
+            },
             worker.thread_handle.clone(),
             move |_, status| exited.send(status.unwrap()).unwrap(),
         )

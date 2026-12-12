@@ -57,6 +57,15 @@ pub use writer::WriteReservation;
 #[cfg(unix)]
 type PlatformMaster = pty_process::blocking::Pty;
 
+/// The PTY text area in cells and the dimensions of each cell in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyGeometry {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PtySize {
     rows: u16,
@@ -127,6 +136,23 @@ pub enum LaunchCommand {
     Argv(Vec<OsString>),
     #[cfg(windows)]
     Cmd(OsString),
+}
+
+/// Child process settings. By default, launch the user's shell without hooks
+/// and inherit the parent's environment and working directory.
+#[derive(Default)]
+pub struct PtyLaunchOptions<'a> {
+    /// The command to run instead of the user's default shell.
+    pub command: Option<LaunchCommand>,
+    /// Replace the inherited environment before applying terminal and hook
+    /// settings.
+    pub environment: Option<&'a [(OsString, OsString)]>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub shell_hooks: bool,
+    pub term_features: Option<String>,
+    /// On Unix, set the child's file creation mask without changing the
+    /// parent's.
+    pub umask: Option<u16>,
 }
 
 static LIVE_CHILD_WATCHERS: AtomicUsize = AtomicUsize::new(0);
@@ -487,6 +513,8 @@ impl Pty {
     ///
     /// `child_exited` is called on the child-watcher thread after the child
     /// exits.
+    ///
+    /// Use [`Self::spawn_with_options`] to pass the settings by name.
     pub fn spawn<TabId>(
         tab_id: TabId,
         cols: u32,
@@ -541,23 +569,29 @@ impl Pty {
     where
         TabId: Send + 'static + Into<u64>,
     {
-        Self::spawn_command(
+        Self::spawn_with_options(
             tab_id,
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            term_features,
-            command.map(LaunchCommand::Argv),
-            environment,
-            shell_hooks,
-            cwd,
-            umask,
+            PtyGeometry {
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+            },
+            PtyLaunchOptions {
+                term_features,
+                command: command.map(LaunchCommand::Argv),
+                environment,
+                shell_hooks,
+                cwd,
+                umask,
+            },
             data_thread,
             child_exited,
         )
     }
 
+    /// Launch an argument vector or a Windows command line with positional
+    /// settings. See [`Self::spawn_with_options`] for the named equivalent.
     pub fn spawn_command<TabId>(
         tab_id: TabId,
         cols: u32,
@@ -576,7 +610,50 @@ impl Pty {
     where
         TabId: Send + 'static + Into<u64>,
     {
+        Self::spawn_with_options(
+            tab_id,
+            PtyGeometry {
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+            },
+            PtyLaunchOptions {
+                term_features,
+                command,
+                environment,
+                shell_hooks,
+                cwd,
+                umask,
+            },
+            data_thread,
+            child_exited,
+        )
+    }
+
+    /// Launch a child and return its control, write, and read handles.
+    ///
+    /// The PTY pump unparks `data_thread` when output arrives. The child
+    /// watcher calls `child_exited` after the child exits.
+    pub fn spawn_with_options<TabId>(
+        tab_id: TabId,
+        geometry: PtyGeometry,
+        options: PtyLaunchOptions<'_>,
+        data_thread: Arc<OnceLock<Thread>>,
+        child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
+    ) -> io::Result<(Self, PtyWriter, PtyReader)>
+    where
+        TabId: Send + 'static + Into<u64>,
+    {
         let start_time = std::time::Instant::now();
+        let PtyLaunchOptions {
+            term_features,
+            command,
+            environment,
+            shell_hooks,
+            cwd,
+            umask,
+        } = options;
 
         if let Some(dir) = &cwd {
             let metadata = std::fs::metadata(dir).map_err(|error| {
@@ -596,7 +673,7 @@ impl Pty {
             }
         }
 
-        let size = pty_size(cols, rows, cell_width, cell_height);
+        let size = pty_size(geometry);
         #[cfg(unix)]
         let (master, slave) = unix::open(size)?;
 
@@ -782,24 +859,40 @@ impl Pty {
         cell_width: u32,
         cell_height: u32,
     ) -> io::Result<()> {
-        resize_master(
-            &self.master,
-            &self.sent_size,
-            pty_size(cols, rows, cell_width, cell_height),
-        )
+        self.resize_to(PtyGeometry {
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+        })
+    }
+
+    /// Notify the PTY of a change to the terminal text area or cell dimensions.
+    pub fn resize_to(
+        &self,
+        geometry: PtyGeometry,
+    ) -> io::Result<()> {
+        resize_master(&self.master, &self.sent_size, pty_size(geometry))
     }
 
     /// Resize from the terminal worker when a VT command changes the text area.
     pub fn resize_handle(&self) -> impl Fn(u32, u32, u32, u32) -> io::Result<()> + Send + use<> {
+        let resize = self.geometry_resize_handle();
+        move |cols, rows, cell_width, cell_height| {
+            resize(PtyGeometry {
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+            })
+        }
+    }
+
+    /// Return a resize callback for the terminal worker.
+    pub fn geometry_resize_handle(&self) -> impl Fn(PtyGeometry) -> io::Result<()> + Send + use<> {
         let master = self.master.clone();
         let sent_size = self.sent_size.clone();
-        move |cols, rows, cell_width, cell_height| {
-            resize_master(
-                &master,
-                &sent_size,
-                pty_size(cols, rows, cell_width, cell_height),
-            )
-        }
+        move |geometry| resize_master(&master, &sent_size, pty_size(geometry))
     }
 
     pub fn is_current_size(
@@ -809,7 +902,20 @@ impl Pty {
         cell_width: u32,
         cell_height: u32,
     ) -> bool {
-        *self.sent_size.lock() == pty_size(cols, rows, cell_width, cell_height)
+        self.is_current_geometry(PtyGeometry {
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+        })
+    }
+
+    /// Whether the PTY was opened or last resized to this native size.
+    pub fn is_current_geometry(
+        &self,
+        geometry: PtyGeometry,
+    ) -> bool {
+        *self.sent_size.lock() == pty_size(geometry)
     }
 
     pub fn foreground(&self) -> PtyForeground {
@@ -881,12 +987,13 @@ fn send_pty_size(
     Ok(())
 }
 
-fn pty_size(
-    cols: u32,
-    rows: u32,
-    cell_width: u32,
-    cell_height: u32,
-) -> PtySize {
+fn pty_size(geometry: PtyGeometry) -> PtySize {
+    let PtyGeometry {
+        cols,
+        rows,
+        cell_width,
+        cell_height,
+    } = geometry;
     // The native winsize fields are 16-bit. Clamp oversized dimensions
     // so they cannot wrap around to a smaller size.
     let max = u32::from(u16::MAX);
@@ -1268,6 +1375,7 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use super::test_support::TEST_GEOMETRY;
     use super::test_support::read_output_until;
     use super::writer::tests::SendBytes;
     use super::*;
@@ -1470,17 +1578,16 @@ mod tests {
                 std::fs::File::create_new(&cwd).unwrap();
             }
             for command in [None, Some(vec!["/bin/pwd".into()])] {
-                let result = Pty::spawn(
+                let result = Pty::spawn_with_options(
                     1_u64,
-                    80,
-                    24,
-                    8,
-                    16,
-                    None,
-                    command,
-                    Some(&environment),
-                    true,
-                    Some(cwd.clone()),
+                    TEST_GEOMETRY,
+                    PtyLaunchOptions {
+                        command: command.map(LaunchCommand::Argv),
+                        environment: Some(&environment),
+                        shell_hooks: true,
+                        cwd: Some(cwd.clone()),
+                        ..PtyLaunchOptions::default()
+                    },
                     Arc::default(),
                     |_, _| {},
                 );
@@ -1496,7 +1603,7 @@ mod tests {
         let cwd =
             std::env::temp_dir().join(format!("term41-native-pty-cwd-{}", std::process::id()));
         std::fs::create_dir(&cwd).unwrap();
-        let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+        let (_master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
         let mut command = std::process::Command::new("/bin/pwd");
         command.current_dir(&cwd).env("HOME", std::env::temp_dir());
         assert!(cwd.is_dir());
@@ -1515,7 +1622,7 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     barrier.wait();
-                    let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+                    let (_master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
                     let argv = ["/bin/sh", "-c", "test -n \"$SHELL\" && test -d ."]
                         .map(OsString::from)
                         .to_vec();
@@ -1540,17 +1647,14 @@ mod tests {
         let script = dir.join("script");
         std::fs::write(&script, b"#!/term41-test-nonexistent-interpreter\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = Pty::spawn(
+        let result = Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(vec![script.into_os_string()]),
-            None,
-            false,
-            Some(dir.clone()),
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(vec![script.into_os_string()])),
+                cwd: Some(dir.clone()),
+                ..PtyLaunchOptions::default()
+            },
             Arc::default(),
             |_, _| {},
         );
@@ -1578,7 +1682,7 @@ mod tests {
             ("./tools/check", true),
             ("check", false),
         ] {
-            let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+            let (_master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
             let (command, _) = shell_command(
                 Some(LaunchCommand::Argv(vec![command.into()])),
                 false,
@@ -1834,17 +1938,13 @@ mod tests {
                 assert_eq!(hooked.get_args().len(), 0);
             }
         }
-        let result = Pty::spawn(
+        let result = Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            None,
-            None,
-            true,
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                shell_hooks: true,
+                ..PtyLaunchOptions::default()
+            },
             Arc::default(),
             |_, _| {},
         );
@@ -1967,7 +2067,7 @@ mod tests {
             0
         );
 
-        let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+        let (_master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
         let mut command = std::process::Command::new("/bin/sh");
         command.args([
             "-c",
@@ -1984,7 +2084,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_signal_exit_reports_a_signal_instead_of_an_exit_code() {
-        let (_master, slave) = unix::open(pty_size(80, 24, 8, 16)).unwrap();
+        let (_master, slave) = unix::open(pty_size(TEST_GEOMETRY)).unwrap();
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "kill -TERM $$"]);
         let mut child = unix::spawn(command, slave, None).unwrap();
@@ -2006,17 +2106,14 @@ mod tests {
             ("HOME".into(), dir.path().as_os_str().to_owned()),
         ];
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (_pty, _writer, _reader) = Pty::spawn(
+        let (_pty, _writer, _reader) = Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            None,
-            Some(&environment),
-            false,
-            Some(dir.path().to_owned()),
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                environment: Some(&environment),
+                cwd: Some(dir.path().to_owned()),
+                ..PtyLaunchOptions::default()
+            },
             Arc::default(),
             move |_, status| exit_tx.send(status).unwrap(),
         )
@@ -2065,18 +2162,15 @@ mod tests {
         };
         let parent_mode = parent_file("before");
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (_pty, _writer, _reader) = Pty::spawn_with_umask(
+        let (_pty, _writer, _reader) = Pty::spawn_with_options(
             1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(argv),
-            Some(&environment),
-            false,
-            None,
-            Some(0o177),
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(argv)),
+                environment: Some(&environment),
+                umask: Some(0o177),
+                ..PtyLaunchOptions::default()
+            },
             Arc::default(),
             move |_, status| exit_tx.send(status).unwrap(),
         )
@@ -2151,17 +2245,15 @@ mod tests {
         let mut environment: Vec<_> = std::env::vars_os().collect();
         environment.push(("TERM41_CONPTY_ARGV_FIXTURE".into(), "1".into()));
         let (exited, exit) = mpsc::channel();
-        let _session = Pty::spawn(
+        let _session = Pty::spawn_with_options(
             42u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(argv),
-            Some(&environment),
-            false,
-            Some(cwd.path().to_owned()),
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(argv)),
+                environment: Some(&environment),
+                cwd: Some(cwd.path().to_owned()),
+                ..PtyLaunchOptions::default()
+            },
             Arc::default(),
             move |_, status| {
                 let _ = exited.send(status.map(|status| status.exit_code()));
@@ -2182,20 +2274,17 @@ mod tests {
         )
         .unwrap();
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (_pty, _writer, _reader) = Pty::spawn_command(
+        let (_pty, _writer, _reader) = Pty::spawn_with_options(
             42u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(LaunchCommand::Cmd(
-                r#"".\copy file.cmd" "source file.txt""#.into(),
-            )),
-            None,
-            true,
-            Some(dir.path().to_owned()),
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Cmd(
+                    r#"".\copy file.cmd" "source file.txt""#.into(),
+                )),
+                shell_hooks: true,
+                cwd: Some(dir.path().to_owned()),
+                ..PtyLaunchOptions::default()
+            },
             Arc::new(OnceLock::new()),
             move |id, status| {
                 let _ = exit_tx.send((id, status.map(|status| status.exit_code())));
@@ -2253,17 +2342,13 @@ mod tests {
         #[cfg(windows)]
         let (input, status) = (b"echo term41-r^eply\rexit /B 259\r".as_slice(), 259);
         let (exit_tx, exit_rx) = mpsc::channel();
-        let (_pty, mut writer, mut reader) = Pty::spawn(
+        let (_pty, mut writer, mut reader) = Pty::spawn_with_options(
             42u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(command.map(OsString::from).into()),
-            None,
-            false,
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(command.map(OsString::from).into())),
+                ..PtyLaunchOptions::default()
+            },
             Arc::new(OnceLock::from(thread::current())),
             move |_, status| {
                 let _ = exit_tx.send(status.map(|status| status.exit_code()));
@@ -2360,7 +2445,7 @@ mod tests {
                 mut input,
                 process,
                 ..
-            } = PlatformMaster::spawn(pty_size(80, 24, 8, 16), builder).unwrap();
+            } = PlatformMaster::spawn(pty_size(TEST_GEOMETRY), builder).unwrap();
             input.write_all(b"exit /B 23\r").unwrap();
             let deadline = Instant::now() + TEST_TIMEOUT;
             let status = loop {
@@ -2443,17 +2528,14 @@ mod tests {
             environment.push(("TERM41_CONPTY_TEST_QUIET".into(), "1".into()));
         }
         let (exit_tx, exit_rx) = mpsc::channel();
-        let session = Pty::spawn(
+        let session = Pty::spawn_with_options(
             42u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(command),
-            Some(&environment),
-            false,
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(command)),
+                environment: Some(&environment),
+                ..PtyLaunchOptions::default()
+            },
             Arc::new(OnceLock::from(thread::current())),
             move |_, status| exit_tx.send(status).unwrap(),
         )
@@ -2505,7 +2587,7 @@ mod tests {
             input: _input,
             process,
             ..
-        } = PlatformMaster::spawn(pty_size(80, 24, 8, 16), command).unwrap();
+        } = PlatformMaster::spawn(pty_size(TEST_GEOMETRY), command).unwrap();
         let process = ChildGuard {
             child: process,
             reaped: false,
@@ -2596,7 +2678,11 @@ mod tests {
         assert_eq!(failed_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
         if require_release {
-            pty.resize(81, 24, 8, 16).unwrap();
+            pty.resize_to(PtyGeometry {
+                cols: 81,
+                ..TEST_GEOMETRY
+            })
+            .unwrap();
             let probe = ready.with_extension("probe");
             let ack = ready.with_extension("ack");
             std::fs::File::create_new(&probe).unwrap();
@@ -2640,7 +2726,7 @@ mod tests {
                 input,
                 process,
                 ..
-            } = PlatformMaster::spawn(pty_size(80, 24, 8, 16), command).unwrap();
+            } = PlatformMaster::spawn(pty_size(TEST_GEOMETRY), command).unwrap();
             let child = ChildGuard {
                 child: process,
                 reaped: false,
@@ -2667,17 +2753,13 @@ mod tests {
                 "for /L %i in (1,1,10000000) do @echo term41-output",
             ];
             let (exit_tx, exit_rx) = mpsc::channel();
-            let (pty, writer, mut reader) = Pty::spawn(
+            let (pty, writer, mut reader) = Pty::spawn_with_options(
                 42u64,
-                80,
-                24,
-                8,
-                16,
-                None,
-                Some(command.map(OsString::from).into()),
-                None,
-                false,
-                None,
+                TEST_GEOMETRY,
+                PtyLaunchOptions {
+                    command: Some(LaunchCommand::Argv(command.map(OsString::from).into())),
+                    ..PtyLaunchOptions::default()
+                },
                 Arc::new(OnceLock::from(thread::current())),
                 move |_, status| {
                     let _ = exit_tx.send(status);
@@ -2786,39 +2868,55 @@ mod tests {
             (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel)
         }
 
-        let (pty, _writer, _reader) = Pty::spawn(
+        let (pty, _writer, _reader) = Pty::spawn_with_options(
             0u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(["/bin/sh", "-c", "read -r line"].map(OsString::from).into()),
-            None,
-            false,
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(
+                    ["/bin/sh", "-c", "read -r line"].map(OsString::from).into(),
+                )),
+                ..PtyLaunchOptions::default()
+            },
             Arc::new(OnceLock::new()),
             |_, _| {},
         )
         .unwrap();
 
         assert_eq!(native_size(&pty), (80, 24, 640, 384));
-        pty.resize(100, 30, 8, 16).unwrap();
+        let resized = PtyGeometry {
+            cols: 100,
+            rows: 30,
+            ..TEST_GEOMETRY
+        };
+        pty.resize_to(resized).unwrap();
         assert_eq!(native_size(&pty), (100, 30, 800, 480));
-        pty.resize(100, 30, 9, 18).unwrap();
+        let new_cells = PtyGeometry {
+            cell_width: 9,
+            cell_height: 18,
+            ..resized
+        };
+        pty.geometry_resize_handle()(new_cells).unwrap();
         assert_eq!(native_size(&pty), (100, 30, 900, 540));
-        pty.resize(100, 30, u32::MAX, 18).unwrap();
+        pty.resize_to(PtyGeometry {
+            cell_width: u32::MAX,
+            ..new_cells
+        })
+        .unwrap();
         assert_eq!(native_size(&pty), (100, 30, u16::MAX, 540));
     }
 
     #[test]
     fn a_failed_native_resize_leaves_the_size_eligible_for_retry() {
-        let mut last_sent = pty_size(80, 24, 8, 16);
-        let requested = pty_size(81, 25, 8, 16);
+        let mut last_sent = pty_size(TEST_GEOMETRY);
+        let requested = pty_size(PtyGeometry {
+            cols: 81,
+            rows: 25,
+            ..TEST_GEOMETRY
+        });
         assert!(
             send_pty_size(&mut last_sent, requested, |_| Err(io::Error::other("busy"))).is_err()
         );
-        assert_eq!(last_sent, pty_size(80, 24, 8, 16));
+        assert_eq!(last_sent, pty_size(TEST_GEOMETRY));
         send_pty_size(&mut last_sent, requested, |size| {
             assert_eq!(size, requested);
             Ok(())

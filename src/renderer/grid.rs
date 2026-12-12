@@ -5,6 +5,7 @@ use renderer_sw41::StartupPresenter;
 use terminal41::Terminal;
 use terminal41::settings::RuntimeSettings;
 
+use crate::session::pty_geometry;
 use crate::window_host::Tab;
 
 /// Before handoff the window thread owns the PTY. Use the presenter's
@@ -81,13 +82,7 @@ fn finish_tab_resize(
     tab: &Tab,
     terminal: &mut Terminal,
 ) {
-    let viewport = terminal.viewport();
-    if let Err(error) = tab.pty.resize(
-        viewport.cols,
-        viewport.rows,
-        terminal.cell_width(),
-        terminal.cell_height(),
-    ) {
+    if let Err(error) = tab.pty.resize_to(pty_geometry(terminal)) {
         warn!("could not resize PTY for tab {}: {error}", tab.id.0);
         crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
         return;
@@ -98,13 +93,7 @@ fn finish_tab_resize(
 
 pub(super) fn retry_tab_pty_size(tab: &Tab) {
     let mut terminal = tab.terminal.lock();
-    let viewport = terminal.viewport();
-    if !tab.pty.is_current_size(
-        viewport.cols,
-        viewport.rows,
-        terminal.cell_width(),
-        terminal.cell_height(),
-    ) {
+    if !tab.pty.is_current_geometry(pty_geometry(&terminal)) {
         finish_tab_resize(tab, &mut terminal);
     }
 }
@@ -171,7 +160,10 @@ mod tests {
     use std::time::Duration;
 
     use parking_lot::Mutex;
+    use pty_pipe41::LaunchCommand;
     use pty_pipe41::Pty;
+    use pty_pipe41::PtyLaunchOptions;
+    use pty_pipe41::test_support::TEST_GEOMETRY;
     use terminal41::TerminalProcessor;
     use terminal41::TerminalThread;
     use terminal41::terminal_snapshot_buffer;
@@ -185,25 +177,21 @@ mod tests {
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
         let id = TabId(0);
-        let (pty, mut writer, reader) = Pty::spawn(
+        let (pty, mut writer, reader) = Pty::spawn_with_options(
             id,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(
-                [
-                    "/bin/sh",
-                    "-c",
-                    r"printf '\033[?2048h'; read -r line; stty size",
-                ]
-                .map(std::ffi::OsString::from)
-                .into(),
-            ),
-            None,
-            false,
-            None,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        r"printf '\033[?2048h'; read -r line; stty size",
+                    ]
+                    .map(std::ffi::OsString::from)
+                    .into(),
+                )),
+                ..PtyLaunchOptions::default()
+            },
             terminal_thread.thread_handle.clone(),
             |_, _| {},
         )

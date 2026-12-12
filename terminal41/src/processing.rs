@@ -205,9 +205,20 @@ pub struct TerminalProcessor {
     repeat: Option<(bool, u16)>,
 }
 
-pub(crate) struct BatchBudget {
-    pub start: Instant,
+pub(crate) struct BatchBudget<'a> {
+    pub deadline: Instant,
+    pub now: &'a dyn Fn() -> Instant,
     pub remaining_repeats: u16,
+}
+
+impl BatchBudget<'_> {
+    fn deadline_reached(&self) -> bool {
+        (self.now)() >= self.deadline
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining_repeats == 0 || self.deadline_reached()
+    }
 }
 
 pub(crate) enum TerminalAccess<'a, 'lock> {
@@ -282,7 +293,7 @@ impl TerminalProcessor {
         &mut self,
         mut access: TerminalAccess<'_, '_>,
         data: &[u8],
-        mut budget: Option<&mut BatchBudget>,
+        mut budget: Option<&mut BatchBudget<'_>>,
     ) -> (usize, TerminalEffects) {
         let terminal = access.terminal();
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
@@ -295,10 +306,7 @@ impl TerminalProcessor {
         terminal.stash.defer_palette_rows = true;
 
         loop {
-            if budget.as_ref().is_some_and(|budget| {
-                budget.remaining_repeats == 0
-                    || crate::runtime::terminal_batch_budget_exhausted(budget.start)
-            }) {
+            if budget.as_ref().is_some_and(|budget| budget.exhausted()) {
                 break;
             }
             if let Some((status_line, remaining)) = self.repeat.take() {
@@ -336,9 +344,10 @@ impl TerminalProcessor {
             loop {
                 if actions == 64 {
                     actions = 0;
-                    if budget.as_ref().is_some_and(|budget| {
-                        crate::runtime::terminal_batch_budget_exhausted(budget.start)
-                    }) {
+                    if budget
+                        .as_ref()
+                        .is_some_and(|budget| budget.deadline_reached())
+                    {
                         yielded = true;
                         break;
                     }

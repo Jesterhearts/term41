@@ -7,9 +7,13 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use pty_pipe41::LaunchCommand;
 use pty_pipe41::Pty;
+use pty_pipe41::PtyGeometry;
+use pty_pipe41::PtyLaunchOptions;
 use pty_pipe41::PtyReader;
 use pty_pipe41::PtyWriter;
+use pty_pipe41::test_support::TEST_GEOMETRY;
 
 #[test]
 fn the_menu_receives_a_key_sent_with_the_startup_da1_reply() {
@@ -42,7 +46,12 @@ fn the_menu_accepts_input_after_a_resize_during_reprobe() {
     wait_for_output(&mut reader, b"\x1b[c");
     writer.write(b"\x1b[?63;4;7cr").unwrap();
     wait_for_output(&mut reader, b"\x1b[c");
-    pty.resize(100, 30, 8, 16).unwrap();
+    pty.resize_to(PtyGeometry {
+        cols: 100,
+        rows: 30,
+        ..TEST_GEOMETRY
+    })
+    .unwrap();
     writer.write(b"\x1b[?63;4;7c").unwrap();
     wait_for_output(&mut reader, b"Reprobed terminal capabilities.");
 
@@ -332,17 +341,14 @@ fn spawn_selftest(
         .chain(args.iter().copied())
         .map(Into::into)
         .collect();
-    let (pty, writer, reader) = Pty::spawn(
+    let (pty, writer, reader) = Pty::spawn_with_options(
         1u64,
-        80,
-        24,
-        8,
-        16,
-        None,
-        Some(command),
-        Some(&environment),
-        false,
-        None,
+        TEST_GEOMETRY,
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(command)),
+            environment: Some(&environment),
+            ..PtyLaunchOptions::default()
+        },
         Arc::new(OnceLock::from(thread::current())),
         move |_, exit| {
             let result = match exit {

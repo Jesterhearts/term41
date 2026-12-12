@@ -5,6 +5,12 @@ use commands41::EditorInput;
 use commands41::EditorSettings;
 #[cfg(unix)]
 use commands41::selected_text;
+#[cfg(unix)]
+use pty_pipe41::LaunchCommand;
+#[cfg(unix)]
+use pty_pipe41::PtyLaunchOptions;
+#[cfg(unix)]
+use pty_pipe41::test_support::TEST_GEOMETRY;
 use terminal41::test_support::TestTerm;
 use terminal41::view;
 #[cfg(unix)]
@@ -773,21 +779,18 @@ fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
     let home = root.path().join("home");
     std::fs::create_dir(&initial).unwrap();
     std::fs::create_dir(&home).unwrap();
-    let (pty, _writer, mut reader) = pty_pipe41::Pty::spawn(
+    let (pty, _writer, mut reader) = pty_pipe41::Pty::spawn_with_options(
         TabId(1),
-        80,
-        24,
-        8,
-        16,
-        None,
-        Some(vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "pwd -P; exec cat".into(),
-        ]),
-        None,
-        false,
-        Some(initial.clone()),
+        TEST_GEOMETRY,
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "pwd -P; exec cat".into(),
+            ])),
+            cwd: Some(initial.clone()),
+            ..PtyLaunchOptions::default()
+        },
         std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
         |_, _| {},
     )
@@ -820,17 +823,18 @@ fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
     source.argument = None;
     let launch = prepare(source).unwrap();
     assert_eq!(launch.cwd.as_deref(), Some(home.as_path()));
-    let (_child, _writer, mut reader) = pty_pipe41::Pty::spawn(
+    let (_child, _writer, mut reader) = pty_pipe41::Pty::spawn_with_options(
         TabId(2),
-        80,
-        24,
-        8,
-        16,
-        None,
-        Some(vec!["/bin/sh".into(), "-c".into(), "pwd -P".into()]),
-        None,
-        false,
-        launch.cwd,
+        TEST_GEOMETRY,
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "pwd -P".into(),
+            ])),
+            cwd: launch.cwd,
+            ..PtyLaunchOptions::default()
+        },
         std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
         |_, _| {},
     )

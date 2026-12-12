@@ -2,7 +2,16 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use super::PtyGeometry;
 use super::PtyReader;
+
+/// Standard 80 by 24 text area with 8 by 16 pixel cells for PTY tests.
+pub const TEST_GEOMETRY: PtyGeometry = PtyGeometry {
+    cols: 80,
+    rows: 24,
+    cell_width: 8,
+    cell_height: 16,
+};
 
 /// Collect output until the predicate matches, the completed stream is drained,
 /// or the wait times out. The predicate receives the latest chunk and all

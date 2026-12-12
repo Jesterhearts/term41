@@ -16,8 +16,8 @@ terminput           = "0.5.16"
 terminput-crossterm = "0.4.12"
 
 [target."cfg(unix)".dev-dependencies]
-pty-pipe41.workspace = true
-rustix               = { version = "1.1.6", features = ["process", "pty", "termios"] }
+pty-pipe41 = { workspace = true, features = ["test-support"] }
+rustix     = { version = "1.1.6", features = ["process", "pty", "termios"] }
 
 [lints]
 workspace = true

@@ -1,7 +1,15 @@
 #[cfg(unix)]
 use commands41::CommandEditor;
 #[cfg(unix)]
+use pty_pipe41::LaunchCommand;
+#[cfg(unix)]
+use pty_pipe41::PtyGeometry;
+#[cfg(unix)]
+use pty_pipe41::PtyLaunchOptions;
+#[cfg(unix)]
 use pty_pipe41::PtyReader;
+#[cfg(unix)]
+use pty_pipe41::test_support::TEST_GEOMETRY;
 #[cfg(unix)]
 use pty_pipe41::test_support::read_output_until;
 #[cfg(unix)]
@@ -192,17 +200,22 @@ pub(crate) fn test_pty_with_wakeup(
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
     use std::sync::Arc;
 
-    let (pty, writer, reader) = pty_pipe41::Pty::spawn(
+    let viewport = terminal.viewport();
+    let (pty, writer, reader) = pty_pipe41::Pty::spawn_with_options(
         id,
-        terminal.viewport().cols,
-        terminal.viewport().rows,
-        8,
-        16,
-        None,
-        Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
-        None,
-        false,
-        None,
+        PtyGeometry {
+            cols: viewport.cols,
+            rows: viewport.rows,
+            ..TEST_GEOMETRY
+        },
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+            ])),
+            ..PtyLaunchOptions::default()
+        },
         thread.clone(),
         |_, _| {},
     )

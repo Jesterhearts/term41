@@ -30,6 +30,7 @@ vtepp.workspace          = true
 
 [dev-dependencies]
 png.workspace = true
+pty-pipe41    = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

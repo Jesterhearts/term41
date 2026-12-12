@@ -54,8 +54,9 @@ impl Default for TerminalThread {
 
 impl TerminalThread {
     /// Create a fresh `OnceLock` that the terminal thread will populate with
-    /// its `Thread` handle. Pass a clone to `Pty::spawn` so the PTY reader
-    /// can unpark the terminal thread.
+    /// its `Thread` handle. Pass a clone to
+    /// [`pty_pipe41::Pty::spawn_with_options`] so the PTY reader can unpark the
+    /// terminal thread.
     pub fn new() -> Self {
         Self {
             starting: AtomicBool::new(false),
@@ -87,7 +88,7 @@ impl TerminalThread {
     }
 
     /// Spawn the terminal thread. `thread_handle` must be the same `OnceLock`
-    /// that was passed to `Pty::spawn` for this tab.
+    /// used to launch the PTY for this tab.
     pub fn spawn(
         &self,
         name: String,
@@ -208,6 +209,7 @@ impl TerminalThread {
                         deliver_effects,
                         &output_prefix,
                         &mut output_drained,
+                        Instant::now,
                     );
                 }));
                 if result.is_err() {

@@ -48,7 +48,7 @@ fn finish_output_prefix(
     }
 }
 
-pub(crate) const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
+const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
 
 pub(crate) fn run_terminal_thread(
     terminal: Arc<Mutex<Terminal>>,
@@ -60,6 +60,7 @@ pub(crate) fn run_terminal_thread(
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
     output_prefix: &Mutex<Option<OutputPrefixRequest>>,
     output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
+    batch_now: impl Fn() -> Instant,
 ) {
     let consumer_started = std::time::Instant::now();
     let mut last_output = consumer_started;
@@ -88,7 +89,8 @@ pub(crate) fn run_terminal_thread(
         let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
         let mut budget = BatchBudget {
-            start: std::time::Instant::now(),
+            deadline: batch_now() + TERMINAL_BATCH_TIME_BUDGET,
+            now: &batch_now,
             remaining_repeats: 4096,
         };
         while !stop.load(Ordering::Acquire) {
@@ -141,7 +143,7 @@ pub(crate) fn run_terminal_thread(
             };
             offset += consumed;
             batch_effects.extend(effects);
-            if budget.remaining_repeats == 0 || terminal_batch_budget_exhausted(budget.start) {
+            if budget.exhausted() {
                 hit_budget = true;
                 break;
             }
@@ -219,25 +221,51 @@ pub(crate) fn run_terminal_thread(
     }
 }
 
-pub(crate) fn terminal_batch_budget_exhausted(batch_start: Instant) -> bool {
-    terminal_batch_time_limit_reached(batch_start.elapsed())
-}
-
-fn terminal_batch_time_limit_reached(elapsed: Duration) -> bool {
-    elapsed >= TERMINAL_BATCH_TIME_BUDGET
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
     use parking_lot::Mutex;
+    #[cfg(unix)]
+    use pty_pipe41::PtyGeometry;
+    #[cfg(unix)]
+    use pty_pipe41::test_support::TEST_GEOMETRY;
 
     use crate::TerminalProcessor;
     use crate::processing::BatchBudget;
     use crate::processing::TerminalAccess;
     use crate::test_support::TestTerm;
+
+    #[cfg(unix)]
+    fn spawn_shell(
+        geometry: PtyGeometry,
+        script: &str,
+        data_thread: std::sync::Arc<std::sync::OnceLock<std::thread::Thread>>,
+    ) -> (
+        pty_pipe41::Pty,
+        pty_pipe41::PtyWriter,
+        pty_pipe41::PtyReader,
+    ) {
+        use pty_pipe41::LaunchCommand;
+        use pty_pipe41::PtyLaunchOptions;
+
+        pty_pipe41::Pty::spawn_with_options(
+            1_u64,
+            geometry,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    script.into(),
+                ])),
+                ..PtyLaunchOptions::default()
+            },
+            data_thread,
+            |_, _| {},
+        )
+        .unwrap()
+    }
 
     #[test]
     fn repeat_slices_keep_later_input_in_order() {
@@ -249,9 +277,11 @@ mod tests {
         let mut processor = TerminalProcessor::new();
         let mut offset = 0;
         let mut batches = 0;
+        let start = Instant::now();
         while offset < data.len() || processor.has_pending_work() {
             let mut budget = BatchBudget {
-                start: Instant::now(),
+                deadline: start + Duration::from_secs(1),
+                now: &|| start,
                 remaining_repeats: 1024,
             };
             let (consumed, _) = processor.process(
@@ -284,13 +314,74 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn terminal_batch_budget_trips_on_time_limit() {
-        let limit = super::TERMINAL_BATCH_TIME_BUDGET;
-        assert!(!super::terminal_batch_time_limit_reached(
-            limit - Duration::from_nanos(1)
-        ));
-        assert!(super::terminal_batch_time_limit_reached(limit));
+    fn terminal_batch_yields_at_the_deadline_and_resumes_pending_output() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::thread;
+
+        let (_pty, _writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "printf 'x\\033[2bZ'",
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() < b"x\x1b[2bZ".len() {
+            assert!(
+                Instant::now() < timeout,
+                "PTY did not buffer the test input"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+
+        let start = Instant::now();
+        let deadline = start + super::TERMINAL_BATCH_TIME_BUDGET;
+        // Let the parser queue the repeat just before the deadline, then make
+        // the pending repeat and the trailing Z wait for the next batch.
+        let clock_reads = Cell::new(0);
+        let batch_now = || {
+            let read = clock_reads.get();
+            clock_reads.set(read + 1);
+            assert!(read < 32, "worker did not advance to the next batch");
+            match read {
+                0 => start,
+                1 => deadline - Duration::from_nanos(1),
+                _ => deadline,
+            }
+        };
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let output = Mutex::new(output);
+        let stop = Arc::new(AtomicBool::new(false));
+        let first_snapshot = AtomicBool::new(true);
+        super::run_terminal_thread(
+            Arc::new(Mutex::new(terminal)),
+            reader,
+            stop.clone(),
+            publisher,
+            &|| {
+                let mut output = output.lock();
+                let cells = &output.read().rows[0].cells;
+                let expected = if first_snapshot.swap(false, Ordering::Relaxed) {
+                    ["x", " ", " ", " "]
+                } else {
+                    stop.store(true, Ordering::Release);
+                    ["x", "x", "x", "Z"]
+                };
+                assert_eq!(cells[..4], expected);
+            },
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+            &Mutex::new(None),
+            &mut None,
+            batch_now,
+        );
+        assert!(stop.load(Ordering::Acquire));
     }
 
     #[cfg(unix)]
@@ -301,25 +392,11 @@ mod tests {
         use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
-        let (pty, mut writer, reader) = pty_pipe41::Pty::spawn(
-            1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(
-                ["/bin/sh", "-c", "printf output; exec cat"]
-                    .map(Into::into)
-                    .into(),
-            ),
-            None,
-            false,
-            None,
+        let (pty, mut writer, reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "printf output; exec cat",
             worker.thread_handle.clone(),
-            |_, _| {},
-        )
-        .unwrap();
+        );
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, end) = mpsc::channel();
@@ -361,25 +438,11 @@ mod tests {
         use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
-        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
-            1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(
-                ["/bin/sh", "-c", "printf '\\033[?2026hA'; exec cat"]
-                    .map(Into::into)
-                    .into(),
-            ),
-            None,
-            false,
-            None,
+        let (_pty, _writer, reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "printf '\\033[?2026hA'; exec cat",
             worker.thread_handle.clone(),
-            |_, _| {},
-        )
-        .unwrap();
+        );
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
         let output = Mutex::new(output);
@@ -423,29 +486,11 @@ mod tests {
         use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
-        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
-            1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(
-                [
-                    "/bin/sh",
-                    "-c",
-                    "trap '' HUP; /bin/sleep 8 & printf 'before exit'",
-                ]
-                .map(Into::into)
-                .into(),
-            ),
-            None,
-            false,
-            None,
+        let (_pty, _writer, reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "trap '' HUP; /bin/sleep 8 & printf 'before exit'",
             worker.thread_handle.clone(),
-            |_, _| {},
-        )
-        .unwrap();
+        );
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, drained) = mpsc::channel();
@@ -476,29 +521,11 @@ mod tests {
         use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
-        let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
-            1_u64,
-            80,
-            24,
-            8,
-            16,
-            None,
-            Some(
-                [
-                    "/bin/sh",
-                    "-c",
-                    "trap '' HUP; /usr/bin/head -c 524288 /dev/zero &",
-                ]
-                .map(Into::into)
-                .into(),
-            ),
-            None,
-            false,
-            None,
+        let (_pty, _writer, reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "trap '' HUP; /usr/bin/head -c 524288 /dev/zero &",
             worker.thread_handle.clone(),
-            |_, _| {},
-        )
-        .unwrap();
+        );
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, drained) = mpsc::channel();
@@ -538,21 +565,15 @@ mod tests {
 
         let first_cell = |script: &str| {
             let worker = crate::TerminalThread::new();
-            let (_pty, _writer, reader) = pty_pipe41::Pty::spawn(
-                1_u64,
-                10,
-                4,
-                8,
-                16,
-                None,
-                Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
-                None,
-                false,
-                None,
+            let (_pty, _writer, reader) = spawn_shell(
+                PtyGeometry {
+                    cols: 10,
+                    rows: 4,
+                    ..TEST_GEOMETRY
+                },
+                script,
                 worker.thread_handle.clone(),
-                |_, _| {},
-            )
-            .unwrap();
+            );
             let mut terminal = TestTerm::new(10, 4, 10, 16, 8).inner;
             let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
             let (done, drained) = mpsc::channel();
