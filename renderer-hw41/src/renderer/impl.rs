@@ -67,7 +67,9 @@ use winit::window::Window;
 use crate::renderer::background;
 use crate::renderer::background::Background;
 use crate::renderer::glyph_atlas::GlyphAtlas;
+use crate::renderer::glyph_atlas::GlyphAtlasResources;
 use crate::renderer::image_atlas::ImageAtlas;
+use crate::renderer::image_atlas::ImageAtlasResources;
 
 mod chrome;
 mod cursor;
@@ -242,8 +244,8 @@ pub struct PreparedRenderer {
     screen_size_layout: wgpu::BindGroupLayout,
     bg_image_layout: wgpu::BindGroupLayout,
     background_load: Option<background::BackgroundLoad>,
-    glyph_atlas: GlyphAtlas,
-    image_atlas: ImageAtlas,
+    glyph_atlas: GlyphAtlasResources,
+    image_atlas: ImageAtlasResources,
 }
 
 pub struct SurfaceFactory(wgpu::Instance);
@@ -430,8 +432,8 @@ impl Renderer {
             }],
         });
         let bg_image_layout = background::bind_group_layout(&device);
-        let glyph_atlas = GlyphAtlas::new(&device);
-        let image_atlas = ImageAtlas::new(&device);
+        let glyph_atlas = GlyphAtlasResources::new(&device);
+        let image_atlas = ImageAtlasResources::new(&device);
         let background_load = background_image.and_then(|path| {
             background::start_load(path, background_opacity.clamp(0.0, 1.0), false)
         });
@@ -636,6 +638,8 @@ impl Renderer {
         };
         surface.configure(&device, &surface_config);
 
+        let glyph_atlas = GlyphAtlas::from_resources(glyph_atlas);
+        let image_atlas = ImageAtlas::from_resources(image_atlas);
         let pipeline_cache = cfg_select! {
             feature = "vulkan" => pollster::block_on(load_pipeline_cache(
                 &device,

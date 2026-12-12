@@ -29,6 +29,10 @@ pub(crate) use events::create_window;
 use history_actions::*;
 pub(crate) use history_deletion::*;
 use input::*;
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+pub(crate) use interaction::confirm_dialog;
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+pub(crate) use interaction::consent_geometry;
 pub(crate) use interaction::send;
 use interaction::*;
 pub(crate) use mouse::finish_tab_drag;

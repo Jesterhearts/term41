@@ -76,7 +76,11 @@ pub(crate) enum WindowMessage {
         reply: mpsc::SyncSender<Option<renderer_hw41::PreparedSurface>>,
     },
     #[cfg(feature = "hardware-accelerated")]
-    ReleaseStartupSurface,
+    TakeStartupTabs,
+    #[cfg(feature = "hardware-accelerated")]
+    ReleaseStartupSurface {
+        reply: mpsc::SyncSender<()>,
+    },
     OpenInputTab {
         focus_request: u64,
         tab_id: TabId,

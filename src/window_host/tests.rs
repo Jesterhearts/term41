@@ -1911,6 +1911,11 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
     route.view.lock().startup_redraw = Some(host.render.event_proxy.clone());
     host.input.endpoints.insert(tab_id, endpoint);
 
+    let (release, tabs) = std::sync::mpsc::sync_channel(1);
+    host.startup.release_tx = Some(release);
+    host.handle_message(WindowMessage::TakeStartupTabs).unwrap();
+    assert!(tabs.try_recv().unwrap().is_empty());
+
     for _ in 0..3 {
         notify_snapshot_ready(&route.view.lock());
     }

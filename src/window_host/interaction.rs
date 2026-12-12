@@ -104,7 +104,7 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
     }
 }
 
-pub(super) fn consent_geometry(
+pub(crate) fn consent_geometry(
     state: &super::InputState,
     (width, height): (u32, u32),
 ) -> renderer41::card::ConsentGeometry {

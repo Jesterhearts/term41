@@ -123,7 +123,6 @@ pub(crate) enum RenderEvent {
     #[cfg(any(target_os = "macos", test))]
     QuitWindow,
     CloseWindowConfirmed(Vec<TabId>),
-    #[cfg(any(target_os = "macos", test))]
     CloseWindowConfirmationCanceled,
     CloseWindowAfterRecordings(Vec<TabId>),
     CloseTabAfterRecordings(TabId),
@@ -204,10 +203,51 @@ pub struct RenderHost {
 
     should_exit: bool,
     waiting_for_recordings: bool,
+    #[cfg(feature = "hardware-accelerated")]
+    waiting_for_close_confirmation: bool,
     #[cfg(any(target_os = "macos", test))]
     quit_window: bool,
     #[cfg(feature = "hardware-accelerated")]
     launch_presented: bool,
+}
+
+#[cfg(feature = "hardware-accelerated")]
+static GPU_PREPARATION_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "hardware-accelerated")]
+struct GpuPreparationWorker(Thread);
+
+#[cfg(feature = "hardware-accelerated")]
+impl Drop for GpuPreparationWorker {
+    fn drop(&mut self) {
+        GPU_PREPARATION_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        self.0.unpark();
+    }
+}
+
+#[cfg(feature = "hardware-accelerated")]
+fn start_gpu_preparation<T: Send + 'static>(
+    prepare: impl FnOnce() -> Option<T> + Send + 'static
+) -> std::io::Result<mpsc::Receiver<Option<T>>> {
+    const MAX_GPU_PREPARATION_WORKERS: usize = 8;
+    let count = GPU_PREPARATION_WORKERS.fetch_add(1, Ordering::AcqRel);
+    if count >= MAX_GPU_PREPARATION_WORKERS {
+        GPU_PREPARATION_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        return Err(std::io::Error::other(
+            "too many GPU preparations are still running",
+        ));
+    }
+    let worker = GpuPreparationWorker(std::thread::current());
+    let (finished, result) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("gpu-prepare".into())
+        .spawn(move || {
+            let _worker = worker;
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare)).unwrap_or(None);
+            let _ = finished.send(result);
+        })?;
+    Ok(result)
 }
 
 static TAB_LAUNCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -299,6 +339,8 @@ impl RenderHost {
             input_state,
             should_exit: false,
             waiting_for_recordings: false,
+            #[cfg(feature = "hardware-accelerated")]
+            waiting_for_close_confirmation: false,
             #[cfg(any(target_os = "macos", test))]
             quit_window: false,
             #[cfg(feature = "hardware-accelerated")]
@@ -357,11 +399,77 @@ impl RenderHost {
         start_time: Instant,
         app_started: Instant,
     ) -> Result<(), &'static str> {
+        let power_preference = self.config.power_preference;
+        let prepared = self.prepare_gpu(&startup_release_rx, move || {
+            tracing::debug_span!("prepare_renderer")
+                .in_scope(|| Renderer::prepare(display, power_preference, None, 1.0))
+        });
+        if self.should_exit {
+            return Ok(());
+        }
+        let Some(prepared) = prepared else {
+            error!("gpu: initialization failed; continuing with software rendering");
+            self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
+            self.run_software_frames();
+            return Ok(());
+        };
+
+        prepared.subscribe_device_loss(&self.render_thread_handle);
+        #[cfg(target_os = "macos")]
+        let surface = {
+            let (reply, result) = mpsc::sync_channel(1);
+            self.proxy.send_event(WindowMessage::PrepareStartupSurface {
+                factory: prepared.surface_factory(),
+                reply,
+            });
+            match result.recv() {
+                Ok(Some(surface)) => surface,
+                Ok(None) => {
+                    self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
+                    self.run_software_frames();
+                    return Ok(());
+                }
+                Err(_) => return Ok(()),
+            }
+        };
+        let (reply, released) = mpsc::sync_channel(1);
+        self.proxy
+            .send_event(WindowMessage::ReleaseStartupSurface { reply });
+        if released.recv().is_err() {
+            return Ok(());
+        }
+        if let Some(pasted) = find_pasted_background()
+            && self.config.background_image.is_some()
+        {
+            info!(
+                "background: pasted image at {} overrides config background_image; clear it via \
+                 Ctrl+Shift+Backspace to revert",
+                pasted.display()
+            );
+        }
+        let renderer = tracing::debug_span!("create_renderer").in_scope(|| {
+            #[cfg(not(target_os = "macos"))]
+            let surface = prepared.surface_factory().create(window.clone())?;
+            Renderer::from_prepared(
+                prepared,
+                surface,
+                window.inner_size(),
+                self.config.opacity,
+                self.config.gutter,
+                self.config.vsync,
+                app_started,
+            )
+        });
+        let Some(renderer) = renderer else {
+            self.restore_software_renderer();
+            return Ok(());
+        };
+        self.renderer = Some(renderer);
+        self.update_background(effective_bg_path(&self.config), false);
+
         let mut frames = 0u64;
         let mut first_frame = true;
         let mut last_frame_time = Instant::now();
-
-        // Phase 2: frame loop.
         loop {
             if !first_frame {
                 match self.next_render_wait(last_frame_time.elapsed()) {
@@ -374,80 +482,6 @@ impl RenderHost {
 
             self.sync_loaded_font_metrics();
 
-            if self.renderer.is_none() {
-                let prepared = tracing::debug_span!("prepare_renderer").in_scope(|| {
-                    Renderer::prepare(
-                        display.clone(),
-                        self.config.power_preference,
-                        effective_bg_path(&self.config),
-                        self.config.background_opacity,
-                    )
-                });
-                let Some(prepared_renderer) = prepared else {
-                    // Nothing has been handed over yet, so the window thread
-                    // still owns a working software presenter. Leave it in
-                    // place instead of taking the session down with us.
-                    error!("gpu: initialization failed; continuing with software rendering");
-                    self.run_software_loop(&startup_release_rx);
-                    return Ok(());
-                };
-
-                prepared_renderer.subscribe_device_loss(&self.render_thread_handle);
-                #[cfg(target_os = "macos")]
-                let surface = {
-                    let (reply, result) = mpsc::sync_channel(1);
-                    self.proxy.send_event(WindowMessage::PrepareStartupSurface {
-                        factory: prepared_renderer.surface_factory(),
-                        reply,
-                    });
-                    match result.recv() {
-                        Ok(Some(surface)) => surface,
-                        Ok(None) => {
-                            self.run_software_loop(&startup_release_rx);
-                            return Ok(());
-                        }
-                        Err(_) => return Ok(()),
-                    }
-                };
-                self.proxy.send_event(WindowMessage::ReleaseStartupSurface);
-                let Ok(startup_tabs) = startup_release_rx.recv() else {
-                    return Ok(());
-                };
-                // Surface the precedence rule once at startup so the user
-                // isn't confused why their config edit appears to do
-                // nothing - the pasted bg overrides until cleared.
-                if let Some(pasted) = find_pasted_background()
-                    && self.config.background_image.is_some()
-                {
-                    info!(
-                        "background: pasted image at {} overrides config background_image; clear \
-                         it via Ctrl+Shift+Backspace to revert",
-                        pasted.display()
-                    );
-                }
-                let renderer = tracing::debug_span!("create_renderer").in_scope(|| {
-                    #[cfg(not(target_os = "macos"))]
-                    let surface = prepared_renderer.surface_factory().create(window.clone())?;
-                    Renderer::from_prepared(
-                        prepared_renderer,
-                        surface,
-                        window.inner_size(),
-                        self.config.opacity,
-                        self.config.gutter,
-                        self.config.vsync,
-                        app_started,
-                    )
-                });
-                let Some(renderer) = renderer else {
-                    self.accept_startup_tabs(startup_tabs);
-                    self.restore_software_renderer();
-                    return Ok(());
-                };
-                self.renderer = Some(renderer);
-                self.accept_startup_tabs(startup_tabs);
-            }
-
-            // Tab actions queued during startup need the initial tab in place.
             self.drain_render_events();
             self.drain_transfers();
             self.drain_child_exit_notifications();
@@ -479,6 +513,7 @@ impl RenderHost {
     }
 
     /// Manage sessions and scripts while the window thread presents frames.
+    #[cfg(not(feature = "hardware-accelerated"))]
     fn run_software_loop(
         &mut self,
         startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
@@ -507,42 +542,75 @@ impl RenderHost {
         self.sync_software_layout();
         self.update_background(effective_bg_path(&self.config), false);
 
-        loop {
-            self.drain_render_events();
-            self.drain_transfers();
-            self.drain_child_exit_notifications();
-            self.reload_config_if_requested();
-            self.sync_loaded_font_metrics();
+        while self.software_tick() {
+            std::thread::park();
+        }
+    }
 
-            if self.should_exit {
-                break;
-            }
-
-            if let Some(active_idx) = self
-                .tabs
-                .iter()
-                .position(|tab| tab.id == self.active_tab_id)
-            {
-                let script = self.sync_scripts(active_idx);
-                self.sync_window_title(&script);
-                self.update_script_status(&script);
-                let display = SoftwareScriptOutput {
-                    tab_id: self.active_tab_id,
-                    title: script.title,
-                    status: script.status_text,
-                    generation: self.script_status_generation,
-                };
-                if self.last_software_script.as_ref() != Some(&display) {
-                    self.proxy
-                        .send_event(WindowMessage::SoftwareScriptOutput(display.clone()));
-                    self.last_software_script = Some(display);
+    #[cfg(feature = "hardware-accelerated")]
+    fn prepare_gpu<T: Send + 'static>(
+        &mut self,
+        startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
+        prepare: impl FnOnce() -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        let preparation = start_gpu_preparation(prepare);
+        self.proxy.send_event(WindowMessage::TakeStartupTabs);
+        let Ok(tabs) = startup_release_rx.recv() else {
+            self.should_exit = true;
+            return None;
+        };
+        self.accept_startup_tabs(tabs);
+        self.sync_software_layout();
+        let preparation = preparation
+            .inspect_err(|error| warn!("gpu: cannot start initialization: {error}"))
+            .ok()?;
+        while self.software_tick() {
+            if !self.waiting_for_recordings && !self.waiting_for_close_confirmation {
+                match preparation.try_recv() {
+                    Ok(result) => return result,
+                    Err(mpsc::TryRecvError::Disconnected) => return None,
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
-            }
-            if let Some(window) = &self.window {
-                window.request_redraw();
             }
             std::thread::park();
         }
+        None
+    }
+
+    fn software_tick(&mut self) -> bool {
+        self.drain_render_events();
+        self.drain_transfers();
+        self.drain_child_exit_notifications();
+        if self.should_exit {
+            return false;
+        }
+
+        self.reload_config_if_requested();
+        self.sync_loaded_font_metrics();
+        if let Some(active_idx) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == self.active_tab_id)
+        {
+            let script = self.sync_scripts(active_idx);
+            self.sync_window_title(&script);
+            self.update_script_status(&script);
+            let display = SoftwareScriptOutput {
+                tab_id: self.active_tab_id,
+                title: script.title,
+                status: script.status_text,
+                generation: self.script_status_generation,
+            };
+            if self.last_software_script.as_ref() != Some(&display) {
+                self.proxy
+                    .send_event(WindowMessage::SoftwareScriptOutput(display.clone()));
+                self.last_software_script = Some(display);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        true
     }
 
     pub(crate) fn drain_render_events(&mut self) {
@@ -847,8 +915,14 @@ impl RenderHost {
                 self.continue_quit_window();
             }
             RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs)),
-            #[cfg(any(target_os = "macos", test))]
-            RenderEvent::CloseWindowConfirmationCanceled => self.cancel_quit_window(),
+            RenderEvent::CloseWindowConfirmationCanceled => {
+                #[cfg(feature = "hardware-accelerated")]
+                {
+                    self.waiting_for_close_confirmation = false;
+                }
+                #[cfg(any(target_os = "macos", test))]
+                self.cancel_quit_window();
+            }
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
                 self.waiting_for_recordings = false;
                 let has_later_tabs = self.tabs.iter().any(|tab| !tabs.contains(&tab.id));
@@ -1977,6 +2051,10 @@ impl RenderHost {
         confirmed: Option<&[TabId]>,
     ) {
         if self.waiting_for_recordings {
+            #[cfg(feature = "hardware-accelerated")]
+            if confirmed.is_some() {
+                self.waiting_for_close_confirmation = false;
+            }
             return;
         }
         let live_tabs: Vec<_> = self
@@ -1985,7 +2063,12 @@ impl RenderHost {
             .filter(|tab| !tab.route.exited.load(Ordering::Acquire))
             .map(|tab| tab.id)
             .collect();
-        if window_close_needs_confirmation(&live_tabs, confirmed) {
+        let needs_confirmation = window_close_needs_confirmation(&live_tabs, confirmed);
+        #[cfg(feature = "hardware-accelerated")]
+        {
+            self.waiting_for_close_confirmation = needs_confirmation;
+        }
+        if needs_confirmation {
             self.proxy
                 .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
             return;
@@ -2054,6 +2137,197 @@ fn terminal_blink_wait(
         return None;
     }
     cursor.into_iter().chain(text).min()
+}
+
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+#[test]
+fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
+    use std::io::Write;
+
+    use winit::event::WindowEvent;
+    use winit::keyboard::Key;
+    use winit::keyboard::NamedKey;
+
+    use crate::app::AppEvent;
+    use crate::output_recording::PreparedRecording;
+    use crate::output_recording::RecordingEnd;
+    use crate::window_host::Confirmation;
+    use crate::window_host::RecordingPopupState;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_running_pty;
+
+    struct GatedWriter(std::fs::File, mpsc::Receiver<()>);
+
+    impl Write for GatedWriter {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.1.recv().map_err(std::io::Error::other)?;
+            self.0.flush()
+        }
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (mut window, messages) = headless_host();
+    let (events, event_rx) = mpsc::channel();
+    let (transfers, transfer_rx) = mpsc::channel();
+    let (release_tabs, startup_tabs) = mpsc::sync_channel(1);
+    let (gpu_started, gpu_running) = mpsc::channel();
+    let (release_gpu, blocked_gpu) = mpsc::channel();
+    let (finish_recording, recording_gate) = mpsc::channel();
+    let (recording_finished, result) = mpsc::channel();
+    let (renderer_stopped, stopped) = mpsc::channel();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("startup.rec");
+    let mut recording = Some((recording_gate, recording_finished));
+    let [first, second] = [TabId(1), TabId(2)];
+    window.render.event_tx = events;
+    window.render.transfer_tx = transfers;
+    window.startup.release_tx = Some(release_tabs);
+    window.startup.launch_presented = true;
+    window.startup.software_only = false;
+    window.input.active_tab = Some(first);
+    for id in [first, second] {
+        let (endpoint, pty, terminal_thread) = test_running_pty(
+            id,
+            terminal41::test_support::TestTerm::new_80x24().inner,
+            "exec cat",
+        );
+        if let Some((recording_gate, recording_finished)) = recording.take() {
+            endpoint
+                .recorder
+                .start(
+                    PreparedRecording::with_test_writer(
+                        path.clone(),
+                        GatedWriter(std::fs::File::create(&path).unwrap(), recording_gate),
+                    )
+                    .unwrap(),
+                    move |result| recording_finished.send(result).unwrap(),
+                )
+                .unwrap();
+            endpoint.recorder.write_chunk(b"recorded before closing");
+        }
+        window.startup.tabs.push(Tab {
+            id,
+            terminal: endpoint.terminal.clone(),
+            snapshot_output: endpoint.snapshot_output.clone(),
+            route: endpoint.route.clone(),
+            pty,
+            window_sync_epoch: 0,
+            terminal_thread,
+        });
+        window.input.endpoints.insert(id, endpoint);
+    }
+    window.metrics.window_size = (1200, 720);
+    let thread_handle = window.render.thread_handle.clone();
+    let proxy = window.render.event_proxy.clone();
+    let input = window.render.input_state.clone();
+    let renderer = std::thread::spawn(move || {
+        thread_handle.set(std::thread::current()).unwrap();
+        let mut renderer = RenderHost::new(
+            event_rx,
+            transfer_rx,
+            Default::default(),
+            proxy,
+            FontSystem::new(None, 16.0, 1),
+            Config::default(),
+            input,
+            thread_handle,
+            first,
+            None,
+        );
+        assert_eq!(
+            renderer.prepare_gpu(&startup_tabs, move || {
+                gpu_started.send(()).unwrap();
+                blocked_gpu.recv().ok()
+            }),
+            None
+        );
+        assert!(renderer.should_exit);
+        drop(renderer);
+        renderer_stopped.send(()).unwrap();
+    });
+    gpu_running.recv_timeout(timeout).unwrap();
+    let handle_until = |window: &mut crate::window_host::WindowHost,
+                        done: &dyn Fn(&WindowMessage) -> bool| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let message = messages
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let AppEvent::Window(_, message) = message {
+                let finished = done(&message);
+                window.handle_message(message).unwrap();
+                if finished {
+                    break;
+                }
+            }
+        }
+    };
+    window.handle_window_event(WindowEvent::CloseRequested, false);
+    handle_until(
+        &mut window,
+        &|message| matches!(message, WindowMessage::ShowCloseWindowConfirmation(tabs) if tabs == &[first, second]),
+    );
+    crate::window_host::confirm_dialog(&mut window);
+    assert!(matches!(
+        window.modals.confirmation,
+        Some(Confirmation::CloseWindow(_))
+    ));
+    {
+        let state = window.render.input_state.lock();
+        let geometry = crate::window_host::consent_geometry(&state, window.metrics.window_size);
+        state
+            .history_confirmation
+            .as_ref()
+            .unwrap()
+            .acknowledge_if_readable(geometry, Instant::now());
+    }
+    crate::window_host::confirm_dialog(&mut window);
+    handle_until(
+        &mut window,
+        &|message| matches!(message, WindowMessage::FinalizeRecordingsBeforeClose { tabs } if tabs == &[first, second]),
+    );
+    let enter = Key::Named(NamedKey::Enter);
+    assert!(crate::window_host::input::handle_recording_popup_key(
+        &mut window,
+        &enter
+    ));
+    assert!(matches!(
+        window.modals.recording_popup,
+        Some(RecordingPopupState::PendingClose { .. })
+    ));
+    {
+        let state = window.render.input_state.lock();
+        let geometry = crate::window_host::consent_geometry(&state, window.metrics.window_size);
+        state
+            .recording_popup
+            .as_ref()
+            .unwrap()
+            .acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
+    }
+    assert!(crate::window_host::input::handle_recording_popup_key(
+        &mut window,
+        &enter
+    ));
+    assert!(matches!(
+        window.modals.recording_popup,
+        Some(RecordingPopupState::FinishingWindow { .. })
+    ));
+    assert!(matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    finish_recording.send(()).unwrap();
+    let result = result.recv_timeout(timeout).unwrap();
+    assert!(matches!(result.end, RecordingEnd::Complete));
+    crate::window_host::settle_close_recording(&mut window, &result);
+    stopped.recv_timeout(timeout).unwrap();
+    renderer.join().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"recorded before closing");
+    release_gpu.send(()).unwrap();
 }
 
 #[cfg(all(test, feature = "hardware-accelerated"))]

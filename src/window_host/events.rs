@@ -270,7 +270,13 @@ impl WindowHost {
                 let _ = reply.send(surface);
             }
             #[cfg(feature = "hardware-accelerated")]
-            WindowMessage::ReleaseStartupSurface => {
+            WindowMessage::TakeStartupTabs => {
+                if let Some(tx) = self.startup.release_tx.take() {
+                    let _ = tx.send(std::mem::take(&mut self.startup.tabs));
+                }
+            }
+            #[cfg(feature = "hardware-accelerated")]
+            WindowMessage::ReleaseStartupSurface { reply } => {
                 info!(
                     "Releasing startup surface: {} ms",
                     self.startup.start_time.elapsed().as_millis()
@@ -280,9 +286,7 @@ impl WindowHost {
                 for endpoint in self.input.endpoints.values() {
                     endpoint.route.view.lock().startup_redraw = None;
                 }
-                if let Some(tx) = self.startup.release_tx.take() {
-                    let _ = tx.send(std::mem::take(&mut self.startup.tabs));
-                }
+                let _ = reply.send(());
             }
             WindowMessage::UseSoftwareRenderer => {
                 self.startup.software_only = true;

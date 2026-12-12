@@ -136,8 +136,13 @@ pub struct ImageAtlas {
     overflow_tiles: Vec<OverflowTile>,
 }
 
-impl ImageAtlas {
-    pub fn new(device: &wgpu::Device) -> Self {
+pub(super) struct ImageAtlasResources {
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+impl ImageAtlasResources {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -169,6 +174,20 @@ impl ImageAtlas {
         Self {
             bind_group_layout,
             sampler,
+        }
+    }
+}
+
+impl ImageAtlas {
+    #[cfg(test)]
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self::from_resources(ImageAtlasResources::new(device))
+    }
+
+    pub(super) fn from_resources(resources: ImageAtlasResources) -> Self {
+        Self {
+            bind_group_layout: resources.bind_group_layout,
+            sampler: resources.sampler,
             pages: Vec::new(),
             page_limit: MAX_ATLAS_PAGES,
             cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),

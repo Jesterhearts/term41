@@ -103,8 +103,14 @@ pub struct GlyphAtlas {
     generation: u64,
 }
 
-impl GlyphAtlas {
-    pub fn new(device: &wgpu::Device) -> Self {
+pub(super) struct GlyphAtlasResources {
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    device_texture_limit: u32,
+}
+
+impl GlyphAtlasResources {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
@@ -146,13 +152,28 @@ impl GlyphAtlas {
         Self {
             bind_group_layout,
             sampler,
+            device_texture_limit: device.limits().max_texture_dimension_2d,
+        }
+    }
+}
+
+impl GlyphAtlas {
+    #[cfg(test)]
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self::from_resources(GlyphAtlasResources::new(device))
+    }
+
+    pub(super) fn from_resources(resources: GlyphAtlasResources) -> Self {
+        Self {
+            bind_group_layout: resources.bind_group_layout,
+            sampler: resources.sampler,
             pages: Vec::new(),
             cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
             frame_pins: HashSet::new(),
             eviction_candidates: None,
             font_generation: 0,
             drcs_glyphs: None,
-            device_texture_limit: device.limits().max_texture_dimension_2d,
+            device_texture_limit: resources.device_texture_limit,
             page_limit: MAX_ATLAS_PAGES,
             overflow_reported: false,
             generation: 0,
