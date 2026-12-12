@@ -683,7 +683,7 @@ fn handle_tab_bar_mouse_input(
     {
         close_gutter_popup(&host.render, &mut host.input);
         update_tab_context_menu(&host.render, None);
-        super::input::open_tab_in_current_directory(host);
+        super::actions::open_tab_in_current_directory(host);
         notify_interaction_changed(
             &host.input,
             &mut host.render,
@@ -2535,7 +2535,7 @@ mod tests {
                 host.input.endpoints[&tab]
                     .pending_local_paste
                     .as_ref()
-                    .map(|paste| paste.destination),
+                    .map(|paste| paste.destination()),
                 Some(LocalPasteDestination::Search)
             ));
             host.input

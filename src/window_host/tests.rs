@@ -22,6 +22,10 @@ use winit::event::ElementState;
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::KeyCode;
+#[cfg(unix)]
+use winit::keyboard::KeyLocation;
+#[cfg(unix)]
+use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 
@@ -808,6 +812,47 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         }
         keeper_recorder.stop();
     }
+}
+
+#[cfg(unix)]
+pub(super) fn paste_test_key(
+    host: &mut WindowHost,
+    key: Key,
+    code: KeyCode,
+    repeat: bool,
+) {
+    let location = if code == KeyCode::NumpadEnter {
+        KeyLocation::Numpad
+    } else {
+        KeyLocation::Standard
+    };
+    super::input::handle_key_press(
+        host,
+        key.clone(),
+        location,
+        PhysicalKey::Code(code),
+        repeat,
+        key,
+        None,
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn press_ctrl_c(host: &mut WindowHost) {
+    let key = Key::Character("c".into());
+    let physical = PhysicalKey::Code(KeyCode::KeyC);
+    host.keyboard.modifiers = ModifiersState::CONTROL;
+    super::input::handle_key_press(
+        host,
+        key.clone(),
+        KeyLocation::Standard,
+        physical,
+        false,
+        key,
+        Some("\x03".into()),
+    );
+    handle_key_release(host, physical);
+    host.keyboard.modifiers = ModifiersState::empty();
 }
 
 #[cfg(unix)]

@@ -648,7 +648,7 @@ impl WindowHost {
     ) -> Option<super::InputEndpoint> {
         super::input::release_tab_keys(self, tab_id);
         super::mouse::release_tab_mouse_buttons(self, tab_id);
-        super::input::cancel_raw_paste_on_detach(self, tab_id);
+        super::paste::cancel_raw_paste_on_detach(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
         self.input.closing_tabs.remove(&tab_id);
         if self.input.window_focused
@@ -856,7 +856,7 @@ impl WindowHost {
             WindowEvent::Focused(f) => {
                 sync_window_visibility(self);
                 if !f {
-                    super::input::note_input_after_paste(self);
+                    super::paste::note_input_after_paste(self);
                     if let Some(modal) = &mut self.modals.permission_modal {
                         modal.pressed = None;
                     }
@@ -958,7 +958,7 @@ impl WindowHost {
 
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
-                    super::input::note_input_after_paste(self);
+                    super::paste::note_input_after_paste(self);
                 }
                 handle_mouse_input(
                     self,
@@ -1207,7 +1207,7 @@ fn set_input_tab(
         host.input.endpoints.contains_key(id) && !host.input.closing_tabs.contains(id)
     });
     if previous != tab_id {
-        super::input::note_input_after_paste(host);
+        super::paste::note_input_after_paste(host);
         host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
         super::stop_selection_drag(&mut host.mouse);

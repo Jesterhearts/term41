@@ -36,6 +36,9 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
+use super::paste::LocalPasteTarget;
+use super::paste::PasteTerminalState;
+use super::paste::PendingLocalPaste;
 use crate::app::WindowAddress;
 use crate::app::WindowProxy;
 use crate::command_catalog::CommandCatalog;
@@ -179,42 +182,6 @@ pub(crate) enum TabMessage {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalPasteDestination {
-    Terminal,
-    Editor,
-    Search,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LocalPasteTarget {
-    pub(crate) destination: LocalPasteDestination,
-    pub(crate) alternate: bool,
-    pub(crate) bracketed: bool,
-    pub(crate) phase: terminal41::ShellIntegrationPhase,
-    pub(crate) prompt: Option<u64>,
-}
-
-pub(crate) struct PendingLocalPaste {
-    pub(crate) requested_at: Instant,
-    pub(crate) destination: LocalPasteDestination,
-    pub(crate) skip_submit_guard: bool,
-    pub(crate) raw_review: Option<super::permissions::RawPasteReview>,
-    pub(crate) foreground: Option<u32>,
-    pub(crate) editor_actions: Vec<DeferredEditorAction>,
-    pub(crate) search_keys: Vec<(Key, ModifiersState)>,
-}
-
-pub(crate) enum DeferredEditorAction {
-    Key {
-        key: Key,
-        produced_text: Option<SmolStr>,
-        modifiers: ModifiersState,
-        ime: bool,
-    },
-    Paste(String),
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum TabDestination {
     NewWindow(Option<winit::dpi::PhysicalPosition<i32>>),
@@ -339,7 +306,7 @@ pub(crate) enum PermissionRequest {
     OpenLink(String),
     RawPaste {
         requested_at: Instant,
-        target: LocalPasteTarget,
+        target: PasteTerminalState,
         text: String,
     },
 }

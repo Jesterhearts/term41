@@ -129,7 +129,7 @@ pub(crate) fn terminal_paste_pending(target: &InputEndpoint) -> bool {
     target
         .pending_local_paste
         .as_ref()
-        .is_some_and(|paste| paste.destination == super::LocalPasteDestination::Terminal)
+        .is_some_and(|paste| paste.destination() == super::LocalPasteDestination::Terminal)
 }
 
 pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {

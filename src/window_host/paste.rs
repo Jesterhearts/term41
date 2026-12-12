@@ -1,0 +1,2392 @@
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use clip41::ClipboardKind;
+use smol_str::SmolStr;
+use terminal41::HostInput;
+use terminal41::Terminal;
+use terminal41::apply_host_input;
+use terminal41::selection::search_active;
+use terminal41::view::SearchAction;
+use winit::keyboard::Key;
+use winit::keyboard::KeyCode;
+use winit::keyboard::ModifiersState;
+use winit::keyboard::NamedKey;
+use winit::keyboard::PhysicalKey;
+
+use super::InputEndpoint;
+use super::InputRuntime;
+use super::KeyboardRuntime;
+use super::MouseRuntime;
+use super::PermissionDecision;
+use super::PermissionRequest;
+use super::TabId;
+use super::TabMessage;
+use super::WindowHost;
+use super::command_editor_config;
+use super::command_editor_input_context;
+use super::input::handle_command_editor_input;
+use super::input::handle_search_key;
+use super::keyboard::discard_unforwarded_input;
+use super::notify_interaction_changed;
+use super::show_toast;
+use crate::renderer::ctrl_byte;
+use crate::renderer::latin_shortcut_letter;
+use crate::reset_viewport_and_invalidate;
+use crate::unpark_thread_if_started;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalPasteDestination {
+    Terminal,
+    Editor,
+    Search,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LocalPasteTarget {
+    Terminal(PasteTerminalState),
+    Editor(PasteTerminalState),
+    Search,
+}
+
+impl LocalPasteTarget {
+    fn destination(self) -> LocalPasteDestination {
+        match self {
+            Self::Terminal(_) => LocalPasteDestination::Terminal,
+            Self::Editor(_) => LocalPasteDestination::Editor,
+            Self::Search => LocalPasteDestination::Search,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PasteTerminalState {
+    alternate: bool,
+    bracketed: bool,
+    phase: terminal41::ShellIntegrationPhase,
+    prompt: Option<u64>,
+}
+
+impl PasteTerminalState {
+    fn capture(terminal: &Terminal) -> Self {
+        Self {
+            alternate: terminal.on_alt_screen(),
+            bracketed: terminal.modes.bracketed_paste,
+            phase: terminal.metadata.shell_integration_phase,
+            prompt: terminal.shell_prompt_id(),
+        }
+    }
+}
+
+pub(crate) struct PendingLocalPaste {
+    requested_at: Instant,
+    skip_submit_guard: bool,
+    input: PendingPasteInput,
+}
+
+enum PendingPasteInput {
+    Terminal(TerminalPastePhase),
+    Editor(Vec<DeferredEditorAction>),
+    Search(Vec<(Key, ModifiersState)>),
+}
+
+enum TerminalPastePhase {
+    Reading {
+        foreground: Option<u32>,
+    },
+    Reviewing {
+        foreground: Option<u32>,
+        review: RawPasteReview,
+    },
+}
+
+impl PendingLocalPaste {
+    pub(super) fn destination(&self) -> LocalPasteDestination {
+        match self.input {
+            PendingPasteInput::Terminal(_) => LocalPasteDestination::Terminal,
+            PendingPasteInput::Editor(_) => LocalPasteDestination::Editor,
+            PendingPasteInput::Search(_) => LocalPasteDestination::Search,
+        }
+    }
+
+    fn review(&self) -> Option<(&RawPasteReview, Option<u32>)> {
+        let PendingPasteInput::Terminal(TerminalPastePhase::Reviewing { foreground, review }) =
+            &self.input
+        else {
+            return None;
+        };
+        Some((review, *foreground))
+    }
+}
+
+pub(crate) enum DeferredEditorAction {
+    Key {
+        key: Key,
+        produced_text: Option<SmolStr>,
+        modifiers: ModifiersState,
+        ime: bool,
+    },
+    Paste(String),
+}
+
+pub(crate) fn pending_editor_actions(
+    endpoint: &mut InputEndpoint
+) -> Option<&mut Vec<DeferredEditorAction>> {
+    let pending = endpoint.pending_local_paste.as_mut()?;
+    match &mut pending.input {
+        PendingPasteInput::Editor(actions) => Some(actions),
+        _ => None,
+    }
+}
+
+pub(crate) fn request_editor_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    kind: ClipboardKind,
+) -> bool {
+    if !command_editor_config(&host.render).enabled {
+        return false;
+    }
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return false;
+    };
+    super::adopt_shell_input(target);
+    if !super::shell_editing_active(target)
+        || command_editor_input_context(&target.terminal.lock()).is_none()
+    {
+        return false;
+    }
+    request_local_paste(host, tab_id, kind, LocalPasteDestination::Editor);
+    true
+}
+
+pub(crate) fn request_local_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    kind: ClipboardKind,
+    destination: LocalPasteDestination,
+) {
+    host.keyboard.rejected_paste_submit = None;
+    let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    if endpoint.pending_local_paste.is_some() {
+        reject_local_paste(
+            host,
+            tab_id,
+            destination,
+            "A clipboard read is already pending",
+        );
+        return;
+    }
+    let mut terminal = endpoint.terminal.lock();
+    let destination = if destination == LocalPasteDestination::Editor
+        && endpoint.hooked_shell == Some(hooks41::Shell::Fish)
+        && terminal.modes.bracketed_paste
+    {
+        LocalPasteDestination::Terminal
+    } else {
+        destination
+    };
+    if destination == LocalPasteDestination::Terminal
+        && endpoint.writer.begin_deferred_write().is_err()
+    {
+        drop(terminal);
+        reject_local_paste(
+            host,
+            tab_id,
+            destination,
+            "Could not paste: terminal input is unavailable",
+        );
+        return;
+    }
+    let proxy = host.render.event_proxy.clone();
+    let requested_at = Instant::now();
+    let (target, input) = match destination {
+        LocalPasteDestination::Terminal => {
+            let target = PasteTerminalState::capture(&terminal);
+            let foreground = if target.bracketed {
+                None
+            } else {
+                endpoint.foreground.process_group()
+            };
+            (
+                LocalPasteTarget::Terminal(target),
+                PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
+            )
+        }
+        LocalPasteDestination::Editor => (
+            LocalPasteTarget::Editor(PasteTerminalState::capture(&terminal)),
+            PendingPasteInput::Editor(Vec::new()),
+        ),
+        LocalPasteDestination::Search => (
+            LocalPasteTarget::Search,
+            PendingPasteInput::Search(Vec::new()),
+        ),
+    };
+    let started = terminal.clipboard.read_text_async(kind, move |text| {
+        proxy.send_tab_event(
+            tab_id,
+            TabMessage::LocalPasteReady {
+                requested_at,
+                target,
+                text,
+            },
+        );
+    });
+    drop(terminal);
+    if started {
+        endpoint.pending_local_paste = Some(PendingLocalPaste {
+            requested_at,
+            skip_submit_guard: false,
+            input,
+        });
+    } else {
+        if destination == LocalPasteDestination::Terminal {
+            endpoint.writer.cancel_deferred_write();
+        }
+        reject_local_paste(
+            host,
+            tab_id,
+            destination,
+            "Could not paste: clipboard is busy or unavailable",
+        );
+    }
+}
+
+const REJECTED_PASTE_SUBMIT_WINDOW: Duration = Duration::from_millis(250);
+
+fn arm_rejected_paste_submit(
+    keyboard: &mut KeyboardRuntime,
+    tab_id: TabId,
+    destination: LocalPasteDestination,
+) {
+    if destination != LocalPasteDestination::Search {
+        keyboard.rejected_paste_submit =
+            Some((tab_id, Instant::now() + REJECTED_PASTE_SUBMIT_WINDOW));
+    }
+}
+
+fn reject_local_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    destination: LocalPasteDestination,
+    reason: &str,
+) {
+    if host.input.active_tab == Some(tab_id) {
+        arm_rejected_paste_submit(&mut host.keyboard, tab_id, destination);
+    }
+    show_paste_cancellation(host, reason, false);
+}
+
+pub(crate) fn note_input_after_paste(host: &mut WindowHost) {
+    host.keyboard.rejected_paste_submit = None;
+    if let Some(tab_id) = host.input.active_tab
+        && let Some(endpoint) = host.input.endpoints.get_mut(&tab_id)
+        && let Some(pending) = endpoint.pending_local_paste.as_mut()
+    {
+        pending.skip_submit_guard = true;
+    }
+}
+
+pub(super) fn is_paste_submit_key(
+    key: &Key,
+    physical: PhysicalKey,
+    modifiers: ModifiersState,
+    editor: bool,
+) -> bool {
+    if modifiers.intersects(ModifiersState::ALT | ModifiersState::SUPER) {
+        return false;
+    }
+    if matches!(key, Key::Named(NamedKey::Enter))
+        || physical == PhysicalKey::Code(KeyCode::NumpadEnter)
+    {
+        return !(editor && modifiers.shift_key() && !modifiers.control_key());
+    }
+    modifiers.control_key()
+        && match key {
+            Key::Character(text) => {
+                matches!(text.as_str(), "\r" | "\n")
+                    || matches!(ctrl_byte(text), Some(b'\r' | b'\n'))
+                    || matches!(latin_shortcut_letter(key, physical), Some('m' | 'j'))
+            }
+            _ => false,
+        }
+}
+
+// Bound how long later terminal writes can wait for the clipboard.
+const LOCAL_PASTE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_RAW_PASTE_REVIEW_BYTES: usize = 16 * 1024;
+const RAW_PASTE_REVIEW_IDLE: Duration = Duration::from_secs(60);
+const RAW_PASTE_REVIEW_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+struct RawPasteReview {
+    deadline: Instant,
+    expires_at: Instant,
+    reviewed_bytes: usize,
+}
+
+impl RawPasteReview {
+    fn new(requested_at: Instant) -> Self {
+        Self {
+            deadline: requested_at + RAW_PASTE_REVIEW_IDLE,
+            expires_at: requested_at + RAW_PASTE_REVIEW_LIFETIME,
+            reviewed_bytes: 0,
+        }
+    }
+
+    fn can_advance(
+        &self,
+        now: Instant,
+        reviewed_bytes: usize,
+    ) -> bool {
+        now < self.deadline && reviewed_bytes > self.reviewed_bytes
+    }
+
+    fn advance(
+        &mut self,
+        now: Instant,
+        reviewed_bytes: usize,
+    ) {
+        if self.can_advance(now, reviewed_bytes) {
+            self.reviewed_bytes = reviewed_bytes;
+            self.deadline = (now + RAW_PASTE_REVIEW_IDLE).min(self.expires_at);
+        }
+    }
+}
+
+pub(super) fn advance_raw_paste_review(
+    input: &mut InputRuntime,
+    tab_id: TabId,
+    requested_at: Instant,
+    target: PasteTerminalState,
+    now: Instant,
+    reviewed_bytes: usize,
+) {
+    if input.active_tab != Some(tab_id)
+        || input.closing_tabs.contains(&tab_id)
+        || input.pending_tab_focus.is_some()
+    {
+        return;
+    }
+    let Some(endpoint) = input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    let Some(pending) = &endpoint.pending_local_paste else {
+        return;
+    };
+    if pending.requested_at != requested_at {
+        return;
+    }
+    let Some((review, foreground)) = pending.review() else {
+        return;
+    };
+    if review.can_advance(now, reviewed_bytes)
+        && raw_paste_target_matches(endpoint, target, foreground)
+        && let Some(PendingLocalPaste {
+            input: PendingPasteInput::Terminal(TerminalPastePhase::Reviewing { review, .. }),
+            ..
+        }) = &mut endpoint.pending_local_paste
+    {
+        review.advance(now, reviewed_bytes);
+    }
+}
+
+pub(crate) fn expire_local_pastes(
+    host: &mut WindowHost,
+    now: Instant,
+) -> Option<Instant> {
+    let mut next_deadline = None;
+    let mut active_timed_out = false;
+    let mut canceled_input = false;
+    let mut expired_consent = false;
+    for (&tab_id, endpoint) in &mut host.input.endpoints {
+        let Some(pending) = &endpoint.pending_local_paste else {
+            continue;
+        };
+        let review = pending.review();
+        let deadline = review.map_or(pending.requested_at + LOCAL_PASTE_TIMEOUT, |(review, _)| {
+            review.deadline
+        });
+        if now >= deadline || (review.is_some() && endpoint.route.exited.load(Ordering::Acquire)) {
+            expired_consent |= review.is_some();
+            let pending = endpoint.pending_local_paste.take().unwrap();
+            let canceled = cancel_pending_paste(
+                endpoint,
+                &pending,
+                (&mut host.keyboard, &mut host.mouse),
+                tab_id,
+            );
+            canceled_input |= canceled;
+            if host.input.active_tab == Some(tab_id) {
+                active_timed_out = true;
+                if !pending.skip_submit_guard {
+                    arm_rejected_paste_submit(&mut host.keyboard, tab_id, pending.destination());
+                }
+            }
+        } else {
+            next_deadline =
+                Some(next_deadline.map_or(deadline, |next: Instant| next.min(deadline)));
+        }
+    }
+    if expired_consent {
+        super::permissions::discard_stale_raw_paste_permissions(host);
+    }
+    if active_timed_out || canceled_input {
+        show_paste_cancellation(host, "Clipboard paste request expired", canceled_input);
+    }
+    next_deadline
+}
+
+fn cancel_pending_paste(
+    endpoint: &mut InputEndpoint,
+    pending: &PendingLocalPaste,
+    devices: (&mut KeyboardRuntime, &mut MouseRuntime),
+    tab_id: TabId,
+) -> bool {
+    // The queued input may submit a command that depended on the pasted text.
+    match &pending.input {
+        PendingPasteInput::Terminal(_) => {
+            let canceled = endpoint.writer.cancel_deferred_write();
+            discard_unforwarded_input(devices, tab_id);
+            canceled
+        }
+        PendingPasteInput::Editor(actions) => !actions.is_empty(),
+        PendingPasteInput::Search(keys) => {
+            apply_search_paste(endpoint, None, keys);
+            false
+        }
+    }
+}
+
+pub(super) fn cancel_raw_paste_on_detach(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    if let Some(endpoint) = host.input.endpoints.get_mut(&tab_id)
+        && let Some(pending) = endpoint
+            .pending_local_paste
+            .take_if(|paste| paste.review().is_some())
+    {
+        cancel_pending_paste(
+            endpoint,
+            &pending,
+            (&mut host.keyboard, &mut host.mouse),
+            tab_id,
+        );
+    }
+}
+
+pub(super) fn cancel_paste_for_interrupt(
+    endpoint: &mut InputEndpoint,
+    devices: (&mut KeyboardRuntime, &mut MouseRuntime),
+    tab_id: TabId,
+) -> bool {
+    if let Some(pending) = endpoint
+        .pending_local_paste
+        .take_if(|paste| paste.destination() != LocalPasteDestination::Search)
+    {
+        cancel_pending_paste(endpoint, &pending, devices, tab_id);
+        return pending.review().is_some();
+    }
+    false
+}
+
+fn show_paste_cancellation(
+    host: &mut WindowHost,
+    reason: &str,
+    canceled_input: bool,
+) {
+    if canceled_input {
+        show_toast(host, format!("{reason}; queued input canceled"));
+    } else {
+        show_toast(host, reason);
+    }
+}
+
+pub(crate) fn finish_local_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    requested_at: Instant,
+    target: LocalPasteTarget,
+    text: Option<String>,
+) {
+    let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
+        return;
+    };
+    let Some(mut pending) = endpoint.pending_local_paste.take_if(|pending| {
+        pending.requested_at == requested_at
+            && pending.destination() == target.destination()
+            && pending.review().is_none()
+    }) else {
+        return;
+    };
+    let exited = target.destination() != LocalPasteDestination::Search
+        && endpoint.route.exited.load(Ordering::Acquire);
+    let active = host.input.active_tab == Some(tab_id);
+    let result = if exited {
+        Err("Paste canceled because the child process exited")
+    } else if !active {
+        Err("Paste canceled because the tab is no longer active")
+    } else if requested_at.elapsed() >= LOCAL_PASTE_TIMEOUT {
+        Err("Clipboard paste request expired")
+    } else if let Some(text) = text.filter(|text| !text.is_empty()) {
+        match (target, &mut pending.input) {
+            (LocalPasteTarget::Search, PendingPasteInput::Search(keys)) => {
+                apply_search_paste(endpoint, Some(&text), keys);
+                Ok(())
+            }
+            (LocalPasteTarget::Editor(target), PendingPasteInput::Editor(actions)) => {
+                if PasteTerminalState::capture(&endpoint.terminal.lock()) != target {
+                    Err("Paste canceled because the terminal state changed")
+                } else {
+                    match super::insert_command_editor_text(host, tab_id, text) {
+                        Ok(true) => {
+                            replay_editor_actions(host, tab_id, target, std::mem::take(actions));
+                            return;
+                        }
+                        Ok(false) => Err("Paste canceled because the command editor closed"),
+                        Err(reason) => Err(reason),
+                    }
+                }
+            }
+            (
+                LocalPasteTarget::Terminal(target),
+                PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
+            ) if !target.bracketed && text.contains(['\r', '\n']) => {
+                if text.len() > MAX_RAW_PASTE_REVIEW_BYTES {
+                    Err("Multiline paste is too large to review without bracketed paste")
+                } else if !raw_paste_target_matches(endpoint, target, *foreground) {
+                    Err("Paste canceled because the terminal state changed")
+                } else {
+                    pending.input = PendingPasteInput::Terminal(TerminalPastePhase::Reviewing {
+                        foreground: *foreground,
+                        review: RawPasteReview::new(requested_at),
+                    });
+                    endpoint.pending_local_paste = Some(pending);
+                    super::request_permission(
+                        host,
+                        tab_id,
+                        PermissionRequest::RawPaste {
+                            requested_at,
+                            target,
+                            text,
+                        },
+                    );
+                    return;
+                }
+            }
+            (LocalPasteTarget::Terminal(target), PendingPasteInput::Terminal(_)) => {
+                finish_terminal_paste(endpoint, target, &text, None)
+            }
+            _ => unreachable!("the clipboard reply matched the pending paste destination"),
+        }
+    } else {
+        Err("Clipboard paste returned no text")
+    };
+    if let Err(reason) = result {
+        let endpoint = host.input.endpoints.get_mut(&tab_id).unwrap();
+        let canceled = cancel_pending_paste(
+            endpoint,
+            &pending,
+            (&mut host.keyboard, &mut host.mouse),
+            tab_id,
+        );
+        if active && !exited && !pending.skip_submit_guard {
+            arm_rejected_paste_submit(&mut host.keyboard, tab_id, pending.destination());
+        }
+        if !exited || canceled {
+            show_paste_cancellation(host, reason, canceled);
+        }
+    }
+    notify_interaction_changed(
+        &host.input,
+        &mut host.render,
+        &host.startup,
+        host.window.as_ref(),
+    );
+}
+
+pub(super) fn raw_paste_pending(
+    input: &InputRuntime,
+    tab_id: TabId,
+    requested_at: Instant,
+) -> bool {
+    input.endpoints.get(&tab_id).is_some_and(|endpoint| {
+        endpoint
+            .pending_local_paste
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.review().is_some() && pending.requested_at == requested_at
+            })
+    })
+}
+
+fn raw_paste_target_matches(
+    endpoint: &InputEndpoint,
+    target: PasteTerminalState,
+    foreground: Option<u32>,
+) -> bool {
+    let terminal = endpoint.terminal.lock();
+    PasteTerminalState::capture(&terminal) == target
+        && !endpoint.route.exited.load(Ordering::Acquire)
+        && endpoint.foreground.process_group() == foreground
+}
+
+pub(super) fn resolve_raw_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    requested_at: Instant,
+    target: PasteTerminalState,
+    text: &str,
+    decision: PermissionDecision,
+) {
+    if !raw_paste_pending(&host.input, tab_id, requested_at) {
+        return;
+    }
+    let active = host.input.active_tab == Some(tab_id);
+    let endpoint = host.input.endpoints.get_mut(&tab_id).unwrap();
+    let pending = endpoint.pending_local_paste.take().unwrap();
+    let (review, foreground) = pending.review().unwrap();
+    let devices = (&mut host.keyboard, &mut host.mouse);
+    let result = if decision == PermissionDecision::Deny {
+        Err("Multiline paste canceled")
+    } else if Instant::now() >= review.deadline {
+        Err("Clipboard paste request expired")
+    } else if !active
+        || host.input.closing_tabs.contains(&tab_id)
+        || host.input.pending_tab_focus.is_some()
+    {
+        Err("Paste canceled because the terminal state changed")
+    } else {
+        finish_terminal_paste(endpoint, target, text, Some(foreground))
+    };
+    if let Err(reason) = result {
+        let canceled = cancel_pending_paste(endpoint, &pending, devices, tab_id);
+        if active {
+            arm_rejected_paste_submit(&mut host.keyboard, tab_id, LocalPasteDestination::Terminal);
+            show_paste_cancellation(host, reason, canceled);
+        }
+    }
+}
+
+fn finish_terminal_paste(
+    endpoint: &mut InputEndpoint,
+    target: PasteTerminalState,
+    text: &str,
+    consent_foreground: Option<Option<u32>>,
+) -> Result<(), &'static str> {
+    super::shell_editing::invalidate_shell_submission(endpoint);
+    let mut terminal = endpoint.terminal.lock();
+    if PasteTerminalState::capture(&terminal) != target
+        || consent_foreground.is_some_and(|group| {
+            endpoint.route.exited.load(Ordering::Acquire)
+                || endpoint.foreground.process_group() != group
+        })
+    {
+        return Err("Paste canceled because the terminal state changed");
+    }
+    let bytes = apply_host_input(
+        &mut terminal,
+        HostInput::PasteText {
+            text,
+            mode: terminal41::PasteMode::Terminal,
+        },
+    )
+    .host_bytes;
+    if bytes.is_empty() {
+        return Err("Clipboard paste contained no usable text");
+    }
+    endpoint
+        .writer
+        .finish_deferred_paste(&bytes, target.bracketed)
+        .map_err(|_| "Could not paste: terminal input is full or closed; queued input canceled")?;
+    reset_viewport_and_invalidate(&mut terminal);
+    drop(terminal);
+    super::shell_editing::suspend_shell_editing_at(endpoint, target.prompt);
+    unpark_thread_if_started(&endpoint.terminal_thread);
+    Ok(())
+}
+
+pub(super) fn queue_search_key_during_paste(
+    endpoint: &mut InputEndpoint,
+    key: &Key,
+    modifiers: ModifiersState,
+    closes_search: bool,
+) -> bool {
+    let Some(PendingLocalPaste {
+        input: PendingPasteInput::Search(keys),
+        ..
+    }) = &mut endpoint.pending_local_paste
+    else {
+        return false;
+    };
+    if !closes_search {
+        keys.push((key.clone(), modifiers));
+        return true;
+    }
+    let keys = std::mem::take(keys);
+    endpoint.pending_local_paste = None;
+    apply_search_paste(endpoint, None, &keys);
+    false
+}
+
+pub(super) fn discard_search_paste(endpoint: &mut InputEndpoint) {
+    endpoint
+        .pending_local_paste
+        .take_if(|pending| pending.destination() == LocalPasteDestination::Search);
+}
+
+fn apply_search_paste(
+    endpoint: &InputEndpoint,
+    text: Option<&str>,
+    keys: &[(Key, ModifiersState)],
+) {
+    let mut terminal = endpoint.terminal.lock();
+    if !search_active(&terminal.search) {
+        return;
+    }
+    if let Some(text) = text {
+        terminal.update_search(SearchAction::Append(text));
+    }
+    for (key, modifiers) in keys {
+        handle_search_key(&mut terminal, key, *modifiers);
+    }
+}
+
+fn replay_editor_actions(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    target: PasteTerminalState,
+    actions: Vec<DeferredEditorAction>,
+) {
+    let mut actions = actions.into_iter();
+    while let Some(action) = actions.next() {
+        if PasteTerminalState::capture(&host.input.endpoints[&tab_id].terminal.lock()) != target {
+            show_toast(
+                host,
+                "Queued editor actions canceled because the terminal state changed",
+            );
+            break;
+        }
+        let result = match action {
+            DeferredEditorAction::Key {
+                key,
+                modifiers,
+                ime,
+                produced_text,
+            } => handle_command_editor_input(
+                host,
+                tab_id,
+                &key,
+                modifiers,
+                ime,
+                produced_text.as_ref(),
+                false,
+            ),
+            DeferredEditorAction::Paste(text) => {
+                super::insert_command_editor_text(host, tab_id, text)
+            }
+        };
+        match result {
+            Ok(true) if super::shell_editing_active(&host.input.endpoints[&tab_id]) => {}
+            Ok(false) => {
+                show_toast(
+                    host,
+                    "Queued input canceled: a key requires native shell editing",
+                );
+                break;
+            }
+            Ok(true) => {
+                if actions.len() != 0 {
+                    show_toast(
+                        host,
+                        "Queued editor actions canceled after leaving the editor",
+                    );
+                }
+                break;
+            }
+            Err(error) => {
+                show_paste_cancellation(host, error, actions.len() != 0);
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use terminal41::test_support::TestTerm;
+    #[cfg(unix)]
+    use winit::keyboard::KeyLocation;
+
+    #[cfg(unix)]
+    use super::super::input::InputSource;
+    #[cfg(unix)]
+    use super::super::input::handle_ime_commit;
+    #[cfg(unix)]
+    use super::super::input::handle_key_press;
+    #[cfg(unix)]
+    use super::super::input::handle_modifiers_changed;
+    #[cfg(unix)]
+    use super::super::input::route_local_input;
+    #[cfg(unix)]
+    use super::super::keyboard::handle_key_release;
+    #[cfg(unix)]
+    use super::super::settle_permission_modal;
+    #[cfg(unix)]
+    use super::super::tests::paste_test_key;
+    #[cfg(unix)]
+    use super::super::tests::press_ctrl_c;
+    use super::*;
+
+    #[test]
+    fn raw_paste_review_cannot_extend_at_expiry_or_beyond_the_lifetime() {
+        let request = Instant::now();
+        let mut review = RawPasteReview::new(request);
+        review.advance(request + RAW_PASTE_REVIEW_IDLE, 1);
+        assert_eq!(review.deadline, request + RAW_PASTE_REVIEW_IDLE);
+
+        let lifetime = request + RAW_PASTE_REVIEW_LIFETIME;
+        let mut now = request + RAW_PASTE_REVIEW_IDLE / 2;
+        let mut bytes = 0;
+        while now < lifetime {
+            bytes += 1;
+            review.advance(now, bytes);
+            assert_eq!(review.deadline, (now + RAW_PASTE_REVIEW_IDLE).min(lifetime));
+            now += RAW_PASTE_REVIEW_IDLE / 2;
+        }
+        review.advance(lifetime, bytes + 1);
+        assert_eq!(review.deadline, lifetime);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn raw_paste_commits_before_enter_or_cancels_the_enter() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        for (clipboard, expire, expected) in [
+            ("", false, b"|".as_slice()),
+            ("arg", true, b"|"),
+            ("arg", false, b"arg\r|"),
+        ] {
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, clipboard);
+            request_local_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard,
+                LocalPasteDestination::Terminal,
+            );
+            handle_key_press(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::Enter),
+                false,
+                Key::Named(NamedKey::Enter),
+                None,
+            );
+            if expire {
+                expire_local_pastes(&mut host, Instant::now() + LOCAL_PASTE_TIMEOUT);
+            }
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+            let enter = Key::Named(NamedKey::Enter);
+            let physical = PhysicalKey::Code(KeyCode::Enter);
+            if expected == b"|" {
+                handle_key_press(
+                    &mut host,
+                    enter.clone(),
+                    KeyLocation::Standard,
+                    physical,
+                    true,
+                    enter.clone(),
+                    None,
+                );
+            }
+            handle_key_release(&mut host, physical);
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::Enter),
+            false,
+            Key::Named(NamedKey::Enter),
+            None,
+        );
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_multiline_paste_requires_review_and_defaults_to_deny() {
+        let (mut host, replies) = super::super::tests::headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
+            tab,
+            term.inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        let read =
+            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
+        assert_eq!(read(&mut reader, b"ready"), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.input.window_focused = true;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_order = vec![tab];
+        }
+
+        for (text, decision, expected) in [
+            ("one\rtwo", Some(NamedKey::Enter), b"|".as_slice()),
+            ("one\ntwo", Some(NamedKey::Escape), b"|"),
+            ("one\r\ntwo\n", None, b"one\r\ntwo\nx|"),
+        ] {
+            let start = begin_raw_paste_test(&mut host, tab, text);
+            paste_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyX));
+            dispatch_raw_paste_reply(&mut host, &replies, timeout);
+            assert!(raw_paste_pending(&host.input, tab, start));
+            let modal = host
+                .render
+                .input_state
+                .lock()
+                .permission_modal
+                .clone()
+                .unwrap();
+            assert!(modal.feature().starts_with("Tab 1: Paste with line breaks"));
+            assert!(modal.feature().contains("may submit commands immediately"));
+            assert!(
+                modal
+                    .feature()
+                    .contains(&text.escape_debug().to_string().replace("\\n", "\\n\n"))
+            );
+            paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write_reply(b"|")
+                .unwrap();
+            assert_eq!(read(&mut reader, b"|"), b"|");
+
+            if let Some(decision) = decision {
+                let code = if decision == NamedKey::Enter {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Escape
+                };
+                paste_test_key(&mut host, Key::Named(decision), code, false);
+                handle_key_release(&mut host, PhysicalKey::Code(code));
+            } else {
+                let state = host.render.input_state.lock();
+                let geometry =
+                    super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                modal.acknowledge_if_readable(geometry, Instant::now() - timeout);
+                drop(state);
+                paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
+            }
+            assert!(host.modals.permission_modal.is_none());
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read(&mut reader, b"|"), expected);
+        }
+
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut host.input.endpoints[&tab].terminal.lock(),
+            b"\x1b[?2004h",
+        );
+        begin_raw_paste_test(&mut host, tab, "one\ntwo");
+        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+        assert!(host.modals.permission_modal.is_none());
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read(&mut reader, b"|"), b"\x1b[200~one\ntwo\x1b[201~|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_paste_review_grants_more_time_only_for_new_pages() {
+        use super::super::permissions::navigate_permission_modal_at;
+
+        let (mut host, replies) = super::super::tests::headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
+            tab,
+            term.inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        let read =
+            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
+        assert_eq!(read(&mut reader, b"ready"), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.input.window_focused = true;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let text = format!("{}end|", "line\n".repeat(55));
+        begin_raw_paste_test(&mut host, tab, &text);
+        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+
+        let now = Instant::now();
+        let requested_at = now - RAW_PASTE_REVIEW_IDLE - Duration::from_secs(5);
+        let initial_deadline = requested_at + RAW_PASTE_REVIEW_IDLE;
+        let pending = host
+            .input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .pending_local_paste
+            .as_mut()
+            .unwrap();
+        pending.requested_at = requested_at;
+        let PendingPasteInput::Terminal(TerminalPastePhase::Reviewing { review, .. }) =
+            &mut pending.input
+        else {
+            panic!("expected an active paste review");
+        };
+        *review = RawPasteReview::new(requested_at);
+        let PermissionRequest::RawPaste {
+            requested_at: modal_request,
+            ..
+        } = &mut host.modals.permission_modal.as_mut().unwrap().request
+        else {
+            panic!("expected a raw paste review");
+        };
+        *modal_request = requested_at;
+
+        let present = |host: &WindowHost, at| {
+            let state = host.render.input_state.lock();
+            let geometry =
+                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+            let view = state.permission_modal.as_ref().unwrap();
+            view.acknowledge_if_readable(geometry, at);
+            view.layout(geometry).page.unwrap()
+        };
+        let first_progress = initial_deadline - Duration::from_secs(1);
+        navigate_permission_modal_at(&mut host, true, first_progress);
+        assert_eq!(
+            expire_local_pastes(&mut host, first_progress),
+            Some(initial_deadline)
+        );
+        assert_eq!(present(&host, first_progress).0, 0);
+        navigate_permission_modal_at(&mut host, true, first_progress);
+        let renewed_deadline = first_progress + RAW_PASTE_REVIEW_IDLE;
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+        let (page, pages) = present(&host, now);
+        assert!(pages > 2);
+        assert_eq!(page, 1);
+        paste_test_key(
+            &mut host,
+            Key::Named(NamedKey::PageDown),
+            KeyCode::PageDown,
+            true,
+        );
+        paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+        assert!(host.modals.permission_modal.is_some());
+        assert_eq!(present(&host, now).0, 1);
+
+        let mut processor = terminal41::TerminalProcessor::new();
+        let terminal = host.input.endpoints[&tab].terminal.clone();
+        let _ = processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004h");
+        navigate_permission_modal_at(&mut host, true, now);
+        assert_eq!(present(&host, now).0, 2);
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+        let _ = processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004l");
+        navigate_permission_modal_at(&mut host, false, now);
+
+        navigate_permission_modal_at(&mut host, false, now);
+        assert_eq!(present(&host, now).0, 0);
+        navigate_permission_modal_at(&mut host, true, now);
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+
+        host.handle_resize(winit::dpi::PhysicalSize::new(400, 240));
+        assert_eq!(present(&host, now).0, 0);
+        navigate_permission_modal_at(&mut host, true, now);
+        assert_eq!(expire_local_pastes(&mut host, now), Some(renewed_deadline));
+
+        let (_, pages) = present(&host, now);
+        for expected_page in 1..pages {
+            assert_eq!(
+                present(&host, now - Duration::from_secs(1)).0,
+                expected_page
+            );
+            if expected_page + 1 < pages {
+                navigate_permission_modal_at(&mut host, true, now);
+            }
+        }
+        assert_eq!(
+            expire_local_pastes(&mut host, now),
+            Some(now + RAW_PASTE_REVIEW_IDLE)
+        );
+        paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+        assert!(host.modals.permission_modal.is_none());
+        assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+        assert_eq!(read(&mut reader, b"|"), text.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_multiline_paste_does_not_survive_target_change_or_expiry() {
+        let (mut host, replies) = super::super::tests::headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.set_shell_prompt_token(Some("paste-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
+        let (endpoint, _pty, mut reader) = super::super::tests::test_pty(
+            tab,
+            term.inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        let read =
+            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
+        assert_eq!(read(&mut reader, b"ready"), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let mut processor = terminal41::TerminalProcessor::new();
+        let process = |processor: &mut terminal41::TerminalProcessor,
+                       host: &WindowHost,
+                       bytes: &[u8]| {
+            let _ = processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), bytes);
+        };
+        for scenario in 0..5 {
+            let requested_at = begin_raw_paste_test(&mut host, tab, "one\ntwo");
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+            dispatch_raw_paste_reply(&mut host, &replies, timeout);
+            assert!(raw_paste_pending(&host.input, tab, requested_at));
+            match scenario {
+                0 => {
+                    let original = host.input.endpoints[&tab].terminal.lock().shell_prompt_id();
+                    process(&mut processor, &host,
+                        b"\x1b]133;C;term41=paste-test\x07\x1b]133;D;0;term41=paste-test\x07\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07",
+                    );
+                    assert_ne!(
+                        host.input.endpoints[&tab].terminal.lock().shell_prompt_id(),
+                        original
+                    );
+                    settle_permission_modal(&mut host, PermissionDecision::Allow);
+                }
+                1 => {
+                    process(&mut processor, &host, b"\x1b[?2004h");
+                    settle_permission_modal(&mut host, PermissionDecision::Allow);
+                    process(&mut processor, &host, b"\x1b[?2004l");
+                }
+                2 => {
+                    super::super::events::activate_input_tab(&mut host, None);
+                    super::super::events::activate_input_tab(&mut host, Some(tab));
+                }
+                3 => {
+                    let endpoint = host.take_input_endpoint(tab).unwrap();
+                    assert!(endpoint.pending_local_paste.is_none());
+                    host.input.endpoints.insert(tab, endpoint);
+                }
+                _ => {
+                    let deadline = requested_at + RAW_PASTE_REVIEW_IDLE;
+                    assert_eq!(
+                        expire_local_pastes(&mut host, requested_at + LOCAL_PASTE_TIMEOUT),
+                        Some(deadline)
+                    );
+                    assert_eq!(expire_local_pastes(&mut host, deadline), None);
+                }
+            }
+            assert!(host.modals.permission_modal.is_none());
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read(&mut reader, b"|"), b"|");
+        }
+    }
+
+    #[cfg(unix)]
+    fn begin_raw_paste_test(
+        host: &mut WindowHost,
+        tab: TabId,
+        text: &str,
+    ) -> Instant {
+        host.input.endpoints[&tab]
+            .terminal
+            .lock()
+            .clipboard
+            .set(ClipboardKind::Clipboard, text);
+        request_local_paste(
+            host,
+            tab,
+            ClipboardKind::Clipboard,
+            LocalPasteDestination::Terminal,
+        );
+        host.input.endpoints[&tab]
+            .pending_local_paste
+            .as_ref()
+            .unwrap()
+            .requested_at
+    }
+
+    #[cfg(unix)]
+    fn dispatch_raw_paste_reply(
+        host: &mut WindowHost,
+        replies: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
+        timeout: Duration,
+    ) {
+        use crate::app::AppEvent;
+
+        loop {
+            if let AppEvent::Tab(tab, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(tab, reply);
+                break;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_second_paste_cannot_submit_the_first_paste() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>10u");
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "first");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        for deliver_first_before_enter in [false, true] {
+            for _ in 0..2 {
+                request_local_paste(
+                    &mut host,
+                    tab,
+                    ClipboardKind::Clipboard,
+                    LocalPasteDestination::Terminal,
+                );
+            }
+            let reply = loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    break (id, reply);
+                }
+            };
+            let mut reply = Some(reply);
+            if deliver_first_before_enter {
+                let (id, message) = reply.take().unwrap();
+                host.handle_tab_message(id, message);
+            }
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            paste_test_key(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, true);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+            if let Some((id, message)) = reply {
+                host.handle_tab_message(id, message);
+            }
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"first|");
+            paste_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+            assert_eq!(
+                read_pty_until(&mut reader, b"\x1b[13;1:3u", timeout),
+                b"\x1b[13;1:1u\x1b[13;1:3u"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_paste_reply_blocks_only_an_immediate_uninterrupted_submit() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let reject = |host: &mut WindowHost| {
+            request_local_paste(
+                host,
+                tab,
+                ClipboardKind::Clipboard,
+                LocalPasteDestination::Terminal,
+            );
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+        };
+        let enter = |host: &mut WindowHost| {
+            paste_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+            handle_key_release(host, PhysicalKey::Code(KeyCode::Enter));
+        };
+        reject(&mut host);
+        paste_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::NumpadEnter,
+            false,
+        );
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::NumpadEnter));
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .toast
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("submission canceled")
+        );
+        enter(&mut host);
+        paste_test_key(
+            &mut host,
+            Key::Character("|".into()),
+            KeyCode::Backslash,
+            false,
+        );
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"\r|");
+
+        reject(&mut host);
+        paste_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
+        enter(&mut host);
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"a\r");
+
+        request_local_paste(
+            &mut host,
+            tab,
+            ClipboardKind::Clipboard,
+            LocalPasteDestination::Terminal,
+        );
+        paste_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
+        loop {
+            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
+        }
+        enter(&mut host);
+        paste_test_key(
+            &mut host,
+            Key::Character("|".into()),
+            KeyCode::Backslash,
+            false,
+        );
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+
+        reject(&mut host);
+        host.keyboard.rejected_paste_submit = Some((tab, Instant::now()));
+        enter(&mut host);
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+
+        reject(&mut host);
+        host.handle_window_event(winit::event::WindowEvent::Focused(false), false);
+        host.handle_window_event(winit::event::WindowEvent::Focused(true), false);
+        enter(&mut host);
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+
+        reject(&mut host);
+        super::super::events::activate_input_tab(&mut host, None);
+        super::super::events::activate_input_tab(&mut host, Some(tab));
+        enter(&mut host);
+        assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooked_fish_clipboard_paste_uses_native_brackets_when_enabled() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for (shell, bracketed, native, expected) in [
+            (
+                hooks41::Shell::Fish,
+                true,
+                true,
+                b"\x1b[200~one\n\ttwo\x1b[201~|".as_slice(),
+            ),
+            (hooks41::Shell::Fish, false, false, b"|".as_slice()),
+            (
+                hooks41::Shell::Bash,
+                true,
+                false,
+                b"\x1b[200~one\n\ttwo\x1b[201~|".as_slice(),
+            ),
+        ] {
+            let (mut host, replies) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("test-token"));
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+            if bracketed {
+                term.process(b"\x1b[?2004h");
+            }
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.clipboard.set(ClipboardKind::Clipboard, "one\n\ttwo");
+            let (mut endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            endpoint.hooked_shell = Some(shell);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+
+            assert!(request_editor_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard
+            ));
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            let destination = endpoint.pending_local_paste.as_ref().unwrap().destination();
+            assert_eq!(destination == LocalPasteDestination::Terminal, native);
+            if native {
+                endpoint.writer.write(b"|").unwrap();
+            }
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert!(endpoint.pending_local_paste.is_none());
+            assert_eq!(super::super::shell_editing_active(endpoint), !native);
+            if !native {
+                endpoint.writer.write(b"|").unwrap();
+            }
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooked_fish_shift_enter_inserts_a_newline_only_with_bracketed_paste() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        for (bracketed, draft, expected) in [
+            (true, "'\n'", b"'\x1b[200~\n\x1b[201~'\r".as_slice()),
+            (false, "''", b"''\r".as_slice()),
+        ] {
+            let (mut host, _) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("test-token"));
+            term.process(
+                b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07",
+            );
+            if bracketed {
+                term.process(b"\x1b[?2004h");
+            }
+            let (mut endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.render.input_state.lock().command_editor_config.enabled = true;
+
+            let quote = |host: &mut WindowHost| {
+                paste_test_key(host, Key::Character("'".into()), KeyCode::Quote, false);
+                handle_key_release(host, PhysicalKey::Code(KeyCode::Quote));
+            };
+            let enter = |host: &mut WindowHost| {
+                paste_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+                handle_key_release(host, PhysicalKey::Code(KeyCode::Enter));
+            };
+            quote(&mut host);
+            host.keyboard.modifiers = ModifiersState::SHIFT;
+            enter(&mut host);
+            host.keyboard.modifiers = ModifiersState::empty();
+            quote(&mut host);
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(super::super::shell_editing_active(endpoint));
+            assert_eq!(
+                endpoint.command_editor.view(&Default::default()).text,
+                draft
+            );
+            enter(&mut host);
+            assert_eq!(read_pty_until(&mut reader, b"\r", timeout), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cancels_raw_paste_and_preserves_terminal_key_encoding() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        for (kitty, clipboard, interrupt) in [
+            (false, "", b"\x03".as_slice()),
+            (true, "stale", b"\x1b[99;5:1u\x1b[99;5:3u"),
+        ] {
+            let (mut host, replies) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            if kitty {
+                term.process(b"\x1b[>11u");
+            }
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+
+            let paste = |host: &mut WindowHost, text| {
+                host.input.endpoints[&tab]
+                    .terminal
+                    .lock()
+                    .clipboard
+                    .set(ClipboardKind::Clipboard, text);
+                request_local_paste(
+                    host,
+                    tab,
+                    ClipboardKind::Clipboard,
+                    LocalPasteDestination::Terminal,
+                );
+            };
+            let deliver_reply = |host: &mut WindowHost| loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            };
+            paste(&mut host, clipboard);
+            handle_ime_commit(&mut host, "discarded");
+            let enter = Key::Named(NamedKey::Enter);
+            let enter_physical = PhysicalKey::Code(KeyCode::Enter);
+            handle_key_press(
+                &mut host,
+                enter.clone(),
+                KeyLocation::Standard,
+                enter_physical,
+                false,
+                enter,
+                None,
+            );
+            press_ctrl_c(&mut host);
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+            handle_key_release(&mut host, enter_physical);
+            assert_eq!(read_pty_until(&mut reader, interrupt, timeout), interrupt);
+
+            paste(&mut host, "fresh");
+            deliver_reply(&mut host);
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_some());
+            deliver_reply(&mut host);
+            assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cuts_off_an_accepted_clipboard_paste() {
+        use winit::event::MouseButton;
+
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let gate = tempfile::tempdir().unwrap();
+        for (bracketed, kitty, first, interrupt) in [
+            (false, false, b"ppaused".as_slice(), b"\x03".as_slice()),
+            (true, false, b"\x1bpaused", b"\x03"),
+            (
+                true,
+                true,
+                b"\x1b[97;1:1u\x1bpaused",
+                b"\x1b[99;5:1u\x1b[99;5:3u",
+            ),
+        ] {
+            let read = gate.path().join("read");
+            let count = first.len() - b"paused".len();
+            let script = format!(
+                "stty raw -echo; printf ready; dd bs=1 count={count} 2>/dev/null; printf paused; \
+                 while [ ! -f '{}' ]; do sleep 0.01; done; exec cat",
+                read.display(),
+            );
+            let (mut host, replies) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            if bracketed {
+                term.process(b"\x1b[?2004h");
+            }
+            if kitty {
+                let config = config41::Config {
+                    feature_permissions: config41::FeaturePermissions {
+                        udks: config41::ProgramAllowlist::AllowAll,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                term.apply_settings((&config).into());
+                term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[>11u\x1b[4;2+r");
+            }
+            let text = "p".repeat(1024 * 1024);
+            term.clipboard.set(ClipboardKind::Clipboard, &text);
+            let (endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let key = |host: &mut WindowHost, text: &str, code, repeat| {
+                paste_test_key(host, Key::Character(text.into()), code, repeat);
+            };
+            if kitty {
+                {
+                    let mut state = host.render.input_state.lock();
+                    state.cell_width = 8;
+                    state.cell_height = 16;
+                    state.tab_count = 1;
+                }
+                host.metrics.window_size = (640, 408);
+                host.mouse.pos = (12.0, 40.0);
+                key(&mut host, "a", KeyCode::KeyA, false);
+            }
+            request_local_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard,
+                LocalPasteDestination::Terminal,
+            );
+            if kitty {
+                key(&mut host, "b", KeyCode::KeyB, false);
+                super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Left, false);
+                assert!(host.mouse.reported_presses.contains_key(&MouseButton::Left));
+                handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+                assert!(host.keyboard.dec_modifier_owners[1].is_some());
+            }
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+            assert_eq!(read_pty_until(&mut reader, b"paused", timeout), first);
+            if kitty {
+                key(&mut host, "b", KeyCode::KeyB, true);
+            }
+            press_ctrl_c(&mut host);
+            let mut suffix = interrupt.to_vec();
+            if kitty {
+                host.keyboard.modifiers = ModifiersState::CONTROL;
+                handle_modifiers_changed(&mut host, ModifiersState::empty());
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyB));
+                super::super::mouse::handle_mouse_input(&mut host, false, MouseButton::Left, false);
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
+                suffix.extend_from_slice(b"\x1b[97;1:3u");
+            }
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            suffix.push(b'|');
+            std::fs::write(&read, b"").unwrap();
+            let output = read_pty_until(&mut reader, b"|", timeout);
+            let prefix = output.strip_suffix(suffix.as_slice()).unwrap();
+            let body = if bracketed {
+                prefix
+                    .strip_prefix(b"[200~")
+                    .unwrap()
+                    .strip_suffix(b"\x1b[201~")
+                    .unwrap()
+            } else {
+                prefix
+            };
+            assert!(body.len() < text.len());
+            assert!(body.iter().all(|&byte| byte == b'p'));
+            std::fs::remove_file(&read).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_paste_reaches_the_pty_before_later_text_and_enter() {
+        check_editor_paste_ordering(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabling_the_editor_cancels_a_pending_paste_and_dependent_enter() {
+        check_editor_paste_ordering(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cancels_editor_paste_and_the_live_command() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("paste-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[>11u");
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "stale");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let type_key = |host: &mut WindowHost, key: Key| {
+            assert_eq!(
+                route_local_input(host, &key, InputSource::Keyboard, None),
+                None
+            );
+        };
+        type_key(&mut host, Key::Character("command".into()));
+        assert_eq!(read_pty_until(&mut reader, b"command", timeout), b"command");
+        assert!(request_editor_paste(
+            &mut host,
+            tab,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Character(" extra".into()));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+
+        press_ctrl_c(&mut host);
+        let endpoint = &host.input.endpoints[&tab];
+        assert!(endpoint.pending_local_paste.is_none());
+        assert!(endpoint.command_editor.is_empty());
+        assert!(!super::super::shell_editing_active(endpoint));
+        assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
+
+        loop {
+            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
+        }
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cuts_off_an_accepted_editor_paste() {
+        check_interrupt_editor_paste(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_drops_editor_paste_replay_but_preserves_independent_writes() {
+        check_interrupt_editor_paste(true);
+    }
+
+    #[cfg(unix)]
+    fn check_interrupt_editor_paste(replay: bool) {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let gate = tempfile::tempdir().unwrap();
+        let read = gate.path().join("read");
+        let script = format!(
+            "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null; printf paused; while [ ! \
+             -f '{}' ]; do sleep 0.01; done; exec cat",
+            read.display(),
+        );
+        for bracketed in [false, true] {
+            let (mut host, replies) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("paste-test"));
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[>11u");
+            if bracketed {
+                term.process(b"\x1b[?2004h");
+            }
+            term.clipboard = clip41::Clipboard::in_memory();
+            let text = "p".repeat(1024 * 1024);
+            term.clipboard.set(ClipboardKind::Clipboard, &text);
+            let (endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.render.input_state.lock().command_editor_config.enabled = true;
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            assert!(request_editor_paste(
+                &mut host,
+                tab,
+                ClipboardKind::Clipboard
+            ));
+            if replay {
+                handle_ime_commit(&mut host, "dependent edit");
+                paste_test_key(
+                    &mut host,
+                    Key::Named(NamedKey::Enter),
+                    KeyCode::Enter,
+                    false,
+                );
+            }
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(endpoint.pending_local_paste.is_none());
+            assert_eq!(endpoint.command_editor.is_empty(), replay);
+            assert_eq!(super::super::shell_editing_active(endpoint), !replay);
+            let first = if bracketed { b"\x1bpaused" } else { b"ppaused" };
+            assert_eq!(read_pty_until(&mut reader, b"paused", timeout), first);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            writer.write_reply(b"reply").unwrap();
+            writer.write(b"independent|").unwrap();
+            press_ctrl_c(&mut host);
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(endpoint.command_editor.is_empty());
+            assert!(!super::super::shell_editing_active(endpoint));
+            std::fs::write(&read, b"").unwrap();
+            let suffix = if replay {
+                b"\x1b[99;5:1ureplyindependent|\x1b[99;5:3u".as_slice()
+            } else {
+                b"\x03replyindependent|"
+            };
+            let output = read_pty_until(&mut reader, suffix, timeout);
+            let prefix = output.strip_suffix(suffix).unwrap_or_else(|| {
+                panic!(
+                    "unexpected paste tail: {:?}",
+                    &output[output.len().saturating_sub(80)..]
+                );
+            });
+            let body = if bracketed {
+                prefix
+                    .strip_prefix(b"[200~")
+                    .unwrap()
+                    .strip_suffix(b"\x1b[201~")
+                    .unwrap()
+            } else {
+                prefix
+            };
+            assert!(body.len() < text.len() - 1);
+            assert!(body.iter().all(|&byte| byte == b'p'));
+            std::fs::remove_file(&read).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_paste_rejected_by_a_full_queue_restores_the_draft() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::reserve_remaining_input;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("paste-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[?2004h");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let insert = super::super::insert_command_editor_text;
+        assert!(insert(&mut host, tab, "draft".into()).unwrap());
+        let draft = b"\x1b[200~draft\x1b[201~";
+        assert_eq!(read_pty_until(&mut reader, b"\x1b[201~", timeout), draft);
+        let reserved =
+            reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
+        assert_eq!(
+            insert(&mut host, tab, "rejected".into()),
+            Err("terminal input queue is full or closed")
+        );
+        assert_eq!(
+            host.render.input_state.lock().command_editor_views[&tab].text,
+            "draft"
+        );
+        drop(reserved);
+        assert!(insert(&mut host, tab, " next".into()).unwrap());
+        assert_eq!(
+            read_pty_until(&mut reader, b"\x1b[201~", timeout),
+            b"\x1b[200~ next\x1b[201~"
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_editor_paste_ordering(disable_editor: bool) {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("paste-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
+        term.clipboard = clip41::Clipboard::in_memory();
+        let tab_id = TabId(1);
+        let (endpoint, _pty, mut reader) = test_pty(
+            tab_id,
+            term.inner,
+            "stty -echo; printf 'ready\\n'; while IFS= read -r line; do printf '<%s>\\n' \
+             \"$line\"; done",
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            read_pty_until(&mut reader, b"ready\r\n", timeout),
+            b"ready\r\n"
+        );
+        let (mut host, replies) = headless_host();
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        host.input.endpoints.insert(tab_id, endpoint);
+        host.input.active_tab = Some(tab_id);
+        let type_key = |host: &mut WindowHost, key: Key| {
+            assert_eq!(
+                route_local_input(host, &key, InputSource::Keyboard, None),
+                None
+            );
+        };
+        let ctrl_m = |host: &mut WindowHost| {
+            let key = Key::Character("m".into());
+            host.keyboard.modifiers = ModifiersState::CONTROL;
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyM),
+                false,
+                key,
+                Some("\r".into()),
+            );
+            handle_key_release(host, PhysicalKey::Code(KeyCode::KeyM));
+            host.keyboard.modifiers = ModifiersState::empty();
+        };
+        let deliver_clipboard_reply = |host: &mut WindowHost| loop {
+            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
+        };
+
+        type_key(&mut host, Key::Character("echo ".into()));
+        for (clipboard, enter_before_reply) in [("", true), ("", false), ("\x1b", false)] {
+            host.input.endpoints[&tab_id]
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, clipboard);
+            assert!(request_editor_paste(
+                &mut host,
+                tab_id,
+                ClipboardKind::Clipboard
+            ));
+            if enter_before_reply {
+                ctrl_m(&mut host);
+            }
+            deliver_clipboard_reply(&mut host);
+            if !enter_before_reply {
+                ctrl_m(&mut host);
+            }
+            assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+        }
+        let endpoint = &host.input.endpoints[&tab_id];
+        assert!(super::super::shell_editing_active(endpoint));
+        endpoint
+            .terminal
+            .lock()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "one");
+
+        let expect_toast = |host: &WindowHost, expected: &str| {
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                expected
+            );
+        };
+        if disable_editor {
+            assert!(request_editor_paste(
+                &mut host,
+                tab_id,
+                ClipboardKind::Clipboard
+            ));
+            super::super::command_runtime::toggle_command_editor(&mut host);
+            type_key(&mut host, Key::Named(NamedKey::Enter));
+            deliver_clipboard_reply(&mut host);
+            expect_toast(
+                &host,
+                "Paste canceled because the command editor closed; queued input canceled",
+            );
+            assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+            return;
+        }
+        assert!(request_editor_paste(
+            &mut host,
+            tab_id,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Character(" discarded".into()));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+        assert_eq!(
+            expire_local_pastes(&mut host, Instant::now() + LOCAL_PASTE_TIMEOUT),
+            None
+        );
+        deliver_clipboard_reply(&mut host);
+        expect_toast(
+            &host,
+            "Clipboard paste request expired; queued input canceled",
+        );
+
+        assert!(request_editor_paste(
+            &mut host,
+            tab_id,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+        let mut processor = terminal41::TerminalProcessor::new();
+        let process =
+            |processor: &mut terminal41::TerminalProcessor, host: &WindowHost, bytes: &[u8]| {
+                processor.process_bytes(&mut host.input.endpoints[&tab_id].terminal.lock(), bytes);
+            };
+        process(&mut processor, &host, b"\x1b[?2004h");
+        deliver_clipboard_reply(&mut host);
+        expect_toast(
+            &host,
+            "Paste canceled because the terminal state changed; queued input canceled",
+        );
+        process(&mut processor, &host, b"\x1b[?2004l");
+
+        assert!(request_editor_paste(
+            &mut host,
+            tab_id,
+            ClipboardKind::Clipboard
+        ));
+
+        // Hold the clipboard reply while the host processes later input.
+        let press = |host: &mut WindowHost, key, code, location, unmodified, text| {
+            handle_key_press(
+                host,
+                key,
+                location,
+                PhysicalKey::Code(code),
+                false,
+                unmodified,
+                text,
+            );
+        };
+        type_key(&mut host, Key::Named(NamedKey::Space));
+        for (modifier, code, mods) in [
+            (
+                NamedKey::Control,
+                KeyCode::ControlLeft,
+                ModifiersState::CONTROL,
+            ),
+            (NamedKey::Shift, KeyCode::ShiftLeft, ModifiersState::SHIFT),
+        ] {
+            let key = Key::Named(modifier);
+            handle_modifiers_changed(&mut host, mods);
+            press(&mut host, key.clone(), code, KeyLocation::Left, key, None);
+            if modifier == NamedKey::Shift {
+                press(
+                    &mut host,
+                    Key::Character("T".into()),
+                    KeyCode::KeyT,
+                    KeyLocation::Standard,
+                    Key::Character("t".into()),
+                    Some("T".into()),
+                );
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyT));
+            }
+            handle_key_release(&mut host, PhysicalKey::Code(code));
+            handle_modifiers_changed(&mut host, ModifiersState::empty());
+        }
+        type_key(&mut host, Key::Character("wo".into()));
+        let enter = Key::Named(NamedKey::Enter);
+        press(
+            &mut host,
+            enter.clone(),
+            KeyCode::Enter,
+            KeyLocation::Standard,
+            enter,
+            Some("\r".into()),
+        );
+        type_key(&mut host, Key::Character("after enter".into()));
+        assert!(super::super::shell_editing_active(
+            &host.input.endpoints[&tab_id]
+        ));
+        assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+
+        deliver_clipboard_reply(&mut host);
+        expect_toast(
+            &host,
+            "Queued editor actions canceled after leaving the editor",
+        );
+        assert_eq!(
+            read_pty_until(&mut reader, b"\r\n", timeout),
+            b"<echo one Two>\r\n"
+        );
+        assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_paste_never_reaches_the_child() {
+        use winit::event::MouseButton;
+
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24().inner;
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "needle");
+        term.update_search(SearchAction::Open);
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+            state.cell_width = 10;
+            state.cell_height = 20;
+            state.tab_count = 1;
+        }
+        host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        handle_key_press(
+            &mut host,
+            Key::Character("V".into()),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::KeyV),
+            false,
+            Key::Character("v".into()),
+            None,
+        );
+        let handle_reply = |host: &mut WindowHost| loop {
+            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
+        };
+        handle_reply(&mut host);
+        assert_eq!(
+            host.input.endpoints[&tab].terminal.lock().search.query,
+            "needle"
+        );
+        host.keyboard.modifiers = ModifiersState::empty();
+        let height = renderer41::layout::tab_bar_height(20) + 24 * 20 + 19;
+        host.metrics.window_size = (800, height);
+        host.mouse.pos = (80.0, f64::from(height - 2));
+        super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
+        handle_reply(&mut host);
+        assert_eq!(
+            host.input.endpoints[&tab].terminal.lock().search.query,
+            "needleneedle"
+        );
+        let mut palette = super::super::command_palette_view();
+        super::super::set_command_palette_query(&mut palette, "Paste".into());
+        host.render.input_state.lock().command_palette = Some(palette);
+        handle_key_press(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::Enter),
+            false,
+            Key::Named(NamedKey::Enter),
+            None,
+        );
+        assert_eq!(
+            route_local_input(
+                &mut host,
+                &Key::Character("X".into()),
+                InputSource::Keyboard,
+                None,
+            ),
+            None
+        );
+        handle_reply(&mut host);
+        assert_eq!(
+            host.input.endpoints[&tab].terminal.lock().search.query,
+            "needleneedleneedleX"
+        );
+
+        super::super::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
+        assert_eq!(
+            route_local_input(
+                &mut host,
+                &Key::Named(NamedKey::Escape),
+                InputSource::Keyboard,
+                None,
+            ),
+            None
+        );
+        host.input.endpoints[&tab]
+            .terminal
+            .lock()
+            .update_search(SearchAction::Open);
+        handle_reply(&mut host);
+        assert!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .search
+                .query
+                .is_empty()
+        );
+
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    }
+}
