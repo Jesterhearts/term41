@@ -488,6 +488,24 @@ fn installed_fallback_uses_the_available_cell_span() {
 }
 
 #[test]
+fn ambiguous_grapheme_width_measures_the_two_cell_fallback() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Wide", 0xe03e, true));
+    db.push_face_info(fixture_face("Narrow", 0xe03e, false));
+    let mut fonts = fixture_system(db, None);
+    let cells = [SmolStr::new("\u{e03e}"), SmolStr::default()];
+    let attrs = [CellAttrs::empty(); 2];
+
+    let narrow = fonts.shape_row(&cells[..1], &attrs[..1]);
+    assert_eq!((narrow[0].font_index, narrow[0].cells_wide), (2, 1));
+    let wide = fonts.shape_row(&cells, &attrs);
+    assert_eq!((wide[0].font_index, wide[0].cells_wide), (1, 2));
+
+    let mut widths = fonts.grapheme_widths();
+    assert_eq!(widths.columns(&cells[0], attrs[0]), 2);
+}
+
+#[test]
 fn installed_color_emoji_takes_precedence_only_for_emoji_presentation() {
     let mut db = fontdb::Database::new();
     let mut data = include_bytes!("../resources/fonts/colr-clip-test.ttf").to_vec();

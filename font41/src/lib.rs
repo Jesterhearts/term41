@@ -152,9 +152,10 @@ impl GraphemeWidths {
         if let Some(&width) = self.widths.get(&key) {
             return width;
         }
+        let cells = [key.0.clone(), SmolStr::default()];
         let advance: f32 = self
             .fonts
-            .shape_row(std::slice::from_ref(&key.0), &[style])
+            .shape_row(&cells, &[style; 2])
             .iter()
             .map(|glyph| glyph.x_advance)
             .sum();
