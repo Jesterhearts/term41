@@ -1,0 +1,340 @@
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use notify::Event;
+use notify::EventKind;
+use notify::event::CreateKind;
+use notify::event::ModifyKind;
+use notify::event::RenameMode;
+
+use super::WatchPaths;
+use super::publication::ConfigGeneration;
+use super::publication::ConfigPublication;
+use super::publication::confirmed_save;
+use super::publication::save_confidence;
+
+pub(super) struct WatchEventImpact {
+    pub(super) path_tree_changed: bool,
+    pub(super) base_changed: bool,
+    pub(super) activity: LinuxFileEvent,
+    pub(super) removed: bool,
+    pub(super) refresh_paths: bool,
+    pub(super) scripts_changed: bool,
+    touches_config: bool,
+    config_moved_away: bool,
+    config_directory_created: bool,
+    write_complete: bool,
+}
+
+pub(super) fn classify_watch_event(
+    event: &Event,
+    previous_paths: &WatchPaths,
+    config_path: &Path,
+    base: &Path,
+    scripts_dir: &Path,
+) -> WatchEventImpact {
+    let path_tree_changed = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    let base_changed = path_tree_changed && event.paths.iter().any(|path| path == base);
+    let touches_link = event.paths.iter().any(|path| path == config_path);
+    let config_file = |path: &PathBuf| is_watched_config_file(path, config_path, previous_paths);
+    let config_parent = |path: &PathBuf| {
+        path != config_path
+            && (previous_paths.config_links.contains(path)
+                || previous_paths
+                    .config_target
+                    .as_ref()
+                    .is_some_and(|file| file != path && file.starts_with(path)))
+    };
+    let touches_target_parent = path_tree_changed && event.paths.iter().any(config_parent);
+    let touches_config = touches_target_parent || event.paths.iter().any(config_file);
+    let config_moved_away = matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+    ) && event
+        .paths
+        .last()
+        .is_some_and(|path| path != base && !config_file(path) && !config_parent(path));
+    let removed = matches!(
+        event.kind,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+    );
+    let script_tree_changed =
+        path_tree_changed && event.paths.iter().any(|path| path == scripts_dir);
+    let touches_script = event.paths.iter().any(|path| {
+        path.parent() == Some(scripts_dir) && path.extension().is_some_and(|ext| ext == "lua")
+    });
+    let script_target_changed = event.paths.iter().any(|path| {
+        previous_paths.scripts.contains(path)
+            || (path_tree_changed && previous_paths.script_links.contains(path))
+            || (path.parent() == previous_paths.script_directory.as_deref()
+                && path.extension().is_some_and(|ext| ext == "lua"))
+    });
+    let script_target_parent_changed = path_tree_changed
+        && event.paths.iter().any(|path| {
+            previous_paths
+                .scripts
+                .iter()
+                .any(|file| file != path && file.starts_with(path))
+                || previous_paths
+                    .script_directory
+                    .as_ref()
+                    .is_some_and(|dir| dir.starts_with(path))
+        });
+    let link = (touches_config || touches_script || script_target_changed)
+        && event.paths.iter().any(|path| is_symlink(path));
+    let write_complete = write_complete(event.kind, link);
+    WatchEventImpact {
+        path_tree_changed,
+        base_changed,
+        activity: LinuxFileEvent::from_kind(event.kind),
+        removed,
+        refresh_paths: base_changed
+            || touches_target_parent
+            || script_tree_changed
+            || script_target_parent_changed
+            || (path_tree_changed && (touches_link || touches_script || script_target_changed)),
+        touches_config: touches_config || base_changed,
+        config_moved_away,
+        config_directory_created: (base_changed || touches_target_parent)
+            && matches!(event.kind, EventKind::Create(CreateKind::Folder)),
+        write_complete,
+        scripts_changed: script_tree_changed
+            || script_target_parent_changed
+            || ((touches_script || script_target_changed || base_changed)
+                && (write_complete || removed)),
+    }
+}
+
+fn is_watched_config_file(
+    path: &Path,
+    config_path: &Path,
+    paths: &WatchPaths,
+) -> bool {
+    path == config_path || paths.config_target.as_deref() == Some(path)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
+}
+
+pub(super) fn record_config_publication(
+    publication: &mut ConfigPublication,
+    deadline: Instant,
+    event: &Event,
+    event_generation: Option<ConfigGeneration>,
+    impact: &WatchEventImpact,
+    config_path: &Path,
+    refreshed_paths: &WatchPaths,
+) {
+    if !impact.touches_config {
+        return;
+    }
+
+    // A link replacement can publish a different file. Match the event's
+    // destination against the paths resolved after restoring the watches.
+    let is_config_file =
+        |path: &PathBuf| is_watched_config_file(path, config_path, refreshed_paths);
+    let is_config_link = |path: &PathBuf| {
+        (is_config_file(path) || refreshed_paths.config_links.contains(path)) && is_symlink(path)
+    };
+    let renamed_link = cfg!(target_os = "linux")
+        && matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+        )
+        && event.paths.last().is_some_and(is_config_link);
+    if impact.removed || impact.activity == LinuxFileEvent::Write || impact.config_moved_away {
+        publication.cancel();
+    } else if (impact.activity == LinuxFileEvent::Create && !impact.config_directory_created)
+        || renamed_link
+    {
+        let published_file = event
+            .paths
+            .iter()
+            .any(|path| is_config_file(path) || is_config_link(path));
+        let generation = if renamed_link {
+            event_generation
+        } else if published_file {
+            ConfigGeneration::read(config_path)
+        } else {
+            None
+        };
+        publication.created(generation, deadline);
+    } else if impact.write_complete || impact.config_directory_created {
+        // A new directory may already contain a saved config. Create and write
+        // events on the refreshed watch can still postpone reload until close.
+        publication.saved(save_confidence(event.kind), event_generation, deadline);
+    } else if impact.activity == LinuxFileEvent::Open && event.paths.iter().any(is_config_file) {
+        publication.opened(|| {
+            event
+                .paths
+                .iter()
+                .any(|path| is_config_file(path) && file_is_empty(path))
+        });
+    } else if impact.activity == LinuxFileEvent::CloseRead {
+        publication.closed_read(deadline);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinuxFileEvent {
+    Create,
+    Write,
+    Open,
+    CloseRead,
+    Other,
+}
+
+impl LinuxFileEvent {
+    fn from_kind(kind: EventKind) -> Self {
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+
+        if !cfg!(target_os = "linux") {
+            return Self::Other;
+        }
+        match kind {
+            // Hard links are published without open or close-write events under
+            // the new name.
+            EventKind::Create(_) => Self::Create,
+            EventKind::Modify(ModifyKind::Data(_)) => Self::Write,
+            EventKind::Access(AccessKind::Open(_)) => Self::Open,
+            EventKind::Access(AccessKind::Close(AccessMode::Read)) => Self::CloseRead,
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(super) fn file_is_empty(path: &Path) -> bool {
+    // IN_OPEN does not include the access mode. An empty new file might still
+    // be waiting for its first write. A later data modification invalidates a
+    // populated publication.
+    !path.metadata().is_ok_and(|metadata| metadata.len() != 0)
+}
+
+pub(super) fn write_complete(
+    kind: EventKind,
+    linked_file: bool,
+) -> bool {
+    confirmed_save(kind)
+        || match kind {
+            EventKind::Create(_) if linked_file => true,
+            EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ConfigReload;
+    use super::*;
+
+    #[test]
+    fn moving_the_previous_target_away_cancels_a_pending_save() {
+        let base = Path::new("config");
+        let config_path = base.join("config.toml");
+        let old_target = PathBuf::from("external/old.toml");
+        let new_target = PathBuf::from("external/new.toml");
+        let previous_paths = WatchPaths {
+            config_target: Some(old_target.clone()),
+            ..WatchPaths::default()
+        };
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(old_target)
+            .add_path(new_target.clone());
+        let impact = classify_watch_event(
+            &event,
+            &previous_paths,
+            &config_path,
+            base,
+            &base.join("scripts"),
+        );
+
+        let refreshed_paths = WatchPaths {
+            config_target: Some(new_target),
+            ..WatchPaths::default()
+        };
+        let mut publication = ConfigPublication::default();
+        let deadline = Instant::now();
+        publication.saved(ConfigReload::Unconfirmed, None, deadline);
+        record_config_publication(
+            &mut publication,
+            deadline,
+            &event,
+            None,
+            &impact,
+            &config_path,
+            &refreshed_paths,
+        );
+        assert_eq!(publication.deadline(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_create_at_a_previous_link_cannot_confirm_the_refreshed_target() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        use super::super::collect_link_paths;
+        use super::super::watched_file_target;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let config_path = base.join("config.toml");
+        let old_target = base.join("old.toml");
+        let new_target = base.join("new.toml");
+        let old_link = base.join("old-link");
+        fs::write(&old_target, "font_size = 18").unwrap();
+        symlink(&old_target, &old_link).unwrap();
+        symlink(&old_link, &config_path).unwrap();
+        let snapshot_paths = || {
+            let mut paths = WatchPaths {
+                config_target: watched_file_target(&config_path),
+                ..WatchPaths::default()
+            };
+            collect_link_paths(&config_path, &mut paths.config_links);
+            paths
+        };
+        let previous_paths = snapshot_paths();
+        fs::remove_file(&old_link).unwrap();
+        symlink(&old_target, &old_link).unwrap();
+        let event = Event::new(EventKind::Create(CreateKind::File)).add_path(old_link);
+
+        fs::write(&new_target, "font_size = 22").unwrap();
+        let replacement = base.join("replacement");
+        symlink(&new_target, &replacement).unwrap();
+        fs::rename(&replacement, &config_path).unwrap();
+        let impact = classify_watch_event(
+            &event,
+            &previous_paths,
+            &config_path,
+            &base,
+            &base.join("scripts"),
+        );
+        assert!(impact.touches_config);
+        assert!(impact.refresh_paths);
+
+        let refreshed_paths = snapshot_paths();
+        let mut publication = ConfigPublication::default();
+        let deadline = Instant::now();
+        record_config_publication(
+            &mut publication,
+            deadline,
+            &event,
+            None,
+            &impact,
+            &config_path,
+            &refreshed_paths,
+        );
+        // This reload has no generation attached, so it can read a newer file.
+        fs::write(&replacement, "font_size = 24").unwrap();
+        fs::rename(replacement, new_target).unwrap();
+        let (replacement, status) = publication.flush(&config_path, deadline).unwrap();
+        assert_eq!(replacement.unwrap().config.font_size, 24.0);
+        assert_eq!(status.confidence(), ConfigReload::Unconfirmed);
+    }
+}

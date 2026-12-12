@@ -9,7 +9,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use notify::Event;
-use notify::EventKind;
 use notify::RecommendedWatcher;
 use notify::RecursiveMode;
 use notify::Watcher;
@@ -24,13 +23,15 @@ use crate::schema::parse_config;
 
 mod catalog_events;
 mod publication;
+mod watch_event;
 
 use catalog_events::CatalogEvents;
 use publication::ConfigGeneration;
 use publication::ConfigPublication;
 use publication::ReloadStatus;
 use publication::confirmed_save;
-use publication::save_confidence;
+use watch_event::classify_watch_event;
+use watch_event::record_config_publication;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
@@ -762,36 +763,21 @@ fn watch_config_events(
             scripts_deadline = Some(deadline);
             continue;
         }
-        let path_tree_changed = matches!(
-            event.kind,
-            EventKind::Create(_)
-                | EventKind::Remove(_)
-                | EventKind::Modify(notify::event::ModifyKind::Name(_))
-        );
-        if path_tree_changed {
+        // A replacement can remove paths from the next watch set. Classify
+        // relevance and moves against the paths that were already watched.
+        let impact = classify_watch_event(&event, &paths, config_path, base, &scripts_dir);
+        if impact.path_tree_changed {
             discard_external_watches(&mut paths, &mut watcher, |dir| {
                 event.paths.iter().any(|path| dir.starts_with(path))
             });
         }
-        let base_changed = path_tree_changed && event.paths.iter().any(|path| path == base);
-        if base_changed {
+        if impact.base_changed {
             restore_config_dir_watch(&mut watcher, base);
         }
-        // A replacement can remove paths from the next watch set. Classify
-        // relevance and moves against the paths that were already watched.
-        let impact = classify_watch_event(
-            &event,
-            &paths,
-            config_path,
-            base,
-            &scripts_dir,
-            path_tree_changed,
-            base_changed,
-        );
         let catalog_change = catalog_events.record(
             &event,
             &paths.completions,
-            path_tree_changed,
+            impact.path_tree_changed,
             impact.removed,
             impact.activity,
         );
@@ -802,232 +788,20 @@ fn watch_config_events(
         if catalog_change.debounce {
             catalog_events.debounce(deadline);
         }
-        if impact.touches_config {
-            record_config_publication(
-                &mut publication,
-                deadline,
-                &event,
-                event_generation,
-                &impact,
-                config_path,
-                &paths,
-            );
-        }
+        let refreshed_paths = &paths;
+        record_config_publication(
+            &mut publication,
+            deadline,
+            &event,
+            event_generation,
+            &impact,
+            config_path,
+            refreshed_paths,
+        );
         if impact.scripts_changed {
             scripts_deadline = Some(deadline);
         }
     }
-}
-
-struct WatchEventImpact {
-    activity: LinuxFileEvent,
-    removed: bool,
-    refresh_paths: bool,
-    touches_config: bool,
-    config_moved_away: bool,
-    config_directory_created: bool,
-    write_complete: bool,
-    scripts_changed: bool,
-}
-
-fn classify_watch_event(
-    event: &Event,
-    previous_paths: &WatchPaths,
-    config_path: &Path,
-    base: &Path,
-    scripts_dir: &Path,
-    path_tree_changed: bool,
-    base_changed: bool,
-) -> WatchEventImpact {
-    use notify::event::CreateKind;
-    use notify::event::ModifyKind;
-    use notify::event::RenameMode;
-
-    let touches_link = event.paths.iter().any(|path| path == config_path);
-    let config_file = |path: &PathBuf| is_watched_config_file(path, config_path, previous_paths);
-    let config_parent = |path: &PathBuf| {
-        path != config_path
-            && (previous_paths.config_links.contains(path)
-                || previous_paths
-                    .config_target
-                    .as_ref()
-                    .is_some_and(|file| file != path && file.starts_with(path)))
-    };
-    let touches_target_parent = path_tree_changed && event.paths.iter().any(config_parent);
-    let touches_config = touches_target_parent || event.paths.iter().any(config_file);
-    let config_moved_away = matches!(
-        event.kind,
-        EventKind::Modify(ModifyKind::Name(RenameMode::Both))
-    ) && event
-        .paths
-        .last()
-        .is_some_and(|path| path != base && !config_file(path) && !config_parent(path));
-    let removed = matches!(
-        event.kind,
-        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
-    );
-    let script_tree_changed =
-        path_tree_changed && event.paths.iter().any(|path| path == scripts_dir);
-    let touches_script = event.paths.iter().any(|path| {
-        path.parent() == Some(scripts_dir) && path.extension().is_some_and(|ext| ext == "lua")
-    });
-    let script_target_changed = event.paths.iter().any(|path| {
-        previous_paths.scripts.contains(path)
-            || (path_tree_changed && previous_paths.script_links.contains(path))
-            || (path.parent() == previous_paths.script_directory.as_deref()
-                && path.extension().is_some_and(|ext| ext == "lua"))
-    });
-    let script_target_parent_changed = path_tree_changed
-        && event.paths.iter().any(|path| {
-            previous_paths
-                .scripts
-                .iter()
-                .any(|file| file != path && file.starts_with(path))
-                || previous_paths
-                    .script_directory
-                    .as_ref()
-                    .is_some_and(|dir| dir.starts_with(path))
-        });
-    let link = (touches_config || touches_script || script_target_changed)
-        && event.paths.iter().any(|path| is_symlink(path));
-    let write_complete = write_complete(event.kind, link);
-    WatchEventImpact {
-        activity: LinuxFileEvent::from_kind(event.kind),
-        removed,
-        refresh_paths: base_changed
-            || touches_target_parent
-            || script_tree_changed
-            || script_target_parent_changed
-            || (path_tree_changed && (touches_link || touches_script || script_target_changed)),
-        touches_config: touches_config || base_changed,
-        config_moved_away,
-        config_directory_created: (base_changed || touches_target_parent)
-            && matches!(event.kind, EventKind::Create(CreateKind::Folder)),
-        write_complete,
-        scripts_changed: script_tree_changed
-            || script_target_parent_changed
-            || ((touches_script || script_target_changed || base_changed)
-                && (write_complete || removed)),
-    }
-}
-
-fn is_watched_config_file(
-    path: &Path,
-    config_path: &Path,
-    paths: &WatchPaths,
-) -> bool {
-    path == config_path || paths.config_target.as_deref() == Some(path)
-}
-
-fn is_symlink(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
-}
-
-fn record_config_publication(
-    publication: &mut ConfigPublication,
-    deadline: Instant,
-    event: &Event,
-    event_generation: Option<ConfigGeneration>,
-    impact: &WatchEventImpact,
-    config_path: &Path,
-    refreshed_paths: &WatchPaths,
-) {
-    use notify::event::ModifyKind;
-    use notify::event::RenameMode;
-
-    // A link replacement can publish a different file. Match the event's
-    // destination against the paths resolved after restoring the watches.
-    let is_config_file =
-        |path: &PathBuf| is_watched_config_file(path, config_path, refreshed_paths);
-    let is_config_link = |path: &PathBuf| {
-        (is_config_file(path) || refreshed_paths.config_links.contains(path)) && is_symlink(path)
-    };
-    let renamed_link = cfg!(target_os = "linux")
-        && matches!(
-            event.kind,
-            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-        )
-        && event.paths.last().is_some_and(is_config_link);
-    if impact.removed || impact.activity == LinuxFileEvent::Write || impact.config_moved_away {
-        publication.cancel();
-    } else if (impact.activity == LinuxFileEvent::Create && !impact.config_directory_created)
-        || renamed_link
-    {
-        let published_file = event
-            .paths
-            .iter()
-            .any(|path| is_config_file(path) || is_config_link(path));
-        let generation = if renamed_link {
-            event_generation
-        } else if published_file {
-            ConfigGeneration::read(config_path)
-        } else {
-            None
-        };
-        publication.created(generation, deadline);
-    } else if impact.write_complete || impact.config_directory_created {
-        // A new directory may already contain a saved config. Create and write
-        // events on the refreshed watch can still postpone reload until close.
-        publication.saved(save_confidence(event.kind), event_generation, deadline);
-    } else if impact.activity == LinuxFileEvent::Open && event.paths.iter().any(is_config_file) {
-        publication.opened(|| {
-            event
-                .paths
-                .iter()
-                .any(|path| is_config_file(path) && file_is_empty(path))
-        });
-    } else if impact.activity == LinuxFileEvent::CloseRead {
-        publication.closed_read(deadline);
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LinuxFileEvent {
-    Create,
-    Write,
-    Open,
-    CloseRead,
-    Other,
-}
-
-impl LinuxFileEvent {
-    fn from_kind(kind: EventKind) -> Self {
-        use notify::event::AccessKind;
-        use notify::event::AccessMode;
-        use notify::event::ModifyKind;
-
-        if !cfg!(target_os = "linux") {
-            return Self::Other;
-        }
-        match kind {
-            // Hard links are published without open or close-write events under
-            // the new name.
-            EventKind::Create(_) => Self::Create,
-            EventKind::Modify(ModifyKind::Data(_)) => Self::Write,
-            EventKind::Access(AccessKind::Open(_)) => Self::Open,
-            EventKind::Access(AccessKind::Close(AccessMode::Read)) => Self::CloseRead,
-            _ => Self::Other,
-        }
-    }
-}
-
-fn file_is_empty(path: &Path) -> bool {
-    // IN_OPEN does not include the access mode. An empty new file might still
-    // be waiting for its first write. A later data modification invalidates a
-    // populated publication.
-    !path.metadata().is_ok_and(|metadata| metadata.len() != 0)
-}
-
-fn write_complete(
-    kind: EventKind,
-    linked_file: bool,
-) -> bool {
-    confirmed_save(kind)
-        || match kind {
-            EventKind::Create(_) if linked_file => true,
-            EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
-            _ => false,
-        }
 }
 
 #[derive(Default)]
@@ -1206,6 +980,11 @@ impl WatchPaths {
 
 #[cfg(test)]
 mod tests {
+    use notify::EventKind;
+
+    use super::publication::save_confidence;
+    #[cfg(target_os = "windows")]
+    use super::watch_event::write_complete;
     use super::*;
 
     #[test]

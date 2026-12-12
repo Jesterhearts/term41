@@ -9,10 +9,10 @@ use notify::EventKind;
 
 use super::CatalogLoads;
 use super::CompletionWatchPaths;
-use super::LinuxFileEvent;
 use super::PendingCreate;
-use super::file_is_empty;
-use super::write_complete;
+use super::watch_event::LinuxFileEvent;
+use super::watch_event::file_is_empty;
+use super::watch_event::write_complete;
 
 #[derive(Default)]
 pub(super) struct CatalogEvents {
