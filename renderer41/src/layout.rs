@@ -41,6 +41,36 @@ pub fn tab_bar_height(cell_height: u32) -> u32 {
     cell_height.saturating_add(cell_height.div_ceil(2))
 }
 
+/// Fit whole cells after reserving space for the window's tab bar and gutter.
+/// Even a zero-sized window yields a minimum grid of one column and one row.
+pub fn window_grid_dimensions(
+    fonts: &font41::FontSystem,
+    gutter_enabled: bool,
+    (width, height): (u32, u32),
+) -> (u32, u32) {
+    let gutter = if gutter_enabled {
+        compute_gutter_width(fonts.cell_width)
+    } else {
+        0
+    };
+    fonts.grid_dimensions(
+        width.saturating_sub(gutter),
+        height.saturating_sub(tab_bar_height(fonts.cell_height)),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn window_grid_dimensions_reserve_chrome_and_keep_a_minimum_grid() {
+    let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+    fonts.cell_width = 8;
+    fonts.cell_height = 16;
+    assert_eq!(window_grid_dimensions(&fonts, true, (80, 64)), (8, 2));
+    assert_eq!(window_grid_dimensions(&fonts, false, (80, 64)), (10, 2));
+    assert_eq!(window_grid_dimensions(&fonts, true, (0, 64)), (1, 2));
+    assert_eq!(window_grid_dimensions(&fonts, true, (80, 0)), (8, 1));
+}
+
 /// Center a scaled wallpaper over the window, keeping fractional crop edges.
 pub fn wallpaper_cover_rect(
     [window_w, window_h]: [f32; 2],

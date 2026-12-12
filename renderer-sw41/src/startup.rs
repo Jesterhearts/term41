@@ -56,6 +56,7 @@ use renderer41::layout::image_render_order;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::layout::terminal_block_y_offset_rows;
+use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
 use renderer41::paint::cell_background_spans;
@@ -846,16 +847,7 @@ pub fn startup_grid_dimensions(
     gutter_enabled: bool,
     size: winit::dpi::PhysicalSize<u32>,
 ) -> (u32, u32) {
-    let gutter = if gutter_enabled {
-        compute_gutter_width(fonts.cell_width)
-    } else {
-        0
-    };
-    fonts.grid_dimensions(
-        size.width.saturating_sub(gutter),
-        size.height
-            .saturating_sub(renderer41::layout::tab_bar_height(fonts.cell_height)),
-    )
+    window_grid_dimensions(fonts, gutter_enabled, (size.width, size.height))
 }
 
 impl TerminalFrameCache {

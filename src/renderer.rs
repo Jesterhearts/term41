@@ -4,15 +4,16 @@ mod input_encoding;
 mod pasted_background;
 pub(crate) mod script_status;
 pub(crate) mod sticky_prompt;
+pub(crate) mod tab_launch;
 mod tab_ui;
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+#[cfg(feature = "hardware-accelerated")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -42,8 +43,6 @@ use winit::window::Window;
 
 #[cfg(any(feature = "hardware-accelerated", test))]
 use self::sticky_prompt::apply_to_snapshot as apply_sticky_prompt;
-use crate::INITIAL_COLS;
-use crate::INITIAL_ROWS;
 use crate::app::WindowLifecycleEvent;
 use crate::app::WindowProxy;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
@@ -209,8 +208,7 @@ pub struct RenderHost {
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
     wallpaper_paste: Option<WallpaperPasteWorker>,
-    queued_tab_launches: VecDeque<(session::SessionLaunch, u64)>,
-    tab_launch: Option<PendingTabLaunch>,
+    tab_launches: tab_launch::TabLaunches,
     input_state: Arc<Mutex<InputState>>,
 
     should_exit: bool,
@@ -408,88 +406,6 @@ pub(crate) fn prepare_terminal_frame(
     })
 }
 
-const TAB_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_TAB_LAUNCH_WORKERS: usize = 8;
-static TAB_LAUNCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn tab_launch_cleanup_pending() -> bool {
-    TAB_LAUNCH_WORKERS.load(Ordering::Acquire) != 0
-}
-
-struct TabLaunchWorker<'a>(&'a AtomicUsize);
-
-impl<'a> TabLaunchWorker<'a> {
-    fn acquire(workers: &'a AtomicUsize) -> std::io::Result<Self> {
-        workers
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_TAB_LAUNCH_WORKERS).then_some(count + 1)
-            })
-            .map_err(|_| std::io::Error::other("too many tab setups are still running"))?;
-        Ok(Self(workers))
-    }
-}
-
-impl Drop for TabLaunchWorker<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct PendingTabLaunch {
-    focus_request: u64,
-    deadline: Instant,
-    canceled: Arc<AtomicBool>,
-    result: mpsc::Receiver<(Instant, std::io::Result<session::Session>)>,
-}
-
-impl Drop for PendingTabLaunch {
-    fn drop(&mut self) {
-        self.canceled.store(true, Ordering::Release);
-    }
-}
-
-fn spawn_tab_launch_worker(
-    worker: TabLaunchWorker<'static>,
-    focus_request: u64,
-    deadline: Instant,
-    wake: Arc<OnceLock<Thread>>,
-    prepare: impl FnOnce(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<session::Session>
-    + Send
-    + 'static,
-) -> std::io::Result<PendingTabLaunch> {
-    let (finished, result) = mpsc::sync_channel(1);
-    let canceled = Arc::new(AtomicBool::new(false));
-    let worker_canceled = canceled.clone();
-    std::thread::Builder::new()
-        .name("tab-session".into())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let check_running = || {
-                    if worker_canceled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-                    } else {
-                        Ok(())
-                    }
-                };
-                check_running()?;
-                prepare(&check_running)
-            }))
-            .unwrap_or_else(|_| Err(std::io::Error::other("tab setup panicked")));
-            let finished_at = Instant::now();
-            if finished_at < deadline && !worker_canceled.load(Ordering::Acquire) {
-                let _ = finished.send((finished_at, result));
-                drop(worker);
-                crate::unpark_thread_if_started(&wake);
-            }
-        })?;
-    Ok(PendingTabLaunch {
-        focus_request,
-        deadline,
-        canceled,
-        result,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // PTY processing runs on a separate thread. Each byte chunk is parsed and
 // applied under the terminal lock; effects are delivered after releasing it.
@@ -550,8 +466,7 @@ impl RenderHost {
             #[cfg(feature = "hardware-accelerated")]
             ime_cursor_area: None,
             wallpaper_paste: None,
-            queued_tab_launches: VecDeque::new(),
-            tab_launch: None,
+            tab_launches: Default::default(),
             input_state,
             should_exit: false,
             waiting_for_recordings: false,
@@ -883,12 +798,11 @@ impl RenderHost {
             self.active_tab_id = self.tabs[0].id;
         }
         self.sync_tab_font_dimensions();
-        self.sync_input_state();
         self.sync_active_input_tab();
     }
 
     pub(crate) fn drain_child_exit_notifications(&mut self) {
-        let launch_pending = self.tab_launch.is_some() || !self.queued_tab_launches.is_empty();
+        let launch_pending = self.tab_launches.has_pending();
         while !self.should_exit
             && let Some(tab) = self.tabs.iter().find(|tab| {
                 !self.has_uncommitted_attachment(tab.id)
@@ -1028,7 +942,6 @@ impl RenderHost {
 
         self.reset_glyph_atlas();
         self.sync_tab_font_dimensions();
-        self.sync_input_state();
         self.sync_software_layout();
     }
 
@@ -1102,15 +1015,7 @@ impl RenderHost {
                 self.run_action(*action);
             }
             RenderEvent::SpawnNewTab(launch, focus_request) => {
-                if self.queued_tab_launches.len() < 128 {
-                    self.queued_tab_launches
-                        .push_back((launch.clone(), *focus_request));
-                } else {
-                    self.report_tab_launch_failure(
-                        *focus_request,
-                        std::io::Error::other("too many pending tabs"),
-                    );
-                }
+                self.enqueue_tab_launch(launch, *focus_request);
             }
             RenderEvent::SetActiveTab(tab_id, focus_request) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
@@ -1489,7 +1394,14 @@ impl RenderHost {
     }
 
     fn recalculate_grid_size(&mut self) {
-        if let Some((cols, rows)) = self.current_window_grid_size() {
+        self.sync_active_tab_grid(self.current_window_grid_size());
+    }
+
+    fn sync_active_tab_grid(
+        &mut self,
+        grid_size: Option<(u32, u32)>,
+    ) {
+        if let Some((cols, rows)) = grid_size {
             self.window_resize_epoch += 1;
             let epoch = self.window_resize_epoch;
             if let Some(tab) = self
@@ -1509,159 +1421,17 @@ impl RenderHost {
         if width == 0 || height == 0 {
             return None;
         }
-        let gutter_px = if self.config.gutter {
-            compute_gutter_width(self.font_system.cell_width)
-        } else {
-            0
-        };
-        let usable_width = width.saturating_sub(gutter_px);
-        let tab_bar_px = renderer41::layout::tab_bar_height(self.font_system.cell_height);
-        let usable_height = height.saturating_sub(tab_bar_px);
-        Some(
-            self.font_system
-                .grid_dimensions(usable_width, usable_height),
-        )
+        Some(renderer41::layout::window_grid_dimensions(
+            &self.font_system,
+            self.config.gutter,
+            self.window_size,
+        ))
     }
 
     // -- Tab management -----------------------------------------------------
 
     fn active_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active_tab_id)
-    }
-
-    fn can_advance_tab_launches(&self) -> bool {
-        !self.waiting_for_recordings && !self.quit_window_pending()
-    }
-
-    fn tab_launch_wait(&self) -> Option<Duration> {
-        let pending = self.tab_launch.as_ref()?;
-        self.can_advance_tab_launches()
-            .then(|| pending.deadline.saturating_duration_since(Instant::now()))
-    }
-
-    fn advance_tab_launches(&mut self) {
-        if let Some(pending) = &self.tab_launch {
-            let result = match pending.result.try_recv() {
-                Ok((finished_at, result)) if finished_at < pending.deadline => result,
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < pending.deadline => return,
-                Err(mpsc::TryRecvError::Disconnected) if Instant::now() < pending.deadline => {
-                    Err(std::io::Error::other("tab setup worker stopped"))
-                }
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "tab setup timed out",
-                )),
-            };
-            let focus_request = pending.focus_request;
-            self.tab_launch.take();
-            match result {
-                Ok(session) => self.install_new_tab(session, focus_request),
-                Err(error) => self.report_tab_launch_failure(focus_request, error),
-            }
-        }
-        while let Some((launch, focus_request)) = self.queued_tab_launches.pop_front() {
-            match self.start_tab_launch(launch, focus_request) {
-                Ok(pending) => {
-                    self.tab_launch = Some(pending);
-                    break;
-                }
-                Err(error) => self.report_tab_launch_failure(focus_request, error),
-            }
-        }
-    }
-
-    fn report_tab_launch_failure(
-        &self,
-        focus_request: u64,
-        error: std::io::Error,
-    ) {
-        self.proxy.send_event(WindowMessage::NewInputTabFailed {
-            focus_request,
-            tab_id: self.active_tab().map(|tab| tab.id),
-            error,
-        });
-    }
-
-    fn start_tab_launch(
-        &self,
-        launch: session::SessionLaunch,
-        focus_request: u64,
-    ) -> std::io::Result<PendingTabLaunch> {
-        let worker = TabLaunchWorker::acquire(&TAB_LAUNCH_WORKERS)?;
-        let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
-        let id = session::next_tab_id();
-        let (cols, rows) = self
-            .current_window_grid_size()
-            .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
-        let mut session_config = self.config.clone();
-        session_config.command_editor.enabled =
-            self.input_state.lock().command_editor_config.enabled;
-        let launch_directory = self.launch_directory.clone();
-        let resize_epoch = self.window_resize_epoch;
-        let fonts = self.font_system.fork();
-        let wake = self.render_thread_handle.clone();
-        let events = self.proxy.event_sender();
-        spawn_tab_launch_worker(
-            worker,
-            focus_request,
-            deadline,
-            wake.clone(),
-            move |check_running| {
-                let launch = launch.prepare()?;
-                check_running()?;
-                session::spawn_session(
-                    session::SessionRequest {
-                        id,
-                        cols,
-                        rows,
-                        scrollback_lines: session_config.scrollback_lines,
-                        cwd: launch.cwd.or(launch_directory),
-                        command: None,
-                        environment: launch.environment,
-                        umask: launch.umask,
-                        window_sync_epoch: resize_epoch,
-                    },
-                    &session_config,
-                    &fonts,
-                    wake,
-                    events,
-                )
-            },
-        )
-    }
-
-    fn install_new_tab(
-        &mut self,
-        session: session::Session,
-        focus_request: u64,
-    ) {
-        let id = session.tab.id;
-        let latest = config();
-        grid::apply_tab_settings(&session.tab, &latest);
-        update_terminal_cell_dimensions(&session.tab, &self.font_system);
-        self.tabs.push(session.tab);
-        let foreground = {
-            let state = self.input_state.lock();
-            let foreground = state.tab_focus_generation == focus_request;
-            if foreground {
-                self.active_tab_id = id;
-            }
-            foreground
-        };
-        if foreground {
-            self.recalculate_grid_size();
-        } else {
-            self.sync_input_state();
-        }
-
-        // The window thread installs the input endpoint and sets visibility
-        // before the child can query its new terminal.
-        self.proxy.send_event(WindowMessage::OpenInputTab {
-            focus_request,
-            tab_id: id,
-            endpoint: Box::new(session.endpoint),
-            start_terminal: session.start_terminal,
-        });
     }
 
     fn handle_child_exited(
@@ -1705,15 +1475,19 @@ impl RenderHost {
             self.active_tab_id = self.tabs[new_idx].id;
         }
         self.recalculate_grid_size();
-        self.sync_input_state();
         self.sync_active_input_tab();
     }
 
     // -- Config -------------------------------------------------------------
 
     fn reload_config(&mut self) {
-        let cfg = config();
+        self.apply_config(config());
+    }
 
+    fn apply_config(
+        &mut self,
+        cfg: Config,
+    ) {
         for tab in &mut self.tabs {
             grid::apply_tab_settings(tab, &cfg);
         }
@@ -1754,7 +1528,8 @@ impl RenderHost {
                 .send_event(WindowMessage::CommandEditorConfigChanged);
         }
 
-        if cfg.gutter != self.config.gutter {
+        let gutter_changed = cfg.gutter != self.config.gutter;
+        if gutter_changed {
             self.config.gutter = cfg.gutter;
             if !cfg.gutter {
                 let popup = self.input_state.lock().gutter_popup.take();
@@ -1769,8 +1544,6 @@ impl RenderHost {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_gutter_enabled(cfg.gutter);
             }
-            self.recalculate_grid_size();
-            self.sync_input_state();
         }
 
         if cfg.dpi_scale != self.requested_dpi_scale {
@@ -1784,16 +1557,20 @@ impl RenderHost {
         let fonts_changed = cfg.fonts != self.config.fonts;
         let size_changed = (cfg.font_size - self.config.font_size).abs() > f32::EPSILON;
         let ss_changed = cfg.font_supersampling != self.config.font_supersampling;
+        let font_layout_changed = fonts_changed || size_changed || ss_changed;
         let new_tab_text_changed = cfg.new_tab_text != self.config.new_tab_text;
-        if fonts_changed || size_changed || ss_changed {
+        // Resize once with both changes: a narrower intermediate grid can
+        // reflow and evict scrollback even if the final grid is wider.
+        if font_layout_changed {
             self.font_system
                 .reload(cfg.fonts.clone(), cfg.font_size, cfg.font_supersampling);
             self.reset_glyph_atlas();
-            self.sync_tab_font_dimensions();
             self.config.fonts = cfg.fonts.clone();
             self.config.font_size = cfg.font_size;
             self.config.font_supersampling = cfg.font_supersampling;
-            self.sync_input_state();
+            self.sync_tab_font_dimensions();
+        } else if gutter_changed {
+            self.recalculate_grid_size();
         }
         if new_tab_text_changed {
             self.config.new_tab_text = cfg.new_tab_text;
@@ -2164,14 +1941,14 @@ impl RenderHost {
     }
 
     fn sync_tab_font_dimensions(&mut self) {
-        let active_will_resize = self.current_window_grid_size().is_some();
+        let grid_size = self.current_window_grid_size();
         for tab in &self.tabs {
-            if active_will_resize && tab.id == self.active_tab_id {
+            if grid_size.is_some() && tab.id == self.active_tab_id {
                 continue;
             }
             update_terminal_cell_dimensions(tab, &self.font_system);
         }
-        self.recalculate_grid_size();
+        self.sync_active_tab_grid(grid_size);
     }
 
     fn sync_active_input_tab(&self) {
@@ -2711,6 +2488,59 @@ pub(crate) mod test_support {
 
 #[cfg(all(test, unix))]
 #[test]
+fn combined_gutter_and_font_reload_keeps_scrollback() {
+    use terminal41::TerminalProcessor;
+    use terminal41::view::rendered_rows_len;
+
+    use self::test_support::connect_renderer;
+    use self::test_support::test_tab_pty;
+    use crate::window_host::headless_host;
+
+    let (mut window, _messages) = headless_host();
+    let id = TabId(1);
+    let mut renderer = connect_renderer(&mut window, id);
+    let scrollback_lines = 40;
+    let config = Config {
+        font_size: 16.0,
+        gutter: false,
+        scrollback_lines,
+        ..Config::default()
+    };
+    renderer.config = config.clone();
+    let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
+    grid::apply_tab_settings(&tab, &config);
+    renderer.accept_startup_tabs(vec![tab]);
+
+    let old_cell_width = renderer.font_system.cell_width;
+    let old_cell_height = renderer.font_system.cell_height;
+    renderer.handle_render_event(&RenderEvent::Resized {
+        width: 10 * old_cell_width,
+        height: 4 * old_cell_height + renderer41::layout::tab_bar_height(old_cell_height),
+    });
+    let document_rows = (4 + scrollback_lines) as usize;
+    let retained_rows =
+        |terminal: &terminal41::Terminal| rendered_rows_len(terminal.active(), terminal.viewport());
+    {
+        let mut terminal = renderer.tabs[0].terminal.lock();
+        let mut processor = TerminalProcessor::new();
+        let output = vec!["0123456789"; document_rows].join("\r\n");
+        processor.process_bytes(&mut terminal, output.as_bytes());
+        assert_eq!(retained_rows(&terminal), document_rows);
+    }
+
+    renderer.apply_config(Config {
+        font_size: 8.0,
+        gutter: true,
+        ..config
+    });
+
+    let terminal = renderer.tabs[0].terminal.lock();
+    assert!(terminal.viewport().cols >= 10);
+    assert_eq!(retained_rows(&terminal), document_rows);
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     use self::test_support::connect_renderer;
     use self::test_support::test_tab_pty;
@@ -2835,423 +2665,6 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
         read_pty_until(&mut readers[1], b"survived", timeout),
         b"survived"
     );
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
-    use winit::event::Ime;
-    use winit::event::WindowEvent;
-
-    use self::test_support::connect_renderer;
-    use self::test_support::deliver_window_messages;
-    use self::test_support::test_tab_pty;
-    use crate::window_host::headless_host;
-    use crate::window_host::read_pty_until;
-
-    for selection_reaches_renderer_first in [true, false] {
-        let (mut window, messages) = headless_host();
-        let [original, selected, opened] = [TabId(1), TabId(2), TabId(3)];
-        let mut renderer = connect_renderer(&mut window, original);
-        let timeout = Duration::from_secs(5);
-        let make_ready_tab = |id| {
-            let (tab, endpoint, mut reader) =
-                test_tab_pty(id, "stty raw -echo; printf ready; exec cat");
-            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
-            (tab, endpoint, reader)
-        };
-        let (original_tab, original_endpoint, _original_reader) = make_ready_tab(original);
-        let (selected_tab, selected_endpoint, mut selected_reader) = make_ready_tab(selected);
-        window.input.endpoints.insert(original, original_endpoint);
-        window.input.endpoints.insert(selected, selected_endpoint);
-        renderer.accept_startup_tabs(vec![original_tab, selected_tab]);
-        deliver_window_messages(&mut window, &messages);
-        assert_eq!(window.input.active_tab, Some(original));
-
-        assert!(crate::window_host::input::run_local_action(
-            &mut window,
-            Action::NewTab,
-            original
-        ));
-        window.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
-        let event = renderer.event_rx.try_recv().unwrap();
-        renderer.handle_render_event(&event);
-        let (_, focus_request) = renderer.queued_tab_launches.pop_front().unwrap();
-        let (finish, result) = mpsc::channel();
-        renderer.tab_launch = Some(PendingTabLaunch {
-            focus_request,
-            deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-            canceled: Default::default(),
-            result,
-        });
-
-        assert!(crate::window_host::input::run_local_action(
-            &mut window,
-            Action::NextTab,
-            original
-        ));
-        assert_eq!(window.input.active_tab, Some(selected));
-        if selection_reaches_renderer_first {
-            renderer.drain_render_events();
-            deliver_window_messages(&mut window, &messages);
-        }
-
-        let (tab, endpoint, mut opened_reader) = make_ready_tab(opened);
-        let (started, start) = mpsc::channel();
-        finish
-            .send((
-                Instant::now(),
-                Ok(session::Session {
-                    tab,
-                    endpoint,
-                    start_terminal: Box::new(move || {
-                        started.send(()).unwrap();
-                        Ok(())
-                    }),
-                }),
-            ))
-            .unwrap();
-        renderer.advance_tab_launches();
-        assert_eq!(
-            renderer.active_tab_id,
-            if selection_reaches_renderer_first {
-                selected
-            } else {
-                original
-            }
-        );
-        deliver_window_messages(&mut window, &messages);
-        assert_eq!(window.input.active_tab, Some(selected));
-        start.try_recv().unwrap();
-
-        renderer.drain_render_events();
-        deliver_window_messages(&mut window, &messages);
-        assert_eq!(renderer.active_tab_id, selected);
-        assert_eq!(window.input.active_tab, Some(selected));
-        assert!(window.input.pending_tab_focus.is_none());
-        assert_eq!(
-            window.render.input_state.lock().tab_order,
-            [original, selected, opened]
-        );
-        window.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
-        window
-            .input
-            .endpoints
-            .get_mut(&opened)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut opened_reader, b"|", timeout), b"|");
-        assert_eq!(
-            read_pty_until(&mut selected_reader, b"fresh", timeout),
-            b"fresh"
-        );
-    }
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn last_shell_exit_waits_for_new_tab_launch_but_explicit_close_does_not() {
-    use self::test_support::connect_renderer;
-    use self::test_support::test_tab_pty;
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-    for (outcome, late) in [
-        (Some(true), false),
-        (Some(true), true),
-        (Some(false), false),
-        (None, false),
-    ] {
-        let (mut window, messages) = headless_host();
-        let [original, replacement] = [TabId(1), TabId(2)];
-        let mut renderer = connect_renderer(&mut window, original);
-        let (tab, _endpoint, _) = test_tab_pty(original, "exec cat");
-        let route = tab.route.clone();
-        route.exited.store(true, Ordering::Release);
-        route.output_drained.store(true, Ordering::Release);
-        renderer.tabs.push(tab);
-
-        renderer.handle_render_event(&RenderEvent::SpawnNewTab(Default::default(), 0));
-        renderer.drain_child_exit_notifications();
-        assert!(!route.reported_exit.load(Ordering::Acquire));
-        assert!(messages.try_recv().is_err());
-
-        let (_, focus_request) = renderer.queued_tab_launches.pop_front().unwrap();
-        let (finish, result) = mpsc::channel();
-        let canceled = Arc::new(AtomicBool::new(false));
-        renderer.tab_launch = Some(PendingTabLaunch {
-            focus_request,
-            deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
-            canceled: canceled.clone(),
-            result,
-        });
-        renderer.drain_child_exit_notifications();
-        assert!(!route.reported_exit.load(Ordering::Acquire));
-        assert!(messages.try_recv().is_err());
-
-        if let Some(succeeded) = outcome {
-            let deadline = Instant::now();
-            renderer.tab_launch.as_mut().unwrap().deadline = deadline;
-            let finished_at = if late {
-                deadline
-            } else {
-                deadline - Duration::from_millis(1)
-            };
-            finish
-                .send((
-                    finished_at,
-                    if succeeded {
-                        let (tab, endpoint, _) = test_tab_pty(replacement, "exec cat");
-                        Ok(session::Session {
-                            tab,
-                            endpoint,
-                            start_terminal: Box::new(|| Ok(())),
-                        })
-                    } else {
-                        Err(std::io::Error::other("test launch failure"))
-                    },
-                ))
-                .unwrap();
-            renderer.drain_render_events();
-            renderer.drain_child_exit_notifications();
-            assert!(route.reported_exit.load(Ordering::Acquire));
-            assert!(!renderer.should_exit);
-            if succeeded && !late {
-                assert_eq!(renderer.tabs.len(), 1);
-                assert_eq!(renderer.active_tab_id, replacement);
-                assert!(messages.try_iter().all(|message| !matches!(
-                    message,
-                    AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { .. })
-                )));
-                continue;
-            }
-            assert!(matches!(
-                messages.try_recv(),
-                Ok(AppEvent::Window(_, WindowMessage::NewInputTabFailed { error, .. }))
-                    if (error.kind() == std::io::ErrorKind::TimedOut) == late
-            ));
-        } else {
-            window
-                .render
-                .event_tx
-                .send(RenderEvent::Action(Action::CloseWindow))
-                .unwrap();
-            renderer.drain_render_events();
-        }
-        assert!(matches!(
-            messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { tabs }))
-                if tabs == [original]
-        ));
-        window
-            .render
-            .event_tx
-            .send(RenderEvent::CloseWindowAfterRecordings(vec![original]))
-            .unwrap();
-        renderer.drain_render_events();
-        assert!(renderer.should_exit);
-        drop(renderer);
-        assert!(canceled.load(Ordering::Acquire));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn stalled_tab_launch_releases_the_slot_without_releasing_the_worker() {
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
-    static WORKERS: AtomicUsize = AtomicUsize::new(0);
-    let (window, messages) = headless_host();
-    let mut renderer = RenderHost::new(
-        mpsc::channel().1,
-        mpsc::channel().1,
-        Default::default(),
-        window.render.event_proxy.clone(),
-        FontSystem::new(None, 16.0, 1),
-        Config::default(),
-        window.render.input_state.clone(),
-        Default::default(),
-        TabId(1),
-        None,
-    );
-    let (started, running) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    let (checked, cancellation) = mpsc::channel();
-    let deadline = Instant::now() + TAB_LAUNCH_TIMEOUT;
-    renderer.tab_launch = Some(
-        spawn_tab_launch_worker(
-            TabLaunchWorker::acquire(&WORKERS).unwrap(),
-            7,
-            deadline,
-            Default::default(),
-            move |check_running| {
-                started.send(()).unwrap();
-                blocked.recv().unwrap();
-                checked.send(check_running()).unwrap();
-                Err(std::io::Error::other("late result"))
-            },
-        )
-        .unwrap(),
-    );
-    running.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(
-        renderer
-            .tab_launch_wait()
-            .is_some_and(|wait| !wait.is_zero())
-    );
-    renderer.advance_tab_launches();
-    assert!(messages.try_recv().is_err());
-
-    let pending = renderer.tab_launch.as_mut().unwrap();
-    let canceled = pending.canceled.clone();
-    pending.deadline = Instant::now();
-    assert_eq!(renderer.tab_launch_wait(), Some(Duration::ZERO));
-    renderer.advance_tab_launches();
-    assert!(renderer.tab_launch.is_none());
-    assert!(canceled.load(Ordering::Acquire));
-    assert!(matches!(
-        messages.try_recv().unwrap(),
-        AppEvent::Window(_, WindowMessage::NewInputTabFailed { focus_request: 7, error, .. })
-            if error.kind() == std::io::ErrorKind::TimedOut
-    ));
-    let permits: Vec<_> = (1..MAX_TAB_LAUNCH_WORKERS)
-        .map(|_| TabLaunchWorker::acquire(&WORKERS).unwrap())
-        .collect();
-    assert!(TabLaunchWorker::acquire(&WORKERS).is_err());
-    drop(permits);
-    assert_eq!(WORKERS.load(Ordering::Acquire), 1);
-    release.send(()).unwrap();
-    assert_eq!(
-        cancellation
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::Interrupted
-    );
-    assert!(messages.try_recv().is_err());
-}
-
-#[cfg(test)]
-#[test]
-fn software_renderer_wakes_for_a_tab_launch_timeout_without_a_worker_reply() {
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
-    let (window, messages) = headless_host();
-    let (events, incoming) = mpsc::channel();
-    let (finished, result) = mpsc::channel();
-    let proxy = window.render.event_proxy.clone();
-    let input_state = window.render.input_state.clone();
-    let thread_handle = window.render.thread_handle.clone();
-    let render_thread = std::thread::spawn(move || {
-        let mut renderer = RenderHost::new(
-            incoming,
-            mpsc::channel().1,
-            Default::default(),
-            proxy,
-            FontSystem::new(None, 16.0, 1),
-            Config::default(),
-            input_state,
-            thread_handle,
-            TabId(1),
-            None,
-        );
-        renderer.tab_launch = Some(PendingTabLaunch {
-            focus_request: 7,
-            deadline: Instant::now() + Duration::from_millis(20),
-            canceled: Default::default(),
-            result,
-        });
-        renderer.run_software_frames();
-    });
-    let until = Instant::now() + Duration::from_secs(5);
-    let received = loop {
-        match messages.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(AppEvent::Window(
-                _,
-                WindowMessage::NewInputTabFailed {
-                    focus_request: 7,
-                    error,
-                    ..
-                },
-            )) => {
-                break error.kind() == std::io::ErrorKind::TimedOut;
-            }
-            Ok(_) => continue,
-            Err(_) => break false,
-        }
-    };
-    drop(events);
-    render_thread.thread().unpark();
-    render_thread.join().unwrap();
-    drop(finished);
-    assert!(received);
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
-    let (mut window, events) = crate::window_host::headless_host();
-    let id = TabId(1);
-    let mut config = Config::default();
-    config.shell_integration.hooks = false;
-    config.command_editor.enabled = false;
-    window
-        .render
-        .input_state
-        .lock()
-        .command_editor_config
-        .enabled = false;
-    let mut renderer = RenderHost::new(
-        mpsc::channel().1,
-        mpsc::channel().1,
-        Default::default(),
-        window.render.event_proxy.clone(),
-        FontSystem::new(None, 16.0, 1),
-        config,
-        window.render.input_state.clone(),
-        Default::default(),
-        id,
-        None,
-    );
-    crate::window_host::input::run_local_action(&mut window, Action::ToggleCommandEditor, id);
-    let home = tempfile::tempdir().unwrap();
-    let pending = renderer
-        .start_tab_launch(
-            session::SessionLaunch {
-                environment: Some(
-                    vec![
-                        ("SHELL".into(), "/bin/bash".into()),
-                        ("HOME".into(), home.path().as_os_str().to_owned()),
-                        ("PATH".into(), "/usr/bin:/bin".into()),
-                    ]
-                    .into(),
-                ),
-                umask: Some(0o077),
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap();
-    let (_, session) = pending.result.recv_timeout(Duration::from_secs(5)).unwrap();
-    let session = session.unwrap();
-    let id = session.tab.id;
-    renderer.install_new_tab(session, pending.focus_request);
-    assert_eq!(renderer.active_tab_id, id);
-    let endpoint = events
-        .try_iter()
-        .find_map(|event| match event {
-            crate::app::AppEvent::Window(_, WindowMessage::OpenInputTab { endpoint, .. }) => {
-                Some(endpoint)
-            }
-            _ => None,
-        })
-        .expect("new tab input endpoint");
-    assert_eq!(endpoint.hooked_shell, Some(hooks41::Shell::Bash));
-    assert_eq!(endpoint.launch_umask, Some(0o077));
 }
 
 #[cfg(all(test, unix))]

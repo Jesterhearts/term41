@@ -2186,7 +2186,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             );
         let children_pending = self.local_session_workers.load(Ordering::Acquire) != 0
             || self.forwarded_session_workers.load(Ordering::Acquire) != 0
-            || crate::renderer::tab_launch_cleanup_pending()
+            || crate::renderer::tab_launch::tab_launch_cleanup_pending()
             || pty_pipe41::child_cleanup_pending()
             || crate::scripting::script_cleanup_pending();
         let child_cleanup_pending = wait_for_child_cleanup(
