@@ -25,6 +25,15 @@ pub(crate) struct CommandEditorContext {
     pub(crate) bash_multiline_replay: bool,
 }
 
+impl CommandEditorContext {
+    pub(super) fn can_replay_multiline(
+        &self,
+        shell: Option<hooks41::Shell>,
+    ) -> bool {
+        shell == Some(hooks41::Shell::Bash) && self.bracketed_paste && self.bash_multiline_replay
+    }
+}
+
 pub(crate) fn completion_directory(terminal: &Terminal) -> Option<&std::path::Path> {
     terminal
         .shell_prompt_directory()

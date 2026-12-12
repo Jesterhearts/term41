@@ -304,13 +304,11 @@ pub(crate) fn sync_shell_input(
             _ => Ok(false),
         };
     }
-    if command_editor_input_context(&terminal).is_none() {
+    let Some(context) = command_editor_input_context(&terminal) else {
         return Ok(false);
-    }
-    let bracketed_paste = terminal.modes.bracketed_paste;
-    let bash_replay = target.hooked_shell == Some(hooks41::Shell::Bash)
-        && bracketed_paste
-        && terminal.bash_multiline_replay();
+    };
+    let bracketed_paste = context.bracketed_paste;
+    let bash_replay = context.can_replay_multiline(target.hooked_shell);
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
     let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();

@@ -316,6 +316,7 @@ pub(crate) fn command_editor_settings(
     history_entries: Vec<HistoryEntry>,
     path_completion: PathCompletionSource,
 ) -> EditorSettings {
+    let allow_multiline_history = context.can_replay_multiline(shell);
     EditorSettings {
         completion_words: config.completions.clone(),
         command_words: catalog.names(),
@@ -325,8 +326,7 @@ pub(crate) fn command_editor_settings(
         current_dir: context.filesystem_dir,
         home_dir,
         max_history: config.max_history,
-        allow_multiline_history: context.bracketed_paste
-            && (shell != Some(hooks41::Shell::Bash) || context.bash_multiline_replay),
+        allow_multiline_history,
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: path_completion_syntax(shell),
         path_completion,

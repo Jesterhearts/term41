@@ -3801,6 +3801,54 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn zsh_history_skips_multiline_and_tab_entries_with_bracketed_paste() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        let (mut host, _) = headless_host();
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("keyboard-test"));
+        term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+        let (mut endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        endpoint.hooked_shell = Some(hooks41::Shell::Zsh);
+        for command in ["older", "tab\tentry", "new", "multi\nline"] {
+            endpoint.command_editor.record_submission(command, 20);
+        }
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        let press = |host: &mut WindowHost, key, code| {
+            paste_test_key(host, Key::Named(key), code, false);
+            handle_key_release(host, PhysicalKey::Code(code));
+        };
+        handle_ime_commit(&mut host, "draft");
+        press(&mut host, NamedKey::ArrowLeft, KeyCode::ArrowLeft);
+
+        for (key, code, text, cursor) in [
+            (NamedKey::ArrowUp, KeyCode::ArrowUp, "new", 3),
+            (NamedKey::ArrowUp, KeyCode::ArrowUp, "older", 5),
+            (NamedKey::ArrowDown, KeyCode::ArrowDown, "new", 3),
+            (NamedKey::ArrowDown, KeyCode::ArrowDown, "draft", 4),
+        ] {
+            press(&mut host, key, code);
+            let state = host.render.input_state.lock();
+            let view = &state.command_editor_views[&tab];
+            assert_eq!((view.text.as_str(), view.cursor), (text, cursor));
+            assert!(state.toast.is_none());
+        }
+        let expected = b"\x1b[200~draft\x1b[201~\x1b[D\x1b[C\x7f\x7f\x7f\x7f\x7f\x1b[200~new\x1b[201~\
+                         \x7f\x7f\x7f\x1b[200~older\x1b[201~\x7f\x7f\x7f\x7f\x7f\x1b[200~new\x1b[201~\
+                         \x7f\x7f\x7f\x1b[200~draft\x1b[201~\x1b[D";
+        assert_eq!(read_pty_until(&mut reader, expected, timeout), expected);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn bash_multiline_up_down_replay_preserves_the_live_buffer_and_exact_cursor() {
