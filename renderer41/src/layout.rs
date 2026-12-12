@@ -180,7 +180,10 @@ impl FrameLayout {
     ) -> ImageGeometry {
         let crop = image.clipped_top_px as f32;
         let (x, y, width, height, crop) = match image.cell_fit {
-            Some(ImageCellFit::Iterm(fit)) if self.cell_h < fit.nominal_cell_height as f32 => {
+            Some(ImageCellFit::Iterm(fit))
+                if self.cell_h < fit.nominal_cell_height as f32
+                    || (fit.rows.is_some() && self.cell_h > fit.nominal_cell_height as f32) =>
+            {
                 self.fit_iterm_image(image, fit)
             }
             Some(fit @ ImageCellFit::Kitty { .. }) => {
@@ -559,8 +562,16 @@ mod image_tests {
         term: &mut TestTerm,
         dimensions: &str,
     ) {
+        place_png(term, dimensions, PNG);
+    }
+
+    fn place_png(
+        term: &mut TestTerm,
+        dimensions: &str,
+        png: &str,
+    ) {
         term.process(
-            format!("\x1b]1337;File=inline=1;doNotMoveCursor=1;{dimensions}:{PNG}\x07").as_bytes(),
+            format!("\x1b]1337;File=inline=1;doNotMoveCursor=1;{dimensions}:{png}\x07").as_bytes(),
         );
     }
 
@@ -639,6 +650,95 @@ mod image_tests {
                 "{dimensions}"
             );
         }
+    }
+
+    #[test]
+    fn expanded_pitch_refits_cell_heights_without_scaling_pixel_bounds() {
+        let pitch = terminal_cell_pitch(79, 16, 4, false);
+        let cases = [
+            (
+                "width=6;height=4;preserveAspectRatio=0",
+                (0.0, 0.0, 48.0, 4.0 * pitch),
+            ),
+            (
+                "width=60px;height=4;preserveAspectRatio=0",
+                (0.0, 0.0, 60.0, 4.0 * pitch),
+            ),
+            (
+                "width=6;height=4",
+                (0.0, (4.0 * pitch - 48.0) / 2.0, 48.0, 48.0),
+            ),
+            (
+                "width=60px;height=4",
+                (0.0, (4.0 * pitch - 60.0) / 2.0, 60.0, 60.0),
+            ),
+            (
+                "width=60px;height=3",
+                ((60.0 - 3.0 * pitch) / 2.0, 0.0, 3.0 * pitch, 3.0 * pitch),
+            ),
+            ("width=auto;height=4", (0.0, 0.0, 4.0 * pitch, 4.0 * pitch)),
+            ("width=6;height=auto", (0.0, 0.0, 48.0, 48.0)),
+            ("width=6;height=47px", (0.0, 0.0, 47.0, 47.0)),
+            (
+                "width=60px;height=47px;preserveAspectRatio=0",
+                (0.0, 0.0, 60.0, 47.0),
+            ),
+        ];
+        for (dimensions, rect) in cases {
+            let mut term = TestTerm::new(10, 4, 0, 16, 8);
+            place(&mut term, dimensions);
+            assert_eq!(
+                layout(8.0, pitch).image_rect(&image(&term)),
+                rect,
+                "{dimensions}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_pitch_does_not_resize_an_iterm_image_with_only_a_cell_width() {
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        place_png(
+            &mut term,
+            "width=1;height=auto",
+            concat!(
+                "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAEUlEQVR4nGP4z8DwH4YZkDkA",
+                "m34L9XKwuTwAAAAASUVORK5CYII=",
+            ),
+        );
+        let image = image(&term);
+        let pitch = terminal_cell_pitch(79, 16, 4, false);
+        assert_eq!(layout(8.0, pitch).image_rect(&image), (0.0, 0.0, 8.0, 5.0));
+    }
+
+    #[test]
+    fn expanded_pitch_keeps_the_visible_tail_of_a_scrolled_iterm_image() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        place(&mut term, "width=50px;height=4");
+        term.process(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        let pitch = terminal_cell_pitch(79, 16, 4, false);
+        let images = |term: &TestTerm| {
+            terminal41::view::visible_image_sources_at_pitch(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                pitch,
+                term.kitty_images(),
+                term.palette(),
+                Instant::now(),
+            )
+            .collect::<Vec<_>>()
+        };
+        let visible = images(&term);
+        let [image] = visible.as_slice() else {
+            panic!("expected one visible image")
+        };
+        assert_eq!(image.screen_row, -3);
+        let (_, y, _, h) = layout(8.0, pitch).image_rect(image);
+        assert_eq!(y + h, 5.25);
+        term.process(b"\r\n7");
+        assert!(images(&term).is_empty());
     }
 
     #[test]
@@ -739,6 +839,27 @@ mod image_tests {
         check(&term, 9.6, 4.0 / 9.0, 19.2);
         term.set_cell_dimensions(8, 16);
         check(&term, 16.0, 4.0 / 9.0, 48.0 * (1.0 - 4.0 / 9.0));
+    }
+
+    #[test]
+    fn expanded_pitch_keeps_the_same_top_source_crop() {
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        place(&mut term, "width=60px;height=3");
+        term.process(b"\x1b[4;1H\n");
+        let trimmed = image(&term);
+        let pitch = terminal_cell_pitch(79, 16, 4, false);
+        let expanded = layout(8.0, pitch);
+        let (x, y, w, h) = expanded.image_rect(&trimmed);
+        assert_eq!((x, w, h), (0.375, 59.25, 59.25));
+        assert!((-y / h - 1.0 / 3.0).abs() < 0.001);
+        assert!((y + h - 2.0 * pitch).abs() < 0.001);
+        let clip = ClipRect {
+            left: 0.0,
+            top: -16.0,
+            right: 80.0,
+            bottom: 79.0,
+        };
+        assert_eq!(clip.for_image(&trimmed, &expanded).top, 0.0);
     }
 
     #[test]
