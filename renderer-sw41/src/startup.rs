@@ -87,8 +87,21 @@ type StartupGlyphKey = (
 const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_BITMAP_BYTES: usize = 64 * 1024;
 
+struct CachedGlyph {
+    raster: RasterizedGlyph,
+    ink_rows: Option<(u32, u32)>,
+}
+
+impl std::ops::Deref for CachedGlyph {
+    type Target = RasterizedGlyph;
+
+    fn deref(&self) -> &Self::Target {
+        &self.raster
+    }
+}
+
 struct GlyphCache {
-    rasters: lru::LruCache<StartupGlyphKey, Arc<RasterizedGlyph>>,
+    rasters: lru::LruCache<StartupGlyphKey, Arc<CachedGlyph>>,
     bytes: usize,
 }
 
@@ -108,7 +121,7 @@ impl GlyphCache {
     fn insert_miss(
         &mut self,
         key: StartupGlyphKey,
-        glyph: &Arc<RasterizedGlyph>,
+        glyph: &Arc<CachedGlyph>,
     ) {
         debug_assert!(!self.rasters.contains(&key));
         if glyph.bitmap.capacity() > MAX_CACHED_BITMAP_BYTES {
@@ -124,11 +137,11 @@ impl GlyphCache {
     }
 }
 
-fn glyph_cache_cost(glyph: &RasterizedGlyph) -> usize {
+fn glyph_cache_cost(glyph: &CachedGlyph) -> usize {
     // Charge for the raster and its entry even for empty bitmaps. The fixed
     // charge estimates the key, reference counts, list links and table slots.
     glyph.bitmap.capacity()
-        + size_of::<RasterizedGlyph>()
+        + size_of::<CachedGlyph>()
         + size_of::<StartupGlyphKey>()
         + size_of::<[usize; 8]>()
 }
@@ -602,6 +615,7 @@ impl StartupPresenter {
                     glyph.layout,
                     baseline - raster.bearing_y as f32 - glyph.y_offset,
                     0.0..raster.height as f32,
+                    raster.ink_rows,
                 ) else {
                     continue;
                 };
@@ -1831,7 +1845,7 @@ fn cached_glyph(
     synthetic_bold: bool,
     drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
     foreground: [u8; 3],
-) -> Arc<RasterizedGlyph> {
+) -> Arc<CachedGlyph> {
     let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
     let key = (
         font_index,
@@ -1849,14 +1863,20 @@ fn cached_glyph(
         geometry: *geometry,
         glyphs,
     });
-    let glyph = Arc::new(font_system.rasterize_styled_glyph(
+    let raster = font_system.rasterize_styled_glyph(
         font_index,
         glyph_id,
         cells_wide as u32,
         context,
         foreground,
         synthetic_bold,
-    ));
+    );
+    let ink_rows = if raster.is_color || font_index == font41::DRCS_FONT_INDEX {
+        None
+    } else {
+        raster.ink_rows()
+    };
+    let glyph = Arc::new(CachedGlyph { raster, ink_rows });
     cache.insert_miss(key, &glyph);
     glyph
 }
@@ -2114,6 +2134,57 @@ mod tests {
             assert_eq!(&buffer[4..8], &[0xff0000; 4]);
             assert_eq!(&buffer[8..10], &[right_color; 2]);
         }
+    }
+
+    #[test]
+    fn software_blit_keeps_the_fairfax_accent_inside_its_row() {
+        let mut fonts = FontSystem::new(None, 16.0, 4);
+        let glyph = fonts
+            .shape_row(&["\u{1e4c}".into()], &[CellAttrs::empty()])
+            .remove(0);
+        let raster = cached_glyph(
+            &mut GlyphCache::new(),
+            &fonts,
+            glyph.font_index,
+            glyph.glyph_id,
+            glyph.cells_wide,
+            false,
+            None,
+            [0; 3],
+        );
+        let layout = renderer41::text::GlyphLayout::line(terminal41::LineAttr::Normal);
+        let row_height = fonts.cell_height as usize;
+        let y = terminal_glyph_y(
+            false,
+            1.0,
+            row_height as f32,
+            layout,
+            fonts.baseline_offset() - raster.bearing_y as f32 - glyph.y_offset,
+            0.0..raster.height as f32,
+            raster.ink_rows,
+        )
+        .unwrap();
+        let width = raster.width as usize;
+        let height = row_height + 2;
+        let mut buffer = vec![0; width * height];
+        let x = 0.0..width as f32;
+        blit_glyph_region(
+            &mut buffer,
+            width,
+            height,
+            (x.clone(), x),
+            y,
+            &raster,
+            Srgb::new(255, 255, 255),
+            (0.0, 0.0),
+        );
+        assert!(buffer[..width].iter().all(|&pixel| pixel == 0));
+        assert!(buffer[width..2 * width].iter().any(|&pixel| pixel != 0));
+        assert!(
+            buffer[(row_height + 1) * width..]
+                .iter()
+                .all(|&pixel| pixel == 0)
+        );
     }
 
     #[test]
@@ -2426,13 +2497,16 @@ mod tests {
 
     #[test]
     fn a_cold_glyph_evicts_the_oldest_raster_at_the_byte_limit() {
-        let glyph = Arc::new(RasterizedGlyph {
-            bitmap: vec![0; MAX_CACHED_BITMAP_BYTES],
-            width: 128,
-            height: 128,
-            bearing_x: 0,
-            bearing_y: 0,
-            is_color: false,
+        let glyph = Arc::new(CachedGlyph {
+            raster: RasterizedGlyph {
+                bitmap: vec![0; MAX_CACHED_BITMAP_BYTES],
+                width: 128,
+                height: 128,
+                bearing_x: 0,
+                bearing_y: 0,
+                is_color: false,
+            },
+            ink_rows: None,
         });
         let mut cache = GlyphCache::new();
         let key = |id| (0, id, 1, false, None, None);

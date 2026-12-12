@@ -58,6 +58,21 @@ pub struct RasterizedGlyph {
     pub is_color: bool,
 }
 
+impl RasterizedGlyph {
+    pub fn ink_rows(&self) -> Option<(u32, u32)> {
+        if self.width == 0 {
+            return None;
+        }
+        let mut rows = self.bitmap.chunks_exact(self.width as usize * 4);
+        let has_ink = |row: &[u8]| row.iter().skip(3).step_by(4).any(|&alpha| alpha != 0);
+        let top = rows.position(has_ink)? as u32;
+        let bottom = rows
+            .rposition(has_ink)
+            .map_or(top + 1, |index| top + 2 + index as u32);
+        Some((top, bottom))
+    }
+}
+
 pub use self::drcs::Context as DrcsContext;
 pub use self::drcs::FONT_INDEX as DRCS_FONT_INDEX;
 pub use self::drcs::GLYPHS_PER_SET as DRCS_GLYPHS_PER_SET;

@@ -953,6 +953,7 @@ pub(super) fn append_row_glyphs(
             glyph.layout,
             glyph_offset,
             sy as f32..(sy + sh) as f32,
+            slot.ink_rows,
         ) else {
             continue;
         };

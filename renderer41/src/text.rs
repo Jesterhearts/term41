@@ -154,15 +154,7 @@ pub fn glyph_y(
     offset: f32,
     texture: Range<f32>,
 ) -> Option<(Range<f32>, Range<f32>)> {
-    let (top, scale) = layout.size.vertical_layout(layout.row_offset);
-    let y = row_top + top * cell_h + offset * scale;
-    let y = if layout.columns.is_none() && scale == 1.0 {
-        y.floor()
-    } else {
-        y
-    };
-    // The row cache paints each band independently.
-    glyph_axis(y, scale, texture, row_top..row_top + cell_h)
+    terminal_glyph_y(false, row_top, cell_h, layout, offset, texture, None)
 }
 
 pub fn terminal_glyph_y(
@@ -172,15 +164,34 @@ pub fn terminal_glyph_y(
     layout: GlyphLayout,
     offset: f32,
     texture: Range<f32>,
+    ink_rows: Option<(u32, u32)>,
 ) -> Option<(Range<f32>, Range<f32>)> {
+    let (top, scale) = layout.size.vertical_layout(layout.row_offset);
+    let origin = row_top + top * cell_h;
+    let row = row_top..row_top + cell_h;
     if fills_cell && layout.columns.is_none() {
-        let (top, scale) = layout.size.vertical_layout(layout.row_offset);
-        let origin = row_top + top * cell_h;
         let sample_scale = scale * cell_h / (texture.end - texture.start);
-        glyph_axis(origin, sample_scale, texture, row_top..row_top + cell_h)
-    } else {
-        glyph_y(row_top, cell_h, layout, offset, texture)
+        return glyph_axis(origin, sample_scale, texture, row);
     }
+
+    let y = origin + offset * scale;
+    let y = if layout.columns.is_none() && scale == 1.0 {
+        y.floor()
+    } else {
+        y
+    };
+    let (y, scale) = if layout.columns.is_none()
+        && layout.size.rows() == 1
+        && let Some((first, end)) = ink_rows
+    {
+        let scale = (cell_h / (end - first) as f32).min(scale);
+        let y = y.max(row.start - first as f32 * scale);
+        (y.min(row.end - end as f32 * scale), scale)
+    } else {
+        (y, scale)
+    };
+    // The row cache paints each band independently.
+    glyph_axis(y, scale, texture, row)
 }
 
 #[test]
@@ -199,6 +210,7 @@ fn double_height_full_blocks_fill_each_row_at_a_fractional_pitch() {
         GlyphLayout::line(terminal41::LineAttr::DoubleHeightTop),
         0.0,
         0.0..16.0,
+        None,
     );
     let bottom = terminal_glyph_y(
         true,
@@ -207,6 +219,7 @@ fn double_height_full_blocks_fill_each_row_at_a_fractional_pitch() {
         GlyphLayout::line(terminal41::LineAttr::DoubleHeightBottom),
         0.0,
         0.0..16.0,
+        None,
     );
     assert_eq!(top, Some((0.0..16.5, 0.0..8.0)));
     assert_eq!(bottom, Some((16.5..33.0, 8.0..16.0)));
@@ -505,6 +518,86 @@ mod tests {
     }
 
     #[test]
+    fn fairfax_stacked_accent_fits_without_drawing_into_the_adjacent_row() {
+        let row_top = 20.25;
+        for supersample in [1, 4] {
+            let mut fonts = FontSystem::new(None, 16.0, supersample);
+            let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
+            let cell_h = fonts.cell_height as f32 + 0.25;
+            for (text, should_fit) in [("O", false), ("\u{1e4c}", true)] {
+                let glyph = fonts
+                    .shape_row(&[text.into()], &[CellAttrs::empty()])
+                    .remove(0);
+                let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
+                let offset = fonts.baseline_offset() - raster.bearing_y as f32 - glyph.y_offset;
+                let texture = 64.0..64.0 + raster.height as f32;
+                let ink_rows = raster.ink_rows();
+                let (first, end) = ink_rows.unwrap();
+                let original = glyph_y(row_top, cell_h, layout, offset, texture.clone()).unwrap();
+                assert_eq!(original.1.start > texture.start + first as f32, should_fit);
+                let (draw, sample) = terminal_glyph_y(
+                    false,
+                    row_top,
+                    cell_h,
+                    layout,
+                    offset,
+                    texture.clone(),
+                    ink_rows,
+                )
+                .unwrap();
+                assert!(row_top <= draw.start && draw.end <= row_top + cell_h);
+                assert!(sample.start <= texture.start + first as f32 + 0.0001);
+                assert!(sample.end >= texture.start + end as f32 - 0.0001);
+                if !should_fit {
+                    assert_eq!((draw, sample), original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_fitting_shifts_before_shrinking_and_ignores_empty_padding() {
+        let draw = |offset, ink_rows| {
+            terminal_glyph_y(
+                false,
+                20.0,
+                16.0,
+                GlyphLayout::line(terminal41::LineAttr::DoubleWidth),
+                offset,
+                64.0..84.0,
+                Some(ink_rows),
+            )
+        };
+        assert_eq!(draw(-1.0, (1, 17)), Some((20.0..36.0, 65.0..81.0)));
+        assert_eq!(draw(-3.0, (1, 15)), Some((20.0..36.0, 65.0..81.0)));
+        assert_eq!(draw(3.0, (1, 15)), Some((21.0..36.0, 64.0..79.0)));
+        assert_eq!(draw(-4.0, (1, 19)), Some((20.0..36.0, 65.0..83.0)));
+    }
+
+    #[test]
+    fn ink_fitting_does_not_change_double_height_texture_slices() {
+        let draw = |attr, row_top| {
+            terminal_glyph_y(
+                false,
+                row_top,
+                20.25,
+                GlyphLayout::line(attr),
+                -3.0,
+                64.0..84.0,
+                Some((1, 19)),
+            )
+        };
+        assert_eq!(
+            draw(terminal41::LineAttr::DoubleHeightTop, 0.0),
+            Some((0.0..20.25, 67.0..77.125))
+        );
+        assert_eq!(
+            draw(terminal41::LineAttr::DoubleHeightBottom, 20.25),
+            Some((20.25..34.0, 77.125..84.0))
+        );
+    }
+
+    #[test]
     fn a_cell_graphic_covers_the_fitted_row_band() {
         let mut fonts = FontSystem::new(None, 16.0, 1);
         let glyph = fonts
@@ -521,7 +614,8 @@ mod tests {
                     17.0,
                     layout,
                     0.0,
-                    texture.clone()
+                    texture.clone(),
+                    None,
                 ),
                 Some((top..top + 17.0, texture.clone()))
             );
@@ -575,6 +669,7 @@ mod tests {
                     glyph.layout,
                     if full_cell { 0.0 } else { 2.0 },
                     0.0..raster.height as f32,
+                    None,
                 )
                 .unwrap();
                 if full_cell {

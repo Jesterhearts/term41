@@ -8,7 +8,8 @@
 
 /// A shelf-based rectangle packer.
 pub struct ShelfPacker {
-    size: u32,
+    width: u32,
+    height: u32,
     shelves: Vec<Shelf>,
 }
 
@@ -34,10 +35,22 @@ struct Shelf {
 
 impl ShelfPacker {
     pub fn new(size: u32) -> Self {
+        Self::new_rect(size, size)
+    }
+
+    pub fn new_rect(
+        width: u32,
+        height: u32,
+    ) -> Self {
         Self {
-            size,
+            width,
+            height,
             shelves: Vec::new(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shelves.is_empty()
     }
 
     /// Try to allocate a `width x height` rectangle. Returns `None` if the
@@ -47,15 +60,15 @@ impl ShelfPacker {
         width: u32,
         height: u32,
     ) -> Option<Allocation> {
-        if width == 0 || height == 0 || width > self.size || height > self.size {
+        if width == 0 || height == 0 || width > self.width || height > self.height {
             return None;
         }
 
-        if let Some(alloc) = pack_in_existing_shelf(&mut self.shelves, self.size, width, height) {
+        if let Some(alloc) = pack_in_existing_shelf(&mut self.shelves, self.width, width, height) {
             return Some(alloc);
         }
 
-        open_new_shelf(&mut self.shelves, self.size, width, height)
+        open_new_shelf(&mut self.shelves, self.height, width, height)
     }
 
     /// Return an allocation's region to its shelf's free list. Safe to call
