@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[macro_use]
 extern crate log;
@@ -57,13 +57,11 @@ fn read_regular_text(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<String> {
+    read_regular_file(&open_regular_file(path)?, max_bytes)
+}
+
+fn open_regular_file(path: &Path) -> io::Result<fs::File> {
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds the {max_bytes}-byte limit"),
-        )
-    };
     if !fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
@@ -76,11 +74,23 @@ fn read_regular_text(
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    if !file.metadata()?.is_file() {
         return Err(not_regular());
     }
-    if metadata.len() > max_bytes {
+    Ok(file)
+}
+
+fn read_regular_file(
+    file: &fs::File,
+    max_bytes: u64,
+) -> io::Result<String> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds the {max_bytes}-byte limit"),
+        )
+    };
+    if file.metadata()?.len() > max_bytes {
         return Err(too_large());
     }
     let mut contents = String::new();

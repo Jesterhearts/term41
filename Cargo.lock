@@ -679,6 +679,7 @@ version = "0.2.2"
 dependencies = [
  "dirs 7.0.0",
  "libc",
+ "linux-raw-sys 0.12.1",
  "log",
  "notify",
  "palette",

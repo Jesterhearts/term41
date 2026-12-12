@@ -19,6 +19,9 @@ toml                  = "1.2.3"
 utils41.workspace     = true
 winit.workspace       = true
 
+[target."cfg(target_os = \"linux\")".dependencies]
+linux-raw-sys = "0.12"
+
 [target."cfg(unix)".dependencies]
 libc = "0.2"
 
